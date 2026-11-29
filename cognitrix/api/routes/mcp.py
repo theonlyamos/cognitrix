@@ -406,7 +406,9 @@ async def check_server(body: CheckBody, ctx: AuthContext = Depends(jwt_only)):
         url = await _check_url(body.url, allow_private=allow_private)
     result: dict[str, Any] = {'connected': False, 'tools': [], 'error': None, 'needs_sign_in': False, 'ms': None}
     headers = _merge_secrets(body.headers, existing.headers if existing else None)
-    if not stdio and not headers.get('Authorization') and await oauth.needs_sign_in(url, allow_private=allow_private):
+    # Headers may be the sign-in (an API key, a token): try them before
+    # reading an unauthenticated 401 as "sign in with the browser".
+    if not stdio and not headers and await oauth.needs_sign_in(url, allow_private=allow_private):
         result['needs_sign_in'] = True
         return result
     transport = await _pick_transport(body.transport, url, allow_private=allow_private)
@@ -431,6 +433,11 @@ async def check_server(body: CheckBody, ctx: AuthContext = Depends(jwt_only)):
     started = time.monotonic()
     try:
         if not await client.connect_to_server(config):
+            token = any(k.lower() == 'authorization' for k in headers)
+            if (not stdio and headers and not token
+                    and await oauth.needs_sign_in(url, allow_private=allow_private)):
+                result['needs_sign_in'] = True
+                return result
             result['error'] = (
                 "Couldn't start the command. Check the command, its arguments and the folder." if stdio
                 else "Couldn't connect. Check the address and headers."

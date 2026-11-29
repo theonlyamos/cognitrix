@@ -32,7 +32,8 @@ def wrapper_name(server_name: str, tool_name: str) -> str:
 
 
 def create_mcp_tool_wrapper(
-    server_name: str, tool_info: dict[str, Any], connection_key: str | None = None
+    server_name: str, tool_info: dict[str, Any], connection_key: str | None = None,
+    time_limit: float | None = None,
 ) -> Tool:
     """Create a Tool wrapper for an MCP server tool.
 
@@ -119,6 +120,9 @@ def create_mcp_tool_wrapper(
     # Calls to one server in a batch run in order (a browser can't fill
     # two fields at once); see AgentManager.call_tools.
     object.__setattr__(wrapped_tool, '_mcp_server', connection_key)
+    # The server's own tool time limit, if it has one, for the caller's outer
+    # limit (the connection may not be open yet when that is worked out).
+    object.__setattr__(wrapped_tool, '_mcp_time_limit', float(time_limit) if time_limit else None)
 
     return wrapped_tool
 
@@ -213,7 +217,7 @@ async def sync_mcp_tools_for_agent(agent) -> list[Tool]:
                 for tool_info in tools_list:
                     if not model_visible(tool_info):
                         continue
-                    tool_wrapper = create_mcp_tool_wrapper(config.name, tool_info, config.key)
+                    tool_wrapper = create_mcp_tool_wrapper(config.name, tool_info, config.key, config.tool_timeout)
                     _dynamic_mcp_tools[tool_wrapper.name] = tool_wrapper
                     new_tools.append(tool_wrapper)
 

@@ -424,3 +424,76 @@ async def test_listing_tools_reconnects_when_the_connection_died_while_idle(db, 
     tools = await mcp.server_tools(created['id'], _ctx(admin))
     assert tools['connected'] is True
     assert {t['name'] for t in tools['tools']} == {'read_note', 'delete_note'}
+
+
+async def test_listing_tools_leaves_a_stopped_server_alone_when_restart_is_off(db, tmp_path):
+    from cognitrix.api.routes import mcp
+    from cognitrix.mcp import registry
+    from cognitrix.mcp.client import get_dynamic_client
+
+    admin, _ = await _admin_and_member()
+    script = tmp_path / 'notes_server.py'
+    script.write_text(SERVER_SCRIPT)
+    created = await mcp.add_server(
+        mcp.ServerBody(name='notes', transport='stdio', command=sys.executable, args=[str(script)], restart=False),
+        _ctx(admin))
+    config = await registry.resolve(created['id'], admin.id)
+    client = await get_dynamic_client()
+    assert await registry.prepare(client, config) is None
+    await client.connections[config.key]['streams'][1].aclose()
+
+    assert await client.list_tools(config.key) is None
+    assert not client.is_connected(config.key)
+    assert 'set not to start again' in (await registry.prepare(client, config) or '')
+
+
+async def test_check_tries_the_headers_before_asking_for_a_sign_in(db, monkeypatch):
+    from cognitrix.api.routes import mcp
+    from cognitrix.mcp import oauth
+    from cognitrix.mcp.client import DynamicMCPClient
+
+    _, member = await _admin_and_member()
+    seen = {}
+
+    async def wants_sign_in(url, *, allow_private=False):
+        return True  # what the server says to a request without the key
+
+    async def connect(self, config):
+        seen['headers'] = config.headers
+        return seen.get('works', True)
+
+    async def no_tools(self, name, **_):
+        return []
+
+    monkeypatch.setattr(oauth, 'needs_sign_in', wants_sign_in)
+    monkeypatch.setattr(DynamicMCPClient, 'connect_to_server', connect)
+    monkeypatch.setattr(DynamicMCPClient, 'list_tools', no_tools)
+    body = mcp.CheckBody(transport='http', url='https://mcp.example.com/mcp', headers={'X-API-Key': 'k'})
+    result = await mcp.check_server(body, _ctx(member))
+    assert result['connected'] is True and result['needs_sign_in'] is False
+    assert seen['headers'] == {'X-API-Key': 'k'}
+
+    # The key didn't get in and the server asks for a sign-in: say so.
+    seen['works'] = False
+    result = await mcp.check_server(body, _ctx(member))
+    assert result['connected'] is False and result['needs_sign_in'] is True
+
+
+def test_a_servers_own_tool_time_limit_also_moves_the_outer_limit():
+    from cognitrix.agents.base import _limit_for
+
+    class Plain:
+        pass
+
+    class Slow:
+        _mcp_server = 'not-connected'
+        _mcp_time_limit = 1800.0
+
+    class Usual:
+        _mcp_server = 'not-connected'
+        _mcp_time_limit = None
+
+    assert _limit_for(Plain(), 900) == 900
+    assert _limit_for(Usual(), 900) == 900
+    assert _limit_for(Slow(), 900) == 1810
+    assert _limit_for(Slow(), None) == 1810

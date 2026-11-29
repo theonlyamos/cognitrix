@@ -384,6 +384,11 @@ class DynamicMCPClient:
                 # so connect afresh and ask once more.
                 config = (self.connections.get(server_name) or {}).get('config')
                 await self.disconnect_from_server(server_name)
+                local = getattr(config, 'transport', None) == MCPTransportType.STDIO
+                if config is not None and local and not getattr(config, 'restart', True):
+                    # Set not to start again: looking for tools must not start it.
+                    self.stopped.add(server_name)
+                    return None
                 if config is not None and await self.connect_to_server(config):
                     return await self.list_tools(server_name, _retry=False)
             return None
@@ -514,6 +519,13 @@ class ToolContent(list):
 
 # Global dynamic client instance
 _dynamic_client = None
+
+
+def server_tool_limit(server_name: str) -> float | None:
+    """A connected server's own tool time limit in seconds, or None when it has none."""
+    client = _dynamic_client
+    config = (client.connections.get(server_name) or {}).get('config') if client else None
+    return float(getattr(config, 'tool_timeout', None) or 0) or None
 _cleanup_registered = False
 
 async def get_dynamic_client():

@@ -173,6 +173,21 @@ def tool_timeout_seconds() -> float | None:
 
 
 
+def _limit_for(tool: Any, app_limit: float | None) -> float | None:
+    """Most seconds this call may run: an MCP server's own limit wins over the app's.
+
+    The MCP client stops the call at the server's limit and says so; the few
+    seconds added here let that answer through before this outer limit.
+    """
+    key = getattr(tool, '_mcp_server', None)
+    if not key:
+        return app_limit
+    from cognitrix.mcp.client import server_tool_limit
+
+    own = server_tool_limit(key) or getattr(tool, '_mcp_time_limit', None)
+    return own + 10 if own else app_limit
+
+
 def _normal_tool_key(name: Any) -> str:
     return re.sub(r'[\s\-_]+', '_', str(name or '').strip()).lower()
 
@@ -962,7 +977,7 @@ class AgentManager:
                             # A worker thread can't be stopped: cancelling only
                             # its awaiter would free the slot and path lock while
                             # it still runs, so sync tools keep their own limits.
-                            limit = None if getattr(tool, 'runs_in_thread', False) else time_limit
+                            limit = None if getattr(tool, 'runs_in_thread', False) else _limit_for(tool, time_limit)
                             try:
                                 async with asyncio.timeout(limit):
                                     result = await resilient_manager.run_tool(
@@ -1264,7 +1279,7 @@ class AgentManager:
                 return
             tools_list = await client.list_tools(config.key)
             for tool_def in (tools_list or []):
-                self.add_tool(create_mcp_tool_wrapper(config.name, tool_def, config.key))
+                self.add_tool(create_mcp_tool_wrapper(config.name, tool_def, config.key, config.tool_timeout))
         except Exception as e:
             logger.error(f"Failed to import tools from MCP server '{server}': {e}")
 

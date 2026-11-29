@@ -83,7 +83,7 @@ async def _reconstruct_agent_mcp_tools(agent: Agent, names: set[str]) -> dict[st
             if not await ensure_connected(client, config):
                 continue
             for tool_info in await apps.list_tools(client, config):
-                candidate = create_mcp_tool_wrapper(config.name, tool_info, config.key)
+                candidate = create_mcp_tool_wrapper(config.name, tool_info, config.key, config.tool_timeout)
                 if candidate.name in names:
                     rebuilt[candidate.name] = candidate
         return rebuilt
