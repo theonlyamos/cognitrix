@@ -2,11 +2,18 @@
 # Chromium with accessibility on and this desktop's own profile.
 PROFILE="${COGNITRIX_PROFILES:-$HOME/.profiles}/${DESKTOP_NAME:-main}/chromium"
 mkdir -p "$PROFILE"
-# A container that was stopped hard leaves Chromium's profile lock behind, and
-# Chromium then refuses the profile. Nothing else uses this desktop's
-# profile, so a lock with no Chromium running for it is stale.
-if ! pgrep -f -- "--user-data-dir=$PROFILE" >/dev/null 2>&1; then
-    rm -f "$PROFILE/SingletonLock" "$PROFILE/SingletonSocket" "$PROFILE/SingletonCookie"
-fi
-exec /usr/bin/chromium --force-renderer-accessibility --no-sandbox --start-maximized --no-first-run --no-default-browser-check \
+set -- --force-renderer-accessibility --no-sandbox --start-maximized --no-first-run --no-default-browser-check \
     --password-store=basic --user-data-dir="$PROFILE" "$@"
+if ! pgrep -f -- "--user-data-dir=$PROFILE" >/dev/null 2>&1; then
+    # A container that was stopped hard leaves Chromium's profile lock behind, and
+    # Chromium then refuses the profile. Nothing else uses this desktop's
+    # profile, so a lock with no Chromium running for it is stale.
+    rm -f "$PROFILE/SingletonLock" "$PROFILE/SingletonSocket" "$PROFILE/SingletonCookie"
+    # The first Chromium of this desktop starts through the page host, which
+    # lets the agent's own driver (and nobody else) run code in its pages:
+    # see cognitrix/computer/sandbox/pages.py. Later starts hand over to it.
+    if [ "${COGNITRIX_PAGE_SCRIPTS:-1}" != 0 ]; then
+        exec "${COGNITRIX_SANDBOX_PYTHON:-python3}" -m cognitrix.computer.sandbox.pages host -- /usr/bin/chromium "$@"
+    fi
+fi
+exec /usr/bin/chromium "$@"

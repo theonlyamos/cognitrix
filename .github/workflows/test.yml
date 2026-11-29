@@ -36,6 +36,17 @@ jobs:
           grep -q '"running": true' /tmp/desk.json
           curl -fsS -X POST -H 'Authorization: Bearer ci-token' -H 'Content-Type: application/json' \
             -d '{"method":"status"}' 127.0.0.1:8790/desktops/ci/call | grep -q '"ok": true'
+          # The desktop's browser runs code in its own pages for its driver
+          # (cognitrix/computer/sandbox/pages.py), and pages don't see an automated browser.
+          call() { curl -fsS -X POST -H 'Authorization: Bearer ci-token' -H 'Content-Type: application/json' -d "$1" 127.0.0.1:8790/desktops/ci/call; }
+          call '{"method":"open","args":{"target":"chromium","args":"--new-window about:blank","timeout_s":60}}' | tee /tmp/win.json
+          win=$(python3 -c "import json; print(json.load(open('/tmp/win.json'))['result']['id'])")
+          for i in $(seq 1 20); do
+            call "{\"method\":\"page_script\",\"args\":{\"window_id\":$win,\"code\":\"return ['page', 6 * 7, navigator.webdriver]\"}}" | tee /tmp/page.json
+            grep -q '"value": \["page", 42, false\]' /tmp/page.json && break
+            sleep 2
+          done
+          grep -q '"value": \["page", 42, false\]' /tmp/page.json
           docker rm -f sbx
 
   test:

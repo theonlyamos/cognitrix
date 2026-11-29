@@ -4,7 +4,7 @@ import { api, errorMessage } from '@/lib/api';
 import { Button } from '@/lib/components/ui/button';
 import { Select } from '@/lib/components/ui/select';
 import MarkdownMessage from '@/components/MarkdownMessage';
-import { MeetingTabs, SeenOnJoin } from '@/components/MeetingExtras';
+import { MeetingTabs, PageRecord, SeenOnJoin } from '@/components/MeetingExtras';
 import { LiveCall } from '@/components/meetings/LiveCall';
 import { Menu, MenuItem } from '@/components/meetings/Overlay';
 import { Badge, PaneHeader } from '@/components/meetings/PaneHeader';
@@ -203,6 +203,9 @@ export function MeetingDetail({ id, agents, onBack, onChanged, onOpen }: {
             )}
             {failed && meeting.kind === 'live' && (
               <SeenOnJoin meetingId={meeting.id} seen={meeting.seen || ''} hasImage={!!meeting.has_seen_image} />
+            )}
+            {meeting.kind === 'live' && (
+              <PageRecord meetingId={meeting.id} hasRecord={!!meeting.has_page_record} hasPicture={!!meeting.has_page_picture} />
             )}
             {(meeting.notes || meeting.transcript) && (
               <div className="flex flex-col gap-4">

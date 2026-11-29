@@ -432,6 +432,13 @@ _THEME_MIGRATION_COLUMNS = (
     ('drawings', "TEXT DEFAULT '[]'"),
 )
 
+# Meeting settings added after the table was first made (NULL reads as each
+# setting's default: slides on, page records off).
+_MEETING_SETTINGS_MIGRATION_COLUMNS = (
+    ('slides', 'BOOLEAN'),
+    ('page_records', 'BOOLEAN'),
+)
+
 # Live calls (cognitrix/meetings/live.py) on the meeting notes table.
 _MEETING_MIGRATION_COLUMNS = (
     ('kind', "TEXT DEFAULT 'recording'"),
@@ -759,6 +766,7 @@ async def _migrate_relational_task_schema(database) -> None:
         ('credentials', _CREDENTIAL_MIGRATION_COLUMNS),
         ('chatindexes', _CHAT_INDEX_MIGRATION_COLUMNS),
         ('meetingnotes', _MEETING_RELATIONAL_COLUMNS),
+        ('meetingsetting', _MEETING_SETTINGS_MIGRATION_COLUMNS),
     ):
         for column, ctype in columns:
             clause = (
@@ -1094,6 +1102,7 @@ async def _ensure_schema():
         ('memorysetting', _MEMORY_SETTINGS_MIGRATION_COLUMNS),
         ('agentoffers', _OFFER_MIGRATION_COLUMNS),
         ('meetingnotes', _MEETING_MIGRATION_COLUMNS),
+        ('meetingsetting', _MEETING_SETTINGS_MIGRATION_COLUMNS),
         ('paireddevices', _PAIRED_DEVICE_MIGRATION_COLUMNS),
         ('credentials', _CREDENTIAL_MIGRATION_COLUMNS),
         ('chatindexes', _CHAT_INDEX_MIGRATION_COLUMNS),

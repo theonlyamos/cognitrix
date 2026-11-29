@@ -149,7 +149,7 @@ _DESKTOP_CONTROL = frozenset({
 # full-screen tools above always act on this machine's own screen.
 _SANDBOX_WINDOW_TOOLS = frozenset({
     'click_element', 'set_text', 'click_in_window', 'type_in_window', 'press_key_in_window', 'open_app',
-    'scroll_window', 'look_at_window', 'show_screenshot', 'list_windows',
+    'scroll_window', 'look_at_window', 'show_screenshot', 'list_windows', 'run_page_script',
 })
 
 

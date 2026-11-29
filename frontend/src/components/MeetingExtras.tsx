@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { Search } from 'lucide-react';
+import { Download, Search } from 'lucide-react';
 import { api, errorMessage } from '@/lib/api';
 import { Button } from '@/lib/components/ui/button';
 import { Select } from '@/lib/components/ui/select';
@@ -18,6 +18,8 @@ export interface MeetingSettings {
   vocabulary: string;
   speaker_pass: boolean;
   live_notes: boolean;
+  slides: boolean;
+  page_records?: boolean;
 }
 
 interface SearchHit { id: string; title: string; date: string; kind: string; snippet: string }
@@ -54,6 +56,46 @@ export function SeenOnJoin({ meetingId, seen, hasImage }: { meetingId: string; s
           <pre className="max-h-[320px] min-w-0 flex-1 overflow-auto whitespace-pre-wrap rounded-lg border border-line bg-bg px-3 py-2 text-[11.5px] leading-relaxed text-fg-dim">{seen}</pre>
         )}
       </div>
+    </section>
+  );
+}
+
+/** The record of a call's page kept while the agent was in it (its controls,
+ *  how the page is built, a screenshot): two downloads. */
+export function PageRecord({ meetingId, hasRecord, hasPicture }: { meetingId: string; hasRecord: boolean; hasPicture: boolean }) {
+  const [error, setError] = useState('');
+  if (!hasRecord && !hasPicture) return null;
+  const save = async (kind: 'json' | 'png') => {
+    setError('');
+    try {
+      const r = await api.get(`/meetings/${meetingId}/page-record.${kind}`, { responseType: 'blob' });
+      const url = URL.createObjectURL(r.data as Blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `call-page-${meetingId}.${kind}`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      setError(tr('ui.meetingExtras.couldNotDownloadIt'));
+    }
+  };
+  return (
+    <section aria-label={tr('ui.meetingExtras.callPageRecord')} className="flex flex-col gap-2">
+      <h3 className="text-[11px] font-medium uppercase tracking-[.08em] text-fg-dim">{tr('ui.meetingExtras.callPageRecord')}</h3>
+      <p className="text-[12px] leading-relaxed text-fg-dim">{tr('ui.meetingExtras.callPageRecordHint')}</p>
+      <div className="flex flex-wrap gap-2">
+        {hasRecord && (
+          <Button type="button" size="sm" variant="outline" onClick={() => void save('json')}>
+            <Download size={14} aria-hidden /> {tr('ui.meetingExtras.pageDetails')}
+          </Button>
+        )}
+        {hasPicture && (
+          <Button type="button" size="sm" variant="outline" onClick={() => void save('png')}>
+            <Download size={14} aria-hidden /> {tr('ui.meetingExtras.screenshot')}
+          </Button>
+        )}
+      </div>
+      {error && <p role="alert" className="text-[12px] text-danger-ink">{error}</p>}
     </section>
   );
 }
@@ -237,6 +279,10 @@ export function MeetingSettingsSheet({ open, onClose, calendar, agents, uploadAg
               checked={form.live_notes} onChange={(v) => set('live_notes', v)} />
             <Toggle label={tr('ui.meetingExtras.tellTheSpeakersApart')} hint={tr('ui.meetingExtras.afterTheCallWithGoogle')}
               checked={form.speaker_pass} onChange={(v) => set('speaker_pass', v)} />
+            <Toggle label={tr('ui.meetingExtras.writeDownWhatIsPresented')} hint={tr('ui.meetingExtras.eachNewSlideIsRead')}
+              checked={form.slides ?? true} onChange={(v) => set('slides', v)} />
+            <Toggle label={tr('ui.meetingExtras.keepAPageRecordInEveryCall')} hint={tr('ui.meetingExtras.keepAPageRecordHint')}
+              checked={form.page_records ?? false} onChange={(v) => set('page_records', v)} />
           </Section>
           <Section title={tr('ui.meetingExtras.calendar')}>
             {rules ? <CalendarRulesFields calendar={calendar} agents={agents} rules={rules} onChange={setRules} />

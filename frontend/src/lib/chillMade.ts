@@ -7,7 +7,7 @@ interface TurnMessage {
 }
 
 const WINDOW_TOOLS = ['list_windows', 'open_app', 'look_at_window', 'show_screenshot', 'click_element', 'set_text',
-  'click_in_window', 'type_in_window', 'press_key_in_window', 'scroll_window', 'ask_to_take_over'];
+  'click_in_window', 'type_in_window', 'press_key_in_window', 'scroll_window', 'run_page_script', 'ask_to_take_over'];
 const IN_CODE = new RegExp(`tools\\.(${WINDOW_TOOLS.join('|')})\\b`);
 
 /** True once this turn drove the agent's desktop, directly or from Run Code. */

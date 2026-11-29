@@ -14,6 +14,8 @@ back, and ``POST /meetings/{id}/say`` has it say something in the call.
 ``POST /meetings/{id}/steer`` is private guidance (a note, something to
 raise at the next pause, or the answer to a question the agent asked the
 person), ``POST /meetings/{id}/pause`` takes it off or back on the record,
+``POST /meetings/{id}/page-record`` keeps a record of the call's page as the
+agent sees it (``GET .../page-record.json`` and ``.png`` hand it back),
 and ``GET /meetings/{id}/seen.png`` is what the agent saw when joining
 failed. ``POST /meetings/test`` runs a practice call on the agent's own
 computer. ``GET/PUT /meetings/settings`` hold the person's meeting settings
@@ -96,6 +98,8 @@ class MeetingSettingsBody(BaseModel):
     vocabulary: str | None = Field(default=None, max_length=extras.MAX_WORDS_TEXT)
     speaker_pass: bool | None = None
     live_notes: bool | None = None
+    slides: bool | None = None
+    page_records: bool | None = None
 
 
 class CalendarSettingsBody(BaseModel):
@@ -145,6 +149,9 @@ def _view(row: MeetingNote, full: bool = False) -> dict[str, Any]:
             'live_notes': row.live_notes, 'speaker_transcript': row.speaker_transcript,
             'action_items': list(row.action_items), 'seen': row.seen,
             'has_seen_image': live_meetings.seen_file(str(row.id)) is not None,
+            # A record of the call's page (what the agent could read of it), kept during the call.
+            'has_page_record': live_meetings.page_record(str(row.id)) is not None,
+            'has_page_picture': live_meetings.page_record(str(row.id), '.png') is not None,
         })
     return data
 
@@ -386,6 +393,45 @@ async def seen_image(meeting_id: str, ctx: AuthContext = Depends(get_auth_contex
     if path is None:
         raise HTTPException(status_code=404, detail='No screenshot for this meeting.')
     return FileResponse(path, media_type='image/png', headers={'Cache-Control': 'no-store'})
+
+
+@meetings_api.post('/{meeting_id}/page-record')
+async def record_page(meeting_id: str, ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+    """Keep a record of the call's page as the agent sees it now (its
+    controls, a screenshot, how the page is built): for finding out why
+    speaker names or slides were not read."""
+    row = await _mine(meeting_id, ctx)
+    done = live_meetings.steer(str(row.id), 'record')
+    if done is None:
+        raise HTTPException(status_code=409, detail='The agent is not in this call.')
+    try:
+        saved = await asyncio.wait_for(asyncio.shield(done), PAUSE_WAIT_S)
+    except TimeoutError:
+        return {'status': 'pending'}
+    if not saved:
+        raise HTTPException(status_code=409, detail="Nothing was saved: notes are paused, or the agent's "
+                                                    "screen couldn't be read just now.")
+    return {'status': 'saved'}
+
+
+@meetings_api.get('/{meeting_id}/page-record.json')
+async def page_record(meeting_id: str, ctx: AuthContext = Depends(get_auth_context)) -> FileResponse:
+    row = await _mine(meeting_id, ctx)
+    path = live_meetings.page_record(str(row.id))
+    if path is None:
+        raise HTTPException(status_code=404, detail='No record of the call page for this meeting.')
+    return FileResponse(path, media_type='application/json', filename=f'call-page-{row.id}.json',
+                        headers={'Cache-Control': 'no-store'})
+
+
+@meetings_api.get('/{meeting_id}/page-record.png')
+async def page_picture(meeting_id: str, ctx: AuthContext = Depends(get_auth_context)) -> FileResponse:
+    row = await _mine(meeting_id, ctx)
+    path = live_meetings.page_record(str(row.id), '.png')
+    if path is None:
+        raise HTTPException(status_code=404, detail='No screenshot of the call page for this meeting.')
+    return FileResponse(path, media_type='image/png', filename=f'call-page-{row.id}.png',
+                        headers={'Cache-Control': 'no-store'})
 
 
 @meetings_api.post('/{meeting_id}/leave')

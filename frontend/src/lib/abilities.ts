@@ -29,7 +29,7 @@ export const ABILITIES: Ability[] = [
     tools: [
       'Take Screenshot', 'Mouse Click', 'Mouse Double Click', 'Mouse Right Click', 'Mouse Scroll', 'Key Press', 'Hot Key', 'Text Input',
       'Open App', 'List Windows', 'Look At Window', 'Click In Window', 'Click Element', 'Type In Window', 'Press Key In Window',
-      'Scroll Window', 'Set Text', 'Ask To Take Over', 'Ask For Sign In',
+      'Scroll Window', 'Set Text', 'Run Page Script', 'Ask To Take Over', 'Ask For Sign In',
     ],
   },
   {

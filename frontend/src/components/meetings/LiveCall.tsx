@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { ArrowUp, Eye, EyeOff, HelpCircle, Lock, LogOut, Pause, Play } from 'lucide-react';
+import { ArrowUp, Camera, Eye, EyeOff, HelpCircle, Lock, LogOut, Pause, Play } from 'lucide-react';
 import { api, errorMessage } from '@/lib/api';
 import { Button } from '@/lib/components/ui/button';
 import { Input } from '@/lib/components/ui/input';
 import { ComputerPanel } from '@/components/ComputerPanel';
 import MarkdownMessage from '@/components/MarkdownMessage';
-import { Choice, MeetingTabs } from '@/components/MeetingExtras';
+import { Choice, MeetingTabs, PageRecord } from '@/components/MeetingExtras';
 import { Badge, PaneHeader } from '@/components/meetings/PaneHeader';
 import { PLATFORM, length, type AgentLite, type Meeting } from '@/components/meetings/types';
 import { cn } from '@/lib/utils';
@@ -122,6 +122,23 @@ export function LiveCall({ meeting, agents, onBack, onChanged, onReload }: {
     }
   };
 
+  // A record of the call's page as the agent reads it, for when names or slides don't show up.
+  const record = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      const r = await api.post(`/meetings/${meeting.id}/page-record`);
+      const status = (r.data as { status?: string } | undefined)?.status;
+      setNotice(status === 'pending' ? tr('ui.meetingExtras.savingWhatTheAgentSees') : tr('ui.meetingExtras.savedWhatTheAgentSees'));
+      window.setTimeout(() => setNotice(''), 6000);
+      void onReload();
+    } catch (e) {
+      setError(errorMessage(e, tr('ui.meetingExtras.couldNotReachTheAgent')));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const where = PLATFORM[meeting.platform ?? ''] ?? 'the call';
   const badge = live
     ? (meeting.paused ? <Badge tone="warn" pulse={false}>{tr('ui.meetingExtras.offTheRecord')}</Badge>
@@ -172,6 +189,12 @@ export function LiveCall({ meeting, agents, onBack, onChanged, onReload }: {
           </div>
         </div>
       )}
+      <div className="flex flex-col gap-2 border-t border-line pt-3">
+        <Button type="button" size="sm" variant="outline" disabled={busy || meeting.paused} onClick={() => void record()} className="self-start">
+          <Camera size={14} aria-hidden /> {tr('ui.meetingExtras.saveWhatTheAgentSees')}
+        </Button>
+        <PageRecord meetingId={meeting.id} hasRecord={!!meeting.has_page_record} hasPicture={!!meeting.has_page_picture} />
+      </div>
     </div>
   );
 

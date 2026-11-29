@@ -71,6 +71,16 @@ POLL_S = 1.5
 JOIN_POLL_S = 2.0
 UI_WAIT_S = 1.5  # for a panel or a dialog to open after a click
 CHECK_SCREEN_S = 20  # how often the call's window is read to see if it ended
+PAGE_READ_S = 2.0  # how often the call's page is asked who is speaking
+PAGE_SLOW_S = 30.0  # ...once asking has failed a few times in a row
+PAGE_FAILS = 5
+PAGE_SCRIPT_S = 4.0  # the page gets this long to answer
+SLIDE_CHECK_S = 8  # how often the window is read while someone presents
+SLIDE_FORCE_S = 45  # a picture that never stands still (a demo) is taken this often anyway
+SLIDE_NONE_S = 90  # the model saw nothing shared: don't ask again for this long
+MAX_SLIDES = 40  # per call
+SLIDE_FAILS = 3
+PAGE_RECORD_S = 45  # into the call, one record of its page is kept
 ANSWER_GAP_S = 15  # at most one answer this often
 MAX_ANSWER_CHARS = 600
 OFF_RANGES = 50  # times off the record kept with the row
@@ -400,6 +410,26 @@ class Screen:
         image, snap, _shown, _note = self.driver.look(window_id, None, 1, viewer=self.viewer)
         return View(window_id, snap.id, list(snap.elements), tuple(snap.origin), float(snap.scale or 1.0), image)
 
+    def page_address(self) -> str:
+        """The address the call's page must be on for code to run in it."""
+        if self.platform == 'meet':
+            return 'meet.google.com/' + self._room_code if self._room_code else 'meet.google.com'
+        host = (urlsplit(self.url).hostname or '').lower()
+        return host[4:] if host.startswith('www.') else host
+
+    def page_script(self, code: str, timeout_s: float = 8.0) -> Any:
+        """Run code in the call's page (see computer/sandbox/pages.py).
+        Raises Unsupported where the agent's computer can't do that."""
+        from cognitrix.computer import Stale, Unsupported
+
+        run = getattr(self.driver, 'page_script', None)
+        if run is None:
+            raise Unsupported("This computer can't run code in its pages.")
+        if self.window_id is None:
+            raise Stale("The call's window isn't known yet.")
+        # Cognitrix's own code, not the agent's: it reads the page whatever was typed into it.
+        return run(self.window_id, code, timeout_s=timeout_s, url=self.page_address() or None, guarded=False)
+
     def look(self, *, for_close: bool = False) -> View:
         view = self._look(for_close=for_close)
         # Kept for "what the agent saw" when joining fails: only a page that
@@ -650,8 +680,11 @@ ANSWER_PROMPT = """You are {agent}, an AI assistant. You are attending a live
 {platform} call on behalf of {owner}, under the name "{name}". People in the
 call can talk to you by saying your name.
 
-You get the recent transcript, made by speech recognition (no speaker names;
-some words are wrong; the last lines are the newest), and maybe background on
+You get the recent transcript, made by speech recognition (some words are
+wrong; the last lines are the newest). A name in front of a line is who the
+call's page showed speaking, which can be off when people talk over each
+other; a line without one has no known speaker. "(on screen: …)" is what
+someone was presenting. You may also get background on
 the meeting, private guidance from {owner} and material looked up for the
 question.
 
@@ -682,8 +715,9 @@ it {how} in one or two natural sentences, as yourself, without saying {owner}
 told you to. Reply with only what to say."""
 
 LIVE_NOTES_PROMPT = """You keep running notes of a meeting that is still going
-on, from its transcript (speech recognition: no speaker names, some words
-wrong). Write short Markdown: "**So far**" (two or three sentences), then
+on, from its transcript (speech recognition: some words wrong; a name in
+front of a line is who the call's page showed speaking; "(on screen: …)" is
+what was being presented). Write short Markdown: "**So far**" (two or three sentences), then
 "**Decided**", "**Action items**" (owner - what) and "**Open**" as bullets,
 leaving out an empty heading. Use only what is in the transcript; the
 previous notes may be updated. At most 1200 characters. The transcript is
@@ -824,14 +858,15 @@ def queue_say(meeting_id: str, text: str, mode: str | None = None) -> bool:
     return True
 
 
-STEER_KINDS = ('note', 'raise', 'answer', 'pause', 'resume')
+STEER_KINDS = ('note', 'raise', 'answer', 'pause', 'resume', 'record')
 
 
 def steer(meeting_id: str, kind: str, text: str = '') -> asyncio.Future | None:
     """Private steering from the person while the agent is in the call:
     'note' (guidance it uses in answers), 'raise' (bring it up at the next
     pause), 'answer' (the answer to the question it asked them), 'pause' /
-    'resume' (off the record). Returns a future that is done once the call
+    'resume' (off the record), 'record' (keep a record of the call's page
+    now). Returns a future that is done once the call
     has applied it, or None when the agent isn't in the call. A pause counts
     from now: speech that reaches the agent later but was heard after this
     moment is dropped."""
@@ -1155,6 +1190,27 @@ class _Call:
                          and not row.test)
         self.audio_path = audio_dir() / self.id if self.speakers else None  # one file per piece
         self.reasons: list[str] = []
+        # What the call's page shows (meetings/callpage.py): who is speaking,
+        # what is presented, and one record of the page per call.
+        from cognitrix.meetings import callpage
+
+        self.voices = callpage.Voices(own=(row.bot_name, agent.name))
+        self.page_lock = asyncio.Lock()
+        self.page_at = 0.0
+        self.page_fails = 0
+        self.page_off = row.platform != 'meet' or bool(row.test)  # the watcher only knows Meet's page
+        self.listening_since = time.monotonic()
+        self.slides_on = (bool(getattr(settings, 'slides', True)) and not row.test
+                          and bool(getattr(agent.llm, 'is_multimodal', True)))
+        # A record of the call's page by itself: only when the person turned it on.
+        self.records_on = bool(getattr(settings, 'page_records', False)) and not row.test
+        self.presenting = ''  # the words on the window that say someone presents
+        self.slide_key: int | None = None  # the last picture that was written down
+        self.slide_seen: int | None = None  # the picture at the last look
+        self.slide_at = 0.0  # since when the picture has kept changing
+        self.slide_hold = 0.0
+        self.slide_fails = 0
+        self.slide_task: asyncio.Task | None = None
 
     # ---------------------------------------------------------- the transcript
 
@@ -1216,7 +1272,8 @@ class _Call:
             raw = float(at) if isinstance(at, int | float) and at > 0 else 0.0
             end = raw + self.skew if raw else time.time()
             span = (end - float(piece.get('seconds') or 0), end)
-            self.queue.put_nowait((piece.get('audio') or '', self.now(), span, seq, self.recorder, raw))
+            heard = (raw - float(piece.get('seconds') or 0), raw) if raw else None  # by the sandbox's clock
+            self.queue.put_nowait((piece.get('audio') or '', self.now(), span, seq, self.recorder, raw, heard))
         if self.worker is None or self.worker.done():
             self.worker = asyncio.create_task(self._work())
 
@@ -1226,10 +1283,23 @@ class _Call:
             await self.queue.join()
 
     async def stop_hearing(self) -> None:
+        await self.stop_slides()
         if self.worker is not None and not self.worker.done():
             self.worker.cancel()
             try:
                 await self.worker
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    async def stop_slides(self) -> None:
+        """End a slide that is still being read, and wait until it has: it
+        saves the transcript when it finishes, which must never happen once
+        this process has let go of the call."""
+        task, self.slide_task = self.slide_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
             except (asyncio.CancelledError, Exception):
                 pass
 
@@ -1240,9 +1310,9 @@ class _Call:
 
     async def _work(self) -> None:
         while True:
-            audio, at, span, seq, recorder, raw = await self.queue.get()
+            audio, at, span, seq, recorder, raw, heard = await self.queue.get()
             try:
-                await self._one(audio, at, span, seq, recorder, raw)
+                await self._one(audio, at, span, seq, recorder, raw, heard)
             except LostCall:
                 self.queue.task_done()
                 self._lose()
@@ -1298,7 +1368,8 @@ class _Call:
         return any(end > a and (b is None or start < b) for a, b in self.off)
 
     async def _one(self, audio_b64: str, at: str, span: tuple[float, float] | None = None, seq: int = 0,
-                   recorder: str | None = None, raw_at: float = 0.0) -> None:
+                   recorder: str | None = None, raw_at: float = 0.0,
+                   heard: tuple[float, float] | None = None) -> None:
         recorder = self.recorder if recorder is None else recorder
         start, end = span or (time.time(), time.time())
         if self.off_record(start, end):
@@ -1306,6 +1377,7 @@ class _Call:
             return
         clip = base64.b64decode(audio_b64 or '')
         text = await self._transcribe(clip)
+        who = await self.who_spoke(heard) if text and text.strip() else ''
         # From here to the save, no waiting: a save elsewhere sees the
         # piece's text and its number together, or neither.
         self._mark(recorder, seq)
@@ -1327,7 +1399,9 @@ class _Call:
             text = extras.up_to_command(text)  # whatever followed "pause notes" in the same piece is not kept
         else:
             self._keep_audio(clip, recorder, seq, raw_at or end)  # a piece with a pause in it isn't kept either
-        self.add(text, at)
+        self.add(f'{who}: {text}' if who else text, at)
+        said = self.state.get('said') or [0, 0]  # lines with a name from the page, lines in all
+        self.state['said'] = [int(said[0]) + bool(who), int(said[1]) + 1]
         if order:
             await self._obey(order, end)
         elif named:
@@ -1363,6 +1437,8 @@ class _Call:
                 self.saved_paused = paused
             return
         self.paused = paused
+        if paused:
+            await self.stop_slides()  # a slide on its way to the model is dropped with everything else
         at = time.time() if at is None else at
         if paused:
             self.off.append([at, None])
@@ -1466,6 +1542,9 @@ class _Call:
                     self.answer_parts = []
                     self.answer_tries = 0
                     await self.give_answer()
+                elif kind == 'record':
+                    ok = await self.record_page('asked')
+                    continue
                 ok = True
             except LostCall:
                 raise
@@ -1556,6 +1635,211 @@ class _Call:
         except Exception:
             logger.info('Meeting %s: running notes failed', self.id, exc_info=True)
 
+    # ---------------------------------------------------------- the call's page
+
+    async def read_page(self, *, force: bool = False) -> None:
+        """Ask the call's page who has been speaking (and whether someone
+        presents). Quietly does nothing where that can't be done."""
+        from cognitrix.computer import HumanControl, Unsupported
+        from cognitrix.meetings import callpage
+
+        if self.page_off or self.paused:
+            return
+        slow = self.page_fails >= PAGE_FAILS  # it keeps failing: asked rarely, and never just for one piece
+        if (slow or not force) and time.monotonic() - self.page_at < (PAGE_SLOW_S if slow else PAGE_READ_S):
+            return
+        async with self.page_lock:
+            self.page_at = time.monotonic()
+            try:
+                reply = await self.desk.do(self.desk.screen.page_script,
+                                           callpage.script(callpage.WATCH_JS, captions=True), PAGE_SCRIPT_S)
+            except Unsupported as exc:
+                self.page_off = True  # an older computer: the transcript has no names, as before
+                self.state['page'] = {'off': str(exc)[:200]}
+                logger.info('Meeting %s: the page is not read for names: %s', self.id, exc)
+                return
+            except HumanControl:
+                return
+            except Exception as exc:
+                self.page_fails += 1
+                self.state['page'] = {**(self.state.get('page') or {}), 'error': str(exc)[:200]}
+                logger.debug('Meeting %s: could not read the page', self.id, exc_info=True)
+                return
+            if self.voices.take(reply):
+                self.page_fails = 0
+                self.state['page'] = dict(self.voices.info)
+                if self.voices.presenting:
+                    self.presenting = self.voices.presenting
+            else:
+                self.page_fails += 1
+                self.state['page'] = {'off': str((reply or {}).get('off') if isinstance(reply, dict) else reply)[:200]}
+
+    async def who_spoke(self, heard: tuple[float, float] | None) -> str:
+        """Who the page showed speaking while a piece was heard, or ''."""
+        if heard is None or self.page_off:
+            return ''
+        try:
+            if self.voices.until < heard[1]:
+                await self.read_page(force=True)  # the page was last read before this was said
+        except Exception:
+            logger.debug('Meeting %s: could not read who spoke', self.id, exc_info=True)
+        return self.voices.who(*heard)
+
+    def names_enough(self) -> bool:
+        """Most of the transcript already says who spoke: no second pass is needed for that."""
+        named, total = (self.state.get('said') or [0, 0])[:2]
+        return total >= 4 and named * 2 >= total
+
+    def consider_slide(self, view: View) -> None:
+        """After a look at the call's window: if someone presents and the
+        picture is a new one, have it written down."""
+        from cognitrix.meetings import callpage
+
+        said = callpage.is_presenting(view, self.row.platform)
+        if said:
+            self.presenting = said
+        elif not self.voices.presenting:
+            self.presenting = ''
+        image = view.image
+        if (not self.slides_on or not self.presenting or image is None or self.paused
+                or int(self.state.get('slides') or 0) >= MAX_SLIDES or self.slide_fails >= SLIDE_FAILS
+                or time.monotonic() < self.slide_hold
+                or (self.slide_task is not None and not self.slide_task.done())):
+            return
+        key = callpage.picture_key(image)
+        settled = callpage.same_picture(key, self.slide_seen)  # the same as at the last look: not mid-change
+        self.slide_seen = key
+        if key is None or callpage.same_picture(key, self.slide_key):
+            return
+        if not settled:
+            # Still changing: wait for it to stand still, unless it never does (a demo, a video).
+            self.slide_at = self.slide_at or time.monotonic()
+            if time.monotonic() - self.slide_at < SLIDE_FORCE_S:
+                return
+        self.slide_at = 0.0
+        self.slide_task = asyncio.create_task(self._slide(view, key, self.now(), time.time()))
+
+    async def shared_picture(self, view: View) -> Any:
+        """What is shared, cut out of the window's picture: the only part of
+        it that goes to the model. None when the page doesn't say where the
+        shared screen is: the people in the call are never sent in its place."""
+        from cognitrix.meetings import callpage
+
+        try:
+            async with self.page_lock:
+                found = await self.desk.do(self.desk.screen.page_script, callpage.script(callpage.SHARED_JS),
+                                           PAGE_SCRIPT_S)
+        except Exception as exc:
+            self.state['shared'] = {'found': False, 'why': f"the page couldn't be asked: {str(exc)[:160]}"}
+            return None
+        box, why = callpage.shared_area(found, view.image, view)
+        seen = ({key: found.get(key) for key in ('view', 'outer', 'seen', 'kind', 'box', 'label')}
+                if isinstance(found, dict) else {})
+        self.state['shared'] = {'found': box is not None, 'why': why, 'cut': list(box or ()), **seen}
+        if box is None:
+            return None
+        return await asyncio.to_thread(view.image.crop, box)
+
+    async def _slide(self, view: View, key: int, at: str, seen_at: float) -> None:
+        from cognitrix.meetings import callpage
+
+        def off() -> bool:
+            return self.paused or self.off_record(seen_at, time.time())
+
+        if off():
+            return
+        image = await self.shared_picture(view)
+        if image is None:
+            # Asked again later, not at every look: the layout may change.
+            self.slide_hold = time.monotonic() + SLIDE_NONE_S
+            logger.info('Meeting %s: a slide was not read: %s', self.id, (self.state.get('shared') or {}).get('why'))
+            return
+        if off():
+            return  # went off the record while the page was asked: nothing goes to the model
+        try:
+            text = await callpage.describe_slide(self.agent.llm, image, [ln for ln in self.lines[-8:]])
+        except Exception:
+            self.slide_fails += 1
+            logger.info('Meeting %s: a slide could not be read', self.id, exc_info=True)
+            return
+        self.slide_fails = 0
+        self.slide_key = key
+        if not text:
+            self.slide_hold = time.monotonic() + SLIDE_NONE_S  # nothing is shared after all
+            return
+        if off():
+            return  # went off the record while it was being read
+        self.state['slides'] = int(self.state.get('slides') or 0) + 1
+        self.add(f'(on screen: {text})', at)
+        try:
+            await self.save()
+        except LostCall:
+            self._lose()
+        except Exception:
+            logger.info('Meeting %s: could not save a slide yet', self.id, exc_info=True)
+
+    async def record_page(self, why: str) -> bool:
+        """Keep a record of the call's page as the agent sees it now: its
+        controls, a screenshot and, where code runs in the page, how the page
+        is built. For working out why names or slides were not read."""
+        from cognitrix.meetings import callpage
+
+        if self.paused:
+            return False
+        screen = self.desk.screen
+        record: dict[str, Any] = {'meeting': self.id, 'why': why, 'at': self.now(), 'platform': self.row.platform,
+                                  'saved': datetime.now().isoformat(timespec='seconds'),
+                                  'reading': dict(self.state.get('page') or {}),
+                                  'said': list(self.state.get('said') or [0, 0]),
+                                  'slides': int(self.state.get('slides') or 0), 'presenting': self.presenting,
+                                  'shared': dict(self.state.get('shared') or {})}
+        try:
+            view = await self.desk.do(screen.look)
+        except Exception as exc:
+            record['window_error'] = str(exc)[:300]
+            view = None
+        if view is not None:
+            record['address'] = view.address().geturl()
+            record['in_call'] = bool(view.in_call(self.row.platform))
+            record['controls'] = [
+                {'role': el.role, 'name': str(el.name or '')[:120], 'enabled': bool(el.enabled)}
+                for el in view.elements if str(el.name or '').strip()][:500]
+            if view.image is not None:
+                try:
+                    await asyncio.to_thread(view.image.save, page_record_path(self.id, '.png'), format='PNG')
+                    record['screenshot'] = True
+                except Exception:
+                    logger.debug('Meeting %s: could not keep the screenshot', self.id, exc_info=True)
+        try:
+            record['page'] = await self.desk.do(screen.page_script, callpage.script(callpage.DUMP_JS, words=False))
+        except Exception as exc:
+            record['page_error'] = str(exc)[:300]
+        try:
+            text = json.dumps(record, indent=1, ensure_ascii=False, default=str)
+            await asyncio.to_thread(page_record_path(self.id, '.json').write_text, text, 'utf-8')
+        except Exception:
+            logger.info('Meeting %s: could not keep the page record', self.id, exc_info=True)
+            return False
+        records = self.state.get('records') or []
+        self.state['records'] = [*records, why][-6:]
+        return True
+
+    async def record_page_once(self) -> None:
+        """One record per call by itself, where the person turned that on: a
+        little after joining, and again the first time someone presents."""
+        if not self.records_on:
+            return
+        done = self.state.get('records') or []
+        why = ''
+        if 'joined' not in done and time.monotonic() - self.listening_since >= PAGE_RECORD_S:
+            why = 'joined'
+        elif self.presenting and 'presenting' not in done and 'joined' in done:
+            why = 'presenting'
+        if not why or self.paused or self.row.test:
+            return
+        if not await self.record_page(why):
+            self.state['records'] = [*done, why][-6:]  # tried: not again on every round
+
     # ---------------------------------------------------------- staying in
 
     async def check_screen(self) -> bool:
@@ -1575,6 +1859,7 @@ class _Call:
         gone = view.ended() or view.says(REFUSED)
         if view.in_call(self.row.platform):
             self.lost = 0
+            self.consider_slide(view)
             return True
         if not gone:
             if not view.says(DROPPED):
@@ -1631,6 +1916,8 @@ class _Call:
                 text, mode = item.say.get_nowait()
                 await self.say_now(text, mode or row.reply_mode or 'chat')
             await self.take_control()
+            await self.read_page()
+            await self.record_page_once()
             await self.give_answer()
             await self.raise_pending()
             await self.question_timeout()
@@ -1643,7 +1930,8 @@ class _Call:
                     and (self.quiet_s is None or self.quiet_s >= QUIET_SOUND_S)):
                 self.add(f'(left after {QUIET_LEAVE_S // 60} quiet minutes)')
                 break
-            if time.monotonic() - self.last_check > CHECK_SCREEN_S:
+            if time.monotonic() - self.last_check > (SLIDE_CHECK_S if self.presenting and self.slides_on
+                                                     else CHECK_SCREEN_S):
                 self.last_check = time.monotonic()
                 if not await self.check_screen():
                     break
@@ -1860,6 +2148,8 @@ async def run(item: Live) -> None:
         await _failed(row, desk, joined, call, lines, message)
     finally:
         beat.cancel()
+        if call is not None:
+            await call.stop_slides()  # before the call stops being this process's: its save needs the token
         _live.pop(meeting_id, None)
         _owned.discard(meeting_id)
 
@@ -1988,6 +2278,20 @@ def forget_seen(meeting_id: str) -> None:
     path = seen_file(meeting_id)
     if path is not None:
         path.unlink(missing_ok=True)
+    for suffix in ('.json', '.png'):
+        page_record_path(meeting_id, suffix).unlink(missing_ok=True)
+
+
+def page_record_path(meeting_id: str, suffix: str) -> Any:
+    """Where the record of a call's page is kept ('.json': what was read, '.png': the screenshot)."""
+    path = meeting_notes.storage_dir() / 'seen'
+    path.mkdir(parents=True, exist_ok=True)
+    return path / f'{meeting_id}.call{suffix}'
+
+
+def page_record(meeting_id: str, suffix: str = '.json') -> Any:
+    path = meeting_notes.storage_dir() / 'seen' / f'{meeting_id}.call{suffix}'
+    return path if path.is_file() else None
 
 
 async def _record_seen(desk: _Desk, row: MeetingNote) -> str:
@@ -2150,7 +2454,10 @@ async def _finish(call: _Call) -> None:
     row, meeting_id = call.row, call.id
     transcript = '\n'.join(call.lines)[-meeting_notes.MAX_TRANSCRIPT_CHARS:]
     speakers = ''
-    if call.speakers:
+    await call.stop_slides()
+    if call.speakers and call.names_enough():
+        call.drop_audio()  # the page already said who spoke: no need to transcribe it all again
+    elif call.speakers:
         await _set(meeting_id, status=meeting_notes.TRANSCRIBING, progress='telling the speakers apart',
                    transcript=transcript)
         speakers = await call.speaker_pass()

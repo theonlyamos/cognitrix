@@ -52,6 +52,9 @@ export interface Meeting extends MeetingSummary {
   /** What the agent could read on its screen when joining failed. */
   seen?: string;
   has_seen_image?: boolean;
+  /** A record of the call's page was kept while the agent was in it. */
+  has_page_record?: boolean;
+  has_page_picture?: boolean;
 }
 
 export interface LiveReadiness {

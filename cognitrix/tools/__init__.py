@@ -28,6 +28,7 @@ from cognitrix.tools.computer import (
     look_at_window,
     open_app,
     press_key_in_window,
+    run_page_script,
     scroll_window,
     set_text,
     show_screenshot,
@@ -144,5 +145,6 @@ __all__ = [
     'take_screenshot', 'text_input', 'key_press', 'hot_key',
     'mouse_click', 'mouse_double_click', 'mouse_right_click', 'mouse_scroll',
     'list_windows', 'open_app', 'look_at_window', 'show_screenshot', 'click_element', 'set_text',
-    'click_in_window', 'type_in_window', 'press_key_in_window', 'scroll_window', 'ask_to_take_over',
+    'click_in_window', 'type_in_window', 'press_key_in_window', 'scroll_window', 'run_page_script',
+    'ask_to_take_over',
 ]
