@@ -1280,10 +1280,23 @@ class _Call:
             await self.queue.join()
 
     async def stop_hearing(self) -> None:
+        await self.stop_slides()
         if self.worker is not None and not self.worker.done():
             self.worker.cancel()
             try:
                 await self.worker
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    async def stop_slides(self) -> None:
+        """End a slide that is still being read, and wait until it has: it
+        saves the transcript when it finishes, which must never happen once
+        this process has let go of the call."""
+        task, self.slide_task = self.slide_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
             except (asyncio.CancelledError, Exception):
                 pass
 
@@ -2093,6 +2106,8 @@ async def run(item: Live) -> None:
         await _failed(row, desk, joined, call, lines, message)
     finally:
         beat.cancel()
+        if call is not None:
+            await call.stop_slides()  # before the call stops being this process's: its save needs the token
         _live.pop(meeting_id, None)
         _owned.discard(meeting_id)
 
@@ -2397,8 +2412,7 @@ async def _finish(call: _Call) -> None:
     row, meeting_id = call.row, call.id
     transcript = '\n'.join(call.lines)[-meeting_notes.MAX_TRANSCRIPT_CHARS:]
     speakers = ''
-    if call.slide_task is not None and not call.slide_task.done():
-        call.slide_task.cancel()
+    await call.stop_slides()
     if call.speakers and call.names_enough():
         call.drop_audio()  # the page already said who spoke: no need to transcribe it all again
     elif call.speakers:

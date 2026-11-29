@@ -2034,6 +2034,38 @@ async def test_slides_that_are_presented_are_written_into_the_transcript(call):
     assert '(on screen: Q4 targets.' in row.transcript
 
 
+async def test_a_slide_still_being_read_never_saves_after_the_call_is_let_go(call):
+    # Another process took the call over while a slide was with the model: the
+    # late save would have written this process's old transcript over the new
+    # owner's, without the owner check.
+    reading, let_go = asyncio.Event(), asyncio.Event()
+
+    class SlowLLM(SlideLLM):
+        async def __call__(self, prompt, stream=False):
+            reading.set()
+            await let_go.wait()
+            return await super().__call__(prompt, stream)
+
+    c = await _in_call(call, llm=SlowLLM('Q4 targets.'))
+    saved = []
+
+    async def save(**more):
+        saved.append(more)
+
+    c.save = save
+    picture = _picture(24)
+    for _ in range(2):
+        c.consider_slide(_view(call, picture, 'Kofi Mensah is presenting'))
+    task = c.slide_task
+    await reading.wait()
+    await c.stop_hearing()  # every way out of the call goes through this
+    assert task.cancelled() and c.slide_task is None
+    let_go.set()
+    await asyncio.sleep(0)
+    assert not saved and not any('on screen' in line for line in c.lines)
+    await c.stop_slides()  # nothing left: fine to ask again
+
+
 async def test_slides_respect_the_switch_the_pause_and_the_limit(call, monkeypatch):
     llm = SlideLLM('A slide.', 'Another.')
     c = await _in_call(call, llm=llm)

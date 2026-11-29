@@ -154,9 +154,9 @@ class Worker:
     def page_script(self, window_id: int, code: str, timeout_s: float = 10.0, url: str | None = None) -> dict:
         from cognitrix.computer.sandbox import pages
 
-        held = self.driver.held_by
-        if held:
-            raise HumanControl(f'{held} has taken over this computer. Wait until they hand it back.')
+        # Code in a page can click and submit like any other action: the same
+        # guards apply (the person has the computer, or pressed Stop on this agent).
+        self.driver._check_stopped()
         info = self.driver.backend.window(int(window_id))
         if info is None:
             raise Stale('That window is gone. List the windows again.')

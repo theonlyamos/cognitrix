@@ -245,6 +245,23 @@ def test_the_driver_runs_code_in_a_chromium_windows_page(monkeypatch):
     assert len(asked) == 1
 
 
+def test_an_agent_the_person_stopped_runs_no_code_in_pages(monkeypatch):
+    from cognitrix.computer import Actor, Blocked, current_actor
+
+    remote, worker, asked = _remote(monkeypatch)
+    token = current_actor.set(Actor(agent_id='a1', agent='Ada'))
+    try:
+        assert remote.page_script(7, 'return 1')
+        worker.stop_agent('a1')  # Stop on the agent cursor
+        with pytest.raises(Blocked, match='pressed Stop'):
+            remote.page_script(7, 'document.querySelector("form").submit()')
+        current_actor.set(Actor(agent_id='a2', agent='Kojo'))  # another agent carries on
+        assert remote.page_script(7, 'return 1')
+    finally:
+        current_actor.reset(token)
+    assert len(asked) == 2
+
+
 def test_page_errors_reach_the_agent_as_what_they_mean(monkeypatch):
     from cognitrix.computer import DriverError, Stale, Unsupported
 
