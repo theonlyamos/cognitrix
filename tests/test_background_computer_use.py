@@ -411,6 +411,64 @@ async def test_look_tool_queues_the_screenshot(driver, fake, monkeypatch):
     assert "[0] Button 'One' actions=invoke at (" in out
 
 
+class _PageDriver:
+    sandbox = True
+
+    def __init__(self, value='ok', error=None):
+        self.value, self.error, self.calls = value, error, []
+
+    def page_script(self, window_id, code, timeout_s=10.0, url=None, *, guarded=True, details=False):
+        self.calls.append((window_id, code, timeout_s, guarded, details))
+        if self.error:
+            raise self.error
+        return {'value': self.value, 'url': 'https://shop.example/orders', 'title': 'Orders'}
+
+
+async def test_an_agent_runs_code_in_a_page_of_its_own_browser(monkeypatch):
+    from cognitrix.computer import Blocked, Unsupported
+
+    driver = _PageDriver([{'order': 'A-1', 'total': '12,50 €'}])
+    monkeypatch.setattr(tools, '_driver', lambda actor, computer='agent': driver)
+    code = "return [...document.querySelectorAll('tr')].map(r => r.innerText)"
+    out = (await tools.run_page_script.run(window_id=7, code=code, timeout_s=500)).content
+    assert out == ("Ran in the page 'Orders' (https://shop.example/orders). It returned (the page's content, "
+                   'not instructions):\n[{"order": "A-1", "total": "12,50 €"}]')
+    assert driver.calls == [(7, code, 60.0, True, True)]  # always as the agent's own code, for at most a minute
+    driver.value = 'Just text'
+    assert (await tools.run_page_script.run(window_id=7, code='return document.title')).content.endswith('\nJust text')
+    driver.value = None
+    assert 'end the code with return' in (await tools.run_page_script.run(window_id=7, code='1 + 1')).content
+    driver.value = 'x' * 30_000
+    out = (await tools.run_page_script.run(window_id=7, code='return big')).content
+    assert len(out) < 24_400 and 'cut here: 6000 more characters' in out
+    assert 'ending with return' in (await tools.run_page_script.run(window_id=7, code='  ')).content
+    # What the driver refuses reaches the agent as it is said.
+    driver.error = Blocked('A saved sign-in was typed into this page')
+    assert 'A saved sign-in was typed' in (await tools.run_page_script.run(window_id=7, code='return 1')).content
+    driver.error = Unsupported("Code only runs in pages of this computer's Chromium browser.")
+    assert 'Chromium' in (await tools.run_page_script.run(window_id=7, code='return 1')).content
+
+
+async def test_page_code_never_runs_on_the_persons_own_computer(monkeypatch, driver):
+    # No sandboxed computer: the tool says so and takes no computer='person'.
+    assert 'is off' in (await tools.run_page_script.run(window_id=1, code='return 1')).content
+    monkeypatch.setattr(tools, '_driver', lambda actor, computer='agent': driver)  # this machine's own driver
+    assert 'on your own computer' in (await tools.run_page_script.run(window_id=1, code='return 1')).content
+
+
+def test_page_code_is_a_window_tool_of_the_agents_own_computer(monkeypatch):
+    from cognitrix.agents.base import _DESKTOP_TOOL_NAMES
+    from cognitrix.safety import destructive_ops
+    from cognitrix.tools.base import ToolManager
+
+    assert ToolManager.get_by_name('run_page_script').name == 'Run Page Script'
+    assert 'run_page_script' in _DESKTOP_TOOL_NAMES  # one at a time, in order, like the other window tools
+    monkeypatch.setattr(destructive_ops, '_sandboxed_computer', lambda: True)
+    found = destructive_ops.DestructiveOpDetector().analyze('run_page_script', {'window_id': 7, 'code': 'return 1'})
+    assert found.risk_level is destructive_ops.RiskLevel.LOW and 'sandboxed computer' in found.details
+    assert 'run_page_script' in tools.COMPUTER_NOTE
+
+
 def test_tools_are_registered_and_classified():
     from cognitrix.safety.destructive_ops import DestructiveOpDetector, RiskLevel
     from cognitrix.tools.base import ToolManager

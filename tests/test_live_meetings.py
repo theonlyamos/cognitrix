@@ -1890,7 +1890,7 @@ def _page(call, spans=(), **more):
     """The call's page answers code like a watcher would: who spoke when, by the sandbox's clock."""
     asked = []
 
-    def page_script(window_id, code, timeout_s=10.0, url=None):
+    def page_script(window_id, code, timeout_s=10.0, url=None, guarded=True):
         asked.append((window_id, url, code))
         return {'v': 3, 'now': more.get('now', time.time()) * 1000, 'people': ['Kofi Mensah', 'Ama Owusu', 'Ada'],
                 'spans': [[source, name, a * 1000, b * 1000] for source, name, a, b in spans],
@@ -1937,7 +1937,7 @@ async def test_a_computer_that_cannot_run_page_code_gives_a_transcript_without_n
     c = await _found(await _in_call(call))
     tries = []
 
-    def page_script(window_id, code, timeout_s=10.0, url=None):
+    def page_script(window_id, code, timeout_s=10.0, url=None, guarded=True):
         tries.append(1)
         raise Unsupported("The agent's computer is too old for this.")
 
@@ -2111,7 +2111,7 @@ async def test_a_record_of_the_call_page_is_kept_once_and_when_asked(call, monke
         return _picture(24), *looked(window_id, query, limit, viewer)[1:]
 
     call.driver.look = look
-    call.driver.page_script = lambda window_id, code, timeout_s=10.0, url=None: dump
+    call.driver.page_script = lambda window_id, code, timeout_s=10.0, url=None, guarded=True: dump
     monkeypatch.setattr(call.live, 'PAGE_RECORD_S', 0)
     assert call.live.page_record(c.id) is None
     await c.record_page_once()

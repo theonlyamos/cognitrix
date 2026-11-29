@@ -427,7 +427,8 @@ class Screen:
             raise Unsupported("This computer can't run code in its pages.")
         if self.window_id is None:
             raise Stale("The call's window isn't known yet.")
-        return run(self.window_id, code, timeout_s=timeout_s, url=self.page_address() or None)
+        # Cognitrix's own code, not the agent's: it reads the page whatever was typed into it.
+        return run(self.window_id, code, timeout_s=timeout_s, url=self.page_address() or None, guarded=False)
 
     def look(self, *, for_close: bool = False) -> View:
         view = self._look(for_close=for_close)

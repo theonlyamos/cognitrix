@@ -189,6 +189,41 @@ async def test_types_the_saved_value_into_the_field(monkeypatch, tools):
                                                ('entry', 'email', 'https://github.com/login')}
 
 
+async def test_no_sign_in_goes_into_a_page_the_agent_ran_code_in(monkeypatch, tools):
+    from cognitrix.computer import Blocked, Unsupported
+
+    driver = _use(monkeypatch, tools, _Driver())
+    sealed, answer = [], [None]
+
+    def page_seal(window_id, url=None):
+        sealed.append((window_id, url))
+        if answer[0]:
+            raise answer[0]
+        return True
+
+    driver.page_seal = page_seal
+    # The page is closed to the agent's own code first, by the site of the tab's page.
+    await tools.type_in_window.run(window_id=7, text='{{secret:GITHUB.password}}', x=200, y=160)
+    assert sealed == [(7, 'github.com')] and driver.typed == ['hunter2-pass']
+    # Code already ran there (it could be waiting for the password): nothing is typed or remembered as filled.
+    driver.typed.clear()
+    tools._filled_fields(driver).clear()
+    driver._seen[(None, 7)] = driver._snapshots[7].id
+    answer[0] = Blocked('You ran code in this page, so a saved sign-in is not typed into it.')
+    out = (await tools.type_in_window.run(window_id=7, text='{{secret:GITHUB.password}}', x=200, y=160)).content
+    assert 'You ran code in this page' in out and 'hunter2' not in out
+    assert driver.typed == [] and not tools._filled_fields(driver)
+    # A computer from before pages ran code: nothing could have run in it.
+    answer[0] = Unsupported('too old')
+    driver._seen[(None, 7)] = driver._snapshots[7].id
+    await tools.set_text.run(window_id=7, text='{{secret:GITHUB.username}}', element=1)
+    assert driver.set == [(1, 'amos@example.com')]
+    # Plain text is no sign-in: the page stays open to code.
+    sealed.clear()
+    await tools.set_text.run(window_id=7, text='hello', element=1)
+    assert sealed == []
+
+
 async def test_wrong_site_types_nothing(monkeypatch, tools):
     driver = _use(monkeypatch, tools, _Driver(address='https://phish.example/login'))
     out = (await tools.type_in_window.run(window_id=7, text='{{secret:GITHUB.password}}', x=200, y=160)).content
