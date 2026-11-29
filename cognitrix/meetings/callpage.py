@@ -306,38 +306,72 @@ MAX_SLIDE_CHARS = 700
 SAME_BITS = 10  # of 256: pictures that differ in fewer places are the same slide
 
 
-# Where the shared screen is on the call's page: the biggest picture that is
-# playing (a video, or a canvas where the site draws its video itself). People's
-# tiles are smaller than what is presented in every layout that shows both.
+# Where the shared screen is on the call's page: a playing picture (a video,
+# or a canvas where the site draws its video itself) that its own tile marks
+# as shared ("Kofi Mensah (Presentation)", "Shared content"). Size says
+# nothing: a person's camera can be the biggest picture on the page, and a
+# banner elsewhere on the page ("Kofi is presenting") is about no tile in
+# particular. A picture nothing marks is never taken for a shared screen.
 SHARED_JS = r"""
 const view = [window.innerWidth, window.innerHeight];
 const outer = [window.outerWidth, window.outerHeight];
-let best = null, seen = 0;
-for (const el of document.querySelectorAll('video, canvas')) {
+const SHARED = /\bpresentation\b|\bpresenting\b|\bscreen ?shar(e|ing)\b|\bshared (screen|content|window|tab)\b|\b(is|are) sharing\b/i;
+const clean = (t) => (t || '').replace(/\s+/g, ' ').trim();
+const playing = (el) => {
   const live = el.tagName === 'VIDEO' ? el.videoWidth > 0 && el.readyState >= 2 : el.width > 0 && el.height > 0;
-  if (!live) continue;
+  if (!live) return false;
   const style = getComputedStyle(el);
-  if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) < 0.1) continue;
+  return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) >= 0.1;
+};
+const pictures = [...document.querySelectorAll('video, canvas')].filter(playing);
+// What a picture's own tile says about it: the picture and what is around
+// it, up to the first thing that holds another picture or is much bigger.
+const marked = (el) => {
+  const r = el.getBoundingClientRect();
+  for (let node = el, up = 0; node && node !== document.body && up < 8; node = node.parentElement, up++) {
+    if (node !== el) {
+      const b = node.getBoundingClientRect();
+      if (b.width * b.height > 1.6 * r.width * r.height) break;
+      if (pictures.some((other) => other !== el && node.contains(other))) break;
+    }
+    const said = [node.getAttribute('aria-label'), node.getAttribute('title')];
+    if (node !== el) {
+      for (const part of [...node.querySelectorAll('[aria-label], [title]')].slice(0, 20)) {
+        said.push(part.getAttribute('aria-label'), part.getAttribute('title'));
+      }
+      const text = clean(node.innerText);
+      if (text.length <= 200) said.push(text);
+    }
+    const found = said.map(clean).find((words) => words && SHARED.test(words));
+    if (found) return found.slice(0, 80);
+  }
+  return '';
+};
+let best = null, seen = 0;
+for (const el of pictures) {
   const r = el.getBoundingClientRect();
   const x = Math.max(0, r.left), y = Math.max(0, r.top);
   const w = Math.min(view[0], r.right) - x, h = Math.min(view[1], r.bottom) - y;
   if (w < 160 || h < 90) continue;
   seen += 1;
-  if (!best || w * h > best.box[2] * best.box[3]) best = {kind: el.tagName.toLowerCase(), box: [x, y, w, h]};
+  const label = marked(el);
+  if (label && (!best || w * h > best.box[2] * best.box[3])) best = {kind: el.tagName.toLowerCase(), box: [x, y, w, h], label};
 }
-return {view, outer, seen, kind: best ? best.kind : '', box: best ? best.box : null};
+return {view, outer, seen, kind: best ? best.kind : '', box: best ? best.box : null, label: best ? best.label : ''};
 """
 
-MIN_SHARED_PART = 0.2
-"""The shared screen fills at least this much of the page (people's tiles in a full grid don't)."""
-MIN_SHARED_PIXELS = (240, 135)
+MIN_SHARED_PIXELS = (320, 180)
+"""Smaller than this in the window's picture, what is shared can't be read."""
 
 
 def shared_area(found: Any, image: Any, view: Any) -> tuple[tuple[int, int, int, int] | None, str]:
-    """Where what ``SHARED_JS`` found is in the window's screenshot: the box
-    to cut out (left, top, right, bottom), or None and why not."""
-    if not isinstance(found, dict) or not found.get('box'):
-        return None, 'no shared picture was found on the page'
+    """Where the shared screen ``SHARED_JS`` found is in the window's
+    screenshot: the box to cut out (left, top, right, bottom), or None and
+    why not. Only a picture its own tile marks as shared counts."""
+    if not isinstance(found, dict) or not found.get('box') or not found.get('label'):
+        seen = found.get('seen') if isinstance(found, dict) else 0
+        return None, ('no picture playing on the page is marked as a shared screen' if seen
+                      else 'no picture is playing on the page')
     try:
         x, y, w, h = (float(v) for v in found['box'])
         inner_w, inner_h = (float(v) for v in found['view'])
@@ -347,8 +381,6 @@ def shared_area(found: Any, image: Any, view: Any) -> tuple[tuple[int, int, int,
         return None, 'the page gave no usable position'
     if min(w, h, inner_w, inner_h) <= 0:
         return None, 'the page gave no usable position'
-    if w * h < MIN_SHARED_PART * inner_w * inner_h:
-        return None, 'the biggest picture on the page is too small to be a shared screen'
     # The page inside the window: from the browser's own report of it (the
     # web page among the window's controls), else from the window's borders.
     page = None

@@ -427,7 +427,8 @@ class Screen:
             raise Unsupported("This computer can't run code in its pages.")
         if self.window_id is None:
             raise Stale("The call's window isn't known yet.")
-        return run(self.window_id, code, timeout_s=timeout_s, url=self.page_address() or None)
+        # Cognitrix's own code, not the agent's: it reads the page whatever was typed into it.
+        return run(self.window_id, code, timeout_s=timeout_s, url=self.page_address() or None, guarded=False)
 
     def look(self, *, for_close: bool = False) -> View:
         view = self._look(for_close=for_close)
@@ -1436,6 +1437,8 @@ class _Call:
                 self.saved_paused = paused
             return
         self.paused = paused
+        if paused:
+            await self.stop_slides()  # a slide on its way to the model is dropped with everything else
         at = time.time() if at is None else at
         if paused:
             self.off.append([at, None])
@@ -1730,7 +1733,8 @@ class _Call:
             self.state['shared'] = {'found': False, 'why': f"the page couldn't be asked: {str(exc)[:160]}"}
             return None
         box, why = callpage.shared_area(found, view.image, view)
-        seen = {key: found.get(key) for key in ('view', 'outer', 'seen', 'kind', 'box')} if isinstance(found, dict) else {}
+        seen = ({key: found.get(key) for key in ('view', 'outer', 'seen', 'kind', 'box', 'label')}
+                if isinstance(found, dict) else {})
         self.state['shared'] = {'found': box is not None, 'why': why, 'cut': list(box or ()), **seen}
         if box is None:
             return None
@@ -1739,12 +1743,19 @@ class _Call:
     async def _slide(self, view: View, key: int, at: str, seen_at: float) -> None:
         from cognitrix.meetings import callpage
 
+        def off() -> bool:
+            return self.paused or self.off_record(seen_at, time.time())
+
+        if off():
+            return
         image = await self.shared_picture(view)
         if image is None:
             # Asked again later, not at every look: the layout may change.
             self.slide_hold = time.monotonic() + SLIDE_NONE_S
             logger.info('Meeting %s: a slide was not read: %s', self.id, (self.state.get('shared') or {}).get('why'))
             return
+        if off():
+            return  # went off the record while the page was asked: nothing goes to the model
         try:
             text = await callpage.describe_slide(self.agent.llm, image, [ln for ln in self.lines[-8:]])
         except Exception:
@@ -1756,7 +1767,7 @@ class _Call:
         if not text:
             self.slide_hold = time.monotonic() + SLIDE_NONE_S  # nothing is shared after all
             return
-        if self.paused or self.off_record(seen_at, time.time()):
+        if off():
             return  # went off the record while it was being read
         self.state['slides'] = int(self.state.get('slides') or 0) + 1
         self.add(f'(on screen: {text})', at)

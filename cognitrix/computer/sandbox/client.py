@@ -754,16 +754,26 @@ class RemoteDriver:
         return out.get('result')
 
     def page_script(self, window_id: int, code: str, timeout_s: float = 10.0, url: str | None = None, *,
-                    details: bool = False) -> Any:
+                    guarded: bool = True, details: bool = False) -> Any:
         """Run ``code`` (the body of an async function) in the page a Chromium
         window of this desktop shows, and return what it returned (plain
         data; with ``details`` a dict that also has the page's ``url`` and
-        ``title``). ``url``: an address the page must be on. Raises
+        ``title``). ``url``: an address the page must be on. ``guarded``: an
+        agent's own code, refused (Blocked) in a page a saved sign-in was
+        typed into; only Cognitrix's own code passes False. Raises
         Unsupported on a computer that can't do this, Stale when the page is
         gone."""
         out = self._call('page_script', window_id=int(window_id), code=str(code), timeout_s=float(timeout_s),
-                         url=url) or {}
+                         url=url, guarded=bool(guarded)) or {}
         return out if details else out.get('value')
+
+    def page_seal(self, window_id: int, url: str | None = None) -> bool:
+        """Before a saved sign-in is typed into a browser window's page: the
+        agent's own code stays out of that page from now on. Raises Blocked
+        when it already ran code there (nothing must be typed), Unsupported
+        on a computer from before pages ran code."""
+        out = self._call('page_seal', window_id=int(window_id), url=url) or {}
+        return bool(out.get('sealed'))
 
     def list_windows(self, query: str | None = None) -> list[WindowInfo]:
         return [window_from_dict(w) for w in self._call('list_windows', query=query) or []]

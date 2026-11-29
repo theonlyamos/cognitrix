@@ -115,7 +115,7 @@ def hosted(tmp_path, monkeypatch):
     with _Site() as site:
         address = f'{HOST}:{site.port}/abc-defg-hij'
         command = [sys.executable, '-m', 'cognitrix.computer.sandbox.pages', 'host', '--', browser,
-                   '--headless=new', '--no-sandbox', '--no-proxy-server', '--disable-gpu',
+                   '--headless=new', '--no-sandbox', '--no-proxy-server', '--disable-gpu', '--window-size=1280,800',
                    f'--host-resolver-rules=MAP {HOST} 127.0.0.1',
                    f'--user-data-dir={tmp_path / "profile"}', f'http://{address}']
         env = dict(os.environ, PYTHONPATH=str(Path(__file__).parent.parent))
@@ -201,27 +201,73 @@ def test_the_watcher_reads_who_speaks_from_tiles_and_captions(hosted):
     assert 'Turn off captions' in record['buttons'] and record['watcher']['counts']['captions'] >= 1
 
 
-def test_in_a_real_browser_the_shared_screen_is_found_on_the_page(hosted):
+def test_in_a_real_browser_a_reload_is_a_new_page_for_code_and_sign_ins(hosted):
+    title = 'Meet - abc-defg-hij - Chromium'
+    assert pages.run('window.mine = 1; return document.title', title=title, guarded=True, details=True) == {
+        'value': 'Meet - abc-defg-hij', 'url': f'http://{hosted.address}', 'title': 'Meet - abc-defg-hij'}
+    with pytest.raises(pages.PagesError) as refused:
+        pages.seal(title=title, url=hosted.address)
+    assert refused.value.kind == 'scripted'
+
+    def reload():
+        pages.run('location.reload()', url=hosted.address)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            try:
+                if pages.run('return [document.readyState, window.mine || 0]', url=hosted.address) == ['complete', 0]:
+                    return
+            except pages.PagesError:
+                pass
+            time.sleep(0.2)
+        raise AssertionError('the page did not load again')
+
+    reload()
+    pages.seal(title=title, url=hosted.address)  # a page the agent ran no code in: the sign-in may go in
+    with pytest.raises(pages.PagesError) as refused:
+        pages.run('return 1', title=title, guarded=True)
+    assert refused.value.kind == 'sealed'
+    assert pages.run('return 1', title=title) == 1  # Cognitrix's own code still reads it
+    pages.run('history.pushState({}, "", "#step-two"); window.mine = 0', url=hosted.address)
+    with pytest.raises(pages.PagesError):  # the same loaded page under another address
+        pages.run('return 1', url=hosted.address, guarded=True)
+    reload()
+    assert pages.run('return 1', title=title, guarded=True) == 1
+
+
+def test_in_a_real_browser_only_a_picture_its_tile_marks_as_shared_is_taken(hosted):
     find = callpage.script(callpage.SHARED_JS)
-    nothing = pages.run(find, url=hosted.address)
-    assert nothing['box'] is None and nothing['seen'] == 0  # the tile's video isn't playing: nobody shares
-    assert pages.run('return await window.share()', url=hosted.address) is True
-    deadline = time.monotonic() + 15
-    while True:
-        found = pages.run(find, url=hosted.address)
-        if found['seen'] == 2 or time.monotonic() > deadline:
-            break
-        time.sleep(0.2)
-    # The bigger of the two playing pictures, where it is in the page.
-    assert found['seen'] == 2 and found['kind'] == 'video' and found['box'] == [8, 8, 480, 270]
-    assert found['view'][0] >= 640 and found['outer'][0] >= found['view'][0]
+
+    def found(seen):
+        deadline = time.monotonic() + 15
+        while True:
+            reply = pages.run(find, url=hosted.address)
+            if reply['seen'] == seen or time.monotonic() > deadline:
+                return reply
+            time.sleep(0.2)
+
+    nothing = found(0)
+    assert nothing['box'] is None and nothing['seen'] == 0  # the tile's video isn't playing
+    # A person's camera, the biggest picture on the page, while the page says someone presents:
+    # a camera is never taken for the shared screen.
+    assert pages.run('return await window.camera([8, 8, 760, 428])', url=hosted.address) is True
+    pages.run('document.getElementById("banner").textContent = "Kofi Mensah is presenting"', url=hosted.address)
+    camera = found(1)
+    assert camera['seen'] == 1 and camera['box'] is None and camera['label'] == ''
+    assert callpage.shared_area(camera, None, None) == (
+        None, 'no picture playing on the page is marked as a shared screen')
+    # The shared screen has its own tile that says so, smaller than the camera here.
+    assert pages.run('return await window.share([780, 8, 480, 270])', url=hosted.address) is True
+    shared = found(2)
+    assert shared['seen'] == 2 and shared['kind'] == 'video' and shared['box'] == [780, 8, 480, 270]
+    assert shared['label'] == 'Kofi Mensah (Presentation)'
+    assert shared['view'][0] == 1280 and shared['outer'][0] >= shared['view'][0]
     # Cut out of a picture of the window, with nothing around it.
     from PIL import Image
 
-    window = Image.new('RGB', (found['outer'][0], found['outer'][1]), (10, 10, 10))
-    box, why = callpage.shared_area(found, window, SimpleNamespace(elements=[], origin=(0, 0), scale=1.0))
-    top = found['outer'][1] - found['view'][1]
-    assert why == '' and box == (8, top + 8, 488, top + 278)
+    window = Image.new('RGB', (shared['outer'][0], shared['outer'][1]), (10, 10, 10))
+    box, why = callpage.shared_area(shared, window, SimpleNamespace(elements=[], origin=(0, 0), scale=1.0))
+    top = shared['outer'][1] - shared['view'][1]
+    assert why == '' and box == (780, top + 8, 1260, top + 278)
 
 
 # ------------------------------------------------------------------ the desktop's driver
@@ -237,9 +283,9 @@ def _remote(monkeypatch, run=None):
     worker = Worker(Driver(backend, sandbox=True))
     asked = []
 
-    def default(code, *, title='', url='', timeout_s=10.0, desktop=None, details=False):
+    def default(code, *, title='', url='', timeout_s=10.0, desktop=None, guarded=False, details=False):
         asked.append((code, title, url))
-        return {'value': {'title': title}, 'url': 'https://' + (url or 'x.example'), 'title': title}
+        return {'value': {'title': title}, 'url': 'https://' + (url or 'x.example'), 'title': title, 'guarded': guarded}
 
     monkeypatch.setattr(pages, 'run', run or default)
 
@@ -286,7 +332,7 @@ def test_an_agent_the_person_stopped_runs_no_code_in_pages(monkeypatch):
 
 
 def test_page_errors_reach_the_agent_as_what_they_mean(monkeypatch):
-    from cognitrix.computer import DriverError, Stale, Unsupported
+    from cognitrix.computer import Blocked, DriverError, Stale, Unsupported
 
     kind = ['unavailable']
 
@@ -302,13 +348,123 @@ def test_page_errors_reach_the_agent_as_what_they_mean(monkeypatch):
     kind[0] = 'script'
     with pytest.raises(DriverError, match='boom'):
         remote.page_script(7, 'throw new Error("boom")')
+    kind[0] = 'sealed'  # a saved sign-in was typed into the page
+    with pytest.raises(Blocked, match='boom'):
+        remote.page_script(7, 'return 1')
 
 
-def test_the_pages_address_and_title_come_back_when_asked_for(monkeypatch):
+def test_an_agents_code_is_guarded_unless_cognitrix_itself_asks(monkeypatch):
     remote, _worker, _ = _remote(monkeypatch)
     assert remote.page_script(7, 'return 1', details=True) == {
         'value': {'title': 'Meet - abc-defg-hij - Chromium'}, 'url': 'https://x.example',
         'title': 'Meet - abc-defg-hij - Chromium'}
+    seen = []
+    monkeypatch.setattr(pages, 'run', lambda code, **kw: seen.append(kw['guarded']) or {'value': 1})
+    remote.page_script(7, 'return 1')
+    remote.page_script(7, 'return 1', guarded=False)  # reading a call's page
+    assert seen == [True, False]
+
+
+def test_a_page_is_closed_to_the_agents_code_before_a_saved_sign_in_is_typed(monkeypatch):
+    from cognitrix.computer import Blocked, DriverError, Stale
+
+    remote, _worker, _ = _remote(monkeypatch)
+    asked, kind = [], [None]
+
+    def seal(*, title='', url='', desktop=None):
+        asked.append((title, url))
+        if kind[0]:
+            raise pages.PagesError(kind[0], 'You ran code in this page')
+
+    monkeypatch.setattr(pages, 'seal', seal)
+    assert remote.page_seal(7, url='github.com') is True
+    assert asked == [('Meet - abc-defg-hij - Chromium', 'github.com')]
+    assert remote.page_seal(2) is False and len(asked) == 1  # not Chromium: no code runs in its pages
+    kind[0] = 'unavailable'  # this browser was started without page scripts: the same
+    assert remote.page_seal(7) is False
+    kind[0] = 'scripted'
+    with pytest.raises(Blocked, match='You ran code'):
+        remote.page_seal(7)
+    kind[0] = 'browser'  # the browser couldn't say: nothing is typed
+    with pytest.raises(DriverError, match="Couldn't check the page"):
+        remote.page_seal(7)
+    with pytest.raises(Stale):
+        remote.page_seal(99)
+
+
+class _Tabs:
+    """The browser's DevTools pipe, for a few tabs that can load new pages."""
+
+    def __init__(self, **tabs):
+        self.tabs = {name: {'title': title, 'url': url, 'loaded': 1} for name, (title, url) in tabs.items()}
+        self.ran = []
+        self.on_event = None
+
+    def call(self, method, params=None, session=None, timeout=10.0):
+        tab = (session or '')[2:]
+        if method == 'Target.getTargets':
+            return {'targetInfos': [{'type': 'page', 'targetId': name, 'title': t['title'], 'url': t['url']}
+                                    for name, t in self.tabs.items()]}
+        if method == 'Target.attachToTarget':
+            return {'sessionId': 's-' + params['targetId']}
+        if method == 'Page.getFrameTree':
+            return {'frameTree': {'frame': {'id': tab, 'loaderId': f"{tab}-{self.tabs[tab]['loaded']}"}}}
+        if method == 'Runtime.evaluate':
+            if params['expression'] == 'document.visibilityState':
+                return {'result': {'value': 'visible'}}
+            if params['expression'] == 'document.title':
+                return {'result': {'value': self.tabs[tab]['title']}}
+            self.ran.append(tab)
+            return {'result': {'value': 'ok'}}
+        raise AssertionError(method)
+
+
+def test_an_agents_code_and_a_saved_sign_in_never_share_a_loaded_page():
+    tabs = _Tabs(shop=('Shop', 'https://shop.example/cart'), login=('Sign in', 'https://github.com/login'))
+    browser = pages.Browser(tabs)
+
+    # Code ran in the sign-in page: it could be waiting for the password, so none is typed there...
+    assert browser.run('return 1', title='Sign in - Chromium', guarded=True)['value'] == 'ok'
+    with pytest.raises(pages.PagesError) as refused:
+        browser.seal('Sign in - Chromium', 'github.com')
+    assert refused.value.kind == 'scripted' and 'press F5' in str(refused.value)
+    # ...until the page is loaded again. A change within the page is still the same page.
+    tabs.tabs['login']['url'] = 'https://github.com/login#again'
+    with pytest.raises(pages.PagesError):
+        browser.seal('Sign in - Chromium', 'github.com')
+    tabs.tabs['login']['loaded'] += 1
+    assert browser.seal('Sign in - Chromium', 'github.com') == 1
+
+    # Now it holds a sign-in: the agent's code stays out, Cognitrix's own code and other tabs carry on.
+    with pytest.raises(pages.PagesError) as refused:
+        browser.run('return document.querySelector("input[type=password]").value', title='Sign in - Chromium',
+                    guarded=True)
+    assert refused.value.kind == 'sealed' and tabs.ran == ['login']
+    assert browser.run('return 1', title='Sign in - Chromium')['value'] == 'ok'
+    assert browser.run('return 1', title='Shop - Chromium', guarded=True)['value'] == 'ok'
+    # Signed in: the site loads its next page, and code runs there as usual.
+    tabs.tabs['login'].update(title='GitHub', url='https://github.com/', loaded=3)
+    assert browser.run('return 1', title='GitHub - Chromium', guarded=True)['value'] == 'ok'
+
+
+def test_when_the_tab_cannot_be_told_every_open_page_counts():
+    tabs = _Tabs(shop=('Shop', 'https://shop.example/cart'), login=('Sign in', 'https://github.com/login'))
+    browser = pages.Browser(tabs)
+    browser.run('return 1', title='Shop - Chromium', guarded=True)
+    # The window's title matches no tab (it just changed): the page the agent ran code in may be the one.
+    with pytest.raises(pages.PagesError) as refused:
+        browser.seal('Something else - Chromium', '')
+    assert refused.value.kind == 'scripted'
+    tabs.tabs['shop']['loaded'] += 1
+    assert browser.seal('Something else - Chromium', '') == 2
+    for title in ('Shop - Chromium', 'Sign in - Chromium'):
+        with pytest.raises(pages.PagesError):
+            browser.run('return 1', title=title, guarded=True)
+    assert pages.Browser(tabs).handle({'op': 'seal', 'title': 'Shop - Chromium'}) == {'ok': True, 'pages': 1}
+    assert pages.Browser(tabs).handle({'op': 'run', 'code': 'return 1', 'title': 'Shop - Chromium',
+                                       'guarded': True})['ok'] is True
+
+
 def test_an_older_computer_says_it_cannot_run_page_code():
     from cognitrix.computer import Unsupported
     from cognitrix.computer.sandbox.client import RemoteDriver

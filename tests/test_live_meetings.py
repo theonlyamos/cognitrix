@@ -1890,7 +1890,7 @@ def _page(call, spans=(), **more):
     """The call's page answers code like a watcher would: who spoke when, by the sandbox's clock."""
     asked = []
 
-    def page_script(window_id, code, timeout_s=10.0, url=None):
+    def page_script(window_id, code, timeout_s=10.0, url=None, guarded=True):
         asked.append((window_id, url, code))
         return {'v': 3, 'now': more.get('now', time.time()) * 1000, 'people': ['Kofi Mensah', 'Ama Owusu', 'Ada'],
                 'spans': [[source, name, a * 1000, b * 1000] for source, name, a, b in spans],
@@ -1937,7 +1937,7 @@ async def test_a_computer_that_cannot_run_page_code_gives_a_transcript_without_n
     c = await _found(await _in_call(call))
     tries = []
 
-    def page_script(window_id, code, timeout_s=10.0, url=None):
+    def page_script(window_id, code, timeout_s=10.0, url=None, guarded=True):
         tries.append(1)
         raise Unsupported("The agent's computer is too old for this.")
 
@@ -2006,22 +2006,24 @@ def _view(call_obj, image, *names):
     return live.View(7, 's', elements, (0, 0), 1.0, image)
 
 
-def _shared(call_obj, box=(120, 20, 380, 240)):
+def _shared(call_obj, box=(120, 20, 380, 240), seen=None):
     """The call's page says where the shared screen is (in the page: the
-    striped middle of ``_picture``), or with ``box=None`` that it shows none."""
+    striped middle of ``_picture``), or with ``box=None`` that no picture
+    playing on it (``seen`` of them) is marked as shared."""
     from cognitrix.computer import Unsupported
 
     before = getattr(call_obj.driver, 'page_script', None)
     asked = []
 
-    def page_script(window_id, code, timeout_s=10.0, url=None):
+    def page_script(window_id, code, timeout_s=10.0, url=None, guarded=True):
         if 'video, canvas' not in code:
             if before is None:
                 raise Unsupported("This computer can't run code in its pages.")
             return before(window_id, code, timeout_s, url)
         asked.append(url)
-        return {'view': [640, 340], 'outer': [640, 400], 'seen': 3 if box else 0, 'kind': 'video' if box else '',
-                'box': list(box) if box else None}
+        return {'view': [640, 340], 'outer': [640, 400], 'seen': (3 if box else 0) if seen is None else seen,
+                'kind': 'video' if box else '', 'box': list(box) if box else None,
+                'label': 'Kofi Mensah (Presentation)' if box else ''}
 
     call_obj.driver.page_script = page_script
     return asked
@@ -2118,11 +2120,13 @@ async def test_slides_respect_the_switch_the_pause_and_the_limit(call, monkeypat
     c.consider_slide(shown)
     assert c.slide_task is None
     await c.set_paused(False, by='Sam')
-    # Paused while the model was reading it: the slide is not kept.
+    # Paused while a slide was on its way: it is dropped, and nothing more goes to the model.
+    sent = len(llm.calls)
     c.consider_slide(shown)
-    assert c.slide_task is not None
+    reading = c.slide_task
+    assert reading is not None
     await c.set_paused(True, by='Sam')
-    await c.slide_task
+    assert reading.cancelled() and c.slide_task is None and len(llm.calls) == sent
     assert not any('on screen' in ln for ln in c.lines) and c.state['slides'] == 0
     assert callpage.same_picture(callpage.picture_key(_picture(24)), callpage.picture_key(_picture(24)))
     assert not callpage.same_picture(callpage.picture_key(_picture(24)), callpage.picture_key(_picture(60)))
@@ -2148,8 +2152,11 @@ async def test_people_in_the_call_are_never_sent_in_place_of_a_slide(call, monke
     assert c.slide_hold > time.monotonic() and c.slide_key is None  # asked again later, not at every look
     _shared(call, box=None)
     await look_twice()
-    assert llm.calls == [] and c.state['shared']['why'] == 'no shared picture was found on the page'
-    _shared(call, box=(500, 20, 120, 68))  # only a person's tile is playing
+    assert llm.calls == [] and c.state['shared']['why'] == 'no picture is playing on the page'
+    _shared(call, box=None, seen=2)  # cameras are playing, however big: none is marked as a shared screen
+    await look_twice()
+    assert llm.calls == [] and c.state['shared']['why'] == 'no picture playing on the page is marked as a shared screen'
+    _shared(call, box=(500, 20, 120, 68))  # shared, but in a tile too small to read
     await look_twice()
     assert llm.calls == [] and 'too small' in c.state['shared']['why']
     assert not any('on screen' in line for line in c.lines) and not c.state.get('slides')
@@ -2162,7 +2169,8 @@ def test_the_shared_screen_is_cut_out_of_the_windows_picture():
     from cognitrix.meetings import callpage
 
     picture = _picture(24, size=(1280, 800))
-    found = {'view': [1280, 680], 'outer': [1280, 800], 'kind': 'video', 'box': [40, 30, 900, 506]}
+    found = {'view': [1280, 680], 'outer': [1280, 800], 'kind': 'video', 'box': [40, 30, 900, 506],
+             'label': 'Kofi Mensah (Presentation)'}
     page = Element(role='document web', name='Meet', value=None, rect=(100, 320, 1380, 1000))
     view = SimpleNamespace(elements=[page], origin=(100, 200), scale=1.0)
     assert callpage.shared_area(found, picture, view) == ((40, 150, 940, 656), '')
@@ -2176,10 +2184,41 @@ def test_the_shared_screen_is_cut_out_of_the_windows_picture():
         (40, 150, 940, 656)
     # Never more than the window's picture holds, and nothing when there is nothing to cut.
     assert callpage.shared_area({**found, 'box': [400, 300, 2000, 2000]}, picture, view)[0] == (400, 420, 1280, 800)
-    for bad in (None, {}, {'view': [1280, 680], 'box': None}, {'view': [0, 0], 'box': [0, 0, 10, 10]},
-                {'view': [1280, 680], 'box': ['a', 0, 1, 1]}):
+    for bad in (None, {}, {'view': [1280, 680], 'box': None}, {**found, 'view': [0, 0], 'box': [0, 0, 10, 10]},
+                {**found, 'box': ['a', 0, 1, 1]},
+                {**found, 'label': ''}):  # a picture nothing marks as shared is never cut out, whatever its size
         assert callpage.shared_area(bad, picture, view)[0] is None
     assert 'too small' in callpage.shared_area({**found, 'box': [1000, 20, 240, 135]}, picture, view)[1]
+
+
+async def test_a_slide_is_not_sent_once_the_call_went_off_the_record(call):
+    # Off the record from a moment the slide was already being worked on (a pause asked for in the call
+    # is dated when it was said): the picture is not sent, checked right before it would be.
+    llm = SlideLLM('Q4 targets.')
+    c = await _in_call(call, llm=llm)
+    await _found(c)
+    asked = _shared(call)
+    shown = _view(call, _picture(24), 'Kofi Mensah is presenting')
+    c.off.append([time.time() - 1, None])  # off the record since a second ago, not yet applied as a pause
+    for _ in range(2):
+        c.consider_slide(shown)
+    await c.slide_task
+    assert llm.calls == [] and asked == []  # not even the page was asked
+
+    # ...and when it starts while the page is being asked where the shared screen is.
+    c.off.clear()
+    c.slide_task = None
+    before = call.driver.page_script
+
+    def page_script(window_id, code, timeout_s=10.0, url=None, guarded=True):
+        c.off.append([time.time() - 1, None])
+        return before(window_id, code, timeout_s, url)
+
+    call.driver.page_script = page_script
+    c.consider_slide(shown)
+    await c.slide_task
+    assert asked == ['meet.google.com/abc-defg-hij'] and llm.calls == []
+    assert not any('on screen' in line for line in c.lines)
 
 
 async def test_a_model_that_cannot_see_pictures_is_not_asked_about_slides(call):
@@ -2198,7 +2237,7 @@ async def test_a_record_of_the_call_page_is_kept_once_and_when_asked(call, monke
         return _picture(24), *looked(window_id, query, limit, viewer)[1:]
 
     call.driver.look = look
-    call.driver.page_script = lambda window_id, code, timeout_s=10.0, url=None: dump
+    call.driver.page_script = lambda window_id, code, timeout_s=10.0, url=None, guarded=True: dump
     monkeypatch.setattr(call.live, 'PAGE_RECORD_S', 0)
     # Nothing is kept by itself unless the person turned that on: the screenshot shows the people in the call.
     assert c.records_on is False
