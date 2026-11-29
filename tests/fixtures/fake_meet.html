@@ -67,6 +67,22 @@
     at(5300, () => { document.getElementById('banner').textContent = 'Kofi Mensah is presenting'; });
     return true;
   };
+  // Someone shares their screen: a big playing picture, and a person's camera in a small tile.
+  const playing = (id, width, height, left) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 320; canvas.height = 180;
+    canvas.style.display = 'none';
+    document.body.appendChild(canvas);
+    let n = 0;
+    setInterval(() => { const c = canvas.getContext('2d'); c.fillStyle = n++ % 2 ? '#fff' : '#eee'; c.fillRect(0, 0, 320, 180); }, 100);
+    const video = document.createElement('video');
+    video.id = id; video.muted = true; video.autoplay = true; video.playsInline = true;
+    video.style.cssText = `position:fixed;top:8px;left:${left}px;width:${width}px;height:${height}px;z-index:-1`;
+    video.srcObject = canvas.captureStream(10);
+    document.body.appendChild(video);
+    return video.play().catch(() => null);
+  };
+  window.share = async () => { await playing('camera', 176, 99, 500); await playing('shared', 480, 270, 8); return true; };
 </script>
 </body>
 </html>

@@ -2836,6 +2836,8 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.meetingExtras.donTAgreeToNew": "No aceptar fechas nuevas",
   "ui.meetingExtras.eachNewSlideIsRead": "El modelo del agente lee cada diapositiva o pantalla compartida nueva y la añade a la transcripción.",
   "ui.meetingExtras.inEveryCall": "En cada llamada",
+  "ui.meetingExtras.keepAPageRecordHint": "Guarda la página de la llamada tal como la lee el agente (sus controles, una captura de pantalla en la que se ve a las personas de la llamada y cómo está hecha la página) poco después de entrar y cuando alguien presenta por primera vez. Si está desactivado, no se guarda nada salvo que pulses \"Guardar lo que ve el agente\" en una llamada.",
+  "ui.meetingExtras.keepAPageRecordInEveryCall": "Guardar un registro de la página de la llamada en cada llamada",
   "ui.meetingExtras.keepRunningNotesDuringThe": "Tomar notas continuas durante la llamada",
   "ui.meetingExtras.loading": "Cargando…",
   "ui.meetingExtras.meetingSettings": "Ajustes de la reunión",

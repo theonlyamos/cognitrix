@@ -24,7 +24,7 @@ Most of this page describes Windows; see [Linux](#linux) for what differs.
 | `type_in_window(window_id, text, x?, y?)` | Type at the focused field (optionally click it first) | yes |
 | `press_key_in_window(window_id, keys)` | A key (`enter`, `tab`, `down`, ...) or a shortcut (`ctrl+s`) | yes |
 | `scroll_window(window_id, direction="down", amount=3, element?)` | Scroll the window or one control | no |
-| `run_page_script(window_id, code, timeout_s=10)` | Run JavaScript in the page of a Chromium window on the agent's own (sandboxed) computer and return what it returns; never on the person's computer, and never in a page a saved sign-in was typed into | no (the sandbox only) |
+| `run_page_script(window_id, code, timeout_s=10)` | Run JavaScript in the page of a Chromium window on the agent's own (sandboxed) computer and return what it returns; never on the person's computer | no (the sandbox only) |
 
 "Asks first" follows the approval policy in `cognitrix/safety/destructive_ops.py`:
 looking and scrolling are harmless; opening an app, and anything that presses,

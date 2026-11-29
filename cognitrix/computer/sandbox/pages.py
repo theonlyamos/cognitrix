@@ -9,19 +9,11 @@ to. The host answers on a Unix socket in the agent's own private folder:
     {"op": "run", "code": "return document.title", "title": "...", "url": "..."}
     -> {"ok": true, "value": "...", "url": "...", "title": "..."}
     -> {"ok": false, "error": "no_page" | "script" | "timeout" | ..., "message": "..."}
-    {"op": "seal", "title": "...", "url": "..."}   (before a saved sign-in is typed)
 
 ``code`` is the body of an async function run in the page; what it returns
 must be plain data (JSON). ``title`` is the browser window's title and
 ``url`` an address (without the scheme) the page must be on; the page is the
 tab that matches them, the one showing if several do.
-
-An agent's own code (``"guarded": true``) and saved sign-ins never share a
-loaded page: code is refused in a page a sign-in was typed into, and a
-sign-in is refused in a page the agent ran code in, until the tab loads a
-page anew. Cognitrix's own code (reading a call's page) isn't guarded. Other
-programs of the agent's own Linux user can still reach its browser, as they
-could before: this keeps the page tool honest, it is not a wall.
 
 Standard library only: the sandbox image copies ``cognitrix/computer`` in
 without the rest of Cognitrix.
@@ -54,20 +46,12 @@ PIPE_FLAGS = ('--remote-debugging-pipe',
               # (navigator.webdriver), and sign-in pages refuse those.
               '--disable-blink-features=AutomationControlled')
 _INTERNAL = ('devtools://', 'chrome://', 'chrome-extension://', 'chrome-untrusted://', 'chrome-error://')
-MAX_DOCUMENTS = 2000
-"""Loaded pages remembered as run in by an agent, or as holding a sign-in."""
-SEALED = ('A saved sign-in was typed into this page, and its value stays hidden from you, so code does not run in '
-          'it. Finish signing in with the window tools; once the site has loaded its next page (or you loaded this '
-          'one again) code runs as usual.')
-SCRIPTED = ("You ran code in this page, so a saved sign-in isn't typed into it. Load the page again (open its "
-            'address with open_app, or press F5), look at the window, then type the sign-in.')
 
 
 class PagesError(Exception):
     """``kind``: 'unavailable' (no host: an older image, or the browser was
     started some other way), 'no_page', 'script', 'timeout', 'too_big',
-    'bad_request', 'browser', or, for an agent's own code and saved sign-ins
-    (which never share a loaded page), 'sealed' and 'scripted'."""
+    'bad_request' or 'browser'."""
 
     def __init__(self, kind: str, message: str):
         super().__init__(message)
@@ -143,31 +127,18 @@ def ask(request: dict, desktop: str | None = None, timeout: float = 15.0) -> dic
 
 
 def run(code: str, *, title: str = '', url: str = '', timeout_s: float = 10.0, desktop: str | None = None,
-        guarded: bool = False, details: bool = False):
-    """Run ``code`` in a page of the desktop's browser; what it returned. Raises PagesError.
-
-    ``guarded``: this is an agent's own code, which is kept apart from saved
-    sign-ins (see ``Browser.run``). ``details``: return the page's address
-    and title with the value."""
+        details: bool = False):
+    """Run ``code`` in a page of the desktop's browser; what it returned
+    (with ``details``, a dict that also has the page's address and title).
+    Raises PagesError."""
     timeout_s = max(0.5, min(float(timeout_s or 10.0), MAX_TIMEOUT_S))
-    request = {'op': 'run', 'code': str(code), 'title': title or '', 'url': url or '', 'timeout': timeout_s}
-    if guarded:
-        request['guarded'] = True
-    reply = ask(request, desktop, timeout=timeout_s + 5)
+    reply = ask({'op': 'run', 'code': str(code), 'title': title or '', 'url': url or '', 'timeout': timeout_s},
+                desktop, timeout=timeout_s + 5)
     if not reply.get('ok'):
         raise PagesError(str(reply.get('error') or 'browser'), str(reply.get('message') or 'The script failed.'))
     if details:
         return {'value': reply.get('value'), 'url': str(reply.get('url') or ''), 'title': str(reply.get('title') or '')}
     return reply.get('value')
-
-
-def seal(*, title: str = '', url: str = '', desktop: str | None = None) -> None:
-    """A saved sign-in is about to be typed into this page: from now on an
-    agent's own code doesn't run in it. Raises PagesError('scripted') when
-    the agent already ran code there, so nothing must be typed."""
-    reply = ask({'op': 'seal', 'title': title or '', 'url': url or ''}, desktop)
-    if not reply.get('ok'):
-        raise PagesError(str(reply.get('error') or 'browser'), str(reply.get('message') or 'Could not check the page.'))
 
 
 # ------------------------------------------------------------------ which page
@@ -310,11 +281,6 @@ class Browser:
         self.pipe = pipe
         self._sessions: dict[str, str] = {}  # target id -> session id
         self._guard = threading.Lock()
-        # Loaded pages (tab, document) an agent's own code ran in, and ones a
-        # saved sign-in was typed into: the two never share a loaded page, so
-        # code can't read a sign-in out of its field or wait there for one.
-        self._scripted: dict[tuple[str, str], None] = {}
-        self._sealed: dict[tuple[str, str], None] = {}
         pipe.on_event = self._event
 
     def _event(self, data: dict) -> None:
@@ -358,21 +324,6 @@ class Browser:
         return self._ask_page(target_id, 'Runtime.evaluate',
                               {'expression': expression, 'awaitPromise': True, 'returnByValue': True}, timeout)
 
-    def _document(self, target_id: str) -> tuple[str, str]:
-        """The page a tab has loaded now: a reload or another address makes a
-        new one, a change within the page (a hash, pushState) does not."""
-        tree = self._ask_page(target_id, 'Page.getFrameTree', {}, 5.0)
-        loaded = str(((tree.get('frameTree') or {}).get('frame') or {}).get('loaderId') or '')
-        if not loaded:
-            raise PagesError('browser', "The browser didn't say which page this is.")
-        return target_id, loaded
-
-    @staticmethod
-    def _keep(pages: dict, document: tuple[str, str]) -> None:
-        pages[document] = None
-        while len(pages) > MAX_DOCUMENTS:
-            del pages[next(iter(pages))]
-
     def _showing(self, target_id: str) -> bool:
         try:
             out = self._evaluate(target_id, 'document.visibilityState', 3.0)
@@ -401,16 +352,10 @@ class Browser:
             raise PagesError('no_page', 'No tab of this browser matches that window.')
         return pages[0]
 
-    def run(self, code: str, title: str = '', url: str = '', timeout: float = 10.0, guarded: bool = False) -> dict:
+    def run(self, code: str, title: str = '', url: str = '', timeout: float = 10.0) -> dict:
         if not title and not url:
             raise PagesError('bad_request', 'Say which window or address the page is on.')
         target = self.pick(title, url)
-        if guarded:
-            document = self._document(str(target.get('targetId')))
-            with self._guard:
-                if document in self._sealed:
-                    raise PagesError('sealed', SEALED)
-                self._keep(self._scripted, document)
         out = self._evaluate(str(target.get('targetId')), '(async () => {\n' + code + '\n})()', timeout)
         problem = out.get('exceptionDetails')
         if problem:
@@ -421,31 +366,6 @@ class Browser:
         if len(json.dumps(value)) > MAX_RESULT:
             raise PagesError('too_big', f'The script returned more than {MAX_RESULT // 1024} KB.')
         return {'value': value, 'url': target.get('url') or '', 'title': target.get('title') or ''}
-
-    def seal(self, title: str = '', url: str = '') -> int:
-        """Before a saved sign-in is typed: refuse when the agent ran code in
-        the page, else keep its code out of it from now on. When the browser
-        can't tell which tab the window shows, every open page counts."""
-        try:
-            tabs = [self.pick(title, url)] if title or url else []
-        except PagesError as exc:
-            if exc.kind != 'no_page':
-                raise
-            tabs = []
-        tabs = tabs or candidates(self.targets(), '', '')
-        documents = []
-        for tab in tabs:
-            try:
-                documents.append(self._document(str(tab.get('targetId'))))
-            except PagesError as exc:
-                if exc.kind != 'no_page':  # a tab that closed meanwhile holds nothing
-                    raise
-        with self._guard:
-            if any(document in self._scripted for document in documents):
-                raise PagesError('scripted', SCRIPTED)
-            for document in documents:
-                self._keep(self._sealed, document)
-        return len(documents)
 
     def handle(self, request: dict) -> dict:
         try:
@@ -459,10 +379,7 @@ class Browser:
                     raise PagesError('bad_request', 'No code to run.')
                 timeout = max(0.5, min(float(request.get('timeout') or 10.0), MAX_TIMEOUT_S))
                 return {'ok': True, **self.run(code, str(request.get('title') or ''),
-                                               str(request.get('url') or ''), timeout,
-                                               guarded=bool(request.get('guarded')))}
-            if op == 'seal':
-                return {'ok': True, 'pages': self.seal(str(request.get('title') or ''), str(request.get('url') or ''))}
+                                               str(request.get('url') or ''), timeout)}
             raise PagesError('bad_request', f'unknown op {op!r}')
         except PagesError as exc:
             return {'ok': False, 'error': exc.kind, 'message': str(exc)}

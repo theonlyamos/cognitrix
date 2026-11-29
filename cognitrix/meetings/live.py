@@ -427,8 +427,7 @@ class Screen:
             raise Unsupported("This computer can't run code in its pages.")
         if self.window_id is None:
             raise Stale("The call's window isn't known yet.")
-        # Cognitrix's own code, not the agent's: it reads the page whatever was typed into it.
-        return run(self.window_id, code, timeout_s=timeout_s, url=self.page_address() or None, guarded=False)
+        return run(self.window_id, code, timeout_s=timeout_s, url=self.page_address() or None)
 
     def look(self, *, for_close: bool = False) -> View:
         view = self._look(for_close=for_close)
@@ -1202,6 +1201,8 @@ class _Call:
         self.listening_since = time.monotonic()
         self.slides_on = (bool(getattr(settings, 'slides', True)) and not row.test
                           and bool(getattr(agent.llm, 'is_multimodal', True)))
+        # A record of the call's page by itself: only when the person turned it on.
+        self.records_on = bool(getattr(settings, 'page_records', False)) and not row.test
         self.presenting = ''  # the words on the window that say someone presents
         self.slide_key: int | None = None  # the last picture that was written down
         self.slide_seen: int | None = None  # the picture at the last look
@@ -1713,11 +1714,37 @@ class _Call:
             if time.monotonic() - self.slide_at < SLIDE_FORCE_S:
                 return
         self.slide_at = 0.0
-        self.slide_task = asyncio.create_task(self._slide(image, key, self.now(), time.time()))
+        self.slide_task = asyncio.create_task(self._slide(view, key, self.now(), time.time()))
 
-    async def _slide(self, image: Any, key: int, at: str, seen_at: float) -> None:
+    async def shared_picture(self, view: View) -> Any:
+        """What is shared, cut out of the window's picture: the only part of
+        it that goes to the model. None when the page doesn't say where the
+        shared screen is: the people in the call are never sent in its place."""
         from cognitrix.meetings import callpage
 
+        try:
+            async with self.page_lock:
+                found = await self.desk.do(self.desk.screen.page_script, callpage.script(callpage.SHARED_JS),
+                                           PAGE_SCRIPT_S)
+        except Exception as exc:
+            self.state['shared'] = {'found': False, 'why': f"the page couldn't be asked: {str(exc)[:160]}"}
+            return None
+        box, why = callpage.shared_area(found, view.image, view)
+        seen = {key: found.get(key) for key in ('view', 'outer', 'seen', 'kind', 'box')} if isinstance(found, dict) else {}
+        self.state['shared'] = {'found': box is not None, 'why': why, 'cut': list(box or ()), **seen}
+        if box is None:
+            return None
+        return await asyncio.to_thread(view.image.crop, box)
+
+    async def _slide(self, view: View, key: int, at: str, seen_at: float) -> None:
+        from cognitrix.meetings import callpage
+
+        image = await self.shared_picture(view)
+        if image is None:
+            # Asked again later, not at every look: the layout may change.
+            self.slide_hold = time.monotonic() + SLIDE_NONE_S
+            logger.info('Meeting %s: a slide was not read: %s', self.id, (self.state.get('shared') or {}).get('why'))
+            return
         try:
             text = await callpage.describe_slide(self.agent.llm, image, [ln for ln in self.lines[-8:]])
         except Exception:
@@ -1753,7 +1780,8 @@ class _Call:
                                   'saved': datetime.now().isoformat(timespec='seconds'),
                                   'reading': dict(self.state.get('page') or {}),
                                   'said': list(self.state.get('said') or [0, 0]),
-                                  'slides': int(self.state.get('slides') or 0), 'presenting': self.presenting}
+                                  'slides': int(self.state.get('slides') or 0), 'presenting': self.presenting,
+                                  'shared': dict(self.state.get('shared') or {})}
         try:
             view = await self.desk.do(screen.look)
         except Exception as exc:
@@ -1786,8 +1814,10 @@ class _Call:
         return True
 
     async def record_page_once(self) -> None:
-        """One record per call by itself: a little after joining, and again
-        the first time someone presents."""
+        """One record per call by itself, where the person turned that on: a
+        little after joining, and again the first time someone presents."""
+        if not self.records_on:
+            return
         done = self.state.get('records') or []
         why = ''
         if 'joined' not in done and time.monotonic() - self.listening_since >= PAGE_RECORD_S:

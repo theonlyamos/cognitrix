@@ -99,6 +99,7 @@ class MeetingSettingsBody(BaseModel):
     speaker_pass: bool | None = None
     live_notes: bool | None = None
     slides: bool | None = None
+    page_records: bool | None = None
 
 
 class CalendarSettingsBody(BaseModel):

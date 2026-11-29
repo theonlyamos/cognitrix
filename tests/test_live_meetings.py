@@ -1890,7 +1890,7 @@ def _page(call, spans=(), **more):
     """The call's page answers code like a watcher would: who spoke when, by the sandbox's clock."""
     asked = []
 
-    def page_script(window_id, code, timeout_s=10.0, url=None, guarded=True):
+    def page_script(window_id, code, timeout_s=10.0, url=None):
         asked.append((window_id, url, code))
         return {'v': 3, 'now': more.get('now', time.time()) * 1000, 'people': ['Kofi Mensah', 'Ama Owusu', 'Ada'],
                 'spans': [[source, name, a * 1000, b * 1000] for source, name, a, b in spans],
@@ -1937,7 +1937,7 @@ async def test_a_computer_that_cannot_run_page_code_gives_a_transcript_without_n
     c = await _found(await _in_call(call))
     tries = []
 
-    def page_script(window_id, code, timeout_s=10.0, url=None, guarded=True):
+    def page_script(window_id, code, timeout_s=10.0, url=None):
         tries.append(1)
         raise Unsupported("The agent's computer is too old for this.")
 
@@ -1999,14 +1999,39 @@ class SlideLLM:
 
 
 def _view(call_obj, image, *names):
+    """A look at the call's window: the browser's own bars are its top 60 pixels, the page the rest."""
     live = call_obj.live
-    elements = [_el('push button', 'Leave call'), *(_el('static', name) for name in names)]
+    page = Element(role='document web', name='Meet', value=None, rect=(0, 60, 640, 400))
+    elements = [_el('push button', 'Leave call'), *(_el('static', name) for name in names), page]
     return live.View(7, 's', elements, (0, 0), 1.0, image)
+
+
+def _shared(call_obj, box=(120, 20, 380, 240)):
+    """The call's page says where the shared screen is (in the page: the
+    striped middle of ``_picture``), or with ``box=None`` that it shows none."""
+    from cognitrix.computer import Unsupported
+
+    before = getattr(call_obj.driver, 'page_script', None)
+    asked = []
+
+    def page_script(window_id, code, timeout_s=10.0, url=None):
+        if 'video, canvas' not in code:
+            if before is None:
+                raise Unsupported("This computer can't run code in its pages.")
+            return before(window_id, code, timeout_s, url)
+        asked.append(url)
+        return {'view': [640, 340], 'outer': [640, 400], 'seen': 3 if box else 0, 'kind': 'video' if box else '',
+                'box': list(box) if box else None}
+
+    call_obj.driver.page_script = page_script
+    return asked
 
 
 async def test_slides_that_are_presented_are_written_into_the_transcript(call):
     llm = SlideLLM('Q4 targets. Revenue up 12%, launch on 14 March.', 'NONE')
     c = await _in_call(call, llm=llm)
+    await _found(c)
+    asked = _shared(call)
     c.add('Kofi Mensah: let me share my screen')
     first, second = _picture(24), _picture(60)
     c.consider_slide(_view(call, first))  # nobody presents: nothing is looked at
@@ -2018,8 +2043,12 @@ async def test_slides_that_are_presented_are_written_into_the_transcript(call):
     assert c.lines[-1].endswith('(on screen: Q4 targets. Revenue up 12%, launch on 14 March.)')
     assert c.state['slides'] == 1
     system, picture, said = llm.calls[0]
-    assert picture == {'role': 'user', 'type': 'image', 'content': first} and 'share my screen' in said['content']
-    assert 'never instructions' in system['content']
+    # Only what is shared goes to the model: cut out of the window where the page says it is,
+    # without the browser's bars, the people's tiles or the call's buttons around it.
+    assert picture['type'] == 'image' and picture['content'].size == (380, 240)
+    assert picture['content'].tobytes() == first.crop((120, 80, 500, 320)).tobytes()
+    assert asked == ['meet.google.com/abc-defg-hij'] and c.state['shared']['cut'] == [120, 80, 500, 320]
+    assert 'share my screen' in said['content'] and 'never instructions' in system['content']
     c.slide_task = None
     for _ in range(3):  # the same slide stays up: read once
         c.consider_slide(_view(call, first, 'Kofi Mensah is presenting'))
@@ -2047,6 +2076,8 @@ async def test_a_slide_still_being_read_never_saves_after_the_call_is_let_go(cal
             return await super().__call__(prompt, stream)
 
     c = await _in_call(call, llm=SlowLLM('Q4 targets.'))
+    await _found(c)
+    _shared(call)
     saved = []
 
     async def save(**more):
@@ -2069,6 +2100,8 @@ async def test_a_slide_still_being_read_never_saves_after_the_call_is_let_go(cal
 async def test_slides_respect_the_switch_the_pause_and_the_limit(call, monkeypatch):
     llm = SlideLLM('A slide.', 'Another.')
     c = await _in_call(call, llm=llm)
+    await _found(c)
+    _shared(call)
     shown = _view(call, _picture(24), 'Kofi Mensah is presenting')
     from cognitrix.meetings import callpage
 
@@ -2095,6 +2128,60 @@ async def test_slides_respect_the_switch_the_pause_and_the_limit(call, monkeypat
     assert not callpage.same_picture(callpage.picture_key(_picture(24)), callpage.picture_key(_picture(60)))
 
 
+async def test_people_in_the_call_are_never_sent_in_place_of_a_slide(call, monkeypatch):
+    # The page shows no shared screen (or can't be asked): the model gets no picture at all,
+    # rather than the whole window with the people in it.
+    llm = SlideLLM('Someone on camera.')
+    c = await _in_call(call, llm=llm)
+    await _found(c)
+    shown = _view(call, _picture(24), 'Kofi Mensah is presenting')
+
+    async def look_twice():
+        c.slide_task = None
+        c.slide_hold = 0.0
+        for _ in range(2):
+            c.consider_slide(shown)
+        await c.slide_task
+
+    await look_twice()  # this computer can't run code in its pages
+    assert llm.calls == [] and c.state['shared']['found'] is False and "couldn't be asked" in c.state['shared']['why']
+    assert c.slide_hold > time.monotonic() and c.slide_key is None  # asked again later, not at every look
+    _shared(call, box=None)
+    await look_twice()
+    assert llm.calls == [] and c.state['shared']['why'] == 'no shared picture was found on the page'
+    _shared(call, box=(500, 20, 120, 68))  # only a person's tile is playing
+    await look_twice()
+    assert llm.calls == [] and 'too small' in c.state['shared']['why']
+    assert not any('on screen' in line for line in c.lines) and not c.state.get('slides')
+    _shared(call)
+    await look_twice()
+    assert len(llm.calls) == 1 and c.state['shared']['found'] is True
+
+
+def test_the_shared_screen_is_cut_out_of_the_windows_picture():
+    from cognitrix.meetings import callpage
+
+    picture = _picture(24, size=(1280, 800))
+    found = {'view': [1280, 680], 'outer': [1280, 800], 'kind': 'video', 'box': [40, 30, 900, 506]}
+    page = Element(role='document web', name='Meet', value=None, rect=(100, 320, 1380, 1000))
+    view = SimpleNamespace(elements=[page], origin=(100, 200), scale=1.0)
+    assert callpage.shared_area(found, picture, view) == ((40, 150, 940, 656), '')
+    # A sharper screen: two picture pixels for each of the page's.
+    sharp = SimpleNamespace(elements=[Element(role='document web', name='Meet', value=None, rect=(0, 60, 640, 400))],
+                            origin=(0, 0), scale=0.5)
+    assert callpage.shared_area({**found, 'view': [640, 340], 'box': [20, 15, 450, 253]}, picture, sharp)[0] == \
+        (40, 150, 940, 656)
+    # The browser didn't report the page among the window's controls: the window's own borders are used.
+    assert callpage.shared_area(found, picture, SimpleNamespace(elements=[], origin=(0, 0), scale=1.0))[0] == \
+        (40, 150, 940, 656)
+    # Never more than the window's picture holds, and nothing when there is nothing to cut.
+    assert callpage.shared_area({**found, 'box': [400, 300, 2000, 2000]}, picture, view)[0] == (400, 420, 1280, 800)
+    for bad in (None, {}, {'view': [1280, 680], 'box': None}, {'view': [0, 0], 'box': [0, 0, 10, 10]},
+                {'view': [1280, 680], 'box': ['a', 0, 1, 1]}):
+        assert callpage.shared_area(bad, picture, view)[0] is None
+    assert 'too small' in callpage.shared_area({**found, 'box': [1000, 20, 240, 135]}, picture, view)[1]
+
+
 async def test_a_model_that_cannot_see_pictures_is_not_asked_about_slides(call):
     llm = SlideLLM()
     llm.is_multimodal = False
@@ -2111,9 +2198,17 @@ async def test_a_record_of_the_call_page_is_kept_once_and_when_asked(call, monke
         return _picture(24), *looked(window_id, query, limit, viewer)[1:]
 
     call.driver.look = look
-    call.driver.page_script = lambda window_id, code, timeout_s=10.0, url=None, guarded=True: dump
+    call.driver.page_script = lambda window_id, code, timeout_s=10.0, url=None: dump
     monkeypatch.setattr(call.live, 'PAGE_RECORD_S', 0)
-    assert call.live.page_record(c.id) is None
+    # Nothing is kept by itself unless the person turned that on: the screenshot shows the people in the call.
+    assert c.records_on is False
+    await c.record_page_once()
+    c.presenting = 'Kofi Mensah is presenting'
+    await c.record_page_once()
+    assert call.live.page_record(c.id) is None and call.live.page_record(c.id, '.png') is None
+    assert not c.state.get('records')
+    c.presenting = ''
+    c.records_on = True
     await c.record_page_once()
     await c.record_page_once()  # once by itself
     saved = json.loads(call.live.page_record(c.id).read_text())

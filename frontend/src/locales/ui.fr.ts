@@ -2836,6 +2836,8 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.meetingExtras.donTAgreeToNew": "Ne pas accepter de nouvelles dates",
   "ui.meetingExtras.eachNewSlideIsRead": "Chaque nouvelle diapositive ou nouvel écran partagé est lu par le modèle de l'agent et ajouté à la transcription.",
   "ui.meetingExtras.inEveryCall": "Dans chaque appel",
+  "ui.meetingExtras.keepAPageRecordHint": "Enregistre la page d'appel telle que l'agent la lit (ses commandes, une capture d'écran où l'on voit les personnes de l'appel et la structure de la page) peu après l'arrivée et la première fois que quelqu'un présente. Désactivé, rien n'est enregistré sauf si vous appuyez sur \"Enregistrer ce que voit l'agent\" pendant un appel.",
+  "ui.meetingExtras.keepAPageRecordInEveryCall": "Garder une trace de la page d'appel à chaque appel",
   "ui.meetingExtras.keepRunningNotesDuringThe": "Prendre des notes en continu pendant l'appel",
   "ui.meetingExtras.loading": "Chargement…",
   "ui.meetingExtras.meetingSettings": "Paramètres de la réunion",

@@ -19,6 +19,7 @@ export interface MeetingSettings {
   speaker_pass: boolean;
   live_notes: boolean;
   slides: boolean;
+  page_records?: boolean;
 }
 
 interface SearchHit { id: string; title: string; date: string; kind: string; snippet: string }
@@ -280,6 +281,8 @@ export function MeetingSettingsSheet({ open, onClose, calendar, agents, uploadAg
               checked={form.speaker_pass} onChange={(v) => set('speaker_pass', v)} />
             <Toggle label={tr('ui.meetingExtras.writeDownWhatIsPresented')} hint={tr('ui.meetingExtras.eachNewSlideIsRead')}
               checked={form.slides ?? true} onChange={(v) => set('slides', v)} />
+            <Toggle label={tr('ui.meetingExtras.keepAPageRecordInEveryCall')} hint={tr('ui.meetingExtras.keepAPageRecordHint')}
+              checked={form.page_records ?? false} onChange={(v) => set('page_records', v)} />
           </Section>
           <Section title={tr('ui.meetingExtras.calendar')}>
             {rules ? <CalendarRulesFields calendar={calendar} agents={agents} rules={rules} onChange={setRules} />

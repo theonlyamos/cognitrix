@@ -151,62 +151,33 @@ class Worker:
         return last or {'steps': [], 'truncated': False}
 
     # Code in a page of this desktop's own browser (see sandbox/pages.py).
-    def _browser_window(self, window_id: int):
-        info = self.driver.backend.window(int(window_id))
-        if info is None:
-            raise Stale('That window is gone. List the windows again.')
-        return info, 'chrom' in (info.app or '').lower()
-
-    def page_script(self, window_id: int, code: str, timeout_s: float = 10.0, url: str | None = None,
-                    guarded: bool = True) -> dict:
-        """``guarded`` (an agent's own code): never in a page a saved sign-in
-        was typed into. Cognitrix's own code, reading a call's page, isn't."""
+    def page_script(self, window_id: int, code: str, timeout_s: float = 10.0, url: str | None = None) -> dict:
         from cognitrix.computer.sandbox import pages
 
         # Code in a page can click and submit like any other action: the same
         # guards apply (the person has the computer, or pressed Stop on this agent).
         self.driver._check_stopped()
-        info, chromium = self._browser_window(window_id)
+        info = self.driver.backend.window(int(window_id))
+        if info is None:
+            raise Stale('That window is gone. List the windows again.')
         if info.blocked:
             raise Blocked(f"Can't run code in this window: {info.blocked}.")
-        if not chromium:
+        if 'chrom' not in (info.app or '').lower():
             raise Unsupported("Code only runs in pages of this computer's Chromium browser.")
         try:
-            reply = pages.run(str(code), title=info.title or '', url=url or '', timeout_s=float(timeout_s),
-                              guarded=bool(guarded), details=True)
+            reply = pages.run(str(code), title=info.title or '', url=url or '', timeout_s=float(timeout_s), details=True)
         except pages.PagesError as exc:
             if exc.kind == 'unavailable':
                 raise Unsupported("This browser was started without page scripts. Close it and open it again; "
                                   "if that doesn't help, update the agent's computer (Settings, Computer).") from None
             if exc.kind == 'no_page':
                 raise Stale("The page isn't open in that window any more. Look at the window again.") from None
-            if exc.kind == 'sealed':
-                raise Blocked(str(exc)) from None
             raise DriverError(str(exc)) from None
         return {'value': reply.get('value'), 'url': reply.get('url') or '', 'title': reply.get('title') or ''}
 
-    def page_seal(self, window_id: int, url: str | None = None) -> dict:
-        """A saved sign-in is about to be typed into this window's page: keep
-        the agent's own code out of that page, and refuse (Blocked) when it
-        already ran code there."""
-        from cognitrix.computer.sandbox import pages
-
-        info, chromium = self._browser_window(window_id)
-        if not chromium:
-            return {'sealed': False}  # code runs in no other browser's pages
-        try:
-            pages.seal(title=info.title or '', url=url or '')
-        except pages.PagesError as exc:
-            if exc.kind == 'unavailable':
-                return {'sealed': False}  # started without page scripts: no code runs here either
-            if exc.kind == 'scripted':
-                raise Blocked(str(exc)) from None
-            raise DriverError(f"Couldn't check the page before typing a saved sign-in: {exc}") from None
-        return {'sealed': True}
-
     METHODS = frozenset({'list_windows', 'window', 'open', 'look', 'act_on_element', 'set_text', 'click_point',
                          'type_text', 'press_key', 'scroll', 'stop_agent', 'hold', 'release', 'status',
-                         'record_start', 'record_status', 'record_stop', 'page_script', 'page_seal'})
+                         'record_start', 'record_status', 'record_stop', 'page_script'})
 
     def call(self, method: str, args: dict, actor: dict | None) -> dict:
         if method not in self.METHODS:

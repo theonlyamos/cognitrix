@@ -2835,6 +2835,8 @@ const uiEn = {
   "ui.meetingExtras.donTAgreeToNew": "Don't agree to new dates",
   "ui.meetingExtras.eachNewSlideIsRead": "Each new slide or shared screen is read by the agent's model and added to the transcript.",
   "ui.meetingExtras.inEveryCall": "In every call",
+  "ui.meetingExtras.keepAPageRecordHint": "Saves the call page as the agent reads it (its controls, a screenshot that shows the people in the call, and how the page is built) shortly after joining and when someone first presents. Off, nothing is saved unless you press \"Save what the agent sees\" in a call.",
+  "ui.meetingExtras.keepAPageRecordInEveryCall": "Keep a record of the call page in every call",
   "ui.meetingExtras.keepRunningNotesDuringThe": "Keep running notes during the call",
   "ui.meetingExtras.loading": "Loading…",
   "ui.meetingExtras.meetingSettings": "Meeting settings",

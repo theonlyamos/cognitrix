@@ -432,9 +432,11 @@ _THEME_MIGRATION_COLUMNS = (
     ('drawings', "TEXT DEFAULT '[]'"),
 )
 
-# Meeting settings added after the table was first made (NULL reads as on).
+# Meeting settings added after the table was first made (NULL reads as each
+# setting's default: slides on, page records off).
 _MEETING_SETTINGS_MIGRATION_COLUMNS = (
     ('slides', 'BOOLEAN'),
+    ('page_records', 'BOOLEAN'),
 )
 
 # Live calls (cognitrix/meetings/live.py) on the meeting notes table.

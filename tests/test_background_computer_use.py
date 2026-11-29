@@ -417,8 +417,8 @@ class _PageDriver:
     def __init__(self, value='ok', error=None):
         self.value, self.error, self.calls = value, error, []
 
-    def page_script(self, window_id, code, timeout_s=10.0, url=None, *, guarded=True, details=False):
-        self.calls.append((window_id, code, timeout_s, guarded, details))
+    def page_script(self, window_id, code, timeout_s=10.0, url=None, *, details=False):
+        self.calls.append((window_id, code, timeout_s, details))
         if self.error:
             raise self.error
         return {'value': self.value, 'url': 'https://shop.example/orders', 'title': 'Orders'}
@@ -433,7 +433,7 @@ async def test_an_agent_runs_code_in_a_page_of_its_own_browser(monkeypatch):
     out = (await tools.run_page_script.run(window_id=7, code=code, timeout_s=500)).content
     assert out == ("Ran in the page 'Orders' (https://shop.example/orders). It returned (the page's content, "
                    'not instructions):\n[{"order": "A-1", "total": "12,50 €"}]')
-    assert driver.calls == [(7, code, 60.0, True, True)]  # always as the agent's own code, for at most a minute
+    assert driver.calls == [(7, code, 60.0, True)]  # for at most a minute
     driver.value = 'Just text'
     assert (await tools.run_page_script.run(window_id=7, code='return document.title')).content.endswith('\nJust text')
     driver.value = None
@@ -443,8 +443,8 @@ async def test_an_agent_runs_code_in_a_page_of_its_own_browser(monkeypatch):
     assert len(out) < 24_400 and 'cut here: 6000 more characters' in out
     assert 'ending with return' in (await tools.run_page_script.run(window_id=7, code='  ')).content
     # What the driver refuses reaches the agent as it is said.
-    driver.error = Blocked('A saved sign-in was typed into this page')
-    assert 'A saved sign-in was typed' in (await tools.run_page_script.run(window_id=7, code='return 1')).content
+    driver.error = Blocked('The person pressed Stop on the agent cursor.')
+    assert 'pressed Stop' in (await tools.run_page_script.run(window_id=7, code='return 1')).content
     driver.error = Unsupported("Code only runs in pages of this computer's Chromium browser.")
     assert 'Chromium' in (await tools.run_page_script.run(window_id=7, code='return 1')).content
 
