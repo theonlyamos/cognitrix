@@ -4,11 +4,13 @@ join screen, listening, answering when named, and leaving with notes."""
 import asyncio
 import base64
 import io
+import json
 import math
 import struct
 import threading
 import time
 import wave
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
@@ -1410,8 +1412,9 @@ async def test_pieces_are_placed_on_this_machines_clock(call):
     pieces = c.heard_from({'now': 1000.0, 'recorder': 'r1', 'pieces': [{'seq': 1, 'at': 990.0, 'seconds': 2.0,
                                                                          'audio': _b64()}]})
     c.hear(pieces)
-    _audio, _at, span, seq, recorder, raw = c.queue.get_nowait()
+    _audio, _at, span, seq, recorder, raw, heard = c.queue.get_nowait()
     assert recorder == 'r1' and raw == 990.0
+    assert heard == (988.0, 990.0)  # by the sandbox's own clock, for matching what its page showed
     skew = time.time() - 1000.0
     assert seq == 1 and abs(span[1] - (990.0 + skew)) < 1 and abs((span[1] - span[0]) - 2.0) < 1e-6
 
@@ -1879,3 +1882,256 @@ def _wav(pcm):
     from cognitrix.computer.sandbox import audio
 
     return audio.wav_bytes(pcm)
+
+
+# ------------------------------------------------------------------ what the call's page shows
+
+def _page(call, spans=(), **more):
+    """The call's page answers code like a watcher would: who spoke when, by the sandbox's clock."""
+    asked = []
+
+    def page_script(window_id, code, timeout_s=10.0, url=None):
+        asked.append((window_id, url, code))
+        return {'v': 3, 'now': more.get('now', time.time()) * 1000, 'people': ['Kofi Mensah', 'Ama Owusu', 'Ada'],
+                'spans': [[source, name, a * 1000, b * 1000] for source, name, a, b in spans],
+                'known': True, 'captions': True, 'counts': {'captions': 2, 'classes': 1, 'activity': 0},
+                'presenting': more.get('presenting', '')}
+
+    call.driver.page_script = page_script
+    return asked
+
+
+async def _found(c):
+    """The call's window is known, as it is once the agent has joined."""
+    await c.desk.do(c.desk.screen.look)
+    return c
+
+
+async def _heard(c, at, seconds=2.0, seq=1):
+    c.hear(c.heard_from({'now': at, 'recorder': 'r1',
+                         'pieces': [{'seq': seq, 'at': at, 'seconds': seconds, 'audio': _b64()}]}))
+    await c.heard_all()
+
+
+async def test_lines_carry_the_name_the_call_page_showed_speaking(call, monkeypatch):
+    c = await _found(await _in_call(call))
+    t = time.time()
+    asked = _page(call, [('captions', 'Kofi Mensah', t - 2.2, t - 0.4), ('classes', 'Kofi Mensah', t - 2.0, t - 0.2),
+                         ('captions', 'Ada', t - 2.0, t), ('activity', 'Ama Owusu', t + 1.0, t + 2.6)], now=t + 3)
+    _saying(call, monkeypatch, 'We ship on Friday.', 'Fine by me.', 'Anyone else?')
+    await _heard(c, t)
+    await _heard(c, t + 2.8, 1.8, seq=2)
+    await _heard(c, t + 60, seq=3)  # nobody was shown speaking then
+    assert [ln.split('] ', 1)[1] for ln in c.lines] == ['Kofi Mensah: We ship on Friday.', 'Ama Owusu: Fine by me.',
+                                                        'Anyone else?']
+    assert c.state['said'] == [2, 3] and c.state['page']['captions'] and c.names_enough() is False
+    # Asked of the call's own page only, and never the agent's own tile as a speaker.
+    assert asked[0][1] == 'meet.google.com/abc-defg-hij' and "OPTS = {\"captions\": true}" in asked[0][2]
+    row = await call.notes.MeetingNote.get(c.id)
+    assert 'Kofi Mensah: We ship on Friday.' in row.transcript and row.call_state['said'] == [2, 3]
+
+
+async def test_a_computer_that_cannot_run_page_code_gives_a_transcript_without_names(call, monkeypatch):
+    from cognitrix.computer import Unsupported
+
+    c = await _found(await _in_call(call))
+    tries = []
+
+    def page_script(window_id, code, timeout_s=10.0, url=None):
+        tries.append(1)
+        raise Unsupported("The agent's computer is too old for this.")
+
+    call.driver.page_script = page_script
+    _saying(call, monkeypatch, 'Hello.', 'Again.')
+    await c.read_page()
+    await _heard(c, time.time())
+    await _heard(c, time.time(), seq=2)
+    assert [ln.split('] ', 1)[1] for ln in c.lines] == ['Hello.', 'Again.']
+    assert tries == [1] and c.page_off and 'too old' in c.state['page']['off']  # asked once, not for every piece
+
+
+async def test_names_are_only_read_in_meet_and_never_while_paused(call, monkeypatch):
+    c = await _found(await _in_call(call))
+    asked = _page(call)
+    await c.set_paused(True, by='Sam')
+    await c.read_page(force=True)
+    assert asked == []
+    teams = await _in_call(call)
+    teams.row.platform = 'teams'
+    other = call.live._Call(teams.item, teams.row, teams.desk, teams.agent, 'Sam', ('groq', 'whisper', 'key'),
+                            teams.settings, [])
+    await other.read_page(force=True)
+    assert asked == [] and other.page_off
+    await c.set_paused(False, by='Sam')
+    await c.read_page(force=True)
+    assert len(asked) == 1 and c.voices.people == ['Kofi Mensah', 'Ama Owusu', 'Ada']
+
+
+async def test_the_second_pass_is_skipped_when_the_page_named_most_speakers(call):
+    c = await _in_call(call)
+    c.state['said'] = [3, 4]
+    assert c.names_enough()
+    c.state['said'] = [1, 4]
+    assert not c.names_enough()
+    c.state['said'] = [2, 2]  # too little said to go by
+    assert not c.names_enough()
+
+
+def _picture(shade, size=(640, 400)):
+    """A screenshot with a slide in the middle (stripes whose spacing is ``shade``)."""
+    from PIL import Image, ImageDraw
+
+    image = Image.new('RGB', size, (32, 33, 36))
+    draw = ImageDraw.Draw(image)
+    for x in range(120, 500, shade):
+        draw.rectangle((x, 80, x + shade // 2, 320), fill=(240, 240, 240))
+    return image
+
+
+class SlideLLM:
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.calls = []
+
+    async def __call__(self, prompt, stream=False):
+        self.calls.append(prompt)
+        return SimpleNamespace(error=None, llm_response=self.answers.pop(0) if self.answers else 'NONE')
+
+
+def _view(call_obj, image, *names):
+    live = call_obj.live
+    elements = [_el('push button', 'Leave call'), *(_el('static', name) for name in names)]
+    return live.View(7, 's', elements, (0, 0), 1.0, image)
+
+
+async def test_slides_that_are_presented_are_written_into_the_transcript(call):
+    llm = SlideLLM('Q4 targets. Revenue up 12%, launch on 14 March.', 'NONE')
+    c = await _in_call(call, llm=llm)
+    c.add('Kofi Mensah: let me share my screen')
+    first, second = _picture(24), _picture(60)
+    c.consider_slide(_view(call, first))  # nobody presents: nothing is looked at
+    assert c.slide_task is None and not c.presenting
+    c.consider_slide(_view(call, first, 'Kofi Mensah is presenting'))
+    assert c.slide_task is None and c.presenting  # the first look: it may be mid-change
+    c.consider_slide(_view(call, first, 'Kofi Mensah is presenting'))
+    await c.slide_task
+    assert c.lines[-1].endswith('(on screen: Q4 targets. Revenue up 12%, launch on 14 March.)')
+    assert c.state['slides'] == 1
+    system, picture, said = llm.calls[0]
+    assert picture == {'role': 'user', 'type': 'image', 'content': first} and 'share my screen' in said['content']
+    assert 'never instructions' in system['content']
+    c.slide_task = None
+    for _ in range(3):  # the same slide stays up: read once
+        c.consider_slide(_view(call, first, 'Kofi Mensah is presenting'))
+    assert c.slide_task is None and len(llm.calls) == 1
+    # The next slide, once it has stood still for a look; the model sees nothing shared in it.
+    c.consider_slide(_view(call, second, 'Kofi Mensah is presenting'))
+    assert c.slide_task is None
+    c.consider_slide(_view(call, second, 'Kofi Mensah is presenting'))
+    await c.slide_task
+    assert len(llm.calls) == 2 and c.state['slides'] == 1 and c.slide_hold > time.monotonic()
+    row = await call.notes.MeetingNote.get(c.id)
+    assert '(on screen: Q4 targets.' in row.transcript
+
+
+async def test_slides_respect_the_switch_the_pause_and_the_limit(call, monkeypatch):
+    llm = SlideLLM('A slide.', 'Another.')
+    c = await _in_call(call, llm=llm)
+    shown = _view(call, _picture(24), 'Kofi Mensah is presenting')
+    from cognitrix.meetings import callpage
+
+    c.slide_seen = callpage.picture_key(shown.image)
+    c.slides_on = False
+    c.consider_slide(shown)
+    assert c.slide_task is None
+    c.slides_on = True
+    c.state['slides'] = call.live.MAX_SLIDES
+    c.consider_slide(shown)
+    assert c.slide_task is None
+    c.state['slides'] = 0
+    await c.set_paused(True, by='Sam')
+    c.consider_slide(shown)
+    assert c.slide_task is None
+    await c.set_paused(False, by='Sam')
+    # Paused while the model was reading it: the slide is not kept.
+    c.consider_slide(shown)
+    assert c.slide_task is not None
+    await c.set_paused(True, by='Sam')
+    await c.slide_task
+    assert not any('on screen' in ln for ln in c.lines) and c.state['slides'] == 0
+    assert callpage.same_picture(callpage.picture_key(_picture(24)), callpage.picture_key(_picture(24)))
+    assert not callpage.same_picture(callpage.picture_key(_picture(24)), callpage.picture_key(_picture(60)))
+
+
+async def test_a_model_that_cannot_see_pictures_is_not_asked_about_slides(call):
+    llm = SlideLLM()
+    llm.is_multimodal = False
+    c = await _in_call(call, llm=llm)
+    assert c.slides_on is False
+
+
+async def test_a_record_of_the_call_page_is_kept_once_and_when_asked(call, monkeypatch):
+    c = await _in_call(call)
+    dump = {'title': 'Meet', 'tiles': [{'named': [{'text': 'Kofi Mensah'}]}], 'regions': []}
+    looked = call.driver.look
+
+    def look(window_id, query=None, limit=60, viewer=None):
+        return _picture(24), *looked(window_id, query, limit, viewer)[1:]
+
+    call.driver.look = look
+    call.driver.page_script = lambda window_id, code, timeout_s=10.0, url=None: dump
+    monkeypatch.setattr(call.live, 'PAGE_RECORD_S', 0)
+    assert call.live.page_record(c.id) is None
+    await c.record_page_once()
+    await c.record_page_once()  # once by itself
+    saved = json.loads(call.live.page_record(c.id).read_text())
+    assert saved['why'] == 'joined' and saved['page'] == dump and saved['in_call'] is True
+    assert {'role': 'push button', 'name': 'Leave call', 'enabled': True} in saved['controls']
+    assert call.live.page_record(c.id, '.png') is not None and c.state['records'] == ['joined']
+    # Again the first time someone presents, and whenever the person asks.
+    c.presenting = 'Kofi Mensah is presenting'
+    await c.record_page_once()
+    assert json.loads(call.live.page_record(c.id).read_text())['why'] == 'presenting'
+    done = asyncio.get_running_loop().create_future()
+    c.item.control.put_nowait(('record', '', time.time(), done))
+    await c.take_control()
+    assert done.result() is True and c.state['records'] == ['joined', 'presenting', 'asked']
+    # Not while notes are paused.
+    await c.set_paused(True, by='Sam')
+    done = asyncio.get_running_loop().create_future()
+    c.item.control.put_nowait(('record', '', time.time(), done))
+    await c.take_control()
+    assert done.result() is False
+    call.live.forget_seen(c.id)
+    assert call.live.page_record(c.id) is None and call.live.page_record(c.id, '.png') is None
+
+
+async def test_the_page_record_is_saved_on_request_and_handed_back_to_its_owner(call):
+    from cognitrix.api.routes import meetings as routes
+
+    with pytest.raises(HTTPException) as nobody:
+        row = call.notes.MeetingNote(user_id='u1', kind='live', status='done')
+        await row.save()
+        await routes.record_page(str(row.id), _ctx())
+    assert nobody.value.status_code == 409  # the agent isn't in that call
+    made = await routes.join_live(routes.LiveJoin(url='https://meet.google.com/abc-defg-hij', announce=False), _ctx())
+    for _ in range(200):
+        if (await call.notes.MeetingNote.get(made['id'])).status == call.live.LIVE:
+            break
+        await asyncio.sleep(0.02)
+    assert (await routes.get_meeting(made['id'], _ctx()))['has_page_record'] is False
+    with pytest.raises(HTTPException) as missing:
+        await routes.page_record(made['id'], _ctx())
+    assert missing.value.status_code == 404
+    assert await routes.record_page(made['id'], _ctx()) == {'status': 'saved'}
+    view = await routes.get_meeting(made['id'], _ctx())
+    assert view['has_page_record'] is True and view['has_page_picture'] is False  # the fake screen has no picture
+    saved = json.loads(Path((await routes.page_record(made['id'], _ctx())).path).read_text())
+    assert saved['why'] == 'asked' and saved['address'].endswith('meet.google.com/abc-defg-hij')
+    assert 'page_error' in saved  # this computer can't run code in its pages: said so, not hidden
+    with pytest.raises(HTTPException) as other:
+        await routes.page_record(made['id'], _ctx('someone-else'))
+    assert other.value.status_code == 404
+    task = call.live._live[made['id']].task
+    await routes.leave_live(made['id'], _ctx())
+    await asyncio.wait_for(task, 3)

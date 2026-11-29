@@ -53,7 +53,7 @@ it('answers the agent\'s question, steers it privately, talks in the call and pa
       case '/agents': return { data: [{ id: 'a1', name: 'Ada' }] };
       case '/meetings': return { data: { meetings: [meeting], voice_ready: true, ffmpeg: true } };
       case '/meetings/calendar': return { data: { connected: false, calls: [] } };
-      case '/meetings/m2': return { data: { ...meeting, transcript: '[00:01] Hello, the budget is tight', notes: '', guidance: [], watch_words: ['budget'], live_notes: '**So far**\nPrices discussed.' } };
+      case '/meetings/m2': return { data: { ...meeting, transcript: '[00:01] Hello, the budget is tight', notes: '', guidance: [], watch_words: ['budget'], live_notes: '**So far**\nPrices discussed.', has_page_record: true } };
       case '/meetings/search': return { data: { results: [{ id: 'm2', title: 'Pricing call', date: '2026-11-28', kind: 'live', snippet: '…prices go up…' }] } };
       default: throw new Error(`Unexpected GET ${path}`);
     }
@@ -87,6 +87,12 @@ it('answers the agent\'s question, steers it privately, talks in the call and pa
   fireEvent.click(screen.getByRole('button', { name: 'Send' }));
   await screen.findByText('Ada brings it up at the next pause.');
 
+  // A record of the call page as the agent reads it, and its downloads.
+  fireEvent.click(screen.getAllByRole('button', { name: 'Save what the agent sees' })[0]);
+  await screen.findByText(/^Saved\. Download it below/);
+  expect(screen.getAllByRole('button', { name: 'Page details' }).length).toBeGreaterThan(0);
+  expect(screen.queryByRole('button', { name: 'Screenshot' })).not.toBeInTheDocument();
+
   fireEvent.click(screen.getByRole('button', { name: 'Pause notes' }));
   await screen.findByText(/^Paused: nothing is kept/);
   expect(posted).toEqual([
@@ -94,6 +100,7 @@ it('answers the agent\'s question, steers it privately, talks in the call and pa
     ['/meetings/m2/say', { text: 'Thanks all' }],
     ['/meetings/m2/steer', { kind: 'note', text: 'No discounts' }],
     ['/meetings/m2/steer', { kind: 'raise', text: 'Ask about legal' }],
+    ['/meetings/m2/page-record', undefined],
     ['/meetings/m2/pause', { paused: true }],
   ]);
 

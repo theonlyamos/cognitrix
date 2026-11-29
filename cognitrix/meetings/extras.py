@@ -57,6 +57,8 @@ class MeetingSettings(Model):
     """After the call, transcribe the whole call again with the speakers told apart, where the provider can."""
     live_notes: bool = True
     """Keep running notes while the call goes on."""
+    slides: bool = True
+    """Write down what is presented in a call (each new slide is read by the agent's model)."""
 
     @validator('share', pre=True)
     def _share(cls, value):
@@ -66,7 +68,7 @@ class MeetingSettings(Model):
     def _text(cls, value):
         return value or ''
 
-    @validator('speaker_pass', 'live_notes', pre=True)
+    @validator('speaker_pass', 'live_notes', 'slides', pre=True)
     def _flag(cls, value):
         return True if value is None else value not in ('', 0, '0', False, 'false', 'False')
 
@@ -93,7 +95,7 @@ async def save_settings(user_id: str, **fields: Any) -> MeetingSettings:
     for name in ('watch_words', 'vocabulary'):
         if fields.get(name) is not None:
             changes[name] = str(fields[name])[:MAX_WORDS_TEXT]
-    for name in ('speaker_pass', 'live_notes'):
+    for name in ('speaker_pass', 'live_notes', 'slides'):
         if fields.get(name) is not None:
             changes[name] = bool(fields[name])
     if changes:
@@ -104,7 +106,7 @@ async def save_settings(user_id: str, **fields: Any) -> MeetingSettings:
 
 def settings_view(row: MeetingSettings) -> dict[str, Any]:
     return {'share': row.share, 'watch_words': row.watch_words, 'vocabulary': row.vocabulary,
-            'speaker_pass': row.speaker_pass, 'live_notes': row.live_notes}
+            'speaker_pass': row.speaker_pass, 'live_notes': row.live_notes, 'slides': row.slides}
 
 
 def words(text: str | list[str] | None) -> list[str]:

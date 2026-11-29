@@ -2,7 +2,9 @@
 
 Started by the supervisor with this desktop's DISPLAY, it hosts
 ``Driver(LinuxBackend(), sandbox=True)`` and answers ``POST /call`` on
-127.0.0.1 only (the supervisor is the only caller):
+127.0.0.1 only. The supervisor is the only caller: it hands the worker a
+token (``COGNITRIX_WORKER_TOKEN``) and sends it with every call, so another
+agent's programs in the same container can't drive this desktop:
 
     {"method": "look", "args": {...}, "actor": {...}}
     -> {"ok": true, "result": ..., "events": [...]}
@@ -13,6 +15,7 @@ Started by the supervisor with this desktop's DISPLAY, it hosts
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import logging
 import os
@@ -40,6 +43,8 @@ from cognitrix.computer.sandbox import (
 )
 
 logger = logging.getLogger('cognitrix.sandbox.worker')
+
+TOKEN_ENV = 'COGNITRIX_WORKER_TOKEN'
 
 _ERRORS = ((HumanControl, 'human_control'), (Stale, 'stale'), (Busy, 'busy'), (Blocked, 'blocked'),
            (Unsupported, 'unsupported'), (DriverError, 'driver'))
@@ -145,9 +150,34 @@ class Worker:
         last, self._last_recording = self._last_recording, None
         return last or {'steps': [], 'truncated': False}
 
+    # Code in a page of this desktop's own browser (see sandbox/pages.py).
+    def page_script(self, window_id: int, code: str, timeout_s: float = 10.0, url: str | None = None) -> dict:
+        from cognitrix.computer.sandbox import pages
+
+        held = self.driver.held_by
+        if held:
+            raise HumanControl(f'{held} has taken over this computer. Wait until they hand it back.')
+        info = self.driver.backend.window(int(window_id))
+        if info is None:
+            raise Stale('That window is gone. List the windows again.')
+        if info.blocked:
+            raise Blocked(f"Can't run code in this window: {info.blocked}.")
+        if 'chrom' not in (info.app or '').lower():
+            raise Unsupported("Code only runs in pages of this computer's Chromium browser.")
+        try:
+            value = pages.run(str(code), title=info.title or '', url=url or '', timeout_s=float(timeout_s))
+        except pages.PagesError as exc:
+            if exc.kind == 'unavailable':
+                raise Unsupported("This browser was started without page scripts. Close it and open it again; "
+                                  "if that doesn't help, update the agent's computer (Settings, Computer).") from None
+            if exc.kind == 'no_page':
+                raise Stale("The page isn't open in that window any more. Look at the window again.") from None
+            raise DriverError(str(exc)) from None
+        return {'value': value}
+
     METHODS = frozenset({'list_windows', 'window', 'open', 'look', 'act_on_element', 'set_text', 'click_point',
                          'type_text', 'press_key', 'scroll', 'stop_agent', 'hold', 'release', 'status',
-                         'record_start', 'record_status', 'record_stop'})
+                         'record_start', 'record_status', 'record_stop', 'page_script'})
 
     def call(self, method: str, args: dict, actor: dict | None) -> dict:
         if method not in self.METHODS:
@@ -159,7 +189,7 @@ class Worker:
             return {'ok': True, 'result': result, 'events': self._local.events}
         except TypeError as exc:
             return {'ok': False, 'error': 'bad_args', 'message': str(exc)}
-        except DriverError as exc:
+        except (DriverError, Unsupported) as exc:  # Unsupported is not a DriverError
             kind = next(name for cls, name in _ERRORS if isinstance(exc, cls))
             return {'ok': False, 'error': kind, 'message': str(exc), 'events': self._local.events}
         except Exception as exc:  # keep the worker alive
@@ -170,7 +200,9 @@ class Worker:
             current_actor.reset(token)
 
 
-def serve(worker: Worker, port: int, host: str = '127.0.0.1') -> ThreadingHTTPServer:
+def serve(worker: Worker, port: int, host: str = '127.0.0.1', token: str = '') -> ThreadingHTTPServer:
+    """``token``: what every call must carry (``X-Worker-Token``); none asked for when empty."""
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):  # quiet
             pass
@@ -178,6 +210,9 @@ def serve(worker: Worker, port: int, host: str = '127.0.0.1') -> ThreadingHTTPSe
         def do_POST(self):  # noqa: N802
             if self.path != '/call':
                 self.send_error(404)
+                return
+            if token and not hmac.compare_digest(self.headers.get('X-Worker-Token') or '', token):
+                self.send_error(403)
                 return
             try:
                 length = int(self.headers.get('Content-Length') or 0)
@@ -224,12 +259,14 @@ def main() -> None:
                         help="start this desktop's own accessibility bus (the agent has its own user)")
     opts = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
+    # Taken out of the environment at once: the apps this worker opens don't get it.
+    token = os.environ.pop(TOKEN_ENV, '')
     if opts.own_a11y:
         start_a11y_bus()
     from cognitrix.computer.linux import LinuxBackend
 
     worker = Worker(Driver(LinuxBackend(), sandbox=True))
-    serve(worker, opts.port).serve_forever()
+    serve(worker, opts.port, token=token).serve_forever()
 
 
 if __name__ == '__main__':

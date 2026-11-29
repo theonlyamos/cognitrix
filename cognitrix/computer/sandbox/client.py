@@ -748,8 +748,19 @@ class RemoteDriver:
                 except Exception:
                     logger.exception('computer-use listener failed')
         if not out.get('ok'):
+            if out.get('error') == 'bad_method':  # an image from before this call existed
+                raise Unsupported("The agent's computer is too old for this. Update it (Settings, Computer).")
             raise _ERRORS.get(out.get('error'), DriverError)(out.get('message') or 'The action failed.')
         return out.get('result')
+
+    def page_script(self, window_id: int, code: str, timeout_s: float = 10.0, url: str | None = None) -> Any:
+        """Run ``code`` (the body of an async function) in the page a Chromium
+        window of this desktop shows, and return what it returned (plain
+        data). ``url``: an address the page must be on. Raises Unsupported on
+        a computer that can't do this, Stale when the page is gone."""
+        out = self._call('page_script', window_id=int(window_id), code=str(code), timeout_s=float(timeout_s),
+                         url=url)
+        return (out or {}).get('value')
 
     def list_windows(self, query: str | None = None) -> list[WindowInfo]:
         return [window_from_dict(w) for w in self._call('list_windows', query=query) or []]

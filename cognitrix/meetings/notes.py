@@ -65,9 +65,13 @@ WORKING = (QUEUED, TRANSCRIBING, WRITING)
 
 NOTES_PROMPT = """You write the notes of a meeting from its transcript.
 
-The transcript comes from speech recognition: it has no speaker names, and
-some words are wrong. Work out who is speaking only where the transcript
-makes it clear (people being addressed by name, or saying their own).
+The transcript comes from speech recognition, and some words are wrong. A
+name in front of a line ("Ama Owusu: ...") is who the call's page showed
+speaking then; trust it, though it can be off where people talked over each
+other. For a line without a name, work out who is speaking only where the
+transcript makes it clear (people being addressed by name, or saying their
+own). A line "(on screen: ...)" is what someone was presenting at that
+moment: use it for names, numbers and decisions, as shown rather than said.
 
 Write Markdown with exactly these sections:
 

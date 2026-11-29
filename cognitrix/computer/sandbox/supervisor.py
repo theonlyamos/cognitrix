@@ -95,6 +95,7 @@ class Desktop:
     user: AgentUser | None = None  # the agent's own Linux user (None: everything runs as 'agent')
     xauth: str = ''  # this display's X cookie file: only its own agent's apps can connect
     audio: DesktopAudio | None = None  # its own speaker and microphone (calls)
+    worker_token: str = field(default_factory=lambda: secrets.token_hex(16))  # only we may call its worker
     started: float = field(default_factory=time.time)
     last_used: float = field(default_factory=time.time)
 
@@ -211,6 +212,9 @@ class Supervisor:
             env = desk.user.env(desk.name, env)
             command = ['dbus-run-session', '--', *command, '--own-a11y']
             as_user = desk.user.popen_kwargs()
+        # The worker listens on this machine's loopback, where every agent's
+        # programs can connect: it only answers calls that carry this token.
+        env = dict(env, COGNITRIX_WORKER_TOKEN=desk.worker_token)
         desk.procs['worker'] = subprocess.Popen(  # noqa: S603
             command, env=env, stdout=None, stderr=None, start_new_session=True, cwd=env.get('HOME'), **as_user)
         if not _wait_for(lambda: self._worker_up(desk), 20):
@@ -286,7 +290,8 @@ class Supervisor:
 
     def _call_worker(self, desk: Desktop, body: dict, timeout: float = 120) -> dict:
         req = urllib.request.Request(f'http://127.0.0.1:{desk.worker_port}/call', data=json.dumps(body).encode(),
-                                     headers={'Content-Type': 'application/json'})
+                                     headers={'Content-Type': 'application/json',
+                                              'X-Worker-Token': desk.worker_token})
         with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 (fixed local URL)
             return json.loads(resp.read())
 

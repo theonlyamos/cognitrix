@@ -62,7 +62,7 @@ It runs as a **desktop app** (Windows, macOS, Linux), a **self-hosted web app**,
 - **Any MCP server**, added per user.
 - **Chat apps.** Talk to your agents from Telegram, Slack, Discord, Microsoft Teams, WhatsApp or SMS (Twilio).
 - **Agent email.** Give each agent its own address on a mailbox you connect, and it answers mail as a chat.
-- **Meetings.** Agents can join Google Meet, Microsoft Teams and Zoom calls from their sandbox browser and take notes.
+- **Meetings.** Agents can join Google Meet, Microsoft Teams and Zoom calls from their sandbox browser and take notes. In Google Meet the transcript says who spoke (read from the call page), and slides or screens that are presented are written down too.
 - **Payments.** Agents can ask to pay at a checkout; every payment needs your OK and stays within limits you set.
 - **Code editors.** `cognitrix acp` lets Zed, JetBrains IDEs and other [Agent Client Protocol](https://agentclientprotocol.com) editors chat with your agents.
 - **An HTTP API** with scoped keys and an OpenAI-compatible endpoint. See [API access](#api-access).
