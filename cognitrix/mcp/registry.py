@@ -54,6 +54,9 @@ def config_from_row(row: Any) -> MCPServerConfig:
         env=_load_json_object(row.env) or None,
         headers=_load_json_object(row.headers) or None,
         timeout=int(row.timeout or 30),
+        working_directory=getattr(row, 'cwd', None) or None,
+        tool_timeout=int(getattr(row, 'tool_timeout', None) or 0) or None,
+        restart=getattr(row, 'restart', None) is not False,
         enabled=bool(row.enabled),
         id=str(row.id),
         owner_id=str(row.owner_id) if row.owner_id else None,
@@ -179,6 +182,9 @@ async def prepare(client: Any, config: MCPServerConfig) -> str | None:
         return await _prepare_oauth(client, config)
     if client.is_connected(config.key):
         return None
+    if config.key in getattr(client, 'stopped', ()):
+        return (f"'{config.name}' stopped and is set not to start again by itself. "
+                "The person can start it with Test under Settings > Connections.")
     try:
         config = await _with_saved_secrets(config)
     except ValueError as exc:

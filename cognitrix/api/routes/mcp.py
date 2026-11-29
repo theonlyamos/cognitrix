@@ -39,11 +39,13 @@ mcp_api = APIRouter(prefix='/mcp/servers')
 KEEP = '***'
 _NAME = re.compile(r'^[A-Za-z0-9_-]{1,40}$')
 Transport = Literal['http', 'sse', 'stdio']
+# 'auto' is only an input: the server is asked which of http / sse it speaks.
+TransportChoice = Literal['auto', 'http', 'sse', 'stdio']
 
 
 class ServerBody(BaseModel):
     name: str
-    transport: Transport = 'http'
+    transport: TransportChoice = 'http'
     description: str = ''
     url: str | None = None
     headers: dict[str, str] = {}
@@ -51,13 +53,16 @@ class ServerBody(BaseModel):
     args: list[str] = []
     env: dict[str, str] = {}
     timeout: int = 30
+    cwd: str | None = None
+    tool_timeout: int | None = None
+    restart: bool = True
     enabled: bool = True
     shared: bool = False
 
 
 class ServerUpdate(BaseModel):
     name: str | None = None
-    transport: Transport | None = None
+    transport: TransportChoice | None = None
     description: str | None = None
     url: str | None = None
     headers: dict[str, str] | None = None
@@ -65,7 +70,16 @@ class ServerUpdate(BaseModel):
     args: list[str] | None = None
     env: dict[str, str] | None = None
     timeout: int | None = None
+    cwd: str | None = None
+    tool_timeout: int | None = None
+    restart: bool | None = None
     enabled: bool | None = None
+
+
+class CheckBody(ServerBody):
+    """A server to try before it is saved. ``id`` is set when editing one."""
+    name: str = ''
+    id: str | None = None
 
 
 def _desktop() -> bool:
@@ -94,6 +108,9 @@ def _project(config: MCPServerConfig, *, can_edit: bool, connected: bool) -> dic
         'header_names': sorted((config.headers or {}).keys()) if can_edit else [],
         'env_names': sorted((config.env or {}).keys()) if can_edit else [],
         'timeout': config.timeout,
+        'cwd': (config.working_directory or '') if can_edit else '',
+        'tool_timeout': config.tool_timeout,
+        'restart': config.restart,
         'enabled': config.enabled,
         'shared': not config.owner_id,
         'source': 'database' if config.id else 'config_file',
@@ -155,6 +172,48 @@ def _merge_secrets(new: dict[str, str], old: dict[str, str] | None) -> dict[str,
     return merged
 
 
+def _connect_seconds(value: Any) -> int:
+    try:
+        return max(5, min(int(value or 30), 300))
+    except (TypeError, ValueError):
+        return 30
+
+
+def _tool_seconds(value: Any) -> int | None:
+    """A per-server tool time limit: 10 seconds to a day, or None for the app-wide one."""
+    try:
+        seconds = int(value or 0)
+    except (TypeError, ValueError):
+        return None
+    return max(10, min(seconds, 86400)) if seconds > 0 else None
+
+
+def _folder(value: str | None) -> str | None:
+    """The folder a command runs in, checked to exist on this machine."""
+    text = (value or '').strip()
+    if not text:
+        return None
+    path = os.path.abspath(os.path.expanduser(text))
+    if not os.path.isdir(path):
+        raise HTTPException(status_code=400, detail=f"Couldn't find the folder {text} on this machine")
+    return path
+
+
+async def _pick_transport(transport: str, url: str | None, *, allow_private: bool) -> str:
+    """Turn 'auto' into what the server speaks: http unless only the older SSE answers."""
+    if transport != 'auto':
+        return transport
+    from cognitrix.mcp import oauth
+
+    address = (url or '').strip()
+    response = await oauth.probe(address, allow_private=allow_private)
+    if response is not None and response.status_code in (404, 405):
+        return 'sse'
+    if response is None and urlparse(address).path.rstrip('/').endswith('/sse'):
+        return 'sse'
+    return 'http'
+
+
 async def _validate(
     *, name: str, transport: str, url: str | None, command: str | None,
     owner: str | None, admin: bool, exclude_key: str | None = None,
@@ -191,6 +250,8 @@ async def _disconnect(key: str) -> None:
     from cognitrix.mcp.client import get_dynamic_client
 
     client = await get_dynamic_client()
+    # Changing or testing a server by hand lets one that stopped start again.
+    client.stopped.discard(key)
     if client.is_connected(key):
         await client.disconnect_from_server(key)
 
@@ -223,17 +284,21 @@ async def add_server(body: ServerBody, ctx: AuthContext = Depends(jwt_only)):
         command=body.command, owner=owner, admin=admin,
     )
     stdio = body.transport == 'stdio'
+    transport = await _pick_transport(body.transport, url, allow_private=admin or _desktop())
     row = MCPServer(
         name=name,
         owner_id=owner,
-        transport=body.transport,
+        transport=transport,
         description=body.description.strip(),
         url=url,
         command=body.command.strip() if stdio and body.command else None,
         args=[str(a) for a in body.args] if stdio else [],
         env=_sealed(_merge_secrets(body.env, None)) if stdio else '',
         headers='' if stdio else _sealed(_merge_secrets(body.headers, None)),
-        timeout=max(5, min(int(body.timeout or 30), 300)),
+        timeout=_connect_seconds(body.timeout),
+        cwd=_folder(body.cwd) if stdio else None,
+        tool_timeout=_tool_seconds(body.tool_timeout),
+        restart=bool(body.restart),
         enabled=body.enabled,
     )
     await row.save()
@@ -259,11 +324,20 @@ async def update_server(server_id: str, body: ServerUpdate, ctx: AuthContext = D
         owner=config.owner_id, admin=admin, exclude_key=config.key,
     )
     stdio = transport == 'stdio'
+    transport = await _pick_transport(transport, url, allow_private=admin or _desktop())
     changes: dict[str, Any] = {'name': name, 'transport': transport, 'url': url}
     if body.description is not None:
         changes['description'] = body.description.strip()
     if body.timeout is not None:
-        changes['timeout'] = max(5, min(int(body.timeout), 300))
+        changes['timeout'] = _connect_seconds(body.timeout)
+    if 'tool_timeout' in body.model_fields_set:
+        changes['tool_timeout'] = _tool_seconds(body.tool_timeout)
+    if body.restart is not None:
+        changes['restart'] = bool(body.restart)
+    if stdio and body.cwd is not None:
+        changes['cwd'] = _folder(body.cwd)
+    if not stdio:
+        changes['cwd'] = None
     if body.enabled is not None:
         changes['enabled'] = body.enabled
     if stdio:
@@ -298,6 +372,78 @@ async def delete_server(server_id: str, ctx: AuthContext = Depends(jwt_only)):
     # SQLite rejects. An id filter still deletes one row.
     await MCPServer.delete_many({'id': config.id})
     return {'deleted': True}
+
+
+@mcp_api.post('/check')
+async def check_server(body: CheckBody, ctx: AuthContext = Depends(jwt_only)):
+    """Try a server that isn't saved yet (or an edit that isn't saved yet).
+
+    Connects with a throwaway client, lists the tools and disconnects.
+    ``needs_sign_in`` is true when a web server answers with a sign-in
+    request: adding it opens the browser to sign in.
+    """
+    import time
+
+    from cognitrix.mcp import oauth
+    from cognitrix.mcp.client import DynamicMCPClient
+    from cognitrix.mcp.server_manager import MCPTransportType
+
+    admin = await is_admin(ctx.user)
+    me = owner_key(ctx.user)
+    allow_private = admin or _desktop()
+    existing = await _find(body.id, ctx) if body.id else None
+    if existing is not None and not await _can_edit(existing, ctx, admin):
+        raise HTTPException(status_code=403, detail="You can't change this server")
+    stdio = body.transport == 'stdio'
+    if stdio:
+        if not admin:
+            raise HTTPException(
+                status_code=403, detail="Only an admin can add servers that run a command on this machine")
+        if not (body.command or '').strip():
+            raise HTTPException(status_code=400, detail="A command is required for a stdio server")
+        url = None
+    else:
+        url = await _check_url(body.url, allow_private=allow_private)
+    result: dict[str, Any] = {'connected': False, 'tools': [], 'error': None, 'needs_sign_in': False, 'ms': None}
+    headers = _merge_secrets(body.headers, existing.headers if existing else None)
+    if not stdio and not headers.get('Authorization') and await oauth.needs_sign_in(url, allow_private=allow_private):
+        result['needs_sign_in'] = True
+        return result
+    transport = await _pick_transport(body.transport, url, allow_private=allow_private)
+    config = MCPServerConfig(
+        name=body.name.strip() or 'server',
+        transport=MCPTransportType(transport),
+        url=url,
+        command=(body.command or '').strip() or None,
+        args=[str(a) for a in body.args] if stdio else [],
+        env=(_merge_secrets(body.env, existing.env if existing else None) or None) if stdio else None,
+        working_directory=_folder(body.cwd) if stdio else None,
+        headers=None if stdio else (headers or None),
+        timeout=_connect_seconds(body.timeout),
+        owner_id=me,
+    )
+    try:
+        config = await registry._with_saved_secrets(config)
+    except ValueError:
+        result['error'] = "A saved sign-in named in the headers can't be used with this address."
+        return result
+    client = DynamicMCPClient()
+    started = time.monotonic()
+    try:
+        if not await client.connect_to_server(config):
+            result['error'] = (
+                "Couldn't start the command. Check the command, its arguments and the folder." if stdio
+                else "Couldn't connect. Check the address and headers."
+            )
+            return result
+        tools = await client.list_tools(config.key)
+        result['ms'] = int((time.monotonic() - started) * 1000)
+        result['connected'] = True
+        result['transport'] = transport
+        result['tools'] = [_tool_row(config, t) for t in tools or []]
+        return result
+    finally:
+        await client.disconnect_all()
 
 
 @mcp_api.post('/{server_ref}/test')

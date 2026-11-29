@@ -1,8 +1,9 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { ConnectedAppsCard } from './ConnectedAppsCard';
-import { signInNeeded } from './SafetyNotices';
+import { ConnectionsList } from './ConnectionsList';
+import { signInNeeded } from '@/components/SafetyNotices';
 import type { AppList, CatalogApp, ProviderSetup } from '@/lib/apps';
+import type { McpServer } from '@/lib/mcp';
 
 const apps = vi.hoisted(() => ({
   listApps: vi.fn(),
@@ -31,6 +32,32 @@ vi.mock('@/lib/apps', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/apps')>()),
   ...apps,
 }));
+
+const mcp = vi.hoisted(() => ({
+  listMcpServers: vi.fn(),
+  listMcpServerTools: vi.fn(),
+  addMcpServer: vi.fn(),
+  updateMcpServer: vi.fn(),
+  deleteMcpServer: vi.fn(),
+  testMcpServer: vi.fn(),
+  checkMcpServer: vi.fn(),
+}));
+
+vi.mock('@/lib/mcp', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/mcp')>()),
+  ...mcp,
+}));
+
+const own: McpServer = {
+  id: 'srv-1', ref: 'srv-1', name: 'notion', description: '', transport: 'http',
+  url: 'https://mcp.example.com/mcp', command: null, args: [], header_names: ['Authorization'], env_names: [],
+  timeout: 30, enabled: true, shared: false, source: 'database', can_edit: true, connected: false,
+};
+const shared: McpServer = {
+  ...own, id: null, ref: 'files', name: 'files', transport: 'stdio', url: null, command: 'npx',
+  header_names: [], shared: true, source: 'config_file', can_edit: false,
+};
+const noServers = { servers: [], can_add_local: false, can_add_shared: false };
 
 const base: CatalogApp = {
   id: 'gmail', name: 'Gmail', description: 'Search and read mail.', category: 'Google', auth: 'provider',
@@ -82,6 +109,9 @@ const calendarOn: CatalogApp = {
 
 beforeEach(() => {
   Object.values(apps).forEach((fn) => fn.mockReset());
+  Object.values(mcp).forEach((fn) => fn.mockReset());
+  mcp.listMcpServers.mockResolvedValue(noServers);
+  mcp.listMcpServerTools.mockResolvedValue({ connected: true, tools: [], error: null });
   apps.listApps.mockResolvedValue(listing());
   apps.getSetupGuide.mockResolvedValue([slackSetup]);
   apps.signInWithBrowser.mockImplementation(async (start: () => Promise<unknown>) => {
@@ -90,54 +120,100 @@ beforeEach(() => {
   });
 });
 
-describe('ConnectedAppsCard', () => {
-  it('shows each app with its state and who it is signed in as', async () => {
-    render(<ConnectedAppsCard />);
+describe('ConnectionsList', () => {
+  it('lists signed-in apps first, with the ones that need a new sign-in on top', async () => {
+    render(<ConnectionsList />);
     expect(await screen.findByText('Gmail')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Connect' })).toBeInTheDocument();
+    const rows = screen.getAllByRole('button', { name: / details$/ }).map((b) => b.getAttribute('aria-label'));
+    expect(rows).toEqual(['Google Calendar details', 'GitHub details']);
+    expect(screen.getByText('Needs reconnect')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Reconnect' })).toBeInTheDocument();
-    expect(screen.getByText('needs reconnect')).toBeInTheDocument();
-    expect(screen.getByText('bob')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Disconnect' })).toBeInTheDocument();
+    expect(screen.getByText('Signed in as bob')).toBeInTheDocument();
+    // Apps still to connect sit under "More apps".
+    expect(screen.getByRole('button', { name: 'Connect Gmail' })).toBeInTheDocument();
     expect(screen.getByText('Not set up on this server')).toBeInTheDocument();
     // Admins get a way into the setup steps.
-    expect(screen.getByRole('button', { name: 'Set up Google' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Set up Google sign-in' })).toBeInTheDocument();
   });
 
   it('connects through the browser sign-in and reloads', async () => {
     apps.startAppSignIn.mockResolvedValue({ flow_id: 'f', authorize_url: 'https://accounts.google.com/o' });
-    render(<ConnectedAppsCard />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Connect' }));
+    render(<ConnectionsList />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Connect Gmail' }));
     await waitFor(() => expect(apps.startAppSignIn).toHaveBeenCalledWith('gmail'));
     await waitFor(() => expect(apps.listApps).toHaveBeenCalledTimes(2));
   });
 
   it('shows a sign-in failure next to the app', async () => {
     apps.signInWithBrowser.mockResolvedValue({ status: 'error', error: 'Sign-in was cancelled.' });
-    render(<ConnectedAppsCard />);
+    render(<ConnectionsList />);
     fireEvent.click(await screen.findByRole('button', { name: 'Reconnect' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Sign-in was cancelled.');
   });
 
-  it('adds an app by address', async () => {
-    apps.addCustomApp.mockResolvedValue({ connection: {}, flow: { flow_id: 'f', authorize_url: 'https://auth.example.com' } });
-    render(<ConnectedAppsCard />);
-    fireEvent.click(await screen.findByRole('button', { name: '+ Add an app by address' }));
-    fireEvent.change(screen.getByPlaceholderText('tracker'), { target: { value: 'tracker' } });
-    fireEvent.change(screen.getByPlaceholderText('https://mcp.example.com/mcp'), { target: { value: 'https://mcp.example.com/mcp' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Add' }));
-    await waitFor(() => expect(apps.addCustomApp).toHaveBeenCalledWith('tracker', 'https://mcp.example.com/mcp'));
+  it('searches and filters the list', async () => {
+    mcp.listMcpServers.mockResolvedValue({ ...noServers, servers: [own] });
+    render(<ConnectionsList />);
+    await screen.findByText('notion');
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search apps and servers' }), { target: { value: 'git' } });
+    expect(screen.queryByText('notion')).not.toBeInTheDocument();
+    expect(screen.getByText('GitHub')).toBeInTheDocument();
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search apps and servers' }), { target: { value: '' } });
+    fireEvent.click(screen.getByRole('radio', { name: 'Custom servers' }));
+    expect(screen.getByText('notion')).toBeInTheDocument();
+    expect(screen.queryByText('GitHub')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Connect Gmail' })).not.toBeInTheDocument();
+  });
+
+  it('opens a server row to show its tools, and only lets you change your own', async () => {
+    mcp.listMcpServers.mockResolvedValue({ ...noServers, servers: [own, shared] });
+    mcp.listMcpServerTools.mockResolvedValue({
+      connected: true, error: null,
+      tools: [
+        { name: 'search', description: '', read_only: true, asks_first: false },
+        { name: 'delete_page', description: '', read_only: false, asks_first: true },
+      ],
+    });
+    render(<ConnectionsList />);
+    expect(await screen.findByText('shared · mcp.json')).toBeInTheDocument();
+    expect(screen.getAllByRole('switch')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'notion details' }));
+    await waitFor(() => expect(mcp.listMcpServerTools).toHaveBeenCalledWith('srv-1'));
+    const tools = await screen.findByRole('status', { name: 'notion tools' });
+    expect(tools).toHaveTextContent('2 tools · 1 run without asking, 1 ask first');
+    expect(tools).toHaveTextContent('delete_page (asks first)');
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'files details' }));
+    expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument();
+    expect(screen.getByText('Set up in mcp.json on this machine.')).toBeInTheDocument();
+  });
+
+  it('turns a server off, and asks before removing it', async () => {
+    mcp.listMcpServers.mockResolvedValue({ ...noServers, servers: [own] });
+    mcp.updateMcpServer.mockResolvedValue(own);
+    mcp.deleteMcpServer.mockResolvedValue(undefined);
+    render(<ConnectionsList />);
+    fireEvent.click(await screen.findByRole('switch', { name: 'notion on' }));
+    await waitFor(() => expect(mcp.updateMcpServer).toHaveBeenCalledWith('srv-1', { enabled: false }));
+    fireEvent.click(screen.getByRole('button', { name: 'notion details' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
+    expect(mcp.deleteMcpServer).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Yes, remove' }));
+    await waitFor(() => expect(mcp.deleteMcpServer).toHaveBeenCalledWith('srv-1'));
   });
 });
 
-describe('ConnectedAppsCard extras', () => {
+describe('ConnectionsList extras', () => {
   it('turns an extra permission on and offers to reconnect when it needs a new sign-in', async () => {
     apps.listApps.mockResolvedValue(listing({ apps: [gmailOn, calendarOn], is_admin: false }));
     apps.setAppOptions.mockResolvedValue({});
     apps.startAppSignIn.mockResolvedValue({ flow_id: 'f', authorize_url: 'https://accounts.google.com/o' });
-    render(<ConnectedAppsCard />);
+    render(<ConnectionsList />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Gmail details' }));
     fireEvent.click(await screen.findByRole('checkbox', { name: /Send email/ }));
     await waitFor(() => expect(apps.setAppOptions).toHaveBeenCalledWith('gmail', ['send']));
+    fireEvent.click(screen.getByRole('button', { name: 'Google Calendar details' }));
     expect(screen.getByRole('checkbox', { name: /Create and change events/ })).toBeChecked();
     fireEvent.click(await screen.findByRole('button', { name: 'Reconnect to allow' }));
     await waitFor(() => expect(apps.startAppSignIn).toHaveBeenCalledWith('google-calendar'));
@@ -154,7 +230,8 @@ describe('ConnectedAppsCard extras', () => {
         { label: "Gmail's server answers", ok: false, detail: "The Gmail MCP API isn't turned on." },
       ],
     });
-    render(<ConnectedAppsCard />);
+    render(<ConnectionsList />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Gmail details' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Test Gmail' }));
     const result = await screen.findByRole('status', { name: 'Gmail test' });
     expect(result).toHaveTextContent("Failed: Gmail's server answers");
@@ -164,7 +241,7 @@ describe('ConnectedAppsCard extras', () => {
   it('walks an admin through setting up a provider and checks it', async () => {
     apps.saveProviderClient.mockResolvedValue({ ...slackSetup, source: 'saved', client_id: '12.34' });
     apps.testProviderClient.mockResolvedValue({ ok: true, checks: [{ label: 'Slack accepts the client', ok: true, detail: '' }] });
-    render(<ConnectedAppsCard />);
+    render(<ConnectionsList />);
     fireEvent.click(await screen.findByRole('button', { name: 'Set up Slack' }));
     expect(screen.getByText('Create a Slack app from this manifest')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Copy app manifest' })).toBeInTheDocument();
@@ -181,7 +258,7 @@ describe('ConnectedAppsCard extras', () => {
   it('keeps Composio off until a key is added, then finds and connects apps', async () => {
     apps.listApps.mockResolvedValue(listing({ is_admin: false, composio: { has_key: false, hint: null, connections: [] } }));
     apps.saveComposioKey.mockResolvedValue({ has_key: true, hint: '…good' });
-    render(<ConnectedAppsCard />);
+    render(<ConnectionsList />);
     expect(await screen.findByText(/passes through its\s+servers/)).toBeInTheDocument();
     expect(screen.queryByRole('search')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Add a Composio API key' }));

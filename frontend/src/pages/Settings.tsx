@@ -10,11 +10,7 @@ import { useT, type MessageKey, tr } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { useSystemInfo } from '@/hooks/useSystemInfo';
 import { VoiceSettingsCard } from '@/components/VoiceSettingsCard';
-import { McpServersCard } from '@/components/McpServersCard';
-import { ConnectedAppsCard } from '@/components/ConnectedAppsCard';
-import { ChatChannelsCard } from '@/components/ChatChannelsCard';
-import { AgentEmailCard } from '@/components/AgentEmailCard';
-import { CredentialsCard } from '@/components/CredentialsCard';
+import { ConnectionsSettings } from '@/components/connections/ConnectionsSettings';
 import { ComputerAppsCard } from '@/components/ComputerAppsCard';
 import { ComputerSandboxCard } from '@/components/ComputerSandboxCard';
 import { ProviderKeys } from '@/components/settings/ProviderKeys';
@@ -531,33 +527,7 @@ function SectionBody({ id, desktopApp, admin }: { id: SectionId; desktopApp: boo
         </>
       );
     case 'apps':
-      return (
-        <>
-          <SectionHeader title={tr('ui.settings.connections')} description={tr('ui.settings.theAppsAccountsAndChannels')} />
-          <SubHeading>{tr('ui.settings.connectedApps')}</SubHeading>
-          <p className="mb-2 text-[12.5px] leading-snug text-fg-dim">{tr('ui.settings.signInToAppsSo')}</p>
-          <ConnectedAppsCard />
-
-          <SubHeading className="mt-7">{tr('ui.settings.savedSignIns')}</SubHeading>
-          <div id="saved-sign-ins" className="scroll-mt-4 rounded-[12px] border border-line bg-panel p-3.5">
-            <CredentialsCard />
-          </div>
-
-          <SubHeading className="mt-7"><span id="chat-apps" className="scroll-mt-4">{tr('ui.settings.chatApps')}</span></SubHeading>
-          <p className="mb-2 text-[12.5px] leading-snug text-fg-dim">{tr('ui.settings.chatWithYourAgentsFrom')}</p>
-          <ChatChannelsCard />
-
-          <SubHeading className="mt-7"><span id="agent-email" className="scroll-mt-4">{tr('ui.settings.agentEmail')}</span></SubHeading>
-          <p className="mb-2 text-[12.5px] leading-snug text-fg-dim">{tr('ui.settings.giveEachAgentItsOwn')}</p>
-          <AgentEmailCard />
-
-          <SubHeading className="mt-7">{tr('ui.settings.mcpServers')}</SubHeading>
-          <div id="mcp-servers" className="scroll-mt-4 rounded-[12px] border border-line bg-panel p-3.5">
-            <McpServersCard />
-          </div>
-          <AppSettings page="apps" />
-        </>
-      );
+      return <ConnectionsSettings />;
     case 'computers':
       return (
         <>

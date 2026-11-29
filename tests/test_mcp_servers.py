@@ -270,3 +270,157 @@ async def test_admin_stdio_server_lists_tools_and_writes_need_approval(db, tmp_p
     wrapper = create_mcp_tool_wrapper('notes', {'name': 'execute_sql', 'annotations': {}}, created['id'])
     assert wrapper.approval_mode == 'always'
     assert tools
+
+
+# ---------------------------------------------------------------- advanced settings
+
+STOPPING_SCRIPT = textwrap.dedent('''
+    import os
+    from mcp.server.mcpserver import MCPServer
+
+    server = MCPServer("flaky")
+
+    @server.tool()
+    def where() -> str:
+        """Say which folder this runs in."""
+        return os.getcwd()
+
+    @server.tool()
+    def stop() -> str:
+        """Stop the server without answering."""
+        os._exit(1)
+
+    server.run()
+''')
+
+
+async def test_check_tries_a_server_before_it_is_saved(db, tmp_path):
+    from cognitrix.api.routes import mcp
+    from cognitrix.models.mcp_server import MCPServer
+
+    admin, member = await _admin_and_member()
+    script = tmp_path / 'notes_server.py'
+    script.write_text(SERVER_SCRIPT)
+    result = await mcp.check_server(
+        mcp.CheckBody(transport='stdio', command=sys.executable, args=[str(script)]), _ctx(admin))
+    assert result['connected'] is True, result
+    assert {t['name'] for t in result['tools']} == {'read_note', 'delete_note'}
+    assert isinstance(result['ms'], int)
+    assert not await MCPServer.all()  # nothing was saved
+
+    bad = await mcp.check_server(
+        mcp.CheckBody(transport='stdio', command=sys.executable, args=[str(tmp_path / 'missing.py')]), _ctx(admin))
+    assert bad['connected'] is False and bad['error']
+
+    with pytest.raises(HTTPException) as denied:
+        await mcp.check_server(mcp.CheckBody(transport='stdio', command=sys.executable), _ctx(member))
+    assert denied.value.status_code == 403
+
+
+async def test_check_says_when_a_web_server_wants_a_sign_in(db, monkeypatch):
+    from cognitrix.api.routes import mcp
+    from cognitrix.mcp import oauth
+
+    _, member = await _admin_and_member()
+
+    async def wants_sign_in(url, *, allow_private=False):
+        return True
+
+    monkeypatch.setattr(oauth, 'needs_sign_in', wants_sign_in)
+    result = await mcp.check_server(mcp.CheckBody(transport='auto', url='https://mcp.example.com/mcp'), _ctx(member))
+    assert result == {'connected': False, 'tools': [], 'error': None, 'needs_sign_in': True, 'ms': None}
+
+
+async def test_working_folder_tool_time_limit_and_restart_are_saved(db, tmp_path):
+    from cognitrix.api.routes import mcp
+    from cognitrix.mcp import registry
+
+    admin, _ = await _admin_and_member()
+    script = tmp_path / 'flaky.py'
+    script.write_text(STOPPING_SCRIPT)
+    folder = tmp_path / 'work'
+    folder.mkdir()
+
+    with pytest.raises(HTTPException) as missing:
+        await mcp.add_server(mcp.ServerBody(
+            name='flaky', transport='stdio', command=sys.executable, args=[str(script)],
+            cwd=str(tmp_path / 'nowhere')), _ctx(admin))
+    assert missing.value.status_code == 400
+
+    created = await mcp.add_server(mcp.ServerBody(
+        name='flaky', transport='stdio', command=sys.executable, args=[str(script)],
+        cwd=str(folder), tool_timeout=120, timeout=45), _ctx(admin))
+    assert created['cwd'] == str(folder)
+    assert created['tool_timeout'] == 120 and created['timeout'] == 45 and created['restart'] is True
+
+    config = await registry.resolve(created['id'], admin.id)
+    assert config.working_directory == str(folder) and config.tool_timeout == 120 and config.restart is True
+
+    from cognitrix.mcp.client import get_dynamic_client
+    client = await get_dynamic_client()
+    assert await registry.prepare(client, config) is None
+    where = await client.call_tool(config.key, 'where', {})
+    assert str(folder) in str(where)
+
+    # The server dies mid-call: it is started again, and the call is not repeated.
+    stopped = await client.call_tool(config.key, 'stop', {})
+    assert 'started again' in str(stopped)
+    assert client.is_connected(config.key)
+
+    # With restart off it stays stopped until someone tests it by hand.
+    updated = await mcp.update_server(created['id'], mcp.ServerUpdate(restart=False, tool_timeout=0), _ctx(admin))
+    assert updated['restart'] is False and updated['tool_timeout'] is None
+    config = await registry.resolve(created['id'], admin.id)
+    assert await registry.prepare(client, config) is None
+    assert 'not to start again' in str(await client.call_tool(config.key, 'stop', {}))
+    assert not client.is_connected(config.key)
+    assert 'set not to start again' in (await registry.prepare(client, config) or '')
+    tested = await mcp.test_server(created['id'], _ctx(admin))
+    assert tested['connected'] is True
+
+
+async def test_auto_connection_type_falls_back_to_sse(db, monkeypatch):
+    from cognitrix.api.routes import mcp
+    from cognitrix.mcp import oauth
+
+    _, member = await _admin_and_member()
+
+    class Reply:
+        def __init__(self, status):
+            self.status_code = status
+
+    async def old_server(url, token=None, *, allow_private=False):
+        return Reply(405)
+
+    monkeypatch.setattr(oauth, 'probe', old_server)
+    created = await mcp.add_server(mcp.ServerBody(name='old', transport='auto', url='https://old.example.com/sse'),
+                                   _ctx(member))
+    assert created['transport'] == 'sse'
+
+    async def new_server(url, token=None, *, allow_private=False):
+        return Reply(200)
+
+    monkeypatch.setattr(oauth, 'probe', new_server)
+    created = await mcp.add_server(mcp.ServerBody(name='new', transport='auto', url='https://new.example.com/mcp'),
+                                   _ctx(member))
+    assert created['transport'] == 'http'
+
+
+async def test_listing_tools_reconnects_when_the_connection_died_while_idle(db, tmp_path):
+    from cognitrix.api.routes import mcp
+    from cognitrix.mcp import registry
+    from cognitrix.mcp.client import get_dynamic_client
+
+    admin, _ = await _admin_and_member()
+    script = tmp_path / 'notes_server.py'
+    script.write_text(SERVER_SCRIPT)
+    created = await mcp.add_server(
+        mcp.ServerBody(name='notes', transport='stdio', command=sys.executable, args=[str(script)]), _ctx(admin))
+    config = await registry.resolve(created['id'], admin.id)
+    client = await get_dynamic_client()
+    assert await registry.prepare(client, config) is None
+    await client.connections[config.key]['streams'][1].aclose()  # the pipe to the server goes away
+
+    tools = await mcp.server_tools(created['id'], _ctx(admin))
+    assert tools['connected'] is True
+    assert {t['name'] for t in tools['tools']} == {'read_note', 'delete_note'}

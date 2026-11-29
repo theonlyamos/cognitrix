@@ -16,7 +16,14 @@ export interface McpServer {
   /** Names only: header and env values never come back from the server. */
   header_names: string[];
   env_names: string[];
+  /** Seconds to wait for the server to connect or start. */
   timeout: number;
+  /** Folder a command runs in ('' when not set). */
+  cwd?: string;
+  /** Most seconds one tool call may run; null follows the app-wide limit. */
+  tool_timeout?: number | null;
+  /** Start a local server again when it stops. */
+  restart?: boolean;
   enabled: boolean;
   shared: boolean;
   source: 'database' | 'config_file';
@@ -38,7 +45,8 @@ export interface McpServerList {
 
 export interface McpServerInput {
   name: string;
-  transport: McpTransport;
+  /** 'auto' asks the server which of http / sse it speaks. */
+  transport: McpTransport | 'auto';
   description?: string;
   url?: string | null;
   /** A value of KEEP_SECRET keeps the stored value for that name. */
@@ -46,8 +54,20 @@ export interface McpServerInput {
   command?: string | null;
   args?: string[];
   env?: Record<string, string>;
+  timeout?: number;
+  cwd?: string | null;
+  tool_timeout?: number | null;
+  restart?: boolean;
   enabled?: boolean;
   shared?: boolean;
+}
+
+/** The result of trying a server before it is saved. */
+export interface McpCheckResult extends McpTestResult {
+  /** The server answered with a sign-in request: adding it opens the browser. */
+  needs_sign_in: boolean;
+  /** How long connecting and listing the tools took. */
+  ms: number | null;
 }
 
 export interface McpToolInfo {
@@ -98,4 +118,15 @@ export async function deleteMcpServer(id: string): Promise<void> {
 
 export async function testMcpServer(ref: string): Promise<McpTestResult> {
   return (await api.post<McpTestResult>(`/mcp/servers/${encodeURIComponent(ref)}/test`)).data;
+}
+
+/** Try a server that isn't saved yet. Pass `id` when checking an edit, so "***" values resolve. */
+export async function checkMcpServer(input: Partial<McpServerInput> & { id?: string | null }): Promise<McpCheckResult> {
+  return (await api.post<McpCheckResult>('/mcp/servers/check', input)).data;
+}
+
+/** Tools that run without asking by default, and tools that ask first. */
+export function splitTools(tools: McpToolInfo[]): { free: McpToolInfo[]; asks: McpToolInfo[] } {
+  const asks = tools.filter((t) => t.asks_first ?? !t.read_only);
+  return { free: tools.filter((t) => !asks.includes(t)), asks };
 }

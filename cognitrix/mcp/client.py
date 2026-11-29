@@ -27,6 +27,25 @@ logger = logging.getLogger('cognitrix.log')
 # loop) forever. Cap every server call.
 DEFAULT_MCP_TIMEOUT = 30
 
+
+def connect_timeout(server_config: MCPServerConfig) -> float:
+    """Seconds to wait for this server to connect: its own setting, else the default."""
+    try:
+        seconds = float(server_config.timeout or DEFAULT_MCP_TIMEOUT)
+    except (TypeError, ValueError):
+        seconds = DEFAULT_MCP_TIMEOUT
+    return max(5.0, min(seconds, 300.0))
+
+
+def _looks_stopped(error: BaseException) -> bool:
+    """Whether a failed call means the server's connection is gone, not that the call was wrong."""
+    import anyio
+
+    if isinstance(error, (anyio.ClosedResourceError, anyio.BrokenResourceError, anyio.EndOfStream,
+                          BrokenPipeError, ConnectionError)):
+        return True
+    return 'connection closed' in str(error).lower()
+
 # Tell servers this client can show their screens (MCP Apps). Servers only
 # attach UI to tools for clients that say so.
 UI_EXTENSION = 'io.modelcontextprotocol/ui'
@@ -66,6 +85,9 @@ class DynamicMCPClient:
         # connection key -> tool name -> the tool's screen (MCP Apps), as
         # {'resource_uri', 'visibility'}; only tools that have one.
         self.tool_ui: dict[str, dict[str, dict[str, Any]]] = {}
+        # Local servers that stopped and are set not to start again by
+        # themselves (cleared when someone connects them by hand).
+        self.stopped: set[str] = set()
 
     async def connect_to_server(self, server_config: MCPServerConfig) -> bool:
         """Connect to an MCP server based on its configuration"""
@@ -134,7 +156,8 @@ class DynamicMCPClient:
             server_params = StdioServerParameters(
                 command=command,
                 args=args,
-                env=server_config.env
+                env=server_config.env,
+                cwd=server_config.working_directory or None,
             )
 
             # Create exit stack for resource management
@@ -149,7 +172,7 @@ class DynamicMCPClient:
             # disconnect or the error path below) would then run in a different
             # task and raise "cancel scope in a different task". asyncio.timeout
             # cancels the current task, keeping enter and exit on the same task.
-            async with asyncio.timeout(DEFAULT_MCP_TIMEOUT):
+            async with asyncio.timeout(connect_timeout(server_config)):
                 stdio_transport = await exit_stack.enter_async_context(
                     stdio_client(server_params)
                 )
@@ -194,9 +217,9 @@ class DynamicMCPClient:
             # asyncio.timeout (not wait_for) keeps this on the current task so the
             # anyio context managers are closed on the same task they're entered
             # (see the STDIO path for the full rationale).
-            async with asyncio.timeout(DEFAULT_MCP_TIMEOUT):
+            async with asyncio.timeout(connect_timeout(server_config)):
                 sse_transport = await exit_stack.enter_async_context(
-                    sse_client(url=server_config.url)
+                    sse_client(url=server_config.url, headers=server_config.headers or None)
                 )
                 read_stream, write_stream = sse_transport
                 session = await exit_stack.enter_async_context(
@@ -242,7 +265,7 @@ class DynamicMCPClient:
             # asyncio.timeout (not wait_for) keeps this on the current task so the
             # anyio context managers are closed on the same task they're entered
             # (see the STDIO path for the full rationale).
-            async with asyncio.timeout(DEFAULT_MCP_TIMEOUT):
+            async with asyncio.timeout(connect_timeout(server_config)):
                 # mcp 2.x takes headers via a pre-built client; the transport
                 # owns its lifecycle only when it creates the client itself.
                 http_client = await exit_stack.enter_async_context(
@@ -277,29 +300,24 @@ class DynamicMCPClient:
 
     async def disconnect_from_server(self, server_name: str) -> bool:
         """Disconnect from a specific server"""
-        try:
-            if server_name in self.exit_stacks:
-                await self.exit_stacks[server_name].aclose()
-                del self.exit_stacks[server_name]
-
-            if server_name in self.sessions:
-                del self.sessions[server_name]
-
-            if server_name in self.connections:
-                del self.connections[server_name]
-
-            self.tool_annotations.pop(server_name, None)
-            self.tool_ui.pop(server_name, None)
-
-            # Update connection status
-            update_connection_status(server_name, False)
-
-            logger.info(f"Disconnected from MCP server: {server_name}")
-            return True
-
-        except Exception as e:
-            logger.error(f"Error disconnecting from server {server_name}: {e}")
-            return False
+        stack = self.exit_stacks.pop(server_name, None)
+        ok = True
+        if stack is not None:
+            try:
+                await stack.aclose()
+            except Exception as e:
+                # A stopped server, or a close from another task than the one
+                # that connected: the connection is still forgotten below, so
+                # the next call connects afresh instead of reusing a dead one.
+                logger.error(f"Error disconnecting from server {server_name}: {e}")
+                ok = False
+        self.sessions.pop(server_name, None)
+        self.connections.pop(server_name, None)
+        self.tool_annotations.pop(server_name, None)
+        self.tool_ui.pop(server_name, None)
+        update_connection_status(server_name, False)
+        logger.info(f"Disconnected from MCP server: {server_name}")
+        return ok
 
     async def disconnect_all(self):
         """Disconnect from all servers"""
@@ -326,7 +344,7 @@ class DynamicMCPClient:
         """Get list of connected server names"""
         return list(self.sessions.keys())
 
-    async def list_tools(self, server_name: str) -> list[dict[str, Any]] | None:
+    async def list_tools(self, server_name: str, *, _retry: bool = True) -> list[dict[str, Any]] | None:
         """List tools available on a specific server"""
         if server_name not in self.sessions:
             logger.error(f"Not connected to server: {server_name}")
@@ -361,6 +379,13 @@ class DynamicMCPClient:
             return None
         except Exception as e:
             logger.error(f"Error listing tools for server {server_name}: {e}")
+            if _retry and _looks_stopped(e):
+                # The connection died while idle. Listing is safe to repeat,
+                # so connect afresh and ask once more.
+                config = (self.connections.get(server_name) or {}).get('config')
+                await self.disconnect_from_server(server_name)
+                if config is not None and await self.connect_to_server(config):
+                    return await self.list_tools(server_name, _retry=False)
             return None
 
     async def call_tool(self, server_name: str, tool_name: str, arguments: dict[str, Any]) -> Any | None:
@@ -376,7 +401,9 @@ class DynamicMCPClient:
             # browser tools, database queries and builds.
             from cognitrix.agents.base import tool_timeout_seconds
 
-            limit = tool_timeout_seconds()
+            config = (self.connections.get(server_name) or {}).get('config')
+            # The server's own limit (Advanced settings) wins over the app-wide one.
+            limit = float(getattr(config, 'tool_timeout', None) or 0) or tool_timeout_seconds()
             result = await asyncio.wait_for(
                 session.call_tool(tool_name, arguments), timeout=limit
             )
@@ -388,7 +415,31 @@ class DynamicMCPClient:
             return f"Error: MCP tool '{tool_name}' timed out after {limit:g}s"
         except Exception as e:
             logger.error(f"Error calling tool {tool_name} on server {server_name}: {e}")
+            if _looks_stopped(e):
+                return await self._after_stop(server_name, tool_name)
             return None
+
+    async def _after_stop(self, server_name: str, tool_name: str) -> str:
+        """A server's connection died mid-call: drop it, and start a local one again.
+
+        The call is not repeated here: it may have run before the server
+        stopped, so the agent decides whether to try again.
+        """
+        config = (self.connections.get(server_name) or {}).get('config')
+        await self.disconnect_from_server(server_name)
+        name = getattr(config, 'name', None) or server_name
+        local = getattr(config, 'transport', None) == MCPTransportType.STDIO
+        if config is None or not local:
+            # Remote servers reconnect on the next call (registry.prepare).
+            return f"Error: lost the connection to '{name}' while running '{tool_name}'. Try again."
+        if not getattr(config, 'restart', True):
+            self.stopped.add(server_name)
+            return (f"Error: '{name}' stopped while running '{tool_name}', and it is set not to start again. "
+                    "The person can start it with Test under Settings > Connections.")
+        if await self.connect_to_server(config):
+            return (f"Error: '{name}' stopped while running '{tool_name}'. It was started again; "
+                    "check whether the action happened before trying again.")
+        return f"Error: '{name}' stopped while running '{tool_name}' and could not be started again."
 
     async def list_resources(self, server_name: str) -> list[dict[str, Any]] | None:
         """List resources available on a specific server"""

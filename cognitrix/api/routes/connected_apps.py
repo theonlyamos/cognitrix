@@ -230,6 +230,9 @@ class CustomAppBody(BaseModel):
     url: str
     client_id: str | None = None
     client_secret: str | None = None
+    description: str = ''
+    timeout: int = 30
+    tool_timeout: int | None = None
 
 
 @apps_api.post('/apps/custom')
@@ -246,6 +249,9 @@ async def add_custom_app(body: CustomAppBody, request: Request, ctx: AuthContext
     signs_in = await oauth.needs_sign_in(url, allow_private=allow_private)
     row = MCPServer(
         name=name, owner_id=me, transport='http', url=url, enabled=True,
+        description=body.description.strip(),
+        timeout=mcp_routes._connect_seconds(body.timeout),
+        tool_timeout=mcp_routes._tool_seconds(body.tool_timeout),
         auth_type='oauth' if signs_in else 'none', status='' if signs_in else 'connected', account='',
     )
     await row.save()
