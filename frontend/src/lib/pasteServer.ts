@@ -35,16 +35,41 @@ export function nameFromUrl(url: string): string {
   }
 }
 
+// Programs that run another package or script: the name comes from that
+// package, not from "npx".
+const LAUNCHERS = new Set(['npx', 'bunx', 'uvx', 'pipx', 'pnpm', 'yarn', 'bun', 'uv', 'deno', 'node', 'python', 'python3', 'py']);
+const SUBCOMMANDS = new Set(['dlx', 'run', 'x', 'exec', 'tool']);
+// Flags that stand alone. Any other flag may take the next word as its value.
+const SWITCHES = new Set(['-y', '--yes', '-q', '--quiet', '-s', '--silent', '-u', '-i', '-t', '-it', '--rm', '-A', '-B', '-E', '-I']);
+
+const baseName = (path: string) => path.replace(/\\/g, '/').split('/').pop() ?? path;
+
+/** What a launcher is asked to run: the first plain word that isn't a flag or
+ *  a flag's value. Values are skipped because they can be tokens. */
+function launched(args: string[]): string | null {
+  for (let i = 0; i < args.length; i += 1) {
+    const word = args[i];
+    const before = args[i - 1] ?? '';
+    if (before === '-m') return word; // python -m package
+    if (word.startsWith('-') || word.includes('=') || SUBCOMMANDS.has(word)) continue;
+    if (before.startsWith('-') && !before.includes('=') && !SWITCHES.has(before)) continue;
+    return word;
+  }
+  return null;
+}
+
+/** A name for a pasted command. Only the program, or the package a known
+ *  launcher runs, is used: other arguments may hold a token, and a shared
+ *  server's name is shown to everyone. */
 export function nameFromCommand(command: string, args: string[]): string {
-  const words = args.filter((a) => !a.startsWith('-'));
-  const pick = [...words].reverse().find((a) => /mcp|server/i.test(a)) ?? words[0] ?? command;
-  const base = pick.replace(/\\/g, '/').split('/').pop() ?? pick;
-  const stripped = base
+  const program = baseName(command).replace(/\.(exe|cmd|bat)$/i, '');
+  const pick = LAUNCHERS.has(program.toLowerCase()) ? launched(args) ?? program : program;
+  const stripped = baseName(pick)
     .replace(/@[\w.^~-]+$/, '') // a version: pkg@1.2.3
     .replace(/\.(py|js|mjs|ts|exe)$/i, '')
     .replace(/^(mcp-server-|server-|mcp-)/i, '')
     .replace(/(-mcp-server|-mcp|-server)$/i, '');
-  return cleanName(stripped.toLowerCase()) || cleanName(command.toLowerCase());
+  return cleanName(stripped.toLowerCase()) || cleanName(program.toLowerCase());
 }
 
 /** Split a command line the way a shell would, keeping quoted parts whole. */
@@ -95,7 +120,7 @@ function fromEntry(name: string, entry: Record<string, unknown>, count: number):
     return {
       kind: 'local', source: 'config', name: cleanName(name) || nameFromCommand(entry.command, args),
       command: entry.command.trim(), args, env: record(entry.env),
-      cwd: typeof entry.cwd === 'string' ? entry.cwd : undefined, count,
+      cwd: typeof entry.cwd === 'string' ? entry.cwd : typeof entry.working_directory === 'string' ? entry.working_directory : undefined, count,
     };
   }
   return null;
@@ -117,10 +142,14 @@ function fromJson(text: string): PastedServer | null {
   const top = data as Record<string, unknown>;
   const direct = fromEntry('', top, 1);
   if (direct) return direct;
-  const holder = [top.mcpServers, top.servers, top.mcp_servers, top]
-    .find((v) => v && typeof v === 'object' && !Array.isArray(v)) as Record<string, unknown> | undefined;
-  if (!holder) return null;
-  const servers = Object.entries(holder).filter(([, v]) => v && typeof v === 'object' && !Array.isArray(v));
+  const isEntry = (v: unknown) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+  // Cognitrix's own mcp.json keeps a list: {"servers": [{"name": …}, …]}.
+  const list = [top.servers, top.mcpServers, top.mcp_servers].find((v) => Array.isArray(v)) as unknown[] | undefined;
+  const holder = [top.mcpServers, top.servers, top.mcp_servers, top].find(isEntry) as Record<string, unknown> | undefined;
+  if (!list && !holder) return null;
+  const servers: [string, unknown][] = list
+    ? list.filter(isEntry).map((v) => [String((v as Record<string, unknown>).name ?? ''), v])
+    : Object.entries(holder!).filter(([, v]) => isEntry(v));
   for (const [name, entry] of servers) {
     const found = fromEntry(name, entry as Record<string, unknown>, servers.length);
     if (found) return found;
@@ -137,7 +166,13 @@ export function parsePastedServer(raw: string): PastedServer | null {
     if (parsed || text.startsWith('{')) return parsed;
   }
   if (/^https?:\/\/\S+$/i.test(text)) {
-    return { kind: 'web', source: 'address', name: nameFromUrl(text), url: text, transport: /\/sse\/?$/i.test(new URL(text).pathname) ? 'sse' : undefined };
+    let path: string;
+    try {
+      path = new URL(text).pathname; // throws on a bad port and the like
+    } catch {
+      return null;
+    }
+    return { kind: 'web', source: 'address', name: nameFromUrl(text), url: text, transport: /\/sse\/?$/i.test(path) ? 'sse' : undefined };
   }
   if (text.includes('\n')) return null;
   const words = splitCommand(text);

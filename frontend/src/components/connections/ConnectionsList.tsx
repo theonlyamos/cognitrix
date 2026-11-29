@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { ChevronDown, ChevronRight, Pencil, Play, Plus, Search, Trash2 } from 'lucide-react';
 import { errorMessage } from '@/lib/api';
 import {
@@ -48,7 +48,7 @@ type Filter = 'all' | 'apps' | 'servers';
  *  in, or a plain MCP server. */
 type Mine =
   | { kind: 'app'; key: string; name: string; app: CatalogApp; conn: AppConnection }
-  | { kind: 'custom'; key: string; name: string; conn: AppConnection }
+  | { kind: 'custom'; key: string; name: string; conn: AppConnection; server?: McpServer }
   | { kind: 'server'; key: string; name: string; server: McpServer };
 
 const needsAttention = (item: Mine) => item.kind !== 'server' && item.conn.status === 'needs_reauth';
@@ -91,7 +91,14 @@ export function ConnectionsList({ addSignal = 0 }: {
   };
 
   useEffect(() => { void load(); }, []);
-  useEffect(() => { if (addSignal > 0) setModal({ server: null }); }, [addSignal]);
+  // Only a new click opens the dialog: coming back to this tab mounts the
+  // list again with the old count, which must not reopen a dismissed dialog.
+  const seenSignal = useRef(addSignal);
+  useEffect(() => {
+    if (addSignal === seenSignal.current) return;
+    seenSignal.current = addSignal;
+    setModal({ server: null });
+  }, [addSignal]);
 
   const mine = useMemo<Mine[]>(() => {
     if (!apps || !servers) return [];
@@ -99,7 +106,11 @@ export function ConnectionsList({ addSignal = 0 }: {
     for (const app of apps.apps) {
       if (app.connection && app.connection.status !== 'signed_out') list.push({ kind: 'app', key: `app:${app.id}`, name: app.name, app, conn: app.connection });
     }
-    for (const conn of apps.custom) list.push({ kind: 'custom', key: `srv:${conn.server_id}`, name: conn.name, conn });
+    for (const conn of apps.custom) {
+      // The owner's editable copy, for the time limits and headers.
+      const server = servers.servers.find((s) => s.id === conn.server_id);
+      list.push({ kind: 'custom', key: `srv:${conn.server_id}`, name: conn.name, conn, server });
+    }
     for (const server of servers.servers) {
       if (!isConnectedApp(server)) list.push({ kind: 'server', key: `srv:${server.ref}`, name: server.name, server });
     }
@@ -207,6 +218,17 @@ export function ConnectionsList({ addSignal = 0 }: {
     );
   };
 
+  const tokenForm = (app: CatalogApp, working: boolean, className: string) => (
+    <form onSubmit={saveToken(app)} className={cn('flex flex-wrap items-end gap-2', className)} aria-label={tr('ui.connections.connectionsList.nameToken', { name: app.name })}>
+      <div className="min-w-[220px] flex-1">
+        <Field label={tr('ui.connections.connectionsList.accessToken')} hint={app.token_help || undefined}>
+          <Input type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)} placeholder="ghp_…" />
+        </Field>
+      </div>
+      <button type="submit" disabled={!token.trim() || working} className={buttonClass}>{tr('ui.connections.connectionsList.saveToken')}</button>
+    </form>
+  );
+
   const removeButtons = (key: string, what: 'disconnect' | 'remove', onRemove: () => void) => removing === key ? (
     <>
       <button type="button" disabled={busy === key} onClick={onRemove}
@@ -255,12 +277,18 @@ export function ConnectionsList({ addSignal = 0 }: {
       dot = stale ? 'warn' : c.status === 'connected' ? 'ok' : null;
       if (stale || c.status === 'signed_out') {
         const can = item.kind === 'custom' || item.app.available;
-        control = can && (
+        control = can ? (
           <button type="button" disabled={working} className={stale ? primaryButtonClass : buttonClass}
             onClick={() => void (item.kind === 'app' ? connect(item.app) : signIn(c))}>
             {working ? tr('ui.connections.connectionsList.waitingForSignIn') : stale ? tr('ui.connections.connectionsList.reconnect') : tr('ui.connections.connectionsList.signIn')}
           </button>
-        );
+        ) : item.kind === 'app' && item.app.token_help ? (
+          // No browser sign-in on this server: a new token is the way back in.
+          <button type="button" className={stale ? primaryButtonClass : buttonClass}
+            onClick={() => { setOpen(item.key); setTokenFor(item.app.id); setToken(''); }}>
+            {tr('ui.connections.connectionsList.useAToken')}
+          </button>
+        ) : null;
       }
     }
 
@@ -305,6 +333,9 @@ export function ConnectionsList({ addSignal = 0 }: {
                       onChange={(e) => void run(item.key, async () => {
                         const current = item.conn.options || [];
                         await setAppOptions(item.app.id, e.target.checked ? [...current, option.id] : current.filter((o) => o !== option.id));
+                        // The option decides which tools agents get: list them again.
+                        if (item.conn.status === 'connected' && item.conn.enabled) void loadTools(item.key, item.conn.server_id);
+                        else setTools((t) => { const next = { ...t }; delete next[item.key]; return next; });
                       })} />
                     <span>
                       {option.label}
@@ -319,6 +350,7 @@ export function ConnectionsList({ addSignal = 0 }: {
                 </div>
               );
             })}
+            {item.kind === 'app' && tokenFor === item.app.id && tokenForm(item.app, working, '')}
             {toolsBlock(item)}
             {item.kind === 'app' && checks[item.key] && <CheckList result={checks[item.key]} label={tr('ui.connections.connectionsList.nameTest', { name: item.name })} />}
             <div className="flex flex-wrap items-center gap-2">
@@ -337,6 +369,16 @@ export function ConnectionsList({ addSignal = 0 }: {
               {item.kind === 'server' && item.server.can_edit && (
                 <button type="button" onClick={() => setModal({ server: item.server })} className={cn(buttonClass, 'gap-1.5')}>
                   <Pencil size={13} aria-hidden />{tr('ui.connections.connectionsList.edit')}
+                </button>
+              )}
+              {item.kind === 'custom' && item.server?.can_edit && (
+                <button type="button" onClick={() => setModal({ server: item.server! })} className={cn(buttonClass, 'gap-1.5')}>
+                  <Pencil size={13} aria-hidden />{tr('ui.connections.connectionsList.edit')}
+                </button>
+              )}
+              {item.kind === 'app' && item.app.token_help && (stale || item.conn.status === 'signed_out') && (
+                <button type="button" onClick={() => { setTokenFor(tokenFor === item.app.id ? null : item.app.id); setToken(''); }} className={buttonClass}>
+                  {tr('ui.connections.connectionsList.useAToken')}
                 </button>
               )}
               {item.kind === 'custom' && item.conn.status === 'connected' && (
@@ -431,16 +473,7 @@ export function ConnectionsList({ addSignal = 0 }: {
                       ) : app.setup}
                     </p>
                   )}
-                  {tokenFor === app.id && (
-                    <form onSubmit={saveToken(app)} className="mt-3 flex flex-wrap items-end gap-2 sm:pl-12" aria-label={tr('ui.connections.connectionsList.nameToken', { name: app.name })}>
-                      <div className="min-w-[220px] flex-1">
-                        <Field label={tr('ui.connections.connectionsList.accessToken')} hint={app.token_help || undefined}>
-                          <Input type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)} placeholder="ghp_…" />
-                        </Field>
-                      </div>
-                      <button type="submit" disabled={!token.trim() || working} className={buttonClass}>{tr('ui.connections.connectionsList.saveToken')}</button>
-                    </form>
-                  )}
+                  {tokenFor === app.id && tokenForm(app, working, 'mt-3 sm:pl-12')}
                   {errors[key] && <p role="alert" className="mt-2 text-[12px] text-danger-ink sm:pl-12">{errors[key]}</p>}
                 </div>
               );

@@ -173,18 +173,30 @@ def tool_timeout_seconds() -> float | None:
 
 
 
-def _limit_for(tool: Any, app_limit: float | None) -> float | None:
+async def _limit_for(tool: Any, params: Any, agent: Any, app_limit: float | None) -> float | None:
     """Most seconds this call may run: an MCP server's own limit wins over the app's.
 
+    Covers a server's own tools, the same tools wrapped for a task run, and
+    Run Mcp Tool (which names its server in the arguments). The server's
+    saved setting is read now, so a changed or cleared limit applies at once.
     The MCP client stops the call at the server's limit and says so; the few
     seconds added here let that answer through before this outer limit.
     """
-    key = getattr(tool, '_mcp_server', None)
-    if not key:
-        return app_limit
-    from cognitrix.mcp.client import server_tool_limit
+    inner = getattr(tool, '__dict__', {}).get('_delegate') or tool
+    key = getattr(inner, '_mcp_server', None)
+    own: float | None = None
+    try:
+        from cognitrix.mcp import registry
 
-    own = server_tool_limit(key) or getattr(tool, '_mcp_time_limit', None)
+        name = _normal_tool_key(getattr(inner, 'name', ''))
+        if key:
+            own = await registry.tool_limit(str(key), getattr(inner, '_mcp_time_limit', None))
+        elif getattr(inner, 'category', None) == 'mcp' and name == 'run_mcp_tool' and isinstance(params, dict):
+            server = str(params.get('server') or '')
+            config = next((c for c in await registry.agent_servers(agent) if registry.matches(c, server)), None)
+            own = float(config.tool_timeout) if config is not None and config.tool_timeout else None
+    except Exception:
+        logger.exception("Could not read an MCP server's tool time limit")
     return own + 10 if own else app_limit
 
 
@@ -977,7 +989,8 @@ class AgentManager:
                             # A worker thread can't be stopped: cancelling only
                             # its awaiter would free the slot and path lock while
                             # it still runs, so sync tools keep their own limits.
-                            limit = None if getattr(tool, 'runs_in_thread', False) else _limit_for(tool, time_limit)
+                            limit = (None if getattr(tool, 'runs_in_thread', False)
+                                     else await _limit_for(tool, params, self.agent, time_limit))
                             try:
                                 async with asyncio.timeout(limit):
                                     result = await resilient_manager.run_tool(

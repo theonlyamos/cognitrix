@@ -1,4 +1,4 @@
-import { useEffect, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { Check, ChevronDown, ChevronRight, ClipboardPaste, Globe, Play, SquareTerminal, X } from 'lucide-react';
 import { errorMessage } from '@/lib/api';
 import { addCustomApp, signInWithBrowser } from '@/lib/apps';
@@ -45,6 +45,9 @@ interface Draft {
   cwd: string;
   timeout: string;
   toolMinutes: string;
+  /** The saved limit and how it was shown, so an untouched field saves the
+   *  exact seconds back (10 seconds shows as 0.2 minutes). */
+  toolSaved: { minutes: string; seconds: number } | null;
   restart: boolean;
   shared: boolean;
 }
@@ -54,7 +57,7 @@ const BLANK: Pair[] = [{ key: '', value: '' }];
 const EMPTY: Draft = {
   kind: 'web', name: '', autoName: true, description: '', url: '', transport: 'auto', signIn: 'auto',
   clientId: '', clientSecret: '', headers: BLANK, command: '', args: [], env: BLANK, cwd: '',
-  timeout: '30', toolMinutes: '', restart: true, shared: false,
+  timeout: '30', toolMinutes: '', toolSaved: null, restart: true, shared: false,
 };
 
 const pairs = (values: Record<string, string> | undefined): Pair[] => {
@@ -65,6 +68,7 @@ const pairs = (values: Record<string, string> | undefined): Pair[] => {
 function draftFromServer(server: McpServer): Draft {
   // Stored values never come back, so existing names start as "keep".
   const keep = (names: string[]) => (names.length ? names.map((key) => ({ key, value: KEEP_SECRET })) : BLANK);
+  const toolMinutes = server.tool_timeout ? String(Math.round(server.tool_timeout / 6) / 10) : '';
   return {
     ...EMPTY,
     kind: server.transport === 'stdio' ? 'local' : 'web',
@@ -80,7 +84,8 @@ function draftFromServer(server: McpServer): Draft {
     env: keep(server.env_names),
     cwd: server.cwd ?? '',
     timeout: String(server.timeout || 30),
-    toolMinutes: server.tool_timeout ? String(Math.round(server.tool_timeout / 6) / 10) : '',
+    toolMinutes,
+    toolSaved: server.tool_timeout ? { minutes: toolMinutes, seconds: server.tool_timeout } : null,
     restart: server.restart !== false,
     shared: server.shared,
   };
@@ -125,7 +130,7 @@ function inputFrom(draft: Draft): McpServerInput {
     env: local ? toRecord(draft.env) : {},
     cwd: local ? draft.cwd.trim() : null,
     timeout: seconds(draft.timeout, 30),
-    tool_timeout: toolSeconds(draft.toolMinutes),
+    tool_timeout: draft.toolSaved && draft.toolSaved.minutes === draft.toolMinutes ? draft.toolSaved.seconds : toolSeconds(draft.toolMinutes),
     restart: draft.restart,
   };
 }
@@ -155,6 +160,12 @@ export function AddServerModal({ open, server, canAddLocal, canAddShared, onClos
     setPasteText(''); setPasted(null); setAdvanced(false); setCheck(null); setBusy(null); setError('');
   }, [open, server]);
 
+  // A test answers for the draft it was asked about. If the form changed
+  // while it ran, the answer is dropped instead of shown against (and used
+  // to save) a different server.
+  const latest = useRef(draft);
+  latest.current = draft;
+
   const editing = Boolean(server?.id);
   const local = draft.kind === 'local';
   const set = (patch: Partial<Draft>) => { setDraft((d) => ({ ...d, ...patch })); setCheck(null); };
@@ -165,7 +176,13 @@ export function AddServerModal({ open, server, canAddLocal, canAddShared, onClos
     setError('');
     if (!text.trim()) { setPasted(null); return; }
     const found = parsePastedServer(text);
-    if (!found) { setPasted('unreadable'); return; }
+    if (!found) {
+      // What was filled in from the paste before no longer matches the box:
+      // empty it, so Add can't save the earlier server by mistake.
+      if (pasted && pasted !== 'unreadable') setDraft((d) => ({ ...EMPTY, shared: d.shared }));
+      setPasted('unreadable');
+      return;
+    }
     setPasted(found);
     setDraft((d) => draftFromPaste(found, d));
   };
@@ -178,9 +195,12 @@ export function AddServerModal({ open, server, canAddLocal, canAddShared, onClos
   const runCheck = async () => {
     setBusy('check');
     setError('');
+    const asked = draft;
     try {
-      setCheck(await checkMcpServer({ ...inputFrom(draft), id: server?.id ?? null }));
+      const result = await checkMcpServer({ ...inputFrom(asked), shared: asked.shared, id: server?.id ?? null });
+      if (latest.current === asked) setCheck(result);
     } catch (e) {
+      if (latest.current !== asked) return;
       setCheck(null);
       setError(errorMessage(e, tr('ui.connections.addServerModal.couldNotTestTheServer')));
     } finally {
@@ -218,6 +238,7 @@ export function AddServerModal({ open, server, canAddLocal, canAddShared, onClos
         }
         const added = await addCustomApp(input.name, input.url ?? '', {
           description: input.description, timeout: input.timeout, tool_timeout: input.tool_timeout,
+          transport: draft.transport, sign_in: own,
           ...(own ? { client_id: draft.clientId.trim(), client_secret: draft.clientSecret.trim() } : {}),
         });
         const extra = input.headers ?? {};
@@ -244,10 +265,13 @@ export function AddServerModal({ open, server, canAddLocal, canAddShared, onClos
 
   const footer = (
     <>
-      <button type="button" onClick={() => void runCheck()} disabled={!ready || busy !== null} className={cn(buttonClass, 'gap-1.5')}>
-        <Play size={12} aria-hidden />
-        {busy === 'check' ? tr('ui.connections.addServerModal.testing') : check ? tr('ui.connections.addServerModal.testAgain') : tr('ui.connections.addServerModal.testConnection')}
-      </button>
+      {/* A signed-in server is tested from its row, with its sign-in. */}
+      {server?.auth_type !== 'oauth' && (
+        <button type="button" onClick={() => void runCheck()} disabled={!ready || busy !== null} className={cn(buttonClass, 'gap-1.5')}>
+          <Play size={12} aria-hidden />
+          {busy === 'check' ? tr('ui.connections.addServerModal.testing') : check ? tr('ui.connections.addServerModal.testAgain') : tr('ui.connections.addServerModal.testConnection')}
+        </button>
+      )}
       <span className="flex-1" />
       <button type="button" onClick={onClose} className={quietButtonClass}>{tr('ui.connections.addServerModal.cancel')}</button>
       <button type="submit" form="add-server-form" disabled={!ready || busy !== null} className={primaryButtonClass}>

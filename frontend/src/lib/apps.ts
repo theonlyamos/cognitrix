@@ -203,6 +203,10 @@ export async function addCustomApp(name: string, url: string, extra: {
   description?: string;
   timeout?: number;
   tool_timeout?: number | null;
+  /** 'auto' lets the server say which it speaks. */
+  transport?: 'auto' | 'http' | 'sse';
+  /** Sign in even if the server also answers without one. */
+  sign_in?: boolean;
 } = {}): Promise<{
   connection: AppConnection;
   flow: SignInStart | null;

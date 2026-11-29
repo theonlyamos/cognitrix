@@ -224,6 +224,12 @@ async def _prepare_oauth(client: Any, config: MCPServerConfig) -> str | None:
     if client.is_connected(key):
         await client.disconnect_from_server(key)
     fresh = await MCPServer.get(config.id) or row
+    try:
+        # Other headers may name a saved sign-in ({{secret:NAME}}).
+        config = await _with_saved_secrets(config)
+    except ValueError as exc:
+        logger.warning("MCP server '%s' can't use its saved credential: %s", config.name, exc)
+        return f"'{config.name}' can't use its saved sign-in. Check the sign-in named in its headers under Settings › Agent access."
     headers = {**(config.headers or {}), 'Authorization': f'Bearer {token}'}
     live = dataclasses.replace(config, headers=headers)
     try:
@@ -268,6 +274,22 @@ async def prepare_key(connection_key: str) -> str | None:
         # Turned off while an agent still holds its tools.
         return f"'{row.name}' is turned off. Turn it back on in Settings to use it."
     return await prepare(client, config_from_row(row))
+
+
+async def tool_limit(connection_key: str, fallback: float | None = None) -> float | None:
+    """A server's own tool time limit in seconds, as saved now; None when it has none.
+
+    ``fallback`` is used for servers that aren't in the database (mcp.json).
+    """
+    from cognitrix.models.mcp_server import MCPServer
+
+    try:
+        row = await MCPServer.get(connection_key)
+    except Exception:
+        row = None
+    if row is None:
+        return float(fallback) if fallback else None
+    return float(row.tool_timeout) if getattr(row, 'tool_timeout', None) else None
 
 
 async def _with_saved_secrets(config: MCPServerConfig) -> MCPServerConfig:

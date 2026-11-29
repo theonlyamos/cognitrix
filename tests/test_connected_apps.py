@@ -323,6 +323,54 @@ async def test_add_by_url_discovers_and_registers(db, monkeypatch):
     assert [c['name'] for c in listing['custom']] == ['tracker']
 
 
+async def test_add_by_url_keeps_the_chosen_connection_type_and_revokes_on_remove(db, monkeypatch):
+    from cognitrix.api.routes import connected_apps, mcp
+    from cognitrix.mcp import oauth
+    from cognitrix.models.mcp_server import MCPServer
+
+    _, member = await _people()
+    _mcp_server_web(monkeypatch)
+    await connected_apps.add_custom_app(
+        connected_apps.CustomAppBody(name='events', url='https://mcp.example.com/mcp', transport='sse'),
+        _request(), _ctx(member))
+    row = await MCPServer.find_one({'name': 'events'})
+    assert row.transport == 'sse' and row.auth_type == 'oauth'
+
+    # Removing a signed-in server signs out first, so its tokens can be revoked.
+    signed_out = []
+
+    async def sign_out(target):
+        signed_out.append(str(target.id))
+
+    monkeypatch.setattr(oauth, 'sign_out', sign_out)
+    await mcp.delete_server(str(row.id), _ctx(member))
+    assert signed_out == [str(row.id)]
+    assert await MCPServer.find_one({'name': 'events'}) is None
+
+
+async def test_add_by_url_signs_in_when_asked_to_even_if_the_server_answers_without(db, monkeypatch):
+    from cognitrix.api.routes import connected_apps
+    from cognitrix.mcp import oauth
+
+    _, member = await _people()
+    _mcp_server_web(monkeypatch)
+
+    async def open_server(url, *, allow_private=False):
+        return False  # answers an anonymous request
+
+    monkeypatch.setattr(oauth, 'needs_sign_in', open_server)
+    plain = await connected_apps.add_custom_app(
+        connected_apps.CustomAppBody(name='open', url='https://mcp.example.com/mcp', transport='http'),
+        _request(), _ctx(member))
+    assert plain['connection']['auth_type'] == 'none' and plain['flow'] is None
+    chosen = await connected_apps.add_custom_app(
+        connected_apps.CustomAppBody(name='mine', url='https://mcp.example.com/mcp', transport='http', sign_in=True,
+                                     client_id='my-app'),
+        _request(), _ctx(member))
+    assert chosen['connection']['auth_type'] == 'oauth'
+    assert 'client_id=my-app' in chosen['flow']['authorize_url']
+
+
 async def test_sign_in_metadata_cant_point_at_private_addresses(db, monkeypatch):
     from cognitrix.api.routes import connected_apps
 

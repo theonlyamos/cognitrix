@@ -289,4 +289,56 @@ describe('signInNeeded', () => {
     expect(signInNeeded('App sign-in needed: Google Calendar. Right now the sign-in expired.')).toBe('Google Calendar');
     expect(signInNeeded('All good')).toBeNull();
   });
+
+  it('does not reopen the add dialog when the list is shown again', async () => {
+    const first = render(<ConnectionsList addSignal={0} />);
+    await screen.findByText('Gmail');
+    first.rerender(<ConnectionsList addSignal={1} />);
+    expect(await screen.findByRole('dialog', { name: 'Add an MCP server' })).toBeInTheDocument();
+    first.unmount();
+    // Back from another tab: the same count, a new list.
+    render(<ConnectionsList addSignal={1} />);
+    await screen.findByText('Gmail');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('lets the owner edit a signed-in custom server', async () => {
+    const signedIn: McpServer = { ...own, id: 's-custom', ref: 's-custom', name: 'tracker', auth_type: 'oauth', header_names: [] };
+    mcp.listMcpServers.mockResolvedValue({ ...noServers, servers: [signedIn] });
+    apps.listApps.mockResolvedValue(listing({
+      custom: [{ server_id: 's-custom', name: 'tracker', url: 'https://mcp.example.com/mcp', auth_type: 'oauth', status: 'connected', account: 'bob', enabled: true }],
+    }));
+    render(<ConnectionsList />);
+    fireEvent.click(await screen.findByRole('button', { name: 'tracker details' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(await screen.findByRole('dialog', { name: 'Edit tracker' })).toBeInTheDocument();
+  });
+
+  it('offers a new token when an app needs a sign-in the browser cannot do here', async () => {
+    const github: CatalogApp = {
+      ...base, id: 'github', name: 'GitHub', provider: 'github', available: false, token_help: 'Or paste a personal access token.',
+      connection: { server_id: 's-gh', name: 'github', url: null, auth_type: 'header', status: 'needs_reauth', account: 'bob', enabled: true },
+    };
+    apps.listApps.mockResolvedValue(listing({ apps: [github] }));
+    apps.connectWithToken.mockResolvedValue({});
+    render(<ConnectionsList />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Use a token' }));
+    fireEvent.change(screen.getByLabelText(/^Access token/), { target: { value: 'ghp_new' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save token' }));
+    await waitFor(() => expect(apps.connectWithToken).toHaveBeenCalledWith('github', 'ghp_new'));
+  });
+
+  it('lists the tools again after an app option changes', async () => {
+    apps.listApps.mockResolvedValue(listing({ apps: [{ ...gmailOn, connection: { ...gmailOn.connection!, options: ['send'] } }] }));
+    apps.setAppOptions.mockResolvedValue({});
+    mcp.listMcpServerTools.mockResolvedValueOnce({ connected: true, error: null, tools: [{ name: 'send_email', description: '', read_only: false }] });
+    mcp.listMcpServerTools.mockResolvedValue({ connected: true, error: null, tools: [{ name: 'search_mail', description: '', read_only: true }] });
+    render(<ConnectionsList />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Gmail details' }));
+    expect(await screen.findByText('send_email')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('checkbox', { name: /Send email/ }));
+    await waitFor(() => expect(apps.setAppOptions).toHaveBeenCalledWith('gmail', []));
+    expect(await screen.findByText('search_mail')).toBeInTheDocument();
+    expect(screen.queryByText('send_email')).not.toBeInTheDocument();
+  });
 });

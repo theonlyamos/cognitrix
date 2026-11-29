@@ -12,7 +12,7 @@ an API key can't connect apps.
 from __future__ import annotations
 
 import os
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -233,6 +233,11 @@ class CustomAppBody(BaseModel):
     description: str = ''
     timeout: int = 30
     tool_timeout: int | None = None
+    # 'auto' asks the server which of http / sse it speaks.
+    transport: Literal['auto', 'http', 'sse'] = 'auto'
+    # "With my own OAuth app": sign in even when the server also answers
+    # without one (some offer more tools once signed in).
+    sign_in: bool = False
 
 
 @apps_api.post('/apps/custom')
@@ -246,9 +251,10 @@ async def add_custom_app(body: CustomAppBody, request: Request, ctx: AuthContext
     name, url = await mcp_routes._validate(
         name=body.name, transport='http', url=body.url, command=None, owner=me, admin=admin,
     )
-    signs_in = await oauth.needs_sign_in(url, allow_private=allow_private)
+    signs_in = body.sign_in or await oauth.needs_sign_in(url, allow_private=allow_private)
+    transport = await mcp_routes._pick_transport(body.transport, url, allow_private=allow_private)
     row = MCPServer(
-        name=name, owner_id=me, transport='http', url=url, enabled=True,
+        name=name, owner_id=me, transport=transport, url=url, enabled=True,
         description=body.description.strip(),
         timeout=mcp_routes._connect_seconds(body.timeout),
         tool_timeout=mcp_routes._tool_seconds(body.tool_timeout),

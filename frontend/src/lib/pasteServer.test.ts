@@ -39,6 +39,21 @@ describe('parsePastedServer', () => {
     expect(parsePastedServer('"notes": { "command": "python", "args": ["notes.py"] },')).toMatchObject({ name: 'notes', command: 'python' });
   });
 
+  it('never names a server after an argument that could be a token', () => {
+    expect(parsePastedServer('/opt/tools/tracker-mcp --api-key sk-live-123456')?.name).toBe('tracker');
+    expect(parsePastedServer('my-server --token mcp-secret-value')?.name).toBe('my');
+    expect(parsePastedServer('npx --registry-token mcp-secret -y @acme/server-billing')?.name).toBe('billing');
+    expect(parsePastedServer('python -m notes_mcp --key abc')?.name).toBe('notes_mcp');
+    expect(parsePastedServer('python scripts/notes.py')?.name).toBe('notes');
+    expect(parsePastedServer('docker run -i --rm -e TOKEN=abc acme/mcp')?.name).toBe('docker');
+  });
+
+  it('reads the list Cognitrix writes and survives a broken address', () => {
+    const own = JSON.stringify({ servers: [{ name: 'files', transport: 'stdio', command: 'npx', args: ['-y', 'server-files'], working_directory: '/work' }, { name: 'web', url: 'https://x.example.com/mcp' }] });
+    expect(parsePastedServer(own)).toMatchObject({ kind: 'local', name: 'files', command: 'npx', cwd: '/work', count: 2 });
+    expect(parsePastedServer('https://mcp.example.com:99999/mcp')).toBeNull();
+  });
+
   it('gives up on text it cannot read', () => {
     expect(parsePastedServer('')).toBeNull();
     expect(parsePastedServer('{ not json')).toBeNull();

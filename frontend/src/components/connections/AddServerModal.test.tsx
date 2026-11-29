@@ -143,4 +143,57 @@ describe('AddServerModal', () => {
       headers: { Authorization: '***', 'X-Team': 'acme' }, timeout: 45, tool_timeout: 300,
     })));
   });
+
+  it('drops a test answer that belongs to an address changed while it ran', async () => {
+    let answer: (value: unknown) => void = () => {};
+    mcp.checkMcpServer.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    mcp.checkMcpServer.mockResolvedValue({ connected: false, tools: [], error: null, needs_sign_in: true, ms: null });
+    apps.addCustomApp.mockResolvedValue({ connection: { server_id: 's1' }, flow: null });
+    open();
+    paste('https://mcp.tracker.dev/mcp');
+    fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
+    fireEvent.change(screen.getByLabelText(/^Address/), { target: { value: 'https://mcp.other.dev/mcp' } });
+    answer(reachable);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Test connection' })).toBeEnabled());
+    expect(screen.queryByText(/is reachable/)).not.toBeInTheDocument();
+    // Adding asks the second server whether it wants a sign-in, instead of trusting the first answer.
+    fireEvent.click(screen.getByRole('button', { name: 'Add server' }));
+    await waitFor(() => expect(apps.addCustomApp).toHaveBeenCalled());
+    expect(mcp.addMcpServer).not.toHaveBeenCalled();
+  });
+
+  it('empties the form when a second paste cannot be read, so the first is not added', () => {
+    open();
+    paste('npx -y @acme/server-billing');
+    expect(screen.getByRole('button', { name: 'Add server' })).toBeEnabled();
+    paste('npx "unfinished\nsecond line');
+    expect(screen.getByText(/We couldn’t read that/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Add server' })).toBeDisabled();
+  });
+
+  it('keeps the chosen connection type and sign-in when adding with an OAuth app', async () => {
+    apps.addCustomApp.mockResolvedValue({ connection: { server_id: 's1' }, flow: null });
+    open();
+    paste('https://mcp.tracker.dev/events');
+    fireEvent.click(screen.getByRole('button', { name: /Advanced settings/ }));
+    fireEvent.change(screen.getByLabelText('Connection type'), { target: { value: 'sse' } });
+    fireEvent.change(screen.getByLabelText('Sign-in'), { target: { value: 'own' } });
+    fireEvent.change(screen.getByLabelText(/^Client ID/), { target: { value: 'abc' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add server' }));
+    await waitFor(() => expect(apps.addCustomApp).toHaveBeenCalledWith('tracker', 'https://mcp.tracker.dev/events',
+      expect.objectContaining({ transport: 'sse', sign_in: true, client_id: 'abc' })));
+    expect(mcp.checkMcpServer).not.toHaveBeenCalled();
+  });
+
+  it('saves a short tool time limit back unchanged when it was not touched', async () => {
+    const server: McpServer = {
+      id: 'srv-2', ref: 'srv-2', name: 'quick', description: '', transport: 'http', url: 'https://mcp.example.com/mcp',
+      command: null, args: [], header_names: [], env_names: [], timeout: 30, tool_timeout: 10, enabled: true,
+      shared: false, source: 'database', can_edit: true, connected: false,
+    };
+    open({ server });
+    fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'Fast lookups' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(mcp.updateMcpServer).toHaveBeenCalledWith('srv-2', expect.objectContaining({ description: 'Fast lookups', tool_timeout: 10 })));
+  });
 });
