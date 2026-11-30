@@ -502,16 +502,17 @@ def _finish(calls: list[dict[str, Any]], artifacts: list[ArtifactRef], result: A
     if result is not None:
         shown = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, indent=1)
         parts.append('Result:\n' + shown)
+    # Changes the chat shows (see _SHOWN_IN_CHAT) go after the clipped output,
+    # whole and on their own lines, also when the script failed afterwards:
+    # the change was made either way.
     shown_lines = [c['shown'] for c in calls if c.get('shown')]
-    if shown_lines:
-        # Kept whole and on their own lines: the chat reads them (see _SHOWN_IN_CHAT).
-        parts.append('Shown in the chat:\n' + '\n'.join(shown_lines))
+    shown = ('\n\nShown in the chat:\n' + '\n'.join(shown_lines)) if shown_lines else ''
     if error:
         parts.append('Error: ' + error)
-        text = _clip('\n\n'.join(parts))
+        text = _clip('\n\n'.join(parts)) + shown
         outcome = ToolOutcome.failure('script_error', text)
         outcome.artifacts = artifacts
         return outcome
     if not parts or (len(parts) == 1 and calls):
         parts.append('The script returned nothing. Return or console.log what you need.')
-    return ToolOutcome.success(_clip('\n\n'.join(parts)), artifacts=artifacts)
+    return ToolOutcome.success(_clip('\n\n'.join(parts)) + shown, artifacts=artifacts)

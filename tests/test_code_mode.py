@@ -413,3 +413,16 @@ async def test_theme_changes_made_from_a_script_are_copied_out_for_the_chat(monk
     shown = outcome.text.split('Shown in the chat:\n', 1)[1].splitlines()
     assert shown == ['Theme changed: Christmas (light: Signal, dark: Christmas, mode: dark). Previous: '
                      '{"mode": "", "light": "signal", "dark": "signal"}']
+
+
+async def test_theme_changes_survive_long_output_and_a_later_error(monkeypatch):
+    monkeypatch.setitem(code_mode._SHOWN_IN_CHAT, 'fake theme', 'Theme changed: ')
+    agent = _agent([fake_theme, _run_code()])
+    outcome = await _run(agent, """
+        await tools.fake_theme({name: "Christmas"});
+        console.log("x".repeat(30000));
+        throw new Error("later step broke");
+    """)
+    assert outcome.status != 'success'
+    assert outcome.text.rstrip().endswith('Previous: {"mode": "", "light": "signal", "dark": "signal"}')
+    assert 'Shown in the chat:\nTheme changed: Christmas' in outcome.text
