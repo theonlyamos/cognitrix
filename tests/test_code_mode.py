@@ -392,3 +392,37 @@ async def test_guest_turn_sends_every_tool(monkeypatch):
         guest_run.reset(token)
     assert 'Add_Numbers' in sent[0] and 'List_Files' in sent[0]
     assert 'Find_Tools' not in sent[0] and 'Run_Code' not in sent[0]
+
+
+@tool(category='test')
+async def fake_theme(name: str) -> str:
+    """Stands in for Set Theme."""
+    return f'Theme changed: {name} (light: Signal, dark: {name}, mode: dark). Previous: {{"mode": "", "light": "signal", "dark": "signal"}}\nNext, draw artwork.'
+
+
+async def test_theme_changes_made_from_a_script_are_copied_out_for_the_chat(monkeypatch):
+    # The chat applies a theme change (with Undo) from this line, so it must
+    # reach the Run Code output even when the script returns something else.
+    monkeypatch.setitem(code_mode._SHOWN_IN_CHAT, 'fake theme', 'Theme changed: ')
+    agent = _agent([fake_theme, _run_code()])
+    outcome = await _run(agent, """
+        await tools.fake_theme({name: "Christmas"});
+        return "done";
+    """)
+    assert outcome.status == 'success', outcome.text
+    shown = outcome.text.split('Shown in the chat:\n', 1)[1].splitlines()
+    assert shown == ['Theme changed: Christmas (light: Signal, dark: Christmas, mode: dark). Previous: '
+                     '{"mode": "", "light": "signal", "dark": "signal"}']
+
+
+async def test_theme_changes_survive_long_output_and_a_later_error(monkeypatch):
+    monkeypatch.setitem(code_mode._SHOWN_IN_CHAT, 'fake theme', 'Theme changed: ')
+    agent = _agent([fake_theme, _run_code()])
+    outcome = await _run(agent, """
+        await tools.fake_theme({name: "Christmas"});
+        console.log("x".repeat(30000));
+        throw new Error("later step broke");
+    """)
+    assert outcome.status != 'success'
+    assert outcome.text.rstrip().endswith('Previous: {"mode": "", "light": "signal", "dark": "signal"}')
+    assert 'Shown in the chat:\nTheme changed: Christmas' in outcome.text

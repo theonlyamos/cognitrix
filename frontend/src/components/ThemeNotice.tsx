@@ -9,23 +9,61 @@ export interface ThemeChange {
   previous: ThemeUndo;
 }
 
-/** A Set Theme tool result: "Theme changed: Nord (light: …). Previous: {...}", maybe with a note for the agent on later lines. */
-export function themeChange(toolName: string, result?: string | null): ThemeChange | null {
-  if (!result || toolName.replace(/_/g, ' ').trim().toLowerCase() !== 'set theme') return null;
-  const m = /^Theme changed: ([\s\S]+?) \([^)]*\)\. Previous: (\{.*\})(?:\n[\s\S]*)?$/.exec(result.trim());
+const CHANGE = /^Theme changed: ([\s\S]+?) \([^)]*\)\. Previous: (\{.*\})$/;
+
+function parseChange(line: string): ThemeChange | null {
+  const m = CHANGE.exec(line.trim());
   if (!m) return null;
   try {
-    const previous = JSON.parse(m[2]) as ThemeChange['previous'];
-    return { name: m[1], previous };
+    return { name: m[1], previous: JSON.parse(m[2]) as ThemeChange['previous'] };
   } catch {
     return null;
   }
 }
 
-/** "Theme changed to Nord · Undo · Customize", under a Set Theme call; it also shows the change at once. */
+const toolKey = (name: string) => name.replace(/_/g, ' ').trim().toLowerCase();
+
+/** A Set Theme tool result: "Theme changed: Nord (light: …). Previous: {...}", maybe with a note for the agent on later lines. */
+export function themeChange(toolName: string, result?: string | null): ThemeChange | null {
+  if (!result || toolKey(toolName) !== 'set theme') return null;
+  return parseChange(result.trim().split('\n')[0]);
+}
+
+/**
+ * Every theme change a tool call made: a Set Theme call, or a Run Code script
+ * that called Set Theme (its output copies each change onto a line of its own).
+ */
+export function themeChanges(toolName: string, result?: string | null): ThemeChange[] {
+  if (!result) return [];
+  const key = toolKey(toolName);
+  if (key === 'set theme') {
+    const one = themeChange(toolName, result);
+    return one ? [one] : [];
+  }
+  if (key !== 'run code') return [];
+  const seen = new Set<string>();
+  const out: ThemeChange[] = [];
+  for (const line of result.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('Theme changed: ') || seen.has(trimmed)) continue;
+    const change = parseChange(trimmed);
+    if (change) {
+      seen.add(trimmed);
+      out.push(change);
+    }
+  }
+  return out;
+}
+
+/** "Theme changed to Nord · Undo · Customize", under a call that changed the theme; it also shows the change at once. */
 export function ThemeNotice({ toolName, result }: { toolName: string; result?: string | null }) {
-  const change = themeChange(toolName, result);
-  return change ? <ThemeChangeNote change={change} /> : null;
+  const changes = themeChanges(toolName, result);
+  if (!changes.length) return null;
+  return (
+    <>
+      {changes.map((change, i) => <ThemeChangeNote key={i} change={change} />)}
+    </>
+  );
 }
 
 function ThemeChangeNote({ change }: { change: ThemeChange }) {

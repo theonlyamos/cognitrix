@@ -112,7 +112,12 @@ async def test_streaming_slot_renews_and_releases_both_leases():
         renew_interval_seconds=0.01,
     )
     async with limiter.slot("openai", "m", "jwt:a"):
-        await asyncio.sleep(0.035)
+        # Wait for the renewals rather than a fixed time: a busy CI machine
+        # can run none in a few tens of milliseconds.
+        for _ in range(500):
+            if len(backend.renewed) >= 2:
+                break
+            await asyncio.sleep(0.01)
 
     assert len(backend.acquired) == 2
     assert len(backend.renewed) >= 2

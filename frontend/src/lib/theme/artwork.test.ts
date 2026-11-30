@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  ARTWORK_IDS, ArtworkError, artworkColors, artworkImage, builtInArtwork, cleanArtworkSvg, parseArtwork,
+  ARTWORK_IDS, ArtworkError, artworkAspect, artworkColors, artworkImage, backdropFit, builtInArtwork, cleanArtworkSvg, parseArtwork,
 } from './artwork';
 import { PRESETS, parseThemeFile, themeTokens } from './themes';
 import { artworkFor } from './store';
@@ -74,5 +74,32 @@ describe('artwork transforms', () => {
     const start = Date.now();
     expect(cleanAttribute('transform', `scale()${' scale()'.repeat(400)}!`)).toBeNull();
     expect(Date.now() - start).toBeLessThan(200);
+  });
+});
+
+describe('chat backdrop fit', () => {
+  it('reads the drawing shape from its viewBox', () => {
+    expect(artworkAspect('<svg viewBox="0 0 1200 800"></svg>')).toBe(1.5);
+    expect(artworkAspect('<svg></svg>')).toBe(2.5);
+  });
+
+  it('covers the whole chat when the drawing is shaped for it', () => {
+    const fit = backdropFit(1300, 970, 1.5);
+    expect(fit.reachesTop).toBe(true);
+    expect(fit.height).toBeGreaterThanOrEqual(970);
+    expect(fit.width).toBeGreaterThanOrEqual(1300);
+  });
+
+  it('crops a wide strip at most about a quarter and lets it stop short of the top', () => {
+    const fit = backdropFit(1300, 970, 2.5);
+    expect(fit.width).toBe(1690);
+    expect(fit.height).toBe(676);
+    expect(fit.reachesTop).toBe(false);
+  });
+
+  it('fills a short wide chat edge to edge', () => {
+    const fit = backdropFit(1300, 400, 2.5);
+    expect(fit.width).toBe(1300);
+    expect(fit.reachesTop).toBe(true);
   });
 });

@@ -1,6 +1,6 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useOptionalTheme } from '@/context/ThemeContext';
-import { artworkColors, artworkImage } from '@/lib/theme/artwork';
+import { artworkAspect, artworkColors, artworkImage, backdropFit } from '@/lib/theme/artwork';
 import { cn } from '@/lib/utils';
 
 /** The theme's drawing as an image, painted in the theme's colours for the surface it sits on. */
@@ -8,7 +8,11 @@ function useArtworkSrc(surface: 'bg' | 'panel') {
   const artwork = useOptionalTheme()?.artwork ?? null;
   return useMemo(() => {
     if (!artwork) return null;
-    return { src: artworkImage(artwork.svg, artworkColors(artwork.tokens, artwork.tokens[surface])), strength: artwork.strength };
+    return {
+      src: artworkImage(artwork.svg, artworkColors(artwork.tokens, artwork.tokens[surface])),
+      strength: artwork.strength,
+      aspect: artworkAspect(artwork.svg),
+    };
   }, [artwork, surface]);
 }
 
@@ -55,21 +59,60 @@ export function ArtworkScene({ className, fade = 'round' }: { className?: string
 }
 
 /**
- * The whole drawing behind a chat, faint, so every part of it shows (agents
- * draw detail anywhere, not only along the ground). It stays put while
- * messages scroll over it, and fades out under the top edge.
+ * The drawing behind a whole chat, faint, staying put while messages scroll
+ * over it. It covers the thread from the bottom up and fades in gradually
+ * from the top, so there is no band where it starts. A drawing too wide to
+ * fill the height without losing its sides stops short and its own top edge
+ * fades out too.
  */
 export function ChatHorizon({ className }: { className?: string }) {
   const art = useArtworkSrc('bg');
+  const box = useRef<HTMLDivElement>(null);
+  const [size, setSize] = useState<{ w: number; h: number } | null>(null);
+  const shown = !!art;
+
+  useEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const measure = () => setSize((old) => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      return old && old.w === w && old.h === h ? old : { w, h };
+    });
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const watcher = new ResizeObserver(measure);
+    watcher.observe(el);
+    return () => watcher.disconnect();
+  }, [shown]);
+
   if (!art) return null;
+  const fit = size && size.w > 0 && size.h > 0 ? backdropFit(size.w, size.h, art.aspect, size.w < 640 ? 2 : 1.3) : null;
   return (
     <div
+      ref={box}
       aria-hidden="true"
       data-testid="chat-horizon"
-      className={cn('pointer-events-none absolute inset-0 z-0 overflow-hidden [mask-image:linear-gradient(to_bottom,transparent,#000_12%)]', className)}
+      className={cn(
+        'pointer-events-none absolute inset-0 z-0 overflow-hidden',
+        '[mask-image:linear-gradient(to_bottom,rgba(0,0,0,0.12),rgba(0,0,0,0.5)_30%,rgba(0,0,0,0.85)_55%,#000_75%)]',
+        className,
+      )}
       style={{ opacity: art.strength * 0.4 }}
     >
-      <img src={art.src} alt="" draggable={false} className="h-full w-full select-none object-contain object-bottom" />
+      {fit && (
+        <img
+          src={art.src}
+          alt=""
+          draggable={false}
+          data-reaches-top={fit.reachesTop ? 'true' : 'false'}
+          className={cn(
+            'absolute bottom-0 left-1/2 max-w-none -translate-x-1/2 select-none',
+            !fit.reachesTop && '[mask-image:linear-gradient(to_bottom,transparent,#000_35%)]',
+          )}
+          style={{ width: fit.width, height: fit.height }}
+        />
+      )}
     </div>
   );
 }

@@ -148,11 +148,15 @@ async def set_theme(action: str, theme: str = '', mode: str = '', name: str = ''
       person expects every theme an agent makes or changes to come with fitting artwork, without
       asking for it. Only leave it out if they said they want no artwork (then artwork: "none").
       Without svg the theme gets the closest built-in drawing and you are asked to draw one.
-    - "artwork": the picture shown at the top of their sidebar and above new chats. Either pick a
-      built-in one (artwork: signal, aurora, dunes, moon-cat, skyline, halftone, blueprint; "none" to
-      hide it; "default" for the theme's own), or draw one: svg = a complete <svg viewBox="0 0 400 160">
-      with name. Draw a calm, simple scene with the ground along the bottom (it is cropped to a strip
-      and faded). Shapes only: path, circle, ellipse, rect, line, polyline, polygon, g, linearGradient,
+    - "artwork": the picture behind every chat (the whole thread, faint, fading in from the top),
+      above new chats and as a strip at the top of their sidebar. Either pick a built-in one
+      (artwork: signal, aurora, dunes, moon-cat, skyline, halftone, blueprint; "none" to hide it;
+      "default" for the theme's own), or draw one: svg = a complete <svg viewBox="0 0 1200 800">
+      with name. Draw a calm full scene that fills the whole frame, since it covers the whole chat:
+      sky or backdrop up to the top edge (no empty top, no hard edge where it ends), the horizon in
+      the lower half, the ground along the bottom, and the main subjects in the middle two thirds of
+      the width (the sides are cropped on narrow windows). Keep the top half quiet, since messages
+      are read over it. Shapes only: path, circle, ellipse, rect, line, polyline, polygon, g, linearGradient,
       radialGradient, mask, feGaussianBlur. No text, images, scripts or styles. Colours are theme words
       so the drawing follows the theme: accent, fg (text), fg-dim, warn, info, violet, ok, danger,
       panel-2, and surface (what the drawing sits on; use it to hide shapes behind others). Use

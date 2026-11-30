@@ -217,7 +217,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
               {tool.status !== 'running' && isRefusal(tool.result) && <RefusedNotice result={tool.result} />}
               {tool.status !== 'running' && signInNeeded(tool.result) && <SignInNeededNotice app={signInNeeded(tool.result)!} />}
               {tool.status === 'done' && <MemoryNotice toolName={tool.name} result={tool.result} />}
-              {tool.status === 'done' && <ThemeNotice toolName={tool.name} result={tool.result} />}
+              {tool.status !== 'running' && <ThemeNotice toolName={tool.name} result={tool.result} />}
               {tool.status === 'done' && !supersededCards?.split(',').includes(tool.id || String(index)) && <ArtifactCard toolName={tool.name} result={tool.result} />}
               {tool.status === 'done' && <AppViewCard result={tool.result} />}
               {tool.status === 'done' && tool.card && <InfoCard card={tool.card} />}

@@ -61,6 +61,12 @@ MAX_OUTPUT_CHARS = 20_000
 # the person or hands them the screen from the middle of a script.
 _NOT_FROM_CODE = frozenset({'run code', 'find tools', 'ask user', 'ask to take over'})
 
+# Tools whose result line the chat reads to show a change on screen (Set
+# Theme: the new theme with Undo). A script's calls to them are copied into
+# its output as-is, so the chat finds them even when the script returns
+# something else.
+_SHOWN_IN_CHAT = {'set theme': 'Theme changed: '}
+
 # The tool names Find Tools loaded during this turn; the chat loop sends
 # their schemas from the next step on. None when on-demand loading is off.
 loaded_this_turn: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar(
@@ -435,7 +441,11 @@ async def run_code(code: str, *, parent=None, interface=None) -> ToolOutcome:
                 artifacts.append(art)
         if item.get('success'):
             entry['ok'] = True
-            return json.dumps({'ok': True, 'value': _parse_value(str(outcome.get('text', data)))})
+            text = str(outcome.get('text', data))
+            prefix = _SHOWN_IN_CHAT.get(_key(name))
+            if prefix and text.startswith(prefix):
+                entry['shown'] = text.splitlines()[0]
+            return json.dumps({'ok': True, 'value': _parse_value(text)})
         message = str(((outcome.get('error') or {}).get('message')) or data or f'{name} failed')
         entry['error'] = message[:300]
         return json.dumps({'ok': False, 'error': message})
@@ -492,12 +502,17 @@ def _finish(calls: list[dict[str, Any]], artifacts: list[ArtifactRef], result: A
     if result is not None:
         shown = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, indent=1)
         parts.append('Result:\n' + shown)
+    # Changes the chat shows (see _SHOWN_IN_CHAT) go after the clipped output,
+    # whole and on their own lines, also when the script failed afterwards:
+    # the change was made either way.
+    shown_lines = [c['shown'] for c in calls if c.get('shown')]
+    shown = ('\n\nShown in the chat:\n' + '\n'.join(shown_lines)) if shown_lines else ''
     if error:
         parts.append('Error: ' + error)
-        text = _clip('\n\n'.join(parts))
+        text = _clip('\n\n'.join(parts)) + shown
         outcome = ToolOutcome.failure('script_error', text)
         outcome.artifacts = artifacts
         return outcome
     if not parts or (len(parts) == 1 and calls):
         parts.append('The script returned nothing. Return or console.log what you need.')
-    return ToolOutcome.success(_clip('\n\n'.join(parts)), artifacts=artifacts)
+    return ToolOutcome.success(_clip('\n\n'.join(parts)) + shown, artifacts=artifacts)

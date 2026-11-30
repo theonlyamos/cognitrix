@@ -116,7 +116,7 @@ export function TranscriptView({ entries, live }: { entries: TranscriptEntry[]; 
                         <SignInNeededNotice app={signInNeeded(tool.result)!} />
                       )}
                       {tool.status === 'done' && <MemoryNotice toolName={tool.name} result={tool.result} />}
-                      {tool.status === 'done' && <ThemeNotice toolName={tool.name} result={tool.result} />}
+                      {tool.status !== 'running' && <ThemeNotice toolName={tool.name} result={tool.result} />}
                       {tool.artifacts?.map((artifact) => (
                         <ArtifactPreview key={artifact.id} artifact={artifact} />
                       ))}

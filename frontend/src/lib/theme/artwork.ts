@@ -135,7 +135,7 @@ export function cleanArtworkSvg(source: string): string {
   if (!viewBox) {
     const w = Number.parseFloat(root.getAttribute('width') ?? '');
     const h = Number.parseFloat(root.getAttribute('height') ?? '');
-    if (!(w > 0 && h > 0)) throw new ArtworkError('The drawing needs a viewBox, such as viewBox="0 0 400 160".');
+    if (!(w > 0 && h > 0)) throw new ArtworkError('The drawing needs a viewBox, such as viewBox="0 0 1200 800".');
     viewBox = `0 0 ${w} ${h}`;
   }
   if (viewBox.split(/[\s,]+/).filter(Boolean).length !== 4) throw new ArtworkError('The viewBox needs four numbers.');
@@ -146,6 +146,29 @@ export function cleanArtworkSvg(source: string): string {
 }
 
 // ---------------------------------------------------------------- showing
+
+/** Width / height of a drawing, from its viewBox (2.5, the built-in drawings' shape, if unreadable). */
+export function artworkAspect(svg: string): number {
+  const m = /viewBox="([^"]*)"/.exec(svg);
+  const parts = (m?.[1] ?? '').split(/[\s,]+/).filter(Boolean).map(Number);
+  const [w, h] = [parts[2], parts[3]];
+  return parts.length === 4 && w > 0 && h > 0 ? w / h : 2.5;
+}
+
+/**
+ * Where the chat backdrop goes in a box: the drawing covers the box from the
+ * bottom up, but is never scaled so far that more than about a quarter of its width is
+ * cut off (a wide strip-shaped drawing then stops short of the top and fades
+ * out there instead). Sizes are in the box's pixels. A phone's tall, narrow
+ * chat passes a larger maxZoom, or a wide drawing would be a thin strip.
+ */
+export function backdropFit(boxW: number, boxH: number, aspect: number, maxZoom = 1.3): { width: number; height: number; reachesTop: boolean } {
+  if (!(boxW > 0 && boxH > 0 && aspect > 0)) return { width: boxW, height: boxH, reachesTop: true };
+  const widthToFill = Math.max(boxW, boxH * aspect);
+  const width = Math.min(widthToFill, boxW * maxZoom);
+  const height = width / aspect;
+  return { width, height, reachesTop: height >= boxH - 1 };
+}
 
 /** Theme words → the colours in use. `surface` is the panel the drawing sits on. */
 export function artworkColors(tokens: TokenValues, surface: string): Record<string, string> {
