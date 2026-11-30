@@ -438,6 +438,9 @@ _THEME_MIGRATION_COLUMNS = (
 _MEETING_SETTINGS_MIGRATION_COLUMNS = (
     ('slides', 'BOOLEAN'),
     ('page_records', 'BOOLEAN'),
+    ('voice_engine', 'TEXT'), ('speech_provider', 'TEXT'), ('speech_voice', 'TEXT'), ('mic', 'TEXT'),
+    ('stop_on_talk', 'BOOLEAN'), ('follow_ups', 'BOOLEAN'), ('realtime_provider', 'TEXT'),
+    ('realtime_voice', 'TEXT'), ('realtime_model', 'TEXT'),
 )
 
 # Live calls (cognitrix/meetings/live.py) on the meeting notes table.
@@ -457,6 +460,8 @@ _MEETING_MIGRATION_COLUMNS = (
     ('call_state', "TEXT DEFAULT '{}'"),
     ('lease_at', "TEXT DEFAULT ''"),
     ('stop_asked', "TEXT DEFAULT ''"),
+    ('voice_engine', "TEXT DEFAULT ''"),
+    ('call_settings', "TEXT DEFAULT '{}'"),
 )
 
 # PostgreSQL / MySQL: every meeting field added after the table was first
@@ -470,6 +475,7 @@ _MEETING_RELATIONAL_COLUMNS = (
     ('owner_question', 'TEXT'), ('owner_answer', 'TEXT'), ('live_notes', 'TEXT'), ('rejoins', 'INTEGER'),
     ('runner', 'TEXT'), ('seen', 'TEXT'), ('test', 'BOOLEAN'), ('speaker_transcript', 'TEXT'),
     ('action_items', 'TEXT'), ('call_state', 'TEXT'), ('lease_at', 'TEXT'), ('stop_asked', 'TEXT'),
+    ('voice_engine', 'TEXT'), ('call_settings', 'TEXT'),
 )
 
 _AGENT_MIGRATION_COLUMNS = (

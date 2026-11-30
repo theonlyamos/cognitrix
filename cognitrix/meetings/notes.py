@@ -181,6 +181,12 @@ class MeetingNote(Model):
     """The name the agent joins the call as."""
     reply_mode: str = 'chat'
     """How it answers when someone says its name: 'chat', 'voice' or 'off'."""
+    voice_engine: str = ''
+    """For 'voice': 'speech' (a voice reads its answer) or 'realtime' (a live voice model
+    answers); '' goes by the meeting settings."""
+    call_settings: dict = {}
+    """This call's own speaking settings over the person's meeting settings (extras.CALL_SETTING_KEYS:
+    mic, stop_on_talk, follow_ups, speech_voice, realtime_voice); changeable until the call is over."""
     announce: bool = True
     """Say in the call's chat that it is taking notes, when it gets in."""
     answers: int = 0
@@ -234,7 +240,7 @@ class MeetingNote(Model):
     @validator('title', 'filename', 'agent_id', 'language', 'progress', 'transcript', 'notes', 'error', 'url',
                'platform', 'bot_name', 'session_id', 'chat_agent_id', 'series_id', 'context', 'owner_question',
                'owner_answer', 'live_notes', 'seen', 'speaker_transcript', 'runner', 'lease_at', 'stop_asked',
-               pre=True)
+               'voice_engine', pre=True)
     def _text(cls, value):
         return value or ''
 
@@ -246,7 +252,7 @@ class MeetingNote(Model):
     def _words(cls, value):
         return [str(v) for v in _json(value, []) if v]
 
-    @validator('call_state', pre=True)
+    @validator('call_state', 'call_settings', pre=True)
     def _state(cls, value):
         value = _json(value, {})
         return value if isinstance(value, dict) else {}

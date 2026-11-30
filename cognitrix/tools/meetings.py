@@ -57,8 +57,8 @@ async def _current(user_id: str, agent_id: str, meeting_id: str | None):
 
 @tool(category=MEETING_TOOL_CATEGORY, supported_interfaces=['web', 'ws', 'task'])
 async def join_meeting(url: str, reply_mode: str = 'chat', name: str = '', title: str = '',
-                       announce: bool = True, context: str = '', watch_for: str = '', share: str = '', *,
-                       parent: Any | None = None):
+                       announce: bool = True, context: str = '', watch_for: str = '', share: str = '',
+                       voice_engine: str = '', *, parent: Any | None = None):
     """Join a live Google Meet, Microsoft Teams or Zoom call from the browser on your sandboxed computer.
     You listen, keep a transcript, answer when someone in the call says your name, and write notes when the
     call ends. The notes come back to this chat when the call ends (and to the person's Inbox and the
@@ -77,6 +77,9 @@ async def join_meeting(url: str, reply_mode: str = 'chat', name: str = '', title
         share (str, optional): What answers in the call may use: "call" (only the call and its background)
             or "work" (also the person's memory, knowledge, past meetings and busy times). The person's
             Meetings setting by default.
+        voice_engine (str, optional): With reply_mode "voice": "speech" (your answer is written, then read
+            aloud) or "realtime" (a live voice model answers out loud, faster and more natural). The person's
+            Meetings setting by default.
     """
     from cognitrix.api.routes.meetings import start_live
     from cognitrix.meetings import extras
@@ -91,7 +94,8 @@ async def join_meeting(url: str, reply_mode: str = 'chat', name: str = '', title
         row = await start_live(user_id, url=url, agent_id=agent_id, title=title, name=name,
                                reply_mode=reply_mode, announce=announce, context=context,
                                watch_words=extras.words(watch_for), share=share,
-                               session_id=str(ctx.session_id or ''), chat_agent_id=agent_id)
+                               session_id=str(ctx.session_id or ''), chat_agent_id=agent_id,
+                               voice_engine=voice_engine if voice_engine in extras.VOICE_ENGINES else '')
     except MeetingError as exc:
         return ToolOutcome.failure('meeting', str(exc))
     return (f'Joining "{row.title}" as {row.bot_name} (meeting {row.id}). It takes a minute or two to get in; '
