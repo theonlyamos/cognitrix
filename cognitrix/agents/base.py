@@ -181,23 +181,33 @@ async def _limit_for(tool: Any, params: Any, agent: Any, app_limit: float | None
     saved setting is read now, so a changed or cleared limit applies at once.
     The MCP client stops the call at the server's limit and says so; the few
     seconds added here let that answer through before this outer limit.
+
+    This outer limit also covers connecting to the server first (starting a
+    command, a handshake), so the time the server may take to connect is
+    added: the tool's own limit starts once it is connected.
     """
     inner = getattr(tool, '__dict__', {}).get('_delegate') or tool
     key = getattr(inner, '_mcp_server', None)
     own: float | None = None
+    connect = 0.0
     try:
         from cognitrix.mcp import registry
+        from cognitrix.mcp.client import connect_timeout
 
         name = _normal_tool_key(getattr(inner, 'name', ''))
         if key:
             own = await registry.tool_limit(str(key), getattr(inner, '_mcp_time_limit', None))
+            connect = await registry.connect_allowance(str(key))
         elif getattr(inner, 'category', None) == 'mcp' and name == 'run_mcp_tool' and isinstance(params, dict):
             server = str(params.get('server') or '')
             config = next((c for c in await registry.agent_servers(agent) if registry.matches(c, server)), None)
             own = float(config.tool_timeout) if config is not None and config.tool_timeout else None
+            connect = connect_timeout(config) if config is not None else 0.0
     except Exception:
         logger.exception("Could not read an MCP server's tool time limit")
-    return own + 10 if own else app_limit
+    if own:
+        return own + connect + 10
+    return app_limit + connect if app_limit else app_limit
 
 
 def _normal_tool_key(name: Any) -> str:

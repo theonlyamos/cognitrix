@@ -216,16 +216,26 @@ def _kept(values: dict[str, str] | None) -> bool:
     return any(value == KEEP for value in (values or {}).values())
 
 
+def _same_folder(a: str | None, b: str | None) -> bool:
+    def norm(value: str | None) -> str:
+        return os.path.normcase(os.path.abspath(os.path.expanduser(value))) if value else ''
+
+    return norm(a) == norm(b)
+
+
 def _refuse_moved_secrets(
     existing: MCPServerConfig, *, stdio: bool, url: str | None, command: str | None,
     args: list[str] | None, headers: dict[str, str] | None, env: dict[str, str] | None,
+    cwd: str | None = None,
 ) -> None:
     """Saved header and variable values stay with what they were saved for.
 
     Keeping a stored value ("***", or leaving it out of an update) while
     pointing the server somewhere else would hand that value to the new
     address or command, on the next connection or on a test before saving.
-    ``None`` for headers / env / args means "as saved".
+    ``None`` for headers / env / args means "as saved". ``cwd`` is the folder
+    the command will run in: ``python server.py`` in another folder is
+    another script.
     """
     was_stdio = existing.transport.value == 'stdio'
     if stdio:
@@ -239,6 +249,11 @@ def _refuse_moved_secrets(
             raise HTTPException(
                 status_code=400,
                 detail="The command or its arguments changed, so the saved variable values can't be reused. Enter them again.",
+            )
+        if kept and not _same_folder(existing.working_directory, cwd):
+            raise HTTPException(
+                status_code=400,
+                detail="The working folder changed, so the saved variable values can't be reused. Enter them again.",
             )
         return
     if (existing.auth_type or '') == 'oauth' and (was_stdio or _origin(existing.url) != _origin(url)):
@@ -288,6 +303,8 @@ async def _pick_transport(
     from cognitrix.mcp.server_manager import MCPTransportType
 
     address = (url or '').strip()
+    # Without the headers: a server that wants them answers 401 either way,
+    # and the handshake below then tells the two apart.
     response = await oauth.probe(address, allow_private=allow_private)
     if response is not None and response.status_code in (404, 405):
         return 'sse'
@@ -345,8 +362,19 @@ async def _disconnect(key: str) -> None:
     client = await get_dynamic_client()
     # Changing or testing a server by hand lets one that stopped start again.
     client.stopped.discard(key)
-    if client.is_connected(key):
-        await client.disconnect_from_server(key)
+    # Also when nothing is connected: a connection may be starting right now
+    # with the settings from before (it is stopped), or about to start with
+    # them (it is refused, see DynamicMCPClient.settings_changed).
+    client.settings_changed(key)
+    await client.disconnect_from_server(key)
+
+
+_editing: dict[tuple[int, str], asyncio.Lock] = {}
+
+
+def _edit_lock(key: str) -> asyncio.Lock:
+    """One change at a time per server, so two saves can't each write half."""
+    return _editing.setdefault((id(asyncio.get_running_loop()), key), asyncio.Lock())
 
 
 @mcp_api.get('')
@@ -408,28 +436,70 @@ async def update_server(server_id: str, body: ServerUpdate, ctx: AuthContext = D
     config = await _find(server_id, ctx)
     if not await _can_edit(config, ctx, admin):
         raise HTTPException(status_code=403, detail="You can't change this server")
+    # Two saves of one server take turns. Each reads the saved server inside
+    # its turn, so the address and the header values that belong to it are
+    # checked and written together, never one save's address with another's
+    # headers.
+    async with _edit_lock(config.key):
+        config = await _find(str(config.id), ctx)
+        changes = await _changes(config, body, admin)
+        if changes:
+            await MCPServer.update_one({'id': config.id}, changes)
+        await _disconnect(config.key)
+        row = await MCPServer.get(config.id)
+    return _project(registry.config_from_row(row), can_edit=True, connected=False)
 
+
+async def _changes(config: MCPServerConfig, body: ServerUpdate, admin: bool) -> dict[str, Any]:
+    """What an update writes: only what it sent, checked against the saved server.
+
+    A field the update leaves out is not written back, so turning a server
+    off can't undo an address someone saved a moment earlier.
+    """
+    was_stdio = config.transport.value == 'stdio'
     transport = body.transport or config.transport.value
-    if transport == 'stdio' and not admin:
-        raise HTTPException(status_code=403, detail="Only an admin can change servers that run a command on this machine")
-    name, url = await _validate(
-        name=body.name if body.name is not None else config.name,
-        transport=transport,
-        url=body.url if body.url is not None else config.url,
-        command=body.command if body.command is not None else config.command,
-        owner=config.owner_id, admin=admin, exclude_key=config.key,
-    )
     stdio = transport == 'stdio'
+    if stdio and not admin:
+        raise HTTPException(status_code=403, detail="Only an admin can change servers that run a command on this machine")
+    moved = stdio != was_stdio
+    changes: dict[str, Any] = {}
+
+    if body.name is not None and body.name.strip() != config.name:
+        name = body.name.strip()
+        if not _NAME.match(name):
+            raise HTTPException(
+                status_code=400, detail="Use 1 to 40 letters, numbers, dashes or underscores for the name")
+        for other in await registry.visible_servers(config.owner_id):
+            if other.name == name and other.key != config.key:
+                raise HTTPException(status_code=409, detail=f"You already have a server called {name}")
+        changes['name'] = name
+
+    url = config.url
+    command = body.command if body.command is not None else config.command
+    if stdio:
+        if not (command or '').strip():
+            raise HTTPException(status_code=400, detail="A command is required for a stdio server")
+    elif body.url is not None or moved:
+        url = await _check_url(body.url if body.url is not None else config.url, allow_private=admin or _desktop())
+        if url != config.url:
+            changes['url'] = url
+    cwd = config.working_directory
+    if stdio and body.cwd is not None:
+        cwd = _folder(body.cwd)
+        changes['cwd'] = cwd
     _refuse_moved_secrets(
-        config, stdio=stdio, url=url, command=body.command if body.command is not None else config.command,
-        args=body.args, headers=body.headers, env=body.env,
+        config, stdio=stdio, url=url, command=command,
+        args=body.args, headers=body.headers, env=body.env, cwd=cwd,
     )
-    transport = await _pick_transport(
-        transport, url, allow_private=admin or _desktop(),
-        headers=None if stdio else _merge_secrets(body.headers, config.headers) if body.headers is not None else config.headers,
-        owner=config.owner_id,
-    )
-    changes: dict[str, Any] = {'name': name, 'transport': transport, 'url': url}
+    if body.transport is not None:
+        picked = await _pick_transport(
+            transport, url, allow_private=admin or _desktop(),
+            headers=None if stdio else _merge_secrets(body.headers, config.headers) if body.headers is not None else config.headers,
+            owner=config.owner_id,
+        )
+        if picked != config.transport.value:
+            changes['transport'] = picked
+
     if body.description is not None:
         changes['description'] = body.description.strip()
     if body.timeout is not None:
@@ -438,10 +508,6 @@ async def update_server(server_id: str, body: ServerUpdate, ctx: AuthContext = D
         changes['tool_timeout'] = _tool_seconds(body.tool_timeout)
     if body.restart is not None:
         changes['restart'] = bool(body.restart)
-    if stdio and body.cwd is not None:
-        changes['cwd'] = _folder(body.cwd)
-    if not stdio:
-        changes['cwd'] = None
     if body.enabled is not None:
         changes['enabled'] = body.enabled
     if stdio:
@@ -451,18 +517,14 @@ async def update_server(server_id: str, body: ServerUpdate, ctx: AuthContext = D
             changes['args'] = [str(a) for a in body.args]
         if body.env is not None:
             changes['env'] = _sealed(_merge_secrets(body.env, config.env))
-        changes['headers'] = ''
+        if moved:
+            changes.update(headers='', url=None)
     else:
-        changes['command'] = None
-        changes['args'] = []
-        changes['env'] = ''
         if body.headers is not None:
             changes['headers'] = _sealed(_merge_secrets(body.headers, config.headers))
-
-    await MCPServer.update_one({'id': config.id}, changes)
-    await _disconnect(config.key)
-    row = await MCPServer.get(config.id)
-    return _project(registry.config_from_row(row), can_edit=True, connected=False)
+        if moved:
+            changes.update(command=None, args=[], env='', cwd=None)
+    return changes
 
 
 @mcp_api.delete('/{server_id}')
@@ -482,10 +544,11 @@ async def delete_server(server_id: str, ctx: AuthContext = Depends(jwt_only)):
                 await oauth.sign_out(row)
         except Exception:
             logger.exception("Could not sign out of '%s' before removing it", config.name)
-    await _disconnect(config.key)
     # delete_many: odbms' sqlite delete_one emits DELETE ... LIMIT, which
     # SQLite rejects. An id filter still deletes one row.
     await MCPServer.delete_many({'id': config.id})
+    # After the row is gone, so nothing can read it and start the server again.
+    await _disconnect(config.key)
     return {'deleted': True}
 
 
@@ -528,13 +591,14 @@ async def check_server(body: CheckBody, ctx: AuthContext = Depends(jwt_only)):
         # A test connects for real: a kept secret must not go somewhere new.
         _refuse_moved_secrets(
             existing, stdio=stdio, url=url, command=body.command, args=body.args,
-            headers=body.headers, env=body.env,
+            headers=body.headers, env=body.env, cwd=_folder(body.cwd) if stdio else None,
         )
     result: dict[str, Any] = {'connected': False, 'tools': [], 'error': None, 'needs_sign_in': False, 'ms': None}
     headers = {} if stdio else _merge_secrets(body.headers, existing.headers if existing else None)
     # Headers may be the sign-in (an API key, a token): try them before
     # reading an unauthenticated 401 as "sign in with the browser".
-    if not stdio and not headers and await oauth.needs_sign_in(url, allow_private=allow_private):
+    if not stdio and not headers and await oauth.needs_sign_in(
+            url, allow_private=allow_private, transport=body.transport):
         result['needs_sign_in'] = True
         return result
     transport = await _pick_transport(
@@ -561,10 +625,13 @@ async def check_server(body: CheckBody, ctx: AuthContext = Depends(jwt_only)):
     try:
         if not await client.connect_to_server(config):
             token = any(k.lower() == 'authorization' for k in headers)
-            if (not stdio and headers and not token
-                    and await oauth.needs_sign_in(url, allow_private=allow_private)):
-                result['needs_sign_in'] = True
-                return result
+            if not stdio and headers and not token:
+                # Asked with the headers and on the kind of connection that
+                # was tried: an SSE server only asks on its event stream.
+                if await oauth.needs_sign_in(
+                        url, allow_private=allow_private, transport=body.transport, headers=config.headers):
+                    result['needs_sign_in'] = True
+                    return result
             result['error'] = (
                 "Couldn't start the command. Check the command, its arguments and the folder." if stdio
                 else "Couldn't connect. Check the address and headers."
@@ -605,7 +672,17 @@ async def test_server(server_ref: str, ctx: AuthContext = Depends(jwt_only)):
         if config.auth_type != 'oauth':
             problem = "Couldn't connect. Check the address, headers or command."
         return {'connected': False, 'tools': [], 'error': problem}
-    tools = await apps.list_tools(client, config)
+    return await _listed(client, config)
+
+
+async def _listed(client: Any, config: MCPServerConfig) -> dict[str, Any]:
+    """A ready connection's tools, or an error when it wouldn't say what they are."""
+    try:
+        tools = await apps.list_tools(client, config, strict=True)
+    except apps.ToolsUnavailable:
+        # Not the same as a server with no tools: say that it failed.
+        return {'connected': False, 'tools': [],
+                'error': "It connected, but listing its tools failed. Try again, or check the server's own log."}
     return {'connected': True, 'tools': [_tool_row(config, t) for t in tools], 'error': None}
 
 
@@ -640,5 +717,4 @@ async def server_tools(server_ref: str, ctx: AuthContext = Depends(jwt_only)):
     problem = await registry.prepare(client, config)
     if problem:
         return {'connected': False, 'tools': [], 'error': problem}
-    tools = await apps.list_tools(client, config)
-    return {'connected': True, 'tools': [_tool_row(config, t) for t in tools], 'error': None}
+    return await _listed(client, config)

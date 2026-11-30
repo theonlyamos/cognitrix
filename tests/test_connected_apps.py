@@ -355,10 +355,10 @@ async def test_add_by_url_signs_in_when_asked_to_even_if_the_server_answers_with
     _, member = await _people()
     _mcp_server_web(monkeypatch)
 
-    async def open_server(url, *, allow_private=False):
-        return False  # answers an anonymous request
+    async def open_server(url, *, allow_private=False, transport=None, headers=None):
+        return None  # answers an anonymous request
 
-    monkeypatch.setattr(oauth, 'needs_sign_in', open_server)
+    monkeypatch.setattr(oauth, 'challenge', open_server)
     plain = await connected_apps.add_custom_app(
         connected_apps.CustomAppBody(name='open', url='https://mcp.example.com/mcp', transport='http'),
         _request(), _ctx(member))
@@ -500,3 +500,115 @@ async def test_disabled_server_is_not_reconnected_for_old_tool_wrappers(db):
                     auth_type='none', enabled=False).save()
     row = await MCPServer.find_one({'name': 'tracker'})
     assert 'turned off' in await registry.prepare_key(str(row.id))
+
+
+def _sse_server_web(monkeypatch):
+    """A protected SSE server: wrong method for POST, a sign-in request on its event stream."""
+    web = Web(monkeypatch)
+    web.on('POST', 'https://old.example.com/sse', lambda r: httpx.Response(405))
+    web.on('GET', 'https://old.example.com/sse', lambda r: httpx.Response(
+        401, headers={'WWW-Authenticate': 'Bearer resource_metadata="https://old.example.com/.well-known/oauth-protected-resource/sse"'}))
+    return web
+
+
+async def test_a_protected_sse_server_is_seen_to_want_a_sign_in(db, monkeypatch):
+    from cognitrix.api.routes import connected_apps, mcp
+    from cognitrix.mcp import oauth
+    from cognitrix.models.mcp_server import MCPServer
+
+    _, member = await _people()
+    web = _sse_server_web(monkeypatch)
+    for choice in ('auto', 'sse'):
+        assert await oauth.needs_sign_in('https://old.example.com/sse', transport=choice) is True
+    assert await oauth.needs_sign_in('https://old.example.com/sse', transport='http') is False
+    checked = await mcp.check_server(mcp.CheckBody(transport='auto', url='https://old.example.com/sse'), _ctx(member))
+    assert checked['needs_sign_in'] is True and checked['error'] is None
+
+    # Adding it reads the sign-in details from the same answer, and saves it as SSE.
+    web.on('GET', 'https://old.example.com/.well-known/oauth-protected-resource/sse', lambda r: httpx.Response(200, json={
+        'resource': 'https://old.example.com/sse', 'authorization_servers': ['https://auth.example.com']}))
+    web.on('GET', 'https://auth.example.com/.well-known/oauth-authorization-server', lambda r: httpx.Response(200, json={
+        'issuer': 'https://auth.example.com', 'authorization_endpoint': 'https://auth.example.com/authorize',
+        'token_endpoint': 'https://auth.example.com/token', 'registration_endpoint': 'https://auth.example.com/register',
+        'response_types_supported': ['code']}))
+    web.on('POST', 'https://auth.example.com/register', lambda r: httpx.Response(201, json={'client_id': 'dyn-9'}))
+    added = await connected_apps.add_custom_app(
+        connected_apps.CustomAppBody(name='old', url='https://old.example.com/sse'), _request(), _ctx(member))
+    row = await MCPServer.find_one({'name': 'old'})
+    assert (row.transport, row.auth_type) == ('sse', 'oauth')
+    assert added['flow']['authorize_url'].startswith('https://auth.example.com/authorize?')
+    assert 'transport_unsure' not in oauth.load(row)
+
+
+class PickyClient(FakeClient):
+    """Connects only over one kind of connection."""
+
+    def __init__(self, speaks):
+        super().__init__()
+        self.speaks = speaks
+        self.tried = []
+
+    async def connect_to_server(self, config):
+        self.tried.append(config.transport.value)
+        if config.transport.value != self.speaks:
+            return False
+        return await super().connect_to_server(config)
+
+
+async def test_a_guessed_connection_type_is_checked_again_once_signed_in(db, monkeypatch):
+    from cognitrix.api.routes import connected_apps
+    from cognitrix.mcp import oauth, registry
+    from cognitrix.models.mcp_server import MCPServer
+
+    _, member = await _people()
+    web = _mcp_server_web(monkeypatch)  # answers every request with "sign in"
+    await connected_apps.add_custom_app(
+        connected_apps.CustomAppBody(name='tracker', url='https://mcp.example.com/mcp'), _request(), _ctx(member))
+    row = await MCPServer.find_one({'name': 'tracker'})
+    assert row.transport == 'http' and oauth.load(row)['transport_unsure'] is True
+    data = oauth.load(row)
+    data['tokens'] = {'access_token': 'at-1', 'expires_at': time.time() + 3000}
+    await oauth._save(str(row.id), data, status='connected', headers=_headers({'X-Team': 'acme'}))
+
+    # Signed in, the server turns out to speak SSE. With the token it no longer answers 401.
+    def signed_in(request):
+        assert request.headers['X-Team'] == 'acme'  # asked with the server's other headers too
+        return httpx.Response(401 if request.headers.get('Authorization') != 'Bearer at-1' else 405)
+
+    web.on('POST', 'https://mcp.example.com/mcp', signed_in)
+    client = PickyClient('sse')
+    config = registry.config_from_row(await MCPServer.get(row.id))
+    assert await registry.prepare(client, config) is None
+    assert client.tried == ['http', 'sse']
+    row = await MCPServer.get(row.id)
+    assert row.transport == 'sse' and row.status == 'connected' and 'transport_unsure' not in oauth.load(row)
+
+
+async def test_a_missing_second_header_is_not_read_as_a_revoked_sign_in(db, monkeypatch):
+    from cognitrix.mcp import oauth, registry
+    from cognitrix.models.mcp_server import MCPServer
+
+    _, member = await _people()
+    web = Web(monkeypatch)
+    seen = []
+
+    def answer(request):
+        seen.append(dict(request.headers))
+        # Wants the API key next to the sign-in; with both it is merely down.
+        return httpx.Response(503 if request.headers.get('X-API-Key') == 'k' else 401)
+
+    web.on('POST', 'https://mcp.example.com/mcp', answer)
+    await MCPServer(name='tracker', owner_id=str(member.id), url='https://mcp.example.com/mcp', auth_type='oauth',
+                    status='connected', headers=_headers({'X-API-Key': 'k'}),
+                    oauth=oauth._seal({'tokens': {'access_token': 'at-1', 'expires_at': time.time() + 3000}})).save()
+    row = await MCPServer.find_one({'name': 'tracker'})
+    problem = await registry.prepare(PickyClient('none'), registry.config_from_row(row))
+    assert problem and 'may be down' in problem
+    assert seen[-1]['x-api-key'] == 'k' and seen[-1]['authorization'] == 'Bearer at-1'
+    assert (await MCPServer.get(row.id)).status == 'connected'
+
+
+def _headers(values):
+    from cognitrix.api.routes.mcp import _sealed
+
+    return _sealed(values)

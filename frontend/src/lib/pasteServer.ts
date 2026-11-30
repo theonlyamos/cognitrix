@@ -14,6 +14,11 @@ export interface PastedServer {
   args?: string[];
   env?: Record<string, string>;
   cwd?: string;
+  description?: string;
+  /** Seconds to wait for it to connect, and for one tool call. */
+  timeout?: number;
+  toolTimeout?: number;
+  restart?: boolean;
   /** How many servers the pasted config held (only the first is used). */
   count?: number;
 }
@@ -39,20 +44,34 @@ export function nameFromUrl(url: string): string {
 // package, not from "npx".
 const LAUNCHERS = new Set(['npx', 'bunx', 'uvx', 'pipx', 'pnpm', 'yarn', 'bun', 'uv', 'deno', 'node', 'python', 'python3', 'py']);
 const SUBCOMMANDS = new Set(['dlx', 'run', 'x', 'exec', 'tool']);
-// Flags that stand alone. Any other flag may take the next word as its value.
+// Flags that stand alone.
 const SWITCHES = new Set(['-y', '--yes', '-q', '--quiet', '-s', '--silent', '-u', '-i', '-t', '-it', '--rm', '-A', '-B', '-E', '-I']);
+// Launcher flags known to take the next word as their value.
+const VALUE_FLAGS = new Set(['-p', '--package', '--from', '--with', '--python', '--directory', '--project', '--cwd', '--prefix', '-C', '--registry', '-r', '--require', '--import', '--loader']);
 
 const baseName = (path: string) => path.replace(/\\/g, '/').split('/').pop() ?? path;
 
-/** What a launcher is asked to run: the first plain word that isn't a flag or
- *  a flag's value. Values are skipped because they can be tokens. */
+/** What a launcher is asked to run, or null when that can't be told for sure.
+ *
+ *  Every word after the package or script belongs to the server and may be a
+ *  token, so a wrong guess could put a secret in a name everyone sees. After
+ *  "--" (end of the launcher's own flags) the next word is what runs. A flag
+ *  we don't know may or may not take the next word as its value: then the
+ *  next word could be the script or a value, and we don't guess. */
 function launched(args: string[]): string | null {
   for (let i = 0; i < args.length; i += 1) {
     const word = args[i];
     const before = args[i - 1] ?? '';
     if (before === '-m') return word; // python -m package
+    if (word === '--') {
+      const next = args[i + 1];
+      return next && !next.startsWith('-') ? next : null;
+    }
     if (word.startsWith('-') || word.includes('=') || SUBCOMMANDS.has(word)) continue;
-    if (before.startsWith('-') && !before.includes('=') && !SWITCHES.has(before)) continue;
+    if (before.startsWith('-') && !before.includes('=') && !SWITCHES.has(before)) {
+      if (VALUE_FLAGS.has(before)) continue;
+      return null;
+    }
     return word;
   }
   return null;
@@ -105,6 +124,21 @@ function record(value: unknown): Record<string, string> | undefined {
   return entries.length ? Object.fromEntries(entries) : undefined;
 }
 
+const positive = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+
+/** The settings Cognitrix's own config carries next to the address or command. */
+function extras(entry: Record<string, unknown>): Partial<PastedServer> {
+  const out: Partial<PastedServer> = {};
+  if (typeof entry.description === 'string' && entry.description.trim()) out.description = entry.description.trim();
+  const timeout = positive(entry.timeout);
+  if (timeout) out.timeout = timeout;
+  const toolTimeout = positive(entry.tool_timeout ?? entry.toolTimeout);
+  if (toolTimeout) out.toolTimeout = toolTimeout;
+  if (typeof entry.restart === 'boolean') out.restart = entry.restart;
+  return out;
+}
+
 function fromEntry(name: string, entry: Record<string, unknown>, count: number): PastedServer | null {
   const url = typeof entry.url === 'string' ? entry.url : typeof entry.serverUrl === 'string' ? entry.serverUrl : '';
   if (url) {
@@ -112,7 +146,7 @@ function fromEntry(name: string, entry: Record<string, unknown>, count: number):
     return {
       kind: 'web', source: 'config', name: cleanName(name) || nameFromUrl(url), url,
       transport: type === 'sse' ? 'sse' : type.includes('http') ? 'http' : undefined,
-      headers: record(entry.headers), count,
+      headers: record(entry.headers), ...extras(entry), count,
     };
   }
   if (typeof entry.command === 'string' && entry.command.trim()) {
@@ -120,7 +154,7 @@ function fromEntry(name: string, entry: Record<string, unknown>, count: number):
     return {
       kind: 'local', source: 'config', name: cleanName(name) || nameFromCommand(entry.command, args),
       command: entry.command.trim(), args, env: record(entry.env),
-      cwd: typeof entry.cwd === 'string' ? entry.cwd : typeof entry.working_directory === 'string' ? entry.working_directory : undefined, count,
+      cwd: typeof entry.cwd === 'string' ? entry.cwd : typeof entry.working_directory === 'string' ? entry.working_directory : undefined, ...extras(entry), count,
     };
   }
   return null;

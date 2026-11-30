@@ -324,7 +324,7 @@ async def test_check_says_when_a_web_server_wants_a_sign_in(db, monkeypatch):
 
     _, member = await _admin_and_member()
 
-    async def wants_sign_in(url, *, allow_private=False):
+    async def wants_sign_in(url, *, allow_private=False, transport=None, headers=None):
         return True
 
     monkeypatch.setattr(oauth, 'needs_sign_in', wants_sign_in)
@@ -456,7 +456,7 @@ async def test_check_tries_the_headers_before_asking_for_a_sign_in(db, monkeypat
     _, member = await _admin_and_member()
     seen = {}
 
-    async def wants_sign_in(url, *, allow_private=False):
+    async def wants_sign_in(url, *, allow_private=False, transport=None, headers=None):
         return True  # what the server says to a request without the key
 
     async def connect(self, config):
@@ -498,16 +498,17 @@ async def test_a_servers_own_tool_time_limit_also_moves_the_outer_limit(db, tmp_
         name = 'Plain'
 
     assert await _limit_for(Plain(), {}, agent, 900) == 900
-    assert await _limit_for(wrapper, {}, agent, 900) == 1810
-    assert await _limit_for(wrapper, {}, agent, None) == 1810
+    assert await _limit_for(wrapper, {}, agent, 900) == 1840
+    assert await _limit_for(wrapper, {}, agent, None) == 1840
     # The same tool wrapped for a task run, and Run Mcp Tool naming the server.
-    assert await _limit_for(_SnapshotBoundTool(wrapper, wrapper.to_dict_format()), {}, agent, 900) == 1810
-    assert await _limit_for(run_tool, {'server': 'slow', 'tool_name': 'build'}, agent, 900) == 1810
+    assert await _limit_for(_SnapshotBoundTool(wrapper, wrapper.to_dict_format()), {}, agent, 900) == 1840
+    assert await _limit_for(run_tool, {'server': 'slow', 'tool_name': 'build'}, agent, 900) == 1840
     assert await _limit_for(run_tool, {'server': 'other', 'tool_name': 'build'}, agent, 900) == 900
 
     # Clearing the limit applies at once, even to a wrapper made before.
     await mcp.update_server(created['id'], mcp.ServerUpdate(tool_timeout=0), _ctx(admin))
-    assert await _limit_for(wrapper, {}, agent, 900) == 900
+    # Without a limit of its own the app's applies, after the time it may take to connect.
+    assert await _limit_for(wrapper, {}, agent, 900) == 930
 
 
 async def test_kept_secrets_do_not_follow_a_server_to_a_new_place(db, monkeypatch):
@@ -739,3 +740,148 @@ async def _slow_row(admin):
                     args=['-c', 'import time; time.sleep(30)'], timeout=20, enabled=True)
     await row.save()
     return await MCPServer.find_one({'name': 'silent'})
+
+
+SLOW_START_SCRIPT = textwrap.dedent('''
+    import time
+    time.sleep(1.5)  # still starting when the server is turned off
+''') + SERVER_SCRIPT
+
+
+async def test_turning_a_server_off_stops_one_that_is_still_starting(db, tmp_path):
+    from cognitrix.api.routes import mcp
+    from cognitrix.mcp import registry
+    from cognitrix.mcp.client import get_dynamic_client
+
+    admin, _ = await _admin_and_member()
+    script = tmp_path / 'slow_notes.py'
+    script.write_text(SLOW_START_SCRIPT)
+    created = await mcp.add_server(
+        mcp.ServerBody(name='notes', transport='stdio', command=sys.executable, args=[str(script)]), _ctx(admin))
+    key = created['id']
+    client = await get_dynamic_client()
+
+    # An agent's call starts the command; Settings turns the server off before it has answered.
+    starting = asyncio.create_task(registry.prepare_key(key))
+    await asyncio.sleep(0.4)
+    assert key in client._owners and not client.is_connected(key)
+    await mcp.update_server(key, mcp.ServerUpdate(enabled=False), _ctx(admin))
+    problem = await starting
+    assert problem and 'turned off' in problem
+    await asyncio.sleep(2)  # past the point where it would have come up
+    assert not client.is_connected(key) and key not in client._owners and key not in client.exit_stacks
+
+    # Settings read before a change can't start it afterwards, whichever caller holds them.
+    await mcp.update_server(key, mcp.ServerUpdate(enabled=True), _ctx(admin))
+    seen = client.revision(key)
+    old = await registry.resolve(key, admin.id)
+    await mcp.update_server(key, mcp.ServerUpdate(description='changed'), _ctx(admin))
+    assert await client.connect_to_server(old, revision=seen) is False
+    assert not client.is_connected(key) and key not in client._owners
+
+    # A connection that finishes opening after it was closed is dropped, not published.
+    opening = asyncio.create_task(client.connect_to_server(old))
+    await asyncio.sleep(0.2)
+    owner = client._owners[key]
+    client._owners.pop(key)  # as a disconnect does, without the cancel
+    assert await opening is False
+    await owner.task
+    assert not client.is_connected(key) and key not in client.exit_stacks
+
+
+async def test_a_new_working_folder_is_a_new_place_for_saved_variables(db, tmp_path):
+    from cognitrix.api.routes import mcp
+
+    admin, _ = await _admin_and_member()
+    first, second = tmp_path / 'one', tmp_path / 'two'
+    first.mkdir()
+    second.mkdir()
+    local = await mcp.add_server(mcp.ServerBody(
+        name='db', transport='stdio', command='python', args=['server.py'], env={'TOKEN': 't'}, cwd=str(first)), _ctx(admin))
+    same = dict(transport='stdio', command='python', args=['server.py'], env={'TOKEN': mcp.KEEP})
+    with pytest.raises(HTTPException) as tested:
+        await mcp.check_server(mcp.CheckBody(id=local['id'], cwd=str(second), **same), _ctx(admin))
+    assert tested.value.status_code == 400 and 'working folder' in tested.value.detail
+    with pytest.raises(HTTPException) as saved:
+        await mcp.update_server(local['id'], mcp.ServerUpdate(cwd=str(second)), _ctx(admin))
+    assert saved.value.status_code == 400
+    with pytest.raises(HTTPException):  # no folder at all is also somewhere else
+        await mcp.update_server(local['id'], mcp.ServerUpdate(cwd=''), _ctx(admin))
+    # The same folder written another way, or new values, are fine.
+    kept = await mcp.update_server(local['id'], mcp.ServerUpdate(cwd=str(first) + '/'), _ctx(admin))
+    assert kept['cwd'] == str(first) and kept['env_names'] == ['TOKEN']
+    moved = await mcp.update_server(local['id'], mcp.ServerUpdate(cwd=str(second), env={'TOKEN': 'new'}), _ctx(admin))
+    assert moved['cwd'] == str(second)
+
+
+async def test_an_update_only_writes_what_it_sent_and_saves_take_turns(db, monkeypatch):
+    from cognitrix.api.routes import mcp
+    from cognitrix.models.mcp_server import MCPServer
+
+    _, member = await _admin_and_member()
+    web = await mcp.add_server(
+        mcp.ServerBody(name='tracker', url='https://mcp.example.com/mcp', headers={'X-API-Key': 'k'}), _ctx(member))
+    written = []
+    update_one = MCPServer.update_one
+
+    async def spy(query, changes, *args, **kwargs):
+        written.append(dict(changes))
+        return await update_one(query, changes, *args, **kwargs)
+
+    monkeypatch.setattr(MCPServer, 'update_one', spy)
+    await mcp.update_server(web['id'], mcp.ServerUpdate(enabled=False), _ctx(member))
+    assert written == [{'enabled': False}]
+
+    # Two saves at once: one moves the server with a new key, the other only turns it on.
+    # Whichever goes first, the address and its key stay together.
+    moved, _on = await asyncio.gather(
+        mcp.update_server(web['id'], mcp.ServerUpdate(
+            url='https://other.example.net/mcp', headers={'X-API-Key': 'new'}), _ctx(member)),
+        mcp.update_server(web['id'], mcp.ServerUpdate(enabled=True), _ctx(member)),
+    )
+    assert moved['url'] == 'https://other.example.net/mcp'
+    row = await MCPServer.get(web['id'])
+    from cognitrix.mcp import registry
+    config = registry.config_from_row(row)
+    assert (config.url, config.headers, config.enabled) == ('https://other.example.net/mcp', {'X-API-Key': 'new'}, True)
+    assert all('url' not in changes for changes in written if 'enabled' in changes)
+
+
+async def test_testing_a_saved_server_says_when_its_tools_could_not_be_listed(db, monkeypatch):
+    from cognitrix.api.routes import mcp
+    from cognitrix.mcp import registry
+    from cognitrix.mcp.client import DynamicMCPClient
+
+    _, member = await _admin_and_member()
+    web = await mcp.add_server(mcp.ServerBody(name='tracker', url='https://mcp.example.com/mcp'), _ctx(member))
+
+    async def ready(client, config, **kwargs):
+        return None
+
+    answers = {'tools': None}
+
+    async def tools(self, key, **kwargs):
+        return answers['tools']
+
+    monkeypatch.setattr(registry, 'prepare', ready)
+    monkeypatch.setattr(DynamicMCPClient, 'list_tools', tools)
+    for call in (mcp.test_server, mcp.server_tools):
+        failed = await call(web['id'], _ctx(member))
+        assert failed['connected'] is False and failed['tools'] == [] and 'listing its tools failed' in failed['error']
+    answers['tools'] = []
+    empty = await mcp.server_tools(web['id'], _ctx(member))
+    assert empty == {'connected': True, 'tools': [], 'error': None}
+
+
+async def test_connecting_does_not_use_up_the_tools_own_time(db):
+    from cognitrix.agents.base import _limit_for
+    from cognitrix.api.routes import mcp
+    from cognitrix.mcp.tools import create_mcp_tool_wrapper
+
+    admin, _ = await _admin_and_member()
+    created = await mcp.add_server(mcp.ServerBody(
+        name='slow', transport='stdio', command=sys.executable, timeout=45, tool_timeout=10), _ctx(admin))
+    agent = _agent('n', owner_id=admin.id, mcp_servers=[created['id']])
+    wrapper = create_mcp_tool_wrapper('slow', {'name': 'build', 'annotations': {}}, created['id'], 10)
+    # 45 seconds to start, then 10 for the tool, and a moment for its answer to come through.
+    assert await _limit_for(wrapper, {}, agent, 900) == 65

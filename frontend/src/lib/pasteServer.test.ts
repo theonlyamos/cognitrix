@@ -42,7 +42,14 @@ describe('parsePastedServer', () => {
   it('never names a server after an argument that could be a token', () => {
     expect(parsePastedServer('/opt/tools/tracker-mcp --api-key sk-live-123456')?.name).toBe('tracker');
     expect(parsePastedServer('my-server --token mcp-secret-value')?.name).toBe('my');
-    expect(parsePastedServer('npx --registry-token mcp-secret -y @acme/server-billing')?.name).toBe('billing');
+    // A flag we don't know may or may not take a value: no guessing which word is the package.
+    expect(parsePastedServer('npx --registry-token mcp-secret -y @acme/server-billing')?.name).toBe('npx');
+    expect(parsePastedServer('node --inspect server.js sk-live-123456')?.name).toBe('node');
+    expect(parsePastedServer('uvx --from acme-tools mcp-server-billing --key abc')?.name).toBe('billing');
+    // "--" ends the launcher's flags: what follows is the script, and what follows that is its own.
+    expect(parsePastedServer('node -- server.js sk-live-123456')?.name).toBe('server');
+    expect(parsePastedServer('npx -y -- @acme/server-billing sk-live-123456')?.name).toBe('billing');
+    expect(parsePastedServer('python -- --token sk-live-123456')?.name).toBe('python');
     expect(parsePastedServer('python -m notes_mcp --key abc')?.name).toBe('notes_mcp');
     expect(parsePastedServer('python scripts/notes.py')?.name).toBe('notes');
     expect(parsePastedServer('docker run -i --rm -e TOKEN=abc acme/mcp')?.name).toBe('docker');
@@ -52,6 +59,13 @@ describe('parsePastedServer', () => {
     const own = JSON.stringify({ servers: [{ name: 'files', transport: 'stdio', command: 'npx', args: ['-y', 'server-files'], working_directory: '/work' }, { name: 'web', url: 'https://x.example.com/mcp' }] });
     expect(parsePastedServer(own)).toMatchObject({ kind: 'local', name: 'files', command: 'npx', cwd: '/work', count: 2 });
     expect(parsePastedServer('https://mcp.example.com:99999/mcp')).toBeNull();
+  });
+
+  it('keeps the time limits and "start again" from a Cognitrix config', () => {
+    const own = JSON.stringify({ servers: [{ name: 'files', transport: 'stdio', command: 'npx', args: ['server-files'], description: 'Team files', timeout: 75, tool_timeout: 15, restart: false }] });
+    expect(parsePastedServer(own)).toMatchObject({ name: 'files', description: 'Team files', timeout: 75, toolTimeout: 15, restart: false });
+    expect(parsePastedServer('{"url":"https://x.example.com/mcp","timeout":60,"tool_timeout":null}')).toMatchObject({ timeout: 60 });
+    expect(parsePastedServer('{"url":"https://x.example.com/mcp","timeout":"soon"}')).not.toHaveProperty('timeout');
   });
 
   it('gives up on text it cannot read', () => {

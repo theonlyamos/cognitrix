@@ -88,7 +88,7 @@ async def list_mcp_tools(query: str = '', server: str = '', *, parent: "Agent") 
     """
     from cognitrix.mcp import apps
     from cognitrix.mcp.client import get_dynamic_client
-    from cognitrix.mcp.registry import SIGN_IN_NEEDED, matches, prepare
+    from cognitrix.mcp.registry import SIGN_IN_NEEDED, matches, prepare, prepare_key
 
     if not parent.mcp_servers:
         return ("This agent does not have permission to access any MCP servers. To use a connected app, "
@@ -103,7 +103,8 @@ async def list_mcp_tools(query: str = '', server: str = '', *, parent: "Agent") 
     all_tools: dict[str, list[dict[str, Any]]] = {}
     problems: dict[str, str] = {}
     for config in servers:
-        problem = await prepare(client, config)
+        # Saved servers are read again, so one edited or turned off a moment ago isn't started as it was.
+        problem = await (prepare_key(config.key) if config.id else prepare(client, config))
         if problem:
             if problem.startswith(SIGN_IN_NEEDED):
                 problems[config.name] = problem
@@ -177,7 +178,7 @@ async def run_mcp_tool(server: str, tool_name: str, arguments: dict[str, Any] | 
             return "Error: arguments must be an object (a dictionary of the tool's parameters)."
     from cognitrix.mcp import apps
     from cognitrix.mcp.client import get_dynamic_client
-    from cognitrix.mcp.registry import matches, prepare
+    from cognitrix.mcp.registry import matches, prepare, prepare_key
     from cognitrix.mcp.tools import wrapper_name
     from cognitrix.safety.permissions import is_denied
 
@@ -188,7 +189,7 @@ async def run_mcp_tool(server: str, tool_name: str, arguments: dict[str, Any] | 
         return f"Error: '{tool_name}' on '{server}' is switched off for this agent."
 
     client = await get_dynamic_client()
-    problem = await prepare(client, config)
+    problem = await (prepare_key(config.key) if config.id else prepare(client, config))
     if problem:
         return problem
     arguments = arguments if isinstance(arguments, dict) else {}

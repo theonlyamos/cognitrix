@@ -341,4 +341,34 @@ describe('signInNeeded', () => {
     expect(await screen.findByText('search_mail')).toBeInTheDocument();
     expect(screen.queryByText('send_email')).not.toBeInTheDocument();
   });
+
+  it('does not let an older answer bring back a tool that was taken away', async () => {
+    apps.listApps.mockResolvedValue(listing({ apps: [{ ...gmailOn, connection: { ...gmailOn.connection!, options: ['send'] } }] }));
+    apps.setAppOptions.mockResolvedValue({});
+    let slow: (value: unknown) => void = () => {};
+    mcp.listMcpServerTools.mockReturnValueOnce(new Promise((resolve) => { slow = resolve; }));
+    mcp.listMcpServerTools.mockResolvedValue({ connected: true, error: null, tools: [{ name: 'search_mail', description: '', read_only: true }] });
+    render(<ConnectionsList />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Gmail details' }));
+    // The first list is still on its way when the option is turned off.
+    fireEvent.click(await screen.findByRole('checkbox', { name: /Send email/ }));
+    expect(await screen.findByText('search_mail')).toBeInTheDocument();
+    slow({ connected: true, error: null, tools: [{ name: 'send_email', description: '', read_only: false }] });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByText('send_email')).not.toBeInTheDocument();
+    expect(screen.getByText('search_mail')).toBeInTheDocument();
+  });
+
+  it('lists the tools again after a successful reconnect', async () => {
+    apps.listApps.mockResolvedValue(listing({ apps: [calendarOn] }));
+    apps.signInWithBrowser.mockResolvedValue({ status: 'done', error: null });
+    mcp.listMcpServerTools.mockResolvedValueOnce({ connected: true, error: null, tools: [{ name: 'list_events', description: '', read_only: true }] });
+    mcp.listMcpServerTools.mockResolvedValue({ connected: true, error: null, tools: [
+      { name: 'list_events', description: '', read_only: true }, { name: 'create_event', description: '', read_only: false }] });
+    render(<ConnectionsList />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Google Calendar details' }));
+    expect(await screen.findByText('list_events')).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole('button', { name: 'Reconnect to allow' }));
+    expect(await screen.findByText('create_event')).toBeInTheDocument();
+  });
 });

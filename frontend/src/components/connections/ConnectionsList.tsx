@@ -93,6 +93,10 @@ export function ConnectionsList({ addSignal = 0 }: {
   useEffect(() => { void load(); }, []);
   // Only a new click opens the dialog: coming back to this tab mounts the
   // list again with the old count, which must not reopen a dismissed dialog.
+  const toolSeq = useRef<Record<string, number>>({});
+  const toolCount = useRef(0);
+  const openRef = useRef(open);
+  openRef.current = open;
   const seenSignal = useRef(addSignal);
   useEffect(() => {
     if (addSignal === seenSignal.current) return;
@@ -129,29 +133,51 @@ export function ConnectionsList({ addSignal = 0 }: {
       return next;
     });
 
-  const run = async (key: string, action: () => Promise<{ status: string; error: string | null } | void>) => {
+  /** Runs an action on a row. True when it went through. */
+  const run = async (key: string, action: () => Promise<{ status: string; error: string | null } | void>): Promise<boolean> => {
     setBusy(key);
     setError(key, null);
+    let ok = false;
     try {
       const result = await action();
       if (result && result.status === 'error') setError(key, result.error || tr('ui.connections.connectionsList.signInFailed'));
+      else ok = true;
     } catch (e) {
       setError(key, errorMessage(e, tr('ui.connections.connectionsList.somethingWentWrongPleaseTry')));
     } finally {
       setBusy(null);
       await load();
     }
+    return ok;
   };
 
+  // Each request for a row's tools gets a number. Only the newest may show
+  // its answer, so a slow answer from before a sign-in, an option or an edit
+  // changed what the connection can do never replaces the current list.
+  const newest = () => { toolCount.current += 1; return toolCount.current; };
+
   const loadTools = async (key: string, ref: string, fresh = false) => {
+    const mine = newest();
+    toolSeq.current[key] = mine;
+    const current = () => toolSeq.current[key] === mine;
     setTools((t) => ({ ...t, [key]: 'loading' }));
     try {
       const result = fresh ? await testMcpServer(ref) : await listMcpServerTools(ref);
+      if (!current()) return;
       setTools((t) => ({ ...t, [key]: result }));
       if (result.connected) void load();
     } catch (e) {
+      if (!current()) return;
       setTools((t) => ({ ...t, [key]: { connected: false, tools: [], error: errorMessage(e, tr('ui.connections.connectionsList.couldNotReachIt')) } }));
     }
+  };
+
+  /** What the connection can do changed: forget its tools (and any answer
+   *  still on its way), and list them again when the row is open. */
+  const toolsChanged = (key: string, ref?: string | null) => {
+    toolSeq.current[key] = newest();
+    if (ref && openRef.current === key) void loadTools(key, ref);
+    else setTools((t) => { const next = { ...t }; delete next[key]; return next; });
   };
 
   const toggleOpen = (item: Mine) => {
@@ -165,8 +191,17 @@ export function ConnectionsList({ addSignal = 0 }: {
     }
   };
 
-  const connect = (app: CatalogApp) => run(`app:${app.id}`, () => signInWithBrowser(() => startAppSignIn(app.id)));
-  const signIn = (conn: AppConnection) => run(`srv:${conn.server_id}`, () => signInWithBrowser(() => startServerSignIn(conn.server_id)));
+  // A new sign-in can grant (or lose) tools: the list from before is out of date.
+  const connect = async (app: CatalogApp) => {
+    const key = `app:${app.id}`;
+    const ok = await run(key, () => signInWithBrowser(() => startAppSignIn(app.id)));
+    toolsChanged(key, ok ? app.connection?.server_id : null);
+  };
+  const signIn = async (conn: AppConnection) => {
+    const key = `srv:${conn.server_id}`;
+    const ok = await run(key, () => signInWithBrowser(() => startServerSignIn(conn.server_id)));
+    toolsChanged(key, ok ? conn.server_id : null);
+  };
 
   const saveToken = (app: CatalogApp) => (e: FormEvent) => {
     e.preventDefault();
@@ -174,7 +209,7 @@ export function ConnectionsList({ addSignal = 0 }: {
       await connectWithToken(app.id, token);
       setToken('');
       setTokenFor(null);
-    });
+    }).then(() => toolsChanged(`app:${app.id}`));
   };
 
   const openGuide = (provider: Provider) => {
@@ -264,7 +299,7 @@ export function ConnectionsList({ addSignal = 0 }: {
       dot = s.enabled && s.connected ? 'ok' : null;
       control = s.can_edit && (
         <Switch label={tr('ui.connections.connectionsList.nameOn', { name: s.name })} checked={s.enabled} disabled={working}
-          onChange={(enabled) => void run(item.key, async () => { await updateMcpServer(s.id!, { enabled }); })} />
+          onChange={(enabled) => void run(item.key, async () => { await updateMcpServer(s.id!, { enabled }); }).then(() => toolsChanged(item.key, enabled ? s.ref : null))} />
       );
     } else {
       const c = item.conn;
@@ -334,8 +369,7 @@ export function ConnectionsList({ addSignal = 0 }: {
                         const current = item.conn.options || [];
                         await setAppOptions(item.app.id, e.target.checked ? [...current, option.id] : current.filter((o) => o !== option.id));
                         // The option decides which tools agents get: list them again.
-                        if (item.conn.status === 'connected' && item.conn.enabled) void loadTools(item.key, item.conn.server_id);
-                        else setTools((t) => { const next = { ...t }; delete next[item.key]; return next; });
+                        toolsChanged(item.key, item.conn.status === 'connected' && item.conn.enabled ? item.conn.server_id : null);
                       })} />
                     <span>
                       {option.label}
@@ -382,9 +416,9 @@ export function ConnectionsList({ addSignal = 0 }: {
                 </button>
               )}
               {item.kind === 'custom' && item.conn.status === 'connected' && (
-                <button type="button" disabled={working} onClick={() => void run(item.key, () => signOutServer(item.conn.server_id))} className={buttonClass}>{tr('ui.connections.connectionsList.signOut')}</button>
+                <button type="button" disabled={working} onClick={() => void run(item.key, () => signOutServer(item.conn.server_id)).then(() => toolsChanged(item.key))} className={buttonClass}>{tr('ui.connections.connectionsList.signOut')}</button>
               )}
-              {item.kind === 'app' && removeButtons(item.key, 'disconnect', () => { setRemoving(null); void run(item.key, () => disconnectApp(item.app.id)); })}
+              {item.kind === 'app' && removeButtons(item.key, 'disconnect', () => { setRemoving(null); void run(item.key, () => disconnectApp(item.app.id)).then(() => toolsChanged(item.key)); })}
               {item.kind === 'custom' && removeButtons(item.key, 'remove', () => { setRemoving(null); setOpen(null); void run(item.key, () => deleteMcpServer(item.conn.server_id)); })}
               {item.kind === 'server' && item.server.can_edit && removeButtons(item.key, 'remove', () => { setRemoving(null); setOpen(null); void run(item.key, () => deleteMcpServer(item.server.id!)); })}
               {item.kind === 'server' && !item.server.can_edit && (
@@ -493,10 +527,14 @@ export function ConnectionsList({ addSignal = 0 }: {
         canAddLocal={servers.can_add_local}
         canAddShared={servers.can_add_shared}
         onClose={() => setModal(null)}
-        onSaved={(problem) => {
+        onSaved={(problem, closed) => {
           const edited = modal?.server;
-          if (edited) setTools((t) => { const next = { ...t }; delete next[`srv:${edited.ref}`]; return next; });
-          setModal(null);
+          // Saved by a dialog that was closed meanwhile: refresh the list, and
+          // leave whatever dialog is open now alone.
+          if (!closed) {
+            if (edited) toolsChanged(`srv:${edited.ref}`);
+            setModal(null);
+          }
           setNotice(problem ?? '');
           void load();
         }}

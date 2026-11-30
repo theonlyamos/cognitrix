@@ -190,23 +190,65 @@ def _initialize_body() -> dict[str, Any]:
     }
 
 
-async def probe(url: str, token: str | None = None, *, allow_private: bool = False) -> httpx.Response | None:
-    """Send an MCP ``initialize`` and return the raw response (None if unreachable)."""
-    headers = {'Accept': 'application/json, text/event-stream', 'Content-Type': 'application/json'}
+async def probe(
+    url: str, token: str | None = None, *, allow_private: bool = False,
+    headers: dict[str, str] | None = None, transport: str | None = None,
+) -> httpx.Response | None:
+    """Ask the server the way a connection would, and return the raw response (None if unreachable).
+
+    Streamable HTTP servers get an MCP ``initialize``. The older SSE servers
+    are asked to open their event stream (only the status and headers are
+    read): they answer the ``initialize`` POST with 404 or 405 whether or not
+    they want a sign-in. ``headers`` are the server's own (an API key, say),
+    sent along as a connection sends them.
+    """
+    sent = dict(headers or {})
     if token:
-        headers['Authorization'] = f'Bearer {token}'
+        sent['Authorization'] = f'Bearer {token}'
     try:
         await netcheck.check_url(url, allow_private=allow_private)
         async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-            return await client.post(url, json=_initialize_body(), headers=headers)
+            if transport == 'sse':
+                async with client.stream('GET', url, headers={**sent, 'Accept': 'text/event-stream'}) as response:
+                    return response
+            return await client.post(url, json=_initialize_body(), headers={
+                **sent, 'Accept': 'application/json, text/event-stream', 'Content-Type': 'application/json'})
     except (httpx.HTTPError, netcheck.UnsafeURL):
         return None
 
 
-async def needs_sign_in(url: str, *, allow_private: bool = False) -> bool:
-    """True when the server answers a plain ``initialize`` with 401."""
-    response = await probe(url, allow_private=allow_private)
-    return response is not None and response.status_code == 401
+async def challenge(
+    url: str, *, allow_private: bool = False, transport: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> httpx.Response | None:
+    """The server's "sign in first" answer (a 401), or None when it doesn't ask.
+
+    ``transport`` is what the person picked ('http', 'sse', or anything else
+    for "work it out"). An SSE server only asks on its event stream, so that
+    is tried when the ``initialize`` POST is turned away as the wrong method.
+    """
+    def asks(response: httpx.Response | None) -> bool:
+        return response is not None and response.status_code == 401
+
+    if transport == 'sse':
+        stream = await probe(url, allow_private=allow_private, headers=headers, transport='sse')
+        if asks(stream):
+            return stream
+    response = await probe(url, allow_private=allow_private, headers=headers)
+    if asks(response):
+        return response
+    if transport in ('http', 'sse') or response is None or response.status_code not in (404, 405):
+        return None
+    stream = await probe(url, allow_private=allow_private, headers=headers, transport='sse')
+    return stream if asks(stream) else None
+
+
+async def needs_sign_in(
+    url: str, *, allow_private: bool = False, transport: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> bool:
+    """True when the server answers a plain request with 401, on the transport it speaks."""
+    return await challenge(url, allow_private=allow_private, transport=transport, headers=headers) is not None
 
 
 def _www_auth_field(response: httpx.Response | None, name: str) -> str | None:
@@ -229,6 +271,9 @@ async def discover(url: str, *, allow_private: bool) -> dict[str, Any]:
     challenge = await probe(url, allow_private=allow_private)
     if challenge is None:
         raise SignInError("Couldn't reach the app. Check its address and try again.")
+    if challenge.status_code in (404, 405):
+        # An SSE server: its sign-in request comes from the event stream.
+        challenge = await probe(url, allow_private=allow_private, transport='sse') or challenge
     prm_url = _www_auth_field(challenge, 'resource_metadata') if challenge.status_code in (401, 403) else None
     header_scope = _www_auth_field(challenge, 'scope')
 
@@ -601,8 +646,8 @@ async def _disconnect(server_id: str) -> None:
     from cognitrix.mcp.client import get_dynamic_client
 
     client = await get_dynamic_client()
-    if client.is_connected(server_id):
-        await client.disconnect_from_server(server_id)
+    client.settings_changed(server_id)
+    await client.disconnect_from_server(server_id)
 
 
 def callback_page(name: str, error: str | None):

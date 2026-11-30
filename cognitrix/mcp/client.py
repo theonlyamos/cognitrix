@@ -123,10 +123,32 @@ class DynamicMCPClient:
         self._recovering: dict[str, asyncio.Lock] = {}
         # connection key -> the task that owns that connection (see _own_connection).
         self._owners: dict[str, _Owner] = {}
+        # connection key -> how many times its settings changed (see settings_changed).
+        self._revisions: dict[str, int] = {}
 
-    async def connect_to_server(self, server_config: MCPServerConfig) -> bool:
-        """Connect to an MCP server based on its configuration"""
+    def revision(self, server_name: str) -> int:
+        """A number that changes each time the server's settings do."""
+        return self._revisions.get(server_name, 0)
+
+    def settings_changed(self, server_name: str) -> None:
+        """The server was edited, turned off or removed.
+
+        Whoever read its settings before this (and passes the ``revision``
+        they saw to ``connect_to_server``) is refused, so a connection can't
+        start from settings that are no longer the saved ones.
+        """
+        self._revisions[server_name] = self.revision(server_name) + 1
+
+    async def connect_to_server(self, server_config: MCPServerConfig, *, revision: int | None = None) -> bool:
+        """Connect to an MCP server based on its configuration.
+
+        ``revision`` is what ``revision()`` returned before the caller read
+        the server's settings; the connection is refused if they changed since.
+        """
         try:
+            if revision is not None and revision != self.revision(server_config.key):
+                logger.info(f"Not connecting to {server_config.name}: its settings changed")
+                return False
             if server_config.key in self.sessions:
                 logger.warning(f"Already connected to server: {server_config.name}")
                 update_connection_status(server_config.key, True, {'transport': server_config.transport.value})
@@ -188,13 +210,32 @@ class DynamicMCPClient:
         """
         key = server_config.key
         success = False
+        stack = AsyncExitStack()
         try:
             if server_config.transport == MCPTransportType.STDIO:
-                success = await self._connect_stdio(server_config)
+                opened = await self._connect_stdio(server_config, stack)
             elif server_config.transport == MCPTransportType.SSE:
-                success = await self._connect_sse(server_config)
+                opened = await self._connect_sse(server_config, stack)
             else:
-                success = await self._connect_http(server_config)
+                opened = await self._connect_http(server_config, stack)
+            if opened is not None:
+                if self._owners.get(key) is owner and not owner.closing.is_set():
+                    # Still the connection that was asked for: make it the live one.
+                    session, details = opened
+                    self.exit_stacks[key] = stack
+                    self.sessions[key] = session
+                    self.connections[key] = details
+                    success = True
+                    logger.info(f"Connected to {details['type'].upper()} MCP server: {server_config.name}")
+                else:
+                    # The server was edited, turned off or removed while this
+                    # was connecting. It must not become the live connection
+                    # with the settings it started from.
+                    logger.info(f"Dropping the connection to {server_config.name}: it was closed while starting")
+                    try:
+                        await stack.aclose()
+                    except BaseException as e:
+                        logger.debug(f"Closing the unused connection to {server_config.name}: {e!r}")
         except BaseException as e:  # a cancelled attempt: _connect_failed already cleaned up
             logger.debug(f"Connecting to {server_config.name} was stopped: {e!r}")
         finally:
@@ -204,7 +245,6 @@ class DynamicMCPClient:
             if self._owners.get(key) is owner:
                 del self._owners[key]
             return
-        stack = self.exit_stacks.get(key)
         try:
             await owner.closing.wait()
         except asyncio.CancelledError:
@@ -216,21 +256,20 @@ class DynamicMCPClient:
         finally:
             if self.exit_stacks.get(key) is stack:
                 del self.exit_stacks[key]
-            if stack is not None:
-                try:
-                    await stack.aclose()
-                except BaseException as e:
-                    logger.debug(f"Closing the connection to {server_config.name}: {e!r}")
+            try:
+                await stack.aclose()
+            except BaseException as e:
+                logger.debug(f"Closing the connection to {server_config.name}: {e!r}")
             if self._owners.get(key) is owner:
                 del self._owners[key]
 
-    async def _connect_stdio(self, server_config: MCPServerConfig) -> bool:
+    async def _connect_stdio(self, server_config: MCPServerConfig, exit_stack: AsyncExitStack) -> tuple[Any, dict[str, Any]] | None:
         """Connect to a STDIO MCP server"""
         try:
             # Validate required fields
             if not server_config.command:
                 logger.error(f"Command is required for STDIO server {server_config.name}")
-                return False
+                return None
 
             # Handle Windows-specific command resolution
             command = server_config.command
@@ -263,10 +302,6 @@ class DynamicMCPClient:
                 cwd=server_config.working_directory or None,
             )
 
-            # Create exit stack for resource management
-            exit_stack = AsyncExitStack()
-            self.exit_stacks[server_config.key] = exit_stack
-
             # Start the server, open the session and run the handshake under a
             # timeout — a broken/hung server must not block the event loop.
             # Use asyncio.timeout (NOT wait_for): wait_for runs its coroutine in a
@@ -285,22 +320,15 @@ class DynamicMCPClient:
                 )
                 await session.initialize()
 
-            # Store session and connection info
-            self.sessions[server_config.key] = session
-            self.connections[server_config.key] = {
-                'type': 'stdio',
-                'config': server_config,
-                'streams': (read_stream, write_stream)
-            }
-
-            logger.info(f"Connected to STDIO MCP server: {server_config.name}")
-            return True
+            return session, {'type': 'stdio', 'config': server_config, 'streams': (read_stream, write_stream)}
 
         except BaseException as e:
-            return await self._connect_failed(server_config, 'STDIO', e)
+            return await self._connect_failed(server_config, 'STDIO', e, exit_stack)
 
-    async def _connect_failed(self, server_config: MCPServerConfig, kind: str, error: BaseException) -> bool:
-        """Clean up after a connection that didn't open. Returns False, or re-raises a real cancellation.
+    async def _connect_failed(
+        self, server_config: MCPServerConfig, kind: str, error: BaseException, stack: AsyncExitStack,
+    ) -> None:
+        """Clean up after a connection that didn't open. Returns None, or re-raises a real cancellation.
 
         When a server can't be reached, the SDK transport's own task group
         cancels the task that is connecting. That arrives here as a
@@ -308,31 +336,28 @@ class DynamicMCPClient:
         this same task, settles that cancellation; without it the caller (a
         web request, an agent's turn) was cancelled along with the connection.
         """
-        logger.error(f"Error connecting to {kind} server {server_config.name}: {error!r}")
-        stack = self.exit_stacks.pop(server_config.key, None)
-        if stack is not None:
-            try:
-                await stack.aclose()
-            except BaseException as close_error:
-                logger.debug(f"Closing the failed connection to {server_config.name}: {close_error!r}")
+        if isinstance(error, asyncio.CancelledError):
+            logger.info(f"Stopped connecting to {kind} server {server_config.name}")
+        else:
+            logger.error(f"Error connecting to {kind} server {server_config.name}: {error!r}")
+        try:
+            await stack.aclose()
+        except BaseException as close_error:
+            logger.debug(f"Closing the failed connection to {server_config.name}: {close_error!r}")
         if isinstance(error, Exception):
-            return False
+            return None
         task = asyncio.current_task()
         if isinstance(error, asyncio.CancelledError) and task is not None and not task.cancelling():
-            return False  # the transport's own cancellation, now settled
+            return None  # the transport's own cancellation, now settled
         raise error
 
-    async def _connect_sse(self, server_config: MCPServerConfig) -> bool:
+    async def _connect_sse(self, server_config: MCPServerConfig, exit_stack: AsyncExitStack) -> tuple[Any, dict[str, Any]] | None:
         """Connect to an SSE MCP server"""
         try:
             # Validate required fields
             if not server_config.url:
                 logger.error(f"URL is required for SSE server {server_config.name}")
-                return False
-
-            # Create exit stack for resource management
-            exit_stack = AsyncExitStack()
-            self.exit_stacks[server_config.key] = exit_stack
+                return None
 
             # Connect, open the session and run the handshake under a timeout —
             # a slow/unreachable endpoint must not block the event loop.
@@ -355,31 +380,18 @@ class DynamicMCPClient:
                 )
                 await session.initialize()
 
-            # Store session and connection info
-            self.sessions[server_config.key] = session
-            self.connections[server_config.key] = {
-                'type': 'sse',
-                'config': server_config,
-                'url': server_config.url
-            }
-
-            logger.info(f"Connected to SSE MCP server: {server_config.name}")
-            return True
+            return session, {'type': 'sse', 'config': server_config, 'url': server_config.url}
 
         except BaseException as e:
-            return await self._connect_failed(server_config, 'SSE', e)
+            return await self._connect_failed(server_config, 'SSE', e, exit_stack)
 
-    async def _connect_http(self, server_config: MCPServerConfig) -> bool:
+    async def _connect_http(self, server_config: MCPServerConfig, exit_stack: AsyncExitStack) -> tuple[Any, dict[str, Any]] | None:
         """Connect to an HTTP MCP server"""
         try:
             # Validate required fields
             if not server_config.url:
                 logger.error(f"URL is required for HTTP server {server_config.name}")
-                return False
-
-            # Create exit stack for resource management
-            exit_stack = AsyncExitStack()
-            self.exit_stacks[server_config.key] = exit_stack
+                return None
 
             # Prepare headers
             headers = server_config.headers or {}
@@ -405,20 +417,10 @@ class DynamicMCPClient:
                 )
                 await session.initialize()
 
-            # Store session and connection info
-            self.sessions[server_config.key] = session
-            self.connections[server_config.key] = {
-                'type': 'http',
-                'config': server_config,
-                'url': server_config.url,
-                'headers': headers
-            }
-
-            logger.info(f"Connected to HTTP MCP server: {server_config.name}")
-            return True
+            return session, {'type': 'http', 'config': server_config, 'url': server_config.url, 'headers': headers}
 
         except BaseException as e:
-            return await self._connect_failed(server_config, 'HTTP', e)
+            return await self._connect_failed(server_config, 'HTTP', e, exit_stack)
 
     async def disconnect_from_server(self, server_name: str) -> bool:
         """Disconnect from a specific server"""
@@ -440,6 +442,10 @@ class DynamicMCPClient:
             # The owning task does the closing; this one only asks and waits.
             try:
                 owner.closing.set()
+                if not owner.opened.done():
+                    # Still starting (a slow command, a handshake): stop it now
+                    # instead of letting it finish and come up after all.
+                    owner.task.cancel()
                 if owner.task is not asyncio.current_task():
                     await asyncio.wait_for(asyncio.shield(owner.task), timeout=CLOSE_TIMEOUT)
             except asyncio.CancelledError:
@@ -455,7 +461,7 @@ class DynamicMCPClient:
 
     async def disconnect_all(self):
         """Disconnect from all servers"""
-        server_names = list(self.sessions.keys())
+        server_names = list({*self.sessions.keys(), *self._owners.keys()})
         for server_name in server_names:
             await self.disconnect_from_server(server_name)
 

@@ -200,8 +200,8 @@ async def _disconnect(server_id: str) -> None:
     from cognitrix.mcp.client import get_dynamic_client
 
     client = await get_dynamic_client()
-    if client.is_connected(server_id):
-        await client.disconnect_from_server(server_id)
+    client.settings_changed(server_id)
+    await client.disconnect_from_server(server_id)
 
 
 async def _own_row(server_id: str, ctx: AuthContext) -> MCPServer:
@@ -251,14 +251,23 @@ async def add_custom_app(body: CustomAppBody, request: Request, ctx: AuthContext
     name, url = await mcp_routes._validate(
         name=body.name, transport='http', url=body.url, command=None, owner=me, admin=admin,
     )
-    signs_in = body.sign_in or await oauth.needs_sign_in(url, allow_private=allow_private)
-    transport = await mcp_routes._pick_transport(body.transport, url, allow_private=allow_private)
+    asks = await oauth.challenge(url, allow_private=allow_private, transport=body.transport)
+    signs_in = body.sign_in or asks is not None
+    if body.transport == 'auto' and asks is not None and asks.request.method == 'GET':
+        transport = 'sse'  # the sign-in request came from its event stream
+    else:
+        transport = await mcp_routes._pick_transport(body.transport, url, allow_private=allow_private)
+    # A server that answers every request with "sign in" doesn't show which
+    # kind of connection it speaks. The pick is checked again once there is
+    # a token (registry._prepare_oauth).
+    unsure = signs_in and body.transport == 'auto' and transport == 'http'
     row = MCPServer(
         name=name, owner_id=me, transport=transport, url=url, enabled=True,
         description=body.description.strip(),
         timeout=mcp_routes._connect_seconds(body.timeout),
         tool_timeout=mcp_routes._tool_seconds(body.tool_timeout),
         auth_type='oauth' if signs_in else 'none', status='' if signs_in else 'connected', account='',
+        oauth=oauth._seal({'transport_unsure': True}) if unsure else '',
     )
     await row.save()
     row = await MCPServer.find_one({'owner_id': me, 'name': name}) or row

@@ -185,6 +185,62 @@ describe('AddServerModal', () => {
     expect(mcp.checkMcpServer).not.toHaveBeenCalled();
   });
 
+  it('adds nothing when Cancel is pressed while it checks for a sign-in', async () => {
+    let answer: (value: unknown) => void = () => {};
+    mcp.checkMcpServer.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    const props = { canAddLocal: true, canAddShared: false, onClose: vi.fn(), onSaved };
+    const view = render(<AddServerModal open {...props} />);
+    paste('https://mcp.tracker.dev/mcp');
+    fireEvent.click(screen.getByRole('button', { name: 'Add server' }));
+    await waitFor(() => expect(mcp.checkMcpServer).toHaveBeenCalled());
+    // Cancel, then open the dialog again for another server.
+    view.rerender(<AddServerModal open={false} {...props} />);
+    view.rerender(<AddServerModal open {...props} />);
+    paste('https://mcp.other.dev/mcp');
+    answer({ connected: true, tools: [], error: null, needs_sign_in: false, ms: 5 });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(mcp.addMcpServer).not.toHaveBeenCalled();
+    expect(apps.addCustomApp).not.toHaveBeenCalled();
+    expect(onSaved).not.toHaveBeenCalled();
+    // The dialog open now is untouched and ready.
+    expect(screen.getByLabelText(/^Address/)).toHaveValue('https://mcp.other.dev/mcp');
+    expect(screen.getByRole('button', { name: 'Add server' })).toBeEnabled();
+  });
+
+  it('checks a shared server as shared when Add looks for a sign-in', async () => {
+    mcp.checkMcpServer.mockResolvedValue({ connected: true, tools: [], error: null, needs_sign_in: false, ms: 5 });
+    open({ canAddShared: true });
+    paste('https://mcp.tracker.dev/mcp');
+    fireEvent.click(screen.getByRole('button', { name: /Advanced settings/ }));
+    fireEvent.click(screen.getByRole('switch', { name: /Share with everyone/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add server' }));
+    await waitFor(() => expect(mcp.addMcpServer).toHaveBeenCalledWith(expect.objectContaining({ shared: true })));
+    expect(mcp.checkMcpServer).toHaveBeenCalledWith(expect.objectContaining({ shared: true }));
+  });
+
+  it('signs in with an OAuth app even when an Authorization header was typed', async () => {
+    apps.addCustomApp.mockResolvedValue({ connection: { server_id: 's1' }, flow: null });
+    open();
+    paste('{"url":"https://mcp.tracker.dev/mcp","headers":{"Authorization":"Bearer old","X-Team":"acme"}}');
+    fireEvent.click(screen.getByRole('button', { name: /Advanced settings/ }));
+    fireEvent.change(screen.getByLabelText('Sign-in'), { target: { value: 'own' } });
+    fireEvent.change(screen.getByLabelText(/^Client ID/), { target: { value: 'abc' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add server' }));
+    await waitFor(() => expect(apps.addCustomApp).toHaveBeenCalledWith('tracker', 'https://mcp.tracker.dev/mcp', expect.objectContaining({ sign_in: true })));
+    expect(mcp.addMcpServer).not.toHaveBeenCalled();
+    // The sign-in takes the place of the typed token; other headers are kept.
+    await waitFor(() => expect(mcp.updateMcpServer).toHaveBeenCalledWith('s1', { headers: { 'X-Team': 'acme' } }));
+  });
+
+  it('keeps time limits and "start again" from a pasted Cognitrix config', async () => {
+    open();
+    paste(JSON.stringify({ servers: [{ name: 'files', transport: 'stdio', command: 'npx', args: ['server-files'], timeout: 75, tool_timeout: 15, restart: false }] }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add server' }));
+    await waitFor(() => expect(mcp.addMcpServer).toHaveBeenCalledWith(expect.objectContaining({
+      name: 'files', timeout: 75, tool_timeout: 15, restart: false,
+    })));
+  });
+
   it('saves a short tool time limit back unchanged when it was not touched', async () => {
     const server: McpServer = {
       id: 'srv-2', ref: 'srv-2', name: 'quick', description: '', transport: 'http', url: 'https://mcp.example.com/mcp',

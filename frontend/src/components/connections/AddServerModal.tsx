@@ -68,7 +68,7 @@ const pairs = (values: Record<string, string> | undefined): Pair[] => {
 function draftFromServer(server: McpServer): Draft {
   // Stored values never come back, so existing names start as "keep".
   const keep = (names: string[]) => (names.length ? names.map((key) => ({ key, value: KEEP_SECRET })) : BLANK);
-  const toolMinutes = server.tool_timeout ? String(Math.round(server.tool_timeout / 6) / 10) : '';
+  const toolMinutes = server.tool_timeout ? minutesText(server.tool_timeout) : '';
   return {
     ...EMPTY,
     kind: server.transport === 'stdio' ? 'local' : 'web',
@@ -91,15 +91,23 @@ function draftFromServer(server: McpServer): Draft {
   };
 }
 
+const minutesText = (seconds: number) => String(Math.round(seconds / 6) / 10);
+
 function draftFromPaste(pasted: PastedServer, before: Draft): Draft {
+  // Time limits and "start again" from a pasted Cognitrix config are kept.
+  const toolMinutes = pasted.toolTimeout ? minutesText(pasted.toolTimeout) : '';
+  const base: Draft = {
+    ...EMPTY, shared: before.shared, name: pasted.name, description: pasted.description ?? '',
+    timeout: pasted.timeout ? String(Math.round(pasted.timeout)) : EMPTY.timeout,
+    toolMinutes,
+    toolSaved: pasted.toolTimeout ? { minutes: toolMinutes, seconds: Math.round(pasted.toolTimeout) } : null,
+    restart: pasted.restart ?? true,
+  };
   if (pasted.kind === 'web') {
-    return {
-      ...EMPTY, shared: before.shared, kind: 'web', name: pasted.name, url: pasted.url ?? '',
-      transport: pasted.transport ?? 'auto', headers: pairs(pasted.headers),
-    };
+    return { ...base, kind: 'web', url: pasted.url ?? '', transport: pasted.transport ?? 'auto', headers: pairs(pasted.headers) };
   }
   return {
-    ...EMPTY, shared: before.shared, kind: 'local', name: pasted.name, command: pasted.command ?? '',
+    ...base, kind: 'local', command: pasted.command ?? '',
     args: pasted.args ?? [], env: pairs(pasted.env), cwd: pasted.cwd ?? '',
   };
 }
@@ -144,7 +152,9 @@ export function AddServerModal({ open, server, canAddLocal, canAddShared, onClos
   canAddLocal: boolean;
   canAddShared: boolean;
   onClose: () => void;
-  onSaved: (problem?: string) => void;
+  /** ``closed`` is true when the dialog was closed (or reopened for another
+   *  server) while the save ran: the list should refresh, nothing more. */
+  onSaved: (problem?: string, closed?: boolean) => void;
 }) {
   const [draft, setDraft] = useState<Draft>(EMPTY);
   const [pasteText, setPasteText] = useState('');
@@ -154,7 +164,12 @@ export function AddServerModal({ open, server, canAddLocal, canAddShared, onClos
   const [busy, setBusy] = useState<'check' | 'save' | null>(null);
   const [error, setError] = useState('');
 
+  // Counts each time the dialog opens, closes or changes server. A save or
+  // test that began before the latest change belongs to a dialog that is
+  // gone: it must not add a server, or close or fill in the dialog open now.
+  const session = useRef(0);
   useEffect(() => {
+    session.current += 1;
     if (!open) return;
     setDraft(server ? draftFromServer(server) : EMPTY);
     setPasteText(''); setPasted(null); setAdvanced(false); setCheck(null); setBusy(null); setError('');
@@ -196,15 +211,17 @@ export function AddServerModal({ open, server, canAddLocal, canAddShared, onClos
     setBusy('check');
     setError('');
     const asked = draft;
+    const mine = session.current;
+    const current = () => session.current === mine && latest.current === asked;
     try {
       const result = await checkMcpServer({ ...inputFrom(asked), shared: asked.shared, id: server?.id ?? null });
-      if (latest.current === asked) setCheck(result);
+      if (current()) setCheck(result);
     } catch (e) {
-      if (latest.current !== asked) return;
+      if (!current()) return;
       setCheck(null);
       setError(errorMessage(e, tr('ui.connections.addServerModal.couldNotTestTheServer')));
     } finally {
-      setBusy(null);
+      if (session.current === mine) setBusy(null);
     }
   };
 
@@ -213,46 +230,67 @@ export function AddServerModal({ open, server, canAddLocal, canAddShared, onClos
     setBusy('save');
     setError('');
     const input = inputFrom(draft);
+    const mine = session.current;
+    // False once Cancel was pressed (or the dialog moved on to another server).
+    const wanted = () => session.current === mine;
+    // Something was saved: tell the list, without touching a dialog that isn't this one any more.
+    const done = (problem?: string) => {
+      if (!wanted()) onSaved(problem, true);
+      else if (problem) onSaved(problem);
+      else onSaved();
+    };
+    let added = false;
     try {
       if (server?.id) {
         await updateMcpServer(server.id, input);
-        onSaved();
+        done();
         return;
       }
       const plain = () => addMcpServer({ ...input, shared: draft.shared });
-      const hasToken = Object.keys(input.headers ?? {}).some((k) => k.toLowerCase() === 'authorization');
-      const noSignIn = local || draft.signIn === 'none' || hasToken || (draft.signIn === 'auto' && check !== null && !check.needs_sign_in);
+      const own = draft.signIn === 'own';
+      const isToken = (k: string) => k.toLowerCase() === 'authorization';
+      const hasToken = Object.keys(input.headers ?? {}).some(isToken);
+      // A token in the headers is the sign-in, unless the person chose to sign in with their own OAuth app.
+      const noSignIn = local || draft.signIn === 'none' || (hasToken && !own) || (draft.signIn === 'auto' && check !== null && !check.needs_sign_in);
       if (noSignIn) {
         await plain();
-        onSaved();
+        done();
         return;
       }
       // The server may ask for a sign-in: the browser window has to open from
       // this click, so it is opened first and closed again if nothing asks.
       let problem: string | undefined;
       const result = await signInWithBrowser(async () => {
-        const own = draft.signIn === 'own';
-        if (!own && !(await checkMcpServer(input)).needs_sign_in) {
+        // Checked as the server will be saved: a shared one reads no personal saved sign-ins.
+        const asks = own || (await checkMcpServer({ ...input, shared: draft.shared })).needs_sign_in;
+        // Cancelled while that check ran: nothing has been added, and nothing will be.
+        if (!wanted()) return null;
+        if (!asks) {
           await plain();
+          added = true;
           return null;
         }
-        const added = await addCustomApp(input.name, input.url ?? '', {
+        const app = await addCustomApp(input.name, input.url ?? '', {
           description: input.description, timeout: input.timeout, tool_timeout: input.tool_timeout,
           transport: draft.transport, sign_in: own,
           ...(own ? { client_id: draft.clientId.trim(), client_secret: draft.clientSecret.trim() } : {}),
         });
-        const extra = input.headers ?? {};
-        if (Object.keys(extra).length) await updateMcpServer(added.connection.server_id, { headers: extra });
-        problem = added.error;
-        return added.flow;
+        added = true;
+        // The sign-in is the Authorization header from here on: a typed one is left out.
+        const extra = Object.fromEntries(Object.entries(input.headers ?? {}).filter(([k]) => !isToken(k)));
+        if (Object.keys(extra).length) await updateMcpServer(app.connection.server_id, { headers: extra });
+        problem = app.error;
+        return app.flow;
       });
-      if (problem) onSaved(tr('ui.connections.addServerModal.addedButSignInCouldn', { problem }));
-      else if (result.status === 'error') onSaved(result.error || tr('ui.connections.addServerModal.addedButTheSignIn'));
-      else onSaved();
+      if (!added) return;
+      if (problem) done(tr('ui.connections.addServerModal.addedButSignInCouldn', { problem }));
+      else if (result.status === 'error') done(result.error || tr('ui.connections.addServerModal.addedButTheSignIn'));
+      else done();
     } catch (e) {
-      setError(errorMessage(e, tr('ui.connections.addServerModal.couldNotSaveTheServer')));
+      if (wanted()) setError(errorMessage(e, tr('ui.connections.addServerModal.couldNotSaveTheServer')));
+      else if (added) done(); // saved, then a later step failed after the dialog closed
     } finally {
-      setBusy(null);
+      if (wanted()) setBusy(null);
     }
   };
 
