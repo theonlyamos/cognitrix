@@ -2528,3 +2528,83 @@ async def test_a_calls_settings_change_until_it_is_over_and_the_agent_uses_them(
         await routes.call_settings(c.id, routes.CallSettingsBody(reply_mode='off'), _ctx())
     assert over.value.status_code == 409
     call.live._live.pop(c.id, None)
+
+
+async def test_saying_something_out_loud_in_a_call_that_answers_in_chat_uses_the_mic_settings(call, monkeypatch):
+    from cognitrix.meetings import voice
+
+    c = await _speaking(call, monkeypatch)
+    c.row.reply_mode = 'chat'
+    c.mouth = None
+    c.settings = SimpleNamespace(mic='speaking', stop_on_talk=True)
+    call.driver.mic = 'off'
+
+    async def voices(_user, _settings):
+        return voice.Voice('openai', 'k', 'marin'), voice.Voice()
+
+    monkeypatch.setattr(voice, 'voices_for', voices)
+    assert await c.say_now('Friday.', 'voice') == 'voice'
+    assert c.mouth is not None and c.desk.box.said and c.read == ['Friday.']
+    assert 'Turn on microphone (ctrl + d)' in call.driver.clicked and call.driver.mic == 'off'
+    assert not any('live voice needs' in ln for ln in c.lines)
+
+
+async def test_a_live_answer_cut_off_keeps_only_the_words_that_played(call, monkeypatch):
+    from cognitrix.meetings import voice
+
+    class CutBox(SpeakingBox):
+        def call(self, method, path, body=None, **kw):
+            if path.endswith('/stream') and body.get('end'):
+                self.streamed.append(body)
+                return {'ok': True, 'id': body['id'], 'playing': False, 'interrupted': True,
+                        'seconds': 1.0, 'played_s': 0.5}
+            return super().call(method, path, body, **kw)
+
+    c = await _speaking(call, monkeypatch, engine='realtime', box=CutBox())
+
+    async def answer(talker, **kwargs):
+        yield 'text', 'one two three four five six seven eight'
+        yield 'audio', b'\x01\x00' * 24000  # one second of speech
+
+    monkeypatch.setattr(voice, 'realtime_answer', answer)
+    c.lines.append("[00:05] Kofi: Ada, what's the launch date?")
+    await c.answer()
+    assert c.lines[-1].endswith('Ada (voice, cut off): one two three four…')
+
+
+def test_heard_part_keeps_whole_words():
+    from cognitrix.meetings.voice import heard_part
+
+    assert heard_part('a b c d', 1.0) == 'a b c d'
+    assert heard_part('a b c d', 0.5) == 'a b…'
+    assert heard_part('a b c d', 0.0) == ''
+
+
+async def test_openai_closing_the_connection_part_way_is_a_voice_error(monkeypatch):
+    import websockets
+    from websockets.frames import Close
+
+    from cognitrix.meetings import voice
+
+    class Socket:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def send(self, _data):
+            pass
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise websockets.exceptions.ConnectionClosedError(Close(1011, 'server error'), None)
+
+    monkeypatch.setattr(websockets, 'connect', lambda *a, **k: Socket())
+    monkeypatch.setattr('cognitrix.providers.base.assert_key_destination_allowed', lambda *a: None)
+    talker = voice.Voice('openai', 'k', 'marin', 'gpt-realtime')
+    with pytest.raises(voice.RealtimeError, match='closed the connection'):
+        async for _ in voice.realtime_answer(talker, instructions='x', text='y'):
+            pass

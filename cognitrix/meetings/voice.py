@@ -347,6 +347,9 @@ async def realtime_answer(talker: Voice, *, instructions: str, text: str, audio1
                         yield got
         except websockets.exceptions.InvalidStatus as exc:
             raise RealtimeError(_status_message('OpenAI', exc.response.status_code)) from exc
+        except websockets.exceptions.ConnectionClosedError as exc:
+            reason = getattr(getattr(exc, 'rcvd', None), 'reason', '') or str(exc)
+            raise RealtimeError(f'OpenAI Realtime closed the connection: {reason[:200]}') from exc
         return
     if talker.provider == 'google':
         try:
@@ -385,6 +388,17 @@ def _status_message(label: str, status: int | None) -> str:
     if status == 429:
         return f'{label} is rate limiting requests.'
     return f'{label} live voice failed ({status}).'
+
+
+def heard_part(text: str, share: float) -> str:
+    """The start of a live answer that played before it was cut off: its
+    words in proportion to the sound that played, to the last whole word."""
+    share = max(0.0, min(share, 1.0))
+    if share >= 0.98:
+        return text
+    words = text.split()
+    keep = int(len(words) * share)
+    return ' '.join(words[:keep]) + ('…' if keep else '')
 
 
 # ------------------------------------------------------------ speaking in the call
@@ -516,6 +530,8 @@ class Mouth:
         pending = bytearray()
         whole = bytearray()  # for computers that can't stream: played in one go at the end
         sent = 0
+        got = 0  # bytes of speech the model made, all of which the transcript covers
+        heard_s: float | None = None  # how much of it played before it was cut off
         started = False
 
         async def push(end: bool = False) -> dict:
@@ -547,6 +563,7 @@ class Mouth:
                         continue
                     if not data:
                         continue
+                    got += len(data)
                     if not started:
                         started = True
                         ready = asyncio.create_task(self._ready_to_talk())
@@ -588,10 +605,13 @@ class Mouth:
                             'stop_on_talk': self.stop_on_talk})
                         out.interrupted = bool(played.get('interrupted') or played.get('hushed'))
                         sent = len(whole) if played.get('ok') else 0
+                        heard_s = float(played.get('seconds') or 0)
                 else:
                     reply = await push(end=True)
                     if self.streams:
-                        out.interrupted = await self._wait_played(play_id, reply)
+                        last = await self._wait_played(play_id, reply)
+                        out.interrupted = bool(last.get('interrupted') or last.get('stopped'))
+                        heard_s = float(last.get('played_s') or 0)
                     elif whole:  # the computer turned out not to stream: play it in one go
                         from cognitrix.providers.speech import pcm_to_wav
 
@@ -600,25 +620,32 @@ class Mouth:
                             'stop_on_talk': self.stop_on_talk})
                         out.interrupted = bool(played.get('interrupted') or played.get('hushed'))
                         sent = len(whole) if played.get('ok') else 0
+                        heard_s = float(played.get('seconds') or 0)
             elif started and self.streams and sent:
+                last = await self.desk.audio('POST', 'stream', {'id': play_id})
+                heard_s = float(last.get('played_s') or 0) if last.get('known', True) else 0.0
                 await self.desk.audio('POST', 'hush')
+                out.interrupted = True  # stopped part way: what it went on to say was never heard
         finally:
             if ready is not None and not ready.done():
                 ready.cancel()
             if started:
                 await self._done_talking()
         spoken = ''.join(words).strip()
+        if out.interrupted and heard_s is not None and got:
+            # Only what played before it was cut off: the model writes faster than it talks.
+            spoken = heard_part(spoken, heard_s * 48000 / got)
         if sent and not out.muted:
             out.how = 'voice'
             out.text = spoken or '(spoke)'
         return out
 
-    async def _wait_played(self, play_id: str, reply: dict) -> bool:
-        """Wait until the stream has played out. True if someone talked over it."""
+    async def _wait_played(self, play_id: str, reply: dict) -> dict:
+        """Wait until the stream has played out; its last status."""
         deadline = time.monotonic() + float(reply.get('seconds') or 0) + 10
         while reply.get('ok') and reply.get('playing') and time.monotonic() < deadline:
             if reply.get('interrupted') or reply.get('stopped'):
                 break
             await asyncio.sleep(0.25)
             reply = await self.desk.audio('POST', 'stream', {'id': play_id})
-        return bool(reply.get('interrupted') or reply.get('stopped'))
+        return reply

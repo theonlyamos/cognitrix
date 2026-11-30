@@ -1541,6 +1541,10 @@ class _Call:
     # ---------------------------------------------------------- speaking
 
     async def say_now(self, text: str, mode: str) -> str:
+        if mode == 'voice' and self.mouth is None:
+            # Asked to say it out loud in a call that answers in the chat: the
+            # same microphone and talk-over settings as voice answers.
+            await _give_voice(self, self.settings, join=False)
         spoken: list = []
         how = await deliver(self.desk, self.row, text, mode, self.mouth, spoken)
         if how:
@@ -2200,7 +2204,7 @@ async def _give_voice(call: _Call, settings: Any, join: bool = True) -> None:
         call.mouth.stop_on_talk = 0.0  # the practice call plays the agent's own voice back to it
     call.engine = call.row.voice_engine or str(getattr(settings, 'voice_engine', '') or 'speech')
     call.follow_s = voice.FOLLOW_UP_S
-    if call.engine == 'realtime' and not talker:
+    if call.engine == 'realtime' and not talker and call.row.reply_mode == 'voice':
         call.add('(live voice needs an OpenAI or Gemini key under Settings, Voice: answers are read aloud instead)')
     if join and not call.item.resume:
         state = await call.mouth.after_join()
