@@ -333,3 +333,15 @@ async def test_fish_audio_reads_answers_but_never_talks_live(monkeypatch):
                                realtime_voice='', realtime_model='')
     reader, talker = await voice.voices_for('u1', settings)
     assert (reader.provider, reader.voice) == ('fish', 'f' * 32) and not talker
+
+
+def test_speech_made_piece_by_piece_keeps_the_pieces_that_played():
+    from cognitrix.meetings.voice import heard_pieces
+
+    pieces = [(0, ' One two.'), (1000, ' Three four five six.')]
+    assert heard_pieces(pieces, 3000, 1000, True) == 'One two.'
+    assert heard_pieces(pieces, 3000, 2000, True) == 'One two. Three four…'
+    assert heard_pieces(pieces, 3000, 3000, True) == 'One two. Three four five six.'
+    # The second piece was still being made: its length is guessed from the first one's pace.
+    assert heard_pieces(pieces, 1200, 1150, False).startswith('One two.')
+    assert heard_pieces(pieces, 1200, 500, False) == 'One…'

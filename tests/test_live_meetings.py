@@ -2626,8 +2626,8 @@ async def test_fish_audio_answers_stream_into_the_call_as_they_are_made(call, mo
     monkeypatch.setattr(speech, 'fish_stream', stream)
     how = await c.say_now('Friday works. Kofi said so.', 'voice')
     box = c.desk.box
-    assert how == 'voice' and asked == [('Friday works. Kofi said so.', 'a' * 32, 'fk')]
-    assert not box.said and sum(len(base64.b64decode(b.get('audio', ''))) for b in box.streamed) == 24000
+    assert how == 'voice' and asked == [('Friday works.', 'a' * 32, 'fk'), ('Kofi said so.', 'a' * 32, 'fk')]
+    assert not box.said and sum(len(base64.b64decode(b.get('audio', ''))) for b in box.streamed) == 48000
     assert c.lines[-1].endswith('Ada (voice): Friday works. Kofi said so.') and call.driver.mic == 'off'
 
 
@@ -2645,3 +2645,23 @@ async def test_fish_audio_failing_mid_stream_falls_back_to_pieces(call, monkeypa
     monkeypatch.setattr(speech, 'fish_stream', stream)
     assert await c.say_now('Friday.', 'voice') == 'voice'
     assert c.read == ['Friday.'] and len(c.desk.box.said) == 1
+
+
+async def test_fish_audio_cut_off_keeps_only_the_pieces_it_made_sound_for(call, monkeypatch):
+    async def source():
+        yield 'text', ' First piece here.'
+        yield 'audio', b'\1\0' * 24000
+        yield 'text', ' Second piece nobody hears.'
+        yield 'audio', b'\1\0' * 2400  # someone talks over it before the rest is made
+
+    class CutBox(SpeakingBox):
+        def call(self, method, path, body=None, **kw):
+            if path.endswith('/stream') and body.get('end'):
+                self.streamed.append(body)
+                return {'ok': True, 'id': body['id'], 'playing': False, 'interrupted': True,
+                        'seconds': 1.1, 'played_s': 1.0}
+            return super().call(method, path, body, **kw)
+
+    c = await _speaking(call, monkeypatch, box=CutBox())
+    out = await c.mouth.answer_live(instructions='', text='', source=source())
+    assert out.interrupted and out.text == 'First piece here.'

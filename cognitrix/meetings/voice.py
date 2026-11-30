@@ -385,15 +385,19 @@ async def realtime_answer(talker: Voice, *, instructions: str, text: str, audio1
 
 async def fish_source(reader: Voice, text: str) -> AsyncIterator[tuple[str, Any]]:
     """Fish Audio reading ``text``, in the shape ``Mouth.answer_live`` plays:
-    the words, then 24 kHz PCM as it arrives."""
+    a piece's words, then its 24 kHz PCM as it arrives, piece by piece, so
+    the words given never run far ahead of the sound made (a cut-off keeps
+    only what was heard). Fish makes speech faster than it plays, so the
+    next piece is ready before the last one has played out."""
     from cognitrix.providers.speech import SpeechError, fish_stream
 
-    yield 'text', text
-    try:
-        async for chunk in fish_stream(text, voice=reader.voice, api_key=reader.api_key):
-            yield 'audio', chunk
-    except SpeechError as exc:
-        raise RealtimeError(str(exc)) from exc
+    for piece in sentences(text) or [text]:
+        yield 'text', ' ' + piece
+        try:
+            async for chunk in fish_stream(piece, voice=reader.voice, api_key=reader.api_key):
+                yield 'audio', chunk
+        except SpeechError as exc:
+            raise RealtimeError(str(exc)) from exc
 
 
 def _status_message(label: str, status: int | None) -> str:
@@ -406,6 +410,33 @@ def _status_message(label: str, status: int | None) -> str:
     if status == 429:
         return f'{label} is rate limiting requests.'
     return f'{label} live voice failed ({status}).'
+
+
+def heard_pieces(pieces: list[tuple[int, str]], got: int, heard: float, made_all: bool) -> str:
+    """What played of speech made piece by piece: ``pieces`` are (bytes of
+    sound made before the piece's own, its words). Whole pieces that played,
+    then the share of the one it was cut off in. A piece whose sound was
+    still being made is measured by the pace of the ones before it."""
+    kept: list[str] = []
+    for i, (start, text) in enumerate(pieces):
+        if heard <= start:
+            break
+        if i + 1 < len(pieces):
+            end = pieces[i + 1][0]
+        elif made_all:
+            end = got
+        else:
+            before = sum(len(t) for _, t in pieces[:i])
+            per_char = start / before if before and start else 48000 / 15  # about 15 characters a second
+            end = max(got, start + int(len(text) * per_char))
+        if heard >= end:
+            kept.append(text.strip())
+            continue
+        part = heard_part(text.strip(), (heard - start) / max(end - start, 1))
+        if part:
+            kept.append(part)
+        break
+    return ' '.join(k for k in kept if k)
 
 
 def heard_part(text: str, share: float) -> str:
@@ -556,6 +587,8 @@ class Mouth:
         whole = bytearray()  # for computers that can't stream: played in one go at the end
         sent = 0
         got = 0  # bytes of speech the model made, all of which the transcript covers
+        pieces: list[tuple[int, str]] = []  # (bytes made before its sound, words), for ``source``
+        made_all = False
         heard_s: float | None = None  # how much of it played before it was cut off
         started = False
 
@@ -586,6 +619,7 @@ class Mouth:
                         continue  # it already spoke: what it said stands
                     if kind == 'text':
                         words.append(data)
+                        pieces.append((got, data))
                         continue
                     if not data:
                         continue
@@ -612,6 +646,8 @@ class Mouth:
                         if reply.get('interrupted') or reply.get('stopped'):
                             out.interrupted = True
                             break
+                else:
+                    made_all = True
         except RealtimeError as exc:
             out.error = str(exc)
             logger.warning('Meeting live voice: %s', exc)
@@ -660,7 +696,11 @@ class Mouth:
         spoken = ''.join(words).strip()
         if out.interrupted and heard_s is not None and got:
             # Only what played before it was cut off: the model writes faster than it talks.
-            spoken = heard_part(spoken, heard_s * 48000 / got)
+            if source is not None:
+                # Its words come piece by piece with their sound: keep the pieces that played.
+                spoken = heard_pieces(pieces, got, heard_s * 48000, made_all)
+            else:
+                spoken = heard_part(spoken, heard_s * 48000 / got)
         if sent and not out.muted:
             out.how = 'voice'
             out.text = spoken or '(spoke)'
