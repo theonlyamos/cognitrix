@@ -315,7 +315,7 @@ def clean_artwork_svg(source: Any) -> str:
         except ValueError:
             w = h = 0
         if not (w > 0 and h > 0):
-            raise ThemeError('The drawing needs a viewBox, such as viewBox="0 0 400 160".')
+            raise ThemeError('The drawing needs a viewBox, such as viewBox="0 0 1200 800".')
         view_box = f'0 0 {w:g} {h:g}'
     if len([p for p in re.split(r'[\s,]+', view_box) if p]) != 4:
         raise ThemeError('The viewBox needs four numbers.')
