@@ -596,8 +596,7 @@ async def test_two_calls_that_find_a_dead_server_start_it_once(db, tmp_path):
         mcp.ServerBody(name='notes', transport='stdio', command=sys.executable, args=[str(script)]), _ctx(admin))
     config = await registry.resolve(created['id'], admin.id)
     client = await get_dynamic_client()
-    # Connected by an earlier request, as in the app: that task is long finished.
-    assert await asyncio.create_task(registry.prepare(client, config)) is None
+    assert await registry.prepare(client, config) is None
     await client.connections[config.key]['streams'][1].aclose()
 
     starts = []
@@ -687,3 +686,56 @@ async def test_an_unreachable_web_server_fails_to_connect_without_cancelling_the
         assert await client.connect_to_server(config) is False
         await asyncio.sleep(0)  # a cancellation left pending would land here
         assert not client.is_connected(config.key)
+
+
+async def test_a_connection_belongs_to_its_own_task_not_to_whoever_asked_first(db, tmp_path):
+    from cognitrix.api.routes import mcp
+    from cognitrix.mcp import registry
+    from cognitrix.mcp.client import get_dynamic_client
+
+    admin, _ = await _admin_and_member()
+    script = tmp_path / 'notes_server.py'
+    script.write_text(SERVER_SCRIPT)
+    created = await mcp.add_server(
+        mcp.ServerBody(name='notes', transport='stdio', command=sys.executable, args=[str(script)]), _ctx(admin))
+    config = await registry.resolve(created['id'], admin.id)
+    client = await get_dynamic_client()
+
+    # A request opens it and ends: nothing of the connection is left tied to that task.
+    opener = asyncio.create_task(registry.prepare(client, config))
+    assert await opener is None
+    assert opener.exception() is None
+    assert len(await client.list_tools(config.key)) == 2
+
+    # Two callers at once share one start.
+    await client.disconnect_from_server(config.key)
+    first, second = await asyncio.gather(client.connect_to_server(config), client.connect_to_server(config))
+    assert first is True and second is True and len(client._owners) == 1
+
+    # Closing from another task neither fails nor cancels this one, which is still running.
+    assert await asyncio.create_task(client.disconnect_from_server(config.key)) is True
+    await asyncio.sleep(0)
+    assert not client.is_connected(config.key) and not client._owners and not client.exit_stacks
+
+    # A caller that gives up while it is still connecting takes its attempt with it.
+    slow = registry.config_from_row(await _slow_row(admin))
+    waiting = asyncio.create_task(client.connect_to_server(slow))
+    await asyncio.sleep(0.3)
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    for _ in range(100):  # stopping the command can take a few seconds
+        if not client._owners:
+            break
+        await asyncio.sleep(0.1)
+    assert not client._owners and not client.is_connected(slow.key)
+
+
+async def _slow_row(admin):
+    """A command that never answers the handshake."""
+    from cognitrix.models.mcp_server import MCPServer
+
+    row = MCPServer(name='silent', owner_id=None, transport='stdio', command=sys.executable,
+                    args=['-c', 'import time; time.sleep(30)'], timeout=20, enabled=True)
+    await row.save()
+    return await MCPServer.find_one({'name': 'silent'})

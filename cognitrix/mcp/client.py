@@ -38,6 +38,21 @@ def connect_timeout(server_config: MCPServerConfig) -> float:
     return max(5.0, min(seconds, 300.0))
 
 
+# Longest wait for a connection's owner to finish closing it.
+CLOSE_TIMEOUT = 10.0
+
+
+class _Owner:
+    """The task that owns one connection, and how to talk to it."""
+
+    __slots__ = ('opened', 'closing', 'task')
+
+    def __init__(self, opened: asyncio.Future, closing: asyncio.Event):
+        self.opened = opened    # set to True / False once connecting is over
+        self.closing = closing  # set to ask the owner to close
+        self.task: asyncio.Task | None = None
+
+
 def read_timeout(config: Any) -> float | None:
     """Longest wait for the next message from a remote server; None for no limit.
 
@@ -106,6 +121,8 @@ class DynamicMCPClient:
         self.stopped: set[str] = set()
         # One recovery at a time per server (see _recover).
         self._recovering: dict[str, asyncio.Lock] = {}
+        # connection key -> the task that owns that connection (see _own_connection).
+        self._owners: dict[str, _Owner] = {}
 
     async def connect_to_server(self, server_config: MCPServerConfig) -> bool:
         """Connect to an MCP server based on its configuration"""
@@ -115,16 +132,11 @@ class DynamicMCPClient:
                 update_connection_status(server_config.key, True, {'transport': server_config.transport.value})
                 return True
 
-            success = False
-            if server_config.transport == MCPTransportType.STDIO:
-                success = await self._connect_stdio(server_config)
-            elif server_config.transport == MCPTransportType.SSE:
-                success = await self._connect_sse(server_config)
-            elif server_config.transport == MCPTransportType.HTTP:
-                success = await self._connect_http(server_config)
-            else:
+            if server_config.transport not in (MCPTransportType.STDIO, MCPTransportType.SSE, MCPTransportType.HTTP):
                 logger.error(f"Unsupported transport type: {server_config.transport}")
                 success = False
+            else:
+                success = await self._open(server_config)
 
             # Update global connection status
             update_connection_status(server_config.key, success, {
@@ -138,6 +150,79 @@ class DynamicMCPClient:
             logger.error(f"Error connecting to server {server_config.name}: {e}")
             update_connection_status(server_config.key, False, {'error': str(e)})
             return False
+
+    async def _open(self, server_config: MCPServerConfig) -> bool:
+        """Have a task of its own open the connection, and wait for it to be ready.
+
+        Whoever asks first (a web request, an agent's turn, a task run) only
+        waits here. A second caller that arrives meanwhile waits for the same
+        connection instead of starting another.
+        """
+        key = server_config.key
+        owner = self._owners.get(key)
+        loop = asyncio.get_running_loop()
+        # An owner left over from another event loop can't be waited on from this one.
+        if owner is None or owner.task.done() or owner.task.get_loop() is not loop:
+            owner = _Owner(loop.create_future(), asyncio.Event())
+            owner.task = asyncio.create_task(self._own_connection(server_config, owner), name=f'mcp:{server_config.name}')
+            self._owners[key] = owner
+            mine = True
+        else:
+            mine = False
+        try:
+            return bool(await asyncio.shield(owner.opened))
+        except asyncio.CancelledError:
+            # The caller gave up while it was still connecting: stop the attempt it started.
+            if mine and not owner.opened.done():
+                owner.task.cancel()
+            raise
+
+    async def _own_connection(self, server_config: MCPServerConfig, owner: _Owner) -> None:
+        """Open one connection, keep it until asked to close, and close it. All in this task.
+
+        The MCP SDK's transports tie their clean-up to the task that opened
+        them. Opened inside a web request they outlived it (an error was
+        logged when the request ended), and closing from another task could
+        cancel the one that opened it. With one owner per connection, opening
+        and closing always happen here, and callers only signal and wait.
+        """
+        key = server_config.key
+        success = False
+        try:
+            if server_config.transport == MCPTransportType.STDIO:
+                success = await self._connect_stdio(server_config)
+            elif server_config.transport == MCPTransportType.SSE:
+                success = await self._connect_sse(server_config)
+            else:
+                success = await self._connect_http(server_config)
+        except BaseException as e:  # a cancelled attempt: _connect_failed already cleaned up
+            logger.debug(f"Connecting to {server_config.name} was stopped: {e!r}")
+        finally:
+            if not owner.opened.done():
+                owner.opened.set_result(success)
+        if not success:
+            if self._owners.get(key) is owner:
+                del self._owners[key]
+            return
+        stack = self.exit_stacks.get(key)
+        try:
+            await owner.closing.wait()
+        except asyncio.CancelledError:
+            # The transport ended by itself (the server stopped), or the app is
+            # shutting down. Either way what was opened is closed below. The
+            # session stays listed so the next call sees it is dead and
+            # recovers by the server's rules (see _recover).
+            pass
+        finally:
+            if self.exit_stacks.get(key) is stack:
+                del self.exit_stacks[key]
+            if stack is not None:
+                try:
+                    await stack.aclose()
+                except BaseException as e:
+                    logger.debug(f"Closing the connection to {server_config.name}: {e!r}")
+            if self._owners.get(key) is owner:
+                del self._owners[key]
 
     async def _connect_stdio(self, server_config: MCPServerConfig) -> bool:
         """Connect to a STDIO MCP server"""
@@ -337,26 +422,33 @@ class DynamicMCPClient:
 
     async def disconnect_from_server(self, server_name: str) -> bool:
         """Disconnect from a specific server"""
-        stack = self.exit_stacks.pop(server_name, None)
         # Forget the session before waiting on the close. A call still waiting
         # on this server fails while it closes; it then finds its session is no
         # longer the current one and must not start the server again.
         self.sessions.pop(server_name, None)
         self.connections.pop(server_name, None)
-        ok = True
-        if stack is not None:
-            try:
-                await stack.aclose()
-            except Exception as e:
-                # A stopped server, or a close from another task than the one
-                # that connected: the connection is still forgotten below, so
-                # the next call connects afresh instead of reusing a dead one.
-                logger.error(f"Error disconnecting from server {server_name}: {e}")
-                ok = False
-        self.sessions.pop(server_name, None)
-        self.connections.pop(server_name, None)
         self.tool_annotations.pop(server_name, None)
         self.tool_ui.pop(server_name, None)
+        ok = True
+        owner = self._owners.pop(server_name, None)
+        if owner is not None and not owner.task.done() and owner.task.get_loop() is not asyncio.get_running_loop():
+            # Left over from another event loop (shutdown): it can only be cancelled.
+            if not owner.task.get_loop().is_closed():
+                owner.task.get_loop().call_soon_threadsafe(owner.task.cancel)
+            owner = None
+        if owner is not None and not owner.task.done():
+            # The owning task does the closing; this one only asks and waits.
+            try:
+                owner.closing.set()
+                if owner.task is not asyncio.current_task():
+                    await asyncio.wait_for(asyncio.shield(owner.task), timeout=CLOSE_TIMEOUT)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                # Too slow to close, or from another event loop (shutdown).
+                logger.error(f"Error disconnecting from server {server_name}: {e!r}")
+                owner.task.cancel()
+                ok = False
         update_connection_status(server_name, False)
         logger.info(f"Disconnected from MCP server: {server_name}")
         return ok
