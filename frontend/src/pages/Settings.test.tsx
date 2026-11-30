@@ -37,7 +37,7 @@ vi.mock('@/hooks/useSystemInfo', () => ({
 }));
 
 // Heavy cards are covered by their own tests.
-vi.mock('@/components/McpServersCard', () => ({ McpServersCard: () => <p>MCP card</p> }));
+vi.mock('@/components/connections/ConnectionsList', () => ({ ConnectionsList: () => <p>Connections list</p> }));
 vi.mock('@/components/CredentialsCard', () => ({ CredentialsCard: () => <p>Credentials card</p> }));
 vi.mock('@/components/ChatChannelsCard', () => ({ ChatChannelsCard: () => <p>Chat apps card</p> }));
 vi.mock('@/components/VoiceSettingsCard', () => ({ VoiceSettingsCard: () => <p>Voice card</p> }));
@@ -82,7 +82,15 @@ describe('Settings', () => {
 
     fireEvent.click(within(nav).getByRole('link', { name: /Connections/ }));
     expect(screen.getByTestId('where')).toHaveTextContent('/settings/apps');
-    expect(await screen.findByText('MCP card')).toBeInTheDocument();
+    expect(await screen.findByText('Connections list')).toBeInTheDocument();
+    // The rest of the page is one tab away, and each tab has its own address.
+    expect(screen.getByRole('tab', { name: 'Apps and servers' })).toHaveAttribute('aria-selected', 'true');
+    fireEvent.click(screen.getByRole('tab', { name: 'Saved sign-ins' }));
+    expect(screen.getByTestId('where')).toHaveTextContent('/settings/apps#saved-sign-ins');
+    expect(await screen.findByText('Credentials card')).toBeInTheDocument();
+    expect(screen.queryByText('Connections list')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('tab', { name: 'Chat apps' }));
+    expect(await screen.findByText('Chat apps card')).toBeInTheDocument();
 
     fireEvent.click(within(nav).getByRole('link', { name: /Computers/ }));
     expect(screen.getByTestId('where')).toHaveTextContent('/settings/computers');

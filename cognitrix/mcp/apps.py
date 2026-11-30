@@ -72,8 +72,17 @@ def _app(config: Any) -> Any | None:
     return catalog.get(getattr(config, 'catalog_id', None))
 
 
-async def list_tools(client: Any, config: Any) -> list[dict[str, Any]]:
-    """Every tool of a ready connection: the server's own, then built-in ones."""
+class ToolsUnavailable(Exception):
+    """The connection didn't answer when asked for its tools."""
+
+
+async def list_tools(client: Any, config: Any, *, strict: bool = False) -> list[dict[str, Any]]:
+    """Every tool of a ready connection: the server's own, then built-in ones.
+
+    When the server can't be asked, the list is empty; with ``strict`` that
+    raises ``ToolsUnavailable`` instead, for callers that show the difference
+    between "no tools" and "couldn't find out".
+    """
     if composio.is_app(config):
         row = await _row(config)
         if row is None:
@@ -81,8 +90,13 @@ async def list_tools(client: Any, config: Any) -> list[dict[str, Any]]:
         try:
             return await composio.list_tools(row)
         except composio.ComposioError:
+            if strict:
+                raise ToolsUnavailable(config.name)
             return []
-    tools = list(await client.list_tools(config.key) or [])
+    found = await client.list_tools(config.key)
+    if found is None and strict:
+        raise ToolsUnavailable(config.name)
+    tools = list(found or [])
     if _has_options(config):
         row = await _row(config)
         locked = _locked(_app(config), row)

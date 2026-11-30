@@ -40,6 +40,13 @@ class MCPServer(Model):
     headers: str = ''
     """JSON object of HTTP headers sent to an http/sse server."""
     timeout: int = 30
+    """Seconds to wait for the server to connect (or start)."""
+    cwd: str | None = None
+    """Folder a stdio server's command runs in."""
+    tool_timeout: int | None = None
+    """Most seconds one tool call may run; None follows the app-wide limit."""
+    restart: bool | None = None
+    """Start a stdio server again when it stops. None (older rows) means yes."""
     enabled: bool = True
     auth_type: str | None = None
     """"none", "header" or "oauth". Empty on rows saved before sign-in existed."""

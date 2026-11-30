@@ -34,6 +34,11 @@ class MCPServerConfig:
     # HTTP/SSE specific fields
     headers: dict[str, str] | None = None
     timeout: int = 30
+    # Most seconds one tool call may run on this server; None follows the
+    # app-wide tool time limit.
+    tool_timeout: int | None = None
+    # Start a local (stdio) server again when it has stopped.
+    restart: bool = True
 
     # Server status
     enabled: bool = True

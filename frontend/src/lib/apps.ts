@@ -197,12 +197,22 @@ export async function signOutServer(serverId: string): Promise<void> {
   await api.post(`/mcp/servers/${encodeURIComponent(serverId)}/sign-out`);
 }
 
-export async function addCustomApp(name: string, url: string): Promise<{
+export async function addCustomApp(name: string, url: string, extra: {
+  client_id?: string;
+  client_secret?: string;
+  description?: string;
+  timeout?: number;
+  tool_timeout?: number | null;
+  /** 'auto' lets the server say which it speaks. */
+  transport?: 'auto' | 'http' | 'sse';
+  /** Sign in even if the server also answers without one. */
+  sign_in?: boolean;
+} = {}): Promise<{
   connection: AppConnection;
   flow: SignInStart | null;
   error?: string;
 }> {
-  return (await api.post('/mcp/apps/custom', { name, url })).data;
+  return (await api.post('/mcp/apps/custom', { name, url, ...extra })).data;
 }
 
 export interface FlowStatus {

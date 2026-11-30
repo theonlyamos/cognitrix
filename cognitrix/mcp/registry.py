@@ -54,6 +54,9 @@ def config_from_row(row: Any) -> MCPServerConfig:
         env=_load_json_object(row.env) or None,
         headers=_load_json_object(row.headers) or None,
         timeout=int(row.timeout or 30),
+        working_directory=getattr(row, 'cwd', None) or None,
+        tool_timeout=int(getattr(row, 'tool_timeout', None) or 0) or None,
+        restart=getattr(row, 'restart', None) is not False,
         enabled=bool(row.enabled),
         id=str(row.id),
         owner_id=str(row.owner_id) if row.owner_id else None,
@@ -169,30 +172,44 @@ def sign_in_message(name: str, reason: str = 'expired') -> str:
     )
 
 
-async def prepare(client: Any, config: MCPServerConfig) -> str | None:
-    """Connect to ``config`` if needed. None when ready, else why not (for the agent)."""
+def _connect(client: Any, config: MCPServerConfig, revision: int | None) -> Any:
+    if revision is None:
+        return client.connect_to_server(config)
+    return client.connect_to_server(config, revision=revision)
+
+
+async def prepare(client: Any, config: MCPServerConfig, *, revision: int | None = None) -> str | None:
+    """Connect to ``config`` if needed. None when ready, else why not (for the agent).
+
+    ``revision`` is the client's ``revision(config.key)`` from before
+    ``config`` was read: a connection isn't started from settings that were
+    changed (edited, turned off, removed) since then.
+    """
     from cognitrix.mcp import composio
 
     if composio.is_app(config):
         return await composio.prepare(config)  # called over REST: nothing to connect
     if config.auth_type == 'oauth' and config.id:
-        return await _prepare_oauth(client, config)
+        return await _prepare_oauth(client, config, revision)
     if client.is_connected(config.key):
         return None
+    if config.key in getattr(client, 'stopped', ()):
+        return (f"'{config.name}' stopped and is set not to start again by itself. "
+                "The person can start it with Test under Settings > Connections.")
     try:
         config = await _with_saved_secrets(config)
     except ValueError as exc:
         logger.warning("MCP server '%s' can't use its saved credential: %s", config.name, exc)
         return f"'{config.name}' can't use its saved sign-in. Check the sign-in named in its headers under Settings › Agent access."
     try:
-        if await client.connect_to_server(config):
+        if await _connect(client, config, revision):
             return None
     except Exception:
         logger.exception("Could not connect to MCP server '%s'", config.name)
     return f"Couldn't connect to '{config.name}'. Check the server in Settings › Agent access."
 
 
-async def _prepare_oauth(client: Any, config: MCPServerConfig) -> str | None:
+async def _prepare_oauth(client: Any, config: MCPServerConfig, revision: int | None = None) -> str | None:
     import dataclasses
     import time
 
@@ -218,22 +235,52 @@ async def _prepare_oauth(client: Any, config: MCPServerConfig) -> str | None:
     if client.is_connected(key):
         await client.disconnect_from_server(key)
     fresh = await MCPServer.get(config.id) or row
+    try:
+        # Other headers may name a saved sign-in ({{secret:NAME}}).
+        config = await _with_saved_secrets(config)
+    except ValueError as exc:
+        logger.warning("MCP server '%s' can't use its saved credential: %s", config.name, exc)
+        return f"'{config.name}' can't use its saved sign-in. Check the sign-in named in its headers under Settings › Agent access."
     headers = {**(config.headers or {}), 'Authorization': f'Bearer {token}'}
     live = dataclasses.replace(config, headers=headers)
     try:
-        connected = bool(await client.connect_to_server(live))
+        connected = bool(await _connect(client, live, revision))
     except Exception:
         logger.exception("Could not connect to %s", name)
         connected = False
+    saved = oauth.load(fresh)
     if connected:
         _live_expiry[key] = oauth.expires_at(fresh)
+        if saved.pop('transport_unsure', None):
+            await oauth._save(str(fresh.id), saved)  # it works as saved: settled
         return None
     _live_expiry.pop(key, None)
-    allow_private = bool(oauth.load(fresh).get('allow_private'))
-    response = await oauth.probe(str(config.url or ''), token, allow_private=allow_private)
+    if revision is not None and revision != client.revision(key):
+        return f"'{config.name}' was changed just now. Try again."
+    allow_private = bool(saved.get('allow_private'))
+    # Asked the way the connection asks: over the same transport, with the
+    # server's other headers. A server that wants an API key next to the
+    # sign-in answers 401 without it, which is not a revoked sign-in.
+    response = await oauth.probe(
+        str(config.url or ''), allow_private=allow_private, headers=headers, transport=config.transport.value)
     if response is not None and response.status_code == 401:
         await oauth.mark_needs_reauth(fresh, 'revoked')
         return sign_in_message(name)
+    if saved.get('transport_unsure'):
+        # Added with "work it out for me" while the server answered every
+        # request with "sign in", so the kind of connection was a guess.
+        # Now there is a token: try the other kind, and keep it if it works.
+        other = MCPTransportType.SSE if config.transport == MCPTransportType.HTTP else MCPTransportType.HTTP
+        try:
+            switched = bool(await _connect(client, dataclasses.replace(live, transport=other), revision))
+        except Exception:
+            logger.exception("Could not connect to %s", name)
+            switched = False
+        if switched:
+            saved.pop('transport_unsure', None)
+            await oauth._save(str(fresh.id), saved, transport=other.value)
+            _live_expiry[key] = oauth.expires_at(fresh)
+            return None
     return f"Couldn't connect to {name}. It may be down; try again in a moment."
 
 
@@ -247,21 +294,64 @@ async def prepare_key(connection_key: str) -> str | None:
     from cognitrix.models.mcp_server import MCPServer
 
     client = await get_dynamic_client()
+    problem: str | None = None
+    for _attempt in range(2):
+        # Noted before the settings are read, so a change made in between
+        # (edit, turn off, remove) stops the connection instead of losing to it.
+        current = getattr(client, 'revision', None) or (lambda _key: None)
+        revision = current(connection_key)
+        try:
+            row = await MCPServer.get(connection_key)
+        except Exception:
+            row = None
+        if row is None:
+            if client.is_connected(connection_key):
+                return None
+            for config in _file_servers():
+                if config.key == connection_key:
+                    return await prepare(client, config)
+            return f"Server '{connection_key}' is not available."
+        if not row.enabled:
+            # Turned off while an agent still holds its tools.
+            return f"'{row.name}' is turned off. Turn it back on in Settings to use it."
+        problem = await prepare(client, config_from_row(row), revision=revision)
+        if problem is None or revision == current(connection_key):
+            return problem
+        # Changed while connecting: read the new settings and try once more.
+    return problem
+
+
+async def connect_allowance(connection_key: str) -> float:
+    """Seconds a server may take to connect, as saved now (the default when unknown)."""
+    from cognitrix.mcp.client import DEFAULT_MCP_TIMEOUT, connect_timeout
+    from cognitrix.models.mcp_server import MCPServer
+
+    try:
+        row = await MCPServer.get(connection_key)
+    except Exception:
+        row = None
+    if row is not None:
+        return connect_timeout(config_from_row(row))
+    for config in _file_servers():
+        if config.key == connection_key:
+            return connect_timeout(config)
+    return float(DEFAULT_MCP_TIMEOUT)
+
+
+async def tool_limit(connection_key: str, fallback: float | None = None) -> float | None:
+    """A server's own tool time limit in seconds, as saved now; None when it has none.
+
+    ``fallback`` is used for servers that aren't in the database (mcp.json).
+    """
+    from cognitrix.models.mcp_server import MCPServer
+
     try:
         row = await MCPServer.get(connection_key)
     except Exception:
         row = None
     if row is None:
-        if client.is_connected(connection_key):
-            return None
-        for config in _file_servers():
-            if config.key == connection_key:
-                return await prepare(client, config)
-        return f"Server '{connection_key}' is not available."
-    if not row.enabled:
-        # Turned off while an agent still holds its tools.
-        return f"'{row.name}' is turned off. Turn it back on in Settings to use it."
-    return await prepare(client, config_from_row(row))
+        return float(fallback) if fallback else None
+    return float(row.tool_timeout) if getattr(row, 'tool_timeout', None) else None
 
 
 async def _with_saved_secrets(config: MCPServerConfig) -> MCPServerConfig:
