@@ -4,6 +4,19 @@ import { dateLocale, tr } from '@/lib/i18n';
 export type ShareLevel = 'call' | 'work';
 export type Status = 'queued' | 'transcribing' | 'writing' | 'done' | 'error' | 'joining' | 'waiting' | 'live';
 export type ReplyMode = 'chat' | 'voice' | 'off';
+/** How answers out loud are made: read aloud by a voice, or spoken by a live voice model. */
+export type VoiceEngine = 'speech' | 'realtime';
+/** The agent's microphone in the call: on only while it speaks, on from joining, or left alone. */
+export type MicMode = 'speaking' | 'join' | 'manual';
+
+/** One call's own speaking choices, over the meeting settings. */
+export interface CallSpeaking {
+  mic?: MicMode;
+  stop_on_talk?: boolean;
+  follow_ups?: boolean;
+  speech_voice?: string;
+  realtime_voice?: string;
+}
 
 export interface MeetingSummary {
   id: string;
@@ -22,6 +35,10 @@ export interface MeetingSummary {
   platform?: string;
   bot_name?: string;
   reply_mode?: ReplyMode;
+  /** '' goes by the meeting settings. */
+  voice_engine?: VoiceEngine | '';
+  /** The call's microphone as the agent last saw it: 'on', 'off' or ''. */
+  mic?: string;
   /** The agent says hello in the call chat when it joins. */
   announce?: boolean;
   answers?: number;
@@ -44,6 +61,8 @@ export interface Meeting extends MeetingSummary {
   context?: string;
   watch_words?: string[];
   guidance?: string[];
+  /** This call's own speaking choices (changeable until it is over). */
+  call_settings?: CallSpeaking;
   /** Running notes, while the call goes on. */
   live_notes?: string;
   /** The whole call again with the speakers told apart. */

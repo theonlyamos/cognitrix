@@ -6,9 +6,13 @@ import { Button } from '@/lib/components/ui/button';
 import { Input } from '@/lib/components/ui/input';
 import { Select } from '@/lib/components/ui/select';
 import { Textarea } from '@/lib/components/ui/textarea';
-import { Choice } from '@/components/MeetingExtras';
+import type { MeetingSettings } from '@/components/MeetingExtras';
+import { AnswerFields } from '@/components/meetings/CallSettings';
 import { Modal } from '@/components/meetings/Overlay';
-import { PLATFORM, platformOf, type AgentLite, type LiveReadiness, type Meeting, type ReplyMode, type ShareLevel } from '@/components/meetings/types';
+import {
+  PLATFORM, platformOf, type AgentLite, type CallSpeaking, type LiveReadiness, type Meeting, type ReplyMode, type ShareLevel,
+  type VoiceEngine,
+} from '@/components/meetings/types';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 
@@ -27,6 +31,9 @@ export function JoinCallDialog({ open, agents, live, testing, onTest, onJoined, 
   const [agentId, setAgentId] = useState('');
   const [name, setName] = useState('');
   const [reply, setReply] = useState<ReplyMode>('chat');
+  const [engine, setEngine] = useState<VoiceEngine>('speech');
+  const [speaking, setSpeaking] = useState<CallSpeaking>({});
+  const [defaults, setDefaults] = useState<MeetingSettings | null>(null);
   const [announce, setAnnounce] = useState(true);
   const [more, setMore] = useState(false);
   const [context, setContext] = useState('');
@@ -38,6 +45,9 @@ export function JoinCallDialog({ open, agents, live, testing, onTest, onJoined, 
   useEffect(() => {
     if (!open) return;
     setUrl(''); setName(''); setContext(''); setWatch(''); setShare(''); setMore(false); setError(''); setReply('chat'); setAnnounce(true);
+    setSpeaking({});
+    api.get<MeetingSettings>('/meetings/settings').then((r) => { setDefaults(r.data); setEngine(r.data.voice_engine ?? 'speech'); })
+      .catch(() => setEngine('speech'));
   }, [open]);
 
   const platform = platformOf(url);
@@ -50,6 +60,7 @@ export function JoinCallDialog({ open, agents, live, testing, onTest, onJoined, 
       const res = await api.post<Meeting>('/meetings/live', {
         url: url.trim(), agent_id: agentId || null, name: name.trim() || null, reply_mode: reply, announce,
         context: context.trim() || null, watch_words: watch.trim() || null, share: share || null,
+        ...(reply === 'voice' ? { voice_engine: engine, speaking } : {}),
       });
       onJoined(res.data.id);
     } catch (e) {
@@ -107,14 +118,8 @@ export function JoinCallDialog({ open, agents, live, testing, onTest, onJoined, 
             <Input value={name} onChange={(e) => setName(e.target.value)} maxLength={60} placeholder={agentName || tr('ui.meetings.theAgentSName')} className="h-9" />
           </label>
         </div>
-        <fieldset className="flex flex-col gap-1">
-          <legend className="mb-1 text-[12px] text-fg-dim">{tr('ui.meetings.whenSomeoneSaysItsName')}</legend>
-          <Choice name="reply" value={reply} onChange={setReply} disabled={live && !live.speech ? ['voice'] : []} options={[
-            { id: 'chat', label: tr('ui.meetings.joinCallDialog.answerInChat') },
-            { id: 'voice', label: live && !live.speech ? `${tr('ui.meetings.answerOutLoud')}${tr('ui.meetings.needsAVoiceKey')}` : tr('ui.meetings.answerOutLoud') },
-            { id: 'off', label: tr('ui.meetings.joinCallDialog.justTakeNotes') },
-          ]} />
-        </fieldset>
+        <AnswerFields name="join" reply={reply} onReply={setReply} engine={engine} onEngine={setEngine}
+          speaking={speaking} onSpeaking={setSpeaking} defaults={defaults} speechReady={!live || live.speech} />
         <label className="flex items-center gap-2 text-[12.5px]">
           <input type="checkbox" checked={announce} onChange={(e) => setAnnounce(e.target.checked)} className="h-4 w-4 accent-[var(--accent)]" />
           {tr('ui.meetings.sayInTheChatThat')}

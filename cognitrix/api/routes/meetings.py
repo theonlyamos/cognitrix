@@ -32,6 +32,7 @@ calendar, ``PUT /meetings/calendar`` changes how they are suggested,
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import uuid
 from datetime import datetime
@@ -76,11 +77,38 @@ class LiveJoin(BaseModel):
     """Background for the call: agenda, who's in it, what the person wants out of it."""
     watch_words: str | None = Field(default=None, max_length=extras.MAX_WORDS_TEXT)
     share: str | None = None
+    voice_engine: str | None = None
+    """For answers out loud: 'speech' (read aloud) or 'realtime' (live voice); empty uses the settings."""
+    speaking: CallSpeaking | None = None
+    """This call's own microphone, talk-over, follow-up and voice choices."""
 
 
 class TestCall(BaseModel):
     agent_id: str | None = None
     reply_mode: str = 'chat'
+    voice_engine: str | None = None
+
+
+class MicBody(BaseModel):
+    on: bool
+
+
+class CallSpeaking(BaseModel):
+    mic: str | None = None
+    stop_on_talk: bool | None = None
+    follow_ups: bool | None = None
+    speech_voice: str | None = Field(default=None, max_length=80)
+    realtime_voice: str | None = Field(default=None, max_length=80)
+
+
+class CallSettingsBody(BaseModel):
+    """A call's own settings, changeable until it is over."""
+    reply_mode: str | None = None
+    voice_engine: str | None = None
+    share: str | None = None
+    context: str | None = Field(default=None, max_length=extras.MAX_CONTEXT)
+    watch_words: str | None = Field(default=None, max_length=extras.MAX_WORDS_TEXT)
+    speaking: CallSpeaking | None = None
 
 
 class Steer(BaseModel):
@@ -100,6 +128,15 @@ class MeetingSettingsBody(BaseModel):
     live_notes: bool | None = None
     slides: bool | None = None
     page_records: bool | None = None
+    voice_engine: str | None = None
+    speech_provider: str | None = None
+    speech_voice: str | None = Field(default=None, max_length=80)
+    mic: str | None = None
+    stop_on_talk: bool | None = None
+    follow_ups: bool | None = None
+    realtime_provider: str | None = None
+    realtime_voice: str | None = Field(default=None, max_length=80)
+    realtime_model: str | None = Field(default=None, max_length=80)
 
 
 class CalendarSettingsBody(BaseModel):
@@ -135,7 +172,8 @@ def _view(row: MeetingNote, full: bool = False) -> dict[str, Any]:
         'created_at': str(getattr(row, 'created_at', '') or ''),
         'has_transcript': bool(row.transcript),
         'kind': row.kind or 'recording', 'url': row.url, 'platform': row.platform, 'bot_name': row.bot_name,
-        'reply_mode': row.reply_mode, 'announce': row.announce, 'answers': row.answers,
+        'reply_mode': row.reply_mode, 'voice_engine': row.voice_engine, 'announce': row.announce,
+        'answers': row.answers, 'mic': str((row.call_state or {}).get('mic') or ''),
         'in_call': live_meetings.running(str(row.id)),
         'share': row.share, 'paused': row.paused, 'owner_question': row.owner_question,
         'rejoins': row.rejoins, 'test': row.test,
@@ -146,6 +184,7 @@ def _view(row: MeetingNote, full: bool = False) -> dict[str, Any]:
         data.update({
             'transcript': row.transcript, 'notes': row.notes, 'context': row.context,
             'watch_words': list(row.watch_words), 'guidance': list(row.guidance),
+            'call_settings': dict(row.call_settings or {}),
             'live_notes': row.live_notes, 'speaker_transcript': row.speaker_transcript,
             'action_items': list(row.action_items), 'seen': row.seen,
             'has_seen_image': live_meetings.seen_file(str(row.id)) is not None,
@@ -205,7 +244,8 @@ async def _live_readiness(user_key: str) -> dict[str, Any]:
 async def start_live(user_key: str, *, url: str, agent_id: str = '', title: str = '', name: str = '',
                      reply_mode: str = 'chat', announce: bool = True, language: str = '', context: str = '',
                      watch_words: list[str] | None = None, share: str = '', session_id: str = '',
-                     chat_agent_id: str = '', series_id: str = '', test: bool = False) -> MeetingNote:
+                     chat_agent_id: str = '', series_id: str = '', test: bool = False,
+                     voice_engine: str = '', call_settings: dict[str, Any] | None = None) -> MeetingNote:
     """Send an agent into a call (the page, the Join Meeting tool and calendar
     calls). ``session_id`` is the chat that sent it, which gets the notes back.
     Raises MeetingError with what's wrong."""
@@ -223,6 +263,12 @@ async def start_live(user_key: str, *, url: str, agent_id: str = '', title: str 
         raise meeting_notes.MeetingError('Answers can use what was said in the call ("call"), or also your work ("work").')
     if reply_mode not in live_meetings.REPLY_MODES:
         raise meeting_notes.MeetingError('Answers go in the chat, out loud, or not at all.')
+    if voice_engine and voice_engine not in extras.VOICE_ENGINES:
+        raise meeting_notes.MeetingError('Answers out loud are read by a voice ("speech") or spoken live ("realtime").')
+    try:
+        own = extras.check_call_settings(call_settings or {})
+    except ValueError as exc:
+        raise meeting_notes.MeetingError(str(exc)) from None
     await meeting_notes._voice(user_key)
     agent = await meeting_notes._agent_llm(user_key, agent_id)
     mine = await MeetingNote.find({'user_id': user_key}) or []
@@ -243,7 +289,7 @@ async def start_live(user_key: str, *, url: str, agent_id: str = '', title: str 
     row = MeetingNote(
         user_id=user_key, kind='live', url=url, platform=platform, agent_id=str(agent.id),
         title=title, bot_name=(name.strip() or agent.name)[:60],
-        reply_mode=reply_mode, announce=bool(announce), language=(language or '').strip().lower()[:12],
+        reply_mode=reply_mode, voice_engine=voice_engine or '', call_settings=own, announce=bool(announce), language=(language or '').strip().lower()[:12],
         status=live_meetings.JOINING, progress='starting its computer',
         context=background, watch_words=extras.words(watch_words or []), share=share or settings.share,
         session_id=session_id, chat_agent_id=chat_agent_id, series_id=series_id, test=bool(test),
@@ -332,7 +378,8 @@ async def test_call(body: TestCall, ctx: AuthContext = Depends(get_auth_context)
     user_key = _me(ctx)
     agent_id = await _check_agent(user_key, body.agent_id or '')
     try:
-        row = await start_live(user_key, url='', agent_id=agent_id, reply_mode=body.reply_mode, test=True)
+        row = await start_live(user_key, url='', agent_id=agent_id, reply_mode=body.reply_mode, test=True,
+                               voice_engine=body.voice_engine or '')
     except meeting_notes.MeetingError as exc:
         raise HTTPException(status_code=exc.status, detail=str(exc)) from None
     return _view(await MeetingNote.get(row.id), full=True)
@@ -346,9 +393,49 @@ async def join_live(body: LiveJoin, ctx: AuthContext = Depends(get_auth_context)
         row = await start_live(user_key, url=body.url, agent_id=agent_id, title=body.title or '',
                                name=body.name or '', reply_mode=body.reply_mode, announce=body.announce,
                                language=body.language or '', context=body.context or '',
-                               watch_words=extras.words(body.watch_words or ''), share=body.share or '')
+                               watch_words=extras.words(body.watch_words or ''), share=body.share or '',
+                               voice_engine=body.voice_engine or '',
+                               call_settings=body.speaking.model_dump() if body.speaking else None)
     except meeting_notes.MeetingError as exc:
         raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+    return _view(await MeetingNote.get(row.id), full=True)
+
+
+@meetings_api.put('/{meeting_id}/settings')
+async def call_settings(meeting_id: str, body: CallSettingsBody,
+                        ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+    """Change a call's settings while the agent is joining or in it; the
+    agent uses them from the next thing it hears or says."""
+    row = await _mine(meeting_id, ctx)
+    if row.kind != 'live' or row.status not in live_meetings.LIVE_STATES:
+        raise HTTPException(status_code=409, detail='This call is over: its settings can no longer change.')
+    fields: dict[str, Any] = {}
+    if body.reply_mode is not None:
+        if body.reply_mode not in live_meetings.REPLY_MODES:
+            raise HTTPException(status_code=400, detail='Answers go in the chat, out loud, or not at all.')
+        fields['reply_mode'] = body.reply_mode
+    if body.voice_engine is not None:
+        if body.voice_engine not in ('', *extras.VOICE_ENGINES):
+            raise HTTPException(status_code=400, detail='Answers out loud are read aloud or spoken live.')
+        fields['voice_engine'] = body.voice_engine
+    if body.share is not None:
+        if body.share not in meeting_notes.SHARE_LEVELS:
+            raise HTTPException(status_code=400, detail='Answers can use what was said in the call, or also your work.')
+        fields['share'] = body.share
+    if body.context is not None:
+        fields['context'] = body.context.strip()
+    if body.watch_words is not None:
+        fields['watch_words'] = json.dumps(extras.words(body.watch_words))
+    if body.speaking is not None:
+        try:
+            own = extras.check_call_settings(body.speaking.model_dump())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        fields['call_settings'] = json.dumps({**(row.call_settings or {}), **own})
+    if fields:
+        fields['updated_at'] = datetime.now()
+        await MeetingNote.update_many({'id': row.id}, fields)
+        live_meetings.steer(str(row.id), 'settings')
     return _view(await MeetingNote.get(row.id), full=True)
 
 
@@ -363,6 +450,31 @@ async def steer_live(meeting_id: str, body: Steer, ctx: AuthContext = Depends(ge
     if not live_meetings.steer(str(row.id), body.kind, body.text):
         raise HTTPException(status_code=409, detail='The agent is not in this call.')
     return {'status': 'queued'}
+
+
+@meetings_api.post('/{meeting_id}/mic')
+async def mic_live(meeting_id: str, body: MicBody, ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+    """Turn the agent's microphone in the call on or off (its button in the call)."""
+    row = await _mine(meeting_id, ctx)
+    done = live_meetings.steer(str(row.id), 'mic', 'on' if body.on else 'off')
+    if done is None:
+        raise HTTPException(status_code=409, detail='The agent is not in this call.')
+    try:
+        ok = await asyncio.wait_for(asyncio.shield(done), 20)
+    except TimeoutError:
+        return {'status': 'pending'}
+    if not ok:
+        raise HTTPException(status_code=409, detail="The call's microphone button couldn't be found or pressed.")
+    return {'status': 'on' if body.on else 'off'}
+
+
+@meetings_api.post('/{meeting_id}/hush')
+async def hush_live(meeting_id: str, ctx: AuthContext = Depends(get_auth_context)) -> dict[str, str]:
+    """Stop the agent talking in the call now."""
+    row = await _mine(meeting_id, ctx)
+    if not await live_meetings.hush(str(row.id)):
+        raise HTTPException(status_code=409, detail='The agent is not in this call.')
+    return {'status': 'stopped'}
 
 
 @meetings_api.post('/{meeting_id}/pause')

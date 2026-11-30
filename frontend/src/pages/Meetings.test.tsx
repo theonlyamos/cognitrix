@@ -97,7 +97,7 @@ it('answers the agent\'s question, steers it privately, talks in the call and pa
   await screen.findByText(/^Paused: nothing is kept/);
   expect(posted).toEqual([
     ['/meetings/m2/steer', { kind: 'answer', text: 'Yes' }],
-    ['/meetings/m2/say', { text: 'Thanks all' }],
+    ['/meetings/m2/say', { text: 'Thanks all', mode: 'chat' }],
     ['/meetings/m2/steer', { kind: 'note', text: 'No discounts' }],
     ['/meetings/m2/steer', { kind: 'raise', text: 'Ask about legal' }],
     ['/meetings/m2/page-record', undefined],
@@ -180,4 +180,58 @@ it('retries a failed call with the same announcement choice, and offers a way ba
 
   fireEvent.click(await screen.findByRole('button', { name: 'Back to meetings' }));
   expect(await screen.findByText('Pick a meeting to see its notes')).toBeInTheDocument();
+});
+
+it('changes a call\'s settings while the agent is in it, and speaks, mutes and hushes it', async () => {
+  const meeting: MeetingSummary = {
+    id: 'm3', title: 'Standup', filename: '', agent_id: 'a1', status: 'live',
+    progress: 'listening', seconds: 60, error: '', created_at: '2026-11-28T10:00:00Z',
+    has_transcript: true, kind: 'live', platform: 'meet', bot_name: 'Ada', in_call: true,
+    reply_mode: 'voice', voice_engine: '', mic: 'off', share: 'call',
+  };
+  vi.spyOn(api, 'get').mockImplementation(async (path) => {
+    switch (path) {
+      case '/agents': return { data: [{ id: 'a1', name: 'Ada' }] };
+      case '/meetings': return { data: { meetings: [meeting], voice_ready: true, ffmpeg: true } };
+      case '/meetings/calendar': return { data: { connected: false, calls: [] } };
+      case '/meetings/m3': return { data: { ...meeting, transcript: '[00:01] Hello', notes: '', guidance: [], watch_words: [], call_settings: {} } };
+      case '/meetings/settings': return { data: { share: 'call', watch_words: '', vocabulary: '', speaker_pass: true, live_notes: true, slides: true, voice_engine: 'speech', mic: 'speaking', stop_on_talk: true, follow_ups: false } };
+      case '/audio/speech/options': return { data: { max_chars: 4000, providers: [{ id: 'openai', label: 'OpenAI', voices: ['marin', 'cedar'], ready: true }] } };
+      default: throw new Error(`Unexpected GET ${path}`);
+    }
+  });
+  const posted: [string, unknown][] = [];
+  vi.spyOn(api, 'post').mockImplementation(async (path, body) => {
+    posted.push([path, body]);
+    return { data: { status: path.endsWith('/mic') ? 'on' : 'queued' } };
+  });
+  const put = vi.spyOn(api, 'put').mockImplementation(async () => ({ data: meeting }));
+  HTMLElement.prototype.scrollIntoView = vi.fn();
+
+  renderPage('/meetings?open=m3');
+  fireEvent.change(await screen.findByRole('textbox', { name: 'Say in the call' }), { target: { value: 'Good morning' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+  await screen.findByText('Ada says it out loud.');
+  fireEvent.click(screen.getByRole('button', { name: /Mic off/ }));
+  await screen.findByText('Ada\'s microphone is on.');
+  fireEvent.click(screen.getByRole('button', { name: /Stop talking/ }));
+  await screen.findByText('Ada stopped talking.');
+  expect(posted).toEqual([
+    ['/meetings/m3/say', { text: 'Good morning', mode: 'voice' }],
+    ['/meetings/m3/mic', { on: true }],
+    ['/meetings/m3/hush', {}],
+  ]);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Call settings' }));
+  const dialog = await screen.findByRole('dialog', { name: 'Call settings' });
+  fireEvent.click(within(dialog).getByRole('radio', { name: 'Talk live' }));
+  fireEvent.change(within(dialog).getByRole('combobox', { name: 'Its microphone in the call' }), { target: { value: 'manual' } });
+  fireEvent.click(within(dialog).getByRole('switch', { name: /Answer follow-ups/ }));
+  fireEvent.change(within(dialog).getByRole('textbox', { name: 'Alert me if these come up' }), { target: { value: 'blocker' } });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+  await screen.findByText('Ada uses the new settings from now on.');
+  expect(put).toHaveBeenCalledWith('/meetings/m3/settings', {
+    reply_mode: 'voice', voice_engine: 'realtime', share: 'call', context: '', watch_words: 'blocker',
+    speaking: { mic: 'manual', follow_ups: true },
+  });
 });

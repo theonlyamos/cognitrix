@@ -6,7 +6,10 @@ Every desktop gets its own pair of PulseAudio devices when it starts
 - a speaker, ``cx_<desktop>_out``: what the desktop's apps play (the people
   in a call). Its monitor is what ``Recorder`` listens to.
 - a microphone, ``cx_<desktop>_mic``: silent, except while the agent speaks
-  (``say`` plays audio into ``cx_<desktop>_feed``, whose monitor the mic is).
+  (``say`` plays a clip, ``stream`` plays audio as it arrives, both into
+  ``cx_<desktop>_feed``, whose monitor the mic is). Both can stop by
+  themselves when someone in the call talks over the agent (``stop_on_talk``),
+  and ``hush`` stops whatever is playing.
 
 Apps on the desktop find them through ``PULSE_SINK`` and ``PULSE_SOURCE``,
 which the supervisor puts in the desktop's environment. Nothing here touches
@@ -25,6 +28,7 @@ import io
 import logging
 import math
 import os
+import queue
 import shutil
 import subprocess
 import tempfile
@@ -46,6 +50,9 @@ PAUSE_S = 0.9  # a pause this long ends a piece
 MIN_SOUND_S = 0.4  # a piece needs this much sound, else it was a click or a cough
 MAX_PIECE_S = 20.0
 KEEP_PIECES = 60  # what waits for the engine at most (the oldest go first)
+RUN_GAP_FRAMES = 4  # this many quiet frames end a run of talking (talking_s)
+STREAM_RATES = (16000, 24000, 48000)
+MAX_STREAM_S = 300  # one stream plays this long at most
 
 
 def pulse_ready() -> bool:
@@ -73,6 +80,9 @@ class DesktopAudio:
         self.modules: list[str] = []
         self.recorder: Recorder | None = None
         self._say_guard = threading.Lock()
+        self._playing: subprocess.Popen | None = None  # the clip ``say`` is playing
+        self._hushed = False
+        self.player: Player | None = None  # the stream playing, if any
 
     def setup(self) -> dict[str, str]:
         """Make the devices; returns the environment the desktop's apps get."""
@@ -145,8 +155,16 @@ class DesktopAudio:
 
     # --------------------------------------------------------------- speaking
 
-    def say(self, audio: bytes, suffix: str = '.wav') -> dict:
-        """Play ``audio`` into the desktop's microphone, waiting until it ends."""
+    def talking_s(self, since: float) -> float:
+        """How long someone in the call has been talking without a break, if
+        they started after ``since`` (time.time()); 0 otherwise."""
+        rec = self.recorder
+        return rec.talking_s(since) if rec is not None else 0.0
+
+    def say(self, audio: bytes, suffix: str = '.wav', stop_on_talk: float = 0.0) -> dict:
+        """Play ``audio`` into the desktop's microphone, waiting until it ends.
+        ``stop_on_talk``: stop once someone in the call has talked over it for
+        this many seconds (0: never)."""
         if not self.ready:
             return {'ok': False, 'error': 'no_audio', 'message': 'This computer has no sound.'}
         if not audio:
@@ -166,13 +184,158 @@ class DesktopAudio:
                                        '-ac', '1', '-ar', '48000', playable], capture_output=True, timeout=120)
                 if done.returncode != 0:
                     return {'ok': False, 'error': 'bad_audio', 'message': 'That audio could not be played.'}
-            started = time.monotonic()
-            done = subprocess.run(['paplay', '-d', self.names['feed'], playable],  # noqa: S603, S607
-                                  capture_output=True, timeout=600)
-            if done.returncode != 0:
+            started, wall = time.monotonic(), time.time()
+            self._hushed = False
+            proc = subprocess.Popen(['paplay', '-d', self.names['feed'], playable],  # noqa: S603, S607
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            self._playing = proc
+            interrupted = False
+            try:
+                while proc.poll() is None:
+                    if time.monotonic() - started > 600:
+                        proc.kill()
+                        break
+                    if stop_on_talk > 0 and self.talking_s(wall) >= stop_on_talk:
+                        interrupted = True
+                        proc.terminate()
+                        break
+                    time.sleep(0.05)
+                proc.wait(5)
+            finally:
+                self._playing = None
+            hushed = self._hushed
+            if not (interrupted or hushed) and proc.returncode != 0:
+                err = proc.stderr.read() if proc.stderr else b''
                 return {'ok': False, 'error': 'play_failed',
-                        'message': (done.stderr or b'').decode('utf-8', 'replace')[-300:] or 'Playing failed.'}
-        return {'ok': True, 'seconds': round(time.monotonic() - started, 1)}
+                        'message': (err or b'').decode('utf-8', 'replace')[-300:] or 'Playing failed.'}
+        out = {'ok': True, 'seconds': round(time.monotonic() - started, 1)}
+        if interrupted:
+            out['interrupted'] = True
+        if hushed:
+            out['hushed'] = True
+        return out
+
+    def stream(self, play_id: str, audio: bytes = b'', *, rate: int = 24000, end: bool = False,
+               stop_on_talk: float = 0.0) -> dict:
+        """Play raw 16-bit mono PCM as it arrives (a reply the model is still
+        speaking). The first piece with a new ``play_id`` starts a new
+        stream (and stops the one before); ``end`` says no more is coming.
+        A call with neither audio nor ``end`` just reports how it is going."""
+        if not self.ready:
+            return {'ok': False, 'error': 'no_audio', 'message': 'This computer has no sound.'}
+        play_id = str(play_id or '')[:40]
+        if not play_id:
+            return {'ok': False, 'error': 'bad_request', 'message': 'No stream id.'}
+        player = self.player
+        if player is None or player.id != play_id:
+            if not audio and not end:
+                return {'ok': True, 'id': play_id, 'playing': False, 'known': False}
+            if rate not in STREAM_RATES:
+                return {'ok': False, 'error': 'bad_request', 'message': 'Unsupported sample rate.'}
+            if player is not None:
+                player.stop()
+            try:
+                player = Player(play_id, self.names['feed'], rate, stop_on_talk, self.talking_s)
+            except OSError as exc:
+                return {'ok': False, 'error': 'play_failed', 'message': str(exc)[:200]}
+            self.player = player
+        if audio:
+            player.feed(audio)
+        if end:
+            player.end()
+        return {'ok': True, **player.status()}
+
+    def hush(self) -> dict:
+        """Stop whatever the agent is saying, now."""
+        self._hushed = True
+        proc = self._playing
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+        player = self.player
+        if player is not None:
+            player.stop()
+        return {'ok': True}
+
+
+class Player:
+    """One stream of speech playing into a desktop's microphone with
+    ``pacat``: a writer thread feeds it, a watcher stops it when someone
+    talks over it."""
+
+    def __init__(self, play_id: str, device: str, rate: int, stop_on_talk: float, talking_s):
+        self.id = play_id
+        self.rate = rate
+        self.stop_on_talk = float(stop_on_talk or 0)
+        self._talking_s = talking_s
+        self.bytes = 0
+        self.started = time.time()
+        self.interrupted = False
+        self.stopped = False
+        self._chunks: queue.Queue = queue.Queue()
+        self._proc = subprocess.Popen(  # noqa: S603
+            ['pacat', '--playback', '-d', device, '--format=s16le', f'--rate={rate}', '--channels=1',  # noqa: S607
+             '--raw', '--latency-msec=80'],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        threading.Thread(target=self._write, name=f'play-{play_id}', daemon=True).start()
+        threading.Thread(target=self._watch, name=f'watch-{play_id}', daemon=True).start()
+
+    @property
+    def seconds(self) -> float:
+        return self.bytes / (self.rate * 2)
+
+    def feed(self, pcm: bytes) -> None:
+        if self.stopped or self.seconds > MAX_STREAM_S:
+            return
+        pcm = pcm[: len(pcm) - len(pcm) % 2]
+        self.bytes += len(pcm)
+        self._chunks.put(pcm)
+
+    def end(self) -> None:
+        self._chunks.put(None)
+
+    def stop(self) -> None:
+        self.stopped = True
+        self._chunks.put(None)
+        if self._proc.poll() is None:
+            self._proc.kill()
+
+    def playing(self) -> bool:
+        return self._proc.poll() is None
+
+    def status(self) -> dict:
+        played = min(time.time() - self.started, self.seconds)
+        return {'id': self.id, 'playing': self.playing(), 'interrupted': self.interrupted, 'stopped': self.stopped,
+                'seconds': round(self.seconds, 2), 'played_s': round(max(played, 0.0), 2)}
+
+    def _write(self) -> None:
+        stdin = self._proc.stdin
+        try:
+            while stdin is not None:
+                chunk = self._chunks.get()
+                if chunk is None or self.stopped:
+                    break
+                stdin.write(chunk)
+                stdin.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            try:
+                if stdin is not None:
+                    stdin.close()
+            except OSError:
+                pass
+
+    def _watch(self) -> None:
+        while self._proc.poll() is None:
+            if (self.stop_on_talk > 0 and not self.stopped
+                    and self._talking_s(self.started) >= self.stop_on_talk):
+                self.interrupted = True
+                self.stop()
+                return
+            if time.time() - self.started > MAX_STREAM_S + 30:
+                self.stop()
+                return
+            time.sleep(0.05)
 
 
 def _plain_wav(audio: bytes) -> bool:
@@ -252,6 +415,8 @@ class Recorder:
         self.id = uuid.uuid4().hex[:12]  # a restarted recorder counts from one again: the engine checks this
         self.seq = 0
         self.last_sound = 0.0  # time.time() of the last loud frame
+        self.run_start = 0.0  # time.time() the current run of talking began; 0 between runs
+        self._quiet_frames = 0
         self.error = ''
         self._pieces: deque[dict] = deque(maxlen=KEEP_PIECES)
         self._guard = threading.Lock()
@@ -292,6 +457,13 @@ class Recorder:
                     break
                 if Segmenter.is_loud(frame, seg.threshold):
                     self.last_sound = time.time()
+                    self._quiet_frames = 0
+                    if not self.run_start:
+                        self.run_start = self.last_sound
+                else:
+                    self._quiet_frames += 1
+                    if self._quiet_frames >= RUN_GAP_FRAMES:
+                        self.run_start = 0.0
                 piece = seg.push(frame)
                 if piece:
                     self._add(piece)
@@ -303,6 +475,13 @@ class Recorder:
             self.error = str(exc)[:200]
         if not self._stopping and not self.error:
             self.error = 'The recorder stopped.'
+
+    def talking_s(self, since: float) -> float:
+        """Seconds of talking without a break, counted only for talking that began after ``since``."""
+        start = self.run_start
+        if not start or start < since:
+            return 0.0
+        return max(0.0, time.time() - start)
 
     def _add(self, pcm: bytes) -> None:
         with self._guard:

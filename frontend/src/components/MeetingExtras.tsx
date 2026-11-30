@@ -6,7 +6,10 @@ import { Select } from '@/lib/components/ui/select';
 import { Textarea } from '@/lib/components/ui/textarea';
 import { Sheet } from '@/components/meetings/Overlay';
 import { CalendarRulesFields, type Calendar, type CalendarRules } from '@/components/UpcomingCalls';
-import type { AgentLite, ShareLevel } from '@/components/meetings/types';
+import type { AgentLite, MicMode, ShareLevel, VoiceEngine } from '@/components/meetings/types';
+import {
+  EngineChoice, MicChoice, ModelInput, NoVoiceKey, ServicePicker, SwitchRow, VoicePicker, pickService, useVoiceServices,
+} from '@/components/meetings/Speaking';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 
@@ -20,6 +23,15 @@ export interface MeetingSettings {
   live_notes: boolean;
   slides: boolean;
   page_records?: boolean;
+  voice_engine?: VoiceEngine;
+  speech_provider?: string;
+  speech_voice?: string;
+  mic?: MicMode;
+  stop_on_talk?: boolean;
+  follow_ups?: boolean;
+  realtime_provider?: string;
+  realtime_voice?: string;
+  realtime_model?: string;
 }
 
 interface SearchHit { id: string; title: string; date: string; kind: string; snippet: string }
@@ -198,6 +210,7 @@ export function MeetingSettingsSheet({ open, onClose, calendar, agents, uploadAg
   onUploadAgent: (id: string) => void;
 }) {
   const [form, setForm] = useState<MeetingSettings | null>(null);
+  const services = useVoiceServices(open);
   const [rules, setRules] = useState<CalendarRules | null>(null);
   const [writer, setWriter] = useState(uploadAgent);
   const [busy, setBusy] = useState(false);
@@ -283,6 +296,32 @@ export function MeetingSettingsSheet({ open, onClose, calendar, agents, uploadAg
               checked={form.slides ?? true} onChange={(v) => set('slides', v)} />
             <Toggle label={tr('ui.meetingExtras.keepAPageRecordInEveryCall')} hint={tr('ui.meetingExtras.keepAPageRecordHint')}
               checked={form.page_records ?? false} onChange={(v) => set('page_records', v)} />
+          </Section>
+          <Section title={tr('ui.meetingExtras.speakingOutLoud')}>
+            <p className="-mt-1 text-[12px] text-fg-dim">{tr('ui.meetingExtras.forCallsWhereTheAgent')}</p>
+            <NoVoiceKey providers={services} />
+            <EngineChoice name="settings-engine" value={form.voice_engine ?? 'speech'} onChange={(v) => set('voice_engine', v)} />
+            {(form.voice_engine ?? 'speech') === 'speech' ? (
+              <div className="grid gap-3 sm:grid-cols-2">
+                <ServicePicker label={tr('ui.meetingExtras.voiceFrom')} providers={services} value={form.speech_provider ?? ''} onChange={(v) => { set('speech_provider', v); set('speech_voice', ''); }} />
+                <VoicePicker label={tr('ui.meetingExtras.voice')} service={pickService(services, form.speech_provider ?? '')} value={form.speech_voice ?? ''} onChange={(v) => set('speech_voice', v)} />
+              </div>
+            ) : (
+              <>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <ServicePicker label={tr('ui.meetingExtras.liveVoiceFrom')} providers={services} value={form.realtime_provider ?? ''} onChange={(v) => { set('realtime_provider', v); set('realtime_voice', ''); }} />
+                  <VoicePicker label={tr('ui.meetingExtras.voice')} service={pickService(services, form.realtime_provider ?? '')} value={form.realtime_voice ?? ''} onChange={(v) => set('realtime_voice', v)} />
+                </div>
+                <ModelInput value={form.realtime_model ?? ''} onChange={(v) => set('realtime_model', v)}
+                  placeholder={pickService(services, form.realtime_provider ?? '')?.id === 'google' ? tr('ui.meetingExtras.theDefaultGeminiLiveModel') : tr('ui.meetingExtras.theDefaultOpenaiRealtimeModel')} />
+                <p className="text-[11.5px] text-fg-dim">{tr('ui.meetingExtras.wordsItIsToldTo')}</p>
+              </>
+            )}
+            <MicChoice value={form.mic ?? 'speaking'} onChange={(v) => set('mic', v)} />
+            <SwitchRow label={tr('ui.meetingExtras.stopWhenSomeoneTalksOver')} hint={tr('ui.meetingExtras.itGoesQuietAsSoon')}
+              checked={form.stop_on_talk ?? true} onChange={(v) => set('stop_on_talk', v)} />
+            <SwitchRow label={tr('ui.meetingExtras.answerFollowUpsWithoutIts')} hint={tr('ui.meetingExtras.for20SecondsAfterIt')}
+              checked={form.follow_ups ?? false} onChange={(v) => set('follow_ups', v)} />
           </Section>
           <Section title={tr('ui.meetingExtras.calendar')}>
             {rules ? <CalendarRulesFields calendar={calendar} agents={agents} rules={rules} onChange={setRules} />

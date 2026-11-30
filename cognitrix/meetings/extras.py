@@ -38,6 +38,9 @@ from cognitrix.meetings.notes import SHARE_LEVELS, MeetingNote, action_items, se
 logger = logging.getLogger('cognitrix.log')
 
 MAX_WORDS_TEXT = 2000
+VOICE_ENGINES = ('speech', 'realtime')
+MIC_MODES = ('speaking', 'join', 'manual')
+VOICE_PROVIDERS = ('', 'openai', 'google')
 MAX_CONTEXT = 6000
 MAX_AGENDA = 3000
 MAX_LOOKUP = 4000
@@ -63,6 +66,25 @@ class MeetingSettings(Model):
     """Keep a record of the call's page (controls, a screenshot, how it is built) by itself in every call.
     Off unless the person turns it on: the screenshot shows the people in the call. "Save what the agent
     sees" in a live call keeps one either way."""
+    # Speaking in calls (cognitrix/meetings/voice.py).
+    voice_engine: str = 'speech'
+    """How it talks when it answers out loud: 'speech' (its model writes the answer, a voice reads it,
+    sentence by sentence) or 'realtime' (a live voice model answers by voice directly)."""
+    speech_provider: str = ''
+    """Who reads answers aloud ('openai', 'google'); '' is the first with a key."""
+    speech_voice: str = ''
+    mic: str = 'speaking'
+    """Its microphone in the call: 'speaking' (muted, unmuted only while it speaks), 'join' (unmuted
+    when it joins) or 'manual' (never touched: the person or the room decides)."""
+    stop_on_talk: bool = True
+    """It stops speaking when someone in the call talks over it."""
+    follow_ups: bool = False
+    """For a short while after it answers, it answers again without its name being said."""
+    realtime_provider: str = ''
+    """The live voice model's service ('openai', 'google'); '' is the first with a key."""
+    realtime_voice: str = ''
+    realtime_model: str = ''
+    """'' uses the default model for the service."""
 
     @validator('share', pre=True)
     def _share(cls, value):
@@ -76,9 +98,25 @@ class MeetingSettings(Model):
     def _flag(cls, value):
         return True if value is None else value not in ('', 0, '0', False, 'false', 'False')
 
-    @validator('page_records', pre=True)
+    @validator('page_records', 'follow_ups', pre=True)
     def _opt_in(cls, value):
         return value not in (None, '', 0, '0', False, 'false', 'False')
+
+    @validator('stop_on_talk', pre=True)
+    def _on(cls, value):
+        return True if value is None else value not in ('', 0, '0', False, 'false', 'False')
+
+    @validator('voice_engine', pre=True)
+    def _engine(cls, value):
+        return value if value in VOICE_ENGINES else 'speech'
+
+    @validator('mic', pre=True)
+    def _mic(cls, value):
+        return value if value in MIC_MODES else 'speaking'
+
+    @validator('speech_provider', 'speech_voice', 'realtime_provider', 'realtime_voice', 'realtime_model', pre=True)
+    def _name(cls, value):
+        return str(value or '')[:80]
 
 
 MODELS = (MeetingSettings,)
@@ -103,9 +141,28 @@ async def save_settings(user_id: str, **fields: Any) -> MeetingSettings:
     for name in ('watch_words', 'vocabulary'):
         if fields.get(name) is not None:
             changes[name] = str(fields[name])[:MAX_WORDS_TEXT]
-    for name in ('speaker_pass', 'live_notes', 'slides', 'page_records'):
+    for name in ('speaker_pass', 'live_notes', 'slides', 'page_records', 'stop_on_talk', 'follow_ups'):
         if fields.get(name) is not None:
             changes[name] = bool(fields[name])
+    if fields.get('voice_engine') is not None:
+        if fields['voice_engine'] not in VOICE_ENGINES:
+            raise ValueError('Answers out loud are read by a voice ("speech") or spoken live ("realtime").')
+        changes['voice_engine'] = fields['voice_engine']
+    if fields.get('mic') is not None:
+        if fields['mic'] not in MIC_MODES:
+            raise ValueError('The microphone is unmuted while speaking, when joining, or left alone.')
+        changes['mic'] = fields['mic']
+    for name in ('speech_provider', 'realtime_provider'):
+        if fields.get(name) is not None:
+            if fields[name] not in VOICE_PROVIDERS:
+                raise ValueError('Voices come from OpenAI or Google Gemini.')
+            changes[name] = fields[name]
+    for name in ('speech_voice', 'realtime_voice', 'realtime_model'):
+        if fields.get(name) is not None:
+            value = str(fields[name]).strip()[:80]
+            if value and not re.fullmatch(r'[\w.:/-]+', value):
+                raise ValueError('That voice or model name has characters it can\'t have.')
+            changes[name] = value
     if changes:
         changes['updated_at'] = datetime.now()
         await MeetingSettings.update_many({'id': row.id}, changes)  # update_one adds a LIMIT PostgreSQL rejects
@@ -115,7 +172,43 @@ async def save_settings(user_id: str, **fields: Any) -> MeetingSettings:
 def settings_view(row: MeetingSettings) -> dict[str, Any]:
     return {'share': row.share, 'watch_words': row.watch_words, 'vocabulary': row.vocabulary,
             'speaker_pass': row.speaker_pass, 'live_notes': row.live_notes, 'slides': row.slides,
-            'page_records': row.page_records}
+            'page_records': row.page_records, 'voice_engine': row.voice_engine,
+            'speech_provider': row.speech_provider, 'speech_voice': row.speech_voice, 'mic': row.mic,
+            'stop_on_talk': row.stop_on_talk, 'follow_ups': row.follow_ups,
+            'realtime_provider': row.realtime_provider, 'realtime_voice': row.realtime_voice,
+            'realtime_model': row.realtime_model}
+
+
+CALL_SETTING_KEYS = ('mic', 'stop_on_talk', 'follow_ups', 'speech_voice', 'realtime_voice')
+
+
+def check_call_settings(values: dict[str, Any]) -> dict[str, Any]:
+    """One call's own speaking settings, checked: only the keys that were given."""
+    out: dict[str, Any] = {}
+    for key in CALL_SETTING_KEYS:
+        if values.get(key) is None:
+            continue
+        value = values[key]
+        if key == 'mic':
+            if value not in MIC_MODES:
+                raise ValueError('The microphone is unmuted while speaking, when joining, or left alone.')
+        elif key in ('stop_on_talk', 'follow_ups'):
+            value = bool(value)
+        else:
+            value = str(value).strip()[:80]
+            if value and not re.fullmatch(r'[\w.:/-]+', value):
+                raise ValueError("That voice name has characters it can't have.")
+        out[key] = value
+    return out
+
+
+def for_call(settings: Any, call_settings: dict[str, Any] | None) -> Any:
+    """The person's meeting settings with one call's own choices on top."""
+    from types import SimpleNamespace
+
+    base = settings_view(settings) if isinstance(settings, MeetingSettings) else dict(vars(settings or {}))
+    base.update({k: v for k, v in (call_settings or {}).items() if k in CALL_SETTING_KEYS and v is not None})
+    return SimpleNamespace(**base)
 
 
 def words(text: str | list[str] | None) -> list[str]:

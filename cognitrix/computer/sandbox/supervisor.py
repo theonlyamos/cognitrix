@@ -28,6 +28,8 @@ container's token (``Authorization: Bearer <COGNITRIX_SANDBOX_TOKEN>``):
     GET    /desktops/<name>/audio?after=N&ack=M pieces of speech heard since piece N (kept until
                                           acknowledged up to M, so an engine restart can read them again)
     POST   /desktops/<name>/audio/say     play audio into the desktop's microphone
+    POST   /desktops/<name>/audio/stream  play speech into it as it arrives (id, audio, rate, end)
+    POST   /desktops/<name>/audio/hush    stop whatever the agent is saying
     GET    /apps                          apps and whether each is running (see apps.py)
     GET    /apps/<slug>                   one app's status
     POST   /apps/<slug>/deploy            unpack, install and start a version
@@ -660,7 +662,24 @@ def make_server(sup: Supervisor, port: int = SERVICE_PORT, host: str | None = No
                 except AppHostError:
                     self._reply(400, {'ok': False, 'error': 'bad_request', 'message': 'The audio was not base64.'})
                     return
-                self._reply(200, audio.say(data, str(body.get('suffix') or '.wav')))
+                try:
+                    stop_on_talk = float(body.get('stop_on_talk') or 0)
+                except (TypeError, ValueError):
+                    stop_on_talk = 0.0
+                self._reply(200, audio.say(data, str(body.get('suffix') or '.wav'), stop_on_talk))
+            elif method == 'POST' and action == 'stream':
+                body = self._body()
+                try:
+                    data = unb64(body.get('audio', '')) if body.get('audio') else b''
+                    rate = int(body.get('rate') or 24000)
+                    stop_on_talk = float(body.get('stop_on_talk') or 0)
+                except (AppHostError, TypeError, ValueError):
+                    self._reply(400, {'ok': False, 'error': 'bad_request', 'message': 'Bad stream piece.'})
+                    return
+                self._reply(200, audio.stream(str(body.get('id') or ''), data, rate=rate,
+                                              end=bool(body.get('end')), stop_on_talk=stop_on_talk))
+            elif method == 'POST' and action == 'hush':
+                self._reply(200, audio.hush())
             else:
                 self._reply(404, {'ok': False, 'error': 'not_found'})
 
