@@ -24,7 +24,7 @@ from cognitrix.common.secret_box import seal, unseal_or_empty
 from cognitrix.common.security import AuthContext, get_auth_context, jwt_only
 from cognitrix.models.voice_settings import VoiceSettings
 
-from ...providers.speech import MAX_SPEECH_CHARS, SPEECH_PROVIDERS, SpeechError, speak
+from ...providers.speech import MAX_SPEECH_CHARS, SPEECH_PROVIDERS, SpeechError, fish_voices, speak
 from ...providers.transcription import (
     MAX_AUDIO_BYTES,
     MAX_AUDIO_SECONDS,
@@ -230,13 +230,18 @@ async def speech_options(ctx: AuthContext = Depends(get_auth_context)) -> dict[s
     """Which services can read replies aloud for this person. The app can
     always fall back to the voices built into the browser."""
     row = await _load(_user_key(ctx))
-    return {
-        'max_chars': MAX_SPEECH_CHARS,
-        'providers': [
-            {'id': p.id, 'label': p.label, 'voices': list(p.voices), 'ready': bool(_speech_key(row, p.id))}
-            for p in SPEECH_PROVIDERS.values()
-        ],
-    }
+    providers = []
+    for p in SPEECH_PROVIDERS.values():
+        key = _speech_key(row, p.id)
+        option: dict[str, Any] = {'id': p.id, 'label': p.label, 'voices': list(p.voices), 'ready': bool(key)}
+        if p.id == 'fish':
+            # Fish voices are ids: the person's own first, then popular public ones, with their names.
+            found = await fish_voices(key) if key else []
+            option['voices'] = [v['id'] for v in found]
+            option['voice_labels'] = {v['id']: v['title'] + ('' if v['own'] else ' (public)') for v in found}
+            option['custom_voices'] = True
+        providers.append(option)
+    return {'max_chars': MAX_SPEECH_CHARS, 'providers': providers}
 
 
 @audio_api.post('/speech')
@@ -247,7 +252,7 @@ async def create_speech(body: SpeechRequest, ctx: AuthContext = Depends(get_auth
     if not provider:
         provider = next((p for p in SPEECH_PROVIDERS if _speech_key(row, p)), '')
     if provider not in SPEECH_PROVIDERS:
-        raise HTTPException(status_code=400, detail='No speech service is set up. Add an OpenAI or Gemini key under Settings, Voice.')
+        raise HTTPException(status_code=400, detail='No speech service is set up. Add an OpenAI, Gemini or Fish Audio key under Settings, Voice.')
     now = time.monotonic()
     recent = _recent_speech[user_key]
     while recent and now - recent[0] > 60:

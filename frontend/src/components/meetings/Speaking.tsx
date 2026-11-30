@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { Input } from '@/lib/components/ui/input';
 import { Select } from '@/lib/components/ui/select';
 import { Choice } from '@/components/MeetingExtras';
-import { getSpeechOptions, type SpeechProviderOption } from '@/lib/speech';
+import { getSpeechOptions, voiceLabel, type SpeechProviderOption } from '@/lib/speech';
 import type { MicMode, VoiceEngine } from '@/components/meetings/types';
 import { tr } from '@/lib/i18n';
 
@@ -67,18 +67,37 @@ export function SwitchRow({ label, hint, checked, onChange }: { label: string; h
   );
 }
 
-/** A voice from one service; '' is the service's own first voice. */
+const OTHER_VOICE = '__other__';
+
+/** A voice from one service; '' is the service's own first voice. Fish
+ *  Audio voices are ids: its listed ones by name, or any id typed in. */
 export function VoicePicker({ label, service, value, onChange }: {
   label: string; service?: SpeechProviderOption; value: string; onChange: (v: string) => void;
 }) {
+  const listed = !!service?.voices.includes(value);
+  const [typing, setTyping] = useState(false);
+  const custom = !!service?.custom_voices && (typing || (!!value && !listed));
   return (
-    <label className="flex flex-col gap-1 text-[12px] text-fg-dim">
-      {label}
-      <Select value={service?.voices.includes(value) ? value : ''} onChange={(e) => onChange(e.target.value)} disabled={!service} className="h-9">
-        <option value="">{service ? tr('ui.meetings.speaking.labelDefault', { label: service.label }) : tr('ui.meetings.speaking.noVoiceKeyYet')}</option>
-        {service?.voices.map((v) => <option key={v} value={v}>{v}</option>)}
-      </Select>
-    </label>
+    <div className="flex flex-col gap-1 text-[12px] text-fg-dim">
+      <label className="flex flex-col gap-1">
+        {label}
+        <Select value={custom ? OTHER_VOICE : listed ? value : ''} disabled={!service} className="h-9"
+          onChange={(e) => {
+            const next = e.target.value;
+            setTyping(next === OTHER_VOICE);
+            if (next !== OTHER_VOICE) onChange(next);
+          }}>
+          <option value="">{service ? tr('ui.meetings.speaking.labelDefault', { label: service.label }) : tr('ui.meetings.speaking.noVoiceKeyYet')}</option>
+          {service?.voices.map((v) => <option key={v} value={v}>{voiceLabel(service, v)}</option>)}
+          {service?.custom_voices && <option value={OTHER_VOICE}>{tr('ui.meetings.speaking.anotherVoiceId')}</option>}
+        </Select>
+      </label>
+      {custom && (
+        <Input value={listed ? '' : value} onChange={(e) => onChange(e.target.value.trim())} maxLength={64}
+          placeholder={tr('ui.meetings.speaking.voiceIdFromFishAudio')} aria-label={tr('ui.meetings.speaking.voiceId')}
+          className="h-9 font-mono" />
+      )}
+    </div>
   );
 }
 

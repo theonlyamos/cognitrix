@@ -3,19 +3,22 @@
 The browser records a short clip (16 kHz mono WAV) and the engine sends it to
 one of these providers. OpenAI and Groq share the OpenAI ``/audio/
 transcriptions`` endpoint; Gemini gets the audio inline through Google's
-OpenAI-compatible chat endpoint; Deepgram has its own REST API.
+OpenAI-compatible chat endpoint; Deepgram and Fish Audio (``/v1/asr``) have
+their own REST APIs.
 
 Audio is only held in memory for the length of the request.
 
 ``hints`` are words the audio may contain (people's names, product names):
 OpenAI and Groq get them as the transcription prompt, Gemini in its
-instructions, Deepgram as key terms. ``transcribe_speakers`` also tells the
-speakers apart, where the provider can (Deepgram, Gemini).
+instructions, Deepgram as key terms (Fish Audio takes none).
+``transcribe_speakers`` also tells the speakers apart, where the provider can
+(Deepgram, Gemini, Fish Audio).
 """
 from __future__ import annotations
 
 import base64
 import logging
+import re
 import struct
 from dataclasses import dataclass
 
@@ -34,6 +37,7 @@ MAX_AUDIO_SECONDS = 10 * 60
 GEMINI_CHUNK_SECONDS = 4 * 60
 
 DEEPGRAM_URL = 'https://api.deepgram.com/v1/listen'
+FISH_ASR_URL = 'https://api.fish.audio/v1/asr'
 
 GEMINI_PROMPT = (
     'Transcribe this audio verbatim. Reply with only the words spoken, in the '
@@ -102,6 +106,11 @@ VOICE_PROVIDERS: dict[str, VoiceProvider] = {
             'deepgram', 'Deepgram',
             ('nova-3', 'nova-2'),
             'DEEPGRAM_API_KEY', 'https://console.deepgram.com/',
+        ),
+        VoiceProvider(
+            'fish', 'Fish Audio',
+            ('transcribe-1-pro', 'transcribe-1'),
+            'FISH_API_KEY', 'https://fish.audio/app/api-keys',
         ),
     )
 }
@@ -321,6 +330,50 @@ async def _deepgram(audio: bytes, mime: str, model: str, api_key: str, language:
         return ''
 
 
+def _fish_speakers(data: dict) -> str:
+    """'Speaker N:' lines from Fish Audio's speaker turns, numbered in the
+    order people first speak."""
+    numbers: dict[str, int] = {}
+    lines: list[str] = []
+    for turn in data.get('speaker_turns') or []:
+        text = ' '.join(str(turn.get('text') or '').split())
+        if not text:
+            continue
+        who = str(turn.get('speaker') or '')
+        number = numbers.setdefault(who, len(numbers) + 1)
+        label = f'Speaker {number}'
+        if lines and lines[-1].startswith(label + ':'):
+            lines[-1] += ' ' + text
+        else:
+            lines.append(f'{label}: {text}')
+    return '\n'.join(lines)
+
+
+FISH_MARKS = re.compile(r'<\|speaker:\d+\|>|\[[a-z _-]{2,30}\]', re.I)
+
+
+async def _fish(audio: bytes, mime: str, model: str, api_key: str, language: str | None,
+                speakers: bool = False) -> str:
+    form = {'ignore_timestamps': 'false' if speakers else 'true', 'diarize': 'true' if speakers else 'false',
+            'tag_audio_events': 'false'}
+    if language:
+        form['language'] = language
+    async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=15)) as client:
+        response = await client.post(
+            FISH_ASR_URL, data=form,
+            files={'audio': (f'recording.{_extension(mime)}', audio, mime or 'audio/wav')},
+            headers={'Authorization': f'Bearer {api_key}', 'model': model},
+        )
+        response.raise_for_status()
+        data = response.json()
+    if speakers:
+        lines = _fish_speakers(data)
+        if lines:
+            return lines
+    # Speaker marks and sound cues aren't words anyone said.
+    return FISH_MARKS.sub(' ', str(data.get('text') or ''))
+
+
 async def transcribe(
     audio: bytes,
     *,
@@ -336,7 +389,7 @@ async def transcribe(
                                 language=language, hints=hints)).split())
 
 
-SPEAKER_PROVIDERS = ('google', 'deepgram')
+SPEAKER_PROVIDERS = ('google', 'deepgram', 'fish')
 """Providers that can tell speakers apart (``transcribe_speakers``)."""
 
 
@@ -368,6 +421,8 @@ async def _run(audio: bytes, *, mime: str, provider: str, model: str, api_key: s
             text = await _openai_style(provider, audio, mime, model, api_key, language, words)
         elif provider == 'google':
             text = await _gemini(audio, info, model, api_key, language, words, speakers)
+        elif provider == 'fish':
+            text = await _fish(audio, mime, model, api_key, language, speakers)
         else:
             text = await _deepgram(audio, mime, model, api_key, language, words, speakers)
     except TranscriptionError:

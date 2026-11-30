@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   browserSpeechAvailable, getSpeechOptions, setSpeechPrefs, speakText, stopSpeaking, useSpeechPrefs, useSpeechState,
-  type SpeechOptions,
+  type SpeechOptions, voiceLabel,
 } from '@/lib/speech';
 import { Toggle } from '@/pages/Notifications';
 import { Group, SettingRow, buttonClass } from './ui';
@@ -72,7 +72,7 @@ export function SpokenRepliesSettings() {
             onChange={(e) => setSpeechPrefs({ voice: e.target.value })}
           >
             <option value="">{tr('ui.settings.spokenReplies.default')}</option>
-            {voices.map((v) => <option key={v} value={v}>{v}</option>)}
+            {voices.map((v) => <option key={v} value={v}>{effective === 'browser' ? v : voiceLabel(ready.find((p) => p.id === effective), v)}</option>)}
           </select>
           <button
             type="button"

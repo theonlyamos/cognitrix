@@ -10,6 +10,7 @@ import {
   EngineChoice, MicChoice, NoVoiceKey, SwitchRow, VoicePicker, pickService, useVoiceServices,
 } from '@/components/meetings/Speaking';
 import { tr } from '@/lib/i18n';
+import { liveServices } from '@/lib/speech';
 import { PLATFORM, type CallSpeaking, type Meeting, type ReplyMode, type ShareLevel, type VoiceEngine } from '@/components/meetings/types';
 
 /** How it answers and, for answers out loud, how it speaks: the same
@@ -46,7 +47,7 @@ export function AnswerFields({ name, reply, onReply, engine, onEngine, speaking,
           {live && (
             <div className="grid gap-3 sm:grid-cols-2">
               <VoicePicker label={engine === 'realtime' ? tr('ui.meetings.callSettings.liveVoice') : tr('ui.meetings.callSettings.voice')}
-                service={pickService(services, (engine === 'realtime' ? defaults?.realtime_provider : defaults?.speech_provider) ?? '')}
+                service={engine === 'realtime' ? pickService(liveServices(services), defaults?.realtime_provider ?? '') : pickService(services, defaults?.speech_provider ?? '')}
                 value={(engine === 'realtime' ? speaking.realtime_voice ?? defaults?.realtime_voice : speaking.speech_voice ?? defaults?.speech_voice) ?? ''}
                 onChange={(v) => set(engine === 'realtime' ? 'realtime_voice' : 'speech_voice', v)} />
             </div>

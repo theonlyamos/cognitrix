@@ -222,3 +222,114 @@ def test_runs_of_talking_are_measured_across_short_breaths():
     rec._loop()
     assert Stream.mid_run > 0  # one quiet frame doesn't end the run
     assert Stream.end_run == 0.0  # four quiet frames do
+
+
+# --- Fish Audio -----------------------------------------------------------------
+
+
+def _fish_http(monkeypatch, module, handler):
+    """Every httpx client ``module`` makes answers with ``handler``."""
+    import httpx
+
+    real = httpx.AsyncClient
+
+    def client(*args, **kwargs):
+        kwargs['transport'] = httpx.MockTransport(handler)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module.httpx, 'AsyncClient', client)
+
+
+async def test_fish_audio_reads_aloud_as_a_stream_of_pcm(monkeypatch):
+    import httpx
+
+    from cognitrix.providers import speech
+
+    seen = {}
+
+    def handler(request):
+        seen['body'] = json.loads(request.content)
+        seen['headers'] = request.headers
+        return httpx.Response(200, content=b'\1\0\2\0\3')  # an odd byte waits for its pair
+
+    _fish_http(monkeypatch, speech, handler)
+    pieces = [p async for p in speech.fish_stream('Friday.', voice='a' * 32, api_key='fk')]
+    assert b''.join(pieces) == b'\1\0\2\0'
+    assert seen['body']['format'] == 'pcm' and seen['body']['sample_rate'] == 24000
+    assert seen['body']['reference_id'] == 'a' * 32 and seen['headers']['authorization'] == 'Bearer fk'
+    assert seen['headers']['model'] == 's2.1-pro'
+    audio, mime = await speech.speak('Friday.', provider='fish', voice='not a voice!', api_key='fk')
+    assert mime == 'audio/wav' and audio.startswith(b'RIFF') and 'reference_id' not in seen['body']
+
+
+async def test_fish_audio_errors_are_said_plainly(monkeypatch):
+    import httpx
+
+    from cognitrix.providers import speech
+
+    _fish_http(monkeypatch, speech, lambda request: httpx.Response(402, json={'message': 'no credit', 'status': 402}))
+    with pytest.raises(speech.SpeechError, match='out of credit'):
+        await speech.speak('Friday.', provider='fish', api_key='fk')
+
+
+async def test_fish_audio_voices_are_listed_by_name_own_ones_first(monkeypatch):
+    import httpx
+
+    from cognitrix.providers import speech
+
+    speech._fish_voices.clear()
+
+    def handler(request):
+        if request.url.params.get('self') == 'true':
+            return httpx.Response(200, json={'items': [
+                {'_id': 'b' * 32, 'title': 'My voice', 'type': 'tts', 'state': 'trained'},
+                {'_id': 'c' * 32, 'title': 'Still training', 'type': 'tts', 'state': 'training'}]})
+        return httpx.Response(200, json={'items': [
+            {'_id': 'b' * 32, 'title': 'My voice', 'type': 'tts', 'state': 'trained'},
+            {'_id': 'd' * 32, 'title': 'Narrator', 'type': 'tts', 'state': 'trained'}]})
+
+    _fish_http(monkeypatch, speech, handler)
+    voices = await speech.fish_voices('fk-key-123456')
+    assert voices == [{'id': 'b' * 32, 'title': 'My voice', 'own': True},
+                      {'id': 'd' * 32, 'title': 'Narrator', 'own': False}]
+    assert speech.voice_allowed('fish', 'e' * 32) and not speech.voice_allowed('fish', 'bad voice')
+
+
+async def test_fish_audio_transcribes_and_tells_speakers_apart(monkeypatch):
+    import httpx
+
+    from cognitrix.providers import transcription
+
+    seen = []
+
+    def handler(request):
+        seen.append((request.headers['model'], request.content))
+        return httpx.Response(200, json={
+            'text': '<|speaker:0|>Hello there. [laughter] <|speaker:1|>Hi.',
+            'speaker_turns': [{'speaker': 'speaker:3', 'text': 'Hello there.'},
+                              {'speaker': 'speaker:3', 'text': 'How are you?'},
+                              {'speaker': 'speaker:1', 'text': 'Hi.'}]})
+
+    _fish_http(monkeypatch, transcription, handler)
+    wav = transcription._wav_bytes(b'\0\0' * 16000, transcription.WavInfo(16000, 1, 16, 44, 32000))
+    text = await transcription.transcribe(wav, mime='audio/wav', provider='fish', model='', api_key='fk')
+    assert text == 'Hello there. Hi.'
+    assert seen[0][0] == 'transcribe-1-pro' and b'name="ignore_timestamps"\r\n\r\ntrue' in seen[0][1]
+    lines = await transcription.transcribe_speakers(wav, mime='audio/wav', provider='fish', model='', api_key='fk')
+    assert lines == 'Speaker 1: Hello there. How are you?\nSpeaker 2: Hi.'
+    assert b'name="diarize"\r\n\r\ntrue' in seen[1][1]
+
+
+async def test_fish_audio_reads_answers_but_never_talks_live(monkeypatch):
+    from cognitrix.api.routes import audio
+    from cognitrix.meetings import voice
+
+    async def load(_user):
+        return None
+
+    monkeypatch.setattr(audio, '_load', load)
+    monkeypatch.setattr(audio, '_speech_key', lambda row, p: 'fk' if p == 'fish' else '')
+    settings = SimpleNamespace(speech_provider='fish', speech_voice='f' * 32, realtime_provider='fish',
+                               realtime_voice='', realtime_model='')
+    reader, talker = await voice.voices_for('u1', settings)
+    assert (reader.provider, reader.voice) == ('fish', 'f' * 32) and not talker

@@ -13,7 +13,7 @@ import sys
 import wave
 
 SAMPLE_RATE = 16_000
-PREFERRED = ('deepgram', 'openai', 'groq', 'google')
+PREFERRED = ('deepgram', 'openai', 'groq', 'google', 'fish')
 
 
 class VoiceUnavailable(Exception):
