@@ -42,6 +42,8 @@ class MCPServerConfig:
 
     # Server status
     enabled: bool = True
+    # 'allow', 'ask' or 'off' for every agent; 'auto' follows each agent's own setting.
+    access: str = 'auto'
 
     # Set for servers saved in the database (see cognitrix/mcp/registry.py).
     # Servers from mcp.json have no id and are shared.

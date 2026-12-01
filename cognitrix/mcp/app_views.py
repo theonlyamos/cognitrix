@@ -444,10 +444,11 @@ async def _level(view: AppView, config: Any, name: str) -> str:
     try:
         from cognitrix.mcp.tools import wrapper_name
         from cognitrix.models import Agent
-        from cognitrix.safety.permissions import tool_level
+        from cognitrix.safety.permissions import tool_level, with_connection_level
 
         agent = await Agent.get(view.agent_id)
-        return tool_level(agent, wrapper_name(config.name, name)) if agent is not None else 'auto'
+        level = tool_level(agent, wrapper_name(config.name, name)) if agent is not None else 'auto'
+        return with_connection_level(level, getattr(config, 'access', 'auto'))
     except Exception:
         logger.exception('Could not read tool levels for %s', name)
         return 'auto'

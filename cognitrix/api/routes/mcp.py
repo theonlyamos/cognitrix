@@ -115,6 +115,7 @@ def _project(config: MCPServerConfig, *, can_edit: bool, connected: bool) -> dic
         'tool_timeout': config.tool_timeout,
         'restart': config.restart,
         'enabled': config.enabled,
+        'access': config.access,
         'shared': not config.owner_id,
         'source': 'database' if config.id else 'config_file',
         'can_edit': can_edit,
@@ -428,6 +429,31 @@ async def add_server(body: ServerBody, ctx: AuthContext = Depends(jwt_only)):
     await row.save()
     config = registry.config_from_row(row)
     return _project(config, can_edit=True, connected=False)
+
+
+class AccessBody(BaseModel):
+    access: str = 'auto'
+
+
+@mcp_api.get('/access')
+async def connection_access(ctx: AuthContext = Depends(jwt_only)):
+    """Allow / Ask / Off for each whole connection this person can see."""
+    return {'access': {c.id: c.access for c in await registry.visible_servers(owner_key(ctx.user)) if c.id}}
+
+
+@mcp_api.put('/{server_id}/access')
+async def set_connection_access(server_id: str, body: AccessBody, ctx: AuthContext = Depends(jwt_only)):
+    """What every agent may do with this connection. The connection itself is left as it is."""
+    from cognitrix.safety.permissions import CONNECTION_LEVELS
+
+    config = await _find(server_id, ctx)
+    if not await _can_edit(config, ctx, await is_admin(ctx.user)):
+        raise HTTPException(status_code=403, detail="You can't change this connection")
+    access = body.access.strip().lower()
+    if access not in CONNECTION_LEVELS:
+        raise HTTPException(status_code=400, detail="Use 'auto', 'allow', 'ask' or 'off'")
+    await MCPServer.update_one({'id': config.id}, {'access': '' if access == 'auto' else access})
+    return {'id': config.id, 'access': access}
 
 
 @mcp_api.patch('/{server_id}')

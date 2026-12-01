@@ -381,7 +381,7 @@ _USER_MIGRATION_COLUMNS = (
 _MCP_SERVER_MIGRATION_COLUMNS = (
     ('auth_type', 'TEXT'), ('catalog_id', 'TEXT'), ('oauth', 'TEXT'),
     ('status', 'TEXT'), ('account', 'TEXT'), ('options', 'TEXT'),
-    ('cwd', 'TEXT'), ('tool_timeout', 'INTEGER'), ('restart', 'BOOLEAN'),
+    ('cwd', 'TEXT'), ('tool_timeout', 'INTEGER'), ('restart', 'BOOLEAN'), ('access', 'TEXT'),
 )
 
 _NOTIFICATION_MIGRATION_COLUMNS = (
