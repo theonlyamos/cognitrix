@@ -899,6 +899,8 @@ async def delete(row: Memory, *, by: str = 'agent', dream_id: str = '', note: st
         await _record(row.user_id, str(row.id), 'delete', row, None, by=by, dream_id=dream_id, note=note)
         if by != 'dream':
             await _profile_outdated(row.user_id)
+            if row.scope == 'global':
+                await _cards_outdated(row.user_id)
 
 
 async def _profile_outdated(user_id: str) -> None:
@@ -910,6 +912,20 @@ async def _profile_outdated(user_id: str) -> None:
         await MemoryProfile.delete_many({'id': row.id})
 
 
+async def _cards_outdated(user_id: str) -> None:
+    """A global memory was forgotten: the people and project cards drawn from
+    memories may still say it, so drop the ones the person did not lock. The
+    next tidy writes them again from what is left."""
+    from cognitrix.memory.cards import MemoryCard
+
+    try:
+        for card in await MemoryCard.find({'user_id': str(user_id)}):
+            if not card.locked:
+                await MemoryCard.delete_many({'id': card.id})
+    except Exception:
+        logger.debug('Could not drop the memory cards', exc_info=True)
+
+
 async def delete_all(user_id: str) -> int:
     rows = await Memory.find({'user_id': str(user_id)})
     count = len(rows)
@@ -918,6 +934,9 @@ async def delete_all(user_id: str) -> int:
     # Deleting everything also forgets the history and the summary built from it.
     await MemoryChange.delete_many({'user_id': str(user_id)})
     await MemoryProfile.delete_many({'user_id': str(user_id)})
+    from cognitrix.memory.cards import MemoryCard
+
+    await MemoryCard.delete_many({'user_id': str(user_id)})
     return count
 
 

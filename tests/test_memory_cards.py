@@ -74,3 +74,14 @@ async def test_a_shared_memory_reaches_everyone_but_stays_its_owners(tmp_path):
         await saved.set_shared(own, True)
     await saved.set_shared(row, False)
     assert await saved.visible_memories('u2', AGENT) == []
+
+
+async def test_forgetting_a_memory_drops_the_cards_drawn_from_it(tmp_path):
+    await _db(tmp_path)
+    await cards.save_card('u1', kind='person', name='Ama', summary='Likes tea.', locked=False)
+    await cards.save_card('u1', kind='person', name='Kofi', summary='Runs the shop.')
+    row, _ = await saved.add('u1', 'Ama likes tea', source='user')
+    await saved.delete(row, by='user')
+    assert [c.name for c in await cards.cards_for('u1')] == ['Kofi'], 'only the card the person locked stays'
+    await saved.delete_all('u1')
+    assert await cards.cards_for('u1') == []

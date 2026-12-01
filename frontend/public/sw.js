@@ -118,7 +118,7 @@ async function keepShare(request) {
   } catch (err) {
     // Nothing kept: the chat page just opens empty.
   }
-  return Response.redirect('/home?new=1&shared=1', 303);
+  return Response.redirect(new URL('/home?new=1&shared=1', self.location.origin).href, 303);
 }
 
 self.addEventListener('fetch', (event) => {

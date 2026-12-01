@@ -623,7 +623,72 @@ async def branch_session(
     except OwnershipConflict as error:
         await Session.delete_many({'id': str(branch.id)})
         _raise_ownership_error(error)
+    try:
+        if await _copy_branch_images(branch, session_id, user_id, agent_id):
+            await _settle_mutation(branch.save())
+    except Exception:
+        logger.warning('Could not copy the images into the branched chat', exc_info=True)
     return {**_session_summary(branch), 'agent_id': agent_id, 'branched_from': session_id}
+
+
+def _image_refs(node: Any, found: list[dict[str, Any]]) -> None:
+    if isinstance(node, dict):
+        if isinstance(node.get('id'), str) and str(node.get('mime_type') or '').startswith('image/'):
+            found.append(node)
+        for value in node.values():
+            _image_refs(value, found)
+    elif isinstance(node, list):
+        for value in node:
+            _image_refs(value, found)
+
+
+def _swap_ids(node: Any, ids: dict[str, str]) -> Any:
+    if isinstance(node, str):
+        for old, new in ids.items():
+            if old in node:
+                node = node.replace(old, new)
+        return node
+    if isinstance(node, dict):
+        return {key: _swap_ids(value, ids) for key, value in node.items()}
+    if isinstance(node, list):
+        return [_swap_ids(value, ids) for value in node]
+    return node
+
+
+async def _copy_branch_images(branch: Session, source_id: str, user_id: str, agent_id: str) -> bool:
+    """Give a branched chat its own copies of the images in its history.
+
+    Images belong to one chat: the branch could not edit the first chat's
+    images, and deleting the first chat would take them away. An image that
+    can't be copied keeps its old reference. True when the history changed."""
+    from cognitrix.media.service import media_assets
+    from cognitrix.media.types import MediaOwnership
+
+    refs: list[dict[str, Any]] = []
+    _image_refs(branch.chat, refs)
+    if not refs:
+        return False
+    theirs = MediaOwnership(session_id=str(source_id), user_id=user_id, agent_id=agent_id)
+    mine = MediaOwnership(session_id=str(branch.id), user_id=user_id, agent_id=agent_id)
+    ids: dict[str, str] = {}
+    for item in refs:
+        old = item['id']
+        if old in ids:
+            continue
+        try:
+            image = await media_assets.resolve_image(old, theirs)
+            copy = await media_assets._store_image(
+                image.data, origin=str(item.get('origin') or 'generated'), ownership=mine,
+                filename=item.get('filename'), metadata={'filename': item.get('filename')},
+            )
+        except Exception:
+            logger.warning('Image %s was not copied into the branch', old, exc_info=True)
+            continue
+        ids[old] = str(copy.id)
+    if not ids:
+        return False
+    branch.chat = _swap_ids(branch.chat, ids)
+    return True
 
 
 class SessionPlaybook(BaseModel):

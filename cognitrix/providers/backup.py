@@ -17,7 +17,6 @@ Inbox alert.
 from __future__ import annotations
 
 import contextvars
-import hashlib
 import logging
 import re
 import time
@@ -76,8 +75,8 @@ def enabled() -> bool:
 
 
 def _slot(llm: Any) -> str:
-    key = hashlib.sha256(str(getattr(llm, 'api_key', '') or '').encode()).hexdigest()[:12]
-    return f'{(llm.provider or "").lower()}|{getattr(llm, "base_url", "") or ""}|{key}'
+    # Only ever a key of the in-memory table below: never logged, saved or shown.
+    return f'{(llm.provider or "").lower()}|{getattr(llm, "base_url", "") or ""}|{getattr(llm, "api_key", "") or ""}'
 
 
 def known_down(llm: Any) -> str:

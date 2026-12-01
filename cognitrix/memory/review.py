@@ -799,12 +799,15 @@ async def run_review(user_id: str, trigger: str = 'manual', *, run: ReviewRun | 
                     n = await _save_lessons(user_id, run_id, item, plan['lessons'])
                     counts['lessons'] += n
                     learned += n
-                if plan['skill'] and plan['completed']:
+                # An imported chat is old work from another app: what it teaches waits
+                # for the person (facts are saved as suggestions), so it never
+                # writes or rewrites a skill or a knowledge note by itself.
+                if plan['skill'] and plan['completed'] and not item.imported:
                     made = await _save_skill(user_id, run_id, item, plan['skill'], related)
                     if made:
                         counts['skills_new' if made == 'created' else 'skills_improved'] += 1
                         learned += 1
-                if plan['knowledge']:
+                if plan['knowledge'] and not item.imported:
                     agents = [item.agent_id] + ([agent_id] if agent_id else [])
                     if await _save_note(user_id, run_id, item, plan['knowledge'], agents):
                         counts['notes'] += 1

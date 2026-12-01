@@ -214,3 +214,37 @@ async def test_branch_copies_the_chat_up_to_the_end_of_an_answer(tmp_path):
         with pytest.raises(HTTPException) as exc_info:
             await routes.branch_session(sid, body, _ctx(who))
         assert exc_info.value.status_code == status
+
+
+async def test_branch_gets_its_own_copies_of_the_images(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from cognitrix.api.routes import sessions as routes
+    from cognitrix.media.service import media_assets
+    from cognitrix.sessions.base import Session
+
+    await _initialize_routes_db(tmp_path)
+    ref = {'id': 'img-old', 'mime_type': 'image/png', 'filename': 'cat.png', 'origin': 'uploaded'}
+    chat = _chat(('Draw a cat', 'Here it is'))
+    chat.insert(1, {'role': 'User', 'type': 'image', 'content': '[Current image artifact: img-old]', 'artifact': dict(ref)})
+    chat[-1]['artifacts'] = [dict(ref), {'id': 'page-1', 'mime_type': 'text/html'}]
+    session = await _owned_session('user-1', 'agent-1', chat=chat)
+    sid = str(session.id)
+    seen = []
+
+    async def resolve_image(artifact_id, ownership, variant='original'):
+        assert ownership.session_id == sid
+        return SimpleNamespace(data=b'png')
+
+    async def store(data, *, origin, ownership, filename, metadata):
+        seen.append((origin, ownership.session_id, filename))
+        return SimpleNamespace(id='img-new')
+
+    monkeypatch.setattr(media_assets, 'resolve_image', resolve_image)
+    monkeypatch.setattr(media_assets, '_store_image', store)
+    made = await routes.branch_session(sid, routes.SessionBranch(turn=0), _ctx('user-1'))
+    branch = await Session.get(made['id'])
+    assert seen == [('uploaded', made['id'], 'cat.png')], 'each image is copied once'
+    assert branch.chat[1]['artifact']['id'] == 'img-new' and 'img-new' in branch.chat[1]['content']
+    assert [a['id'] for a in branch.chat[-1]['artifacts']] == ['img-new', 'page-1']
+    assert (await Session.get(sid)).chat[1]['artifact']['id'] == 'img-old'
