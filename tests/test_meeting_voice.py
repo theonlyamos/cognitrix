@@ -222,3 +222,204 @@ def test_runs_of_talking_are_measured_across_short_breaths():
     rec._loop()
     assert Stream.mid_run > 0  # one quiet frame doesn't end the run
     assert Stream.end_run == 0.0  # four quiet frames do
+
+
+# --- Fish Audio -----------------------------------------------------------------
+
+
+def _fish_http(monkeypatch, module, handler):
+    """Every httpx client ``module`` makes answers with ``handler``."""
+    import httpx
+
+    real = httpx.AsyncClient
+
+    def client(*args, **kwargs):
+        kwargs['transport'] = httpx.MockTransport(handler)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module.httpx, 'AsyncClient', client)
+
+
+async def test_fish_audio_reads_aloud_as_a_stream_of_pcm(monkeypatch):
+    import httpx
+
+    from cognitrix.providers import speech
+
+    seen = {}
+
+    def handler(request):
+        seen['body'] = json.loads(request.content)
+        seen['headers'] = request.headers
+        return httpx.Response(200, content=b'\1\0\2\0\3')  # an odd byte waits for its pair
+
+    _fish_http(monkeypatch, speech, handler)
+    pieces = [p async for p in speech.fish_stream('Friday.', voice='a' * 32, api_key='fk')]
+    assert b''.join(pieces) == b'\1\0\2\0'
+    assert seen['body']['format'] == 'pcm' and seen['body']['sample_rate'] == 24000
+    assert seen['body']['reference_id'] == 'a' * 32 and seen['headers']['authorization'] == 'Bearer fk'
+    assert seen['headers']['model'] == 's2.1-pro'
+    audio, mime = await speech.speak('Friday.', provider='fish', voice='not a voice!', api_key='fk')
+    assert mime == 'audio/wav' and audio.startswith(b'RIFF') and 'reference_id' not in seen['body']
+
+
+async def test_fish_audio_errors_are_said_plainly(monkeypatch):
+    import httpx
+
+    from cognitrix.providers import speech
+
+    _fish_http(monkeypatch, speech, lambda request: httpx.Response(402, json={'message': 'no credit', 'status': 402}))
+    with pytest.raises(speech.SpeechError, match='out of credit'):
+        await speech.speak('Friday.', provider='fish', api_key='fk')
+
+
+async def test_fish_audio_voices_are_listed_by_name_own_ones_first(monkeypatch):
+    import httpx
+
+    from cognitrix.providers import speech
+
+    speech._fish_voices.clear()
+
+    def handler(request):
+        if request.url.params.get('self') == 'true':
+            return httpx.Response(200, json={'items': [
+                {'_id': 'b' * 32, 'title': 'My voice', 'type': 'tts', 'state': 'trained'},
+                {'_id': 'c' * 32, 'title': 'Still training', 'type': 'tts', 'state': 'training'}]})
+        return httpx.Response(200, json={'items': [
+            {'_id': 'b' * 32, 'title': 'My voice', 'type': 'tts', 'state': 'trained'},
+            {'_id': 'd' * 32, 'title': 'Narrator', 'type': 'tts', 'state': 'trained'}]})
+
+    _fish_http(monkeypatch, speech, handler)
+    voices = await speech.fish_voices('fk-key-123456')
+    assert voices == [{'id': 'b' * 32, 'title': 'My voice', 'own': True},
+                      {'id': 'd' * 32, 'title': 'Narrator', 'own': False}]
+    assert speech.voice_allowed('fish', 'e' * 32) and not speech.voice_allowed('fish', 'bad voice')
+
+
+async def test_fish_audio_transcribes_and_tells_speakers_apart(monkeypatch):
+    import httpx
+
+    from cognitrix.providers import transcription
+
+    seen = []
+
+    def handler(request):
+        seen.append((request.headers['model'], request.content))
+        return httpx.Response(200, json={
+            'text': '<|speaker:0|>Hello there. [laughter] <|speaker:1|>Hi.',
+            'speaker_turns': [{'speaker': 'speaker:3', 'text': 'Hello there.'},
+                              {'speaker': 'speaker:3', 'text': 'How are you?'},
+                              {'speaker': 'speaker:1', 'text': 'Hi.'}]})
+
+    _fish_http(monkeypatch, transcription, handler)
+    wav = transcription._wav_bytes(b'\0\0' * 16000, transcription.WavInfo(16000, 1, 16, 44, 32000))
+    text = await transcription.transcribe(wav, mime='audio/wav', provider='fish', model='', api_key='fk')
+    assert text == 'Hello there. Hi.'
+    assert seen[0][0] == 'transcribe-1-pro' and b'name="ignore_timestamps"\r\n\r\ntrue' in seen[0][1]
+    lines = await transcription.transcribe_speakers(wav, mime='audio/wav', provider='fish', model='', api_key='fk')
+    assert lines == 'Speaker 1: Hello there. How are you?\nSpeaker 2: Hi.'
+    assert b'name="diarize"\r\n\r\ntrue' in seen[1][1]
+
+
+async def test_fish_audio_reads_answers_but_never_talks_live(monkeypatch):
+    from cognitrix.api.routes import audio
+    from cognitrix.meetings import voice
+
+    async def load(_user):
+        return None
+
+    monkeypatch.setattr(audio, '_load', load)
+    monkeypatch.setattr(audio, '_speech_key', lambda row, p: 'fk' if p == 'fish' else '')
+    settings = SimpleNamespace(speech_provider='fish', speech_voice='f' * 32, realtime_provider='fish',
+                               realtime_voice='', realtime_model='')
+    reader, talker = await voice.voices_for('u1', settings)
+    assert (reader.provider, reader.voice) == ('fish', 'f' * 32) and not talker
+
+
+def test_speech_made_piece_by_piece_keeps_the_pieces_that_played():
+    from cognitrix.meetings.voice import heard_pieces
+
+    pieces = [(0, ' One two.'), (1000, ' Three four five six.')]
+    assert heard_pieces(pieces, 3000, 1000, True) == 'One two.'
+    assert heard_pieces(pieces, 3000, 2000, True) == 'One two. Three four…'
+    assert heard_pieces(pieces, 3000, 3000, True) == 'One two. Three four five six.'
+    # The second piece was still being made: its length is guessed from the first one's pace.
+    assert heard_pieces(pieces, 1200, 1150, False).startswith('One two.')
+    assert heard_pieces(pieces, 1200, 500, False) == 'One…'
+
+
+async def test_a_fish_audio_voice_is_made_from_a_recording_kept_private(monkeypatch):
+    import httpx
+
+    from cognitrix.providers import speech
+
+    seen = {}
+
+    def handler(request):
+        seen['method'], seen['url'] = request.method, str(request.url)
+        seen['body'] = request.content
+        if request.method == 'DELETE':
+            return httpx.Response(200)
+        return httpx.Response(201, json={'_id': 'e' * 32, 'title': 'Ama', 'state': 'trained'})
+
+    _fish_http(monkeypatch, speech, handler)
+    speech._fish_voices['y-123456789012'[-12:]] = (time.monotonic(), [])
+    wav = speech.pcm_to_wav(b'\0\0' * 16000 * 12, 16000)
+    made = await speech.fish_clone(wav, mime='audio/wav', title='  Ama ', api_key='key-123456789012')
+    assert made == {'id': 'e' * 32, 'title': 'Ama', 'state': 'trained'}
+    assert seen['url'].endswith('/model')
+    for field in (b'name="visibility"\r\n\r\nprivate', b'name="train_mode"\r\n\r\nfast', b'name="type"\r\n\r\ntts',
+                  b'name="voices"; filename="voice.wav"'):
+        assert field in seen['body']
+    assert '123456789012' not in speech._fish_voices  # the list is fetched again
+    with pytest.raises(speech.SpeechError, match='too short'):
+        await speech.fish_clone(wav[:2000], mime='audio/wav', title='x', api_key='k')
+    with pytest.raises(speech.SpeechError, match='WAV, MP3'):
+        await speech.fish_clone(wav, mime='video/mp4', title='x', api_key='k')
+    await speech.fish_forget('e' * 32, api_key='k')
+    assert seen['method'] == 'DELETE' and seen['url'].endswith('/model/' + 'e' * 32)
+
+
+async def test_cloning_a_voice_needs_consent_and_deleting_needs_it_to_be_yours(monkeypatch):
+    from fastapi import HTTPException
+
+    from cognitrix.api.routes import audio
+
+    async def load(_user):
+        return None
+
+    async def voices(_key):
+        return [{'id': 'a' * 32, 'title': 'Mine', 'own': True}, {'id': 'b' * 32, 'title': 'Public', 'own': False}]
+
+    made = []
+
+    async def clone(body, **kwargs):
+        made.append(kwargs)
+        return {'id': 'c' * 32, 'title': kwargs['title'], 'state': 'trained'}
+
+    gone = []
+
+    async def forget(voice_id, **kwargs):
+        gone.append(voice_id)
+
+    monkeypatch.setattr(audio, '_load', load)
+    monkeypatch.setattr(audio, '_speech_key', lambda row, p: 'fk' if p == 'fish' else '')
+    monkeypatch.setattr(audio, 'fish_voices', voices)
+    monkeypatch.setattr(audio, 'fish_clone', clone)
+    monkeypatch.setattr(audio, 'fish_forget', forget)
+    monkeypatch.setattr(audio, '_user_key', lambda ctx: 'u1')
+
+    class Body:
+        headers = {'content-type': 'audio/wav', 'content-length': '10'}
+
+        async def stream(self):
+            yield b'RIFF....'
+
+    with pytest.raises(HTTPException) as no_consent:
+        await audio.clone_voice(Body(), title='Ama', consent=False, ctx=None)
+    assert no_consent.value.status_code == 400 and not made
+    out = await audio.clone_voice(Body(), title='Ama', consent=True, ctx=None)
+    assert out['id'] == 'c' * 32 and made[0]['mime'] == 'audio/wav' and made[0]['api_key'] == 'fk'
+    with pytest.raises(HTTPException) as not_yours:
+        await audio.delete_voice('b' * 32, ctx=None)
+    assert not_yours.value.status_code == 404
+    assert await audio.delete_voice('a' * 32, ctx=None) == {'status': 'deleted'} and gone == ['a' * 32]

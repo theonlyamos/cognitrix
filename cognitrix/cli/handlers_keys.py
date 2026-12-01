@@ -33,6 +33,7 @@ ENV_NAMES: dict[str, tuple[str, ...]] = {
     'aimlapi': ('AIMLAPI_API_KEY',),
     'minds': ('MINDS_API_KEY',),
     'deepgram': ('DEEPGRAM_API_KEY',),
+    'fish': ('FISH_API_KEY', 'FISH_AUDIO_API_KEY'),
 }
 
 

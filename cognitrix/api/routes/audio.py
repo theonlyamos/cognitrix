@@ -24,7 +24,16 @@ from cognitrix.common.secret_box import seal, unseal_or_empty
 from cognitrix.common.security import AuthContext, get_auth_context, jwt_only
 from cognitrix.models.voice_settings import VoiceSettings
 
-from ...providers.speech import MAX_SPEECH_CHARS, SPEECH_PROVIDERS, SpeechError, speak
+from ...providers.speech import (
+    CLONE_MAX_BYTES,
+    MAX_SPEECH_CHARS,
+    SPEECH_PROVIDERS,
+    SpeechError,
+    fish_clone,
+    fish_forget,
+    fish_voices,
+    speak,
+)
 from ...providers.transcription import (
     MAX_AUDIO_BYTES,
     MAX_AUDIO_SECONDS,
@@ -230,13 +239,19 @@ async def speech_options(ctx: AuthContext = Depends(get_auth_context)) -> dict[s
     """Which services can read replies aloud for this person. The app can
     always fall back to the voices built into the browser."""
     row = await _load(_user_key(ctx))
-    return {
-        'max_chars': MAX_SPEECH_CHARS,
-        'providers': [
-            {'id': p.id, 'label': p.label, 'voices': list(p.voices), 'ready': bool(_speech_key(row, p.id))}
-            for p in SPEECH_PROVIDERS.values()
-        ],
-    }
+    providers = []
+    for p in SPEECH_PROVIDERS.values():
+        key = _speech_key(row, p.id)
+        option: dict[str, Any] = {'id': p.id, 'label': p.label, 'voices': list(p.voices), 'ready': bool(key)}
+        if p.id == 'fish':
+            # Fish voices are ids: the person's own first, then popular public ones, with their names.
+            found = await fish_voices(key) if key else []
+            option['voices'] = [v['id'] for v in found]
+            option['voice_labels'] = {v['id']: v['title'] + ('' if v['own'] else ' (public)') for v in found}
+            option['custom_voices'] = True
+            option['own_voices'] = [v['id'] for v in found if v['own']]
+        providers.append(option)
+    return {'max_chars': MAX_SPEECH_CHARS, 'providers': providers}
 
 
 @audio_api.post('/speech')
@@ -247,7 +262,7 @@ async def create_speech(body: SpeechRequest, ctx: AuthContext = Depends(get_auth
     if not provider:
         provider = next((p for p in SPEECH_PROVIDERS if _speech_key(row, p)), '')
     if provider not in SPEECH_PROVIDERS:
-        raise HTTPException(status_code=400, detail='No speech service is set up. Add an OpenAI or Gemini key under Settings, Voice.')
+        raise HTTPException(status_code=400, detail='No speech service is set up. Add an OpenAI, Gemini or Fish Audio key under Settings, Voice.')
     now = time.monotonic()
     recent = _recent_speech[user_key]
     while recent and now - recent[0] > 60:
@@ -260,3 +275,58 @@ async def create_speech(body: SpeechRequest, ctx: AuthContext = Depends(get_auth
     except SpeechError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     return Response(content=audio, media_type=mime, headers={'Cache-Control': 'no-store'})
+
+
+# ------------------------------------------------------------- your own voice
+
+CLONE_RATE_LIMIT_PER_HOUR = 10
+_recent_clones: dict[str, deque[float]] = defaultdict(deque)
+
+
+@audio_api.post('/fish/voices')
+async def clone_voice(
+    request: Request,
+    title: str = '',
+    consent: bool = False,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Make a private Fish Audio voice from the request body: a recording of
+    the person's own voice (or one they have permission to use)."""
+    if not consent:
+        raise HTTPException(status_code=400, detail='Confirm the voice is yours, or that you have permission to use it.')
+    user_key = _user_key(ctx)
+    api_key = _speech_key(await _load(user_key), 'fish')
+    if not api_key:
+        raise HTTPException(status_code=400, detail='Add a Fish Audio key under Settings, Voice input first.')
+    declared = request.headers.get('content-length')
+    if declared and declared.isdigit() and int(declared) > CLONE_MAX_BYTES:
+        raise HTTPException(status_code=413, detail='The recording is too large (25 MB at most).')
+    now = time.monotonic()
+    recent = _recent_clones[user_key]
+    while recent and now - recent[0] > 3600:
+        recent.popleft()
+    if len(recent) >= CLONE_RATE_LIMIT_PER_HOUR:
+        raise HTTPException(status_code=429, detail='Too many new voices this hour. Try again later.')
+    audio = await _read_body(request)
+    mime = (request.headers.get('content-type') or 'audio/wav').split(';')[0].strip().lower()
+    recent.append(now)
+    try:
+        return await fish_clone(audio, mime=mime, title=title, api_key=api_key)
+    except SpeechError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+@audio_api.delete('/fish/voices/{voice_id}')
+async def delete_voice(voice_id: str, ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+    """Delete one of the person's own Fish Audio voices."""
+    api_key = _speech_key(await _load(_user_key(ctx)), 'fish')
+    if not api_key:
+        raise HTTPException(status_code=400, detail='Add a Fish Audio key under Settings, Voice input first.')
+    own = {v['id'] for v in await fish_voices(api_key) if v['own']}
+    if voice_id not in own:
+        raise HTTPException(status_code=404, detail='That is not one of your Fish Audio voices.')
+    try:
+        await fish_forget(voice_id, api_key=api_key)
+    except SpeechError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return {'status': 'deleted'}

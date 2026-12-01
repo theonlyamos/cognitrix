@@ -50,6 +50,9 @@ OPENAI_REALTIME_MODEL_ENV = 'COGNITRIX_OPENAI_REALTIME_MODEL'
 OPENAI_REALTIME_DEFAULT = 'gpt-realtime-2.1-mini'
 GEMINI_LIVE_MODEL_ENV = 'COGNITRIX_GEMINI_LIVE_MODEL'
 GEMINI_LIVE_DEFAULT = 'gemini-2.5-flash-native-audio-preview-09-2025'
+LIVE_PROVIDERS = ('openai', 'google')
+"""Services with a live speech-to-speech model. Fish Audio has none: it reads
+answers aloud, streaming them as they are made."""
 GEMINI_LIVE_URL = ('wss://generativelanguage.googleapis.com/ws/'
                    'google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent')
 REALTIME_LABELS = {'openai': 'OpenAI Realtime', 'google': 'Gemini Live'}
@@ -180,19 +183,21 @@ async def voices_for(user_id: str, settings: Any) -> tuple[Voice, Voice]:
     service picked in the settings if it has a key, else the first that does."""
     from cognitrix.api.routes.audio import _load, _speech_key
     from cognitrix.app_settings import get as app_setting
-    from cognitrix.providers.speech import SPEECH_PROVIDERS
+    from cognitrix.providers.speech import SPEECH_PROVIDERS, voice_allowed
 
     row = await _load(user_id)
     keys = {p: _speech_key(row, p) for p in SPEECH_PROVIDERS}
 
-    def pick(wanted: str) -> str:
-        if wanted in keys and keys[wanted]:
+    def pick(wanted: str, among) -> str:
+        if wanted in among and keys.get(wanted):
             return wanted
-        return next((p for p in SPEECH_PROVIDERS if keys[p]), '')
+        return next((p for p in among if keys.get(p)), '')
 
-    speech = pick(str(getattr(settings, 'speech_provider', '') or ''))
-    live = pick(str(getattr(settings, 'realtime_provider', '') or ''))
+    speech = pick(str(getattr(settings, 'speech_provider', '') or ''), tuple(SPEECH_PROVIDERS))
+    live = pick(str(getattr(settings, 'realtime_provider', '') or ''), LIVE_PROVIDERS)
     reader = Voice(speech, keys.get(speech, ''), str(getattr(settings, 'speech_voice', '') or ''))
+    if speech and not voice_allowed(speech, reader.voice):
+        reader.voice = ''  # the service's own first voice
     if live == 'openai':
         default = app_setting(OPENAI_REALTIME_MODEL_ENV, '').strip() or OPENAI_REALTIME_DEFAULT
     elif live == 'google':
@@ -378,6 +383,23 @@ async def realtime_answer(talker: Voice, *, instructions: str, text: str, audio1
     raise RealtimeError('No live voice service has a key. Add an OpenAI or Gemini key under Settings, Voice.')
 
 
+async def fish_source(reader: Voice, text: str) -> AsyncIterator[tuple[str, Any]]:
+    """Fish Audio reading ``text``, in the shape ``Mouth.answer_live`` plays:
+    a piece's words, then its 24 kHz PCM as it arrives, piece by piece, so
+    the words given never run far ahead of the sound made (a cut-off keeps
+    only what was heard). Fish makes speech faster than it plays, so the
+    next piece is ready before the last one has played out."""
+    from cognitrix.providers.speech import SpeechError, fish_stream
+
+    for piece in sentences(text) or [text]:
+        yield 'text', ' ' + piece
+        try:
+            async for chunk in fish_stream(piece, voice=reader.voice, api_key=reader.api_key):
+                yield 'audio', chunk
+        except SpeechError as exc:
+            raise RealtimeError(str(exc)) from exc
+
+
 def _status_message(label: str, status: int | None) -> str:
     if status in (401, 403):
         return f'{label} rejected the API key.'
@@ -388,6 +410,33 @@ def _status_message(label: str, status: int | None) -> str:
     if status == 429:
         return f'{label} is rate limiting requests.'
     return f'{label} live voice failed ({status}).'
+
+
+def heard_pieces(pieces: list[tuple[int, str]], got: int, heard: float, made_all: bool) -> str:
+    """What played of speech made piece by piece: ``pieces`` are (bytes of
+    sound made before the piece's own, its words). Whole pieces that played,
+    then the share of the one it was cut off in. A piece whose sound was
+    still being made is measured by the pace of the ones before it."""
+    kept: list[str] = []
+    for i, (start, text) in enumerate(pieces):
+        if heard <= start:
+            break
+        if i + 1 < len(pieces):
+            end = pieces[i + 1][0]
+        elif made_all:
+            end = got
+        else:
+            before = sum(len(t) for _, t in pieces[:i])
+            per_char = start / before if before and start else 48000 / 15  # about 15 characters a second
+            end = max(got, start + int(len(text) * per_char))
+        if heard >= end:
+            kept.append(text.strip())
+            continue
+        part = heard_part(text.strip(), (heard - start) / max(end - start, 1))
+        if part:
+            kept.append(part)
+        break
+    return ' '.join(k for k in kept if k)
 
 
 def heard_part(text: str, share: float) -> str:
@@ -470,12 +519,18 @@ class Mouth:
             await self.set_mic(False)
 
     async def say(self, text: str) -> Spoken:
-        """Read ``text`` aloud, one sentence at a time."""
+        """Read ``text`` aloud, one sentence at a time (Fish Audio: all of
+        it in one stream, playing as it is made)."""
         from cognitrix.providers.speech import SpeechError, speak
 
         parts = sentences(text)
         if not parts or not self.reader:
             return Spoken(error='no voice' if parts else '')
+        if self.reader.provider == 'fish' and self.streams:
+            out = await self.answer_live(instructions='', text='', source=fish_source(self.reader, ' '.join(parts)))
+            if out.how or out.muted or out.interrupted:
+                return out
+            # Nothing played: read it the usual way, a piece at a time.
 
         async def make(part: str) -> tuple[bytes, str]:
             audio, mime = await speak(part, provider=self.reader.provider, voice=self.reader.voice,
@@ -518,10 +573,11 @@ class Mouth:
         return out
 
     async def answer_live(self, *, instructions: str, text: str, audio16: bytes = b'',
-                          tools: list[dict] | None = None) -> Spoken:
-        """A live voice model answers; its speech plays as it arrives."""
+                          tools: list[dict] | None = None, source: AsyncIterator | None = None) -> Spoken:
+        """A live voice model answers; its speech plays as it arrives.
+        ``source`` instead: speech made some other way, played the same way."""
         out = Spoken()
-        if not self.talker:
+        if source is None and not self.talker:
             out.error = 'no live voice key'
             return out
         play_id = uuid.uuid4().hex[:12]
@@ -531,6 +587,8 @@ class Mouth:
         whole = bytearray()  # for computers that can't stream: played in one go at the end
         sent = 0
         got = 0  # bytes of speech the model made, all of which the transcript covers
+        pieces: list[tuple[int, str]] = []  # (bytes made before its sound, words), for ``source``
+        made_all = False
         heard_s: float | None = None  # how much of it played before it was cut off
         started = False
 
@@ -549,7 +607,8 @@ class Mouth:
                 sent += len(chunk)
             return reply
 
-        answer = realtime_answer(self.talker, instructions=instructions, text=text, audio16=audio16, tools=tools)
+        answer = source if source is not None else realtime_answer(
+            self.talker, instructions=instructions, text=text, audio16=audio16, tools=tools)
         try:
             async with contextlib.aclosing(answer):
                 async for kind, data in answer:
@@ -560,6 +619,7 @@ class Mouth:
                         continue  # it already spoke: what it said stands
                     if kind == 'text':
                         words.append(data)
+                        pieces.append((got, data))
                         continue
                     if not data:
                         continue
@@ -586,6 +646,8 @@ class Mouth:
                         if reply.get('interrupted') or reply.get('stopped'):
                             out.interrupted = True
                             break
+                else:
+                    made_all = True
         except RealtimeError as exc:
             out.error = str(exc)
             logger.warning('Meeting live voice: %s', exc)
@@ -634,7 +696,11 @@ class Mouth:
         spoken = ''.join(words).strip()
         if out.interrupted and heard_s is not None and got:
             # Only what played before it was cut off: the model writes faster than it talks.
-            spoken = heard_part(spoken, heard_s * 48000 / got)
+            if source is not None:
+                # Its words come piece by piece with their sound: keep the pieces that played.
+                spoken = heard_pieces(pieces, got, heard_s * 48000, made_all)
+            else:
+                spoken = heard_part(spoken, heard_s * 48000 / got)
         if sent and not out.muted:
             out.how = 'voice'
             out.text = spoken or '(spoke)'

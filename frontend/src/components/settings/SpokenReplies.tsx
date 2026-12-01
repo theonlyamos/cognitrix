@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   browserSpeechAvailable, getSpeechOptions, setSpeechPrefs, speakText, stopSpeaking, useSpeechPrefs, useSpeechState,
-  type SpeechOptions,
+  type SpeechOptions, voiceLabel,
 } from '@/lib/speech';
 import { Toggle } from '@/pages/Notifications';
 import { Group, SettingRow, buttonClass } from './ui';
@@ -21,6 +21,14 @@ export function SpokenRepliesSettings() {
   useEffect(() => {
     getSpeechOptions().then(setOptions).catch(() => setOptions({ max_chars: 0, providers: [] }));
   }, []);
+
+  // A voice just made under "Your own voice" isn't in the list yet: fetch it again.
+  const unknownVoice = !!prefs.voice && !!options
+    && !options.providers.find((p) => p.id === prefs.provider)?.voices.includes(prefs.voice);
+  useEffect(() => {
+    if (!unknownVoice || prefs.provider !== 'fish') return;
+    getSpeechOptions().then(setOptions).catch(() => undefined);
+  }, [unknownVoice, prefs.provider, prefs.voice]);
 
   useEffect(() => {
     if (!browserSpeechAvailable()) return;
@@ -72,7 +80,7 @@ export function SpokenRepliesSettings() {
             onChange={(e) => setSpeechPrefs({ voice: e.target.value })}
           >
             <option value="">{tr('ui.settings.spokenReplies.default')}</option>
-            {voices.map((v) => <option key={v} value={v}>{v}</option>)}
+            {voices.map((v) => <option key={v} value={v}>{effective === 'browser' ? v : voiceLabel(ready.find((p) => p.id === effective), v)}</option>)}
           </select>
           <button
             type="button"

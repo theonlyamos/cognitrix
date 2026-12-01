@@ -120,7 +120,7 @@ class CognitrixSettings:
     # provider key store), read live so a change applies without a restart.
     _SAVED_KEY_PROVIDERS = frozenset({
         'openai', 'openrouter', 'anthropic', 'google', 'groq', 'cerebras', 'cohere', 'together',
-        'huggingface', 'clarifai', 'aimlapi', 'minds', 'deepgram',
+        'huggingface', 'clarifai', 'aimlapi', 'minds', 'deepgram', 'fish',
     })
     _SETTING_KEYS = {
         'github': 'GITHUB_TOKEN',

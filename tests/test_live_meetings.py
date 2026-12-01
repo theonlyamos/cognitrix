@@ -2608,3 +2608,60 @@ async def test_openai_closing_the_connection_part_way_is_a_voice_error(monkeypat
     with pytest.raises(voice.RealtimeError, match='closed the connection'):
         async for _ in voice.realtime_answer(talker, instructions='x', text='y'):
             pass
+
+
+async def test_fish_audio_answers_stream_into_the_call_as_they_are_made(call, monkeypatch):
+    from cognitrix.meetings import voice
+    from cognitrix.providers import speech
+
+    c = await _speaking(call, monkeypatch)
+    c.mouth.reader = voice.Voice('fish', 'fk', 'a' * 32)
+    asked = []
+
+    async def stream(text, *, voice='', model='', api_key):
+        asked.append((text, voice, api_key))
+        for _ in range(4):
+            yield b'\1\0' * 3000
+
+    monkeypatch.setattr(speech, 'fish_stream', stream)
+    how = await c.say_now('Friday works. Kofi said so.', 'voice')
+    box = c.desk.box
+    assert how == 'voice' and asked == [('Friday works.', 'a' * 32, 'fk'), ('Kofi said so.', 'a' * 32, 'fk')]
+    assert not box.said and sum(len(base64.b64decode(b.get('audio', ''))) for b in box.streamed) == 48000
+    assert c.lines[-1].endswith('Ada (voice): Friday works. Kofi said so.') and call.driver.mic == 'off'
+
+
+async def test_fish_audio_failing_mid_stream_falls_back_to_pieces(call, monkeypatch):
+    from cognitrix.meetings import voice
+    from cognitrix.providers import speech
+
+    c = await _speaking(call, monkeypatch)
+    c.mouth.reader = voice.Voice('fish', 'fk', '')
+
+    async def stream(text, **kwargs):
+        raise speech.SpeechError('Fish Audio rejected the API key.')
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(speech, 'fish_stream', stream)
+    assert await c.say_now('Friday.', 'voice') == 'voice'
+    assert c.read == ['Friday.'] and len(c.desk.box.said) == 1
+
+
+async def test_fish_audio_cut_off_keeps_only_the_pieces_it_made_sound_for(call, monkeypatch):
+    async def source():
+        yield 'text', ' First piece here.'
+        yield 'audio', b'\1\0' * 24000
+        yield 'text', ' Second piece nobody hears.'
+        yield 'audio', b'\1\0' * 2400  # someone talks over it before the rest is made
+
+    class CutBox(SpeakingBox):
+        def call(self, method, path, body=None, **kw):
+            if path.endswith('/stream') and body.get('end'):
+                self.streamed.append(body)
+                return {'ok': True, 'id': body['id'], 'playing': False, 'interrupted': True,
+                        'seconds': 1.1, 'played_s': 1.0}
+            return super().call(method, path, body, **kw)
+
+    c = await _speaking(call, monkeypatch, box=CutBox())
+    out = await c.mouth.answer_live(instructions='', text='', source=source())
+    assert out.interrupted and out.text == 'First piece here.'

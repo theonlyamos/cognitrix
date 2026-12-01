@@ -40,7 +40,8 @@ logger = logging.getLogger('cognitrix.log')
 MAX_WORDS_TEXT = 2000
 VOICE_ENGINES = ('speech', 'realtime')
 MIC_MODES = ('speaking', 'join', 'manual')
-VOICE_PROVIDERS = ('', 'openai', 'google')
+VOICE_PROVIDERS = ('', 'openai', 'google', 'fish')
+LIVE_VOICE_PROVIDERS = ('', 'openai', 'google')
 MAX_CONTEXT = 6000
 MAX_AGENDA = 3000
 MAX_LOOKUP = 4000
@@ -71,7 +72,7 @@ class MeetingSettings(Model):
     """How it talks when it answers out loud: 'speech' (its model writes the answer, a voice reads it,
     sentence by sentence) or 'realtime' (a live voice model answers by voice directly)."""
     speech_provider: str = ''
-    """Who reads answers aloud ('openai', 'google'); '' is the first with a key."""
+    """Who reads answers aloud ('openai', 'google', 'fish'); '' is the first with a key."""
     speech_voice: str = ''
     mic: str = 'speaking'
     """Its microphone in the call: 'speaking' (muted, unmuted only while it speaks), 'join' (unmuted
@@ -152,11 +153,14 @@ async def save_settings(user_id: str, **fields: Any) -> MeetingSettings:
         if fields['mic'] not in MIC_MODES:
             raise ValueError('The microphone is unmuted while speaking, when joining, or left alone.')
         changes['mic'] = fields['mic']
-    for name in ('speech_provider', 'realtime_provider'):
-        if fields.get(name) is not None:
-            if fields[name] not in VOICE_PROVIDERS:
-                raise ValueError('Voices come from OpenAI or Google Gemini.')
-            changes[name] = fields[name]
+    if fields.get('speech_provider') is not None:
+        if fields['speech_provider'] not in VOICE_PROVIDERS:
+            raise ValueError('Answers are read aloud by OpenAI, Google Gemini or Fish Audio.')
+        changes['speech_provider'] = fields['speech_provider']
+    if fields.get('realtime_provider') is not None:
+        if fields['realtime_provider'] not in LIVE_VOICE_PROVIDERS:
+            raise ValueError('Live voices come from OpenAI or Google Gemini.')
+        changes['realtime_provider'] = fields['realtime_provider']
     for name in ('speech_voice', 'realtime_voice', 'realtime_model'):
         if fields.get(name) is not None:
             value = str(fields[name]).strip()[:80]

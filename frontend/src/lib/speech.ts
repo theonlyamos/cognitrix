@@ -11,7 +11,23 @@ export interface SpeechProviderOption {
   voices: string[];
   /** A key for it is saved, here or on the server. */
   ready: boolean;
+  /** Names for voices that are ids (Fish Audio). */
+  voice_labels?: Record<string, string>;
+  /** Any voice id from the service's library can be typed in (Fish Audio). */
+  custom_voices?: boolean;
+  /** The person's own voices among ``voices`` (Fish Audio). */
+  own_voices?: string[];
 }
+
+/** Services with a live speech-to-speech model ("Talk live"). */
+export const LIVE_VOICE_SERVICES = ['openai', 'google'];
+
+export const liveServices = (providers: SpeechProviderOption[] | null) =>
+  providers && providers.filter((p) => LIVE_VOICE_SERVICES.includes(p.id));
+
+/** A voice's name to show: its title for an id, else itself. */
+export const voiceLabel = (provider: SpeechProviderOption | undefined, voice: string) =>
+  provider?.voice_labels?.[voice] ?? voice;
 
 export interface SpeechOptions {
   max_chars: number;
