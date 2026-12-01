@@ -110,6 +110,12 @@ const MOVED_ANCHOR: Record<string, string> = {
   '#saved-sign-ins': 'apps#saved-sign-ins',
 };
 
+
+/** A value written into script text: the quoted form, with nothing left that could end the script early. */
+function safeForScript(value: string): string {
+  return JSON.stringify(value).replace(/[<>/\u2028\u2029]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+}
+
 function useDesktopPrefs(enabled: boolean) {
   const [prefs, setPrefs] = useState<DesktopSettings | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -250,7 +256,7 @@ function AccountSection() {
           <a
             ref={(node) => {
               // Set directly: React refuses javascript: addresses in href.
-              node?.setAttribute('href', `javascript:(()=>{const s=String(getSelection()||'');window.open(${JSON.stringify(window.location.origin)}+'/home?new=1&shared_text='+encodeURIComponent(document.title+'\\n'+location.href+(s?'\\n\\n'+s:'')),'_blank')})()`);
+              node?.setAttribute('href', `javascript:(()=>{const s=String(getSelection()||'');window.open(${safeForScript(window.location.origin)}+'/home?new=1&shared_text='+encodeURIComponent(document.title+'\\n'+location.href+(s?'\\n\\n'+s:'')),'_blank')})()`);
             }}
             onClick={(e) => e.preventDefault()}
             className={cn(buttonClass, 'cursor-grab')}

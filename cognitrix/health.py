@@ -629,7 +629,8 @@ def set_nightly(user: Any, on: bool) -> None:
     _save(user_key, state)
 
 
-_last_tick = 0.0
+# Not 0: a machine's clock for this starts near 0 at boot, which would skip the first run.
+_last_tick = float('-inf')
 
 
 async def nightly_tick(now: datetime | None = None) -> int:

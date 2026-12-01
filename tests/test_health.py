@@ -115,11 +115,11 @@ async def test_nightly_tells_once_when_something_breaks(monkeypatch, tmp_path):
     from datetime import UTC, datetime
 
     state['ok'] = False
-    health._last_tick = 0
+    health._last_tick = float('-inf')
     assert await health.nightly_tick(datetime(2030, 1, 2, 3, 0, tzinfo=UTC)) == 1
     assert alerts and 'OpenAI' in alerts[0]
-    health._last_tick = 0
+    health._last_tick = float('-inf')
     assert await health.nightly_tick(datetime(2030, 1, 2, 5, 0, tzinfo=UTC)) == 0, 'once a day'
-    health._last_tick = 0
+    health._last_tick = float('-inf')
     await health.nightly_tick(datetime(2030, 1, 3, 3, 0, tzinfo=UTC))
     assert len(alerts) == 1, 'still failing is not news'
