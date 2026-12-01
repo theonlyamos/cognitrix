@@ -199,6 +199,8 @@ BRIEF_TOOL_CATEGORY = 'brief'
       approval_mode='assigned_only')
 async def publish_brief(summary: str, items: list[dict] | str) -> ToolOutcome:
     """Publish the person's morning brief. Call it once, at the end of a morning-brief run.
+    It works only in the built-in brief of a main assistant's check-ins: never name it in the
+    steps of a task you create, whose result reaches the person without it.
     summary: one or two sentences on the day ("Two replies owed and a 10:00 call; nothing is stuck.").
     items: a list of at most 8 objects {"section", "text", "why", "link"}:
       section: "today", "reply", "waiting", "stalled", "offers" or "other";

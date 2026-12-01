@@ -464,3 +464,28 @@ async def test_lease_controller_treats_same_claim_terminalization_as_graceful(
         await asyncio.wait_for(controller._stop.wait(), timeout=1)
 
     controller.checkpoint()
+
+
+@pytest.mark.parametrize("other", ["running", "just_finished", "idle"])
+@pytest.mark.asyncio
+async def test_queued_run_waits_its_turn_behind_a_busy_worker(repository_db, other):
+    from cognitrix.tasks.recovery import recover_stale_runs
+
+    repo = RunRepository()
+    now = datetime.now(timezone.utc)
+    ahead = await repo.create_queued(task_id="task-ahead")
+    assert await repo.claim(ahead.id, owner="worker-a") is not None
+    if other != "running":
+        ended = now - timedelta(seconds=5 if other == "just_finished" else 600)
+        await _set_run(
+            ahead.id,
+            status="completed",
+            started_at=_timestamp(ended - timedelta(minutes=10)),
+            completed_at=_timestamp(ended),
+        )
+    waiting = await repo.create_queued(task_id="task-waiting")
+    await _set_run(waiting.id, queued_at=_timestamp(now - timedelta(minutes=10)))
+
+    recovered = await recover_stale_runs(repository=repo, now=now)
+
+    assert [run.id for run in recovered] == ([waiting.id] if other == "idle" else [])
