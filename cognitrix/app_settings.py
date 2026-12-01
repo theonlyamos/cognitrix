@@ -103,6 +103,8 @@ def _registry() -> list[Setting]:
                 placeholder='gpt-realtime-2.1-mini'))
     add(Setting('COGNITRIX_GEMINI_SPEECH_MODEL', 'models', g, 'Gemini voice model',
                 placeholder='gemini-3.8-flash-tts'))
+    add(Setting('COGNITRIX_FISH_SPEECH_MODEL', 'models', g, 'Fish Audio voice model',
+                placeholder='s2.1-pro'))
     add(Setting('COGNITRIX_MEMORY_EMBEDDINGS', 'models', g, 'Search memories by meaning',
                 'Downloads a small model (about 80 MB) the first time.', kind=ON_OFF, default='1'))
     add(Setting('COGNITRIX_PRICE_LOOKUP', 'models', g, 'Look up model prices',

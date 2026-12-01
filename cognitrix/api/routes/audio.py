@@ -14,6 +14,7 @@ import json
 import logging
 import time
 from collections import defaultdict, deque
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -22,16 +23,19 @@ from pydantic import BaseModel, Field
 from cognitrix.agents import access as agent_access
 from cognitrix.common.secret_box import seal, unseal_or_empty
 from cognitrix.common.security import AuthContext, get_auth_context, jwt_only
-from cognitrix.models.voice_settings import VoiceSettings
+from cognitrix.models.voice_settings import FishVoice, VoiceSettings
 
 from ...providers.speech import (
     CLONE_MAX_BYTES,
+    FISH_VOICE_ID,
     MAX_SPEECH_CHARS,
     SPEECH_PROVIDERS,
     SpeechError,
     fish_clone,
     fish_forget,
+    fish_model,
     fish_voices,
+    key_id,
     speak,
 )
 from ...providers.transcription import (
@@ -245,11 +249,12 @@ async def speech_options(ctx: AuthContext = Depends(get_auth_context)) -> dict[s
         option: dict[str, Any] = {'id': p.id, 'label': p.label, 'voices': list(p.voices), 'ready': bool(key)}
         if p.id == 'fish':
             # Fish voices are ids: the person's own first, then popular public ones, with their names.
-            found = await fish_voices(key) if key else []
-            option['voices'] = [v['id'] for v in found]
+            found = await fish_voice_list(_user_key(ctx), row) if key else []
+            option['voices'] = [v['id'] for v in found if v['state'] == 'trained']
             option['voice_labels'] = {v['id']: v['title'] + ('' if v['own'] else ' (public)') for v in found}
             option['custom_voices'] = True
             option['own_voices'] = [v['id'] for v in found if v['own']]
+            option['voice_states'] = {v['id']: v['state'] for v in found if v['own']}
         providers.append(option)
     return {'max_chars': MAX_SPEECH_CHARS, 'providers': providers}
 
@@ -270,17 +275,75 @@ async def create_speech(body: SpeechRequest, ctx: AuthContext = Depends(get_auth
     if len(recent) >= SPEECH_RATE_LIMIT_PER_MINUTE:
         raise HTTPException(status_code=429, detail='Too many read-aloud requests. Wait a minute and try again.')
     recent.append(now)
+    voice = body.voice
+    if provider == 'fish' and not await fish_voice_allowed(user_key, row, voice):
+        voice = ''  # someone else's private voice: Fish's own default instead
     try:
-        audio, mime = await speak(body.text, provider=provider, voice=body.voice, api_key=_speech_key(row, provider))
+        audio, mime = await speak(body.text, provider=provider, voice=voice, api_key=_speech_key(row, provider))
     except SpeechError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     return Response(content=audio, media_type=mime, headers={'Cache-Control': 'no-store'})
 
 
 # ------------------------------------------------------------- your own voice
+#
+# A Fish key is either the person's own (pasted under Voice input: the
+# account and all its voices are theirs) or the server's, shared by everyone
+# here. On a shared key, private voices belong to whoever made them in
+# Cognitrix (FishVoice rows); the account's other private voices belong to
+# nobody here.
 
 CLONE_RATE_LIMIT_PER_HOUR = 10
 _recent_clones: dict[str, deque[float]] = defaultdict(deque)
+
+
+def _fish_key(row: VoiceSettings | None) -> tuple[str, bool]:
+    """(the Fish key for this person, whether the whole server shares it)."""
+    own = _keys(row).get('fish', '')
+    return (own, False) if own else (server_key('fish'), True)
+
+
+async def _made_here(user_key: str, api_key: str) -> list[FishVoice]:
+    return await FishVoice.find({'user_id': user_key, 'key_id': key_id(api_key)}) or []
+
+
+async def fish_voice_list(user_key: str, row: VoiceSettings | None) -> list[dict]:
+    """[{id, title, own, state}]: this person's own voices, then public ones."""
+    api_key, shared = _fish_key(row)
+    if not api_key:
+        return []
+    mine = [{'id': v.voice_id, 'title': v.title or v.voice_id, 'own': True, 'state': v.state or 'trained'}
+            for v in await _made_here(user_key, api_key)]
+    seen = {v['id'] for v in mine}
+    listed = await fish_voices(api_key, account=not shared)
+    for voice in listed:
+        if voice['own'] and voice['id'] not in seen:
+            mine.append(voice)
+            seen.add(voice['id'])
+    taken = set()
+    if shared:  # private voices other people here made never show up as public ones
+        taken = {v.voice_id for v in await FishVoice.find({'key_id': key_id(api_key)}) or []} - seen
+    return mine + [v for v in listed if not v['own'] and v['id'] not in seen and v['id'] not in taken]
+
+
+async def fish_voice_allowed(user_key: str, row: VoiceSettings | None, voice: str) -> bool:
+    """Whether this person may read with this Fish voice: their own, or a
+    public one. Never another person's private voice on a shared key."""
+    if not voice:
+        return True
+    if not FISH_VOICE_ID.match(voice):
+        return False
+    made = await FishVoice.find({'voice_id': voice}) or []
+    if made:
+        return any(v.user_id == user_key for v in made)
+    api_key, shared = _fish_key(row)
+    if not shared:
+        return True  # their own Fish account
+    try:
+        model = await fish_model(voice, api_key=api_key)
+    except SpeechError:
+        return False
+    return bool(model) and model.get('visibility') in ('public', 'unlist')
 
 
 @audio_api.post('/fish/voices')
@@ -288,14 +351,16 @@ async def clone_voice(
     request: Request,
     title: str = '',
     consent: bool = False,
+    seconds: float | None = None,
     ctx: AuthContext = Depends(get_auth_context),
 ) -> dict[str, Any]:
     """Make a private Fish Audio voice from the request body: a recording of
-    the person's own voice (or one they have permission to use)."""
+    the person's own voice (or one they have permission to use). ``seconds``:
+    how long the app measured it to be, for formats the server can't read."""
     if not consent:
         raise HTTPException(status_code=400, detail='Confirm the voice is yours, or that you have permission to use it.')
     user_key = _user_key(ctx)
-    api_key = _speech_key(await _load(user_key), 'fish')
+    api_key, _shared = _fish_key(await _load(user_key))
     if not api_key:
         raise HTTPException(status_code=400, detail='Add a Fish Audio key under Settings, Voice input first.')
     declared = request.headers.get('content-length')
@@ -311,22 +376,56 @@ async def clone_voice(
     mime = (request.headers.get('content-type') or 'audio/wav').split(';')[0].strip().lower()
     recent.append(now)
     try:
-        return await fish_clone(audio, mime=mime, title=title, api_key=api_key)
+        made = await fish_clone(audio, mime=mime, title=title, api_key=api_key, seconds=seconds)
     except SpeechError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    await FishVoice(user_id=user_key, voice_id=made['id'], key_id=key_id(api_key), title=made['title'],
+                    state=made['state'] or 'created',
+                    created_at=datetime.now(UTC).isoformat()).save()
+    return made
+
+
+async def _own_voice(user_key: str, voice_id: str) -> tuple[FishVoice | None, str]:
+    """(the row for a voice this person made, the key to reach it with).
+    404 unless the voice is theirs: made by them here, or on their own key."""
+    api_key, shared = _fish_key(await _load(user_key))
+    if not api_key:
+        raise HTTPException(status_code=400, detail='Add a Fish Audio key under Settings, Voice input first.')
+    rows = await FishVoice.find({'voice_id': voice_id}) or []
+    mine = next((r for r in rows if r.user_id == user_key), None)
+    if mine is None and (rows or shared or not FISH_VOICE_ID.match(voice_id)):
+        raise HTTPException(status_code=404, detail='That is not one of your Fish Audio voices.')
+    return mine, api_key
+
+
+@audio_api.get('/fish/voices/{voice_id}')
+async def voice_status(voice_id: str, ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+    """Whether one of the person's own voices is ready to read with."""
+    user_key = _user_key(ctx)
+    row, api_key = await _own_voice(user_key, voice_id)
+    try:
+        model = await fish_model(voice_id, api_key=api_key, fresh=True)
+    except SpeechError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    if model is None:
+        raise HTTPException(status_code=404, detail='Fish Audio no longer has that voice.')
+    if row is not None and model['state'] and model['state'] != row.state:
+        await FishVoice.update_many({'voice_id': voice_id, 'user_id': user_key}, {'state': model['state']})
+    return {'id': voice_id, 'title': model['title'], 'state': model['state']}
 
 
 @audio_api.delete('/fish/voices/{voice_id}')
 async def delete_voice(voice_id: str, ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
-    """Delete one of the person's own Fish Audio voices."""
-    api_key = _speech_key(await _load(_user_key(ctx)), 'fish')
-    if not api_key:
-        raise HTTPException(status_code=400, detail='Add a Fish Audio key under Settings, Voice input first.')
-    own = {v['id'] for v in await fish_voices(api_key) if v['own']}
-    if voice_id not in own:
-        raise HTTPException(status_code=404, detail='That is not one of your Fish Audio voices.')
+    """Delete one of the person's own Fish Audio voices, and stop meetings
+    asking for it."""
+    from cognitrix.meetings.extras import MeetingSettings
+
+    user_key = _user_key(ctx)
+    _row, api_key = await _own_voice(user_key, voice_id)
     try:
         await fish_forget(voice_id, api_key=api_key)
     except SpeechError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    await FishVoice.delete_many({'voice_id': voice_id, 'user_id': user_key})
+    await MeetingSettings.update_many({'user_id': user_key, 'speech_voice': voice_id}, {'speech_voice': ''})
     return {'status': 'deleted'}

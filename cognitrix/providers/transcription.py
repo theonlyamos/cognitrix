@@ -349,13 +349,20 @@ def _fish_speakers(data: dict) -> str:
     return '\n'.join(lines)
 
 
-FISH_MARKS = re.compile(r'<\|speaker:\d+\|>|\[[a-z _-]{2,30}\]', re.I)
+# Fish marks speaker turns in the plain text; nothing else is taken out, so
+# words someone said in brackets stay.
+FISH_MARKS = re.compile(r'<\|speaker:\d+\|>')
+FISH_PRO = 'transcribe-1-pro'
+"""The Fish model that tells speakers apart (and takes the Pro-only fields)."""
 
 
 async def _fish(audio: bytes, mime: str, model: str, api_key: str, language: str | None,
                 speakers: bool = False) -> str:
-    form = {'ignore_timestamps': 'false' if speakers else 'true', 'diarize': 'true' if speakers else 'false',
-            'tag_audio_events': 'false'}
+    if speakers:
+        model = FISH_PRO  # the only Fish model that tells speakers apart
+    form = {'ignore_timestamps': 'false' if speakers else 'true'}
+    if model == FISH_PRO:
+        form.update(diarize='true' if speakers else 'false', tag_audio_events='false')
     if language:
         form['language'] = language
     async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=15)) as client:
@@ -368,9 +375,9 @@ async def _fish(audio: bytes, mime: str, model: str, api_key: str, language: str
         data = response.json()
     if speakers:
         lines = _fish_speakers(data)
-        if lines:
-            return lines
-    # Speaker marks and sound cues aren't words anyone said.
+        if not lines and ' '.join(FISH_MARKS.sub(' ', str(data.get('text') or '')).split()):
+            raise TranscriptionError("Fish Audio didn't tell the speakers apart in that recording.")
+        return lines
     return FISH_MARKS.sub(' ', str(data.get('text') or ''))
 
 

@@ -16,3 +16,16 @@ class VoiceSettings(Model):
     api_keys: str = ''
     """JSON object of provider id -> API key the user pasted, encrypted
     (``cognitrix.common.secret_box``)."""
+
+
+class FishVoice(Model):
+    """A Fish Audio voice someone made in Cognitrix (Settings, Voice, Your own
+    voice). On a key the whole server shares, the voices are private to the
+    person who made them: only they see, use and delete them."""
+    user_id: str
+    voice_id: str
+    key_id: str = ''
+    """Which Fish account it was made on (``providers.speech.key_id``)."""
+    title: str = ''
+    state: str = ''
+    created_at: str = ''

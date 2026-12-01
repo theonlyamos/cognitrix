@@ -181,7 +181,7 @@ class Voice:
 async def voices_for(user_id: str, settings: Any) -> tuple[Voice, Voice]:
     """(the read-aloud voice, the live voice model) this person can use: the
     service picked in the settings if it has a key, else the first that does."""
-    from cognitrix.api.routes.audio import _load, _speech_key
+    from cognitrix.api.routes.audio import _load, _speech_key, fish_voice_allowed
     from cognitrix.app_settings import get as app_setting
     from cognitrix.providers.speech import SPEECH_PROVIDERS, voice_allowed
 
@@ -198,6 +198,8 @@ async def voices_for(user_id: str, settings: Any) -> tuple[Voice, Voice]:
     reader = Voice(speech, keys.get(speech, ''), str(getattr(settings, 'speech_voice', '') or ''))
     if speech and not voice_allowed(speech, reader.voice):
         reader.voice = ''  # the service's own first voice
+    if speech == 'fish' and not await fish_voice_allowed(user_id, row, reader.voice):
+        reader.voice = ''  # someone else's private voice, or one that was deleted
     if live == 'openai':
         default = app_setting(OPENAI_REALTIME_MODEL_ENV, '').strip() or OPENAI_REALTIME_DEFAULT
     elif live == 'google':
@@ -607,95 +609,107 @@ class Mouth:
                 sent += len(chunk)
             return reply
 
-        answer = source if source is not None else realtime_answer(
-            self.talker, instructions=instructions, text=text, audio16=audio16, tools=tools)
         try:
-            async with contextlib.aclosing(answer):
-                async for kind, data in answer:
-                    if kind == 'tool':
-                        if not started:
-                            out.tool = data
-                            break
-                        continue  # it already spoke: what it said stands
-                    if kind == 'text':
-                        words.append(data)
-                        pieces.append((got, data))
-                        continue
-                    if not data:
-                        continue
-                    got += len(data)
-                    if not started:
-                        started = True
-                        ready = asyncio.create_task(self._ready_to_talk())
-                    if not self.streams:
-                        whole.extend(data)
-                        continue
-                    pending.extend(data)
-                    if ready is not None and not ready.done():
-                        continue  # still unmuting: hold the start
-                    if ready is not None and not ready.result():
-                        out.muted = True
-                        break
-                    if len(pending) >= (STREAM_FIRST_BYTES if sent == 0 else STREAM_BATCH_BYTES):
-                        reply = await push()
-                        if not self.streams:
+            answer = source if source is not None else realtime_answer(
+                self.talker, instructions=instructions, text=text, audio16=audio16, tools=tools)
+            try:
+                async with contextlib.aclosing(answer):
+                    async for kind, data in answer:
+                        if kind == 'tool':
+                            if not started:
+                                out.tool = data
+                                break
+                            continue  # it already spoke: what it said stands
+                        if kind == 'text':
+                            words.append(data)
+                            pieces.append((got, data))
                             continue
-                        if not reply.get('ok'):
-                            out.error = str(reply.get('message') or 'playing failed')
+                        if not data:
+                            continue
+                        got += len(data)
+                        if not started:
+                            started = True
+                            ready = asyncio.create_task(self._ready_to_talk())
+                        if not self.streams:
+                            whole.extend(data)
+                            continue
+                        pending.extend(data)
+                        if ready is not None and not ready.done():
+                            continue  # still unmuting: hold the start
+                        if ready is not None and not ready.result():
+                            out.muted = True
                             break
-                        if reply.get('interrupted') or reply.get('stopped'):
-                            out.interrupted = True
-                            break
-                else:
-                    made_all = True
-        except RealtimeError as exc:
-            out.error = str(exc)
-            logger.warning('Meeting live voice: %s', exc)
-        except (TimeoutError, OSError) as exc:
-            out.error = f'the live voice model did not answer in time ({type(exc).__name__})'
-            logger.warning('Meeting live voice: %s', out.error)
-        try:
-            if started and not out.muted and not out.interrupted:
-                if ready is not None and not await ready:
-                    out.muted = True
-                elif not self.streams:
-                    if whole:
-                        from cognitrix.providers.speech import pcm_to_wav
+                        if len(pending) >= (STREAM_FIRST_BYTES if sent == 0 else STREAM_BATCH_BYTES):
+                            reply = await push()
+                            if not self.streams:
+                                continue
+                            if not reply.get('ok'):
+                                out.error = str(reply.get('message') or 'playing failed')
+                                break
+                            if reply.get('interrupted') or reply.get('stopped'):
+                                out.interrupted = True
+                                break
+                    else:
+                        made_all = True
+            except RealtimeError as exc:
+                out.error = str(exc)
+                logger.warning('Meeting live voice: %s', exc)
+            except (TimeoutError, OSError) as exc:
+                out.error = f'the live voice model did not answer in time ({type(exc).__name__})'
+                logger.warning('Meeting live voice: %s', out.error)
+            try:
+                if started and not out.muted and not out.interrupted:
+                    if ready is not None and not await ready:
+                        out.muted = True
+                    elif not self.streams:
+                        if whole:
+                            from cognitrix.providers.speech import pcm_to_wav
 
-                        played = await self.desk.audio('POST', 'say', {
-                            'audio': base64.b64encode(pcm_to_wav(bytes(whole), 24000)).decode(), 'suffix': '.wav',
-                            'stop_on_talk': self.stop_on_talk})
-                        out.interrupted = bool(played.get('interrupted') or played.get('hushed'))
-                        sent = len(whole) if played.get('ok') else 0
-                        heard_s = float(played.get('seconds') or 0)
-                else:
-                    reply = await push(end=True)
-                    if self.streams:
-                        last = await self._wait_played(play_id, reply)
-                        out.interrupted = bool(last.get('interrupted') or last.get('stopped'))
-                        heard_s = float(last.get('played_s') or 0)
-                    elif whole:  # the computer turned out not to stream: play it in one go
-                        from cognitrix.providers.speech import pcm_to_wav
+                            played = await self.desk.audio('POST', 'say', {
+                                'audio': base64.b64encode(pcm_to_wav(bytes(whole), 24000)).decode(), 'suffix': '.wav',
+                                'stop_on_talk': self.stop_on_talk})
+                            out.interrupted = bool(played.get('interrupted') or played.get('hushed'))
+                            sent = len(whole) if played.get('ok') else 0
+                            heard_s = float(played.get('seconds') or 0)
+                    else:
+                        reply = await push(end=True)
+                        if self.streams:
+                            last = await self._wait_played(play_id, reply)
+                            out.interrupted = bool(last.get('interrupted') or last.get('stopped'))
+                            heard_s = float(last.get('played_s') or 0)
+                        elif whole:  # the computer turned out not to stream: play it in one go
+                            from cognitrix.providers.speech import pcm_to_wav
 
-                        played = await self.desk.audio('POST', 'say', {
-                            'audio': base64.b64encode(pcm_to_wav(bytes(whole), 24000)).decode(), 'suffix': '.wav',
-                            'stop_on_talk': self.stop_on_talk})
-                        out.interrupted = bool(played.get('interrupted') or played.get('hushed'))
-                        sent = len(whole) if played.get('ok') else 0
-                        heard_s = float(played.get('seconds') or 0)
-            elif started and self.streams and sent:
-                last = await self.desk.audio('POST', 'stream', {'id': play_id})
-                heard_s = float(last.get('played_s') or 0) if last.get('known', True) else 0.0
-                await self.desk.audio('POST', 'hush')
-                out.interrupted = True  # stopped part way: what it went on to say was never heard
-        finally:
+                            played = await self.desk.audio('POST', 'say', {
+                                'audio': base64.b64encode(pcm_to_wav(bytes(whole), 24000)).decode(), 'suffix': '.wav',
+                                'stop_on_talk': self.stop_on_talk})
+                            out.interrupted = bool(played.get('interrupted') or played.get('hushed'))
+                            sent = len(whole) if played.get('ok') else 0
+                            heard_s = float(played.get('seconds') or 0)
+                elif started and self.streams and sent:
+                    last = await self.desk.audio('POST', 'stream', {'id': play_id})
+                    heard_s = float(last.get('played_s') or 0) if last.get('known', True) else 0.0
+                    await self.desk.audio('POST', 'hush')
+                    out.interrupted = True  # stopped part way: what it went on to say was never heard
+            finally:
+                if ready is not None and not ready.done():
+                    ready.cancel()
+                if started:
+                    await self._done_talking()
+        except asyncio.CancelledError:
+            # Cognitrix is stopping (or the call ended) part way: never leave the
+            # microphone on or the stream playing.
             if ready is not None and not ready.done():
                 ready.cancel()
-            if started:
-                await self._done_talking()
+            with contextlib.suppress(Exception):
+                if started and self.streams and sent:
+                    await asyncio.wait_for(self.desk.audio('POST', 'hush'), 10)
+                if started:
+                    await asyncio.wait_for(self._done_talking(), 15)
+            raise
         spoken = ''.join(words).strip()
-        if out.interrupted and heard_s is not None and got:
-            # Only what played before it was cut off: the model writes faster than it talks.
+        if (out.interrupted or out.error) and heard_s is not None and got:
+            # Only what played before it was cut off or failed: the words come ahead of the sound.
             if source is not None:
                 # Its words come piece by piece with their sound: keep the pieces that played.
                 spoken = heard_pieces(pieces, got, heard_s * 48000, made_all)
