@@ -521,6 +521,11 @@ def view(device: Any) -> dict[str, Any]:
     from cognitrix.computer.paired.hub import hub
 
     conn = hub.get(device.id)
+    browser = is_browser(device)
+    off = False
+    if browser:
+        from cognitrix.browser import companion_on
+        off = not companion_on()  # linked browsers are switched off on this server: nothing can use one
     return {
         'id': str(device.id),
         'name': device.name,
@@ -528,13 +533,14 @@ def view(device: Any) -> dict[str, Any]:
         'online': conn is not None,
         'paused': conn.paused if conn is not None else bool(device.paused),
         'folders': conn.folders if conn is not None else folders_of(device),
-        'powers': conn.powers if conn is not None else powers_of(device),
+        'powers': [] if off else (conn.powers if conn is not None else powers_of(device)),
         'version': device.version,
         'paired_at': device.paired_at,
         'last_seen_at': now_stamp() if conn is not None else device.last_seen_at,
         'tailnet_node': str(getattr(device, 'tailnet_node', '') or ''),
         'client': BROWSER if is_browser(device) else 'pc',
         'sites': _sites(device, conn),
+        'any_site': browser and bool(conn.any_site if conn is not None else getattr(device, 'any_site', False)),
     }
 
 

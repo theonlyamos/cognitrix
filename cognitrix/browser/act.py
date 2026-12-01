@@ -58,16 +58,18 @@ def clean_host(value: Any) -> str:
     an http(s) address, lower case, without a leading "www.". '' when it isn't one."""
     if not isinstance(value, str):
         return ''
-    text = value.strip().lower()
-    if not text or len(text) > 300 or any(ch.isspace() for ch in text):
+    text = value.strip()
+    if not text or len(text) > 4000 or any(ch.isspace() for ch in text):
         return ''
     if '://' not in text:
         text = 'https://' + text
     from urllib.parse import urlsplit
     try:
         parts = urlsplit(text)
-        host, port = parts.hostname or '', parts.port
+        host, port = (parts.hostname or '').lower(), parts.port
     except ValueError:
+        return ''
+    if len(host) > 253:  # a long address is fine; only the host is kept
         return ''
     if parts.scheme not in ('http', 'https') or not host or parts.username or parts.password:
         return ''
@@ -201,11 +203,32 @@ def turn_browser_id(session_id: Any) -> str:
 
 def stop_from_browser(device_id: Any, session_id: Any, turn: Any = '') -> bool:
     """Stop was pressed in a tab. True when that chat's running turn is this
-    browser's (and, when the browser names the turn, that very one)."""
+    browser's (and, when the browser names the turn, that very one). The turn
+    is marked stopped, so nothing more of it runs in the browser even when it
+    is not a chat run that can be cancelled (a programmatic turn)."""
     running = _turns.get(str(session_id))
     if running is None or running.get('device') != str(device_id):
         return False
-    return not turn or not running.get('turn') or str(turn) == running['turn']
+    if turn and running.get('turn') and str(turn) != running['turn']:
+        return False
+    running['stopped'] = True
+    return True
+
+
+def turn_stopped(session_id: Any) -> bool:
+    return bool((_turns.get(str(session_id)) or {}).get('stopped'))
+
+
+def sites_changed(device_id: Any, sites: list[str]) -> None:
+    """The browser's own always list is now ``sites``: turns running there lose
+    the sites they only had because the list held them."""
+    for turn in _turns.values():
+        if turn.get('device') != str(device_id):
+            continue
+        for host in [h for h in turn.get('always', ()) if h not in sites]:
+            turn['always'].discard(host)
+            if host in turn['sites']:
+                turn['sites'].remove(host)
 
 
 def turn_sites(session_id: Any) -> list[str]:
@@ -353,6 +376,8 @@ async def run_in_browser(tool_name: str, params: dict[str, Any]) -> str | None:
     approved = bool(step) and where == str(device_id)
     conn = hub.get(device_id)
     name = (conn.name if conn else None) or 'The browser'
+    if turn.get('stopped'):
+        return _refused('stopped', '', name, tool_name)
     try:
         return await hub.call(
             device_id, tool_name, args, power=ACT,
@@ -385,6 +410,8 @@ async def look(window_id: int) -> tuple[str, bytes | None] | str:
     turn = _turns.get(str(ctx.session_id or '')) or {}
     conn = hub.get(device_id)
     name = (conn.name if conn else None) or 'The browser'
+    if turn.get('stopped'):
+        return _refused('stopped', '', name, 'Look At Window')
     try:
         text, images = await hub.call_full(
             device_id, 'Look At Window', {'window_id': int(window_id)}, power=ACT,

@@ -162,9 +162,17 @@ class AskBody(BaseModel):
     act_on: str | None = Field(default=None, max_length=2000)
 
 
-async def _let_agent_act(device, session, address: str) -> None:
+# Chats an Ask is being set up for, from the first check until its turn has
+# started (or it failed): a second Ask for the same chat is turned away before
+# it loads or writes anything, so it can't put an old copy of the chat back.
+_asking: set[tuple[str, str]] = set()
+
+
+async def _let_agent_act(device, session, address: str) -> bool:
     """The person shared a tab with the agent, in the extension: this chat
-    works in this browser from now on, and that tab's site is allowed in it."""
+    works in this browser from now on, and that tab's site is allowed in it.
+    True when the chat was working somewhere else until now. Only the two
+    fields involved are written, never the chat's messages."""
     from cognitrix.browser import act
     from cognitrix.computer.paired import ACT
     from cognitrix.computer.paired.store import powers_of
@@ -178,16 +186,21 @@ async def _let_agent_act(device, session, address: str) -> None:
         raise HTTPException(status_code=400, detail='Agents can only work on web pages (http or https).')
     if getattr(session, 'run_id', None):
         raise HTTPException(status_code=400, detail="A task run can't work in your browser.")
+    from cognitrix.sessions.base import Session
     granted = getattr(session, 'granted_access', None)
-    if str(getattr(session, 'computer', '') or '') != str(device.id):
+    before = str(getattr(session, 'computer', '') or '')
+    if before != str(device.id):
         # Sites allowed for another browser (a work profile, say) don't come along.
         granted = act.without_sites(granted)
     session.computer = str(device.id)
     session.granted_access = merge_grant(granted, 'site', host)
-    await session.save()
+    await Session.update_one({'id': session.id}, {
+        'computer': session.computer, 'granted_access': session.granted_access})
+    return bool(before) and before != str(device.id)
 
 
-async def _chat_for(ctx: AuthContext, agent_id: str, session_id: str | None, project_id: str | None):
+async def _chat_for(ctx: AuthContext, agent_id: str, session_id: str | None, project_id: str | None,
+                    reserved: list | None = None):
     """(agent, session, tool context) for a turn: an existing chat of the person's, or a new one."""
     from cognitrix.api.routes.agents import _resolve_generate_session, _visible_agent_or_404
     from cognitrix.sessions import runs as chat_runs
@@ -195,9 +208,15 @@ async def _chat_for(ctx: AuthContext, agent_id: str, session_id: str | None, pro
 
     agent = await _visible_agent_or_404(agent_id, ctx)
     if session_id:
+        # Checked and reserved with nothing awaited in between, and before the chat is
+        # loaded: the copy loaded below can't be older than a turn that ran meanwhile.
+        key = (_user_id(ctx), str(session_id))
         running = chat_runs.get_run(_user_id(ctx), session_id)
-        if running is not None and running.running:
+        if (running is not None and running.running) or key in _asking:
             raise HTTPException(status_code=409, detail='This conversation is still working on its last message')
+        if reserved is not None:
+            _asking.add(key)
+            reserved.append(key)
     project = None
     if project_id and not session_id:
         from cognitrix.projects.store import project_of
@@ -253,17 +272,25 @@ async def ask(body: AskBody, request: Request, ctx: AuthContext = Depends(jwt_on
     page = body.page.model_dump() if body.page is not None else None
     if not body.message.strip() and not page:
         raise HTTPException(status_code=400, detail='message is required')
-    agent, session, tool_context = await _chat_for(ctx, body.agent_id, body.session_id, body.project_id)
-    if body.act_on:
-        await _let_agent_act(device, session, body.act_on)
-    sid = str(session.id)
-    run = _start_turn(ctx, session, agent, browser.page_message(body.message, page, _keep_shot(ctx, page)), tool_context)
+    reserved: list[tuple[str, str]] = []
+    moved = False
+    try:
+        agent, session, tool_context = await _chat_for(ctx, body.agent_id, body.session_id, body.project_id, reserved)
+        if body.act_on:
+            moved = await _let_agent_act(device, session, body.act_on)
+        sid = str(session.id)
+        run = _start_turn(ctx, session, agent, browser.page_message(body.message, page, _keep_shot(ctx, page)),
+                          tool_context)
+    finally:
+        for key in reserved:
+            _asking.discard(key)
 
     def event(name: str, **data: Any) -> dict[str, str]:
         return {'event': name, 'data': json.dumps({'session_id': sid, **data})}
 
     async def events():
-        yield event('start')
+        # moved: the chat was working on another computer and now works in this browser.
+        yield event('start', **({'moved': True} if moved else {}))
         async for item in run.follow():
             if await request.is_disconnected():
                 return

@@ -112,9 +112,11 @@ test('the connection says what this browser shares', () => {
   assert.equal(socketUrl('http://localhost:8000'), 'ws://localhost:8000/api/v1/computer/devices/connect');
   const config = { deviceToken: 'cgxd_x', page: true, paused: true, name: 'Chrome on Linux', server: 'https://c' };
   assert.deepEqual(hello({ ...config, sites: ['GitHub.com', 'nope nope'] }, '0.2.0'), { type: 'hello', token: 'cgxd_x', protocol: 2,
-    client: 'browser', powers: ['page', 'act'], paused: true, sites: ['github.com'], folders: [], version: '0.2.0', platform: 'Chrome on Linux' });
+    client: 'browser', powers: ['page', 'act'], paused: true, sites: ['github.com'], ask_sites: true, folders: [], version: '0.2.0', platform: 'Chrome on Linux' });
   assert.deepEqual(stateOf({ page: true, sites: ['a.example'] }),
-    { type: 'state', powers: ['page', 'act'], paused: false, sites: ['a.example'], folders: [] });
+    { type: 'state', powers: ['page', 'act'], paused: false, sites: ['a.example'], ask_sites: true, folders: [] });
+  // "Ask before a new site" off is reported, so Cognitrix can say any site goes.
+  assert.equal(stateOf({ askSites: false }).ask_sites, false);
   // Agents can always work in tabs; "Ask about pages" only covers sending pages.
   assert.deepEqual(powers({ page: false }), ['act']);
   assert.equal(linked(config), true);

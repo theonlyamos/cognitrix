@@ -661,15 +661,17 @@ async def connect(websocket: WebSocket) -> None:
     paused = bool(hello.get('paused'))
     from cognitrix.browser.act import clean_sites
     sites = clean_sites(hello.get('sites')) if browser else []
+    any_site = browser and hello.get('ask_sites') is False
     await PairedDevice.update_one({'id': device.id}, {
         'last_seen_at': now_stamp(), 'folders_json': json.dumps(folders), 'powers': ','.join(powers),
         'paused': paused, 'version': str(hello.get('version') or '')[:40],
         'platform': str(hello.get('platform') or device.platform or '')[:80],
-        **({'sites_json': json.dumps(sites)} if browser else {}),
+        **({'sites_json': json.dumps(sites), 'any_site': any_site} if browser else {}),
     })
     conn = Connection(device_id=str(device.id), user_id=str(device.user_id), name=device.name, socket=websocket,
                       loop=asyncio.get_running_loop(), platform=str(hello.get('platform') or device.platform or ''),
-                      folders=folders, powers=powers, paused=paused, sites=sites)
+                      folders=folders, powers=powers, paused=paused, sites=sites,
+                      any_site=any_site)
     old = hub.register(conn)
     if old is not None:
         try:
@@ -677,6 +679,10 @@ async def connect(websocket: WebSocket) -> None:
         except Exception:
             pass
         hub.unregister(old)
+    if browser:
+        # What it always allows may have changed while it was away: running turns follow.
+        from cognitrix.browser.act import sites_changed
+        sites_changed(device.id, sites)
     await conn.send({'type': 'welcome', 'protocol': PROTOCOL, 'device_id': str(device.id), 'name': device.name})
     last_touch = asyncio.get_running_loop().time()
     try:
@@ -697,9 +703,14 @@ async def connect(websocket: WebSocket) -> None:
                 conn.paused = bool(message.get('paused'))
                 if browser and 'sites' in message:
                     conn.sites = clean_sites(message.get('sites'))
+                    # A site taken off the list in the extension: a running turn loses it at once.
+                    from cognitrix.browser.act import sites_changed
+                    sites_changed(device.id, conn.sites)
+                if browser and 'ask_sites' in message:
+                    conn.any_site = message.get('ask_sites') is False
                 await PairedDevice.update_one({'id': device.id}, {
                     'folders_json': json.dumps(conn.folders), 'powers': ','.join(conn.powers), 'paused': conn.paused,
-                    **({'sites_json': json.dumps(conn.sites)} if browser else {})})
+                    **({'sites_json': json.dumps(conn.sites), 'any_site': conn.any_site} if browser else {})})
             elif kind == 'stop' and browser:
                 # Stop pressed in the browser, on the tab an agent is working in: end that chat's turn.
                 # Only the browser owner's own chats can be reached this way.
@@ -707,8 +718,14 @@ async def connect(websocket: WebSocket) -> None:
                 from cognitrix.browser.act import stop_from_browser
                 from cognitrix.sessions import runs as chat_runs
                 stop_sid = str(message.get('session_id') or '')[:80]
-                if stop_from_browser(device.id, stop_sid, str(message.get('turn') or '')[:40]):
+                stop_turn = str(message.get('turn') or '')[:40]
+                if stop_from_browser(device.id, stop_sid, stop_turn):
                     chat_runs.stop_run(str(device.user_id), stop_sid)
+                # Heard: the browser keeps a Stop until it is told so (or the turn ends).
+                try:
+                    await conn.send({'type': 'stop_ack', 'session_id': stop_sid, 'turn': stop_turn})
+                except Exception:
+                    pass
             elif kind == 'unpair':
                 await PairedDevice.delete_many({'id': device.id})
                 break

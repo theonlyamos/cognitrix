@@ -50,14 +50,19 @@ export function install() {
     return clip(own, 80);
   };
 
-  // A password, or a card's number or code: never read out, and dotted over in pictures.
-  const secret = (el) => {
+  const hintOf = (el) => `${el.getAttribute('autocomplete') || ''} ${el.getAttribute('name') || ''} ${el.id || ''}`.toLowerCase();
+
+  // A password or card field: typing into it, or submitting a form that holds one, asks first.
+  // The same test as secretField in lib/commit.js, so a field and its form are judged alike.
+  const sensitive = (el) => {
     if (!el || !el.tagName) return false;
-    const type = (el.getAttribute('type') || '').toLowerCase();
-    const hint = `${el.getAttribute('autocomplete') || ''} ${el.getAttribute('name') || ''} ${el.id || ''}`.toLowerCase();
-    return type === 'password' || /current-password|new-password|one-time-code/.test(hint)
-      || /\bcc-(number|csc|exp)|card.?(number|num|no)\b|\b(cvc|cvv|ccnum|cardnumber|securitycode|iban|ssn)\b/.test(hint);
+    const hint = hintOf(el);
+    return (el.getAttribute('type') || '').toLowerCase() === 'password' || /current-password|new-password/.test(hint)
+      || /\bcc-(number|csc|exp)|card.?(number|num|no)\b|\b(cvc|cvv|ccnum|cardnumber|securitycode)\b/.test(hint);
   };
+
+  // Those, and other codes and numbers: never read out, and dotted over in pictures.
+  const secret = (el) => Boolean(el && el.tagName) && (sensitive(el) || /one-time-code|\b(iban|ssn|otp)\b/.test(hintOf(el)));
 
   const valueOf = (el) => {
     const tag = el.tagName.toLowerCase();
@@ -87,26 +92,30 @@ export function install() {
         || (tag === 'input' && !['submit', 'button', 'reset', 'image', 'checkbox', 'radio', 'file', 'range', 'color'].includes((el.type || 'text').toLowerCase()))
         || ['textbox', 'searchbox', 'combobox'].includes((el.getAttribute('role') || '').toLowerCase()),
       control: Boolean(el.matches && el.matches(SELECTOR)),
-      // An embedded page: what is typed or clicked there goes to that page's site.
-      frame: tag === 'iframe' || tag === 'frame' ? String(el.src || '') : '',
+      // An embedded page: what is typed or clicked there goes to the page it shows now, which the
+      // driver looks up itself (the address written on the element may be long out of date).
+      isFrame: tag === 'iframe' || tag === 'frame',
+      rect: tag === 'iframe' || tag === 'frame'
+        ? { left: el.getBoundingClientRect().left + el.clientLeft, top: el.getBoundingClientRect().top + el.clientTop } : null,
       editable: Boolean(el.isContentEditable), scripted: tag !== 'a' || !el.getAttribute('href') || el.getAttribute('href').startsWith('#')
         || /^\s*(javascript|data|vbscript):/i.test(el.getAttribute('href')) || el.hasAttribute('onclick'),
       form: form ? {
         method: (form.getAttribute('method') || 'get').toLowerCase(),
-        secret: Boolean(form.querySelector('input[type="password"], [autocomplete^="cc-"]')),
+        secret: Array.from(form.elements || []).some(sensitive),
       } : null,
     };
   };
 
-  const state = { els: [], beat: Date.now(), masked: [] };
+  const state = { els: [], beat: Date.now(), masked: [], maskTimer: null };
 
-  // True when a click at the control's middle would land on it (or its label), not on something over it.
+  // True when a click at the control's middle would land on it (or its label): not on something
+  // over it, and not on another control inside it (a button in a focusable panel is its own control).
   const reachable = (el, at) => {
     const hit = document.elementFromPoint(at.x, at.y);
     if (!hit) return false;
-    if (hit === el || el.contains(hit)) return true;
+    if (hit === el || hit.closest(SELECTOR) === el) return true;
     const label = hit.closest('label');
-    return Boolean(label && label.control === el) || hit.closest(SELECTOR) === el;
+    return Boolean(label && label.control === el);
   };
 
   const centre = (el) => {
@@ -128,7 +137,10 @@ export function install() {
           const at = centre(el);
           return {
             n: index + 1, role: roleOf(el), name: nameOf(el), value: valueOf(el),
-            x: Math.round(at.x), y: Math.round(at.y), inView: at.x >= 0 && at.y >= 0 && at.x <= vw && at.y <= vh,
+            // A place to click is only given when a click there would reach this control
+            // (one cut off by a scrolling panel has its middle over something else).
+            x: Math.round(at.x), y: Math.round(at.y),
+            inView: at.x >= 0 && at.y >= 0 && at.x <= vw && at.y <= vh && reachable(el, at),
             off: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
           };
         }),
@@ -150,12 +162,13 @@ export function install() {
       }
       return { ...at, what: describe(el), isSelect: el.tagName === 'SELECT', covered: !reachable(el, at) };
     },
-    /** What is under a point, or the focused control when no point is given. */
-    at(x, y) {
+    /** The element under a point, or the focused one when no point is given: its control when it is part of one. */
+    pick(x, y) {
       let el = x === null || x === undefined ? document.activeElement : document.elementFromPoint(x, y);
       if (el && el !== document.body) el = el.closest(SELECTOR) || el;
-      return el && el !== document.body && el !== document.documentElement ? describe(el) : null;
+      return el && el !== document.body && el !== document.documentElement ? el : null;
     },
+    describe,
     /** Focus a control (or keep the focused one) and select what it holds, ready to be typed over. */
     focus(n) {
       const el = n ? state.els[n - 1] : document.activeElement;
@@ -185,19 +198,11 @@ export function install() {
       el.dispatchEvent(new Event('change', { bubbles: true }));
       return true;
     },
-    /** Embedded pages on this one: [{ i, src }]. */
-    frames() {
-      return Array.from(document.querySelectorAll('iframe, frame')).map((el, i) => ({ i, src: String(el.src || '') }));
-    },
-    /** Before a picture: hide the embedded pages named, and dot over secret fields. */
-    mask(hide) {
+    /** Before a picture: dot over this document's secret fields. Put back by unmask(), or by
+     *  itself after `ms` if the driver is gone by then (the page is never left changed). */
+    mask(ms) {
       this.unmask();
-      const frames = Array.from(document.querySelectorAll('iframe, frame'));
-      for (const i of hide || []) {
-        const el = frames[i];
-        if (el) state.masked.push([el, 'visibility', el.style.getPropertyValue('visibility'), el.style.getPropertyPriority('visibility')]);
-        if (el) el.style.setProperty('visibility', 'hidden', 'important');
-      }
+      state.maskTimer = setTimeout(() => this.unmask(), ms || 8000);
       for (const el of document.querySelectorAll('input, textarea')) {
         if (!secret(el) || !el.value || (el.getAttribute('type') || '').toLowerCase() === 'password') continue;
         state.masked.push([el, '-webkit-text-security', el.style.getPropertyValue('-webkit-text-security'), el.style.getPropertyPriority('-webkit-text-security')]);
@@ -206,6 +211,7 @@ export function install() {
       return state.masked.length;
     },
     unmask() {
+      clearTimeout(state.maskTimer);
       for (const [el, prop, value, priority] of state.masked) {
         if (value) el.style.setProperty(prop, value, priority);
         else el.style.removeProperty(prop);

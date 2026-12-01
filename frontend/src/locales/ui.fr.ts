@@ -1570,6 +1570,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.browsers.agentsActOnSitesYouAllow": "Les agents travaillent dans les onglets où vous ouvrez le panneau latéral",
   "ui.browsers.agentsCannotActThere": "Les agents ne peuvent pas y agir (mettez l'extension à jour)",
   "ui.browsers.alwaysAllowedSites": "Sites toujours autorisés",
+  "ui.browsers.anySite": "Les agents peuvent utiliser n'importe quel site dans ce navigateur : « Demander avant un nouveau site » est désactivé dans les réglages de l'extension. Retirer un site ci-dessous ne change rien tant que ce réglage reste désactivé.",
   "ui.browsers.browserHasToBeOnline": "Le navigateur doit être en ligne pour modifier ses sites",
   "ui.browsers.couldNotRemoveSite": "Impossible de retirer le site",
   "ui.browsers.couldNotUnlink": "Impossible de dissocier le navigateur",

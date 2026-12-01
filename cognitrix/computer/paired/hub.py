@@ -51,6 +51,8 @@ class Connection:
     powers: list[str] = field(default_factory=list)
     # A linked browser: the sites its owner always allows agents on.
     sites: list[str] = field(default_factory=list)
+    # A linked browser with "Ask before a new site" off: any site goes.
+    any_site: bool = False
     paused: bool = False
     connected_at: float = field(default_factory=time.time)
     pending: dict[str, asyncio.Future] = field(default_factory=dict)

@@ -73,7 +73,11 @@ async function sync() {
   const wanted = linked(config) && (panels.size > 0 || canAct(config));
   if (wanted && !connection) {
     connection = keepConnected({
-      version, onCall: handleCall, onMessage: handleMessage,
+      version, onCall: handleCall,
+      onMessage: (message) => {
+        if (message.type === 'stop_ack' || message.type === 'turn_end') heardStop(message);
+        return handleMessage(message);
+      },
       onState: (on) => { if (on) flushStops(); },
       onGone: () => {
         connection = null;
@@ -90,20 +94,37 @@ async function sync() {
   flushStops();
 }
 
-// Stops the server has not heard yet (the connection was down when Stop was pressed).
-const unsentStops = [];
+// Stops the server has not said it heard yet (the connection was down when Stop was
+// pressed, or dropped just after). They are kept with the browser session, so a worker
+// that was put to sleep still has them, and sent again on every connection until the
+// server answers or that chat's turn ends.
+const STOP_KEEP_MS = 12 * 3600_000;
+let stopsChanging = Promise.resolve();
 
-function flushStops() {
-  while (unsentStops.length && connection) {
-    const stop = unsentStops[0];
-    if (Date.now() - stop.at < 120_000 && !connection.send({ type: 'stop', session_id: stop.session, turn: stop.turn })) return;
-    unsentStops.shift();
-  }
+function changeStops(fn) {
+  stopsChanging = stopsChanging.then(async () => {
+    const { unsentStops = [] } = await chrome.storage.session.get('unsentStops');
+    const kept = fn(unsentStops.filter((stop) => Date.now() - stop.at < STOP_KEEP_MS));
+    await chrome.storage.session.set({ unsentStops: kept });
+    return kept;
+  }).catch(() => []);
+  return stopsChanging;
+}
+
+async function flushStops() {
+  const stops = await changeStops((list) => list);
+  for (const stop of stops) connection?.send({ type: 'stop', session_id: stop.session, turn: stop.turn });
+}
+
+function heardStop(message) {
+  const session = String(message.session_id || '');
+  const turn = String(message.turn || '');
+  changeStops((list) => list.filter((stop) => !(stop.session === session && (!turn || !stop.turn || stop.turn === turn))));
 }
 
 setStopHandler((session, turn) => {
-  unsentStops.push({ session, turn, at: Date.now() });
-  flushStops();
+  changeStops((list) => [...list.filter((stop) => !(stop.session === session && stop.turn === turn)), { session, turn, at: Date.now() }])
+    .then(flushStops);
 });
 
 // A side panel is open for as long as its port is.
@@ -134,6 +155,7 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     connection = null;
     await releaseAll();
     await forgetTabs(); // tabs shared under the old link are not the new one's
+    await changeStops(() => []);
     await sync();
     return;
   }

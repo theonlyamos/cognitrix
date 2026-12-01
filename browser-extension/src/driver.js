@@ -42,60 +42,67 @@ const GUARD_MS = 4000;           // a page change this soon after an agent's ste
 // ---------------------------------------------------------------------------
 
 // Each tab belongs to one chat of one link: { id, kind: 'shared' | 'agent', chat, link }.
-// A tab just shared from the side panel has no chat until the panel learns
-// which chat its message started, or that chat's agent first uses it.
-async function known() {
-  const [{ agentWork = [] }, config] = await Promise.all([chrome.storage.session.get('agentWork'), load()]);
-  const link = String(config.deviceId || '');
-  const mine = agentWork.filter((entry) => entry.link === link);
-  if (mine.length !== agentWork.length) await chrome.storage.session.set({ agentWork: mine });
-  return { link, tabs: mine };
+// A tab is only put here once its chat is known (the side panel shares it when
+// the server says which chat its message started), so no chat can pick up
+// another's. The list is read, changed and written one change at a time: two
+// shares at once would otherwise each write back a list without the other's tab.
+let changing = Promise.resolve();
+
+function change(fn) {
+  const next = changing.then(async () => {
+    const [{ agentWork = [] }, config] = await Promise.all([chrome.storage.session.get('agentWork'), load()]);
+    const link = String(config.deviceId || '');
+    const mine = agentWork.filter((entry) => entry.link === link && entry.chat);
+    const out = (await fn(mine, link)) || mine;
+    if (out !== mine || mine.length !== agentWork.length) await chrome.storage.session.set({ agentWork: out });
+    return out;
+  });
+  changing = next.catch(() => {});
+  return next;
 }
 
-async function keep(tabs) {
-  await chrome.storage.session.set({ agentWork: tabs });
+/** The tabs agents may use under this link, as they are now. */
+function known() {
+  return change(() => null);
 }
 
 export async function shareTab(tabId, on = true, chat = '') {
-  const { link, tabs } = await known();
-  const had = tabs.find((entry) => entry.id === tabId);
-  const next = tabs.filter((entry) => entry.id !== tabId);
-  if (on) next.push({ id: tabId, kind: had?.kind === 'agent' ? 'agent' : 'shared', chat: String(chat || had?.chat || ''), link });
-  await keep(next);
+  let had = null;
+  await change((tabs, link) => {
+    had = tabs.find((entry) => entry.id === tabId) || null;
+    const next = tabs.filter((entry) => entry.id !== tabId);
+    // Without a chat there is nobody to share it with.
+    if (on && chat) next.push({ id: tabId, kind: had?.kind === 'agent' ? 'agent' : 'shared', chat: String(chat), link });
+    else if (on && had) next.push(had);
+    return next;
+  });
   // Taken back, or handed to another chat: the chat that had it lets go at once.
   if (!on || (had?.chat && chat && had.chat !== chat)) await release(tabId);
 }
 
 export async function isShared(tabId) {
-  return (await known()).tabs.some((entry) => entry.id === tabId);
+  return (await known()).some((entry) => entry.id === tabId);
 }
 
-/** The tabs this chat may use. One shared but not yet claimed becomes this chat's. */
+/** The tabs this chat may use. Looking changes nothing. */
 async function tabsOf(chat) {
-  const { tabs } = await known();
-  let claimed = false;
-  for (const entry of tabs) {
-    if (!entry.chat && chat) {
-      entry.chat = chat;
-      claimed = true;
-    }
-  }
-  if (claimed) await keep(tabs);
-  return tabs.filter((entry) => entry.chat === chat);
+  return chat ? (await known()).filter((entry) => entry.chat === chat) : [];
 }
 
 async function usable(tabId, chat) {
+  if ((await tabsOf(chat)).some((entry) => entry.id === tabId)) return true;
+  // The side panel shares its tab as the turn starts; give that a moment before saying no.
+  await pause(600);
   return (await tabsOf(chat)).some((entry) => entry.id === tabId);
 }
 
 async function forget(tabId) {
-  const { tabs } = await known();
-  await keep(tabs.filter((entry) => entry.id !== tabId));
+  await change((tabs) => tabs.filter((entry) => entry.id !== tabId));
 }
 
 /** Another link, or none: no tab stays the agents'. */
 export async function forgetTabs() {
-  await chrome.storage.session.remove('agentWork');
+  await change(() => []);
   stopped.clear();
 }
 
@@ -116,16 +123,37 @@ function send(tabId, method, params = {}) {
   return chrome.debugger.sendCommand({ tabId }, method, params);
 }
 
+/** A command for the tab's page ('' session) or for an embedded page that runs apart from it. */
+function cmd(tabId, session, method, params = {}) {
+  return chrome.debugger.sendCommand(session ? { tabId, sessionId: session } : { tabId }, method, params);
+}
+
+const AUTO = { autoAttach: true, waitForDebuggerOnStart: false, flatten: true };
+
 function listen() {
   if (listening) return;
   listening = true;
   chrome.debugger.onEvent.addListener((source, method, params) => {
     const tab = attached.get(source.tabId);
     if (!tab) return;
+    if (method === 'Target.attachedToTarget') {
+      // An embedded page of another site runs apart from the tab's own page: keep track of it,
+      // and of the ones inside it, so what it shows now can be checked.
+      const info = params.targetInfo || {};
+      tab.kids.set(params.sessionId, { session: params.sessionId, target: info.targetId, type: info.type, parent: source.sessionId || '' });
+      if (info.type === 'iframe') cmd(source.tabId, params.sessionId, 'Target.setAutoAttach', AUTO).catch(() => {});
+      return;
+    }
+    if (method === 'Target.detachedFromTarget') {
+      tab.kids.delete(params.sessionId);
+      return;
+    }
+    if (source.sessionId) return; // the rest is about the tab's own page
     if (method === 'Fetch.requestPaused') guard(source.tabId, tab, params);
     else if (method === 'Runtime.bindingCalled' && params.name === 'cognitrixStop') stopChat(tab.session, tab.turn);
     else if (method === 'Page.frameNavigated' && !params.frame.parentId) {
       tab.ctxId = 0; // the page changed: its controls have to be looked at again
+      tab.worlds.clear();
       tab.frameId = params.frame.id;
       setTimeout(() => world(source.tabId).catch(() => {}), 400); // put the sign back on the new page
     }
@@ -183,7 +211,8 @@ async function attach(tabId, ctx) {
     } catch (error) {
       throw new Refused('failed', `The browser would not let an agent into that tab (${String(error?.message || error).slice(0, 120)}).`);
     }
-    tab = { ctxId: 0, frameId: '', session: '', turn: '', agent: '', sites: [], blocked: '', shot: null, idle: null, beat: null };
+    tab = { ctxId: 0, frameId: '', session: '', turn: '', agent: '', sites: [], blocked: '', shot: null, idle: null, beat: null,
+      kids: new Map(), worlds: new Map() };
     // Keeps the sign in the page up; it takes itself away when these stop coming.
     tab.beat = setInterval(() => {
       if (tab.ctxId) send(tabId, 'Runtime.evaluate', { expression: 'globalThis.__cgx && __cgx.beat()', contextId: tab.ctxId }).catch(() => {});
@@ -195,6 +224,7 @@ async function attach(tabId, ctx) {
     await send(tabId, 'Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] });
     const tree = await send(tabId, 'Page.getFrameTree');
     tab.frameId = tree.frameTree.frame.id;
+    await send(tabId, 'Target.setAutoAttach', AUTO).catch(() => {});
     badge();
   }
   tab.session = String(ctx.session_id || '');
@@ -351,8 +381,15 @@ async function openApp(args, ctx) {
   if (!siteOk(site, config, ctx.sites || [])) throw new Refused(`site_not_allowed:${site}`);
   // An empty tab first, so the guard is watching before the address (and any redirect) loads.
   const created = await chrome.tabs.create({ url: 'about:blank', active: false });
-  const { link, tabs } = await known();
-  await keep([...tabs, { id: created.id, kind: 'agent', chat: String(ctx.session_id || ''), link }]);
+  const chat = String(ctx.session_id || '');
+  await change((tabs, link) => [...tabs.filter((entry) => entry.id !== created.id), { id: created.id, kind: 'agent', chat, link }]);
+  // It did not open: no empty tab is left behind, and the agent is told so.
+  const failed = async (refusal) => {
+    await release(created.id);
+    await forget(created.id);
+    await chrome.tabs.remove(created.id).catch(() => {});
+    throw refusal;
+  };
   try {
     // The agent's tabs sit together in a group named for what they are.
     const [group] = await chrome.tabGroups.query({ title: GROUP_TITLE, windowId: created.windowId });
@@ -361,53 +398,216 @@ async function openApp(args, ctx) {
   } catch {
     // tab groups are a nicety
   }
-  await attach(created.id, ctx);
-  acted();
-  await send(created.id, 'Page.navigate', { url });
+  let tab;
+  let went;
+  try {
+    tab = await attach(created.id, ctx);
+    acted();
+    went = await send(created.id, 'Page.navigate', { url });
+  } catch (error) {
+    return failed(error instanceof Refused ? error : new Refused('failed', 'The browser could not open that address.'));
+  }
   await pause(300);
+  let there = true;
   for (let i = 0; i < 40; i += 1) {
     const now = await chrome.tabs.get(created.id).catch(() => null);
+    there = Boolean(now);
     if (!now || now.status === 'complete') break;
     await pause(250);
   }
-  await settle(created.id, 100);
+  if (tab.blocked) return failed(new Refused(`site_not_allowed:${tab.blocked}`));
+  if (!there) return failed(new Refused('failed', 'The tab was closed before the page opened.'));
+  if (went?.errorText) {
+    return failed(new Refused('failed', `That address did not open (${String(went.errorText).replace(/^net::/, '').slice(0, 60)}). Check it and try again.`));
+  }
   return `Opened tab ${created.id} in the background. Look at it with look_at_window.`;
 }
 
-/** Embedded pages the agent may not see: of another site that is not allowed, or never allowed. */
-async function hiddenFrames(tabId, site, ctx) {
-  const config = await load();
-  const frames = await evaluate(tabId, '__cgx.frames()').catch(() => []);
-  return (frames || []).filter((frame) => frameRefusal(frame.src, site, config, ctx)).map((frame) => frame.i);
+// ---------------------------------------------------------------------------
+// Embedded pages
+// ---------------------------------------------------------------------------
+// What an embedded frame shows is taken from the browser's own record of the page it has
+// loaded now, never from the address written on its element: a redirect, a later navigation
+// or a frame inside a frame would otherwise go unseen. One that can't be checked is treated
+// as not allowed.
+
+const MASK_MS = 8000; // a mask left behind (the debugger went mid-picture) lifts itself after this
+const HIDE = `function (ms) {
+  const s = this.style, v = s.getPropertyValue('visibility'), p = s.getPropertyPriority('visibility');
+  s.setProperty('visibility', 'hidden', 'important');
+  let done = false;
+  const back = () => { if (done) return; done = true; if (v) s.setProperty('visibility', v, p); else s.removeProperty('visibility'); };
+  setTimeout(back, ms);
+  return back;
+}`;
+
+const urlOf = (frame) => String(frame?.unreachableUrl || frame?.url || '');
+
+async function treeOf(tabId, session) {
+  return (await cmd(tabId, session, 'Page.getFrameTree')).frameTree;
+}
+
+function findFrame(node, id) {
+  if (!node) return null;
+  if (node.frame.id === id) return node;
+  for (const child of node.childFrames || []) {
+    const found = findFrame(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+/** The driver's world inside a frame (the tab's own page, or an embedded one). */
+async function frameWorld(tabId, tab, session, frameId) {
+  if (!session && frameId === tab.frameId) return world(tabId);
+  const key = `${session}|${frameId}`;
+  const had = tab.worlds.get(key);
+  if (had) {
+    try {
+      const alive = await cmd(tabId, session, 'Runtime.evaluate', { expression: 'typeof __cgx', contextId: had, returnByValue: true });
+      if (alive.result?.value === 'object') return had;
+    } catch {
+      // that frame went on to another page
+    }
+  }
+  const made = await cmd(tabId, session, 'Page.createIsolatedWorld', { frameId, worldName: WORLD });
+  await cmd(tabId, session, 'Runtime.evaluate', { expression: `(${install.toString()})()`, contextId: made.executionContextId, returnByValue: true });
+  tab.worlds.set(key, made.executionContextId);
+  return made.executionContextId;
 }
 
 /** Why an embedded page is off limits ('' when it is fine): its site, or 'never'. */
-function frameRefusal(src, site, config, ctx) {
-  const inner = siteOf(src);
+function frameRefusal(url, site, config, ctx) {
+  const inner = siteOf(url);
   if (!inner || inner === site) return ''; // same site, or no page of its own (about:blank, srcdoc)
-  if (neverAllowed(src, config.server)) return 'never';
+  if (neverAllowed(url, config.server)) return 'never';
   return siteOk(inner, config, ctx.sites || []) ? '' : inner;
 }
 
-/** Refuse a click or typing that would land in an embedded page the agent may not use. */
-async function frameCheck(what, site, ctx) {
-  if (!what?.frame) return;
-  const refusal = frameRefusal(what.frame, site, await load(), ctx);
-  if (refusal === 'never') throw new Refused('never_allowed', 'Agents can never work in that embedded page.');
-  if (refusal) throw new Refused(`site_not_allowed:${refusal}`);
+const UNCHECKED = 'That part of the page is an embedded page that could not be checked, so nothing was done there. Look at the tab again.';
+
+/** What is under a point (or focused, with no point), followed into embedded pages:
+ *  { what, inside: [the address each embedded page it is in shows now] }. */
+async function pinpoint(tabId, tab, point) {
+  let session = '';
+  let frameId = tab.frameId;
+  let at = point;
+  let what = null;
+  const inside = [];
+  for (let depth = 0; depth < 8; depth += 1) {
+    const contextId = await frameWorld(tabId, tab, session, frameId);
+    const picked = await cmd(tabId, session, 'Runtime.evaluate', { expression: `__cgx.pick(${at ? `${Number(at.x)}, ${Number(at.y)}` : 'null, null'})`, contextId });
+    const objectId = picked.result?.objectId;
+    if (!objectId) break; // nothing there (or nothing focused) in this page: `what` is its frame, if any
+    const told = await cmd(tabId, session, 'Runtime.callFunctionOn', { objectId, functionDeclaration: 'function () { return __cgx.describe(this); }', returnByValue: true });
+    what = told.result?.value || null;
+    if (!what?.isFrame) break;
+    const child = (await cmd(tabId, session, 'DOM.describeNode', { objectId })).node?.frameId;
+    if (!child) throw new Refused('look_again', UNCHECKED);
+    const kid = [...tab.kids.values()].find((item) => item.target === child);
+    let frame;
+    if (kid) {
+      session = kid.session;
+      frame = (await treeOf(tabId, session)).frame;
+    } else {
+      frame = findFrame(await treeOf(tabId, session), child)?.frame;
+    }
+    if (!frame) throw new Refused('look_again', UNCHECKED);
+    inside.push(urlOf(frame));
+    frameId = child;
+    if (at) at = { x: at.x - what.rect.left, y: at.y - what.rect.top };
+    if (depth === 7) throw new Refused('look_again', UNCHECKED);
+  }
+  return { what, inside };
 }
 
-async function screenshot(tabId, view, site, ctx) {
+/** `pinpoint`, with anything unexpected in an embedded page read as "could not be checked". */
+async function locate(tabId, tab, point, site, ctx) {
+  let found;
+  try {
+    found = await pinpoint(tabId, tab, point);
+  } catch (error) {
+    if (error instanceof Refused) throw error;
+    throw new Refused('look_again', UNCHECKED);
+  }
+  // A click or typing that would land in an embedded page the agent may not use is refused.
+  const config = await load();
+  for (const url of found.inside) {
+    const refusal = frameRefusal(url, site, config, ctx);
+    if (refusal === 'never') throw new Refused('never_allowed', 'Agents can never work in that embedded page.');
+    if (refusal) throw new Refused(`site_not_allowed:${refusal}`);
+  }
+  return found.what;
+}
+
+/** Before a picture: blank every embedded page the agent may not see (or that can't be
+ *  checked), and dot over secret fields in the page and in every embedded page it may see.
+ *  Returns how to put it all back. Throws when something could not be covered. */
+async function cover(tabId, tab, site, ctx) {
+  const config = await load();
+  const undo = [];
+  const hide = async (session, frameId) => {
+    const owner = await cmd(tabId, session, 'DOM.getFrameOwner', { frameId });
+    const node = await cmd(tabId, session, 'DOM.resolveNode', { backendNodeId: owner.backendNodeId });
+    const done = await cmd(tabId, session, 'Runtime.callFunctionOn', { objectId: node.object.objectId, functionDeclaration: HIDE, arguments: [{ value: MASK_MS }] });
+    const back = done.result?.objectId;
+    if (!back) throw new Error('not hidden');
+    undo.push(() => cmd(tabId, session, 'Runtime.callFunctionOn', { objectId: back, functionDeclaration: 'function () { this(); }' }));
+  };
+  const dot = async (session, frameId) => {
+    const contextId = await frameWorld(tabId, tab, session, frameId);
+    undo.push(() => cmd(tabId, session, 'Runtime.evaluate', { expression: '__cgx.unmask()', contextId }));
+    await cmd(tabId, session, 'Runtime.evaluate', { expression: `__cgx.mask(${MASK_MS})`, contextId });
+  };
+  const scan = async (session, node, depth) => {
+    const inner = [];
+    for (const child of node.childFrames || []) inner.push({ session, id: child.frame.id, frame: child.frame, node: child });
+    for (const kid of tab.kids.values()) {
+      if (kid.parent !== session || kid.type !== 'iframe') continue;
+      const tree = await treeOf(tabId, kid.session).catch(() => null);
+      inner.push({ session: kid.session, id: kid.target, frame: tree?.frame, node: tree });
+    }
+    for (const item of inner) {
+      let shown = Boolean(item.frame) && depth < 6 && !frameRefusal(urlOf(item.frame), site, config, ctx);
+      if (shown) {
+        try {
+          await dot(item.session, item.id);
+        } catch {
+          shown = false; // its fields could not be covered: the whole frame is
+        }
+      }
+      if (shown) await scan(item.session, item.node, depth + 1);
+      else await hide(session, item.id);
+    }
+  };
+  try {
+    await dot('', tab.frameId);
+    await scan('', await treeOf(tabId, ''), 0);
+  } catch (error) {
+    await uncover(undo);
+    throw error;
+  }
+  return undo;
+}
+
+async function uncover(undo) {
+  for (const back of undo.reverse()) await back().catch(() => {});
+}
+
+async function screenshot(tabId, tab, view, site, ctx) {
   const scale = Math.min(1, SHOT_WIDTH / view.width);
   // The part of the page on screen: clicks are given in the same terms.
   const clip = { x: view.scrollX || 0, y: view.scrollY || 0, width: view.width, height: view.height, scale };
   let out = null;
+  let undo = [];
   try {
-    await evaluate(tabId, `__cgx.mask(${JSON.stringify(await hiddenFrames(tabId, site, ctx))})`);
+    undo = await cover(tabId, tab, site, ctx);
     const take = send(tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 70, clip });
     out = await Promise.race([take, pause(6000).then(() => null)]);
+  } catch {
+    out = null; // something could not be covered: no picture is better than one that shows it
   } finally {
-    await evaluate(tabId, '__cgx.unmask()').catch(() => {});
+    await uncover(undo);
   }
   if (!out?.data) return null;
   let width = Math.round(view.width * scale * view.ratio);
@@ -431,7 +631,7 @@ function describeControl(control) {
 async function lookAtWindow(args, ctx) {
   const { tabId, tab, site } = await open(args.window_id, ctx);
   const view = await evaluate(tabId, '__cgx.collect()');
-  const shot = await screenshot(tabId, view, site, ctx);
+  const shot = await screenshot(tabId, tab, view, site, ctx);
   tab.shot = shot ? { factor: shot.factor } : { factor: 1 };
   tab.view = { width: view.width, height: view.height };
   const normal = Boolean(ctx.coords_normalized);
@@ -440,7 +640,7 @@ async function lookAtWindow(args, ctx) {
     lines.push(normal ? 'Screenshot attached. Give x and y for click_in_window on a 0-1000 grid of it.'
       : `Screenshot attached: ${shot.width}x${shot.height} pixels. Give click_in_window coordinates in its pixels.`);
   } else {
-    lines.push('(No picture this time: the browser only pictures a tab that is showing. Use the control list.)');
+    lines.push('(No picture this time: the tab is not showing, or part of it could not be covered. Use the control list.)');
   }
   if (view.pageHeight > view.height + 40) {
     lines.push(`The page is longer than the screen (scrolled ${view.scrollY} of ${view.pageHeight} pixels). Controls further down are listed too; using one scrolls to it.`);
@@ -515,8 +715,7 @@ async function clickElement(args, ctx) {
 async function clickInWindow(args, ctx) {
   const { tabId, tab, site } = await open(args.window_id, ctx);
   const point = pagePoint(tab, args.x, args.y, ctx);
-  const what = await evaluate(tabId, `__cgx.at(${point.x}, ${point.y})`);
-  await frameCheck(what, site, ctx);
+  const what = await locate(tabId, tab, point, site, ctx);
   needsOk(clickNeedsOk(what, site), ctx);
   await click(tabId, point.x, point.y, { button: args.button === 'right' ? 'right' : 'left', count: args.double ? 2 : 1 });
   await settle(tabId);
@@ -556,8 +755,7 @@ async function typeInWindow(args, ctx) {
   if (args.x !== undefined && args.x !== null && args.y !== undefined && args.y !== null) {
     const point = pagePoint(tab, args.x, args.y, ctx);
     // The click that puts the cursor there is a click like any other.
-    const spot = await evaluate(tabId, `__cgx.at(${point.x}, ${point.y})`);
-    await frameCheck(spot, site, ctx);
+    const spot = await locate(tabId, tab, point, site, ctx);
     if (spot?.control && !spot.field) {
       throw new Refused('look_again', `(${args.x},${args.y}) is ${spot.role} ${JSON.stringify(spot.name || '')} now, not a field, so nothing was typed. Look at the tab again.`);
     }
@@ -565,13 +763,12 @@ async function typeInWindow(args, ctx) {
     await click(tabId, point.x, point.y);
     await pause(120);
   }
-  const what = await evaluate(tabId, '__cgx.at(null, null)');
-  await frameCheck(what, site, ctx);
+  const what = await locate(tabId, tab, null, site, ctx);
   let text = String(args.text ?? '');
   const submit = /\r?\n$/.test(text);
   if (submit) text = text.replace(/\r?\n$/, '');
-  needsOk(typeNeedsOk(what, site), ctx);
-  if (submit) needsOk(keyNeedsOk(what, site), ctx);
+  // Typing and the Enter after it are one step to say yes to, not two that ask in turn.
+  needsOk([typeNeedsOk(what, site), submit ? keyNeedsOk(what, site) : ''].filter(Boolean).join(', then '), ctx);
   await typeText(tabId, text);
   if (submit) await key(tabId, parseKeys('enter'));
   await settle(tabId, submit ? 350 : 150);
@@ -579,7 +776,7 @@ async function typeInWindow(args, ctx) {
 }
 
 async function pressKey(args, ctx) {
-  const { tabId, site } = await open(args.window_id, ctx);
+  const { tabId, tab, site } = await open(args.window_id, ctx);
   const parsed = parseKeys(args.keys);
   if (!parsed) throw new Refused('failed', `"${String(args.keys).slice(0, 40)}" is not a key. Use names like enter, tab, down, ctrl+a.`);
   // Shortcuts that belong to the browser itself (close tab, new window) are not the page's to get.
@@ -587,8 +784,7 @@ async function pressKey(args, ctx) {
     throw new Refused('failed', "That shortcut belongs to the browser, not the page, and isn't pressed for agents.");
   }
   // Enter or Space on a focused button presses it; Enter in a form field submits the form.
-  const focused = await evaluate(tabId, '__cgx.at(null, null)');
-  await frameCheck(focused, site, ctx);
+  const focused = await locate(tabId, tab, null, site, ctx);
   if (activates(parsed)) needsOk(keyNeedsOk(focused, site, parsed.key === 'Enter' && !(parsed.modifiers & 8)), ctx);
   await key(tabId, parsed);
   await settle(tabId);

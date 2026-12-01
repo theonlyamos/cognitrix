@@ -1570,6 +1570,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.browsers.agentsActOnSitesYouAllow": "Los agentes trabajan en las pestañas donde abres el panel lateral",
   "ui.browsers.agentsCannotActThere": "Los agentes no pueden actuar allí (actualiza la extensión)",
   "ui.browsers.alwaysAllowedSites": "Sitios siempre permitidos",
+  "ui.browsers.anySite": "Los agentes pueden usar cualquier sitio en este navegador: «Preguntar antes de un sitio nuevo» está desactivado en los ajustes de la extensión. Quitar un sitio de abajo no cambia nada hasta que se vuelva a activar.",
   "ui.browsers.browserHasToBeOnline": "El navegador tiene que estar en línea para cambiar sus sitios",
   "ui.browsers.couldNotRemoveSite": "No se pudo quitar el sitio",
   "ui.browsers.couldNotUnlink": "No se pudo desvincular el navegador",

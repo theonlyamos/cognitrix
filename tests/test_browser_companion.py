@@ -896,13 +896,26 @@ async def test_a_browser_reports_its_sites_and_stop_ends_only_its_owners_turn(db
                     break
                 await asyncio.sleep(0.05)
             assert stopped == [('u1', 'chat-7')] and conn.sites == ['shop.example', 'mail.example']
+            # Every Stop is answered, so the browser knows it can stop repeating it.
+            acks = [json.loads(await ws.recv()) for _ in range(3)]
+            assert [a['type'] for a in acks] == ['stop_ack'] * 3 and acks[2]['session_id'] == 'chat-7'
+            # "Ask before a new site" off is known to the server; taking a site off the list reaches a running turn.
+            act.note_always('chat-7', 'mail.example')
+            await ws.send(json.dumps({'type': 'state', 'powers': ['page', 'act'], 'paused': False,
+                                      'sites': ['shop.example'], 'ask_sites': False}))
+            for _ in range(100):
+                if conn.any_site:
+                    break
+                await asyncio.sleep(0.05)
+            assert conn.any_site and conn.sites == ['shop.example'] and act.turn_sites('chat-7') == []
 
             assert await act.allow_always(out['device_id'], 'docs.example')
             assert json.loads(await ws.recv()) == {'type': 'grant', 'host': 'docs.example', 'scope': 'always'}
     finally:
         srv.should_exit = True
         await task
-    assert store.view(await store.device_of('u1', out['device_id']))['sites'] == ['shop.example', 'mail.example']
+    assert store.view(await store.device_of('u1', out['device_id']))['sites'] == ['shop.example']
+    assert store.view(await store.device_of('u1', out['device_id']))['any_site'] is True
 
 
 async def test_removing_an_always_allowed_site_needs_the_browser_online(tab):
@@ -919,34 +932,126 @@ async def test_removing_an_always_allowed_site_needs_the_browser_online(tab):
     assert offline.value.status_code == 409
 
 
+async def _chat(**fields):
+    from cognitrix.sessions.base import Session
+    chat = Session(agent_id='a1', user_id='u1', **fields)
+    await chat.save()
+    return chat
+
+
 async def test_sharing_a_tab_makes_the_chat_work_in_the_browser_on_that_site(db):
     from cognitrix.api.routes import browser as routes
-
-    class Chat(SimpleNamespace):
-        async def save(self):
-            self.saved = True
+    from cognitrix.sessions.base import Session
 
     off = await store.device_of('u1', (await _link(powers=['page']))['device_id'])
     with pytest.raises(HTTPException) as no_act:
-        await routes._let_agent_act(off, Chat(computer=None, granted_access=None, run_id=None), 'https://shop.example/')
+        await routes._let_agent_act(off, await _chat(), 'https://shop.example/')
     assert no_act.value.status_code == 403
 
     device = await store.device_of('u1', (await _link(powers=['page', 'act']))['device_id'])
-    chat = Chat(computer=None, granted_access={'tools': ['bash'], 'apps': []}, run_id=None)
-    await routes._let_agent_act(device, chat, 'https://www.shop.example/cart')
-    assert chat.computer == str(device.id) and chat.saved
-    assert chat.granted_access['sites'] == ['shop.example'] and chat.granted_access['tools'] == ['bash']
-    # The same chat moved to another browser: the first one's sites don't come along.
+    chat = await _chat(granted_access={'tools': ['bash'], 'apps': []})
+    assert await routes._let_agent_act(device, chat, 'https://www.shop.example/cart') is False
+    kept = await Session.get(chat.id)
+    assert chat.computer == str(device.id) == kept.computer
+    assert kept.granted_access['sites'] == ['shop.example'] and kept.granted_access['tools'] == ['bash']
+    # The same chat moved to another browser: the first one's sites don't come along, and the panel is told.
     other = await store.device_of('u1', (await _link(_ctx(sid='sid-2'), powers=['page', 'act']))['device_id'])
-    await routes._let_agent_act(other, chat, 'https://mail.example/inbox')
+    assert await routes._let_agent_act(other, chat, 'https://mail.example/inbox') is True
     assert chat.computer == str(other.id) and chat.granted_access['sites'] == ['mail.example']
     assert chat.granted_access['tools'] == ['bash']
+    # A very long address is fine: only its site is kept.
+    await routes._let_agent_act(other, chat, 'https://docs.example/' + 'a' * 1500 + '?q=' + 'b' * 300)
+    assert (await Session.get(chat.id)).granted_access['sites'] == ['mail.example', 'docs.example']
     for bad in ('chrome://settings', 'file:///C:/x.html'):
         with pytest.raises(HTTPException) as wrong:
-            await routes._let_agent_act(device, Chat(computer=None, granted_access=None, run_id=None), bad)
+            await routes._let_agent_act(device, await _chat(), bad)
         assert wrong.value.status_code == 400
     with pytest.raises(HTTPException):
-        await routes._let_agent_act(device, Chat(computer=None, granted_access=None, run_id='r1'), 'https://shop.example')
+        await routes._let_agent_act(device, await _chat(run_id='r1'), 'https://shop.example')
+
+
+async def test_binding_a_tab_never_writes_the_chats_messages(db):
+    """An Ask that loaded the chat before another turn saved its exchange must not put the old copy back."""
+    from cognitrix.api.routes import browser as routes
+    from cognitrix.sessions.base import Session
+
+    device = await store.device_of('u1', (await _link(powers=['page', 'act']))['device_id'])
+    chat = await _chat()
+    stale = await Session.get(chat.id)                      # the second request's copy, loaded early
+    fresh = await Session.get(chat.id)                      # the first request's turn saves its exchange
+    fresh.chat = [{'role': 'user', 'content': 'First question'}, {'role': 'assistant', 'content': 'First answer'}]
+    await fresh.save()
+    await routes._let_agent_act(device, stale, 'https://shop.example/')
+    kept = await Session.get(chat.id)
+    assert [m['content'] for m in kept.chat] == ['First question', 'First answer']
+    assert kept.computer == str(device.id) and kept.granted_access['sites'] == ['shop.example']
+
+
+async def test_two_asks_for_one_chat_cannot_both_get_going(db, turns, monkeypatch):
+    """The chat is reserved before it is loaded: the second Ask is turned away having read and written nothing."""
+    from cognitrix.api.routes import agents
+    from cognitrix.api.routes import browser as routes
+
+    await _link()
+    gate = asyncio.Event()
+    loads = []
+    resolve = agents._resolve_generate_session
+
+    async def slow(agent, session_id, ctx):
+        loads.append(session_id)
+        await gate.wait()
+        return await resolve(agent, session_id, ctx)
+
+    monkeypatch.setattr(agents, '_resolve_generate_session', slow)
+    first = asyncio.create_task(_ask(routes.AskBody(agent_id='a1', message='One', session_id='s-1')))
+    await asyncio.sleep(0.05)
+    with pytest.raises(HTTPException) as second:
+        await _ask(routes.AskBody(agent_id='a1', message='Two', session_id='s-1'))
+    assert second.value.status_code == 409 and loads == ['s-1']
+    gate.set()
+    assert (await first)[0][0] == 'start' and turns.started == ['s-1']
+    # The reservation is over once the turn has started (or failed): the chat can be asked again.
+    assert routes._asking == set()
+    await _ask(routes.AskBody(agent_id='a1', message='Three', session_id='s-1'))
+    with pytest.raises(HTTPException):
+        await _ask(routes.AskBody(agent_id='nope', message='Four', session_id='s-1'))
+    assert routes._asking == set()
+
+
+async def test_a_site_taken_off_the_list_in_the_extension_leaves_the_running_turn(tab):
+    from cognitrix.browser import act
+
+    act.note_always('chat-1', 'always.example')
+    assert act.turn_sites('chat-1') == ['shop.example', 'always.example']
+    act.sites_changed('another-browser', [])
+    assert 'always.example' in act.turn_sites('chat-1')
+    act.sites_changed(tab.device_id, ['mail.example'])        # what the extension now reports
+    assert act.turn_sites('chat-1') == ['shop.example']        # the chat's own grant stays
+
+
+async def test_a_stopped_turn_runs_nothing_more_in_the_browser(tab):
+    """Stop also holds for a turn that is not a chat run (a programmatic one): its calls are refused."""
+    from cognitrix.browser import act
+
+    assert 'done' in await act.run_in_browser('Click Element', {'window_id': 5, 'element': 1})
+    calls = len(tab.calls)
+    assert act.stop_from_browser(tab.device_id, 'chat-1', 'another-turn') is False and not act.turn_stopped('chat-1')
+    assert act.stop_from_browser(tab.device_id, 'chat-1', act._turns['chat-1']['turn']) is True
+    out = await act.run_in_browser('Click Element', {'window_id': 5, 'element': 1})
+    assert 'pressed Stop' in out and len(tab.calls) == calls
+
+
+async def test_a_browser_that_allows_any_site_says_so_and_a_switched_off_server_offers_none(db, monkeypatch):
+    from cognitrix import browser
+    from cognitrix.models.paired_device import PairedDevice
+
+    out = await _link(powers=['page', 'act'])
+    device = await store.device_of('u1', out['device_id'])
+    assert store.view(device)['any_site'] is False and 'act' in store.view(device)['powers']
+    await PairedDevice.update_one({'id': device.id}, {'any_site': True})
+    assert store.view(await store.device_of('u1', out['device_id']))['any_site'] is True
+    monkeypatch.setattr(browser, 'companion_on', lambda: False)
+    assert store.view(device)['powers'] == []
 
 
 async def test_a_chat_keeps_its_site_grants_apart_from_tools_and_apps():

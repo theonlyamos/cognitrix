@@ -115,8 +115,7 @@ function drawChip() {
 }
 
 /** Can an agent work in the tab the panel sits beside? '' when it can, else why not. */
-function actProblem() {
-  const tab = state.tab;
+function actProblem(tab = state.tab) {
   if (state.config?.paused) return 'paused';
   if (!tab?.url) return 'no-tab';
   return neverAllowed(tab.url, state.config.server);
@@ -133,6 +132,14 @@ async function allowSite(url) {
   const ok = await chrome.permissions.request({ origins: [originPattern(origin)] }).catch(() => false);
   if (ok) await lookAtTab();
   else explainSharing();
+}
+
+function originOf(url) {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return url;
+  }
 }
 
 function explainSharing() {
@@ -175,8 +182,7 @@ function refuse(why) {
 /** Read the page the chip shows. Null when it can't be read or isn't shared;
  *  throws Moved when the tab no longer shows that page. The text, the
  *  selection and the picture all come from one document in one tab. */
-async function readCurrent() {
-  const tab = state.tab;
+async function readCurrent(tab = state.tab) {
   if (!tab || (await mayShare({}))) return null;
   if (!pinned) {
     const front = await activeTab();
@@ -195,8 +201,20 @@ async function readCurrent() {
     const after = shot ? await sameDocument(tab, page) : null;
     if (shot && after?.active) page.shot = shot;
   }
+  tab.doc = page.doc; // which document this was, for a last check before anything is sent
   delete page.doc;
   return page;
+}
+
+/** Is `tab` (as it was when the message was written) still the tab beside the panel, on the same page? */
+async function unchanged(tab) {
+  if (!tab) return true;
+  if (state.tab?.id !== tab.id) return false;
+  const now = await chrome.tabs.get(tab.id).catch(() => null);
+  if (!now || now.windowId !== tab.windowId) return false;
+  const seen = tab.canRead ? await inject(tab.id, () => ({ url: location.href, doc: performance.timeOrigin })) : null;
+  if (seen) return seen.url === tab.url && (!tab.doc || seen.doc === tab.doc);
+  return !now.url || !tab.url || now.url === tab.url;
 }
 
 // ---------------------------------------------------------------------------
@@ -326,6 +344,9 @@ async function submit(text) {
   state.stopWanted = false;
   state.turnStarted = false;
   const message = String(text ?? $('input').value).trim();
+  // The tab this message is about, taken once: the page that is read, the tab the agent is
+  // let into and the site it is allowed are all this one, whatever comes to the front meanwhile.
+  const tab = state.tab ? { ...state.tab } : null;
   let page = null;
   let reply = null;
   let asked = null;
@@ -345,7 +366,7 @@ async function submit(text) {
       refuse(why);
       return;
     }
-    if (state.include && state.config.page !== false && state.tab?.canRead) page = await readCurrent();
+    if (state.include && state.config.page !== false && tab?.canRead) page = await readCurrent(tab);
     if ((!message && !page) || state.stopWanted) return;
     // Reading takes a moment: pause, "Ask about pages" or the picture may have been switched off meanwhile.
     why = await mayShare(page);
@@ -354,6 +375,8 @@ async function submit(text) {
       refuse(why);
       return;
     }
+    const actTab = tab && !actProblem(tab) ? tab : null;
+    if ((page || actTab) && !(await unchanged(tab))) throw new Moved();
     banner('');
     $('input').value = '';
     grow();
@@ -361,19 +384,20 @@ async function submit(text) {
     reply = addMessage('agent', '');
     reply.classList.add('dots');
     state.abort = new AbortController();
-    // The tab the panel sits beside is the agent's to work in, from this message on.
-    const actTab = !actProblem() ? state.tab : null;
-    if (actTab) await chrome.runtime.sendMessage({ type: 'share-tab', tabId: actTab.id, on: true, chat: state.sessionId || '' });
+    // The tab the panel sat beside is the agent's to work in, from this message on. It is
+    // shared when the server says which chat the message started, never before: a message
+    // that fails shares nothing, and no other chat can pick the tab up.
     await ask({ agent_id: agentId, message, page: page || undefined, session_id: state.sessionId || undefined,
       project_id: state.sessionId ? undefined : state.config.projectId || undefined,
-      act_on: actTab ? actTab.url : undefined },
+      act_on: actTab ? originOf(actTab.url) : undefined }, // only the site is needed, not the whole address
     (event, data) => {
       if (event === 'start') {
         delivered = true;
         state.turnStarted = true;
         state.sessionId = String(data.session_id || state.sessionId);
-        // The tab is this chat's alone, now that the chat is known.
         if (actTab && state.sessionId) chrome.runtime.sendMessage({ type: 'share-tab', tabId: actTab.id, on: true, chat: state.sessionId }).catch(() => {});
+        // The chat had been set to work on another computer in Cognitrix: say that asking here changed it.
+        if (data.moved) banner('This chat now works in this browser again. Pick its usual computer in Cognitrix to change that.', '');
         $('open').disabled = !state.sessionId;
         if (state.stopWanted) stopTurn();
       } else if (event === 'chunk') {

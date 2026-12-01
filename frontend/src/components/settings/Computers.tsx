@@ -374,6 +374,9 @@ function BrowserRow({ device, onRemove, onChange }: { device: PairedDevice; onRe
           )}
         </div>
       </div>
+      {acts && device.any_site && (
+        <p className="mt-2.5 pl-[30px] text-[12px] leading-snug text-fg-dim">{tr('ui.browsers.anySite')}</p>
+      )}
       {acts && sites.length > 0 && (
         <div className="mt-2.5 pl-[30px]">
           <div className="text-[12px] font-medium text-fg-dim">{tr('ui.browsers.alwaysAllowedSites')}</div>

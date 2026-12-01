@@ -503,6 +503,7 @@ _CREDENTIAL_MIGRATION_COLUMNS = (
 
 _PAIRED_DEVICE_MIGRATION_COLUMNS = (
     ('sites_json', 'TEXT'),
+    ('any_site', 'BOOLEAN'),
     ('sent_tasks', 'TEXT'),
     ('sign_in_sid', 'TEXT'),
     ('tailnet_node', 'TEXT'),

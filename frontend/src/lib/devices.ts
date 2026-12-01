@@ -26,6 +26,8 @@ export interface PairedDevice {
   client?: 'pc' | 'browser';
   /** A browser's always-allowed sites: where agents may act without asking for the site. */
   sites?: string[];
+  /** A linked browser with "Ask before a new site" off: agents may use any site there. */
+  any_site?: boolean;
 }
 
 /** A PC on my tailnet asking to pair without a code, waiting for my yes. */

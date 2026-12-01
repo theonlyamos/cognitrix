@@ -90,7 +90,8 @@ address only.
    done. That chat now works in this browser, and may use that tab and its
    site. There is nothing to switch on.
 2. Back in Cognitrix the chat's computer chip shows the browser under **Your
-   browsers**. Pick the usual computer there to end it. Files, commands and
+   browsers**. Pick the usual computer there to end it. Asking from the side
+   panel again puts the chat back in the browser, and the panel says so. Files, commands and
    the agent's own sandbox are unchanged: only the tabs are yours.
 
 What keeps it in bounds:
@@ -99,7 +100,12 @@ What keeps it in bounds:
   ones it opened itself (kept together in a tab group named Cognitrix). A tab
   belongs to the chat it was shared with: another chat, even on the same
   browser, cannot list or use it, and linking the browser again (or to
-  another account) drops every shared tab. Your other tabs are never listed.
+  another account) drops every shared tab. A tab is shared only once the
+  server has taken your message, so a message that fails shares nothing. The
+  tab and site are the ones the panel sat beside when you sent the message;
+  if that tab changes page or another tab comes to the front before it is
+  sent, nothing is sent and the panel asks you to try again. Your other tabs
+  are never listed.
 - **Sites.** The agent may only read and act on sites you allowed. Asking
   from the side panel on a tab allows that tab's site for the chat. When it
   needs another one, a link it pressed stays unopened and a card in the chat
@@ -108,21 +114,27 @@ What keeps it in bounds:
   Computers on the web, where you can remove a site while the browser is
   online; removing one takes effect at once, also for a turn that is
   running). A chat's own sites are dropped when the chat moves to another
-  browser or computer. Turn **Ask before a new site** off in the extension's
-  settings to let agents use any site without a card. Cognitrix itself, the
+  browser or computer. Removing a site in the extension's own settings does
+  the same. Turn **Ask before a new site** off in the extension's settings to
+  let agents use any site without a card; Settings > Computers then says so. Cognitrix itself, the
   extension stores and the browser's own pages can never be allowed.
-- **Embedded pages.** A page inside the page (an embedded frame) that comes
-  from a site you have not allowed is blanked out of the picture the agent
-  gets, left out of the text, and cannot be clicked or typed into.
+- **Embedded pages.** A page inside the page (an embedded frame) that shows
+  a site you have not allowed is blanked out of the picture the agent gets,
+  left out of the text, and cannot be clicked or typed into. What counts is
+  the page the frame shows now (after any redirect), at any depth; a frame
+  that cannot be checked is treated as not allowed, and if something cannot
+  be covered no picture is taken at all.
 - **Secrets.** What is in a password, card number, security code or one-time
   code field is never read out to the agent, and those fields are covered in
-  the picture.
+  the picture, also inside embedded pages the agent may see.
 - **Steps that ask first.** Agents get on with the work by themselves:
   clicking, typing, sending, posting and filling in ordinary forms need no
   OK. Only the really sensitive steps are held back: a button that pays,
   buys, orders, transfers money, deletes, or closes an account; typing into
   a password or card field; and submitting a form that holds one. The rule
-  is the same whether the agent clicks, presses Enter or Space, or types.
+  is the same whether the agent clicks, presses Enter or Space, or types, and
+  also for controls inside an embedded page. Typing followed by Enter is one
+  step to say yes to.
   For these you get an approval card each time, with no "for this session"
   or "always" answer, and your yes counts for that one step on that browser
   only. If you turned on **Auto-approve everything** for the chat, that
@@ -131,7 +143,10 @@ What keeps it in bounds:
   with **Stop**, and the browser shows its own "is debugging this browser"
   bar. Stop (or closing that bar) ends that chat's turn; if the connection
   is down at that moment the agent is still cut off in the browser at once
-  and the server is told as soon as it is back. The border and pill go away
+  and the server is told as soon as it is back (the Stop is kept until the
+  server answers it). A turn started through the API rather than the chat
+  cannot be cancelled outright; after Stop nothing more of it runs in the
+  browser. The border and pill go away
   by themselves within a few seconds of the agent letting go. The extension
   lets go of a tab a minute after the agent's last step, and when the turn
   ends.

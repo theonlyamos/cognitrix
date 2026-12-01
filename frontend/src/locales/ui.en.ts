@@ -1569,6 +1569,7 @@ const uiEn = {
   "ui.browsers.agentsActOnSitesYouAllow": "Agents work in tabs you open the side panel on",
   "ui.browsers.agentsCannotActThere": "Agents cannot act there (update the extension)",
   "ui.browsers.alwaysAllowedSites": "Always allowed sites",
+  "ui.browsers.anySite": "Agents may use any site in this browser: \"Ask before a new site\" is off in the extension's settings. Removing a site below changes nothing until it is turned back on.",
   "ui.browsers.browserHasToBeOnline": "The browser has to be online to change its sites",
   "ui.browsers.couldNotRemoveSite": "Could not remove the site",
   "ui.browsers.couldNotUnlink": "Could not unlink the browser",

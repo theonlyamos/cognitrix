@@ -13,14 +13,17 @@ export function socketUrl(server) {
 export function hello(config, version) {
   return {
     type: 'hello', token: config.deviceToken, protocol: 2, client: 'browser', powers: powers(config),
-    paused: Boolean(config.paused), sites: cleanSites(config.sites),
+    paused: Boolean(config.paused), sites: cleanSites(config.sites), ask_sites: config.askSites !== false,
     folders: [], version, platform: config.name || 'Browser',
   };
 }
 
 /** What the server is told when a switch or the site list changes. */
 export function stateOf(config) {
-  return { type: 'state', powers: powers(config), paused: Boolean(config.paused), sites: cleanSites(config.sites), folders: [] };
+  return {
+    type: 'state', powers: powers(config), paused: Boolean(config.paused), sites: cleanSites(config.sites),
+    ask_sites: config.askSites !== false, folders: [],
+  };
 }
 
 /** Keep a connection open until close() is called. onState(online) on changes; onGone() when unlinked. */
