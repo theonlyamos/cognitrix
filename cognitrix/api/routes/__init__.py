@@ -18,6 +18,7 @@ from ...api.routes.board import board_api
 from ...api.routes.channels import channel_hooks_api, channels_api
 from ...api.routes.chat_sharing import chat_sharing_api
 from ...api.routes.computer import computer_api
+from ...api.routes.browser import browser_api
 from ...api.routes.computer_devices import devices_api, link_api
 from ...api.routes.computer_overlay import overlay_api
 from ...api.routes.computer_sandbox import sandbox_api
@@ -125,5 +126,6 @@ api_router.include_router(computer_api)
 api_router.include_router(overlay_api)
 api_router.include_router(sandbox_api)
 api_router.include_router(devices_api)
+api_router.include_router(browser_api)
 api_router.include_router(projects_api)
 api_router.include_router(link_api)

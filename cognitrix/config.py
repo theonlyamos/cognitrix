@@ -505,6 +505,7 @@ _PAIRED_DEVICE_MIGRATION_COLUMNS = (
     ('sent_tasks', 'TEXT'),
     ('sign_in_sid', 'TEXT'),
     ('tailnet_node', 'TEXT'),
+    ('client', 'TEXT'),
 )
 
 _SESSION_MIGRATION_COLUMNS = (

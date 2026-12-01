@@ -32,7 +32,16 @@ FILES = 'files'
 COMMANDS = 'commands'
 APPS = 'apps'  # work in app windows on the PC's own screen, in the background
 TASKS = 'tasks'  # the other way round: this PC may hand tasks to the web account
-POWERS = (FILES, COMMANDS, APPS, TASKS)
+# A linked browser (the Cognitrix extension, cognitrix/browser) is a paired
+# device too. Its powers: the person may send pages they are looking at, and
+# (later) agents may act in tabs on sites the person allowed.
+PAGE = 'page'
+ACT = 'act'
+POWERS = (FILES, COMMANDS, APPS, TASKS, PAGE, ACT)
+BROWSER_POWERS = (PAGE, ACT)
+
+# PairedDevice.client: what kind of device it is.
+BROWSER = 'browser'
 
 # The window tools (cognitrix/tools/computer.py): on a PC they always act on
 # the PC's own screen.
@@ -99,6 +108,11 @@ def normalize_code(code: Any) -> str:
 def clean_powers(value: Any) -> list[str]:
     items = value if isinstance(value, list | tuple | set) else []
     return [p for p in POWERS if p in {str(v) for v in items}]
+
+
+def is_browser(device: Any) -> bool:
+    """A linked browser, not a PC: no folders, no commands, never a chat's computer for files."""
+    return str(getattr(device, 'client', '') or '') == BROWSER
 
 
 def clean_folders(value: Any) -> list[dict[str, Any]]:

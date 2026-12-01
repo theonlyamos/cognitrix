@@ -30,6 +30,8 @@ class PairedDevice(Model):
     """The Sign-ins row (cognitrix/signins.py) this PC's link shows as; signing it out unpairs the PC."""
     tailnet_node: str = ''
     """The machine's name on the tailnet, when it paired through the Tailscale private address."""
+    client: str = ''
+    """'' for a PC; 'browser' for a browser linked with the Cognitrix extension (cognitrix/browser)."""
     sent_tasks: str = ''
     """Comma separated ids of tasks this PC handed to the web account (newest last, at most 50)."""
 

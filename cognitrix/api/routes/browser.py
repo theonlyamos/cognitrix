@@ -1,0 +1,277 @@
+"""The browser companion (cognitrix/browser): what the Cognitrix extension calls.
+
+The extension signs in with a sign-in code (``POST /code-sign-in``), so every
+call here carries an ordinary sign-in, shown in Settings, Sign-ins.
+
+    GET    /browser/status   is the companion on, and is this sign-in a linked browser
+    POST   /browser/link     {name, platform, version, powers} -> {device_id, token}
+    POST   /browser/session  (the device token) -> a fresh sign-in token
+    POST   /browser/ask      {agent_id, message, page?, session_id?, project_id?} -> the reply, streamed
+    POST   /browser/send     {kind, page, note?, ...}: hand a page to an agent, chat, project, task or knowledge
+
+Everything else the extension shows (agents, chats, projects, knowledge
+collections) comes from the same routes the web app uses.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from dataclasses import replace
+from typing import Any, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from cognitrix import browser
+from cognitrix.common.security import AuthContext, jwt_only
+
+logger = logging.getLogger('cognitrix.browser')
+
+browser_api = APIRouter(prefix='/browser')
+
+# Turns started by "Send to" run after the request has answered.
+_sends: set[asyncio.Task] = set()
+
+
+def _user_id(ctx: AuthContext) -> str:
+    return str(getattr(ctx.user, 'id', '') or '')
+
+
+def _on() -> None:
+    if not browser.companion_on():
+        raise HTTPException(status_code=403, detail={
+            'code': 'companion_off', 'message': 'Linking browsers is switched off on this server.'})
+
+
+async def _linked(ctx: AuthContext):
+    """This sign-in's linked browser, allowed to send pages."""
+    from cognitrix.computer.paired import PAGE
+    from cognitrix.computer.paired.store import browser_of, powers_of
+
+    _on()
+    device = await browser_of(_user_id(ctx), ctx.sid)
+    if device is None:
+        raise HTTPException(status_code=403, detail={
+            'code': 'not_linked', 'message': 'This browser is not linked to your account. Link it again in the extension.'})
+    if device.paused:
+        raise HTTPException(status_code=409, detail={'code': 'paused', 'message': 'This browser is paused.'})
+    if PAGE not in powers_of(device):
+        raise HTTPException(status_code=403, detail={
+            'code': 'no_page', 'message': '"Ask about pages" is switched off in the extension.'})
+    return device
+
+
+class LinkBody(BaseModel):
+    name: str = Field(default='', max_length=80)
+    platform: str = Field(default='', max_length=80)
+    version: str = Field(default='', max_length=40)
+    powers: list[str] = Field(default_factory=list, max_length=5)
+
+
+@browser_api.get('/status')
+async def status(ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    from cognitrix.computer.paired.store import browser_of, view
+
+    device = await browser_of(_user_id(ctx), ctx.sid) if browser.companion_on() else None
+    return {
+        'on': browser.companion_on(),
+        'linked': device is not None,
+        'device': view(device) if device is not None else None,
+        'account': str(getattr(ctx.user, 'name', '') or getattr(ctx.user, 'email', '') or ''),
+    }
+
+
+@browser_api.post('/link')
+async def link(body: LinkBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    """Register the signed-in extension's browser as a paired device."""
+    from cognitrix.computer.paired.store import PairingError, link_browser, view
+
+    _on()
+    try:
+        device, token = await link_browser(_user_id(ctx), ctx.sid, name=body.name, platform=body.platform,
+                                           version=body.version, powers=body.powers)
+    except PairingError as exc:
+        raise HTTPException(status_code=exc.status, detail={'code': exc.code, 'message': exc.message}) from None
+    from cognitrix import audit
+    audit.record('settings', f'Linked the browser {device.name}', user_id=_user_id(ctx),
+                 actor=str(getattr(ctx.user, 'email', '') or ''), outcome='ok')
+    return {'device_id': str(device.id), 'token': token, 'device': view(device)}
+
+
+@browser_api.post('/session')
+async def session_token(request: Request) -> dict[str, Any]:
+    """A fresh sign-in token for a linked browser, proved by its device token.
+
+    Sign-in tokens are short-lived and a browser can stay closed for days, so
+    the extension swaps its device token (the one a paired PC connects with)
+    for a new sign-in token. It works only while the browser is still linked
+    and its sign-in hasn't been ended in Settings, Sign-ins."""
+    from cognitrix import signins
+    from cognitrix.computer.paired import is_browser
+    from cognitrix.computer.paired.store import device_for_token
+    from cognitrix.models.user import User
+
+    _on()
+    auth = request.headers.get('authorization', '')
+    token = auth[7:].strip() if auth.lower().startswith('bearer ') else ''
+    device = await device_for_token(token)
+    gone = HTTPException(status_code=401, detail={
+        'code': 'not_linked', 'message': 'This browser is not linked to this server any more.'})
+    if device is None or not is_browser(device) or not device.sign_in_sid:
+        raise gone
+    user = await User.get(device.user_id)
+    if user is None or getattr(user, 'disabled', False):
+        raise gone
+    if not await signins.is_live(str(device.sign_in_sid), str(user.id)):
+        raise gone
+    return {'access_token': signins.make_token(user, str(device.sign_in_sid)), 'token_type': 'bearer'}
+
+
+class Page(BaseModel):
+    url: str = Field(default='', max_length=2000)
+    title: str = Field(default='', max_length=300)
+    text: str = Field(default='', max_length=400_000)
+    selection: str = Field(default='', max_length=40_000)
+
+
+class AskBody(BaseModel):
+    agent_id: str = Field(min_length=1, max_length=80)
+    message: str = Field(default='', max_length=20_000)
+    page: Page | None = None
+    session_id: str | None = Field(default=None, max_length=80)
+    project_id: str | None = Field(default=None, max_length=80)
+
+
+async def _chat_for(ctx: AuthContext, agent_id: str, session_id: str | None, project_id: str | None):
+    """(agent, session, tool context) for a turn: an existing chat of the person's, or a new one."""
+    from cognitrix.api.routes.agents import _resolve_generate_session, _visible_agent_or_404
+    from cognitrix.sessions import runs as chat_runs
+    from cognitrix.sessions.base import Session
+
+    agent = await _visible_agent_or_404(agent_id, ctx)
+    if session_id:
+        running = chat_runs.get_run(_user_id(ctx), session_id)
+        if running is not None and running.running:
+            raise HTTPException(status_code=409, detail='This conversation is still working on its last message')
+    project = None
+    if project_id and not session_id:
+        from cognitrix.projects.store import project_of
+        project = await project_of(_user_id(ctx), project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail='Project not found')
+    binding, session = await _resolve_generate_session(agent, session_id, ctx)
+    if project is not None:
+        from cognitrix.projects.store import ProjectError, move_chat
+        try:
+            await move_chat(_user_id(ctx), str(session.id), str(project.id))
+        except ProjectError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.message) from None
+        session = await Session.get(session.id) or session
+    tool_context = replace(ctx.tool_execution_context(), user_id=binding.user_id,
+                           session_id=binding.session_id, agent_id=binding.agent_id)
+    return agent, session, tool_context
+
+
+@browser_api.post('/ask')
+async def ask(body: AskBody, ctx: AuthContext = Depends(jwt_only)):
+    """One agent turn about the page the person is on, streamed like
+    ``POST /agents/{id}/generate``: ``chunk`` events, then ``done`` with the chat's id."""
+    from cognitrix.api.routes.agents import _stream_generate
+
+    await _linked(ctx)
+    page = body.page.model_dump() if body.page is not None else None
+    if not body.message.strip() and not page:
+        raise HTTPException(status_code=400, detail='message is required')
+    agent, session, tool_context = await _chat_for(ctx, body.agent_id, body.session_id, body.project_id)
+    return _stream_generate(session, agent, browser.page_message(body.message, page), tool_context)
+
+
+class SendBody(BaseModel):
+    kind: Literal['agent', 'chat', 'project', 'task', 'knowledge']
+    page: Page
+    note: str = Field(default='', max_length=20_000)
+    agent_id: str | None = Field(default=None, max_length=80)
+    session_id: str | None = Field(default=None, max_length=80)
+    project_id: str | None = Field(default=None, max_length=80)
+    collection_id: str | None = Field(default=None, max_length=80)
+
+
+def _in_background(session, agent, message: str, tool_context) -> None:
+    """Run the turn after the request answered; the reply lands in the chat."""
+    from cognitrix.api.routes.agents import CHAT_TIMEOUT
+
+    async def quiet(*_args, **_kwargs) -> None:
+        return None
+
+    async def run() -> None:
+        try:
+            await asyncio.wait_for(
+                session(message, agent, interface='web', stream=True, output=quiet, wsquery={},
+                        tool_context=tool_context),
+                timeout=CHAT_TIMEOUT)
+        except Exception:  # noqa: BLE001 - nobody is waiting; keep what there is
+            logger.info('A page sent from a browser did not finish its turn', exc_info=True)
+            try:
+                await session.save()
+            except Exception:  # noqa: BLE001
+                logger.debug('Could not save the chat after a failed send', exc_info=True)
+
+    task = asyncio.create_task(run())
+    _sends.add(task)
+    task.add_done_callback(_sends.discard)
+
+
+@browser_api.post('/send')
+async def send(body: SendBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    """Hand the page to an agent (new chat), an open chat, a project (new chat
+    in it), a new task, or a knowledge collection (which reads the address itself)."""
+    device = await _linked(ctx)
+    page = body.page.model_dump()
+    from cognitrix import audit
+
+    def note_it(where: str) -> None:
+        audit.record('settings', f'{device.name} sent a page to {where}', user_id=_user_id(ctx),
+                     actor=f'browser:{device.name}', outcome='ok')
+
+    if body.kind == 'knowledge':
+        from cognitrix import knowledge
+        from cognitrix.api.routes.knowledge import _collection
+        url = browser.clean_url(page.get('url'))
+        if not url:
+            raise HTTPException(status_code=400, detail='Only web pages (http or https) can be added to knowledge.')
+        row = await _collection(str(body.collection_id or ''), ctx)
+        try:
+            document = await knowledge.add_url(row, url)
+        except knowledge.KnowledgeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        note_it(f'the knowledge collection {row.name}')
+        return {'kind': 'knowledge', 'collection_id': str(row.id), 'document_id': str(document.id)}
+
+    if not body.agent_id:
+        raise HTTPException(status_code=400, detail='agent_id is required')
+    message = browser.page_message(body.note, page)
+
+    if body.kind == 'task':
+        from cognitrix.api.routes.agents import _visible_agent_or_404
+        from cognitrix.api.routes.tasks import _check_task_references, start_task_run
+        from cognitrix.tasks.base import Task
+        agent = await _visible_agent_or_404(body.agent_id, ctx)
+        title = (body.note.strip().splitlines() or [''])[0][:200] or f"Read: {page.get('title') or page.get('url') or 'a page'}"[:200]
+        task = Task(title=title, description=message, assigned_agents=[str(agent.id)], owner_id=_user_id(ctx))
+        await _check_task_references(ctx, task)
+        await task.save()
+        run = await start_task_run(str(task.id), None, ctx)
+        note_it(f'a new task for {agent.name}')
+        return {'kind': 'task', 'task_id': str(task.id), 'run_id': run.get('run_id')}
+
+    if body.kind == 'chat' and not body.session_id:
+        raise HTTPException(status_code=400, detail='session_id is required')
+    if body.kind == 'project' and not body.project_id:
+        raise HTTPException(status_code=400, detail='project_id is required')
+    agent, session, tool_context = await _chat_for(
+        ctx, body.agent_id,
+        body.session_id if body.kind == 'chat' else None,
+        body.project_id if body.kind == 'project' else None)
+    _in_background(session, agent, message, tool_context)
+    note_it(f'a chat with {agent.name}')
+    return {'kind': body.kind, 'session_id': str(session.id), 'agent_id': str(agent.id)}

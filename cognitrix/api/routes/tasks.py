@@ -720,8 +720,10 @@ async def save_task(request: Request, task: Task, background_tasks: BackgroundTa
     await _check_task_references(ctx, task)
     if task.computer:
         # Only one of the owner's own paired PCs.
+        from cognitrix.computer.paired import is_browser
         from cognitrix.computer.paired.store import device_of
-        if await device_of(task.owner_id, task.computer) is None:
+        device = await device_of(task.owner_id, task.computer)
+        if device is None or is_browser(device):
             raise HTTPException(status_code=422, detail='That PC is not one of yours.')
     if task.project_id:
         from cognitrix.projects.store import project_of
