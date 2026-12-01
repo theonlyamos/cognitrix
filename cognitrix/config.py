@@ -391,7 +391,7 @@ _NOTIFICATION_MIGRATION_COLUMNS = (
 
 _TRIGGER_MIGRATION_COLUMNS = (
     ('source_id', 'TEXT'), ('cursor', 'TEXT'), ('checked_at', 'TEXT'),
-    ('match', 'TEXT'), ('error', 'TEXT'),
+    ('match', 'TEXT'), ('error', 'TEXT'), ('every_minutes', 'INTEGER'),
 )
 
 _TEAM_MIGRATION_COLUMNS = (
