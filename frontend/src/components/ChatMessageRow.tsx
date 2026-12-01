@@ -47,6 +47,8 @@ interface ChatMessageRowProps {
   onEdit?: (message: ChatMessage) => void;
   /** Ask for a new answer to the last question (the latest reply only). */
   onRegenerate?: () => void;
+  /** Start a new chat that keeps everything up to and including this reply. */
+  onBranch?: (message: ChatMessage) => void;
   /** Say yes to the "Next step: …" a reply ends with (the latest reply only). */
   onNextStep?: (step: string) => void;
   /** Tool call ids (comma separated) whose page card a later version in the same turn replaces. */
@@ -156,6 +158,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   selectedEditSourceId,
   onEdit,
   onRegenerate,
+  onBranch,
   onNextStep,
   supersededCards,
 }: ChatMessageRowProps) {
@@ -376,6 +379,9 @@ export const ChatMessageRow = memo(function ChatMessageRow({
             )}
             {!isUser && onRegenerate && (
               <button type="button" className={actionClass} onClick={onRegenerate}>{tr('ui.chatMessageRow.regenerate')}</button>
+            )}
+            {!isUser && onBranch && (
+              <button type="button" className={actionClass} title="Start a new chat from here. This chat stays as it is." onClick={() => onBranch(message)}>Branch</button>
             )}
           </>
           )}

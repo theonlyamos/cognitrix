@@ -1955,6 +1955,26 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     // restore effect picks up this agent's own last conversation
   };
 
+  // A new chat that starts as a copy of this one up to the end of a reply.
+  const branchFrom = async (message: ChatMessage) => {
+    const all = messagesRef.current;
+    const index = all.findIndex((m) => m.id === message.id);
+    if (index < 0 || !activeSessionId) return;
+    let question = index;
+    while (question >= 0 && !isUserTurn(all[question])) question -= 1;
+    if (question < 0) return;
+    try {
+      const { data } = await api.post<{ id: string }>(`/sessions/${encodeURIComponent(activeSessionId)}/branch`, {
+        turn: all.slice(0, question).filter(isUserTurn).length,
+        expected: all[question].content,
+      });
+      setReworkError(null);
+      switchConversation(data.id);
+    } catch (error) {
+      setReworkError(errorMessage(error, 'Could not branch this chat'));
+    }
+  };
+
   // Open any chat from the combined list. A chat with another agent switches
   // to that agent first; the restore effect then opens the stored chat.
   const openChat = (chat: ChatSummary) => {
@@ -3108,6 +3128,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                   selectedEditSourceId={editSource?.type === 'artifact' ? editSource.artifact.id : undefined}
                   onEdit={canRework && isUserTurn(message) ? startRework : undefined}
                   onRegenerate={canRework && index === lastReplyIndex && canRegenerate ? regenerate : undefined}
+                  onBranch={canRework && !message.steered && !(busy && index === messages.length - 1) ? branchFrom : undefined}
                   onNextStep={index === messages.length - 1 && index === lastReplyIndex && !busy ? acceptNextStep : undefined}
                   supersededCards={supersededCards.get(message.id)}
                 />

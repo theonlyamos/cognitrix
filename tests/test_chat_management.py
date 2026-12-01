@@ -186,3 +186,31 @@ async def test_a_kept_turn_gets_its_files_granted_again(tmp_path):
 
     kept.pop('resume')
     assert await _kept_turn_document_ids(session) == ()
+
+
+async def test_branch_copies_the_chat_up_to_the_end_of_an_answer(tmp_path):
+    from cognitrix.api.routes import sessions as routes
+    from cognitrix.sessions.base import Session
+
+    await _initialize_routes_db(tmp_path)
+    chat = _chat(('First question', 'First answer'), ('Second question', 'Second answer'))
+    chat.insert(2, {'role': 'tool', 'type': 'text', 'content': 'tool result'})
+    session = await _owned_session('user-1', 'agent-1', title='Trip', chat=chat)
+    sid, ctx = str(session.id), _ctx('user-1')
+
+    made = await routes.branch_session(sid, routes.SessionBranch(turn=0, expected='First question'), ctx)
+    assert made['title'] == 'Trip (branch)' and made['branched_from'] == sid and made['id'] != sid
+    branch = await Session.get(made['id'])
+    assert [m['content'] for m in branch.chat] == ['First question', 'First answer', 'tool result']
+    assert len((await Session.get(sid)).chat) == 5, 'the first chat is untouched'
+    # The copy is the person's own chat like any other.
+    await routes.update_session(made['id'], routes.SessionUpdate(title='Other way'), ctx)
+
+    for body, who, status in (
+        (routes.SessionBranch(turn=5), 'user-1', 404),
+        (routes.SessionBranch(turn=0, expected='Not this'), 'user-1', 404),
+        (routes.SessionBranch(turn=0), 'user-2', 404),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await routes.branch_session(sid, body, _ctx(who))
+        assert exc_info.value.status_code == status

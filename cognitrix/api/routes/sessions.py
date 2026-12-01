@@ -58,6 +58,15 @@ class SessionUpdate(BaseModel):
     archived: bool | None = None
 
 
+class SessionBranch(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    # 0-based position among the person's own text messages: the new chat
+    # keeps everything up to the end of that message's answer.
+    turn: int = Field(ge=0)
+    expected: str | None = Field(default=None, max_length=200_000)
+
+
 class SessionRewind(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
@@ -551,6 +560,70 @@ async def update_session(
         session.archived = bool(changes['archived'])
     await session.save()
     return _session_summary(session)
+
+
+def _turn_starts(chat: list[dict[str, Any]]) -> list[int]:
+    """Where each of the person's own text messages sits in the saved chat."""
+    from cognitrix.media.documents import DOCUMENT_HISTORY_MARKER
+
+    starts: list[int] = []
+    for index, message in enumerate(chat):
+        if (
+            str(message.get('role', '')).lower() == 'user'
+            and message.get('type') == 'text'
+            and str(message.get('content') or '').strip()
+            and not str(message.get('content') or '').startswith(DOCUMENT_HISTORY_MARKER)
+        ):
+            starts.append(index)
+    return starts
+
+
+@sessions_api.post('/{session_id}/branch', dependencies=[Depends(jwt_only)])
+async def branch_session(
+    session_id: str,
+    body: SessionBranch,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    """A new chat that starts as a copy of this one up to the end of one
+    answer, so another direction can be tried without losing this chat."""
+    _, session = await _load_authorized_session(session_id, ctx)
+    if (session.task_id or session.run_id or session.team_id or getattr(session, 'group_chat', False)
+            or getattr(session, 'incognito', False) or not session.agent_id):
+        raise HTTPException(status_code=422, detail="This kind of chat can't be branched.")
+    chat = list(session.chat or [])
+    starts = _turn_starts(chat)
+    if body.turn >= len(starts):
+        raise HTTPException(status_code=404, detail='That message is no longer in this chat.')
+    first = chat[starts[body.turn]]
+    if body.expected is not None and not body.expected.strip().startswith(str(first.get('content') or '').strip()):
+        raise HTTPException(status_code=404, detail='That message is no longer in this chat.')
+    end = starts[body.turn + 1] if body.turn + 1 < len(starts) else len(chat)
+    if end == len(chat) and _chat_is_running(ctx, session_id):
+        raise HTTPException(status_code=409, detail='This chat is still working. Branch once it finishes.')
+    import copy
+
+    name = ((getattr(session, 'title', None) or '').strip() or (getattr(session, 'auto_title', None) or '').strip()
+            or _session_title(chat))
+    user_id = principal_key(ctx.user)
+    agent_id = str(session.agent_id)
+    branch = Session(
+        agent_id=agent_id,
+        user_id=user_id,
+        chat=copy.deepcopy(chat[:end]),
+        folders=copy.deepcopy(session.folders),
+        loaded_tools=list(session.loaded_tools or []) or None,
+        run_in_sandbox=session.run_in_sandbox,
+        computer=session.computer,
+        project_id=session.project_id,
+        title=f'{name[:150]} (branch)' if name else None,
+    )
+    await _settle_mutation(branch.save())
+    try:
+        await claim_new(str(branch.id), user_id, agent_id)
+    except OwnershipConflict as error:
+        await Session.delete_many({'id': str(branch.id)})
+        _raise_ownership_error(error)
+    return {**_session_summary(branch), 'agent_id': agent_id, 'branched_from': session_id}
 
 
 @sessions_api.post('/{session_id}/rewind', dependencies=[Depends(jwt_only)])
