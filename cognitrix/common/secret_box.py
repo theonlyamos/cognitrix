@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import logging
 import os
 import secrets
@@ -253,6 +254,13 @@ def unseal(value: str | None) -> str:
         raise SecretBoxError(
             'A saved secret could not be decrypted. Was secrets.key in the data folder replaced?'
         ) from exc
+
+
+def fingerprint(value: str, purpose: str) -> str:
+    """A keyed fingerprint of a secret (HMAC with this server's secrets key),
+    to recognise it later without storing it. Useless without the key."""
+    mac = hmac.new(_primary_key(), purpose.encode() + b'\0' + (value or '').encode(), hashlib.sha256)
+    return mac.hexdigest()
 
 
 def unseal_or_empty(value: str | None) -> str:

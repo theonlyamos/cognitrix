@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import hashlib
 import json
 import logging
 import re
@@ -310,7 +309,9 @@ _fish_voices: dict[str, tuple[float, list[dict]]] = {}
 def key_id(api_key: str) -> str:
     """A fingerprint of a key, to tell which Fish account a voice was made on
     without keeping the key itself next to it."""
-    return hashlib.sha256((api_key or '').encode()).hexdigest()[:16]
+    from cognitrix.common.secret_box import fingerprint
+
+    return fingerprint(api_key, 'fish-key')[:16]
 
 
 async def fish_voices(api_key: str, *, account: bool = True) -> list[dict]:
