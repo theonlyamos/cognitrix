@@ -633,3 +633,30 @@ async def test_the_slides_switch_is_a_meeting_setting_old_tables_get(tmp_path):
     assert extras.MeetingSettings.table_name() == 'meetingsetting'
     source = Path(config.__file__).read_text()
     assert source.count("('meetingsetting', _MEETING_SETTINGS_MIGRATION_COLUMNS)") == 2  # SQLite and the others
+
+
+def test_each_caption_line_keeps_its_own_speaker_and_comma_names_stay_whole(hosted):
+    _open(hosted, 'fake_zoom_captions.html', 'Zoom - captions')
+    watch = callpage.watch_script('zoom', hosts=(HOST,))
+    first = pages.run(watch, url=hosted.address)
+    assert first['people'] == ['Mensah, Kofi', 'Mensah, Ama']
+    pages.run("window.say('Kofi Mensah', 'Good morning all'); return 1", url=hosted.address)
+    time.sleep(0.8)
+    pages.run("window.say('Ama Owusu', 'Morning Kofi'); return 1", url=hosted.address)
+    time.sleep(0.8)
+    spans = pages.run(watch, url=hosted.address)['spans']
+    assert [span[1] for span in spans if span[0] == 'captions'] == ['Kofi Mensah', 'Ama Owusu']
+
+
+def test_two_tabs_that_look_the_same_are_refused_when_one_is_asked_for():
+    browser = pages.Browser.__new__(pages.Browser)
+    tabs = [{'type': 'page', 'targetId': 'a', 'url': 'https://app.zoom.us/wc/1/join', 'title': 'Zoom'},
+            {'type': 'page', 'targetId': 'b', 'url': 'https://app.zoom.us/wc/2/join', 'title': 'Zoom'}]
+    browser.targets = lambda: tabs
+    browser._showing = lambda target_id: True
+    assert browser.pick('Zoom - Chromium', 'app.zoom.us')['targetId'] == 'a'
+    with pytest.raises(pages.PagesError) as caught:
+        browser.pick('Zoom - Chromium', 'app.zoom.us', one=True)
+    assert caught.value.kind == 'ambiguous'
+    browser._showing = lambda target_id: target_id == 'b'
+    assert browser.pick('Zoom - Chromium', 'app.zoom.us', one=True)['targetId'] == 'b'

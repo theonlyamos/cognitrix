@@ -236,12 +236,16 @@ async def create_trigger(task_id: str, body: TriggerCreate, ctx: AuthContext = D
             requested_by=requested_by,
             authority_kind=authority_kind,
             authority_id=authority_id,
+            # Checked "now" from the start: the timed check must not look at
+            # it while the first look below is still running, or one event
+            # could start two runs.
+            checked_at=utcnow_str(),
         )
         await trigger.save()
         try:
             # The first look records what is there now, and tells the person at once if it can't be read.
             await watch.check_now(trigger)
-            await TaskTrigger.update_one({'id': trigger.id}, {'checked_at': utcnow_str()})
+            await TaskTrigger.update_many({'id': trigger.id}, {'checked_at': utcnow_str()})
         except watch.WatchError as exc:
             await TaskTrigger.delete_many({'id': trigger.id})
             raise HTTPException(status_code=422, detail=str(exc)) from exc

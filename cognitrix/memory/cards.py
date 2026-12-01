@@ -24,6 +24,7 @@ from typing import Any
 from odbms import Model
 from pydantic import field_validator
 
+from cognitrix.common.rows import insert_new
 from cognitrix.memory import saved
 
 logger = logging.getLogger('cognitrix.log')
@@ -60,8 +61,12 @@ class MemoryCard(Model):
     locked: bool = False
     """The person edited it; refreshes leave it alone."""
     updated: str = ''
+    sources: str = ''
+    """JSON list of the memories the summary was written from. Empty once the
+    person wrote the text themselves. A card is only used while every one of
+    them is still a current, account-wide memory unchanged since (``usable``)."""
 
-    @field_validator('aliases', 'summary', 'updated', mode='before')
+    @field_validator('aliases', 'summary', 'updated', 'sources', mode='before')
     @classmethod
     def _texts(cls, value):
         return '' if value is None else str(value)
@@ -129,18 +134,16 @@ async def save_card(user_id: str, *, kind: Any, name: Any, summary: Any, aliases
         raise CardError('That card is gone.')
     if any(_key(c.name) == _key(name) and c.kind == kind and c is not row for c in mine):
         raise CardError(f"There is already a card for {name}.")
+    # The person's own words now: no longer tied to the memories it came from.
     fields = {'kind': kind, 'name': name, 'summary': summary, 'aliases': json.dumps(names),
-              'locked': bool(locked), 'updated': saved.now_str()}
+              'locked': bool(locked), 'updated': saved.now_str(), 'sources': ''}
     if row is not None:
-        await MemoryCard.update_one({'id': row.id}, fields)
+        await MemoryCard.update_many({'id': row.id}, fields)
         return await MemoryCard.get(row.id) or row
     if len(mine) >= MAX_CARDS:
         raise CardError(f'You have {MAX_CARDS} cards already. Remove one first.')
     row = MemoryCard(user_id=str(user_id), **fields)
-    await row.save()
-    if not row.id:
-        row = await MemoryCard.find_one({'user_id': str(user_id), 'kind': kind, 'name': name}) or row
-    return row
+    return await insert_new(row)
 
 
 async def delete_card(user_id: str, card_id: str) -> bool:
@@ -154,7 +157,7 @@ async def delete_card(user_id: str, card_id: str) -> bool:
 async def set_locked(user_id: str, card_id: str, locked: bool) -> MemoryCard | None:
     for row in await cards_for(user_id):
         if str(row.id) == str(card_id):
-            await MemoryCard.update_one({'id': row.id}, {'locked': bool(locked)})
+            await MemoryCard.update_many({'id': row.id}, {'locked': bool(locked)})
             return await MemoryCard.get(row.id) or row
     return None
 
@@ -225,7 +228,8 @@ async def refresh(user_id: str, llm: Any = None) -> dict[str, int]:
         raise CardError('The model did not return cards.') from exc
     valid_ids = {f'm{i + 1}' for i in range(len(lines))}
     locked = {(c.kind, _key(c.name)) for c in existing if c.locked}
-    fresh: dict[tuple[str, str], tuple[str, str, str, list[str]]] = {}
+    by_label = {f'm{i + 1}': str(rows[i].id) for i in range(len(lines))}
+    fresh: dict[tuple[str, str], tuple[str, str, str, list[str], str]] = {}
     for card in wanted[:MAX_CARDS]:
         ids = {str(i) for i in card.get('ids') or [] if str(i) in valid_ids}
         if len(ids) < MIN_FACTS:
@@ -235,7 +239,8 @@ async def refresh(user_id: str, llm: Any = None) -> dict[str, int]:
                                                 card.get('aliases'))
         except CardError:
             continue
-        fresh.setdefault((kind, _key(name)), (kind, name, summary, names))
+        fresh.setdefault((kind, _key(name)), (kind, name, summary, names,
+                                              json.dumps(sorted(by_label[i] for i in ids))))
     stamp = saved.now_str()
     kept = 0
     for card in existing:
@@ -244,17 +249,17 @@ async def refresh(user_id: str, llm: Any = None) -> dict[str, int]:
             kept += 1
             continue
         if key in fresh:
-            kind, name, summary, names = fresh.pop(key)
-            await MemoryCard.update_one({'id': card.id}, {'name': name, 'summary': summary,
-                                                           'aliases': json.dumps(names), 'updated': stamp})
+            kind, name, summary, names, sources = fresh.pop(key)
+            await MemoryCard.update_many({'id': card.id}, {'name': name, 'summary': summary, 'sources': sources,
+                                                            'aliases': json.dumps(names), 'updated': stamp})
             kept += 1
         else:
             await MemoryCard.delete_many({'id': card.id})
-    for key, (kind, name, summary, names) in fresh.items():
+    for key, (kind, name, summary, names, sources) in fresh.items():
         if key in locked or kept >= MAX_CARDS:
             continue
-        await MemoryCard(user_id=user_id, kind=kind, name=name, summary=summary, aliases=json.dumps(names),
-                         updated=stamp).save()
+        await insert_new(MemoryCard(user_id=user_id, kind=kind, name=name, summary=summary,
+                                    aliases=json.dumps(names), updated=stamp, sources=sources))
         kept += 1
     return {'cards': kept}
 
@@ -276,6 +281,39 @@ def mentioned(cards: list[MemoryCard], query: str) -> list[MemoryCard]:
     return found[:CARDS_IN_PROMPT]
 
 
+def sources_of(row: MemoryCard) -> list[str]:
+    try:
+        ids = json.loads(row.sources or '[]')
+    except ValueError:
+        return []
+    return [str(i) for i in ids] if isinstance(ids, list) else []
+
+
+async def usable(user_id: str, cards: list[MemoryCard]) -> list[MemoryCard]:
+    """The cards that may be shown to an agent now.
+
+    A written summary repeats what its memories said, so it is only used while
+    every one of them is still there, still for every agent (not moved to one
+    agent or a project), not waiting or expired, and unchanged since the card
+    was written. A card the person wrote themselves has no sources and is theirs."""
+    rows = {str(r.id): r for r in await saved.list_memories(user_id)}
+    kept = []
+    for card in cards:
+        ids = sources_of(card)
+        if not ids:
+            if card.locked:
+                kept.append(card)
+            continue
+        for memory_id in ids:
+            row = rows.get(memory_id)
+            if (row is None or row.scope != 'global' or row.pending or saved.expired(row)
+                    or str(row.updated or '') > str(card.updated or '')):
+                break
+        else:
+            kept.append(card)
+    return kept
+
+
 async def prompt_block(user_id: str | None, agent: Any, query: str) -> str:
     """Cards for the people and projects named in ``query``, or ''."""
     if not user_id or not str(query or '').strip() or not saved.agent_reads_global(agent):
@@ -287,6 +325,8 @@ async def prompt_block(user_id: str | None, agent: Any, query: str) -> str:
     if not settings.enabled:
         return ''
     found = mentioned(await cards_for(str(user_id)), query)
+    if found:
+        found = await usable(str(user_id), found)
     if not found:
         return ''
     parts = ['### People and projects the user just mentioned (from your saved memories)']

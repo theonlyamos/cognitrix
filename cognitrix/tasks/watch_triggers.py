@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import re
+import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -56,6 +57,9 @@ DEFAULT_LEAD, MAX_LEAD = 10, 24 * 60
 PAGE_TEXT_MAX = 60_000
 DIFF_LINES_MAX = 60
 SEEN_MAX = 300
+FEED_ITEMS_MAX = 2000
+CALENDAR_LOOK_BACK_HOURS = 6
+WRITING = 'writing'
 ITEMS_MAX = 10
 FILES_MAX = 5_000
 FILES_LISTED = 25
@@ -282,10 +286,16 @@ def feed_items(body: bytes) -> list[dict[str, str]]:
 async def _check_feed(trigger: TaskTrigger, state: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
     url = str(trigger.source_id or '')
     _kind, body = await _fetch(url)
-    items = feed_items(body)
+    # Only the first FEED_ITEMS_MAX items are looked at, and every one of them
+    # is remembered: remembering fewer than are compared would make the oldest
+    # items of a long, unchanged feed look new on every check.
+    items = feed_items(body)[:FEED_ITEMS_MAX]
     seen = [str(x) for x in state.get('seen') or []]
     known = set(seen)
-    fresh = {'seen': ([item['id'] for item in items] + [s for s in seen if s not in {i['id'] for i in items}])[:SEEN_MAX]}
+    current = [item['id'] for item in items]
+    listed = set(current)
+    # Plus some that dropped off the feed, in case it lists them again.
+    fresh = {'seen': current + [s for s in seen if s not in listed][:SEEN_MAX]}
     if 'seen' not in state:
         return fresh, None
     match = (trigger.match or '').strip().lower()
@@ -391,13 +401,24 @@ async def _check_calendar(trigger: TaskTrigger, state: dict[str, Any], now: date
     except httpx.HTTPError:
         raise WatchError("Couldn't reach Google to renew the Calendar sign-in.") from None
     lead = clean_lead(state.get('lead'))
+    # Look at least one check ahead: with a lead shorter than the time between
+    # checks, an event could start in the gap and never be seen in time.
+    ahead = max(lead, minutes_of(trigger))
+    # And back to the last look, for anything that look had no room to send.
+    since = now
     try:
-        events = await cal.upcoming_events(token, now, hours=max(1, (lead + 59) // 60 + 1))
+        last = datetime.strptime(str(state.get('at') or ''), FMT)
+        if now - timedelta(hours=CALENDAR_LOOK_BACK_HOURS) <= last < now:
+            since = last
+    except ValueError:
+        pass
+    try:
+        events = await cal.upcoming_events(token, since, hours=max(1, (ahead + 59) // 60 + 1))
     except cal.CalendarError as exc:
         raise WatchError(str(exc)) from None
     told = [str(x) for x in state.get('told') or []]
     match = (trigger.match or '').strip().lower()
-    due: list[dict[str, Any]] = []
+    due: list[tuple[datetime, str, dict[str, Any]]] = []
     for event in events:
         if event.get('status') == 'cancelled':
             continue
@@ -405,7 +426,7 @@ async def _check_calendar(trigger: TaskTrigger, state: dict[str, Any], now: date
         if start is None:
             continue  # all-day events have no start time
         start = start.replace(tzinfo=None) if start.tzinfo else start
-        if not now <= start <= now + timedelta(minutes=lead):
+        if not since <= start <= now + timedelta(minutes=ahead):
             continue
         title = str(event.get('summary') or '')
         if match and match not in title.lower():
@@ -413,18 +434,27 @@ async def _check_calendar(trigger: TaskTrigger, state: dict[str, Any], now: date
         key = f"{event.get('id')}@{start.strftime(FMT)}"
         if key in told:
             continue
-        told.append(key)
-        due.append({
+        due.append((start, key, {
             'title': title[:300], 'starts_utc': start.strftime(FMT),
             'minutes_until_start': max(0, int((start - now).total_seconds() // 60)),
             'location': str(event.get('location') or '')[:300],
             'call_link': cal.call_link(event),
             'description': str(event.get('description') or '')[:1500],
-        })
-    fresh = {'lead': lead, 'told': told[-SEEN_MAX:]}
-    if not due:
+        }))
+    due.sort(key=lambda row: row[0])
+    account = str(getattr(row, 'account', '') or '')
+
+    def packed(rows: list[tuple[datetime, str, dict[str, Any]]]) -> dict[str, Any]:
+        return {'calendar': account, 'starting_soon': [item for _start, _key, item in rows]}
+
+    # Only what is sent counts as told: the rest goes out on the next look.
+    sent = due[:ITEMS_MAX]
+    while len(sent) > 1 and len(json.dumps(packed(sent), ensure_ascii=False).encode('utf-8')) > EVENT_MAX_BYTES - 200:
+        sent.pop()
+    fresh = {'lead': lead, 'at': now.strftime(FMT), 'told': (told + [key for _start, key, _item in sent])[-SEEN_MAX:]}
+    if not sent:
         return fresh, None
-    return fresh, {'calendar': str(getattr(row, 'account', '') or ''), 'starting_soon': due[:ITEMS_MAX]}
+    return fresh, packed(sent)
 
 
 # ----------------------------------------------------------------- the check
@@ -444,6 +474,13 @@ async def check_now(trigger: TaskTrigger, now: datetime | None = None) -> bool:
     """Look once. True when an event was queued."""
     now = now or utcnow()
     state = state_of(trigger)
+    # A look that stored its event but not what it had seen (see below) left a
+    # note: carry on from what that event already reported, so the same change
+    # is not sent twice. Without the event, the note is dropped.
+    writing = state.pop(WRITING, None)
+    if isinstance(writing, dict) and writing.get('mark') and isinstance(writing.get('next'), dict):
+        if await _event_stored(trigger, str(writing['mark'])):
+            state = writing['next']
     if trigger.kind == PAGE:
         fresh, event = await _check_page(trigger, state)
     elif trigger.kind == FEED:
@@ -459,14 +496,29 @@ async def check_now(trigger: TaskTrigger, now: datetime | None = None) -> bool:
         if len(waiting) >= MAX_PENDING_EVENTS:
             # The old state stays, so the change is seen again next time.
             raise WatchError('Too many events are waiting for this task; changes will be picked up once they have run.')
+        # Two writes can't happen as one, so the first is a note of what is
+        # about to be stored: if the last write fails, the next look finds the
+        # event by its mark and does not queue the change again.
+        mark = uuid.uuid4().hex
+        event['watch_ref'] = mark
+        await TaskTrigger.update_many({'id': trigger.id}, {'cursor': json.dumps(
+            {**state, WRITING: {'mark': mark, 'next': fresh}}, ensure_ascii=False)})
         await TriggerEvent(
             trigger_id=str(trigger.id), task_id=str(trigger.task_id), payload=_payload(event),
             content_type='application/json', received_at=now.strftime(FMT),
         ).save()
     cursor = json.dumps(fresh, ensure_ascii=False)
-    await TaskTrigger.update_one({'id': trigger.id}, {'cursor': cursor, 'error': None})
+    await TaskTrigger.update_many({'id': trigger.id}, {'cursor': cursor, 'error': None})
     trigger.cursor = cursor
     return event is not None
+
+
+async def _event_stored(trigger: TaskTrigger, mark: str) -> bool:
+    try:
+        rows = await TriggerEvent.find({'trigger_id': str(trigger.id)}) or []
+    except Exception:
+        return False
+    return any(mark in str(row.payload or '') for row in rows)
 
 
 async def poll_watch_triggers(now: datetime | None = None) -> int:
@@ -489,18 +541,18 @@ async def poll_watch_triggers(now: datetime | None = None) -> int:
                 continue
             task = await Task.get(trigger.task_id)
             if task is None or task.deleted_at:
-                await TaskTrigger.update_one({'id': trigger.id}, {'enabled': False})
+                await TaskTrigger.update_many({'id': trigger.id}, {'enabled': False})
                 continue
             claim: dict[str, Any] = {'id': trigger.id}
             if trigger.checked_at is not None:
                 claim['checked_at'] = trigger.checked_at
-            if await TaskTrigger.update_one(claim, {'checked_at': stamp}) != 1:
+            if await TaskTrigger.update_many(claim, {'checked_at': stamp}) != 1:
                 continue
             try:
                 queued += 1 if await check_now(trigger, now) else 0
             except WatchError as exc:
                 if str(exc) != (trigger.error or ''):
-                    await TaskTrigger.update_one({'id': trigger.id}, {'error': str(exc)[:300]})
+                    await TaskTrigger.update_many({'id': trigger.id}, {'error': str(exc)[:300]})
             except Exception:
                 logger.exception('Watch check failed for trigger %s', trigger.id)
     return queued

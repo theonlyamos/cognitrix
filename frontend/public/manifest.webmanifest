@@ -40,8 +40,7 @@
             ".md",
             ".docx",
             ".xlsx",
-            ".pptx",
-            "audio/*"
+            ".pptx"
           ]
         }
       ]

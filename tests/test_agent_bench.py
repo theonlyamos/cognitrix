@@ -1,4 +1,5 @@
 """Agent test bench: example requests run on the current and a proposed setup."""
+import asyncio
 import json
 from types import SimpleNamespace
 
@@ -60,3 +61,31 @@ async def test_a_run_grades_each_request_on_both_setups(tmp_path, monkeypatch):
     assert json.loads(done.results)[1]['setup'] == 'proposed'
     assert await bench.remove_case('u1', 'a1', str(cases[0].id))
     assert len(await bench.cases_for('u1', 'a1')) == 1
+
+
+async def test_a_test_request_runs_like_a_chat_so_approvals_can_be_asked(tmp_path, monkeypatch):
+    from cognitrix.sessions import agent_chats
+    from cognitrix.sessions.base import Session
+    from tests.test_session_ownership_routes import _initialize_routes_db
+
+    await _initialize_routes_db(tmp_path)
+    seen = {}
+
+    def background(user_key, agent, session, text, *, on_done=None, setup=None, tool_context=None, swarm_id=''):
+        seen.update(user=user_key, text=text, archived=session.archived, context=tool_context)
+
+        async def finish():
+            session.chat = [{'role': 'user', 'content': text}, {'role': 'assistant', 'type': 'text', 'content': 'Done.'}]
+            await session.save()
+            await on_done('complete', 'Done.')
+
+        task = asyncio.get_running_loop().create_task(finish())
+        return SimpleNamespace(stop=task.cancel)
+
+    monkeypatch.setattr(agent_chats, 'run_in_background', background)
+    case = SimpleNamespace(id='c1', prompt='Send the report')
+    out = await bench.run_case('user-1', SimpleNamespace(id='agent-1'), case)
+    assert out['error'] == '' and out['answer'] == 'Done.'
+    assert seen['text'] == 'Send the report' and seen['archived'] is True
+    assert seen['context'] is None, 'the same authority as any chat of this person'
+    assert await Session.get(out['session_id']) is not None

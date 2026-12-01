@@ -85,3 +85,26 @@ async def test_forgetting_a_memory_drops_the_cards_drawn_from_it(tmp_path):
     assert [c.name for c in await cards.cards_for('u1')] == ['Kofi'], 'only the card the person locked stays'
     await saved.delete_all('u1')
     assert await cards.cards_for('u1') == []
+
+
+async def test_a_card_is_not_used_once_a_memory_behind_it_changes(tmp_path, monkeypatch):
+    await _db(tmp_path)
+    first, _ = await saved.add('u1', 'Kofi Mensah runs finance at Acme.', source='user', kind='person')
+    await saved.add('u1', 'Kofi prefers calls after 2 PM.', source='user', kind='person')
+    await saved.add('u1', 'Likes tea.', source='user')
+    reply = {'cards': [{'kind': 'person', 'name': 'Kofi Mensah', 'ids': ['m1', 'm2'], 'summary': 'Runs finance.'}]}
+    await cards.refresh('u1', _llm(reply))
+    assert 'Runs finance' in await cards.prompt_block('u1', AGENT, 'email Kofi Mensah')
+
+    # Moved to one agent by the tidy-up (which leaves cards for its own rewrite): the card
+    # still exists, but other agents no longer get it.
+    await saved.update(first, scope='agent', agent_id='a9', by='dream')
+    assert len(await cards.cards_for('u1')) == 1
+    assert await cards.prompt_block('u1', AGENT, 'email Kofi Mensah') == ''
+
+    # The same change by the person drops the written card at once.
+    await saved.update(await Memory.get(first.id), scope='global')
+    await cards.refresh('u1', _llm(reply))
+    assert 'Runs finance' in await cards.prompt_block('u1', AGENT, 'email Kofi Mensah')
+    await saved.update(await Memory.get(first.id), content='Kofi Mensah left Acme.', by='user')
+    assert await cards.cards_for('u1') == []

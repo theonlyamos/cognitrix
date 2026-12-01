@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Zoom - captions</title></head>
+<body>
+<div class="speaker-bar-container__video-frame"><span class="video-avatar__avatar-name">Mensah, Kofi</span></div>
+<div class="speaker-bar-container__video-frame" aria-label="Mensah, Ama, muted, video is on"></div>
+<div id="live-transcription-subtitle"></div>
+<script>
+window.say = (name, words) => {
+  const item = document.createElement('div');
+  item.className = 'live-transcription-subtitle__item';
+  item.innerHTML = '<span class="subtitle__name"></span> <span class="said"></span>';
+  item.querySelector('.subtitle__name').textContent = name;
+  item.querySelector('.said').textContent = words;
+  document.getElementById('live-transcription-subtitle').appendChild(item);
+};
+</script>
+</body></html>

@@ -143,7 +143,7 @@ def ask(request: dict, desktop: str | None = None, timeout: float = 15.0) -> dic
 
 
 def run(code: str, *, title: str = '', url: str = '', timeout_s: float = 10.0, desktop: str | None = None,
-        guarded: bool = False, details: bool = False):
+        guarded: bool = False, details: bool = False, one: bool = False):
     """Run ``code`` in a page of the desktop's browser; what it returned. Raises PagesError.
 
     ``guarded``: this is an agent's own code, which is kept apart from saved
@@ -153,6 +153,9 @@ def run(code: str, *, title: str = '', url: str = '', timeout_s: float = 10.0, d
     request = {'op': 'run', 'code': str(code), 'title': title or '', 'url': url or '', 'timeout': timeout_s}
     if guarded:
         request['guarded'] = True
+    if one:
+        # Refuse (``ambiguous``) rather than choose when several tabs fit.
+        request['one'] = True
     reply = ask(request, desktop, timeout=timeout_s + 5)
     if not reply.get('ok'):
         raise PagesError(str(reply.get('error') or 'browser'), str(reply.get('message') or 'The script failed.'))
@@ -387,7 +390,7 @@ class Browser:
             return ''
         return str((out.get('result') or {}).get('value') or '')
 
-    def pick(self, title: str, url: str) -> dict:
+    def pick(self, title: str, url: str, one: bool = False) -> dict:
         targets = self.targets()
         pages = candidates(targets, title, url)
         if not pages and title and not url:
@@ -399,12 +402,15 @@ class Browser:
             pages = [t for t in pages if self._showing(str(t.get('targetId')))] or pages
         if not pages:
             raise PagesError('no_page', 'No tab of this browser matches that window.')
+        if one and len(pages) > 1:
+            raise PagesError('ambiguous', 'More than one tab of this browser matches that window.')
         return pages[0]
 
-    def run(self, code: str, title: str = '', url: str = '', timeout: float = 10.0, guarded: bool = False) -> dict:
+    def run(self, code: str, title: str = '', url: str = '', timeout: float = 10.0, guarded: bool = False,
+            one: bool = False) -> dict:
         if not title and not url:
             raise PagesError('bad_request', 'Say which window or address the page is on.')
-        target = self.pick(title, url)
+        target = self.pick(title, url, one)
         if guarded:
             document = self._document(str(target.get('targetId')))
             with self._guard:
@@ -460,7 +466,8 @@ class Browser:
                 timeout = max(0.5, min(float(request.get('timeout') or 10.0), MAX_TIMEOUT_S))
                 return {'ok': True, **self.run(code, str(request.get('title') or ''),
                                                str(request.get('url') or ''), timeout,
-                                               guarded=bool(request.get('guarded')))}
+                                               guarded=bool(request.get('guarded')),
+                                               one=bool(request.get('one')))}
             if op == 'seal':
                 return {'ok': True, 'pages': self.seal(str(request.get('title') or ''), str(request.get('url') or ''))}
             raise PagesError('bad_request', f'unknown op {op!r}')

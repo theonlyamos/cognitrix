@@ -172,12 +172,15 @@ async def import_my_data(file: UploadFile = File(...), show: bool = Form(False),
     restored = {'memories': 0, 'skills': 0, 'agents': 0}
     if parsed.source == 'cognitrix':
         restored = await chat_import.restore_extras(ctx.user, owner, parsed.extras)
+    agents = {}
+    if parsed.source == 'cognitrix':
+        agents = await chat_import.agent_map(owner, parsed.extras.get('agents') or [])
     agent = await main_assistant(owner)
     if agent is None and parsed.chats:
         raise HTTPException(status_code=422, detail='Create an agent first: imported chats need one to belong to.')
     counts = {'chats': 0, 'already_here': 0, 'left_out': 0}
     if parsed.chats:
-        counts = await chat_import.save_chats(owner, str(agent.id), parsed,
+        counts = await chat_import.save_chats(owner, str(agent.id), parsed, agents=agents,
                                               show=show or parsed.source == 'cognitrix')
     audit.record('settings', f'Imported {counts["chats"]} chats from {chat_import.SOURCES[parsed.source]}',
                  user_id=owner, outcome='ok')

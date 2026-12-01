@@ -52,6 +52,8 @@ class ImportedChat:
     title: str
     messages: list[dict[str, Any]]
     started: datetime | None = None
+    agent_id: str = ''
+    """A Cognitrix export says which agent the chat was with."""
 
 
 @dataclass
@@ -188,10 +190,20 @@ def _plain(markup: str) -> str:
     return re.sub(r'\n{3,}', '\n\n', html.unescape(text)).strip()
 
 
+def is_gemini(record: Any) -> bool:
+    """A Google "My Activity" record that is a Gemini conversation. The same
+    file layout holds Search, YouTube and every other Google product."""
+    if not isinstance(record, dict):
+        return False
+    products = record.get('products') if isinstance(record.get('products'), list) else []
+    marks = ' '.join(str(x) for x in [record.get('header'), *products]).lower()
+    return 'gemini' in marks or 'bard' in marks
+
+
 def parse_gemini(data: list[Any]) -> list[ImportedChat]:
     days: dict[str, list[tuple[datetime, str, str]]] = {}
     for record in data:
-        if not isinstance(record, dict):
+        if not is_gemini(record):
             continue
         title = str(record.get('title') or '')
         stamp = _when(record.get('time'))
@@ -236,7 +248,8 @@ def parse_cognitrix(data: dict[str, Any]) -> Parsed:
             messages.append(entry)
         if messages:
             chats.append(ImportedChat(str(chat.get('id') or ''), str(chat.get('title') or '').strip(),
-                                      messages[:MAX_MESSAGES], _when(chat.get('started'))))
+                                      messages[:MAX_MESSAGES], _when(chat.get('started')),
+                                      agent_id=str(chat.get('agent_id') or '')))
     extras = {key: [row for row in data.get(key) or [] if isinstance(row, dict)]
               for key in ('memories', 'skills', 'agents')}
     return Parsed('cognitrix', chats, extras)
@@ -293,6 +306,9 @@ def parse_export(raw: bytes) -> Parsed:
     if 'chat_messages' in first:
         return Parsed('claude', parse_claude(data))
     if 'safeHtmlItem' in first or ('header' in first and 'time' in first):
+        if not any(is_gemini(row) for row in data):
+            raise ImportFailed("That Google export has no Gemini conversations in it. In Google Takeout, "
+                               "choose My Activity, then Gemini Apps.")
         return Parsed('gemini', parse_gemini(data))
     raise ImportFailed("That file isn't an export from ChatGPT, Claude, Gemini or Cognitrix.")
 
@@ -300,6 +316,8 @@ def parse_export(raw: bytes) -> Parsed:
 # -------------------------------------------------------------------- saving
 
 async def _existing_keys(user_id: str) -> set[str]:
+    """Chats already here: by what they were imported as, and (for putting a
+    Cognitrix export back into the account it came from) by their own id."""
     from cognitrix.sessions.base import Session
 
     keys: set[str] = set()
@@ -307,11 +325,35 @@ async def _existing_keys(user_id: str) -> set[str]:
         key = getattr(row, 'imported_key', None)
         if key:
             keys.add(str(key))
+        keys.add(f'cognitrix:{row.id}')
     return keys
 
 
-async def save_chats(user_id: str, agent_id: str, parsed: Parsed, *, show: bool = False) -> dict[str, int]:
-    """Store parsed chats as the person's own. A chat imported before is skipped."""
+async def agent_map(user_id: str, exported: list[dict[str, Any]]) -> dict[str, str]:
+    """Exported agent id -> the agent here that chat belongs to: the same
+    agent when it is still in this account, else the one with its name
+    (restored a moment ago, or already here)."""
+    from cognitrix.agents import access as agent_access
+
+    mine = await agent_access.visible_agents(user_id)
+    by_id = {str(agent.id): str(agent.id) for agent in mine}
+    by_name = {str(agent.name).strip().lower(): str(agent.id) for agent in mine}
+    out: dict[str, str] = {}
+    for data in exported:
+        old = str(data.get('id') or data.get('_id') or '')
+        if not old:
+            continue
+        found = by_id.get(old) or by_name.get(str(data.get('name') or '').strip().lower())
+        if found:
+            out[old] = found
+    return out
+
+
+async def save_chats(user_id: str, agent_id: str, parsed: Parsed, *, show: bool = False,
+                     agents: dict[str, str] | None = None) -> dict[str, int]:
+    """Store parsed chats as the person's own. A chat imported before (or, for a
+    Cognitrix export, still here) is skipped. ``agents`` says which agent each
+    exported agent's chats go to; the rest go to ``agent_id``."""
     from cognitrix.session_ownership import claim_new
     from cognitrix.sessions.base import Session
 
@@ -322,9 +364,18 @@ async def save_chats(user_id: str, agent_id: str, parsed: Parsed, *, show: bool 
         if key and key in have:
             skipped += 1
             continue
+        if parsed.source == 'cognitrix' and chat.key:
+            # Still here under its own id (an older chat may not carry its owner).
+            try:
+                if await Session.get(chat.key) is not None:
+                    skipped += 1
+                    continue
+            except Exception:
+                pass
         stamp = chat.started or datetime.now(UTC)
+        owner_agent = (agents or {}).get(chat.agent_id) or agent_id
         session = Session(
-            agent_id=agent_id, user_id=user_id, chat=chat.messages,
+            agent_id=owner_agent, user_id=user_id, chat=chat.messages,
             title=(chat.title or '')[:200] or None,
             datetime=stamp.strftime('%a %b %d %Y %H:%M:%S'),
             imported_from=parsed.source, imported_key=key or None,
@@ -332,7 +383,7 @@ async def save_chats(user_id: str, agent_id: str, parsed: Parsed, *, show: bool 
         )
         await session.save()
         try:
-            await claim_new(str(session.id), user_id, agent_id)
+            await claim_new(str(session.id), user_id, owner_agent)
         except Exception:
             await Session.delete_many({'id': str(session.id)})
             raise

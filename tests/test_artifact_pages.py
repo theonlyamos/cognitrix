@@ -561,3 +561,43 @@ async def _none():
 
 async def _value(value):
     return value
+
+
+async def test_a_viewer_question_is_answered_from_the_version_they_see(db, monkeypatch):
+    from cognitrix.agents import access
+    from cognitrix.api.routes import artifact_pages as routes
+    from cognitrix.artifact_pages import comments, store
+    from cognitrix.sessions import side_questions
+
+    amos = await _user('Amos', 'amos@example.com')
+    kofi = await _user('Kofi', 'kofi@example.com')
+    _as(amos)
+    pid = _page_id(await _tool('publish_artifact', title='T', content='the shared plan'))
+    await routes.set_sharing(pid, routes.SharingUpdate(everyone='view', share_version=1), _ctx(amos))
+    await _tool('publish_artifact', title='T', content='the unannounced price change', artifact_id=pid)
+    page = await store.get_page(pid)
+    await store.ArtifactPage.update_one({'id': pid}, {'agent_id': 'a1'})
+    seen = []
+
+    async def llm(messages, stream=False):
+        seen.append(messages[1]['content'])
+        return SimpleNamespace(llm_response='It says the shared plan.', error=None)
+
+    async def agent(owner, agent_id=None):
+        return AGENT
+
+    monkeypatch.setattr(access, 'find_visible_agent', agent)
+    monkeypatch.setattr(side_questions, '_load_llm', lambda a: llm)
+    question = await comments.add(page, author_id=str(kofi.id), author_name='Kofi', body='What does it say?')
+    await comments._answer(page, question)
+    assert 'the shared plan' in seen[0] and 'price change' not in seen[0]
+    assert [r.body for r in await comments.thread_rows(pid)][-1] == 'It says the shared plan.'
+
+    # Access taken away while the model was answering: nothing is posted.
+    async def slow(messages, stream=False):
+        await routes.set_sharing(pid, routes.SharingUpdate(everyone='none'), _ctx(amos))
+        return SimpleNamespace(llm_response='Too late.', error=None)
+
+    monkeypatch.setattr(side_questions, '_load_llm', lambda a: slow)
+    await comments._answer(await store.get_page(pid), question)
+    assert 'Too late.' not in [r.body for r in await comments.thread_rows(pid)]

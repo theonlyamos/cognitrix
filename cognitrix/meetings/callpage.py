@@ -172,7 +172,7 @@ return {v: s.v, now, spans, people: people.slice(0, 60), known: s.known, caption
 WATCH_OTHER_JS = r"""
 const host = location.hostname;
 if (!(OPTS.hosts || []).some((h) => host === h || host.endsWith('.' + h))) return {off: 'not this call page'};
-const VERSION = 1;
+const VERSION = 2;
 let s = window.__cognitrixCall;
 if (!s || s.v !== VERSION || s.kind !== OPTS.kind) {
   if (s && s.stop) { try { s.stop(); } catch (e) {} }
@@ -212,8 +212,9 @@ if (!s || s.v !== VERSION || s.kind !== OPTS.kind) {
     try { found = selector ? el.querySelector(selector) : null; } catch (e) {}
     let name = clean(found && (found.textContent || found.getAttribute('aria-label') || found.getAttribute('title')));
     if (!name) name = clean(el.getAttribute('data-name') || el.getAttribute('aria-label') || el.getAttribute('title'));
-    // "Kofi Mensah, muted, video is on": the name is what comes first.
-    return clean(name.split(/,| is speaking| \| /i)[0]);
+    // "Kofi Mensah, muted, video is on": the name is what comes before the
+    // first note about the person. A comma alone is not the end: "Mensah, Kofi".
+    return clean(name.split(/,\s*(?=(?:muted|unmuted|mic|microphone|video|camera|is |has |hand |pinned|spotlight|presenting|sharing|screen|speaking|guest|external|unverified|organi[sz]er|host|co-host|attendee|presenter|context menu|more options)\b)| is speaking| \| /i)[0]);
   };
   s.speaks = (el, selector) => {
     if (!selector) return false;
@@ -237,10 +238,18 @@ if (!s || s.v !== VERSION || s.kind !== OPTS.kind) {
         const fresh = s.seen.get(words) === undefined;
         s.seen.set(words, text);
         let author = '';
-        for (let node = words.parentElement, up = 0; node && up < 6 && !author; node = node.parentElement, up++) {
+        // The name is in the caption itself, or in the nearest thing around
+        // it that holds this caption only: once a box holds several captions
+        // (the list) its first name belongs to someone else's line.
+        for (let node = words, up = 0; node && up < 7 && !author; node = node.parentElement, up++) {
+          if (node !== words) {
+            let lines = 0;
+            for (const one of OPTS.captions || []) { try { lines += node.querySelectorAll(one.text).length; } catch (e) {} }
+            if (lines > 1) break;
+          }
           let who = null;
           try { who = node.querySelector(kind.author); } catch (e) {}
-          if (who && !who.contains(words)) author = clean(who.textContent || who.getAttribute('aria-label') || who.getAttribute('alt'));
+          if (who && (node === words || !who.contains(words))) author = clean(who.textContent || who.getAttribute('aria-label') || who.getAttribute('alt'));
         }
         // Captions trail the voice: a new line began about a second ago, a growing one is still being said.
         if (author) s.mark('captions', author, now - (fresh ? 1200 : 600), now - 200);

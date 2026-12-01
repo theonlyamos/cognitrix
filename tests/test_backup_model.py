@@ -112,3 +112,70 @@ async def test_a_failing_backup_is_not_backed_up_again(monkeypatch):
     llm = LLM(provider='openai', model='gpt-6.2-sol', api_key='sk-a')
     assert (await llm([{'role': 'user', 'content': 'hi'}])).error
     assert calls == ['openai', 'anthropic']
+
+
+@pytest.mark.asyncio
+async def test_never_switch_holds_when_a_chat_picks_another_model(monkeypatch):
+    from cognitrix.providers.base import build_turn_llm
+
+    monkeypatch.setattr(type(__import__('cognitrix.config', fromlist=['settings']).settings), 'has_api_key',
+                        lambda self, p: p in ('openai', 'anthropic', 'google'))
+    monkeypatch.setattr(type(__import__('cognitrix.config', fromlist=['settings']).settings), 'get_api_key',
+                        lambda self, p: 'sk-x')
+    calls = _fake(monkeypatch, 'anthropic', 'Error code: 429 - rate limit')
+    agent_llm = LLM(provider='openai', model='gpt-6.2-sol', api_key='sk-a', backup_provider='none')
+    picked = build_turn_llm(agent_llm, 'anthropic', 'claude-sonnet-5-5')
+    assert picked.backup_provider == 'none'
+    got = await picked([{'role': 'user', 'content': 'hi'}])
+    assert got.error and calls == ['anthropic'], 'no other provider saw the prompt'
+
+
+def test_a_refused_request_that_mentions_billing_is_not_out_of_credit():
+    assert backup.failure_reason("Error code: 400 - Invalid schema for function 'update_billing': "
+                                 "'billing' is not of type 'object'") == ''
+    assert backup.failure_reason('Your credit balance is too low to access the API') == backup.CREDIT
+    assert backup.failure_reason('You have reached your billing hard limit') == backup.CREDIT
+
+
+@pytest.mark.asyncio
+async def test_a_backup_on_the_same_key_is_still_used_next_time(monkeypatch):
+    calls: list[str] = []
+
+    async def generate(llm, prompt, stream=False, tools=None, **kwds):
+        calls.append(f'{llm.provider}:{llm.model}')
+        bad = llm.model == 'gpt-big'
+        reply = LLMResponse(error='Error code: 429 - rate limit' if bad else None)
+        reply.add_chunk('x' if bad else 'hello')
+        return reply
+
+    monkeypatch.setattr(LLMManager, 'generate_response', staticmethod(generate))
+    llm = LLM(provider='openai', model='gpt-big', api_key='sk-a', backup_provider='openai', backup_model='gpt-small')
+    await llm([{'role': 'user', 'content': 'hi'}])
+    await llm([{'role': 'user', 'content': 'hi'}])
+    assert calls == ['openai:gpt-big', 'openai:gpt-small', 'openai:gpt-small']
+
+
+@pytest.mark.asyncio
+async def test_closing_a_backup_stream_early_closes_the_provider_stream(monkeypatch):
+    closed = []
+
+    async def generate(llm, prompt, stream=False, tools=None, **kwds):
+        async def gen():
+            try:
+                if llm.provider == 'openai':
+                    yield LLMResponse(error='Error code: 429 - insufficient_quota')
+                    return
+                for _ in range(3):
+                    reply = LLMResponse()
+                    reply.add_chunk('hello')
+                    yield reply
+            finally:
+                closed.append(llm.provider)
+        return gen()
+
+    monkeypatch.setattr(LLMManager, 'generate_response', staticmethod(generate))
+    llm = LLM(provider='openai', model='gpt-6.2-sol', api_key='sk-a')
+    stream = await llm([{'role': 'user', 'content': 'hi'}], stream=True)
+    await anext(stream)
+    await stream.aclose()
+    assert 'anthropic' in closed

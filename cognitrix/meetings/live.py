@@ -428,7 +428,15 @@ class Screen:
         if self.window_id is None:
             raise Stale("The call's window isn't known yet.")
         # Cognitrix's own code, not the agent's: it reads the page whatever was typed into it.
-        return run(self.window_id, code, timeout_s=timeout_s, url=self.page_address() or None, guarded=False)
+        if self.platform == 'meet':
+            # The address carries the room, so it can only be this call.
+            return run(self.window_id, code, timeout_s=timeout_s, url=self.page_address() or None, guarded=False)
+        # Other call pages are only known by their site: with two calls open
+        # on it that look the same, reading (or turning captions on in) the
+        # wrong one is worse than not reading, so the computer is asked to
+        # refuse instead of choosing.
+        return run(self.window_id, code, timeout_s=timeout_s, url=self.page_address() or None, guarded=False,
+                   one=True)
 
     def look(self, *, for_close: bool = False) -> View:
         view = self._look(for_close=for_close)

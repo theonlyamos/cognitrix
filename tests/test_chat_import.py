@@ -2,6 +2,7 @@
 import io
 import json
 import zipfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -110,3 +111,41 @@ def test_cognitrix_export_round_trip():
     assert parsed.source == 'cognitrix' and [c.key for c in parsed.chats] == ['s1']
     assert len(parsed.chats[0].messages) == 2 and parsed.chats[0].messages[1]['name'] == 'Ada'
     assert parsed.extras['memories'][0]['content'] == 'Likes tea' and parsed.extras['agents'] == []
+
+
+def test_google_activity_that_is_not_gemini_is_left_out():
+    search = [{'header': 'Search', 'title': 'Searched for train times', 'time': '2026-05-02T10:00:00Z',
+               'products': ['Search']}]
+    with pytest.raises(ci.ImportFailed):
+        ci.parse_export(_zip('Takeout/My Activity/Search/MyActivity.json', search))
+    mixed = search + [{'header': 'Gemini Apps', 'title': 'Prompted What is RSS?', 'time': '2026-05-02T11:00:00Z',
+                       'products': ['Gemini Apps'], 'safeHtmlItem': [{'html': '<p>A feed format.</p>'}]}]
+    parsed = ci.parse_export(json.dumps(mixed).encode())
+    assert [m['content'] for m in parsed.chats[0].messages] == ['What is RSS?', 'A feed format.']
+
+
+@pytest.mark.asyncio
+async def test_putting_a_backup_back_keeps_chats_once_and_with_their_agent(tmp_path, monkeypatch):
+    from cognitrix.agents import access
+    from cognitrix.sessions.base import Session
+    from tests.test_session_ownership_routes import _owned_session
+
+    await _initialize_routes_db(tmp_path)
+    here = await _owned_session('user-1', 'writer-1', chat=[{'role': 'user', 'type': 'text', 'content': 'Draft it'}])
+
+    async def visible(user_id):
+        return [SimpleNamespace(id='writer-1', name='Writer'), SimpleNamespace(id='coder-9', name='Coder')]
+
+    monkeypatch.setattr(access, 'visible_agents', visible)
+    export = {'cognitrix_export': 1, 'agents': [{'id': 'writer-1', 'name': 'Writer'}, {'id': 'old-coder', 'name': 'coder'}],
+              'chats': [
+                  {'id': str(here.id), 'agent_id': 'writer-1', 'messages': [{'role': 'user', 'content': 'Draft it'}]},
+                  {'id': 'gone-1', 'agent_id': 'old-coder', 'messages': [{'role': 'user', 'content': 'Fix the bug'}]},
+                  {'id': 'gone-2', 'agent_id': 'nobody', 'messages': [{'role': 'user', 'content': 'Hello'}]}]}
+    parsed = ci.parse_export(json.dumps(export).encode())
+    agents = await ci.agent_map('user-1', parsed.extras['agents'])
+    assert agents == {'writer-1': 'writer-1', 'old-coder': 'coder-9'}
+    counts = await ci.save_chats('user-1', 'main-1', parsed, agents=agents, show=True)
+    assert counts == {'chats': 2, 'already_here': 1, 'left_out': 0}
+    rows = {r.imported_key: r.agent_id for r in await Session.find({'user_id': 'user-1'}) if r.imported_key}
+    assert rows == {'cognitrix:gone-1': 'coder-9', 'cognitrix:gone-2': 'main-1'}

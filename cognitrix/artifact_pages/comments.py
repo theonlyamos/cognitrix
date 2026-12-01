@@ -230,6 +230,7 @@ async def _deliver(page: ArtifactPage) -> None:
 
     owner = page.owner_id
     key = str(page.id)
+    taken = False
     try:
         await asyncio.sleep(BATCH_SECONDS)
         agent = await find_visible_agent(owner, agent_id=page.agent_id)
@@ -256,6 +257,9 @@ async def _deliver(page: ArtifactPage) -> None:
             logger.info('Chat %s stayed busy; artifact comments not delivered', sid)
             return
         texts = _waiting.pop(key, [])
+        # From here a comment that arrives starts its own batch (and its own
+        # worker): this one must not clear it on the way out.
+        taken = True
         if not texts:
             return
         session = await Session.get(sid) or session
@@ -263,7 +267,8 @@ async def _deliver(page: ArtifactPage) -> None:
     except Exception:
         logger.exception('Could not send artifact comments to the agent')
     finally:
-        _waiting.pop(key, None)
+        if not taken:
+            _waiting.pop(key, None)
 
 
 # ---------------------------------------------------------------- questions from viewers
@@ -303,8 +308,16 @@ async def _answer(page: ArtifactPage, comment: ArtifactComment) -> None:
         llm = _load_llm(agent) if agent is not None else None
         if llm is None:
             return
+        # Answer from what this viewer can see: the owner may share an older
+        # version while working on a newer one, and the answer is posted where
+        # every viewer reads it.
+        asker = str(comment.author_id or '')
+        page = await store.get_page(str(page.id)) or page
+        role = store.role_of(page, asker)
+        if role is None:
+            return
         try:
-            source = store.read_source(page)[:ANSWER_PAGE_CHARS]
+            source = store.read_source(page, store.viewer_version(page, role))[:ANSWER_PAGE_CHARS]
         except Exception:
             source = ''
         thread_id = comment.thread_id or str(comment.id)
@@ -328,7 +341,10 @@ async def _answer(page: ArtifactPage, comment: ArtifactComment) -> None:
             getattr(response, 'llm_response', '') or '').strip()
         if not reply:
             return
-        fresh = await store.get_page(str(page.id)) or page
+        # The model took a while: the person may have lost access meanwhile.
+        fresh = await store.get_page(str(page.id))
+        if fresh is None or store.role_of(fresh, asker) is None or not viewer_questions_on():
+            return
         await add(fresh, author_id=f'{AGENT_PREFIX}{agent.id}', author_name=str(getattr(agent, 'name', '') or 'Agent'),
                   body=reply, thread_id=thread_id)
     except Exception:

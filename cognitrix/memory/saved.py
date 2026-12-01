@@ -354,7 +354,7 @@ async def set_shared(row: Memory, shared: bool) -> Memory:
     """Share a global memory with everyone on the server, or stop sharing it."""
     if shared and (row.scope != 'global' or row.pending):
         raise MemoryError_('not_shareable', 'Only a saved memory that all your agents read can be shared with the team.')
-    await Memory.update_one({'id': row.id}, {'shared': bool(shared), 'updated': now_str()})
+    await Memory.update_many({'id': row.id}, {'shared': bool(shared), 'updated': now_str()})
     return await Memory.get(row.id) or row
 
 
@@ -871,6 +871,13 @@ async def update(row: Memory, *, content: Any = None, pinned: bool | None = None
         await _record(row.user_id, str(row.id), 'update', row, after, by=by, dream_id=dream_id, note=note)
         if by != 'dream' and 'content' in changes and changes['content'] != row.content:
             await _profile_outdated(row.user_id)
+        # A card written from this memory repeats it to every agent: drop the
+        # written cards when it changes or stops being for every agent.
+        if by != 'dream' and row.scope == 'global' and (
+                changes.get('content', row.content) != row.content
+                or changes.get('scope', row.scope) != row.scope
+                or changes.get('valid_until', row.valid_until) != row.valid_until):
+            await _cards_outdated(row.user_id)
         return after
     return await Memory.get(row.id) or row
 

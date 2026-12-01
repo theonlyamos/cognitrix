@@ -452,7 +452,7 @@ async def set_connection_access(server_id: str, body: AccessBody, ctx: AuthConte
     access = body.access.strip().lower()
     if access not in CONNECTION_LEVELS:
         raise HTTPException(status_code=400, detail="Use 'auto', 'allow', 'ask' or 'off'")
-    await MCPServer.update_one({'id': config.id}, {'access': '' if access == 'auto' else access})
+    await MCPServer.update_many({'id': config.id}, {'access': '' if access == 'auto' else access})
     return {'id': config.id, 'access': access}
 
 

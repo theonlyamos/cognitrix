@@ -45,7 +45,9 @@ _notified: dict[tuple[str, str, str], float] = {}
 
 _CREDIT = re.compile(
     r'\b402\b|insufficient[_ ]quota|insufficient (?:credit|balance|funds)|credit balance|out of credits?'
-    r'|billing|payment required|exceeded your current quota|quota exceeded', re.I)
+    # "billing" alone is not enough: a refused request can mention a field of that name.
+    r'|billing[_ ](?:hard[_ ])?limit|billing[_ ]not[_ ]active|check your (?:plan and )?billing'
+    r'|payment required|exceeded your current quota|quota exceeded', re.I)
 _KEY = re.compile(
     r'\b401\b|invalid[_ ]api[_ ]key|incorrect api key|invalid x-api-key|authentication[_ ]error'
     r'|unauthori[sz]ed|api key (?:not valid|expired|is invalid)|permission[_ ]denied', re.I)
@@ -76,7 +78,9 @@ def enabled() -> bool:
 
 def _slot(llm: Any) -> str:
     # Only ever a key of the in-memory table below: never logged, saved or shown.
-    return f'{(llm.provider or "").lower()}|{getattr(llm, "base_url", "") or ""}|{getattr(llm, "api_key", "") or ""}'
+    # The model is part of it: a backup may be another model on the same key.
+    return (f'{(llm.provider or "").lower()}|{getattr(llm, "base_url", "") or ""}'
+            f'|{getattr(llm, "api_key", "") or ""}|{getattr(llm, "model", "") or ""}')
 
 
 def known_down(llm: Any) -> str:

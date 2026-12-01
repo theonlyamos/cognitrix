@@ -545,6 +545,10 @@ def build_turn_llm(base: 'LLM', provider: str, model: str) -> 'LLM':
         temperature=base.temperature,
         max_tokens=base.max_tokens,
         reasoning_effort=base.reasoning_effort,
+        # The agent's own choice of backup (or "never switch") goes with it:
+        # picking another model for one chat must not undo it.
+        backup_provider=base.backup_provider,
+        backup_model=base.backup_model,
     )
 
 
@@ -826,8 +830,15 @@ async def _with_backup(llm: 'LLM', once: Any, prompt: list[dict[str, Any]], stre
             # Only the piece is shown; a consumer that builds the saved text
             # from llm_response of later pieces is not affected.
             yield LLMResponse(current_chunk=backup.notice(llm, spare, reason))
-        async for item in await on_backup(spare, reason, tell):
-            yield item
+        other = (await on_backup(spare, reason, tell)).__aiter__()
+        try:
+            async for item in other:
+                yield item
+        finally:
+            # Same as the first stream: closing early settles the call now.
+            closer = getattr(other, 'aclose', None)
+            if closer is not None:
+                await closer()
 
     return guarded()
 

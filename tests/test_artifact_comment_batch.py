@@ -53,3 +53,34 @@ def test_viewer_questions_can_be_turned_off():
         assert not comments.viewer_questions_on()
     finally:
         app_settings.override('COGNITRIX_PAGE_VIEWER_QUESTIONS', None)
+
+
+async def test_a_comment_that_arrives_while_the_batch_is_sent_keeps_its_own_batch(monkeypatch):
+    from cognitrix.agents import access
+    from cognitrix.sessions import agent_chats
+    from cognitrix.sessions.base import Session
+
+    page = SimpleNamespace(id='p9', agent_id='a1', owner_id='u1', session_id='s1', title='Plan')
+    sent = []
+
+    async def agent(owner, agent_id=None):
+        return SimpleNamespace(id='a1')
+
+    async def get(sid):
+        # A new comment lands while this batch is on its way out.
+        comments._waiting.setdefault('p9', []).append('late comment')
+        return SimpleNamespace(id='s1', user_id='u1', agent_id='a1')
+
+    monkeypatch.setattr(comments, 'BATCH_SECONDS', 0)
+    monkeypatch.setattr(access, 'find_visible_agent', agent)
+    monkeypatch.setattr(Session, 'get', staticmethod(get))
+    monkeypatch.setattr(agent_chats, 'is_running', lambda owner, sid: False)
+    monkeypatch.setattr(agent_chats, 'run_in_background', lambda owner, a, s, text: sent.append(text))
+    comments._waiting.clear()
+    comments._waiting['p9'] = ['first comment']
+    await comments._deliver(page)
+    # The one that came before the batch was taken went with it; the one that came
+    # after is still waiting for its own delivery.
+    assert len(sent) == 1 and 'first comment' in sent[0] and 'late comment' in sent[0]
+    assert comments._waiting.get('p9') == ['late comment']
+    comments._waiting.clear()

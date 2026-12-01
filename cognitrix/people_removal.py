@@ -80,6 +80,11 @@ PRIVATE = (
     ('cognitrix.hosted_apps.models', 'HostedAppGrant', 'user_id'),
     ('cognitrix.usage.caps', 'SpendingCap', 'user_id'),
     ('cognitrix.sessions.resume', 'ChatTurnLease', 'user_id'),
+    # Test requests and their answers, and summaries of the people and
+    # projects in the person's memories.
+    ('cognitrix.agents.bench', 'BenchCase', 'user_id'),
+    ('cognitrix.agents.bench', 'BenchRun', 'user_id'),
+    ('cognitrix.memory.cards', 'MemoryCard', 'user_id'),
 )
 
 # Things shared with the person: their entry in shared_with is dropped.
@@ -230,6 +235,13 @@ async def remove(user: Any, *, new_owner: str | None) -> dict[str, Any]:
             logger.exception('Removing a person: could not unshare %s rows', name)
 
     await User.delete_many({'id': user.id})
+    try:
+        # Their saved health check results (a file, not a table).
+        from cognitrix import health
+
+        health._file(key).unlink(missing_ok=True)
+    except Exception:
+        logger.debug('Removing a person: could not delete their health results', exc_info=True)
     try:
         from cognitrix.usage import caps
 

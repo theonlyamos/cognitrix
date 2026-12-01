@@ -199,3 +199,94 @@ async def test_run_brief_says_what_changed(db, monkeypatch):
     run = SimpleNamespace(trigger_kind='watch', trigger_note='Price', trigger_event_id=row.id)
     brief = await automation_brief(task, run)
     assert 'a web page this task watches changed' in brief and 'Price: $8' in brief
+
+
+@pytest.mark.asyncio
+async def test_a_long_unchanged_feed_never_looks_new(db, monkeypatch):
+    items = ''.join(ITEM.format(t=f'post{n}') for n in range(watch.SEEN_MAX + 40))
+    pages = {'https://blog.test/feed': ('application/rss+xml', RSS.format(items=items))}
+    _serve(monkeypatch, pages)
+    trigger = await _trigger(watch.FEED, 'https://blog.test/feed')
+    for _ in range(3):
+        assert not await watch.check_now(trigger, NOW)
+    pages['https://blog.test/feed'] = ('application/rss+xml', RSS.format(items=ITEM.format(t='fresh') + items))
+    assert await watch.check_now(trigger, NOW)
+    (event,) = await _events(trigger)
+    assert [i['title'] for i in event['new_items']] == ['fresh']
+
+
+def _calendar(monkeypatch, events):
+    from cognitrix.mcp import oauth
+    from cognitrix.meetings import calendar_calls as cal
+
+    async def connection(user_id):
+        return SimpleNamespace(account='me@example.com', status='connected')
+
+    async def token(row):
+        return 't'
+
+    async def upcoming(tok, now, hours=1):
+        return events
+
+    monkeypatch.setattr(cal, 'calendar_connection', connection)
+    monkeypatch.setattr(oauth, 'access_token', token)
+    monkeypatch.setattr(cal, 'upcoming_events', upcoming)
+
+
+def _at(minutes=0, seconds=0):
+    return {'dateTime': (NOW + timedelta(minutes=minutes, seconds=seconds)).strftime('%Y-%m-%dT%H:%M:%SZ')}
+
+
+@pytest.mark.asyncio
+async def test_calendar_event_between_two_looks_is_not_missed(db, monkeypatch):
+    events = []
+    _calendar(monkeypatch, events)
+    trigger = await _trigger(watch.CALENDAR, cursor=json.dumps({'lead': 1}), every_minutes=2)
+    assert not await watch.check_now(trigger, NOW)
+    # Added after that look, starting before the next one: found when the next look reaches back.
+    events.append({'id': 'e1', 'summary': 'Quick sync', 'start': _at(seconds=90)})
+    assert await watch.check_now(trigger, NOW + timedelta(minutes=2))
+    # Known before a look, 90 seconds off with a one minute lead: told on that look, not after it started.
+    events.append({'id': 'e2', 'summary': 'Review', 'start': _at(minutes=3, seconds=30)})
+    assert await watch.check_now(trigger, NOW + timedelta(minutes=2, seconds=10))
+    assert [e['starting_soon'][0]['title'] for e in await _events(trigger)] == ['Quick sync', 'Review']
+
+
+@pytest.mark.asyncio
+async def test_calendar_events_that_did_not_fit_go_out_next(db, monkeypatch):
+    _calendar(monkeypatch, [{'id': f'e{n}', 'summary': f'Call {n}', 'start': _at(5)} for n in range(11)])
+    trigger = await _trigger(watch.CALENDAR, cursor=json.dumps({'lead': 10}))
+    assert await watch.check_now(trigger, NOW)
+    assert await watch.check_now(trigger, NOW + timedelta(minutes=1))
+    assert not await watch.check_now(trigger, NOW + timedelta(minutes=2))
+    first, second = await _events(trigger)
+    titles = [e['title'] for e in first['starting_soon']] + [e['title'] for e in second['starting_soon']]
+    assert len(first['starting_soon']) == 10 and sorted(titles) == sorted(f'Call {n}' for n in range(11))
+
+
+@pytest.mark.asyncio
+async def test_a_failed_last_write_does_not_queue_the_change_twice(db, monkeypatch):
+    pages = {'https://blog.test/feed': ('application/rss+xml', RSS.format(items=ITEM.format(t='one')))}
+    _serve(monkeypatch, pages)
+    trigger = await _trigger(watch.FEED, 'https://blog.test/feed')
+    await watch.check_now(trigger, NOW)
+    pages['https://blog.test/feed'] = ('application/rss+xml', RSS.format(items=ITEM.format(t='two') + ITEM.format(t='one')))
+    real = TaskTrigger.update_many
+    calls = []
+
+    async def flaky(where, fields):
+        calls.append(fields)
+        if 'error' in fields and len(calls) == 2:
+            raise RuntimeError('database went away')
+        return await real(where, fields)
+
+    monkeypatch.setattr(TaskTrigger, 'update_many', flaky)
+    with pytest.raises(RuntimeError):
+        await watch.check_now(trigger, NOW)
+    again = await TaskTrigger.get(trigger.id)
+    assert not await watch.check_now(again, NOW), 'the event was already stored'
+    assert len(await _events(trigger)) == 1
+    pages['https://blog.test/feed'] = ('application/rss+xml', RSS.format(
+        items=ITEM.format(t='three') + ITEM.format(t='two') + ITEM.format(t='one')))
+    assert await watch.check_now(await TaskTrigger.get(trigger.id), NOW)
+    assert [i['title'] for i in (await _events(trigger))[-1]['new_items']] == ['three']

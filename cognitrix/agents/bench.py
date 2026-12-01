@@ -24,6 +24,8 @@ from typing import Any
 from odbms import Model
 from pydantic import field_validator
 
+from cognitrix.common.rows import insert_new
+
 logger = logging.getLogger('cognitrix.log')
 
 MAX_CASES = 20
@@ -100,11 +102,7 @@ async def add_case(user_id: str, agent_id: str, prompt: Any, done_when: Any = ''
         raise BenchError(f'An agent can have {MAX_CASES} test requests. Remove one first.')
     row = BenchCase(user_id=str(user_id), agent_id=str(agent_id), prompt=prompt,
                     done_when=str(done_when or '').strip()[:MAX_DONE_WHEN_CHARS], created=now_str())
-    await row.save()
-    if not row.id:
-        row = await BenchCase.find_one({'user_id': str(user_id), 'agent_id': str(agent_id),
-                                        'created': row.created, 'prompt': prompt}) or row
-    return row
+    return await insert_new(row)
 
 
 async def remove_case(user_id: str, agent_id: str, case_id: str) -> bool:
@@ -177,7 +175,6 @@ async def run_case(user_id: str, agent: Any, case: BenchCase, *, timeout: float 
     from cognitrix import usage
     from cognitrix.session_ownership import claim_new
     from cognitrix.sessions.base import Session
-    from cognitrix.tools.utils import ToolExecutionContext
 
     session = Session(agent_id=str(agent.id), user_id=str(user_id), title=f'Test: {case.prompt[:60]}', archived=True)
     await session.save()
@@ -191,29 +188,40 @@ async def run_case(user_id: str, agent: Any, case: BenchCase, *, timeout: float 
         except (TypeError, ValueError):
             pass
 
-    async def quiet(*args: Any, **kwargs: Any) -> None:
-        return None
+    # The same kind of run as a chat an agent starts: an action set to Ask
+    # shows its approval in the test's chat and in the Inbox and waits for the
+    # person, exactly as it would in a real chat. A quiet run with no way to
+    # ask would refuse those actions and measure something else.
+    from cognitrix.sessions import agent_chats
 
-    async def turn() -> None:
-        owner = usage.set_owner(str(user_id), str(agent.id))
+    done: asyncio.Future = asyncio.get_running_loop().create_future()
+
+    async def finished(status: str, reply: str) -> None:
+        if not done.done():
+            done.set_result(status)
+
+    def setup() -> None:
+        usage.set_owner(str(user_id), str(agent.id))
         usage.set_sink(count)
-        try:
-            await session(case.prompt, agent, interface='web', stream=True, output=quiet,
-                          wsquery={'type': 'generate', 'action': 'chat_message'},
-                          tool_context=ToolExecutionContext(session_id=sid, user_id=str(user_id),
-                                                            agent_id=str(agent.id)))
-        finally:
-            usage.reset_owner(owner)
 
     started = time.monotonic()
     error = ''
+    run = agent_chats.run_in_background(
+        str(user_id), agent, session, case.prompt, on_done=finished, setup=setup)
     try:
-        await asyncio.wait_for(asyncio.create_task(turn()), timeout=timeout)
+        status = await asyncio.wait_for(asyncio.shield(done), timeout=timeout)
+        if status == 'stopped':
+            error = 'It was stopped.'
+        elif status != 'complete':
+            error = 'It failed.'
     except TimeoutError:
         error = 'It took too long.'
-    except Exception as exc:
-        logger.exception('Test request failed')
-        error = str(exc)[:300] or 'It failed.'
+        if run.stop is not None:
+            run.stop()
+    except asyncio.CancelledError:
+        if run.stop is not None:
+            run.stop()
+        raise
     fresh = await Session.get(sid)
     return {'case_id': str(case.id), 'session_id': sid, 'error': error,
             'answer': _last_answer(getattr(fresh, 'chat', None) or [])[:6000],
@@ -270,10 +278,7 @@ async def start(user_id: str, agent: Any, proposed: Any = None) -> BenchRun:
     changes = clean_proposed(agent, proposed)
     row = BenchRun(user_id=str(user_id), agent_id=str(agent.id), status=RUNNING, started=now_str(),
                    proposed=json.dumps(changes), results='[]')
-    await row.save()
-    if not row.id:
-        row = await BenchRun.find_one({'user_id': str(user_id), 'agent_id': str(agent.id),
-                                       'started': row.started}) or row
+    await insert_new(row)
     task = asyncio.get_running_loop().create_task(run(row, agent, cases, changes))
     _background.add(task)
     task.add_done_callback(_background.discard)
@@ -291,7 +296,8 @@ async def run(row: BenchRun, agent: Any, cases: list[BenchCase], changes: dict[s
     run_id = str(row.id)
 
     async def keep(**fields: Any) -> None:
-        await BenchRun.update_one({'id': row.id}, {'results': json.dumps(results), **fields})
+        # update_many on the id: update_one adds a LIMIT that PostgreSQL rejects.
+        await BenchRun.update_many({'id': row.id}, {'results': json.dumps(results), **fields})
 
     try:
         setups = [('current', agent)]

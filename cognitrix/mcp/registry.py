@@ -322,6 +322,10 @@ async def prepare_key(connection_key: str) -> str | None:
         if not row.enabled:
             # Turned off while an agent still holds its tools.
             return f"'{row.name}' is turned off. Turn it back on in Settings to use it."
+        if connection_access(getattr(row, 'access', None)) == 'off':
+            # Checked here, as the call starts: the setting may have changed
+            # while the action waited for an approval.
+            return f"'{row.name}' is switched off for agents (Settings, Connections)."
         problem = await prepare(client, config_from_row(row), revision=revision)
         if problem is None or revision == current(connection_key):
             return problem

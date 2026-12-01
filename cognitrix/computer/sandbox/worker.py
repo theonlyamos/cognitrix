@@ -158,7 +158,7 @@ class Worker:
         return info, 'chrom' in (info.app or '').lower()
 
     def page_script(self, window_id: int, code: str, timeout_s: float = 10.0, url: str | None = None,
-                    guarded: bool = True) -> dict:
+                    guarded: bool = True, one: bool = False) -> dict:
         """``guarded`` (an agent's own code): never in a page a saved sign-in
         was typed into. Cognitrix's own code, reading a call's page, isn't."""
         from cognitrix.computer.sandbox import pages
@@ -173,13 +173,15 @@ class Worker:
             raise Unsupported("Code only runs in pages of this computer's Chromium browser.")
         try:
             reply = pages.run(str(code), title=info.title or '', url=url or '', timeout_s=float(timeout_s),
-                              guarded=bool(guarded), details=True)
+                              guarded=bool(guarded), details=True, **({'one': True} if one else {}))
         except pages.PagesError as exc:
             if exc.kind == 'unavailable':
                 raise Unsupported("This browser was started without page scripts. Close it and open it again; "
                                   "if that doesn't help, update the agent's computer (Settings, Computer).") from None
             if exc.kind == 'no_page':
                 raise Stale("The page isn't open in that window any more. Look at the window again.") from None
+            if exc.kind == 'ambiguous':
+                raise Unsupported('More than one tab matches that window, so none was chosen.') from None
             if exc.kind == 'sealed':
                 raise Blocked(str(exc)) from None
             raise DriverError(str(exc)) from None
