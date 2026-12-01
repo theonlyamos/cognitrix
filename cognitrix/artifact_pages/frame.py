@@ -159,14 +159,35 @@ RUNTIME = r"""
     }
     pinLayer.innerHTML = '';
     var s = size();
+    // A pin left on an older version follows the words it was put on, when the
+    // page still has them; otherwise it stays where it was.
+    function findSpot(text){
+      var want = String(text || '').replace(/\s+/g, ' ').trim();
+      if (want.length < 4) return null;
+      var head = want.slice(0, 60), best = null, bestLen = Infinity;
+      var all = document.body.getElementsByTagName('*');
+      for (var i = 0; i < all.length && i < 6000; i++) {
+        var el = all[i];
+        if (el === pinLayer || pinLayer.contains(el)) continue;
+        var t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!t || t.length >= bestLen) continue;
+        if (t.slice(0, 160) === want || t.indexOf(head) === 0) { best = el; bestLen = t.length; }
+      }
+      if (!best) return null;
+      var r = best.getBoundingClientRect();
+      if (!r.width && !r.height) return null;
+      return {x: r.left + window.pageXOffset + Math.min(14, r.width / 2), y: r.top + window.pageYOffset + Math.min(14, r.height / 2)};
+    }
     pins.forEach(function(p){
+      var spot = p.moved ? findSpot(p.text) : null;
+      var left = spot ? spot.x : p.x * s.w, top = spot ? spot.y : p.y * s.h;
       var b = document.createElement('button');
       b.type = 'button';
       b.textContent = p.n;
       b.title = p.title || '';
       b.style.cssText = 'position:absolute;width:22px;height:22px;margin:-22px 0 0 0;border-radius:50% 50% 50% 4px;border:0;' +
         'background:' + (p.active ? '#c6f24e' : '#16181a') + ';color:' + (p.active ? '#0b0c0e' : '#f4f4f2') + ';font:600 11px ui-monospace,monospace;' +
-        'box-shadow:0 2px 8px rgba(0,0,0,.3);cursor:pointer;left:' + (p.x * s.w) + 'px;top:' + (p.y * s.h) + 'px';
+        'box-shadow:0 2px 8px rgba(0,0,0,.3);cursor:pointer;left:' + left + 'px;top:' + top + 'px';
       b.addEventListener('click', function(ev){ ev.stopPropagation(); parent.postMessage({cognitrix: 1, type: 'pin', id: p.id}, '*'); });
       pinLayer.appendChild(b);
     });

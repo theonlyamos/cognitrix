@@ -381,7 +381,7 @@ _USER_MIGRATION_COLUMNS = (
 _MCP_SERVER_MIGRATION_COLUMNS = (
     ('auth_type', 'TEXT'), ('catalog_id', 'TEXT'), ('oauth', 'TEXT'),
     ('status', 'TEXT'), ('account', 'TEXT'), ('options', 'TEXT'),
-    ('cwd', 'TEXT'), ('tool_timeout', 'INTEGER'), ('restart', 'BOOLEAN'),
+    ('cwd', 'TEXT'), ('tool_timeout', 'INTEGER'), ('restart', 'BOOLEAN'), ('access', 'TEXT'),
 )
 
 _NOTIFICATION_MIGRATION_COLUMNS = (
@@ -391,11 +391,16 @@ _NOTIFICATION_MIGRATION_COLUMNS = (
 
 _TRIGGER_MIGRATION_COLUMNS = (
     ('source_id', 'TEXT'), ('cursor', 'TEXT'), ('checked_at', 'TEXT'),
-    ('match', 'TEXT'), ('error', 'TEXT'),
+    ('match', 'TEXT'), ('error', 'TEXT'), ('every_minutes', 'INTEGER'),
+)
+
+_USAGE_MIGRATION_COLUMNS = (
+    ('side_for', 'TEXT'),
 )
 
 _TEAM_MIGRATION_COLUMNS = (
     ('owner_id', 'TEXT'),
+    ('share_lessons', 'INTEGER'),
 )
 
 _ARTIFACT_MIGRATION_COLUMNS = (
@@ -417,7 +422,7 @@ _KNOWLEDGE_DOCUMENT_MIGRATION_COLUMNS = (
 _MEMORY_MIGRATION_COLUMNS = (
     ('pending', 'BOOLEAN'), ('replaces', 'TEXT'),
     ('kind', 'TEXT'), ('valid_until', 'TEXT'), ('last_used', 'TEXT'), ('use_count', 'INTEGER'),
-    ('project_id', 'TEXT'),
+    ('project_id', 'TEXT'), ('shared', 'BOOLEAN'),
 )
 
 _MEMORY_SETTINGS_MIGRATION_COLUMNS = (
@@ -511,6 +516,7 @@ _SESSION_MIGRATION_COLUMNS = (
     ('started_by', 'TEXT'),
     ('incognito', 'BOOLEAN'),
     ('title', 'TEXT'), ('pinned', 'BOOLEAN'), ('archived', 'BOOLEAN'),
+    ('imported_from', 'TEXT'), ('imported_key', 'TEXT'),
     ('pending_messages', 'TEXT'),
     ('public_link_id', 'TEXT'), ('visitor_key', 'TEXT'),
     ('loaded_tools', 'TEXT'),
@@ -760,6 +766,7 @@ async def _migrate_relational_task_schema(database) -> None:
         ('sessions', _SESSION_MIGRATION_COLUMNS),
         ('agents', _AGENT_MIGRATION_COLUMNS),
         ('teams', _TEAM_MIGRATION_COLUMNS),
+        ('usagedays', _USAGE_MIGRATION_COLUMNS),
         ('users', _USER_MIGRATION_COLUMNS),
         ('mcpservers', _MCP_SERVER_MIGRATION_COLUMNS),
         ('agentnotifications', _NOTIFICATION_MIGRATION_COLUMNS),
@@ -947,6 +954,7 @@ async def _ensure_schema():
                 await result
 
     from cognitrix.agent_email.models import MODELS as EMAIL_MODELS
+    from cognitrix.agents.bench import MODELS as BENCH_MODELS
     from cognitrix.artifact_pages.models import MODELS as ARTIFACT_PAGE_MODELS
     from cognitrix.assistant.models import MODELS as ASSISTANT_MODELS
     from cognitrix.board.models import MODELS as BOARD_MODELS
@@ -956,6 +964,7 @@ async def _ensure_schema():
     from cognitrix.meetings.calendar_calls import MODELS as CALENDAR_CALL_MODELS
     from cognitrix.meetings.extras import MODELS as MEETING_SETTINGS_MODELS
     from cognitrix.meetings.notes import MeetingNote
+    from cognitrix.memory.cards import MODELS as CARD_MODELS
     from cognitrix.models.paired_device import MODELS as PAIRED_DEVICE_MODELS
     from cognitrix.models.sign_in import MODELS as SIGN_IN_MODELS
     from cognitrix.models.tailnet_device import MODELS as TAILNET_DEVICE_MODELS
@@ -977,6 +986,8 @@ async def _ensure_schema():
     from cognitrix.tasks.standing import AgentOffer
 
     for model in (
+        *BENCH_MODELS,
+        *CARD_MODELS,
         *ARTIFACT_PAGE_MODELS,
         *HOSTED_APP_MODELS,
         *APP_VIEW_MODELS,
@@ -1099,6 +1110,7 @@ async def _ensure_schema():
         ('taskruns', _TASKRUN_MIGRATION_COLUMNS),
         ('taskrunheads', _TASKRUN_HEAD_MIGRATION_COLUMNS),
         ('teams', _TEAM_MIGRATION_COLUMNS),
+        ('usagedays', _USAGE_MIGRATION_COLUMNS),
         ('users', _USER_MIGRATION_COLUMNS),
         ('mcpservers', _MCP_SERVER_MIGRATION_COLUMNS),
         ('agentnotifications', _NOTIFICATION_MIGRATION_COLUMNS),

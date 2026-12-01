@@ -1237,19 +1237,36 @@ class AgentManager:
         ``auto`` when nothing is set or the call isn't Run Mcp Tool.
         """
         name = str(getattr(tool, 'name', '') or '').strip().lower().replace(' ', '_')
+        key = getattr(tool, '_mcp_server', None)
+        if getattr(tool, 'category', None) == 'mcp_dynamic' and key:
+            # An app tool given to the agent directly: only its connection's setting is
+            # applied here (the agent's own was applied by decide_tool_call).
+            try:
+                from cognitrix.mcp.registry import agent_servers
+                from cognitrix.safety.permissions import tool_level, with_connection_level
+
+                config = next((c for c in await agent_servers(self.agent) if c.key == key), None)
+                access = getattr(config, 'access', 'auto') if config is not None else 'auto'
+                own = tool_level(self.agent, str(tool.name))
+                level = with_connection_level(own, access)
+                return ('auto' if level == own else level), str(tool.name)
+            except Exception:
+                logger.exception("Could not read the connection's permission level")
+                return 'auto', ''
         if getattr(tool, 'category', None) != 'mcp' or name != 'run_mcp_tool':
             return 'auto', ''
         try:
             from cognitrix.mcp.registry import agent_servers, matches
             from cognitrix.mcp.tools import wrapper_name
-            from cognitrix.safety.permissions import tool_level
+            from cognitrix.safety.permissions import tool_level, with_connection_level
 
             server = str(args.get('server') or '')
             config = next((c for c in await agent_servers(self.agent) if matches(c, server)), None)
             if config is None:
                 return 'auto', ''
             target = wrapper_name(config.name, str(args.get('tool_name') or ''))
-            return tool_level(self.agent, target), target
+            # The connection's own Allow / Ask / Off (Settings, Connections) comes first.
+            return with_connection_level(tool_level(self.agent, target), getattr(config, 'access', 'auto')), target
         except Exception:
             logger.exception("Could not read the app tool's permission level")
             return 'auto', ''

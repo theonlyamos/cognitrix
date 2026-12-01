@@ -60,6 +60,7 @@ const es: Messages = {
   'settings.section.skills': 'Habilidades',
   'settings.section.desktop': 'Aplicación de escritorio',
   'settings.section.engine': 'Motor',
+  'settings.section.health': 'Estado',
   'settings.section.server': 'Servidor',
   'settings.section.advanced': 'Avanzado',
   'settings.section.tailscale': 'Tailscale',

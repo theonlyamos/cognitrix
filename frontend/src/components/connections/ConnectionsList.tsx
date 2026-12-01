@@ -25,6 +25,7 @@ import {
   splitTools,
   testMcpServer,
   updateMcpServer,
+  connectionAccess, setConnectionAccess, type ConnectionAccess,
   type McpServer,
   type McpServerList,
   type McpTestResult,
@@ -71,6 +72,9 @@ export function ConnectionsList({ addSignal = 0 }: {
   const [busy, setBusy] = useState<string | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [checks, setChecks] = useState<Record<string, CheckResult>>({});
+  // Allow / Ask / Off for each whole connection, for every agent.
+  const [access, setAccess] = useState<Record<string, ConnectionAccess>>({});
+  useEffect(() => { connectionAccess().then(setAccess).catch(() => {}); }, []);
   const [tools, setTools] = useState<Record<string, McpTestResult | 'loading'>>({});
   const [removing, setRemoving] = useState<string | null>(null);
   const [tokenFor, setTokenFor] = useState<string | null>(null);
@@ -229,6 +233,39 @@ export function ConnectionsList({ addSignal = 0 }: {
     .filter((app) => matches(q, app.name, app.description, app.category));
   const googleNote = apps.is_admin && more.some((a) => a.provider === 'google' && a.available);
 
+  const accessRow = (item: Mine) => {
+    const id = item.kind === 'server' ? item.server.id : item.conn.server_id;
+    const editable = item.kind === 'server' ? item.server.can_edit : item.kind === 'custom' ? item.server?.can_edit !== false : true;
+    if (!id || !editable) return null;
+    const value = access[id] || 'auto';
+    return (
+      <label className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[12.5px]">
+        <span className="min-w-0 flex-1 basis-[220px]">
+          {tr('ui.connections.connectionsList.whatAgentsMayDoHere')}
+          <span className="block text-[12px] leading-snug text-fg-dim">
+            {value === 'off' ? tr('ui.connections.connectionsList.noAgentCanUseThis')
+              : value === 'ask' ? tr('ui.connections.connectionsList.agentsAskYouBeforeEach')
+              : value === 'allow' ? tr('ui.connections.connectionsList.agentsActWithoutAskingUnless')
+              : tr('ui.connections.connectionsList.eachAgentFollowsItsOwn')}
+          </span>
+        </span>
+        <select value={value} aria-label={tr('ui.connections.connectionsList.whatAgentsMayDoWith', { name: item.name })}
+          className="h-8 rounded-lg border border-line bg-bg px-2 text-[12.5px] text-fg focus:border-accent"
+          onChange={(e) => {
+            const next = e.target.value as ConnectionAccess;
+            const before = value;
+            setAccess((all) => ({ ...all, [id]: next }));
+            setConnectionAccess(id, next).catch(() => setAccess((all) => ({ ...all, [id]: before })));
+          }}>
+          <option value="auto">{tr('ui.connections.connectionsList.followEachAgent')}</option>
+          <option value="allow">{tr('ui.connections.connectionsList.alwaysAllow')}</option>
+          <option value="ask">{tr('ui.connections.connectionsList.askFirst')}</option>
+          <option value="off">{tr('ui.connections.connectionsList.offForAgents')}</option>
+        </select>
+      </label>
+    );
+  };
+
   const toolsBlock = (item: Mine) => {
     const state = tools[item.key];
     if (!state) return null;
@@ -385,6 +422,7 @@ export function ConnectionsList({ addSignal = 0 }: {
               );
             })}
             {item.kind === 'app' && tokenFor === item.app.id && tokenForm(item.app, working, '')}
+            {accessRow(item)}
             {toolsBlock(item)}
             {item.kind === 'app' && checks[item.key] && <CheckList result={checks[item.key]} label={tr('ui.connections.connectionsList.nameTest', { name: item.name })} />}
             <div className="flex flex-wrap items-center gap-2">

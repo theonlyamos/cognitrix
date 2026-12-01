@@ -34,6 +34,7 @@ import ConnectionsTab from '@/components/agent/ConnectionsTab';
 import TasksTab from '@/components/agent/TasksTab';
 import TeamsTab from '@/components/agent/TeamsTab';
 import SharingTab from '@/components/agent/SharingTab';
+import TestsTab from '@/components/agent/TestsTab';
 import { modelName } from '@/lib/plain';
 import { tr } from '@/lib/i18n';
 
@@ -47,6 +48,7 @@ const TAB_VIEWS: Record<TabId, (props: TabProps) => JSX.Element> = {
   tasks: TasksTab,
   teams: TeamsTab,
   sharing: SharingTab,
+  tests: TestsTab,
 };
 
 const isTab = (value: string | undefined): value is TabId => TABS.some((t) => t.id === value);

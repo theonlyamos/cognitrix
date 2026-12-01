@@ -128,12 +128,19 @@ class TriggerCreate(BaseModel):
     kind: str = 'webhook'
     """"webhook" (a secret URL) or "gmail" (new mail in your connected Gmail)."""
     match: str = ''
+    target: str = ''
+    """Watch triggers: the page or feed address, or the folder."""
+    every_minutes: int | None = None
+    lead_minutes: int | None = None
+    """Calendar triggers: how long before an event starts."""
 
 
 class TriggerPatch(BaseModel):
     name: str | None = None
     enabled: bool | None = None
     match: str | None = None
+    every_minutes: int | None = None
+    lead_minutes: int | None = None
 
 
 async def _owned_trigger(task_id: str, trigger_id: str, ctx: AuthContext) -> tuple[Task, TaskTrigger]:
@@ -196,6 +203,55 @@ async def create_trigger(task_id: str, body: TriggerCreate, ctx: AuthContext = D
         )
         await trigger.save()
         return public_trigger(trigger)
+    from cognitrix.tasks import watch_triggers as watch
+
+    if kind in watch.WATCH_KINDS:
+        import json as _json
+
+        try:
+            target = watch.clean_target(kind, body.target)
+        except watch.WatchError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if kind == watch.CALENDAR:
+            from cognitrix.meetings.calendar_calls import calendar_connection
+
+            calendar = await calendar_connection(_user_key(ctx))
+            if calendar is None or (calendar.status or '') != 'connected':
+                raise HTTPException(status_code=422,
+                                    detail='Connect Google Calendar in Settings › Connected apps first')
+        default_name = {
+            watch.PAGE: f'Changes on {target}', watch.FEED: f'New items in {target}',
+            watch.FOLDER: f'Files in {target}', watch.CALENDAR: 'Event about to start',
+        }[kind]
+        trigger = TaskTrigger(
+            task_id=str(task.id),
+            owner_id=_user_key(ctx),
+            name=((body.name or '').strip() or default_name)[:80],
+            kind=kind,
+            token_hash=token_hash,  # never usable as a URL: only webhook triggers are served
+            source_id=target or None,
+            match=body.match.strip()[:MATCH_MAX_CHARS],
+            every_minutes=watch.clean_minutes(kind, body.every_minutes),
+            cursor=_json.dumps({'lead': watch.clean_lead(body.lead_minutes)}) if kind == watch.CALENDAR else None,
+            requested_by=requested_by,
+            authority_kind=authority_kind,
+            authority_id=authority_id,
+            # Checked "now" from the start: the timed check must not look at
+            # it while the first look below is still running, or one event
+            # could start two runs.
+            checked_at=utcnow_str(),
+        )
+        await trigger.save()
+        try:
+            # The first look records what is there now, and tells the person at once if it can't be read.
+            await watch.check_now(trigger)
+            await TaskTrigger.update_many({'id': trigger.id}, {'checked_at': utcnow_str()})
+        except watch.WatchError as exc:
+            await TaskTrigger.delete_many({'id': trigger.id})
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception:
+            logger.exception('First look failed for a new %s trigger', kind)
+        return public_trigger(trigger)
     if kind != 'webhook':
         raise HTTPException(status_code=422, detail='Unknown kind of trigger')
     trigger = TaskTrigger(
@@ -231,13 +287,27 @@ async def update_trigger(task_id: str, trigger_id: str, body: TriggerPatch,
     updates: dict[str, Any] = {}
     if body.name is not None:
         updates['name'] = body.name.strip()[:80] or 'Webhook'
-    if body.match is not None and trigger.kind == MAIL_KIND:
+    from cognitrix.tasks import watch_triggers as watch
+
+    if body.match is not None and (trigger.kind == MAIL_KIND or trigger.kind in watch.WATCH_KINDS):
         updates['match'] = body.match.strip()[:MATCH_MAX_CHARS]
+        if trigger.kind in (watch.PAGE, watch.FOLDER) and updates['match'] != (trigger.match or ''):
+            updates['cursor'] = None  # another part is watched now: start from what is there
+    if trigger.kind in watch.WATCH_KINDS:
+        if body.every_minutes is not None:
+            updates['every_minutes'] = watch.clean_minutes(trigger.kind, body.every_minutes)
+        if body.lead_minutes is not None and trigger.kind == watch.CALENDAR:
+            import json as _json
+
+            state = watch.state_of(trigger)
+            state['lead'] = watch.clean_lead(body.lead_minutes)
+            updates['cursor'] = _json.dumps(state)
     if body.enabled is not None:
         updates['enabled'] = body.enabled
         if body.enabled:
             # Mail that arrived while it was off doesn't start runs later.
-            if trigger.kind == MAIL_KIND:
+            if trigger.kind == MAIL_KIND or trigger.kind in (watch.PAGE, watch.FEED, watch.FOLDER):
+                # Changes made while it was off don't start runs later.
                 updates.update(cursor=None, error=None)
             # Re-enabling hands the trigger the current owner's authority.
             requested_by, _actor = _run_identity(ctx)

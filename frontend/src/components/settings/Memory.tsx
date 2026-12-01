@@ -11,6 +11,7 @@ import {
 } from '@/lib/memories';
 import { Group, Segmented, SettingRow, SubHeading, buttonClass, primaryButtonClass, quietButtonClass } from '@/components/settings/ui';
 import { tr } from '@/lib/i18n';
+import { MemoryCards } from '@/components/settings/MemoryCards';
 import { AboutYouCard, DreamSection, MemoryHistory, NotionBackupSection } from '@/components/settings/MemoryDream';
 import { ReviewSection } from '@/components/settings/MemoryReview';
 
@@ -210,11 +211,28 @@ export function MemorySettings() {
               <MemoryRow key={m.id} memory={m} agents={agents} busy={busy} highlighted={m.id === highlight} maxChars={data.edit_max_chars ?? data.max_chars}
                 onSave={(content, scope, agentId) => run(() => updateMemory(m.id, { content, scope, agent_id: agentId }), tr('ui.settings.memory.couldNotSaveTheMemory'))}
                 onPin={() => void run(() => updateMemory(m.id, { pinned: !m.pinned }), tr('ui.settings.memory.couldNotPinTheMemory'))}
+                onShare={data.can_share ? () => void run(() => updateMemory(m.id, { shared: !m.shared }), tr('ui.settings.memory.couldNotChangeWhoThis')) : undefined}
                 onDelete={() => void run(() => deleteMemory(m.id), tr('ui.settings.memory.couldNotDeleteTheMemory'))} />
             ))}
           </ul>
         )}
       </div>
+
+      {(data.team?.length ?? 0) > 0 && (
+        <section>
+          <SubHeading className="!mt-6">{tr('ui.settings.memory.sharedWithEveryoneLength', { length: data.team?.length })}</SubHeading>
+          <p className="mb-2.5 max-w-[68ch] text-[12.5px] leading-relaxed text-fg-dim">
+            {tr('ui.settings.memory.teamMemoryFactsAnAdmin')}
+          </p>
+          <ul className="divide-y divide-line rounded-[12px] border border-line bg-panel">
+            {data.team?.map((m) => (
+              <li key={m.id} className="px-3.5 py-3 text-[13.5px] leading-snug">{m.content}</li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      <MemoryCards reloadKey={reloadKey} />
 
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2 pt-3 text-[12.5px]">
         <button type="button" className="text-fg-dim hover:text-fg hover:underline" onClick={() => { setError(null); setImporting(true); }}>
@@ -317,6 +335,7 @@ function kindLabel(kind: string) {
     case 'person': return 'PERSON';
     case 'project': return 'PROJECT';
     case 'howto': return 'HOW-TO';
+    case 'lesson': return 'LESSON';
     default: return 'OTHER';
   }
 }
@@ -335,7 +354,7 @@ function origin(m: SavedMemory) {
   return <>{tr('ui.settings.memory.savedByAnAgentWhen', { when })}</>;
 }
 
-function MemoryRow({ memory, agents, busy, highlighted, maxChars, onSave, onPin, onDelete }: {
+function MemoryRow({ memory, agents, busy, highlighted, maxChars, onSave, onPin, onDelete, onShare }: {
   memory: SavedMemory;
   agents: AgentLite[];
   busy: boolean;
@@ -344,6 +363,8 @@ function MemoryRow({ memory, agents, busy, highlighted, maxChars, onSave, onPin,
   onSave: (content: string, scope: MemoryScope, agentId: string | null) => Promise<boolean>;
   onPin: () => void;
   onDelete: () => void;
+  /** Admins only: share with everyone on the server, or stop. */
+  onShare?: () => void;
 }) {
   const [editing, setEditing] = useState(false);
   if (editing) {
@@ -361,6 +382,7 @@ function MemoryRow({ memory, agents, busy, highlighted, maxChars, onSave, onPin,
         <div className="text-[13.5px] leading-snug">{memory.content}</div>
         <div className="mt-1 text-[11.5px] text-fg-dim">
           {memory.pinned && <span className="text-accent-ink">{tr('ui.settings.memory.pinned')}{' '}</span>}
+          {memory.shared && <span className="text-accent-ink">{tr('ui.settings.memory.sharedWithEveryone')}{' '}</span>}
           {memory.expired
             ? <span className="text-danger-ink">{tr('ui.settings.memory.noLongerTrueEndedValid', { valid_until: memory.valid_until })}</span>
             : memory.valid_until ? <span>{tr('ui.settings.memory.trueUntilValidUntil', { valid_until: memory.valid_until })}</span> : null}
@@ -381,6 +403,12 @@ function MemoryRow({ memory, agents, busy, highlighted, maxChars, onSave, onPin,
           title={tr('ui.settings.memory.pinnedMemoriesAreAlwaysIn')}>
           {memory.pinned ? tr('ui.settings.memory.unpin') : tr('ui.settings.memory.pin')}
         </button>
+        {onShare && memory.scope === 'global' && (
+          <button type="button" onClick={onShare} disabled={busy} className={quietButtonClass} aria-pressed={!!memory.shared}
+            title={tr('ui.settings.memory.teamMemoryEveryPersonS')}>
+            {memory.shared ? tr('ui.settings.memory.stopSharing') : tr('ui.settings.memory.shareWithEveryone')}
+          </button>
+        )}
         <button type="button" onClick={() => setEditing(true)} className={quietButtonClass}>{tr('ui.settings.memory.edit')}</button>
         <button type="button" onClick={onDelete} disabled={busy} className={cn(quietButtonClass, 'hover:text-danger-ink')}>{tr('ui.settings.memory.delete')}</button>
       </div>

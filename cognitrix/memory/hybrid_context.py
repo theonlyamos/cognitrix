@@ -221,6 +221,11 @@ class HybridContextManager(BaseContextManager):
                     user_id, agent, query, session_id=str(getattr(session, 'id', '') or '') or None)
                 if block:
                     system_content += "\n\n" + block
+                from cognitrix.memory import cards
+
+                card_block = await cards.prompt_block(user_id, agent, query)
+                if card_block:
+                    system_content += "\n\n" + card_block
             except Exception:
                 logger.exception("Could not load saved memories")
         if (user_id and not getattr(session, 'task_id', None) and not getattr(session, 'public_link_id', None)

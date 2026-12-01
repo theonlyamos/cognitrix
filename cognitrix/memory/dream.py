@@ -24,7 +24,7 @@ One pass:
    only ever proposed. With memory set to "Ask me first" or "Only when I ask",
    everything is a proposal.
 
-Nightly runs happen in the person's quiet hours (default 03:00 local), only
+Nightly runs happen in the person's quiet hours (default 21:00 local), only
 when something changed, never after a week away, and within the daily token
 limit for proactive work. The Tidy now button runs one immediately.
 """
@@ -45,7 +45,7 @@ from cognitrix.memory import saved
 
 logger = logging.getLogger('cognitrix.log')
 
-DREAM_HOUR = 3
+DREAM_HOUR = 21
 """Local hour the nightly dream may start (until DREAM_HOUR + DREAM_WINDOW_HOURS)."""
 DREAM_WINDOW_HOURS = 3
 MIN_HOURS_BETWEEN = 20
@@ -438,18 +438,15 @@ def parse_reply(text: str) -> dict[str, Any]:
 
 async def dream_llm(user_id: str) -> Any | None:
     """The person's main assistant's model, on the provider's small model when there is one."""
-    from cognitrix.agents.starter_team import FAST_MODELS
     from cognitrix.assistant.setup import main_assistant
+    from cognitrix.providers.side import side_llm
 
     agent = await main_assistant(str(user_id))
     llm = getattr(agent, 'llm', None) if agent is not None else None
     if llm is None:
         return None
-    copy = llm.model_copy(deep=True)
-    fast = FAST_MODELS.get(str(getattr(llm, 'provider', '') or '').lower())
-    if fast:
-        copy.model = fast
-    return copy, str(agent.id)
+    small = side_llm(llm)
+    return (llm.model_copy(deep=True) if small is llm else small), str(agent.id)
 
 
 # ---------------------------------------------------------------- applying
@@ -696,6 +693,13 @@ async def run_dream(user_id: str, trigger: str = 'manual', *, run: DreamRun | No
     if done.status == DONE:
         from cognitrix.memory import notion_backup
 
+        try:
+            # People and project cards are rewritten from the tidied memories.
+            from cognitrix.memory import cards
+
+            await cards.refresh(str(user_id))
+        except Exception:
+            logger.info('Could not refresh the memory cards', exc_info=True)
         await notion_backup.after_tidy(str(user_id))
     return done
 

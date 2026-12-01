@@ -754,7 +754,7 @@ class RemoteDriver:
         return out.get('result')
 
     def page_script(self, window_id: int, code: str, timeout_s: float = 10.0, url: str | None = None, *,
-                    guarded: bool = True, details: bool = False) -> Any:
+                    guarded: bool = True, details: bool = False, one: bool = False) -> Any:
         """Run ``code`` (the body of an async function) in the page a Chromium
         window of this desktop shows, and return what it returned (plain
         data; with ``details`` a dict that also has the page's ``url`` and
@@ -763,8 +763,18 @@ class RemoteDriver:
         typed into; only Cognitrix's own code passes False. Raises
         Unsupported on a computer that can't do this, Stale when the page is
         gone."""
-        out = self._call('page_script', window_id=int(window_id), code=str(code), timeout_s=float(timeout_s),
-                         url=url, guarded=bool(guarded)) or {}
+        # ``one``: refuse (Unsupported) rather than choose when several tabs
+        # fit. Only sent when asked for, so older computers keep working for
+        # everything else; one that doesn't know it refuses too.
+        extra = {'one': True} if one else {}
+        try:
+            out = self._call('page_script', window_id=int(window_id), code=str(code), timeout_s=float(timeout_s),
+                             url=url, guarded=bool(guarded), **extra) or {}
+        except DriverError as exc:
+            if one and 'unexpected keyword' in str(exc):
+                raise Unsupported("The agent's computer is too old to tell call pages apart. "
+                                  "Update it (Settings, Computer).") from None
+            raise
         return out if details else out.get('value')
 
     def page_seal(self, window_id: int, url: str | None = None) -> bool:

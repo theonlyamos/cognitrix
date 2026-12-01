@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, Navigate, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { api, errorMessage } from '@/lib/api';
 import type { AppList } from '@/lib/hostedApps';
@@ -15,6 +15,7 @@ import { ComputerAppsCard } from '@/components/ComputerAppsCard';
 import { ComputerSandboxCard } from '@/components/ComputerSandboxCard';
 import { ProviderKeys } from '@/components/settings/ProviderKeys';
 import { CodingAgents } from '@/components/settings/CodingAgents';
+import { HealthSettings } from '@/components/settings/Health';
 import { ChatGPTPlanCard } from '@/components/settings/ChatGPTPlan';
 import { AppearanceSettings } from '@/components/settings/Appearance';
 import { MemorySettings } from '@/components/settings/Memory';
@@ -44,7 +45,7 @@ const onWindows = typeof navigator !== 'undefined' && /Windows/i.test(navigator.
 
 const STATUS_TEXT = { starting: 'Starting', running: 'Running', stopped: 'Stopped', failed: 'Failed' } as const;
 
-type SectionId = 'account' | 'appearance' | 'notifications' | 'models' | 'usage' | 'assistant' | 'memory' | 'voice' | 'apps' | 'computers' | 'people' | 'tailscale' | 'advanced' | 'desktop' | 'engine';
+type SectionId = 'account' | 'appearance' | 'notifications' | 'models' | 'usage' | 'assistant' | 'memory' | 'voice' | 'apps' | 'computers' | 'people' | 'tailscale' | 'advanced' | 'health' | 'desktop' | 'engine';
 
 /** Menu label key for each section. Typed so a new section can't ship without its label. */
 const SECTION_KEY: Record<SectionId, MessageKey> = {
@@ -54,7 +55,7 @@ const SECTION_KEY: Record<SectionId, MessageKey> = {
   memory: 'settings.section.memory', voice: 'settings.section.voice', apps: 'settings.section.apps',
   computers: 'settings.section.computers', people: 'settings.section.people',
   tailscale: 'settings.section.tailscale',
-  advanced: 'settings.section.advanced', desktop: 'settings.section.desktop', engine: 'settings.section.engine',
+  advanced: 'settings.section.advanced', health: 'settings.section.health', desktop: 'settings.section.desktop', engine: 'settings.section.engine',
 };
 
 interface SectionMeta {
@@ -80,6 +81,7 @@ const SECTIONS: SectionMeta[] = [
   { id: 'people', get label() { return tr('ui.settings.people'); }, group: 'SERVER', keywords: 'users admin invite invitation members roles disable remove delete accounts email smtp reset spending limit cap budget audit log activity history who did what tool calls approvals sign ins security' },
   { id: 'tailscale', get label() { return tr('ui.tailscale.tailscale'); }, group: 'SERVER', keywords: 'tailnet vpn private network remote access from my phone away from home magicdns serve funnel public address webhooks https secure address wireguard' },
   { id: 'advanced', get label() { return tr('ui.settings.advanced'); }, group: 'SERVER', keywords: 'environment variables env setup server public url address web address safety reviewer shell allowlist auto approve folders private network webhooks limits timeouts rate limit tool rounds swarm automation sharing public links apps' },
+  { id: 'health', get label() { return tr('ui.settings.health'); }, group: 'SERVER', keywords: 'health check test diagnose diagnostics status working broken failing verify connection provider key sandbox email sms twilio fish audio fly troubleshoot problem' },
   { id: 'desktop', get label() { return tr('ui.settings.desktopApp'); }, group: 'THIS COMPUTER', keywords: 'startup windows login tray notifications hotkey quick ask update version upgrade', desktopOnly: true },
   { id: 'engine', get label() { return tr('ui.settings.engine'); }, group: 'THIS COMPUTER', keywords: 'server status restart log version database queue worker data folder' },
 ];
@@ -108,6 +110,12 @@ const MOVED_ANCHOR: Record<string, string> = {
   '#mcp-servers': 'apps#mcp-servers',
   '#saved-sign-ins': 'apps#saved-sign-ins',
 };
+
+
+/** A value written into script text: the quoted form, with nothing left that could end the script early. */
+function safeForScript(value: string): string {
+  return JSON.stringify(value).replace(/[<>/\u2028\u2029]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+}
 
 function useDesktopPrefs(enabled: boolean) {
   const [prefs, setPrefs] = useState<DesktopSettings | null>(null);
@@ -169,6 +177,39 @@ function AccountSection() {
     }
   };
 
+  const importInput = useRef<HTMLInputElement>(null);
+  const [importing, setImporting] = useState(false);
+  const [importShow, setImportShow] = useState(false);
+  const [importNote, setImportNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const importData = async (file: File | undefined) => {
+    if (!file) return;
+    setImporting(true);
+    setImportNote(null);
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      form.append('show', importShow ? 'true' : 'false');
+      const { data } = await api.post<{
+        source_name: string; chats: number; already_here: number; left_out: number;
+        memories: number; skills: number; agents: number; archived: boolean;
+      }>('/account/import', form, { timeout: 600_000 });
+      const parts = [`${data.chats} chats from ${data.source_name}`];
+      if (data.memories) parts.push(tr('ui.settings.memoriesMemories', { memories: data.memories }));
+      if (data.skills) parts.push(tr('ui.settings.skillsSkills', { skills: data.skills }));
+      if (data.agents) parts.push(tr('ui.settings.agentsAgents', { agents: data.agents }));
+      let text = `Brought in ${parts.join(', ')}.`;
+      if (data.already_here) text += ` ${data.already_here} were already here.`;
+      if (data.left_out) text += ` ${data.left_out} were left out (too many for one import).`;
+      if (data.chats && data.archived) text += ' They are in your archived chats and show up in search. The nightly review will suggest memories from them.';
+      setImportNote({ ok: true, text });
+    } catch (err) {
+      setImportNote({ ok: false, text: errorMessage(err, tr('ui.settings.couldNotImportThatFile')) });
+    } finally {
+      setImporting(false);
+      if (importInput.current) importInput.current.value = '';
+    }
+  };
+
   return (
     <>
       <SectionHeader title={tr('ui.settings.account')} description={tr('ui.settings.whoYouReSignedIn')} />
@@ -195,6 +236,39 @@ function AccountSection() {
           </button>
         </SettingRow>
         {exportError && <p role="alert" className="px-3.5 pb-3 text-[12px] text-danger-ink">{exportError}</p>}
+        <SettingRow
+          label={tr('ui.settings.bringInYourChats')}
+          detail={tr('ui.settings.fromAChatgptClaudeOr')}
+        >
+          <label className="mr-2 inline-flex items-center gap-1.5 text-[12px] text-fg-dim">
+            <input type="checkbox" checked={importShow} onChange={(e) => setImportShow(e.target.checked)} className="accent-[var(--accent)]" />
+            {tr('ui.settings.showThemInMyChat')}
+          </label>
+          <input ref={importInput} type="file" accept=".zip,.json,application/zip,application/json" className="hidden"
+            aria-label={tr('ui.settings.exportFileToBringIn')} onChange={(e) => void importData(e.target.files?.[0])} />
+          <button type="button" onClick={() => importInput.current?.click()} disabled={importing} className={buttonClass}>
+            {importing ? tr('ui.settings.importing') : tr('ui.settings.chooseFile')}
+          </button>
+        </SettingRow>
+        <SettingRow
+          label={tr('ui.settings.sendPagesToCognitrix')}
+          detail={tr('ui.settings.dragThisButtonToYour')}
+        >
+          <a
+            ref={(node) => {
+              // Set directly: React refuses javascript: addresses in href.
+              node?.setAttribute('href', `javascript:(()=>{const s=String(getSelection()||'');window.open(${safeForScript(window.location.origin)}+'/home?new=1&shared_text='+encodeURIComponent(document.title+'\\n'+location.href+(s?'\\n\\n'+s:'')),'_blank')})()`);
+            }}
+            onClick={(e) => e.preventDefault()}
+            className={cn(buttonClass, 'cursor-grab')}
+            title={tr('ui.settings.dragMeToTheBookmarks')}
+          >
+            {tr('ui.settings.sendToCognitrix')}
+          </a>
+        </SettingRow>
+        {importNote && (
+          <p role={importNote.ok ? 'status' : 'alert'} className={cn('px-3.5 pb-3 text-[12px]', importNote.ok ? 'text-fg-dim' : 'text-danger-ink')}>{importNote.text}</p>
+        )}
       </Group>
 
       <SubHeading className="mt-7">{tr('ui.settings.dangerZone')}</SubHeading>
@@ -569,6 +643,7 @@ function SectionBody({ id, desktopApp, admin }: { id: SectionId; desktopApp: boo
       return <TailscaleSettings />;
     case 'advanced':
       return (<><SectionHeader title={tr('ui.settings.advanced')} description={tr('ui.settings.advancedDescription')} /><AppSettings page="advanced" /></>);
+    case 'health': return <HealthSettings />;
     case 'desktop': return <DesktopSection />;
     case 'engine': return <EngineSection desktopApp={desktopApp} />;
   }

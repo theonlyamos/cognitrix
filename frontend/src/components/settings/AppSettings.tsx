@@ -7,6 +7,7 @@ import {
 import { Toggle } from '@/pages/Notifications';
 import { tr } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
+import { AllowedFolders } from './AllowedFolders';
 import { Group, StatusPill, SubHeading, buttonClass, primaryButtonClass, quietButtonClass } from './ui';
 
 const fieldClass =
@@ -26,6 +27,9 @@ function Control({ s, draft, setDraft, disabled }: {
 }) {
   const value = draft ?? s.value;
   const hint = s.placeholder || s.default;
+  if (s.name === 'COGNITRIX_ALLOWED_FOLDERS') {
+    return <AllowedFolders value={value} onChange={setDraft} disabled={disabled} />;
+  }
   switch (s.kind) {
     case 'toggle':
       return <Toggle checked={isOn(value || s.default)} onChange={(on) => setDraft(on ? '1' : '0')} label={s.label} disabled={disabled} />;

@@ -84,6 +84,19 @@ def _registry() -> list[Setting]:
     add(Setting('COGNITRIX_ANTHROPIC_NATIVE', 'models', g, "Use Anthropic's own API",
                 "Talk to Claude models in Anthropic's format (prompt caching, thinking). Off uses the "
                 'OpenAI-compatible endpoint.', kind=ON_OFF, default='1'))
+    add(Setting('COGNITRIX_BACKUP_ON', 'models', g, 'Switch to a backup model when a provider fails',
+                'When a key is refused, out of credit, rate limited or the provider is down, the reply '
+                'comes from another model you have a key for. You get one Inbox alert.',
+                kind=ON_OFF, default='1'))
+    add(Setting('COGNITRIX_BACKUP_MODEL', 'models', g, 'Backup model',
+                'Written as provider:model. Leave empty to use the first other provider with a key. '
+                'An agent can name its own on its page.', placeholder='anthropic:claude-sonnet-5-5'))
+    add(Setting('COGNITRIX_SIDE_MODELS', 'models', g, 'Use a small model for side work',
+                "Chat titles, memory tidy-ups, routine check-ins and reading pasted text run on the provider's "
+                'small model. The Usage page shows what this saved.', kind=ON_OFF, default='1'))
+    add(Setting('COGNITRIX_SIDE_MODEL', 'models', g, 'Small model',
+                "Written as provider:model. Leave empty to use each provider's own small model.",
+                placeholder='google:gemini-3.5-flash-lite'))
     add(Setting('HELICONE_API_KEY', 'models', g, 'Helicone key',
                 'Send model calls through Helicone for logging. Leave empty to call providers directly.',
                 kind='secret'))
@@ -327,7 +340,9 @@ def _registry() -> list[Setting]:
     add(Setting('COGNITRIX_AUTO_APPROVE', 'advanced', g, 'Approve every tool call',
                 'Dangerous: agents act without asking. Only for a throwaway machine.', kind=ON_OFF, default='0'))
     add(Setting('COGNITRIX_ALLOWED_FOLDERS', 'advanced', g, 'Folders people may add',
-                'One per line. Empty: anywhere on the desktop app, the working folder on a server.', kind='list'))
+                'Where on this machine people may give agents a working folder. With none named: anywhere on the '
+                'desktop app, only the working folder on a server. Protected places (keys, passwords, system '
+                'files) can never be added.', kind='list'))
     add(Setting('COGNITRIX_WEBFETCH_ALLOW_PRIVATE', 'advanced', g, 'Let agents fetch private network pages',
                 'localhost and LAN addresses.', kind=ON_OFF, default='0'))
     add(Setting('COGNITRIX_WEBHOOK_ALLOW_PRIVATE', 'advanced', g, 'Let webhooks call private network addresses',
@@ -344,6 +359,10 @@ def _registry() -> list[Setting]:
     add(Setting('COGNITRIX_PUBLIC_AGENT_LINKS', 'advanced', g, 'Public links to agents', kind=ON_OFF, default='1'))
     add(Setting('COGNITRIX_ARTIFACT_PUBLIC_LINKS', 'advanced', g, 'Public links to artifacts', kind=ON_OFF,
                 default='1'))
+    add(Setting('COGNITRIX_PAGE_VIEWER_QUESTIONS', 'advanced', g, 'Viewers can ask the agent about an artifact',
+                'People who can only view a page may ask its agent a question in a comment. It answers from the '
+                "page alone and can't change anything for them. The page's owner pays for the answer.",
+                kind=ON_OFF, default='1'))
     add(Setting('COGNITRIX_APPS', 'advanced', g, 'Apps agents build', kind=ON_OFF, default='1'))
     add(Setting('COGNITRIX_APPS_LOCAL', 'advanced', g, 'Run apps on this machine when the computer is off',
                 'Servers people share usually turn this off.', kind=ON_OFF, default='1'))

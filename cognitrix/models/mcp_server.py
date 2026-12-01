@@ -57,6 +57,9 @@ class MCPServer(Model):
     account: str | None = None
     """Who the app is signed in as, e.g. an email address or GitHub login."""
     options: list[str] = []
+    access: str | None = None
+    """What agents may do with the whole connection: 'allow', 'ask' or 'off'.
+    Empty follows each agent's own setting (safety/permissions.py)."""
     """Extra permissions the person turned on (``catalog.AppOption`` ids)."""
 
     @validator('args', 'options', pre=True)

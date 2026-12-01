@@ -566,6 +566,12 @@ async def save_agent(request: Request, agent: Agent,
             llm_data['reasoning_effort'] = normalize_reasoning_effort(llm_data['reasoning_effort'])
         if 'fast_mode' in llm_data:
             llm_data['fast_mode'] = llm_data['fast_mode'] is True
+        for field_name in ('backup_provider', 'backup_model'):
+            if field_name in llm_data:
+                llm_data[field_name] = str(llm_data[field_name] or '').strip()[:200]
+            elif existing is not None and existing.llm is not None:
+                # Forms that don't know the backup model must not clear it.
+                llm_data[field_name] = getattr(existing.llm, field_name, '') or ''
         if llm_data.get('harness_mode') is not None:
             from ...providers.harness import normalize_mode
             llm_data['harness_mode'] = normalize_mode(llm_data['harness_mode'])

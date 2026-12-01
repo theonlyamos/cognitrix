@@ -39,6 +39,13 @@ def _load_json_object(text: str | None) -> dict[str, str]:
     return {str(k): str(v) for k, v in data.items()}
 
 
+def connection_access(value: Any) -> str:
+    from cognitrix.safety.permissions import CONNECTION_LEVELS
+
+    level = str(value or 'auto').strip().lower()
+    return level if level in CONNECTION_LEVELS else 'auto'
+
+
 def config_from_row(row: Any) -> MCPServerConfig:
     try:
         transport = MCPTransportType(str(row.transport))
@@ -58,6 +65,7 @@ def config_from_row(row: Any) -> MCPServerConfig:
         tool_timeout=int(getattr(row, 'tool_timeout', None) or 0) or None,
         restart=getattr(row, 'restart', None) is not False,
         enabled=bool(row.enabled),
+        access=connection_access(getattr(row, 'access', None)),
         id=str(row.id),
         owner_id=str(row.owner_id) if row.owner_id else None,
         auth_type=getattr(row, 'auth_type', None) or None,
@@ -314,6 +322,10 @@ async def prepare_key(connection_key: str) -> str | None:
         if not row.enabled:
             # Turned off while an agent still holds its tools.
             return f"'{row.name}' is turned off. Turn it back on in Settings to use it."
+        if connection_access(getattr(row, 'access', None)) == 'off':
+            # Checked here, as the call starts: the setting may have changed
+            # while the action waited for an approval.
+            return f"'{row.name}' is switched off for agents (Settings, Connections)."
         problem = await prepare(client, config_from_row(row), revision=revision)
         if problem is None or revision == current(connection_key):
             return problem

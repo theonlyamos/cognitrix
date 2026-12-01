@@ -58,6 +58,15 @@ class SessionUpdate(BaseModel):
     archived: bool | None = None
 
 
+class SessionBranch(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    # 0-based position among the person's own text messages: the new chat
+    # keeps everything up to the end of that message's answer.
+    turn: int = Field(ge=0)
+    expected: str | None = Field(default=None, max_length=200_000)
+
+
 class SessionRewind(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
@@ -551,6 +560,176 @@ async def update_session(
         session.archived = bool(changes['archived'])
     await session.save()
     return _session_summary(session)
+
+
+def _turn_starts(chat: list[dict[str, Any]]) -> list[int]:
+    """Where each of the person's own text messages sits in the saved chat."""
+    from cognitrix.media.documents import DOCUMENT_HISTORY_MARKER
+
+    starts: list[int] = []
+    for index, message in enumerate(chat):
+        if (
+            str(message.get('role', '')).lower() == 'user'
+            and message.get('type') == 'text'
+            and str(message.get('content') or '').strip()
+            and not str(message.get('content') or '').startswith(DOCUMENT_HISTORY_MARKER)
+        ):
+            starts.append(index)
+    return starts
+
+
+@sessions_api.post('/{session_id}/branch', dependencies=[Depends(jwt_only)])
+async def branch_session(
+    session_id: str,
+    body: SessionBranch,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    """A new chat that starts as a copy of this one up to the end of one
+    answer, so another direction can be tried without losing this chat."""
+    _, session = await _load_authorized_session(session_id, ctx)
+    if (session.task_id or session.run_id or session.team_id or getattr(session, 'group_chat', False)
+            or getattr(session, 'incognito', False) or not session.agent_id):
+        raise HTTPException(status_code=422, detail="This kind of chat can't be branched.")
+    chat = list(session.chat or [])
+    starts = _turn_starts(chat)
+    if body.turn >= len(starts):
+        raise HTTPException(status_code=404, detail='That message is no longer in this chat.')
+    first = chat[starts[body.turn]]
+    if body.expected is not None and not body.expected.strip().startswith(str(first.get('content') or '').strip()):
+        raise HTTPException(status_code=404, detail='That message is no longer in this chat.')
+    end = starts[body.turn + 1] if body.turn + 1 < len(starts) else len(chat)
+    if end == len(chat) and _chat_is_running(ctx, session_id):
+        raise HTTPException(status_code=409, detail='This chat is still working. Branch once it finishes.')
+    import copy
+
+    name = ((getattr(session, 'title', None) or '').strip() or (getattr(session, 'auto_title', None) or '').strip()
+            or _session_title(chat))
+    user_id = principal_key(ctx.user)
+    agent_id = str(session.agent_id)
+    branch = Session(
+        agent_id=agent_id,
+        user_id=user_id,
+        chat=copy.deepcopy(chat[:end]),
+        folders=copy.deepcopy(session.folders),
+        loaded_tools=list(session.loaded_tools or []) or None,
+        run_in_sandbox=session.run_in_sandbox,
+        computer=session.computer,
+        project_id=session.project_id,
+        title=f'{name[:150]} (branch)' if name else None,
+    )
+    await _settle_mutation(branch.save())
+    try:
+        await claim_new(str(branch.id), user_id, agent_id)
+    except OwnershipConflict as error:
+        await Session.delete_many({'id': str(branch.id)})
+        _raise_ownership_error(error)
+    try:
+        if await _copy_branch_images(branch, session_id, user_id, agent_id):
+            await _settle_mutation(branch.save())
+    except Exception:
+        logger.warning('Could not copy the images into the branched chat', exc_info=True)
+    return {**_session_summary(branch), 'agent_id': agent_id, 'branched_from': session_id}
+
+
+def _image_refs(node: Any, found: list[dict[str, Any]]) -> None:
+    if isinstance(node, dict):
+        if isinstance(node.get('id'), str) and str(node.get('mime_type') or '').startswith('image/'):
+            found.append(node)
+        for value in node.values():
+            _image_refs(value, found)
+    elif isinstance(node, list):
+        for value in node:
+            _image_refs(value, found)
+
+
+def _swap_ids(node: Any, ids: dict[str, str]) -> Any:
+    if isinstance(node, str):
+        for old, new in ids.items():
+            if old in node:
+                node = node.replace(old, new)
+        return node
+    if isinstance(node, dict):
+        return {key: _swap_ids(value, ids) for key, value in node.items()}
+    if isinstance(node, list):
+        return [_swap_ids(value, ids) for value in node]
+    return node
+
+
+async def _copy_branch_images(branch: Session, source_id: str, user_id: str, agent_id: str) -> bool:
+    """Give a branched chat its own copies of the images in its history.
+
+    Images belong to one chat: the branch could not edit the first chat's
+    images, and deleting the first chat would take them away. An image that
+    can't be copied keeps its old reference. True when the history changed."""
+    from cognitrix.media.service import media_assets
+    from cognitrix.media.types import MediaOwnership
+
+    refs: list[dict[str, Any]] = []
+    _image_refs(branch.chat, refs)
+    if not refs:
+        return False
+    theirs = MediaOwnership(session_id=str(source_id), user_id=user_id, agent_id=agent_id)
+    mine = MediaOwnership(session_id=str(branch.id), user_id=user_id, agent_id=agent_id)
+    ids: dict[str, str] = {}
+    for item in refs:
+        old = item['id']
+        if old in ids:
+            continue
+        try:
+            image = await media_assets.resolve_image(old, theirs)
+            copy = await media_assets._store_image(
+                image.data, origin=str(item.get('origin') or 'generated'), ownership=mine,
+                filename=item.get('filename'), metadata={'filename': item.get('filename')},
+            )
+        except Exception:
+            logger.warning('Image %s was not copied into the branch', old, exc_info=True)
+            continue
+        ids[old] = str(copy.id)
+    if not ids:
+        return False
+    branch.chat = _swap_ids(branch.chat, ids)
+    return True
+
+
+class SessionPlaybook(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    name: str = Field(default='', max_length=64)
+
+
+@sessions_api.post('/{session_id}/playbook', dependencies=[Depends(jwt_only)])
+async def save_playbook(
+    session_id: str,
+    body: SessionPlaybook,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    """Save how this chat got its job done as a playbook: one of the person's
+    own skills, run again with /its-name (skills/playbooks.py)."""
+    from cognitrix import usage
+    from cognitrix.agents import Agent
+    from cognitrix.skills import personal, playbooks
+
+    _, session = await _load_authorized_session(session_id, ctx)
+    if getattr(session, 'incognito', False):
+        raise HTTPException(status_code=422, detail="A private chat can't be saved as a playbook.")
+    if _chat_is_running(ctx, session_id):
+        raise HTTPException(status_code=409, detail='This chat is still working. Save it once it finishes.')
+    user_id = principal_key(ctx.user)
+    agent = await Agent.get(session.agent_id) if session.agent_id else None
+    llm = None
+    if agent is not None:
+        from cognitrix.sessions.side_questions import _load_llm
+
+        llm = _load_llm(agent)
+    token = usage.set_owner(user_id, str(getattr(agent, 'id', '') or ''))
+    try:
+        row = await playbooks.from_chat(user_id, session, llm, name=body.name,
+                                        author=str(getattr(agent, 'name', '') or ''))
+    except playbooks.PlaybookError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    finally:
+        usage.reset_owner(token)
+    return personal.public(row)
 
 
 @sessions_api.post('/{session_id}/rewind', dependencies=[Depends(jwt_only)])

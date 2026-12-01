@@ -36,6 +36,8 @@ export interface AgentRecord {
     reasoning_effort?: string | null;
     harness_mode?: string | null;
     fast_mode?: boolean | null;
+    backup_provider?: string | null;
+    backup_model?: string | null;
   };
   tools?: ToolInfo[];
   mcp_servers?: string[];
@@ -78,6 +80,9 @@ export interface AgentDraft {
   temperature: number;
   maxTokens: string;
   baseUrl: string;
+  /** '' = the app's choice, 'none' = never switch, else a provider id. */
+  backupProvider: string;
+  backupModel: string;
   systemPrompt: string;
   tools: string[];
   toolPermissions: Record<string, ToolLevel>;
@@ -126,6 +131,8 @@ export function draftFrom(agent: AgentRecord): AgentDraft {
     temperature: agent.llm?.temperature ?? 0.4,
     maxTokens: agent.llm?.max_tokens ? String(agent.llm.max_tokens) : '',
     baseUrl: agent.llm?.base_url || '',
+    backupProvider: agent.llm?.backup_provider || '',
+    backupModel: agent.llm?.backup_model || '',
     systemPrompt: agent.system_prompt || '',
     tools: (agent.tools || []).map((t) => t.name),
     toolPermissions: { ...(agent.tool_permissions || {}) },
@@ -200,6 +207,8 @@ export function payloadFrom(id: string, draft: AgentDraft, catalog: ToolInfo[], 
       ...(isHarness(draft.provider) ? { harness_mode: draft.harnessMode } : {}),
       fast_mode: hasFastMode(draft.provider) && draft.fastMode,
       ...(draft.baseUrl ? { base_url: draft.baseUrl } : {}),
+      backup_provider: draft.backupProvider,
+      backup_model: draft.backupProvider && draft.backupProvider !== 'none' ? draft.backupModel.trim() : '',
       ...(draft.maxTokens ? { max_tokens: Number(draft.maxTokens) } : {}),
     },
     tools,
@@ -364,7 +373,7 @@ export interface AgentOptions {
   default_max_runs_per_day: number;
 }
 
-export type TabId = 'overview' | 'checkins' | 'general' | 'tools' | 'folders' | 'connections' | 'tasks' | 'teams' | 'sharing';
+export type TabId = 'overview' | 'checkins' | 'general' | 'tools' | 'folders' | 'connections' | 'tasks' | 'teams' | 'sharing' | 'tests';
 
 /** `needs` is the least a person must be on the agent to see the tab:
  *  'edit' for people it was shared with to edit, 'owner' for its owner only. */
@@ -372,6 +381,7 @@ export const TABS: { id: TabId; label: string; needs?: 'edit' | 'owner' }[] = [
   { id: 'overview', label: 'Overview' },
   { id: 'checkins', label: 'Check-ins', needs: 'owner' },
   { id: 'general', label: 'General', needs: 'edit' },
+  { id: 'tests', label: 'Test bench', needs: 'edit' },
   { id: 'tools', label: 'Tools & approvals', needs: 'edit' },
   { id: 'folders', label: 'Working folders', needs: 'owner' },
   { id: 'connections', label: 'Connections', needs: 'owner' },
@@ -386,7 +396,7 @@ export type AgentRole = 'owner' | 'edit' | 'use';
  *  A group's id is its first section, so old links to any section still open. */
 export const TAB_GROUPS: { id: TabId; label: string; parts: TabId[] }[] = [
   { id: 'overview', get label() { return tr('ui.agentTabs.overview'); }, parts: ['overview'] },
-  { id: 'general', get label() { return tr('ui.agentTabs.setup'); }, parts: ['general'] },
+  { id: 'general', get label() { return tr('ui.agentTabs.setup'); }, parts: ['general', 'tests'] },
   { id: 'tools', get label() { return tr('ui.agentTabs.access'); }, parts: ['tools', 'folders', 'connections'] },
   { id: 'tasks', get label() { return tr('ui.agentTabs.work'); }, parts: ['tasks', 'checkins', 'teams'] },
   { id: 'sharing', get label() { return tr('ui.agentTabs.sharing'); }, parts: ['sharing'] },
@@ -406,7 +416,7 @@ export function partLabel(id: TabId): string {
   const words: Record<TabId, string> = {
     overview: tr('ui.agentTabs.overview'), general: tr('ui.agentTabs.setup'), tools: tr('ui.agentTabs.toolsAndApprovals'),
     folders: tr('ui.agentTabs.workingFolders'), connections: tr('ui.agentTabs.connections'), tasks: tr('ui.agentTabs.tasks'),
-    checkins: tr('ui.agentTabs.checkIns'), teams: tr('ui.agentTabs.teams'), sharing: tr('ui.agentTabs.sharing'),
+    checkins: tr('ui.agentTabs.checkIns'), teams: tr('ui.agentTabs.teams'), sharing: tr('ui.agentTabs.sharing'), tests: tr('ui.agentTabs.testBench'),
   };
   return words[id];
 }

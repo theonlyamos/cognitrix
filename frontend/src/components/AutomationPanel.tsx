@@ -46,7 +46,13 @@ export interface TaskTriggerRow {
   checked_at?: string | null;
   /** Mail and pull request triggers: why the last check failed, or why watching stopped. */
   error?: string | null;
+  /** Watch triggers ("page", "feed", "folder", "calendar"): what is watched and how often. */
+  target?: string;
+  every_minutes?: number;
+  lead_minutes?: number;
 }
+
+const WATCH_KINDS = ['page', 'feed', 'folder', 'calendar'];
 
 interface CreatedTrigger extends TaskTriggerRow {
   token: string;
@@ -193,6 +199,10 @@ export function AutomationPanel({
   const [events, setEvents] = useState<TriggerEventRow[]>([]);
   const [newName, setNewName] = useState('');
   const [mailMatch, setMailMatch] = useState('');
+  const [watchKind, setWatchKind] = useState('page');
+  const [watchTarget, setWatchTarget] = useState('');
+  const [watchMatch, setWatchMatch] = useState('');
+  const [watchMinutes, setWatchMinutes] = useState('');
   const [created, setCreated] = useState<CreatedTrigger | null>(null);
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
@@ -289,6 +299,21 @@ export function AutomationPanel({
       setMailMatch('');
       await load();
     }, tr('ui.automationPanel.couldNotStartWatchingFor'));
+
+  const addWatch = () =>
+    act('add-watch', async () => {
+      const minutes = Number(watchMinutes) || undefined;
+      await api.post(`/tasks/${taskId}/triggers`, {
+        kind: watchKind,
+        target: watchTarget.trim(),
+        match: watchMatch.trim(),
+        ...(watchKind === 'calendar' ? { lead_minutes: minutes } : { every_minutes: minutes }),
+      });
+      setWatchTarget('');
+      setWatchMatch('');
+      setWatchMinutes('');
+      await load();
+    }, tr('ui.automationPanel.couldNotStartWatchingThat'));
 
   const rotate = (id: string) =>
     act(`rotate:${id}`, async () => {
@@ -408,6 +433,7 @@ export function AutomationPanel({
             {triggers.map((row) => {
               const mail = row.kind === 'gmail';
               const pull = row.kind === 'github';
+              const watching = WATCH_KINDS.includes(row.kind || '');
               return (
               <li key={row.id} className="flex flex-wrap items-center gap-2 px-3 py-2">
                 <span className={cn('h-1.5 w-1.5 rounded-full', row.enabled ? 'bg-accent' : 'bg-fg-dim')} aria-hidden />
@@ -417,6 +443,12 @@ export function AutomationPanel({
                 ) : mail ? (
                   <span className="font-mono text-[11px] text-fg-dim">
                     {row.match ? tr('ui.automationPanel.onlyMailMatchingMatch', { match: row.match }) : tr('ui.automationPanel.allNewMail')}
+                  </span>
+                ) : watching ? (
+                  <span className="min-w-0 break-all font-mono text-[11px] text-fg-dim">
+                    {row.kind === 'calendar'
+                      ? `${row.lead_minutes ?? 10} min before${row.match ? ` · "${row.match}"` : ''}`
+                      : tr('ui.automationPanel.targetValueEveryEveryMinutes', { target: row.target || '', value: row.match ? ` · ${row.match}` : '', every_minutes: row.every_minutes ?? '' })}
                   </span>
                 ) : (
                   <span className="font-mono text-[11px] text-fg-dim">…{row.token_hint}</span>
@@ -429,7 +461,7 @@ export function AutomationPanel({
                 <Button size="sm" variant="ghost" onClick={() => toggle(row)} disabled={busy !== null}>
                   {row.enabled ? tr('ui.automationPanel.turnOff') : tr('ui.automationPanel.turnOn')}
                 </Button>
-                {!mail && !pull && (
+                {!mail && !pull && !watching && (
                   <Button size="sm" variant="ghost" onClick={() => rotate(row.id)} disabled={busy !== null}>
                     {tr('ui.automationPanel.newUrl')}
                   </Button>
@@ -437,7 +469,7 @@ export function AutomationPanel({
                 <Button size="sm" variant="ghost" className="hover:text-danger-ink" onClick={() => remove(row.id)} disabled={busy !== null}>
                   {tr('ui.automationPanel.delete')}
                 </Button>
-                {mail && row.error && (
+                {(mail || watching) && row.error && (
                   <p role="alert" className="w-full pl-3.5 text-[12px] text-danger-ink">{row.error}</p>
                 )}
                 {pull && row.error && (
@@ -489,6 +521,63 @@ export function AutomationPanel({
           />
           <Button size="sm" type="submit" variant="outline" disabled={busy === 'add-mail'}>
             {busy === 'add-mail' ? tr('ui.automationPanel.adding') : tr('ui.automationPanel.startOnNewGmail')}
+          </Button>
+        </form>
+
+        <form
+          className="flex flex-wrap gap-2"
+          aria-label={tr('ui.automationPanel.startWhenSomethingChanges')}
+          onSubmit={(e) => {
+            e.preventDefault();
+            void addWatch();
+          }}
+        >
+          <label htmlFor="trigger-watch-kind" className="sr-only">{tr('ui.automationPanel.whatToWatch')}</label>
+          <select
+            id="trigger-watch-kind"
+            value={watchKind}
+            onChange={(e) => setWatchKind(e.target.value)}
+            className="h-9 rounded-[9px] border border-line bg-bg px-2 text-[13px] outline-none focus:border-accent"
+          >
+            <option value="page">{tr('ui.automationPanel.aWebPageChanges')}</option>
+            <option value="feed">{tr('ui.automationPanel.aFeedOrYoutubeChannel')}</option>
+            <option value="folder">{tr('ui.automationPanel.filesArriveInAFolder')}</option>
+            <option value="calendar">{tr('ui.automationPanel.aCalendarEventIsAbout')}</option>
+          </select>
+          {watchKind !== 'calendar' && (
+            <>
+              <label htmlFor="trigger-watch-target" className="sr-only">{tr('ui.automationPanel.addressOrFolder')}</label>
+              <input
+                id="trigger-watch-target"
+                value={watchTarget}
+                onChange={(e) => setWatchTarget(e.target.value)}
+                placeholder={watchKind === 'folder' ? tr('ui.automationPanel.folderEGCUsers') : watchKind === 'feed' ? tr('ui.automationPanel.feedOrChannelAddress') : tr('ui.automationPanel.pageAddress')}
+                maxLength={2000}
+                required
+                className="h-9 min-w-[180px] flex-1 rounded-[9px] border border-line bg-bg px-3 text-[13px] outline-none focus:border-accent"
+              />
+            </>
+          )}
+          <label htmlFor="trigger-watch-match" className="sr-only">{tr('ui.automationPanel.onlyThisPart')}</label>
+          <input
+            id="trigger-watch-match"
+            value={watchMatch}
+            onChange={(e) => setWatchMatch(e.target.value)}
+            placeholder={watchKind === 'page' ? tr('ui.automationPanel.onlyThisPartPriceOr') : watchKind === 'folder' ? tr('ui.automationPanel.onlyTheseFilesPdf') : tr('ui.automationPanel.onlyWhenTheTitleHas')}
+            maxLength={200}
+            className="h-9 min-w-[140px] flex-1 rounded-[9px] border border-line bg-bg px-3 text-[13px] outline-none focus:border-accent"
+          />
+          <label htmlFor="trigger-watch-minutes" className="sr-only">{tr('ui.automationPanel.minutes')}</label>
+          <input
+            id="trigger-watch-minutes"
+            inputMode="numeric"
+            value={watchMinutes}
+            onChange={(e) => setWatchMinutes(e.target.value.replace(/[^\d]/g, ''))}
+            placeholder={watchKind === 'calendar' ? tr('ui.automationPanel.minutesBefore10') : watchKind === 'folder' ? tr('ui.automationPanel.everyMin1') : watchKind === 'feed' ? tr('ui.automationPanel.everyMin15') : tr('ui.automationPanel.everyMin30')}
+            className="h-9 w-[150px] rounded-[9px] border border-line bg-bg px-3 text-[13px] outline-none focus:border-accent"
+          />
+          <Button size="sm" type="submit" variant="outline" disabled={busy === 'add-watch'}>
+            {busy === 'add-watch' ? tr('ui.automationPanel.adding') : tr('ui.automationPanel.startWatching')}
           </Button>
         </form>
 

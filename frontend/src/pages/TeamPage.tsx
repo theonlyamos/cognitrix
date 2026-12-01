@@ -16,6 +16,7 @@ interface TeamData {
   description?: string;
   assigned_agents?: string[];
   leader_id?: string | null;
+  share_lessons?: boolean | null;
 }
 
 export default function TeamPage() {
@@ -31,6 +32,7 @@ export default function TeamPage() {
   const [description, setDescription] = useState('');
   const [assigned, setAssigned] = useState<Set<string>>(new Set());
   const [leader, setLeader] = useState('');
+  const [shareLessons, setShareLessons] = useState(true);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -40,6 +42,7 @@ export default function TeamPage() {
     setDescription(existing.description || '');
     setAssigned(new Set(existing.assigned_agents || []));
     setLeader(existing.leader_id || '');
+    setShareLessons(existing.share_lessons !== false);
   }, [existing]);
 
   const agents = useMemo(() => (agentList || []).filter((a) => a.id), [agentList]);
@@ -67,6 +70,7 @@ export default function TeamPage() {
         description: description.trim(),
         assigned_agents: [...assigned],
         leader_id: leader || null,
+        share_lessons: shareLessons,
       });
       const id = teamId || response.data?.id;
       navigate(id ? `/teams/${id}` : '/teams');
@@ -116,6 +120,14 @@ export default function TeamPage() {
           {assignedAgents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
         </Select>
       </Field>
+
+      <label className="flex items-start gap-2.5 text-[13px]">
+        <input type="checkbox" className="mt-0.5" checked={shareLessons} onChange={(e) => setShareLessons(e.target.checked)} />
+        <span>
+          {tr('ui.teamPage.shareLessonsInThisTeam')}
+          <span className="mt-0.5 block text-[12px] text-fg-dim">{tr('ui.teamPage.whatOneAgentLearnsFrom')}</span>
+        </span>
+      </label>
     </PageForm>
   );
 }

@@ -4,10 +4,11 @@ passwords and saved sign-ins are never part of it. Browser sessions only.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -151,3 +152,37 @@ async def export_my_data(ctx: AuthContext = Depends(jwt_only)):
         jsonable_encoder(payload),
         headers={'Content-Disposition': f'attachment; filename="cognitrix-export-{stamp:%Y-%m-%d}.json"'},
     )
+
+
+@account_api.post('/import')
+async def import_my_data(file: UploadFile = File(...), show: bool = Form(False),
+                         ctx: AuthContext = Depends(jwt_only)):
+    """Bring in chats from a ChatGPT, Claude or Gemini export, or put back a
+    Cognitrix export (cognitrix/sessions/chat_import.py)."""
+    from cognitrix import audit
+    from cognitrix.assistant.setup import main_assistant
+    from cognitrix.sessions import chat_import
+
+    owner = agent_access.owner_key(ctx.user)
+    raw = await file.read(chat_import.MAX_FILE_BYTES + 1)
+    try:
+        parsed = await asyncio.to_thread(chat_import.parse_export, raw)
+    except chat_import.ImportFailed as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    restored = {'memories': 0, 'skills': 0, 'agents': 0}
+    if parsed.source == 'cognitrix':
+        restored = await chat_import.restore_extras(ctx.user, owner, parsed.extras)
+    agents = {}
+    if parsed.source == 'cognitrix':
+        agents = await chat_import.agent_map(owner, parsed.extras.get('agents') or [])
+    agent = await main_assistant(owner)
+    if agent is None and parsed.chats:
+        raise HTTPException(status_code=422, detail='Create an agent first: imported chats need one to belong to.')
+    counts = {'chats': 0, 'already_here': 0, 'left_out': 0}
+    if parsed.chats:
+        counts = await chat_import.save_chats(owner, str(agent.id), parsed, agents=agents,
+                                              show=show or parsed.source == 'cognitrix')
+    audit.record('settings', f'Imported {counts["chats"]} chats from {chat_import.SOURCES[parsed.source]}',
+                 user_id=owner, outcome='ok')
+    return {'source': parsed.source, 'source_name': chat_import.SOURCES[parsed.source], **counts, **restored,
+            'archived': not (show or parsed.source == 'cognitrix')}

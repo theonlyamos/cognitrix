@@ -159,6 +159,212 @@ return {v: s.v, now, spans, people: people.slice(0, 60), known: s.known, caption
         counts: s.counts, presenting};
 """
 
+# The same watcher for call pages other than Meet's (Teams and Zoom in the
+# browser). It reads only what OPTS names, so a page that changed needs new
+# selectors here, not new code. What it sends back has the same shape.
+#
+# OPTS: hosts (the page's host is one of them, or ends with '.' + one),
+# captions ([{text, author}]: a caption's words, and its speaker's name in the
+# nearest thing around it that has one), tiles ([{tile, name, speaking}]: a
+# person's tile, where its name is, and what is in or on it while they speak),
+# active ([{box, name}]: the big picture of whoever speaks now), captionButton
+# and presenting (regular expressions).
+WATCH_OTHER_JS = r"""
+const host = location.hostname;
+if (!(OPTS.hosts || []).some((h) => host === h || host.endsWith('.' + h))) return {off: 'not this call page'};
+const VERSION = 2;
+let s = window.__cognitrixCall;
+if (!s || s.v !== VERSION || s.kind !== OPTS.kind) {
+  if (s && s.stop) { try { s.stop(); } catch (e) {} }
+  s = window.__cognitrixCall = {v: VERSION, kind: OPTS.kind, spans: [], open: {}, known: false, tiles: new Map(),
+                               counts: {captions: 0, classes: 0, activity: 0}, seen: new WeakMap(),
+                               captionTries: 0, captionTried: 0, captions: false};
+  const clean = (t) => (t || '').replace(/\s+/g, ' ').trim();
+  s.clean = clean;
+  // The call may be drawn inside a frame of the same site (Zoom's web client).
+  s.docs = () => {
+    const out = [document];
+    for (const frame of document.querySelectorAll('iframe')) {
+      try { if (frame.contentDocument && frame.contentDocument.body) out.push(frame.contentDocument); } catch (e) {}
+    }
+    return out;
+  };
+  s.all = (selector) => {
+    const out = [];
+    if (!selector) return out;
+    for (const doc of s.docs()) { try { out.push(...doc.querySelectorAll(selector)); } catch (e) {} }
+    return out;
+  };
+  s.mark = (source, name, from, to) => {
+    name = clean(name);
+    if (!name || name.length > 80) return;
+    const key = source + '|' + name;
+    const last = s.open[key];
+    if (last && from - last[3] <= 800) { last[3] = Math.max(last[3], to); return; }
+    const span = [source, name, from, to];
+    s.open[key] = span;
+    s.spans.push(span);
+    s.counts[source] += 1;
+    if (s.spans.length > 4000) s.spans.splice(0, 1000);
+  };
+  s.nameIn = (el, selector) => {
+    let found = null;
+    try { found = selector ? el.querySelector(selector) : null; } catch (e) {}
+    let name = clean(found && (found.textContent || found.getAttribute('aria-label') || found.getAttribute('title')));
+    if (!name) name = clean(el.getAttribute('data-name') || el.getAttribute('aria-label') || el.getAttribute('title'));
+    // "Kofi Mensah, muted, video is on": the name is what comes before the
+    // first note about the person. A comma alone is not the end: "Mensah, Kofi".
+    return clean(name.split(/,\s*(?=(?:muted|unmuted|mic|microphone|video|camera|is |has |hand |pinned|spotlight|presenting|sharing|screen|speaking|guest|external|unverified|organi[sz]er|host|co-host|attendee|presenter|context menu|more options)\b)| is speaking| \| /i)[0]);
+  };
+  s.speaks = (el, selector) => {
+    if (!selector) return false;
+    try { return el.matches(selector) || !!el.querySelector(selector); } catch (e) { return false; }
+  };
+  s.people = () => {
+    const out = [];
+    for (const kind of OPTS.tiles || []) for (const tile of s.all(kind.tile)) {
+      const name = s.nameIn(tile, kind.name);
+      if (name && !out.includes(name)) out.push(name);
+    }
+    return out;
+  };
+  const tick = () => {
+    const now = Date.now();
+    for (const kind of OPTS.captions || []) {
+      for (const words of s.all(kind.text)) {
+        s.captions = true;
+        const text = clean(words.textContent);
+        if (!text || s.seen.get(words) === text) continue;
+        const fresh = s.seen.get(words) === undefined;
+        s.seen.set(words, text);
+        let author = '';
+        // The name is in the caption itself, or in the nearest thing around
+        // it that holds this caption only: once a box holds several captions
+        // (the list) its first name belongs to someone else's line.
+        for (let node = words, up = 0; node && up < 7 && !author; node = node.parentElement, up++) {
+          if (node !== words) {
+            let lines = 0;
+            for (const one of OPTS.captions || []) { try { lines += node.querySelectorAll(one.text).length; } catch (e) {} }
+            if (lines > 1) break;
+          }
+          let who = null;
+          try { who = node.querySelector(kind.author); } catch (e) {}
+          if (who && (node === words || !who.contains(words))) author = clean(who.textContent || who.getAttribute('aria-label') || who.getAttribute('alt'));
+        }
+        // Captions trail the voice: a new line began about a second ago, a growing one is still being said.
+        if (author) s.mark('captions', author, now - (fresh ? 1200 : 600), now - 200);
+      }
+    }
+    for (const kind of OPTS.tiles || []) {
+      for (const tile of s.all(kind.tile)) {
+        s.known = true;
+        if (s.speaks(tile, kind.speaking)) s.mark('classes', s.nameIn(tile, kind.name), now - 250, now);
+      }
+    }
+    for (const kind of OPTS.active || []) {
+      for (const box of s.all(kind.box)) {
+        const name = s.nameIn(box, kind.name);
+        if (name) { s.known = true; s.mark('classes', name, now - 250, now); }
+      }
+    }
+  };
+  const timer = setInterval(tick, 250);
+  s.stop = () => clearInterval(timer);
+}
+const now = Date.now();
+if (OPTS.captionsOn && OPTS.captionButton && !s.captions && s.captionTries < 3 && now - s.captionTried > 20000) {
+  s.captionTried = now;
+  const wanted = new RegExp(OPTS.captionButton, 'i');
+  const button = s.all('button, [role="button"], [role="menuitem"], [role="menuitemcheckbox"]').find((b) =>
+    wanted.test(b.getAttribute('aria-label') || '') || wanted.test(s.clean(b.textContent).slice(0, 60)));
+  if (button) { s.captionTries += 1; button.click(); }
+}
+let presenting = '';
+if (OPTS.presenting) {
+  const wanted = new RegExp(OPTS.presenting, 'i');
+  for (const doc of s.docs()) {
+    for (const line of (doc.body.innerText || '').split('\n')) {
+      const text = line.replace(/\s+/g, ' ').trim();
+      if (text && text.length <= 80 && wanted.test(text)) { presenting = text; break; }
+    }
+    if (presenting) break;
+  }
+}
+const spans = s.spans.splice(0);
+s.open = {};
+return {v: s.v, now, spans, people: s.people().slice(0, 60), known: s.known, captions: s.captions,
+        counts: s.counts, presenting};
+"""
+
+# What the watcher looks for on each call page. Best effort: these are the
+# names the pages used when this was written, several per thing so one that
+# changes doesn't take the rest with it. "Save what the agent sees" on a call
+# keeps a record of the page for putting a wrong one right.
+WATCHERS: dict[str, dict[str, Any]] = {
+    'teams': {
+        'hosts': ['teams.microsoft.com', 'teams.live.com', 'teams.cloud.microsoft'],
+        'captions': [{
+            'text': '[data-tid="closed-caption-text"], [data-tid="closed-captions-renderer"] [data-tid="chat-message-text"]',
+            'author': '[data-tid="author"], [data-tid="closed-caption-author"], [class*="author" i]',
+        }],
+        'tiles': [{
+            'tile': '[data-tid="video-tile"], [data-cid="calling-participant-stream"], '
+                    '[data-tid^="participant-tile"], [data-stream-type="Video"]',
+            'name': '[data-tid="participant-name"], [data-tid*="display-name" i], [class*="participantName" i], '
+                    '[class*="displayName" i]',
+            'speaking': '[data-is-speaking="true"], [data-tid="voice-level-stream-outline"][class*="active" i], '
+                        '[data-tid="voice-level-stream-outline"][class*="speaking" i], [class*="isSpeaking" i], '
+                        '[aria-label*="is speaking" i]',
+        }],
+        'active': [],
+        'captionButton': r'turn on live captions|show live captions|^live captions$',
+        'presenting': r'\bis (sharing|presenting)\b|\bshared content\b|\bsharing (content|screen)\b',
+    },
+    'zoom': {
+        'hosts': ['zoom.us', 'zoom.com'],
+        'captions': [{
+            'text': '.live-transcription-subtitle__item, #live-transcription-subtitle [class*="subtitle__item" i], '
+                    '[class*="closed-caption" i] [class*="text" i]',
+            'author': '[class*="subtitle__name" i], [class*="caption" i] [class*="name" i], img[alt]',
+        }],
+        'tiles': [{
+            'tile': '.gallery-video-container__video-frame, .speaker-bar-container__video-frame, '
+                    '[class*="__video-frame"]:not([class*="speaker-active-container"])',
+            'name': '.video-avatar__avatar-name, .video-avatar__avatar-footer span, [class*="avatar-name" i], '
+                    '[class*="avatar__avatar-footer" i]',
+            'speaking': '[class*="video-frame--active"], [class*="--speaking" i], [class*="is-speaking" i]',
+        }],
+        'active': [{
+            'box': '.speaker-active-container__video-frame, [class*="speaker-active-container__video-frame"]',
+            'name': '.video-avatar__avatar-name, .video-avatar__avatar-footer span, [class*="avatar-name" i]',
+        }],
+        'captionButton': r'show captions|turn on captions|^captions$|show subtitle',
+        'presenting': r"\bis sharing\b|\byou are viewing\b|'s screen\b|\bscreen share\b|\bis presenting\b",
+    },
+}
+
+
+def can_watch(platform: str) -> bool:
+    """Whether the call's page can be asked who is speaking."""
+    return platform == 'meet' or platform in WATCHERS
+
+
+def watch_script(platform: str, *, captions: bool = True, hosts: tuple[str, ...] | None = None) -> str:
+    """The watcher for this kind of call (``hosts`` replaces where it may run, for tests)."""
+    if platform == 'meet' or platform not in WATCHERS:
+        return script(WATCH_JS, captions=captions, **({'host': hosts[0]} if hosts else {}))
+    options = dict(WATCHERS[platform])
+    if hosts:
+        options['hosts'] = list(hosts)
+    return script(WATCH_OTHER_JS, kind=platform, captionsOn=captions, **options)
+
+
+def tile_selector(platform: str) -> str:
+    """What a person's tile is on this call page, for the page record."""
+    kinds = (WATCHERS.get(platform) or {}).get('tiles') or []
+    return ', '.join(k['tile'] for k in kinds) or '[data-participant-id]'
+
+
 # A record of the call's page, for working out why names or slides weren't
 # read: how it is built and labelled. The captions' words are left out of the
 # structure (only their length is kept); the short lines of text on the page
@@ -166,7 +372,8 @@ return {v: s.v, now, spans, people: people.slice(0, 60), known: s.known, caption
 DUMP_JS = r"""
 const clean = (t) => (t || '').replace(/\s+/g, ' ').trim();
 const cut = (t, n) => (t.length > n ? t.slice(0, n) + '…' : t);
-const tiles = [...document.querySelectorAll('[data-participant-id]')].slice(0, 30).map((tile) => {
+const TILES = OPTS.tiles || '[data-participant-id]';
+const tiles = [...document.querySelectorAll(TILES)].slice(0, 30).map((tile) => {
   const classes = new Set();
   tile.querySelectorAll('*').forEach((el) => el.classList.forEach((c) => classes.add(c)));
   const attrs = {};
@@ -175,7 +382,7 @@ const tiles = [...document.querySelectorAll('[data-participant-id]')].slice(0, 3
   return {attrs, tag: tile.tagName.toLowerCase(), role: tile.getAttribute('role') || '',
           text: cut(clean(tile.innerText), 160), classes: [...classes].slice(0, 80),
           labels: [...tile.querySelectorAll('[aria-label]')].slice(0, 12).map((el) => cut(el.getAttribute('aria-label'), 80)),
-          named: [...tile.querySelectorAll('[data-self-name], span.notranslate')].slice(0, 4)
+          named: [...tile.querySelectorAll(OPTS.names || '[data-self-name], span.notranslate')].slice(0, 4)
             .map((el) => ({tag: el.tagName.toLowerCase(), cls: el.className, text: cut(clean(el.textContent), 80)})),
           videos: tile.querySelectorAll('video').length,
           box: [Math.round(rect.x), Math.round(rect.y), Math.round(rect.width), Math.round(rect.height)]};
@@ -197,7 +404,7 @@ const buttons = [...document.querySelectorAll('button[aria-label], [role="button
 const videos = [...document.querySelectorAll('video')].slice(0, 30).map((v) => {
   const r = v.getBoundingClientRect();
   return {size: [v.videoWidth, v.videoHeight], box: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
-          paused: v.paused, inTile: !!v.closest('[data-participant-id]')};
+          paused: v.paused, inTile: !!v.closest(TILES)};
 });
 const short = (document.body.innerText || '').split('\n').map(clean).filter((t) => t && t.length <= 80);
 const watcher = window.__cognitrixCall;
@@ -278,7 +485,9 @@ class Voices:
 def clean_name(name: Any) -> str:
     """A person's name as the page shows it, without what Meet adds to it."""
     text = ' '.join(str(name or '').split())
-    text = re.sub(r'\s*\((you|host|presentation|presenting|guest)\)\s*$', '', text, flags=re.I)
+    for _ in range(3):  # "Kofi (Host) (Guest)"
+        text = re.sub(r'\s*\((you|me|host|co-host|presentation|presenting|guest|external|unverified|organi[sz]er)\)\s*$',
+                      '', text, flags=re.I)
     return text[:60] if 0 < len(text) <= 80 and '\n' not in text else ''
 
 

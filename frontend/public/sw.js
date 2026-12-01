@@ -90,3 +90,40 @@ self.addEventListener('notificationclick', (event) => {
   }
   event.waitUntil(openApp(url));
 });
+
+// Share to Cognitrix (the installed app is in the phone's share sheet, see
+// share_target in manifest.webmanifest). The shared text and files are kept
+// in a cache for a moment; the chat page picks them up and clears it.
+const SHARE_CACHE = 'cognitrix-share';
+
+async function keepShare(request) {
+  try {
+    const form = await request.formData();
+    const cache = await caches.open(SHARE_CACHE);
+    for (const key of await cache.keys()) await cache.delete(key);
+    const text = ['title', 'text', 'url']
+      .map((name) => form.get(name))
+      .filter((value) => typeof value === 'string' && value.trim())
+      .filter((value, index, all) => all.indexOf(value) === index)
+      .join('\n');
+    const files = form.getAll('files').filter((file) => file && typeof file === 'object' && 'name' in file).slice(0, 10);
+    await cache.put('/__share/meta', new Response(JSON.stringify({
+      text, files: files.map((file) => ({ name: file.name, type: file.type })),
+    }), { headers: { 'Content-Type': 'application/json' } }));
+    for (let i = 0; i < files.length; i += 1) {
+      await cache.put(`/__share/file/${i}`, new Response(files[i], {
+        headers: { 'Content-Type': files[i].type || 'application/octet-stream' },
+      }));
+    }
+  } catch (err) {
+    // Nothing kept: the chat page just opens empty.
+  }
+  return Response.redirect(new URL('/home?new=1&shared=1', self.location.origin).href, 303);
+}
+
+self.addEventListener('fetch', (event) => {
+  const url = new URL(event.request.url);
+  if (event.request.method === 'POST' && url.origin === self.location.origin && url.pathname === '/share-target') {
+    event.respondWith(keepShare(event.request));
+  }
+});

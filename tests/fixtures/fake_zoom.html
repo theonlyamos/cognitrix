@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Zoom - weekly sync</title></head>
+<body>
+<iframe id="webclient" srcdoc="
+<div class='speaker-active-container__video-frame' id='big'><div class='video-avatar__avatar-footer'><span id='bigname'></span></div></div>
+<div class='speaker-bar-container__video-frame' id='kofi'><span class='video-avatar__avatar-name'>Kofi Mensah (Host)</span></div>
+<div class='speaker-bar-container__video-frame' id='ama'><span class='video-avatar__avatar-name'>Ama Owusu</span></div>
+<div id='note'></div>
+"></iframe>
+<script>
+window.play = () => {
+  const doc = document.getElementById('webclient').contentDocument;
+  doc.getElementById('bigname').textContent = 'Kofi Mensah (Host)';
+  setTimeout(() => {
+    doc.getElementById('bigname').textContent = '';
+    doc.getElementById('ama').className = 'speaker-bar-container__video-frame speaker-bar-container__video-frame--active';
+    doc.getElementById('note').textContent = "You are viewing Ama Owusu's screen";
+  }, 2000);
+  setTimeout(() => { doc.getElementById('ama').className = 'speaker-bar-container__video-frame'; }, 4000);
+};
+</script>
+</body></html>

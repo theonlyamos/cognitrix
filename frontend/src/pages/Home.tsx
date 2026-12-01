@@ -1955,6 +1955,41 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     // restore effect picks up this agent's own last conversation
   };
 
+  // Save how this chat got its job done as a playbook (one of the person's skills).
+  const [playbookNote, setPlaybookNote] = useState<{ busy?: boolean; name?: string; bad?: string } | null>(null);
+  const savePlaybook = async () => {
+    if (!activeSessionId || playbookNote?.busy) return;
+    setPlaybookNote({ busy: true });
+    try {
+      const { data } = await api.post<{ name: string }>(`/sessions/${encodeURIComponent(activeSessionId)}/playbook`, {});
+      setSkills(null);
+      setPlaybookNote({ name: data.name });
+    } catch (error) {
+      setPlaybookNote({ bad: errorMessage(error, tr('ui.home.couldNotSaveAPlaybook')) });
+    }
+  };
+  useEffect(() => { setPlaybookNote(null); }, [activeSessionId]);
+
+  // A new chat that starts as a copy of this one up to the end of a reply.
+  const branchFrom = async (message: ChatMessage) => {
+    const all = messagesRef.current;
+    const index = all.findIndex((m) => m.id === message.id);
+    if (index < 0 || !activeSessionId) return;
+    let question = index;
+    while (question >= 0 && !isUserTurn(all[question])) question -= 1;
+    if (question < 0) return;
+    try {
+      const { data } = await api.post<{ id: string }>(`/sessions/${encodeURIComponent(activeSessionId)}/branch`, {
+        turn: all.slice(0, question).filter(isUserTurn).length,
+        expected: all[question].content,
+      });
+      setReworkError(null);
+      switchConversation(data.id);
+    } catch (error) {
+      setReworkError(errorMessage(error, tr('ui.home.couldNotBranchThisChat')));
+    }
+  };
+
   // Open any chat from the combined list. A chat with another agent switches
   // to that agent first; the restore effect then opens the stored chat.
   const openChat = (chat: ChatSummary) => {
@@ -2062,6 +2097,43 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     // startChatWith and newConversation change every render; this runs once per link.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [linkedNew, agents.length, agentsLoading]);
+
+  // Shared from the phone's share sheet or the "Send to Cognitrix" bookmark:
+  // the text goes in the message box and the files are attached, ready to send.
+  const sharedFlag = searchParams.get('shared');
+  const sharedText = searchParams.get('shared_text');
+  useEffect(() => {
+    if ((!sharedFlag && sharedText === null) || linkedNew) return;
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      next.delete('shared');
+      next.delete('shared_text');
+      return next;
+    }, { replace: true });
+    if (sharedText) setInput((current) => (current ? `${current}\n${sharedText}` : sharedText));
+    if (sharedFlag && typeof caches !== 'undefined') {
+      void (async () => {
+        try {
+          const cache = await caches.open('cognitrix-share');
+          const meta = await cache.match('/__share/meta');
+          if (!meta) return;
+          const info = await meta.json() as { text?: string; files?: { name: string; type: string }[] };
+          if (info.text) setInput((current) => (current ? `${current}\n${info.text}` : info.text || ''));
+          const files: File[] = [];
+          for (let i = 0; i < (info.files || []).length; i += 1) {
+            const kept = await cache.match(`/__share/file/${i}`);
+            if (kept) files.push(new File([await kept.blob()], info.files![i].name || `shared-${i + 1}`, { type: info.files![i].type }));
+          }
+          if (files.length) addFiles(files);
+          for (const key of await cache.keys()) await cache.delete(key);
+        } catch {
+          // Nothing to pick up.
+        }
+      })();
+    }
+    window.setTimeout(() => inputRef.current?.focus(), 0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sharedFlag, sharedText, linkedNew]);
 
   // /home?project=<id> (a project's New chat): after ?new= is handled.
   const linkedProject = searchParams.get('project');
@@ -2364,6 +2436,25 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         {liveVoice && (
           <div className="border-b border-line">
             <LiveVoicePanel live={live} approvals={approvals} question={question} onExit={() => setLiveVoice(false)} />
+          </div>
+        )}
+        {playbookNote && (
+          <div className="flex items-center justify-between gap-3 border-b border-line px-3 py-1.5 text-[12px] text-fg-dim" role="status">
+            <span className={playbookNote.bad ? 'text-danger-ink' : undefined}>
+              {playbookNote.bad || (playbookNote.busy ? tr('ui.home.writingThePlaybook') : tr('ui.home.savedTypeNameInAny', { name: playbookNote.name }))}
+            </span>
+            <span className="flex flex-none items-center gap-3">
+              {playbookNote.name && (
+                <a className="text-accent-ink hover:underline"
+                  href={`/tasks/new?repeat=1&title=${encodeURIComponent(playbookNote.name.replace(/-/g, ' '))}&description=${encodeURIComponent(`Run the /${playbookNote.name} playbook.`)}`}>
+                  {tr('ui.home.runOnASchedule')}
+                </a>
+              )}
+              {playbookNote.name && <a className="text-accent-ink hover:underline" href="/settings/skills">{tr('ui.home.edit')}</a>}
+              {!playbookNote.busy && (
+                <button type="button" className="font-mono text-[10.5px] hover:text-fg" onClick={() => setPlaybookNote(null)}>{tr('ui.home.close')}</button>
+              )}
+            </span>
           </div>
         )}
         {(rework || reworkError) && (
@@ -3108,6 +3199,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                   selectedEditSourceId={editSource?.type === 'artifact' ? editSource.artifact.id : undefined}
                   onEdit={canRework && isUserTurn(message) ? startRework : undefined}
                   onRegenerate={canRework && index === lastReplyIndex && canRegenerate ? regenerate : undefined}
+                  onBranch={canRework && !message.steered && !(busy && index === messages.length - 1) ? branchFrom : undefined}
+                  onPlaybook={canRework && index === lastReplyIndex && !busy && index === messages.length - 1 ? savePlaybook : undefined}
                   onNextStep={index === messages.length - 1 && index === lastReplyIndex && !busy ? acceptNextStep : undefined}
                   supersededCards={supersededCards.get(message.id)}
                 />

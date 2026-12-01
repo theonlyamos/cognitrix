@@ -195,10 +195,33 @@ async def scheduler_loop() -> None:
         await asyncio.sleep(TICK_SECONDS)
 
 
+_health_run: asyncio.Task | None = None
+
+
+def _start_nightly_health() -> None:
+    """The nightly health checks, on their own: they call outside services
+    for every person who asked, and a slow one must not hold up calendar
+    watches, due tasks and everything else this tick does."""
+    global _health_run
+    if _health_run is not None and not _health_run.done():
+        return
+
+    async def run() -> None:
+        try:
+            from cognitrix import health
+
+            await health.nightly_tick()
+        except Exception:
+            logger.exception('Nightly health check failed')
+
+    _health_run = asyncio.get_running_loop().create_task(run())
+
+
 async def automation_tick(now: datetime | None = None) -> int:
     """Agent wake-ups, new-mail, pull request and calendar-call checks, unanswered board questions, and queued trigger events (see tasks/automation.py)."""
     from cognitrix.tasks.automation import dispatch_trigger_events, fire_due_wakes
 
+    given = now
     now = now or _utcnow()
     try:
         from cognitrix.tasks.mail_triggers import poll_mail_triggers
@@ -206,6 +229,15 @@ async def automation_tick(now: datetime | None = None) -> int:
         await poll_mail_triggers(now)
     except Exception:
         logger.exception('Could not check for new mail')
+    _start_nightly_health()
+    try:
+        from cognitrix.tasks.watch_triggers import poll_watch_triggers
+
+        # The time as it is now, not as it was before the mail check: an
+        # event about to start is judged against the real clock.
+        await poll_watch_triggers(given)
+    except Exception:
+        logger.exception('Could not check watched pages, feeds, folders and calendars')
     try:
         from cognitrix.tasks.pr_watch import poll_pr_watches
 

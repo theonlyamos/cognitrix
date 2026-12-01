@@ -145,6 +145,24 @@ def tool_level(agent: Any, tool_name: str) -> str:
     return 'auto'
 
 
+CONNECTION_LEVELS = ('auto', 'allow', 'ask', 'off')
+"""A setting for a whole connection (Settings, Connections), for every agent."""
+
+
+def with_connection_level(level: str, access: Any) -> str:
+    """A tool's level once its connection's own setting is applied.
+
+    ``off`` stops every agent, whatever the agent's own setting says. ``allow``
+    and ``ask`` are the connection's default: they apply where the agent has
+    no setting of its own for that tool."""
+    access = str(access or 'auto').lower()
+    if access == 'off':
+        return 'deny'
+    if level == 'auto' and access in ('allow', 'ask'):
+        return access
+    return level
+
+
 def agent_level(agent: Any) -> str:
     level = str(getattr(agent, 'permission_level', None) or 'auto').lower()
     return level if level in AGENT_LEVELS else 'auto'
@@ -441,7 +459,7 @@ def apply_target_level(
     tool's own name and applied here, on top of ``decide_tool_call``.
     """
     if level == 'deny':
-        return ToolDecision('block', risk, 'tool', f"'{name}' is set to never run for this agent")
+        return ToolDecision('block', risk, 'tool', f"'{name}' is turned off: for this agent, or for the whole connection")
     if level == 'handoff':
         return ToolDecision(
             'block', risk, 'tool',

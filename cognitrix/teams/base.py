@@ -29,6 +29,9 @@ class Team(Model):
 
     leader_id: str | None = None
 
+    share_lessons: bool | None = True
+    """Each agent in the team also reads what its team-mates learned from their own work."""
+
     owner_id: str | None = None
     """User who created the team through the web API. None means shared."""
     """ID of the team leader"""

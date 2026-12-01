@@ -275,7 +275,8 @@ def _turn_project():
         return None
 
 
-def _visible(row: Memory, agent_id: str | None, read_global: bool) -> bool:
+def _visible(row: Memory, agent_id: str | None, read_global: bool,
+             team_mates: frozenset[str] = frozenset()) -> bool:
     if row.pending or expired(row):
         return False
     project = _turn_project()
@@ -283,7 +284,10 @@ def _visible(row: Memory, agent_id: str | None, read_global: bool) -> bool:
         # Project memories are seen only inside their project.
         return project is not None and row.project_id == project.id
     if row.scope == 'agent':
-        return bool(agent_id) and row.agent_id == str(agent_id)
+        if bool(agent_id) and row.agent_id == str(agent_id):
+            return True
+        # A team-mate's lesson, when their team shares lessons.
+        return row.kind == 'lesson' and row.agent_id in team_mates
     if project is not None and not project.use_account_memory:
         return False
     return read_global
@@ -324,7 +328,53 @@ async def visible_memories(user_id: str, agent: Any) -> list[Memory]:
     agent_id = str(getattr(agent, 'id', '') or '')
     read_global = agent_reads_global(agent)
     rows = await Memory.find({'user_id': str(user_id)})
-    return _order([r for r in rows if _visible(r, agent_id, read_global)])
+    mates = await lesson_team_mates(agent_id) if any(
+        r.kind == 'lesson' and r.agent_id != agent_id for r in rows) else frozenset()
+    mine = [r for r in rows if _visible(r, agent_id, read_global, mates)]
+    return _order(mine + await team_memories(user_id, read_global=read_global))
+
+
+async def team_memories(user_id: str, *, read_global: bool = True) -> list[Memory]:
+    """Memories other people shared with everyone on this server (team memory)."""
+    if not read_global:
+        return []
+    project = _turn_project()
+    if project is not None and not project.use_account_memory:
+        return []
+    try:
+        rows = await Memory.find({'shared': True})
+    except Exception:
+        logger.debug('Could not read team memories', exc_info=True)
+        return []
+    return [r for r in rows or [] if r.user_id != str(user_id) and r.scope == 'global'
+            and not r.pending and not expired(r)]
+
+
+async def set_shared(row: Memory, shared: bool) -> Memory:
+    """Share a global memory with everyone on the server, or stop sharing it."""
+    if shared and (row.scope != 'global' or row.pending):
+        raise MemoryError_('not_shareable', 'Only a saved memory that all your agents read can be shared with the team.')
+    await Memory.update_many({'id': row.id}, {'shared': bool(shared), 'updated': now_str()})
+    return await Memory.get(row.id) or row
+
+
+async def lesson_team_mates(agent_id: str) -> frozenset[str]:
+    """The other agents in this agent's teams that share lessons."""
+    if not agent_id:
+        return frozenset()
+    try:
+        from cognitrix.teams.base import Team
+
+        mates: set[str] = set()
+        for team in await Team.all() or []:
+            members = [str(a) for a in (team.assigned_agents or [])]
+            if agent_id in members and team.share_lessons is not False:
+                mates.update(members)
+        mates.discard(agent_id)
+        return frozenset(mates)
+    except Exception:
+        logger.debug('Could not read teams for shared lessons', exc_info=True)
+        return frozenset()
 
 
 SHORT_ID_LEN = 8
@@ -509,7 +559,8 @@ async def prompt_block(user_id: str | None, agent: Any, query: str = '',
             relevant = [r for r in rank(rest, query) if words & _words(r.content)][:RELEVANT_IN_PROMPT]
         if relevant:
             await mark_used(relevant)
-    block = _build_block(rows, query, budget, profile_text=profile_text, relevant=relevant)
+    block = _build_block(rows, query, budget, profile_text=profile_text, relevant=relevant,
+                         own=str(getattr(agent, 'id', '') or ''), user=str(user_id))
     if key is not None:
         _block_cache[key] = (print_key, block)
         _block_cache.move_to_end(key)
@@ -519,7 +570,7 @@ async def prompt_block(user_id: str | None, agent: Any, query: str = '',
 
 
 def _build_block(rows: list[Memory], query: str, budget: int, *, profile_text: str = '',
-                 relevant: list[Memory] | None = None) -> str:
+                 relevant: list[Memory] | None = None, own: str = '', user: str = '') -> str:
     pinned = [r for r in rows if r.pinned]
     rest = [r for r in rows if not r.pinned]
     lines: list[str] = []
@@ -536,7 +587,13 @@ def _build_block(rows: list[Memory], query: str, budget: int, *, profile_text: s
         else:
             ordered = pinned + rank(rest, query)
     for row in ordered:
-        line = f"- {row.content}" + (" [this agent only]" if row.scope == 'agent' else '') + f" (id {short_id(row)})"
+        if row.kind == 'lesson':
+            tag = " [lesson from your own past work]" if row.agent_id == own else " [lesson from a team-mate's work]"
+        elif row.shared and row.user_id != user:
+            tag = " [shared by the user's team; you can't change it]"
+        else:
+            tag = " [this agent only]" if row.scope == 'agent' else ''
+        line = f"- {row.content}{tag} (id {short_id(row)})"
         if used + len(line) > budget and not row.pinned:
             left_out += 1
             continue
@@ -814,6 +871,13 @@ async def update(row: Memory, *, content: Any = None, pinned: bool | None = None
         await _record(row.user_id, str(row.id), 'update', row, after, by=by, dream_id=dream_id, note=note)
         if by != 'dream' and 'content' in changes and changes['content'] != row.content:
             await _profile_outdated(row.user_id)
+        # A card written from this memory repeats it to every agent: drop the
+        # written cards when it changes or stops being for every agent.
+        if by != 'dream' and row.scope == 'global' and (
+                changes.get('content', row.content) != row.content
+                or changes.get('scope', row.scope) != row.scope
+                or changes.get('valid_until', row.valid_until) != row.valid_until):
+            await _cards_outdated(row.user_id)
         return after
     return await Memory.get(row.id) or row
 
@@ -842,6 +906,8 @@ async def delete(row: Memory, *, by: str = 'agent', dream_id: str = '', note: st
         await _record(row.user_id, str(row.id), 'delete', row, None, by=by, dream_id=dream_id, note=note)
         if by != 'dream':
             await _profile_outdated(row.user_id)
+            if row.scope == 'global':
+                await _cards_outdated(row.user_id)
 
 
 async def _profile_outdated(user_id: str) -> None:
@@ -853,6 +919,20 @@ async def _profile_outdated(user_id: str) -> None:
         await MemoryProfile.delete_many({'id': row.id})
 
 
+async def _cards_outdated(user_id: str) -> None:
+    """A global memory was forgotten: the people and project cards drawn from
+    memories may still say it, so drop the ones the person did not lock. The
+    next tidy writes them again from what is left."""
+    from cognitrix.memory.cards import MemoryCard
+
+    try:
+        for card in await MemoryCard.find({'user_id': str(user_id)}):
+            if not card.locked:
+                await MemoryCard.delete_many({'id': card.id})
+    except Exception:
+        logger.debug('Could not drop the memory cards', exc_info=True)
+
+
 async def delete_all(user_id: str) -> int:
     rows = await Memory.find({'user_id': str(user_id)})
     count = len(rows)
@@ -861,6 +941,9 @@ async def delete_all(user_id: str) -> int:
     # Deleting everything also forgets the history and the summary built from it.
     await MemoryChange.delete_many({'user_id': str(user_id)})
     await MemoryProfile.delete_many({'user_id': str(user_id)})
+    from cognitrix.memory.cards import MemoryCard
+
+    await MemoryCard.delete_many({'user_id': str(user_id)})
     return count
 
 
@@ -876,6 +959,7 @@ def project(row: Memory, agent_names: dict[str, str] | None = None) -> dict[str,
         'source': row.source,
         'source_session_id': row.source_session_id or None,
         'pinned': bool(row.pinned),
+        'shared': bool(row.shared),
         'pending': bool(row.pending),
         'replaces': row.replaces or None,
         'created': row.created,

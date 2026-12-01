@@ -14,8 +14,9 @@ from pydantic import field_validator
 SCOPES = ('global', 'agent', 'project')
 SOURCES = ('user', 'agent', 'import', 'dream')
 AUTO_SAVE_MODES = ('auto', 'ask', 'explicit')
-KINDS = ('about', 'preference', 'person', 'project', 'howto', 'other')
-"""What a memory is about. '' means not sorted yet (dream mode sorts them)."""
+KINDS = ('about', 'preference', 'person', 'project', 'howto', 'other', 'lesson')
+"""What a memory is about. '' means not sorted yet (dream mode sorts them).
+'lesson' is something an agent learned about doing its own work (cognitrix/memory/review.py)."""
 CHANGE_ACTIONS = ('create', 'update', 'delete', 'approve')
 
 
@@ -50,6 +51,9 @@ class Memory(Model):
     last_used: str = ''
     """UTC time an agent last found it by search or as a relevant fact."""
     use_count: int = 0
+    shared: bool = False
+    """Team memory: an admin shared this global memory with everyone on the server,
+    so every person's agents read it. Only its owner can change it."""
 
     @field_validator('agent_id', 'project_id', 'source_session_id', 'created', 'updated', 'replaces',
                      'kind', 'valid_until', 'last_used', mode='before')
@@ -65,7 +69,7 @@ class Memory(Model):
         except (TypeError, ValueError):
             return 0
 
-    @field_validator('pinned', 'pending', mode='before')
+    @field_validator('pinned', 'pending', 'shared', mode='before')
     @classmethod
     def _pinned_default(cls, value):
         return bool(value) if value is not None else False

@@ -328,6 +328,13 @@ class Session(Model):
     auto_title: str | None = None
     """A short title the model wrote after the first reply (sessions/titles.py)."""
 
+    imported_from: str | None = None
+    """Where an imported chat came from: chatgpt, claude, gemini or cognitrix
+    (sessions/chat_import.py)."""
+
+    imported_key: str | None = None
+    """The conversation's id in that export, so importing a file twice adds nothing."""
+
     pinned: bool | None = None
     """Kept at the top of the chat list."""
 
@@ -1335,6 +1342,8 @@ class Session(Model):
                             ),
                         ))
 
+                    from cognitrix.providers import backup as _backup
+                    _backup.show_notice.set(True)
                     # The prompt is now a complete history, not a single message
                     llm_result = await agent.llm(prompt, stream=stream, tools=_sent_tools())
 

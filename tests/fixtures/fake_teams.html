@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Teams - weekly sync</title></head>
+<body>
+<div id="stage">
+  <div data-tid="video-tile" id="kofi"><div data-tid="voice-level-stream-outline" class="outline"></div><span data-tid="participant-name">Kofi Mensah (Guest)</span></div>
+  <div data-tid="video-tile" id="ama"><div data-tid="voice-level-stream-outline" class="outline"></div><span data-tid="participant-name">Ama Owusu</span></div>
+  <div data-tid="video-tile" id="ada"><div data-tid="voice-level-stream-outline" class="outline"></div><span data-tid="participant-name">Ada</span></div>
+</div>
+<button aria-label="Turn on live captions" onclick="window.captionClicks = (window.captionClicks || 0) + 1; document.getElementById('captions').hidden = false">CC</button>
+<div data-tid="closed-caption-renderer-wrapper" id="captions" hidden></div>
+<div id="banner"></div>
+<script>
+window.captionClicks = 0;
+const outline = (id, on) => { document.querySelector('#' + id + ' [data-tid="voice-level-stream-outline"]').className = on ? 'outline vdi-frame-active' : 'outline'; };
+const say = (who, words) => {
+  const line = document.createElement('div');
+  line.className = 'fui-ChatMessageCompact';
+  line.innerHTML = '<span data-tid="author"></span><span data-tid="closed-caption-text"></span>';
+  line.querySelector('[data-tid="author"]').textContent = who;
+  document.getElementById('captions').appendChild(line);
+  let i = 0;
+  const parts = words.split(' ');
+  const grow = setInterval(() => {
+    i += 1;
+    line.querySelector('[data-tid="closed-caption-text"]').textContent = parts.slice(0, i).join(' ');
+    if (i >= parts.length) clearInterval(grow);
+  }, 200);
+};
+window.play = () => {
+  outline('kofi', true);
+  setTimeout(() => { outline('kofi', false); outline('ama', true); document.getElementById('banner').textContent = 'Ama Owusu is sharing'; }, 2000);
+  setTimeout(() => { outline('ama', false); say('Esi Boateng', 'the budget is fine as it stands now'); }, 4000);
+};
+</script>
+</body></html>

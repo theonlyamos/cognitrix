@@ -165,6 +165,70 @@ def test_code_runs_in_the_page_and_only_the_owner_can_reach_the_browser(hosted):
     assert pages.run('return 7', url=hosted.address) == 7
 
 
+def _open(hosted, page: str, title: str) -> None:
+    """Put another made-up call page in the same tab."""
+    pages.run(f'location.href = "/{page}"', url=hosted.address)
+    address = hosted.address.split('/')[0] + f'/{page}'
+    deadline = time.monotonic() + 20
+    while True:
+        try:
+            if pages.run('return [document.readyState, document.title]', url=address, timeout_s=5) == ['complete', title]:
+                break
+        except pages.PagesError:
+            pass
+        assert time.monotonic() < deadline, 'the page did not load'
+        time.sleep(0.3)
+    hosted.address = address
+
+
+def test_the_watcher_reads_a_teams_page(hosted):
+    _open(hosted, 'fake_teams.html', 'Teams - weekly sync')
+    watch = callpage.watch_script('teams', hosts=(HOST,))
+    first = pages.run(watch, url=hosted.address)
+    assert first['people'] == ['Kofi Mensah (Guest)', 'Ama Owusu', 'Ada'] and first['captions'] is False
+    voices = callpage.Voices(own=('Ada',))
+    assert voices.take(first) and voices.people[0] == 'Kofi Mensah'
+    assert pages.run('return window.captionClicks', url=hosted.address) == 1  # captions asked for once
+    began = pages.run('window.play(); return Date.now()', url=hosted.address) / 1000
+    for _ in range(5):
+        time.sleep(1.5)
+        assert voices.take(pages.run(watch, url=hosted.address))
+    assert voices.info['captions'] and voices.info['classes']
+    assert voices.presenting == 'Ama Owusu is sharing'
+    assert voices.who(began + 0.5, began + 1.6) == 'Kofi Mensah'
+    assert voices.who(began + 2.5, began + 3.6) == 'Ama Owusu'
+    assert voices.who(began + 4.6, began + 5.6) == 'Esi Boateng'  # from the captions
+    assert pages.run('return window.captionClicks', url=hosted.address) == 1
+    # Not on a Teams address: the watcher does nothing.
+    assert pages.run(callpage.watch_script('teams'), url=hosted.address) == {'off': 'not this call page'}
+
+
+def test_the_watcher_reads_a_zoom_page_drawn_in_a_frame(hosted):
+    _open(hosted, 'fake_zoom.html', 'Zoom - weekly sync')
+    watch = callpage.watch_script('zoom', hosts=(HOST,))
+    voices = callpage.Voices(own=('Ada',))
+    assert voices.take(pages.run(watch, url=hosted.address))
+    assert voices.people == ['Kofi Mensah', 'Ama Owusu']
+    began = pages.run('window.play(); return Date.now()', url=hosted.address) / 1000
+    for _ in range(4):
+        time.sleep(1.5)
+        assert voices.take(pages.run(watch, url=hosted.address))
+    assert voices.who(began + 0.5, began + 1.6) == 'Kofi Mensah'  # the big picture of whoever speaks
+    assert voices.who(began + 2.5, began + 3.6) == 'Ama Owusu'  # the tile marked as active
+    assert voices.who(began + 5.0, began + 5.8) == ''
+    assert voices.presenting == "You are viewing Ama Owusu's screen"
+
+
+def test_which_calls_have_a_watcher():
+    assert callpage.can_watch('meet') and callpage.can_watch('teams') and callpage.can_watch('zoom')
+    assert not callpage.can_watch('other')
+    assert 'data-participant-id' in callpage.watch_script('meet')
+    assert '"kind": "zoom"' in callpage.watch_script('zoom')
+    assert callpage.tile_selector('other') == '[data-participant-id]'
+    assert 'video-tile' in callpage.tile_selector('teams')
+    assert callpage.clean_name('Kofi Mensah (Host) (Guest)') == 'Kofi Mensah'
+
+
 def test_the_browser_closes_with_its_host_and_the_socket_goes(hosted):
     hosted.proc.terminate()
     assert hosted.proc.wait(15) is not None
@@ -569,3 +633,30 @@ async def test_the_slides_switch_is_a_meeting_setting_old_tables_get(tmp_path):
     assert extras.MeetingSettings.table_name() == 'meetingsetting'
     source = Path(config.__file__).read_text()
     assert source.count("('meetingsetting', _MEETING_SETTINGS_MIGRATION_COLUMNS)") == 2  # SQLite and the others
+
+
+def test_each_caption_line_keeps_its_own_speaker_and_comma_names_stay_whole(hosted):
+    _open(hosted, 'fake_zoom_captions.html', 'Zoom - captions')
+    watch = callpage.watch_script('zoom', hosts=(HOST,))
+    first = pages.run(watch, url=hosted.address)
+    assert first['people'] == ['Mensah, Kofi', 'Mensah, Ama']
+    pages.run("window.say('Kofi Mensah', 'Good morning all'); return 1", url=hosted.address)
+    time.sleep(0.8)
+    pages.run("window.say('Ama Owusu', 'Morning Kofi'); return 1", url=hosted.address)
+    time.sleep(0.8)
+    spans = pages.run(watch, url=hosted.address)['spans']
+    assert [span[1] for span in spans if span[0] == 'captions'] == ['Kofi Mensah', 'Ama Owusu']
+
+
+def test_two_tabs_that_look_the_same_are_refused_when_one_is_asked_for():
+    browser = pages.Browser.__new__(pages.Browser)
+    tabs = [{'type': 'page', 'targetId': 'a', 'url': 'https://app.zoom.us/wc/1/join', 'title': 'Zoom'},
+            {'type': 'page', 'targetId': 'b', 'url': 'https://app.zoom.us/wc/2/join', 'title': 'Zoom'}]
+    browser.targets = lambda: tabs
+    browser._showing = lambda target_id: True
+    assert browser.pick('Zoom - Chromium', 'app.zoom.us')['targetId'] == 'a'
+    with pytest.raises(pages.PagesError) as caught:
+        browser.pick('Zoom - Chromium', 'app.zoom.us', one=True)
+    assert caught.value.kind == 'ambiguous'
+    browser._showing = lambda target_id: target_id == 'b'
+    assert browser.pick('Zoom - Chromium', 'app.zoom.us', one=True)['targetId'] == 'b'

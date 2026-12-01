@@ -272,3 +272,22 @@ async def test_moved_automations_are_paused_and_running_tasks_cancelled(setup, m
     trigger = await TaskTrigger.find_one({'token_hash': 'h'})
     assert trigger.owner_id == str(setup.ada.id) and not trigger.enabled and trigger.authority_id is None
     assert people_removal  # module imported for the patch targets
+
+
+async def test_test_requests_and_memory_cards_go_with_their_owner(setup):
+    from cognitrix.agents import bench
+    from cognitrix.api.routes import admin
+    from cognitrix.memory import cards
+
+    for model in (bench.BenchCase, bench.BenchRun, cards.MemoryCard):
+        await model._create_table_async()
+    bob, ada = str(setup.bob.id), str(setup.ada.id)
+    for owner in (bob, ada):
+        await bench.add_case(owner, 'a1', 'Summarise my private notes')
+        await bench.insert_new(bench.BenchRun(user_id=owner, agent_id='a1', results='[{"answer": "private"}]'))
+        await cards.save_card(owner, kind='person', name='Kofi', summary='Private summary.')
+
+    ctx = await admin.admin_only(_ctx(setup.ada))
+    await admin.remove_user(bob, admin.RemoveBody(confirm_email='bob@example.com'), ctx)
+    for model in (bench.BenchCase, bench.BenchRun, cards.MemoryCard):
+        assert [row.user_id for row in await model.all()] == [ada], model.__name__

@@ -112,6 +112,17 @@ export async function updateMcpServer(id: string, input: Partial<McpServerInput>
   return (await api.patch<McpServer>(`/mcp/servers/${encodeURIComponent(id)}`, input)).data;
 }
 
+export type ConnectionAccess = 'auto' | 'allow' | 'ask' | 'off';
+
+/** Allow / Ask / Off for each whole connection, by server id. */
+export async function connectionAccess(): Promise<Record<string, ConnectionAccess>> {
+  return (await api.get<{ access: Record<string, ConnectionAccess> }>('/mcp/servers/access')).data.access || {};
+}
+
+export async function setConnectionAccess(id: string, access: ConnectionAccess): Promise<void> {
+  await api.put(`/mcp/servers/${encodeURIComponent(id)}/access`, { access });
+}
+
 export async function deleteMcpServer(id: string): Promise<void> {
   await api.delete(`/mcp/servers/${encodeURIComponent(id)}`);
 }

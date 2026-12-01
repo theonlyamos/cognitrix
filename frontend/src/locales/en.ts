@@ -61,6 +61,7 @@ const en = {
   'settings.section.skills': 'Skills',
   'settings.section.desktop': 'Desktop app',
   'settings.section.engine': 'Engine',
+  'settings.section.health': 'Health',
   'settings.section.server': 'Server',
   'settings.section.advanced': 'Advanced',
   'settings.section.tailscale': 'Tailscale',

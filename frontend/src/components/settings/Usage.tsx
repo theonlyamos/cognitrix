@@ -17,6 +17,9 @@ interface Totals {
   api_cost?: number;
   api_unpriced_tokens?: number;
   cache_saved?: number;
+  /** What side jobs saved by running on the small model, at list prices. */
+  side_saved?: number;
+  side_calls?: number;
 }
 /** One model's or agent's share of a day. */
 interface Part {
@@ -565,6 +568,11 @@ export function UsageSettings() {
                 </section>
               </div>
             </>
+          )}
+          {pricesOn && (total.side_calls ?? 0) > 0 && (
+            <p className="mt-4 max-w-[62ch] text-[12px] leading-relaxed text-fg-dim">
+              {tr('ui.settings.usage.sideWorkSuchAsNaming', { tokens: formatTokens(total.side_calls ?? 0), cost: formatCost(total.side_saved ?? 0) })}
+            </p>
           )}
           <p className="mt-4 max-w-[62ch] text-[12px] leading-relaxed text-fg-dim">
             {pricesOn ? tr('ui.settings.usage.costsAreEstimatesPlanUse') : tr('ui.settings.usage.costsAreNotShownBecause')}

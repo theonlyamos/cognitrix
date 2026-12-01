@@ -144,6 +144,10 @@ export function SkillsSettings() {
             ) : (
               <>
                 <button type="button" className={buttonClass} onClick={() => { setError(null); setEditing(skill.id); }}>{tr('ui.settings.skills.edit')}</button>
+                <a className={buttonClass} title={tr('ui.settings.skills.makeARepeatingTaskThat')}
+                  href={`/tasks/new?repeat=1&title=${encodeURIComponent(skill.name.replace(/-/g, ' '))}&description=${encodeURIComponent(`Run the /${skill.name} playbook.`)}`}>
+                  {tr('ui.settings.skills.schedule')}
+                </a>
                 {canShare && (
                   <button type="button" className={buttonClass} onClick={() => setConfirm({ id: skill.id, action: 'share' })}>{tr('ui.settings.skills.shareWithEveryone')}</button>
                 )}

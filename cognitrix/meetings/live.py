@@ -428,7 +428,15 @@ class Screen:
         if self.window_id is None:
             raise Stale("The call's window isn't known yet.")
         # Cognitrix's own code, not the agent's: it reads the page whatever was typed into it.
-        return run(self.window_id, code, timeout_s=timeout_s, url=self.page_address() or None, guarded=False)
+        if self.platform == 'meet':
+            # The address carries the room, so it can only be this call.
+            return run(self.window_id, code, timeout_s=timeout_s, url=self.page_address() or None, guarded=False)
+        # Other call pages are only known by their site: with two calls open
+        # on it that look the same, reading (or turning captions on in) the
+        # wrong one is worse than not reading, so the computer is asked to
+        # refuse instead of choosing.
+        return run(self.window_id, code, timeout_s=timeout_s, url=self.page_address() or None, guarded=False,
+                   one=True)
 
     def look(self, *, for_close: bool = False) -> View:
         view = self._look(for_close=for_close)
@@ -1268,7 +1276,8 @@ class _Call:
         self.page_lock = asyncio.Lock()
         self.page_at = 0.0
         self.page_fails = 0
-        self.page_off = row.platform != 'meet' or bool(row.test)  # the watcher only knows Meet's page
+        # The watcher knows Meet's page, and Teams' and Zoom's in the browser.
+        self.page_off = not callpage.can_watch(row.platform) or bool(row.test)
         self.listening_since = time.monotonic()
         self.slides_on = (bool(getattr(settings, 'slides', True)) and not row.test
                           and bool(getattr(agent.llm, 'is_multimodal', True)))
@@ -1831,7 +1840,7 @@ class _Call:
             self.page_at = time.monotonic()
             try:
                 reply = await self.desk.do(self.desk.screen.page_script,
-                                           callpage.script(callpage.WATCH_JS, captions=True), PAGE_SCRIPT_S)
+                                           callpage.watch_script(self.row.platform, captions=True), PAGE_SCRIPT_S)
             except Unsupported as exc:
                 self.page_off = True  # an older computer: the transcript has no names, as before
                 self.state['page'] = {'off': str(exc)[:200]}
@@ -1990,7 +1999,9 @@ class _Call:
                 except Exception:
                     logger.debug('Meeting %s: could not keep the screenshot', self.id, exc_info=True)
         try:
-            record['page'] = await self.desk.do(screen.page_script, callpage.script(callpage.DUMP_JS, words=False))
+            record['page'] = await self.desk.do(screen.page_script, callpage.script(
+                callpage.DUMP_JS, words=False,
+                **({} if self.row.platform == 'meet' else {'tiles': callpage.tile_selector(self.row.platform)})))
         except Exception as exc:
             record['page_error'] = str(exc)[:300]
         try:

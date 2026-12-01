@@ -93,8 +93,9 @@ export default function TaskPage() {
   const { data: agentList, error: agentLoadError } = useResource<Agent[]>('/agents');
   const { data: teamList, error: teamLoadError } = useResource<Team[]>('/teams');
 
-  const [title, setTitle] = useState('');
-  const [description, setDescription] = useState('');
+  // A playbook's "Run on a schedule" link opens this page already filled in.
+  const [title, setTitle] = useState(() => (taskId ? '' : searchParams.get('title') || ''));
+  const [description, setDescription] = useState(() => (taskId ? '' : searchParams.get('description') || ''));
   const [doneWhen, setDoneWhen] = useState('');
   const [steps, setSteps] = useState<Step[]>([]);
   const [assigned, setAssigned] = useState<Set<string>>(new Set());
