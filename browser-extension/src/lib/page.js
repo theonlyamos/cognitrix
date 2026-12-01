@@ -54,13 +54,16 @@ export function readPage(maxText) {
     if (tag === 'TD' || tag === 'TH') parts.push(' | ');
     if (isBlock) parts.push('\n');
   };
+  const read = (root) => {
+    parts.length = 0;
+    size = 0;
+    walk(root, root !== document.body);
+    return parts.join('').replace(/[ \t]+\n/g, '\n').replace(/\n[ \t]+/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  };
   const root = pick();
-  if (root) walk(root, root !== document.body);
-  let text = parts.join('').replace(/[ \t]+\n/g, '\n').replace(/\n[ \t]+/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-  if (text.length < 200 && document.body) {
-    // Pages built from unusual markup: fall back to what the browser shows.
-    text = String(document.body.innerText || '').replace(/\n{3,}/g, '\n\n').trim();
-  }
+  let text = root ? read(root) : '';
+  // A thin <main> or <article>: read the whole page instead, with the same things left out.
+  if (text.length < 200 && document.body && root !== document.body) text = read(document.body);
   return {
     url: location.href,
     title: document.title || '',

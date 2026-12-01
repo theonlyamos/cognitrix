@@ -276,7 +276,7 @@ async def test_sending_to_an_agent_starts_the_turn_in_the_background(db, turns, 
     await _link()
     ran = []
 
-    def background(session, agent, message, tool_context):
+    def background(ctx, session, agent, message, tool_context):
         ran.append((session.id, message))
 
     monkeypatch.setattr(routes, '_in_background', background)
@@ -290,6 +290,42 @@ async def test_sending_to_an_agent_starts_the_turn_in_the_background(db, turns, 
         with pytest.raises(HTTPException) as err:
             await routes.send(routes.SendBody(page=routes.Page(**PAGE), **bad), _ctx())
         assert err.value.status_code == 400
+
+
+async def test_a_sent_page_is_a_chat_run_so_a_second_turn_waits(db, monkeypatch):
+    from cognitrix.api.routes import browser as routes
+    from cognitrix.sessions import runs as chat_runs
+
+    gate = asyncio.Event()
+    seen = []
+
+    class Chat:
+        id = 's-run'
+        chat: list = []
+
+        async def __call__(self, message, agent, **kwargs):
+            seen.append(message)
+            await gate.wait()
+
+        async def save(self):
+            return None
+
+    agent = SimpleNamespace(id='a1', name='Scout')
+    routes._in_background(_ctx(), Chat(), agent, 'Read this', None)
+    await asyncio.sleep(0.05)
+    run = chat_runs.get_run('u1', 's-run')
+    assert run is not None and run.running and not run.started_by_agent and seen == ['Read this']
+
+    async def visible(agent_id, ctx):
+        return agent
+
+    monkeypatch.setattr('cognitrix.api.routes.agents._visible_agent_or_404', visible)
+    with pytest.raises(HTTPException) as busy:
+        await routes._chat_for(_ctx(), 'a1', 's-run', None)
+    assert busy.value.status_code == 409
+    gate.set()
+    await asyncio.sleep(0.05)
+    assert not chat_runs.get_run('u1', 's-run').running
 
 
 async def test_sending_to_knowledge_needs_a_web_address(db, turns):

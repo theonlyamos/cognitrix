@@ -14,7 +14,6 @@ collections) comes from the same routes the web app uses.
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 from dataclasses import replace
 from typing import Any, Literal
@@ -28,10 +27,6 @@ from cognitrix.common.security import AuthContext, jwt_only
 logger = logging.getLogger('cognitrix.browser')
 
 browser_api = APIRouter(prefix='/browser')
-
-# Turns started by "Send to" run after the request has answered.
-_sends: set[asyncio.Task] = set()
-
 
 def _user_id(ctx: AuthContext) -> str:
     return str(getattr(ctx.user, 'id', '') or '')
@@ -196,29 +191,15 @@ class SendBody(BaseModel):
     collection_id: str | None = Field(default=None, max_length=80)
 
 
-def _in_background(session, agent, message: str, tool_context) -> None:
-    """Run the turn after the request answered; the reply lands in the chat."""
-    from cognitrix.api.routes.agents import CHAT_TIMEOUT
+def _in_background(ctx: AuthContext, session, agent, message: str, tool_context) -> None:
+    """Run the turn after the request answered, as a chat run the web app can
+    follow: the reply lands in the chat, a second message waits for this one,
+    and an approval it needs shows in the Inbox."""
+    from cognitrix.api.routes.agents import _user_key
+    from cognitrix.sessions import agent_chats
 
-    async def quiet(*_args, **_kwargs) -> None:
-        return None
-
-    async def run() -> None:
-        try:
-            await asyncio.wait_for(
-                session(message, agent, interface='web', stream=True, output=quiet, wsquery={},
-                        tool_context=tool_context),
-                timeout=CHAT_TIMEOUT)
-        except Exception:  # noqa: BLE001 - nobody is waiting; keep what there is
-            logger.info('A page sent from a browser did not finish its turn', exc_info=True)
-            try:
-                await session.save()
-            except Exception:  # noqa: BLE001
-                logger.debug('Could not save the chat after a failed send', exc_info=True)
-
-    task = asyncio.create_task(run())
-    _sends.add(task)
-    task.add_done_callback(_sends.discard)
+    run = agent_chats.run_in_background(_user_key(ctx.user), agent, session, message, tool_context=tool_context)
+    run.started_by_agent = False  # the person sent it, from their browser
 
 
 @browser_api.post('/send')
@@ -272,6 +253,6 @@ async def send(body: SendBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str
         ctx, body.agent_id,
         body.session_id if body.kind == 'chat' else None,
         body.project_id if body.kind == 'project' else None)
-    _in_background(session, agent, message, tool_context)
+    _in_background(ctx, session, agent, message, tool_context)
     note_it(f'a chat with {agent.name}')
     return {'kind': body.kind, 'session_id': str(session.id), 'agent_id': str(agent.id)}
