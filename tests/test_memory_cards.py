@@ -1,0 +1,76 @@
+"""People and project cards, and memories shared with the whole team."""
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from cognitrix.memory import cards, saved
+from cognitrix.models.memory import Memory, MemoryChange, MemoryProfile, MemorySettings
+from tests.test_session_ownership_routes import _initialize_routes_db
+
+
+async def _db(tmp_path):
+    await _initialize_routes_db(tmp_path)
+    for model in (Memory, MemoryChange, MemoryProfile, MemorySettings, cards.MemoryCard):
+        await model._create_table_async()
+
+
+def _llm(reply):
+    async def call(messages, stream=False):
+        return SimpleNamespace(llm_response=json.dumps(reply), error=None)
+    return call
+
+
+AGENT = SimpleNamespace(id='a1', memory={})
+
+
+async def test_cards_are_written_from_memories_and_used_when_named(tmp_path):
+    await _db(tmp_path)
+    await saved.add('u1', 'Kofi Mensah runs finance at Acme.', source='user', kind='person')
+    await saved.add('u1', 'Kofi prefers calls after 2 PM.', source='user', kind='person')
+    await saved.add('u1', 'Likes tea.', source='user')
+    reply = {'cards': [
+        {'kind': 'person', 'name': 'Kofi Mensah', 'aliases': ['Kofi'], 'ids': ['m1', 'm2'],
+         'summary': 'Runs finance at Acme. Prefers calls after 2 PM.'},
+        {'kind': 'person', 'name': 'Ama', 'summary': 'Made up.', 'ids': ['m9', 'm3']},
+    ]}
+    assert await cards.refresh('u1', _llm(reply)) == {'cards': 1}
+    card = (await cards.cards_for('u1'))[0]
+    assert (card.name, cards.aliases_of(card)) == ('Kofi Mensah', ['Kofi'])
+    block = await cards.prompt_block('u1', AGENT, 'Can you email kofi about the invoice?')
+    assert 'Prefers calls after 2 PM' in block
+    assert await cards.prompt_block('u1', AGENT, 'What about the kofinance report?') == ''
+    assert await cards.prompt_block('u1', SimpleNamespace(id='a2', memory={'read_global': False}), 'kofi') == ''
+
+
+async def test_an_edited_card_survives_a_refresh_and_stale_ones_go(tmp_path):
+    await _db(tmp_path)
+    await saved.add('u1', 'Project Atlas ships in March.', source='user', kind='project')
+    await saved.add('u1', 'Project Atlas is for the Accra office.', source='user', kind='project')
+    first = {'cards': [{'kind': 'project', 'name': 'Atlas', 'summary': 'Ships in March.', 'ids': ['m1', 'm2']}]}
+    await cards.refresh('u1', _llm(first))
+    mine = await cards.save_card('u1', kind='person', name='Esi', summary='My accountant.')
+    assert mine.locked
+    with pytest.raises(cards.CardError):
+        await cards.save_card('u1', kind='person', name='esi', summary='Again.')
+    await cards.refresh('u1', _llm({'cards': []}))
+    assert [c.name for c in await cards.cards_for('u1')] == ['Esi']
+    assert await cards.delete_card('u1', str(mine.id))
+
+
+async def test_a_shared_memory_reaches_everyone_but_stays_its_owners(tmp_path):
+    await _db(tmp_path)
+    row, _ = await saved.add('admin', 'Invoices go out on the 25th.', source='user')
+    assert await saved.visible_memories('u2', AGENT) == []
+    await saved.set_shared(row, True)
+    seen = await saved.visible_memories('u2', AGENT)
+    assert [m.content for m in seen] == ['Invoices go out on the 25th.']
+    assert "shared by the user's team" in await saved.prompt_block('u2', AGENT)
+    assert "shared by the user's team" not in await saved.prompt_block('admin', AGENT)
+    assert await saved.get_memory('u2', str(row.id)) is None
+    assert await saved.visible_memories('u2', SimpleNamespace(id='a2', memory={'read_global': False})) == []
+    own, _ = await saved.add('admin', 'Only for one agent.', source='user', scope='agent', agent_id='a1')
+    with pytest.raises(saved.MemoryError_):
+        await saved.set_shared(own, True)
+    await saved.set_shared(row, False)
+    assert await saved.visible_memories('u2', AGENT) == []

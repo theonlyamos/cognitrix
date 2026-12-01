@@ -13,7 +13,7 @@ from pydantic import BaseModel
 
 from cognitrix.agents import access as agent_access
 from cognitrix.common.security import AuthContext, jwt_only
-from cognitrix.memory import dream, importer, notion_backup, review, saved
+from cognitrix.memory import cards, dream, importer, notion_backup, review, saved
 
 memories_api = APIRouter(prefix='/memories')
 
@@ -36,6 +36,16 @@ class MemoryUpdate(BaseModel):
     """'' clears it."""
     valid_until: str | None = None
     """'' clears it."""
+    shared: bool | None = None
+    """Team memory: admins share a memory with everyone on the server."""
+
+
+class CardBody(BaseModel):
+    kind: Literal['person', 'project'] = 'person'
+    name: str
+    summary: str
+    aliases: list[str] = []
+    locked: bool = True
 
 
 class SettingsBody(BaseModel):
@@ -109,6 +119,8 @@ async def list_memories(scope: str | None = None, agent_id: str | None = None, q
     return {
         'memories': [saved.project(r, names) for r in rows],
         'settings': await _settings_json(owner),
+        'team': [saved.project(r) for r in await saved.team_memories(owner)],
+        'can_share': await agent_access.is_admin(ctx.user),
         'limit': saved.MAX_PER_USER,
         'max_chars': saved.MAX_CHARS,
         'edit_max_chars': saved.STORED_MAX_CHARS,
@@ -353,6 +365,49 @@ async def notion_restore(ctx: AuthContext = Depends(jwt_only)):
     return {**result, 'skills': skills, 'state': await _notion_state(owner)}
 
 
+@memories_api.get('/cards')
+async def list_cards(ctx: AuthContext = Depends(jwt_only)):
+    """People and project cards (memory/cards.py)."""
+    return {'cards': [cards.public(c) for c in await cards.cards_for(_owner(ctx))], 'max': cards.MAX_CARDS}
+
+
+@memories_api.post('/cards/refresh')
+async def refresh_cards(ctx: AuthContext = Depends(jwt_only)):
+    owner = _owner(ctx)
+    try:
+        await cards.refresh(owner)
+    except cards.CardError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from None
+    return {'cards': [cards.public(c) for c in await cards.cards_for(owner)], 'max': cards.MAX_CARDS}
+
+
+@memories_api.post('/cards')
+async def add_card(body: CardBody, ctx: AuthContext = Depends(jwt_only)):
+    try:
+        row = await cards.save_card(_owner(ctx), kind=body.kind, name=body.name, summary=body.summary,
+                                    aliases=body.aliases)
+    except cards.CardError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return cards.public(row)
+
+
+@memories_api.put('/cards/{card_id}')
+async def change_card(card_id: str, body: CardBody, ctx: AuthContext = Depends(jwt_only)):
+    try:
+        row = await cards.save_card(_owner(ctx), kind=body.kind, name=body.name, summary=body.summary,
+                                    aliases=body.aliases, card_id=card_id, locked=body.locked)
+    except cards.CardError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return cards.public(row)
+
+
+@memories_api.delete('/cards/{card_id}')
+async def remove_card(card_id: str, ctx: AuthContext = Depends(jwt_only)):
+    if not await cards.delete_card(_owner(ctx), card_id):
+        raise HTTPException(status_code=404, detail='Card not found')
+    return {'deleted': True}
+
+
 @memories_api.post('/{memory_id}/approve')
 async def approve_memory(memory_id: str, ctx: AuthContext = Depends(jwt_only)):
     owner = _owner(ctx)
@@ -379,6 +434,10 @@ async def update_memory(memory_id: str, body: MemoryUpdate, ctx: AuthContext = D
     try:
         row = await saved.update(row, content=body.content, pinned=body.pinned,
                                  scope=body.scope, agent_id=agent_id, by='person', **extra)
+        if body.shared is not None and bool(body.shared) != bool(row.shared):
+            if not await agent_access.is_admin(ctx.user):
+                raise HTTPException(status_code=403, detail='Only an admin can share a memory with everyone')
+            row = await saved.set_shared(row, body.shared)
     except saved.MemoryError_ as exc:
         raise _bad(exc) from None
     return saved.project(row, await _agent_names(owner))

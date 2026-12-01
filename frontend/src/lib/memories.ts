@@ -14,6 +14,8 @@ export interface SavedMemory {
   /** The chat it was saved in, if any. */
   source_session_id: string | null;
   pinned: boolean;
+  /** Team memory: shared with everyone on this server. */
+  shared?: boolean;
   /** Proposed, waiting for your OK; agents don't see it yet. */
   pending?: boolean;
   /** For a proposed change: the memory it replaces once approved. */
@@ -31,7 +33,7 @@ export interface SavedMemory {
   use_count?: number;
 }
 
-export type MemoryKind = 'about' | 'preference' | 'person' | 'project' | 'howto' | 'other';
+export type MemoryKind = 'about' | 'preference' | 'person' | 'project' | 'howto' | 'other' | 'lesson';
 
 export interface MemorySettings {
   enabled: boolean;
@@ -50,6 +52,10 @@ export interface MemoryList {
   max_chars: number;
   /** Editing allows longer text: tidy merges fold related details into one memory. */
   edit_max_chars?: number;
+  /** Memories other people shared with everyone (read-only here). */
+  team?: SavedMemory[];
+  /** Admins can share a memory with everyone. */
+  can_share?: boolean;
 }
 
 export async function listMemories(): Promise<MemoryList> {
@@ -64,7 +70,7 @@ export async function addMemory(input: {
 
 export async function updateMemory(
   id: string,
-  input: Partial<{ content: string; pinned: boolean; scope: MemoryScope; agent_id: string | null; kind: string; valid_until: string }>,
+  input: Partial<{ content: string; pinned: boolean; shared: boolean; scope: MemoryScope; agent_id: string | null; kind: string; valid_until: string }>,
 ): Promise<SavedMemory> {
   return (await api.patch<SavedMemory>(`/memories/${encodeURIComponent(id)}`, input)).data;
 }

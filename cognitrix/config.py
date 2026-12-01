@@ -422,7 +422,7 @@ _KNOWLEDGE_DOCUMENT_MIGRATION_COLUMNS = (
 _MEMORY_MIGRATION_COLUMNS = (
     ('pending', 'BOOLEAN'), ('replaces', 'TEXT'),
     ('kind', 'TEXT'), ('valid_until', 'TEXT'), ('last_used', 'TEXT'), ('use_count', 'INTEGER'),
-    ('project_id', 'TEXT'),
+    ('project_id', 'TEXT'), ('shared', 'BOOLEAN'),
 )
 
 _MEMORY_SETTINGS_MIGRATION_COLUMNS = (
@@ -955,6 +955,7 @@ async def _ensure_schema():
 
     from cognitrix.agent_email.models import MODELS as EMAIL_MODELS
     from cognitrix.agents.bench import MODELS as BENCH_MODELS
+    from cognitrix.memory.cards import MODELS as CARD_MODELS
     from cognitrix.artifact_pages.models import MODELS as ARTIFACT_PAGE_MODELS
     from cognitrix.assistant.models import MODELS as ASSISTANT_MODELS
     from cognitrix.board.models import MODELS as BOARD_MODELS
@@ -986,6 +987,7 @@ async def _ensure_schema():
 
     for model in (
         *BENCH_MODELS,
+        *CARD_MODELS,
         *ARTIFACT_PAGE_MODELS,
         *HOSTED_APP_MODELS,
         *APP_VIEW_MODELS,

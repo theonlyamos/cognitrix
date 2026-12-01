@@ -330,7 +330,32 @@ async def visible_memories(user_id: str, agent: Any) -> list[Memory]:
     rows = await Memory.find({'user_id': str(user_id)})
     mates = await lesson_team_mates(agent_id) if any(
         r.kind == 'lesson' and r.agent_id != agent_id for r in rows) else frozenset()
-    return _order([r for r in rows if _visible(r, agent_id, read_global, mates)])
+    mine = [r for r in rows if _visible(r, agent_id, read_global, mates)]
+    return _order(mine + await team_memories(user_id, read_global=read_global))
+
+
+async def team_memories(user_id: str, *, read_global: bool = True) -> list[Memory]:
+    """Memories other people shared with everyone on this server (team memory)."""
+    if not read_global:
+        return []
+    project = _turn_project()
+    if project is not None and not project.use_account_memory:
+        return []
+    try:
+        rows = await Memory.find({'shared': True})
+    except Exception:
+        logger.debug('Could not read team memories', exc_info=True)
+        return []
+    return [r for r in rows or [] if r.user_id != str(user_id) and r.scope == 'global'
+            and not r.pending and not expired(r)]
+
+
+async def set_shared(row: Memory, shared: bool) -> Memory:
+    """Share a global memory with everyone on the server, or stop sharing it."""
+    if shared and (row.scope != 'global' or row.pending):
+        raise MemoryError_('not_shareable', 'Only a saved memory that all your agents read can be shared with the team.')
+    await Memory.update_one({'id': row.id}, {'shared': bool(shared), 'updated': now_str()})
+    return await Memory.get(row.id) or row
 
 
 async def lesson_team_mates(agent_id: str) -> frozenset[str]:
@@ -535,7 +560,7 @@ async def prompt_block(user_id: str | None, agent: Any, query: str = '',
         if relevant:
             await mark_used(relevant)
     block = _build_block(rows, query, budget, profile_text=profile_text, relevant=relevant,
-                         own=str(getattr(agent, 'id', '') or ''))
+                         own=str(getattr(agent, 'id', '') or ''), user=str(user_id))
     if key is not None:
         _block_cache[key] = (print_key, block)
         _block_cache.move_to_end(key)
@@ -545,7 +570,7 @@ async def prompt_block(user_id: str | None, agent: Any, query: str = '',
 
 
 def _build_block(rows: list[Memory], query: str, budget: int, *, profile_text: str = '',
-                 relevant: list[Memory] | None = None, own: str = '') -> str:
+                 relevant: list[Memory] | None = None, own: str = '', user: str = '') -> str:
     pinned = [r for r in rows if r.pinned]
     rest = [r for r in rows if not r.pinned]
     lines: list[str] = []
@@ -564,6 +589,8 @@ def _build_block(rows: list[Memory], query: str, budget: int, *, profile_text: s
     for row in ordered:
         if row.kind == 'lesson':
             tag = " [lesson from your own past work]" if row.agent_id == own else " [lesson from a team-mate's work]"
+        elif row.shared and row.user_id != user:
+            tag = " [shared by the user's team; you can't change it]"
         else:
             tag = " [this agent only]" if row.scope == 'agent' else ''
         line = f"- {row.content}{tag} (id {short_id(row)})"
@@ -906,6 +933,7 @@ def project(row: Memory, agent_names: dict[str, str] | None = None) -> dict[str,
         'source': row.source,
         'source_session_id': row.source_session_id or None,
         'pinned': bool(row.pinned),
+        'shared': bool(row.shared),
         'pending': bool(row.pending),
         'replaces': row.replaces or None,
         'created': row.created,

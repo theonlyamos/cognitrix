@@ -693,6 +693,13 @@ async def run_dream(user_id: str, trigger: str = 'manual', *, run: DreamRun | No
     if done.status == DONE:
         from cognitrix.memory import notion_backup
 
+        try:
+            # People and project cards are rewritten from the tidied memories.
+            from cognitrix.memory import cards
+
+            await cards.refresh(str(user_id))
+        except Exception:
+            logger.info('Could not refresh the memory cards', exc_info=True)
         await notion_backup.after_tidy(str(user_id))
     return done
 
