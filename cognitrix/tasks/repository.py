@@ -1259,6 +1259,23 @@ class RunRepository:
             },
         )
 
+    async def run_finished_since(self, cutoff: str) -> bool:
+        """True when a run that had started reached an end at or after ``cutoff``."""
+        from odbms import DBMS
+
+        dbms = getattr(DBMS.Database, "dbms", "")
+        mark = ":cutoff" if dbms == "sqlite" else "%(cutoff)s"
+        rows = await _recovery_model_query(
+            TaskRun,
+            relational_where=f"started_at IS NOT NULL AND completed_at >= {mark}",
+            relational_params={"cutoff": cutoff},
+            mongo_conditions={
+                "started_at": {"$ne": None},
+                "completed_at": {"$gte": cutoff},
+            },
+        )
+        return bool(rows)
+
     async def recovery_candidates(self) -> list[TaskRun]:
         """Load only queued/leased runs considered by the recovery state machine."""
         from odbms import DBMS

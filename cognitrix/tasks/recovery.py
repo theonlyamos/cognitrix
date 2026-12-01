@@ -18,6 +18,8 @@ from cognitrix.tasks.run import RUN_TIMESTAMP_FORMAT, TaskRun, TaskRunStatus
 
 
 DEFAULT_QUEUE_TIMEOUT_SECONDS = 300
+BUSY_WORKER_GRACE_SECONDS = 60
+MAX_BUSY_QUEUE_WAIT_SECONDS = 6 * 3600
 DEFAULT_RECOVERY_INTERVAL_SECONDS = 30.0
 MAX_RECOVERY_CAS_ATTEMPTS = 8
 
@@ -137,6 +139,37 @@ async def recover_run(
     return None
 
 
+async def _worker_busy(
+    runs: list[TaskRun], repository: RunRepository, now: datetime
+) -> bool:
+    """True while a run holds a live lease, or one that ran has only just ended.
+
+    The worker takes one run at a time, so a queued run is waiting its turn then.
+    The short grace covers the moment between one run ending and the next claim.
+    """
+    for run in runs:
+        if run.status in (TaskRunStatus.RUNNING, TaskRunStatus.CANCELLING):
+            lease = _parse_timestamp(run.lease_expires_at)
+            if lease is not None and lease > now:
+                return True
+    if not any(run.status == TaskRunStatus.QUEUED for run in runs):
+        return False
+    return await repository.run_finished_since(
+        _timestamp(now - timedelta(seconds=BUSY_WORKER_GRACE_SECONDS))
+    )
+
+
+def _waiting_its_turn(run: TaskRun, now: datetime) -> bool:
+    # ponytail: the cap bounds how long a lost queue message can hide behind a
+    # busy worker; compare against the broker's own queue if that ever matters.
+    if run.status != TaskRunStatus.QUEUED:
+        return False
+    queued_at = _parse_timestamp(run.queued_at)
+    return queued_at is not None and now < queued_at + timedelta(
+        seconds=MAX_BUSY_QUEUE_WAIT_SECONDS
+    )
+
+
 async def recover_stale_runs(
     *,
     repository: RunRepository | None = None,
@@ -150,7 +183,10 @@ async def recover_stale_runs(
     current_time = _utc(now)
     recovered: list[TaskRun] = []
     runs = await repository.recovery_candidates()
+    worker_busy = await _worker_busy(runs, repository, current_time)
     for run in runs:
+        if worker_busy and _waiting_its_turn(run, current_time):
+            continue
         stored = await recover_run(
             run.id,
             repository=repository,
