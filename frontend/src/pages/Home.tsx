@@ -1956,16 +1956,16 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   };
 
   // Save how this chat got its job done as a playbook (one of the person's skills).
-  const [playbookNote, setPlaybookNote] = useState<{ text: string; name?: string; bad?: boolean } | null>(null);
+  const [playbookNote, setPlaybookNote] = useState<{ busy?: boolean; name?: string; bad?: string } | null>(null);
   const savePlaybook = async () => {
-    if (!activeSessionId || playbookNote?.text === 'Writing the playbook') return;
-    setPlaybookNote({ text: 'Writing the playbook' });
+    if (!activeSessionId || playbookNote?.busy) return;
+    setPlaybookNote({ busy: true });
     try {
       const { data } = await api.post<{ name: string }>(`/sessions/${encodeURIComponent(activeSessionId)}/playbook`, {});
       setSkills(null);
-      setPlaybookNote({ text: `Saved. Type /${data.name} in any chat to run it again.`, name: data.name });
+      setPlaybookNote({ name: data.name });
     } catch (error) {
-      setPlaybookNote({ text: errorMessage(error, 'Could not save a playbook from this chat'), bad: true });
+      setPlaybookNote({ bad: errorMessage(error, tr('ui.home.couldNotSaveAPlaybook')) });
     }
   };
   useEffect(() => { setPlaybookNote(null); }, [activeSessionId]);
@@ -1986,7 +1986,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       setReworkError(null);
       switchConversation(data.id);
     } catch (error) {
-      setReworkError(errorMessage(error, 'Could not branch this chat'));
+      setReworkError(errorMessage(error, tr('ui.home.couldNotBranchThisChat')));
     }
   };
 
@@ -2440,17 +2440,19 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         )}
         {playbookNote && (
           <div className="flex items-center justify-between gap-3 border-b border-line px-3 py-1.5 text-[12px] text-fg-dim" role="status">
-            <span className={playbookNote.bad ? 'text-danger-ink' : undefined}>{playbookNote.text}</span>
+            <span className={playbookNote.bad ? 'text-danger-ink' : undefined}>
+              {playbookNote.bad || (playbookNote.busy ? tr('ui.home.writingThePlaybook') : tr('ui.home.savedTypeNameInAny', { name: playbookNote.name }))}
+            </span>
             <span className="flex flex-none items-center gap-3">
               {playbookNote.name && (
                 <a className="text-accent-ink hover:underline"
                   href={`/tasks/new?repeat=1&title=${encodeURIComponent(playbookNote.name.replace(/-/g, ' '))}&description=${encodeURIComponent(`Run the /${playbookNote.name} playbook.`)}`}>
-                  Run on a schedule
+                  {tr('ui.home.runOnASchedule')}
                 </a>
               )}
-              {playbookNote.name && <a className="text-accent-ink hover:underline" href="/settings/skills">Edit</a>}
-              {playbookNote.text !== 'Writing the playbook' && (
-                <button type="button" className="font-mono text-[10.5px] hover:text-fg" onClick={() => setPlaybookNote(null)}>Close</button>
+              {playbookNote.name && <a className="text-accent-ink hover:underline" href="/settings/skills">{tr('ui.home.edit')}</a>}
+              {!playbookNote.busy && (
+                <button type="button" className="font-mono text-[10.5px] hover:text-fg" onClick={() => setPlaybookNote(null)}>{tr('ui.home.close')}</button>
               )}
             </span>
           </div>

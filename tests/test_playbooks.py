@@ -26,7 +26,7 @@ def _session():
 async def test_playbook_is_saved_as_a_skill_with_a_free_name(tmp_path):
     await _initialize_routes_db(tmp_path)
     await personal.PersonalSkill._create_table_async()
-    reply = '{"name": "weekly-sales-summary", "description": "Run it each Monday.", "body": "%s"}' % BODY
+    reply = f'{{"name": "weekly-sales-summary", "description": "Run it each Monday.", "body": "{BODY}"}}'
     row = await playbooks.from_chat('u1', _session(), _llm(reply), author='Assistant')
     assert (row.name, row.author) == ('weekly-sales-summary', 'Assistant')
     assert '1. Read the sales sheet.' in row.body
@@ -43,6 +43,6 @@ async def test_playbook_needs_a_real_chat_and_a_usable_reply(tmp_path):
         await playbooks.from_chat('u1', SimpleNamespace(chat=[]), _llm('{}'))
     with pytest.raises(playbooks.PlaybookError):
         await playbooks.from_chat('u1', _session(), _llm('no json here'))
-    secret = '{"name": "x-y", "description": "d", "body": "%s api key: sk-abcdefghijklmnopqrstuvwx"}' % BODY
+    secret = f'{{"name": "x-y", "description": "d", "body": "{BODY} api key: sk-abcdefghijklmnopqrstuvwx"}}'
     with pytest.raises(playbooks.PlaybookError):
         await playbooks.from_chat('u1', _session(), _llm(secret))

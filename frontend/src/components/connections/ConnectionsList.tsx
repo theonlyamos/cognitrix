@@ -241,15 +241,15 @@ export function ConnectionsList({ addSignal = 0 }: {
     return (
       <label className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[12.5px]">
         <span className="min-w-0 flex-1 basis-[220px]">
-          What agents may do here
+          {tr('ui.connections.connectionsList.whatAgentsMayDoHere')}
           <span className="block text-[12px] leading-snug text-fg-dim">
-            {value === 'off' ? 'No agent can use this connection. It stays signed in for you and your apps.'
-              : value === 'ask' ? 'Agents ask you before each action, unless an agent has its own setting for a tool.'
-              : value === 'allow' ? 'Agents act without asking, unless an agent has its own setting for a tool.'
-              : 'Each agent follows its own settings. Actions that delete or send still ask first.'}
+            {value === 'off' ? tr('ui.connections.connectionsList.noAgentCanUseThis')
+              : value === 'ask' ? tr('ui.connections.connectionsList.agentsAskYouBeforeEach')
+              : value === 'allow' ? tr('ui.connections.connectionsList.agentsActWithoutAskingUnless')
+              : tr('ui.connections.connectionsList.eachAgentFollowsItsOwn')}
           </span>
         </span>
-        <select value={value} aria-label={`What agents may do with ${item.name}`}
+        <select value={value} aria-label={tr('ui.connections.connectionsList.whatAgentsMayDoWith', { name: item.name })}
           className="h-8 rounded-lg border border-line bg-bg px-2 text-[12.5px] text-fg focus:border-accent"
           onChange={(e) => {
             const next = e.target.value as ConnectionAccess;
@@ -257,10 +257,10 @@ export function ConnectionsList({ addSignal = 0 }: {
             setAccess((all) => ({ ...all, [id]: next }));
             setConnectionAccess(id, next).catch(() => setAccess((all) => ({ ...all, [id]: before })));
           }}>
-          <option value="auto">Follow each agent</option>
-          <option value="allow">Always allow</option>
-          <option value="ask">Ask first</option>
-          <option value="off">Off for agents</option>
+          <option value="auto">{tr('ui.connections.connectionsList.followEachAgent')}</option>
+          <option value="allow">{tr('ui.connections.connectionsList.alwaysAllow')}</option>
+          <option value="ask">{tr('ui.connections.connectionsList.askFirst')}</option>
+          <option value="off">{tr('ui.connections.connectionsList.offForAgents')}</option>
         </select>
       </label>
     );

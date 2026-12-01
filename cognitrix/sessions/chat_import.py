@@ -65,7 +65,7 @@ class Parsed:
 # ------------------------------------------------------------------- reading
 
 def _when(value: Any) -> datetime | None:
-    if isinstance(value, (int, float)) and value > 0:
+    if isinstance(value, int | float) and value > 0:
         try:
             return datetime.fromtimestamp(float(value), UTC)
         except (OverflowError, OSError, ValueError):

@@ -955,7 +955,6 @@ async def _ensure_schema():
 
     from cognitrix.agent_email.models import MODELS as EMAIL_MODELS
     from cognitrix.agents.bench import MODELS as BENCH_MODELS
-    from cognitrix.memory.cards import MODELS as CARD_MODELS
     from cognitrix.artifact_pages.models import MODELS as ARTIFACT_PAGE_MODELS
     from cognitrix.assistant.models import MODELS as ASSISTANT_MODELS
     from cognitrix.board.models import MODELS as BOARD_MODELS
@@ -965,6 +964,7 @@ async def _ensure_schema():
     from cognitrix.meetings.calendar_calls import MODELS as CALENDAR_CALL_MODELS
     from cognitrix.meetings.extras import MODELS as MEETING_SETTINGS_MODELS
     from cognitrix.meetings.notes import MeetingNote
+    from cognitrix.memory.cards import MODELS as CARD_MODELS
     from cognitrix.models.paired_device import MODELS as PAIRED_DEVICE_MODELS
     from cognitrix.models.sign_in import MODELS as SIGN_IN_MODELS
     from cognitrix.models.tailnet_device import MODELS as TAILNET_DEVICE_MODELS

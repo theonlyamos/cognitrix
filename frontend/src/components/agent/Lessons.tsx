@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 import { api, errorMessage } from '@/lib/api';
+import { tr } from '@/lib/i18n';
 
 interface Lesson { id: string; content: string; kind?: string | null; pending?: boolean; created?: string }
 
@@ -23,28 +24,28 @@ export default function Lessons({ agentId }: { agentId: string }) {
       await api.delete(`/memories/${id}`);
       setRows((list) => (list || []).filter((m) => m.id !== id));
     } catch (e) {
-      setError(errorMessage(e, 'Could not remove the lesson.'));
+      setError(errorMessage(e, tr('ui.agent.lessons.couldNotRemoveTheLesson')));
     }
   };
 
   if (rows === null) return null;
   return (
     <div className="mt-5 border-t border-line pt-4">
-      <div className="text-[13px] font-medium">Lessons from its own work</div>
+      <div className="text-[13px] font-medium">{tr('ui.agent.lessons.lessonsFromItsOwnWork')}</div>
       <p className="mt-1 text-[12px] leading-relaxed text-fg-dim">
-        Each night the chat review looks at what this agent did, what went wrong and what you corrected, and keeps short lessons for it. Agents in a team read each other's lessons unless the team turns that off.
+        {tr('ui.agent.lessons.eachNightTheChatReview')}
       </p>
       {rows.length === 0 ? (
-        <p className="mt-3 text-[12.5px] text-fg-dim">No lessons yet.</p>
+        <p className="mt-3 text-[12.5px] text-fg-dim">{tr('ui.agent.lessons.noLessonsYet')}</p>
       ) : (
         <ul className="mt-3 flex flex-col gap-1.5">
           {rows.map((m) => (
             <li key={m.id} className="flex items-start gap-2 rounded border border-line bg-bg px-3 py-2 text-[12.5px] leading-relaxed">
               <span className="min-w-0 flex-1">
                 {m.content}
-                {m.pending && <span className="ml-2 font-mono text-[10px] uppercase tracking-[0.1em] text-fg-dim">Waiting for your OK</span>}
+                {m.pending && <span className="ml-2 font-mono text-[10px] uppercase tracking-[0.1em] text-fg-dim">{tr('ui.agent.lessons.waitingForYourOk')}</span>}
               </span>
-              <button type="button" onClick={() => forget(m.id)} aria-label="Remove this lesson" title="Remove this lesson"
+              <button type="button" onClick={() => forget(m.id)} aria-label={tr('ui.agent.lessons.removeThisLesson')} title={tr('ui.agent.lessons.removeThisLesson')}
                 className="shrink-0 rounded p-0.5 text-fg-dim hover:text-fg">
                 <X size={13} />
               </button>

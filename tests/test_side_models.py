@@ -30,10 +30,9 @@ def test_side_llm_off_or_no_small_model():
 
 
 def test_usage_counts_what_side_work_saved(tmp_path, monkeypatch):
-    from tests.test_session_ownership_routes import _initialize_routes_db
-
     from cognitrix import usage
     from cognitrix.usage import pricing
+    from tests.test_session_ownership_routes import _initialize_routes_db
 
     async def scenario():
         await _initialize_routes_db(tmp_path)

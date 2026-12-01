@@ -180,21 +180,21 @@ export default function GeneralTab({ agent, draft, update, overview, catalog, re
           {!isHarness(draft.provider) && (
             <div className="mt-3.5 grid grid-cols-1 gap-x-[18px] gap-y-3.5 md:grid-cols-3">
               <label htmlFor={ids.backup} className={labelClass}>
-                Backup model
+                {tr('ui.agent.generalTab.backupModel')}
                 <select id={ids.backup} value={draft.backupProvider} className={inputClass}
                   onChange={(e) => update({ backupProvider: e.target.value, backupModel: MODELS[e.target.value]?.[0] || '' })}>
-                  <option value="">Automatic</option>
-                  <option value="none">Never switch</option>
+                  <option value="">{tr('ui.agent.generalTab.automatic')}</option>
+                  <option value="none">{tr('ui.agent.generalTab.neverSwitch')}</option>
                   {PROVIDERS.filter((p) => p !== 'chatgpt').map((p) => <option key={p} value={p}>{PROVIDER_LABELS[p] || p}</option>)}
                 </select>
               </label>
               {draft.backupProvider && draft.backupProvider !== 'none' && (
                 <div className={labelClass}>
-                  <label htmlFor={ids.backupModel}>Backup model name</label>
+                  <label htmlFor={ids.backupModel}>{tr('ui.agent.generalTab.backupModelName')}</label>
                   <ModelPicker id={ids.backupModel} provider={draft.backupProvider} value={draft.backupModel} onChange={(backupModel) => update({ backupModel })} className="font-normal" />
                 </div>
               )}
-              <p className="self-end text-[12px] text-fg-dim md:col-span-1">Used when this agent's provider refuses its key, runs out of credit, is rate limited or is down.</p>
+              <p className="self-end text-[12px] text-fg-dim md:col-span-1">{tr('ui.agent.generalTab.usedWhenThisAgentS')}</p>
             </div>
           )}
         </details>

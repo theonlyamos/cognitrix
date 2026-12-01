@@ -80,7 +80,7 @@ const SECTIONS: SectionMeta[] = [
   { id: 'people', get label() { return tr('ui.settings.people'); }, group: 'SERVER', keywords: 'users admin invite invitation members roles disable remove delete accounts email smtp reset spending limit cap budget audit log activity history who did what tool calls approvals sign ins security' },
   { id: 'tailscale', get label() { return tr('ui.tailscale.tailscale'); }, group: 'SERVER', keywords: 'tailnet vpn private network remote access from my phone away from home magicdns serve funnel public address webhooks https secure address wireguard' },
   { id: 'advanced', get label() { return tr('ui.settings.advanced'); }, group: 'SERVER', keywords: 'environment variables env setup server public url address web address safety reviewer shell allowlist auto approve folders private network webhooks limits timeouts rate limit tool rounds swarm automation sharing public links apps' },
-  { id: 'health', label: 'Health', group: 'SERVER', keywords: 'health check test diagnose diagnostics status working broken failing verify connection provider key sandbox email sms twilio fish audio fly troubleshoot problem' },
+  { id: 'health', get label() { return tr('ui.settings.health'); }, group: 'SERVER', keywords: 'health check test diagnose diagnostics status working broken failing verify connection provider key sandbox email sms twilio fish audio fly troubleshoot problem' },
   { id: 'desktop', get label() { return tr('ui.settings.desktopApp'); }, group: 'THIS COMPUTER', keywords: 'startup windows login tray notifications hotkey quick ask update version upgrade', desktopOnly: true },
   { id: 'engine', get label() { return tr('ui.settings.engine'); }, group: 'THIS COMPUTER', keywords: 'server status restart log version database queue worker data folder' },
 ];
@@ -187,16 +187,16 @@ function AccountSection() {
         memories: number; skills: number; agents: number; archived: boolean;
       }>('/account/import', form, { timeout: 600_000 });
       const parts = [`${data.chats} chats from ${data.source_name}`];
-      if (data.memories) parts.push(`${data.memories} memories`);
-      if (data.skills) parts.push(`${data.skills} skills`);
-      if (data.agents) parts.push(`${data.agents} agents`);
+      if (data.memories) parts.push(tr('ui.settings.memoriesMemories', { memories: data.memories }));
+      if (data.skills) parts.push(tr('ui.settings.skillsSkills', { skills: data.skills }));
+      if (data.agents) parts.push(tr('ui.settings.agentsAgents', { agents: data.agents }));
       let text = `Brought in ${parts.join(', ')}.`;
       if (data.already_here) text += ` ${data.already_here} were already here.`;
       if (data.left_out) text += ` ${data.left_out} were left out (too many for one import).`;
       if (data.chats && data.archived) text += ' They are in your archived chats and show up in search. The nightly review will suggest memories from them.';
       setImportNote({ ok: true, text });
     } catch (err) {
-      setImportNote({ ok: false, text: errorMessage(err, 'Could not import that file') });
+      setImportNote({ ok: false, text: errorMessage(err, tr('ui.settings.couldNotImportThatFile')) });
     } finally {
       setImporting(false);
       if (importInput.current) importInput.current.value = '';
@@ -230,22 +230,22 @@ function AccountSection() {
         </SettingRow>
         {exportError && <p role="alert" className="px-3.5 pb-3 text-[12px] text-danger-ink">{exportError}</p>}
         <SettingRow
-          label="Bring in your chats"
-          detail="From a ChatGPT, Claude or Gemini export, or a file you downloaded here. Upload the zip or JSON file as it was sent to you."
+          label={tr('ui.settings.bringInYourChats')}
+          detail={tr('ui.settings.fromAChatgptClaudeOr')}
         >
           <label className="mr-2 inline-flex items-center gap-1.5 text-[12px] text-fg-dim">
             <input type="checkbox" checked={importShow} onChange={(e) => setImportShow(e.target.checked)} className="accent-[var(--accent)]" />
-            Show them in my chat list
+            {tr('ui.settings.showThemInMyChat')}
           </label>
           <input ref={importInput} type="file" accept=".zip,.json,application/zip,application/json" className="hidden"
-            aria-label="Export file to bring in" onChange={(e) => void importData(e.target.files?.[0])} />
+            aria-label={tr('ui.settings.exportFileToBringIn')} onChange={(e) => void importData(e.target.files?.[0])} />
           <button type="button" onClick={() => importInput.current?.click()} disabled={importing} className={buttonClass}>
-            {importing ? 'Importing…' : 'Choose file'}
+            {importing ? tr('ui.settings.importing') : tr('ui.settings.chooseFile')}
           </button>
         </SettingRow>
         <SettingRow
-          label="Send pages to Cognitrix"
-          detail="Drag this button to your browser's bookmarks bar. Pressing it on any page opens a new chat with the page's title, address and any text you selected. On a phone, install Cognitrix to your home screen and it appears in the Share menu."
+          label={tr('ui.settings.sendPagesToCognitrix')}
+          detail={tr('ui.settings.dragThisButtonToYour')}
         >
           <a
             ref={(node) => {
@@ -254,9 +254,9 @@ function AccountSection() {
             }}
             onClick={(e) => e.preventDefault()}
             className={cn(buttonClass, 'cursor-grab')}
-            title="Drag me to the bookmarks bar"
+            title={tr('ui.settings.dragMeToTheBookmarks')}
           >
-            Send to Cognitrix
+            {tr('ui.settings.sendToCognitrix')}
           </a>
         </SettingRow>
         {importNote && (

@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { api, errorMessage } from '@/lib/api';
 import { utcToLocal } from '@/lib/time';
 import { Group, SectionHeader, StatusPill, SubHeading, buttonClass, primaryButtonClass, quietButtonClass } from '@/components/settings/ui';
+import { tr } from '@/lib/i18n';
 
 interface CheckResult {
   status: 'pass' | 'fail' | 'not_set_up';
@@ -42,7 +43,7 @@ export function HealthSettings() {
       const { data } = await api.get<HealthStatus>('/health/checks');
       setStatus(data);
     } catch (e) {
-      setError(errorMessage(e, 'Could not load the health checks'));
+      setError(errorMessage(e, tr('ui.settings.health.couldNotLoadTheHealth')));
     }
   }, []);
 
@@ -55,7 +56,7 @@ export function HealthSettings() {
       const { data } = await api.post<HealthStatus>('/health/run', { only: only || null }, { timeout: 240_000 });
       setStatus(data);
     } catch (e) {
-      setError(errorMessage(e, 'The checks could not run'));
+      setError(errorMessage(e, tr('ui.settings.health.theChecksCouldNotRun')));
     } finally {
       setBusy(null);
     }
@@ -66,7 +67,7 @@ export function HealthSettings() {
       const { data } = await api.put<HealthStatus>('/health/nightly', { nightly });
       setStatus(data);
     } catch (e) {
-      setError(errorMessage(e, 'Could not save that'));
+      setError(errorMessage(e, tr('ui.settings.health.couldNotSaveThat')));
     }
   };
 
@@ -80,29 +81,29 @@ export function HealthSettings() {
   return (
     <>
       <SectionHeader
-        title="Health"
-        description="A short real test of everything you have set up: models, the sandbox, email, chat apps, connections and voice. Nothing is changed or sent unless a button says so."
+        title={tr('ui.settings.health.health')}
+        description={tr('ui.settings.health.aShortRealTestOf')}
       />
       <Group className="flex flex-wrap items-center gap-3 p-3.5">
         <button type="button" className={primaryButtonClass} onClick={() => run()} disabled={busy !== null}>
-          {busy === 'all' ? 'Checking…' : 'Run all checks'}
+          {busy === 'all' ? tr('ui.settings.health.checking') : tr('ui.settings.health.runAllChecks')}
         </button>
         {status && (status.passed > 0 || status.failed > 0) && (
           <span className="text-[13px]">
             {status.failed > 0
-              ? <StatusPill tone="warn">{status.failed} failed</StatusPill>
-              : <StatusPill tone="ok">All passed</StatusPill>}
-            <span className="ml-2 text-fg-dim">{status.passed} passed{status.ran_at ? ` · last run ${utcToLocal(status.ran_at)}` : ''}</span>
+              ? <StatusPill tone="warn">{tr('ui.settings.health.failedFailed', { failed: status.failed })}</StatusPill>
+              : <StatusPill tone="ok">{tr('ui.settings.health.allPassed')}</StatusPill>}
+            <span className="ml-2 text-fg-dim">{status.passed}{' '}{tr('ui.settings.health.passed')}{status.ran_at ? tr('ui.settings.health.lastRunUtctolocal', { utcToLocal: utcToLocal(status.ran_at) }) : ''}</span>
           </span>
         )}
         <span className="flex-1" />
         <label className="flex items-center gap-2 text-[12.5px] text-fg-dim">
           <input type="checkbox" checked={!!status?.nightly} onChange={(e) => setNightly(e.target.checked)} className="accent-[var(--accent)]" />
-          Check every night and tell me if something breaks
+          {tr('ui.settings.health.checkEveryNightAndTell')}
         </label>
       </Group>
       {error && <p role="alert" className="mt-2 text-[12.5px] text-danger-ink">{error}</p>}
-      {!status && !error && <p className="mt-4 text-[13px] text-fg-dim">Loading…</p>}
+      {!status && !error && <p className="mt-4 text-[13px] text-fg-dim">{tr('ui.settings.health.loading')}</p>}
 
       {groups.map((group) => (
         <div key={group.name}>
@@ -116,11 +117,11 @@ export function HealthSettings() {
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-[13.5px] font-medium">{row.label}</span>
-                      {running ? <StatusPill tone="accent">Checking</StatusPill>
-                        : !r ? <StatusPill tone="off">Not run yet</StatusPill>
-                          : r.status === 'pass' ? <StatusPill tone="ok">Passed</StatusPill>
-                            : r.status === 'fail' ? <StatusPill tone="warn">Failed</StatusPill>
-                              : <StatusPill tone="off">Not set up</StatusPill>}
+                      {running ? <StatusPill tone="accent">{tr('ui.settings.health.checking_9787')}</StatusPill>
+                        : !r ? <StatusPill tone="off">{tr('ui.settings.health.notRunYet')}</StatusPill>
+                          : r.status === 'pass' ? <StatusPill tone="ok">{tr('ui.settings.health.passed_271d')}</StatusPill>
+                            : r.status === 'fail' ? <StatusPill tone="warn">{tr('ui.settings.health.failed')}</StatusPill>
+                              : <StatusPill tone="off">{tr('ui.settings.health.notSetUp')}</StatusPill>}
                     </div>
                     <p className="mt-0.5 break-words text-[12.5px] text-fg-dim">
                       {r && !running ? r.detail : row.what}
@@ -128,7 +129,7 @@ export function HealthSettings() {
                     {r && !running && r.status === 'fail' && r.fix && (
                       <p className="mt-1 text-[12.5px]">
                         {r.fix}{' '}
-                        {r.link && <Link to={r.link} className="text-accent underline-offset-2 hover:underline">Open the setting</Link>}
+                        {r.link && <Link to={r.link} className="text-accent underline-offset-2 hover:underline">{tr('ui.settings.health.openTheSetting')}</Link>}
                       </p>
                     )}
                   </div>
@@ -138,7 +139,7 @@ export function HealthSettings() {
                     onClick={() => run(row.id)}
                     disabled={busy !== null}
                   >
-                    {row.full ? 'Run' : r ? 'Check again' : 'Check'}
+                    {row.full ? tr('ui.settings.health.run') : r ? tr('ui.settings.health.checkAgain') : tr('ui.settings.health.check')}
                   </button>
                 </div>
               );

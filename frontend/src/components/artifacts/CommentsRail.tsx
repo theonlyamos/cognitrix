@@ -71,7 +71,7 @@ export function CommentsRail({
     try {
       const status = await onSubmit(text.trim(), { threadId: replyTo?.id, sendToAgent: send && canSend });
       setText('');
-      setNote(status === 'sent' ? tr('ui.artifacts.commentsRail.sentToAgentnameItsReply', { agentName }) : status === 'asked' ? `${agentName} will answer here in a moment.` : status);
+      setNote(status === 'sent' ? tr('ui.artifacts.commentsRail.sentToAgentnameItsReply', { agentName }) : status === 'asked' ? tr('ui.artifacts.commentsRail.agentnameWillAnswerHereIn', { agentName }) : status);
     } catch (e) {
       setNote(e instanceof Error ? e.message : tr('ui.artifacts.commentsRail.couldNotPostTheComment'));
     } finally {
@@ -146,8 +146,8 @@ export function CommentsRail({
           {canSend && (
             <label className="inline-flex cursor-pointer items-center gap-1.5 text-[12.5px]">
               <input type="checkbox" className="h-3.5 w-3.5 accent-accent-ink" checked={send} onChange={(e) => setSend(e.target.checked)} />
-              {askOnly ? 'Ask' : tr('ui.artifacts.commentsRail.sendTo')}{' '}<span className="font-medium">{agentName}</span>
-              {askOnly && <span className="text-fg-dim">(it answers here; it can't change the page for you)</span>}
+              {askOnly ? tr('ui.artifacts.commentsRail.ask') : tr('ui.artifacts.commentsRail.sendTo')}{' '}<span className="font-medium">{agentName}</span>
+              {askOnly && <span className="text-fg-dim">{tr('ui.artifacts.commentsRail.itAnswersHereItCan')}</span>}
             </label>
           )}
           <button type="submit" disabled={busy || !text.trim()}

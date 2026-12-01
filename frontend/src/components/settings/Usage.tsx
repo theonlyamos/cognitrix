@@ -571,7 +571,7 @@ export function UsageSettings() {
           )}
           {pricesOn && (total.side_calls ?? 0) > 0 && (
             <p className="mt-4 max-w-[62ch] text-[12px] leading-relaxed text-fg-dim">
-              Side work such as naming chats, tidying memory and routine check-ins ran on a small model {formatTokens(total.side_calls ?? 0)} times and saved about {formatCost(total.side_saved ?? 0)} at API prices.
+              {tr('ui.settings.usage.sideWorkSuchAsNaming', { tokens: formatTokens(total.side_calls ?? 0), cost: formatCost(total.side_saved ?? 0) })}
             </p>
           )}
           <p className="mt-4 max-w-[62ch] text-[12px] leading-relaxed text-fg-dim">

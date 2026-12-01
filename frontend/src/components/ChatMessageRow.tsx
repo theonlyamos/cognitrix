@@ -384,10 +384,10 @@ export const ChatMessageRow = memo(function ChatMessageRow({
               <button type="button" className={actionClass} onClick={onRegenerate}>{tr('ui.chatMessageRow.regenerate')}</button>
             )}
             {!isUser && onBranch && (
-              <button type="button" className={actionClass} title="Start a new chat from here. This chat stays as it is." onClick={() => onBranch(message)}>Branch</button>
+              <button type="button" className={actionClass} title={tr('ui.chatMessageRow.startANewChatFrom')} onClick={() => onBranch(message)}>{tr('ui.chatMessageRow.branch')}</button>
             )}
             {!isUser && onPlaybook && (
-              <button type="button" className={actionClass} title="Save the steps that worked in this chat, to run again with a /name or on a schedule." onClick={onPlaybook}>Save as playbook</button>
+              <button type="button" className={actionClass} title={tr('ui.chatMessageRow.saveTheStepsThatWorked')} onClick={onPlaybook}>{tr('ui.chatMessageRow.saveAsPlaybook')}</button>
             )}
           </>
           )}

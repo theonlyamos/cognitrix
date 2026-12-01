@@ -6,6 +6,7 @@ import { useResource } from '@/hooks/useResource';
 import { type TabProps } from '@/lib/agentDraft';
 import { Card, Pill, buttonClass, inputClass, primaryButtonClass } from '@/components/agent/ui';
 import { cn } from '@/lib/utils';
+import { tr } from '@/lib/i18n';
 
 interface Case { id: string; prompt: string; done_when: string }
 interface Result {
@@ -24,24 +25,24 @@ const textareaClass = 'min-h-[64px] w-full resize-y rounded border border-line b
 
 function ScoreCell({ result }: { result?: Result }) {
   const [open, setOpen] = useState(false);
-  if (!result) return <span className="text-fg-dim">Waiting</span>;
+  if (!result) return <span className="text-fg-dim">{tr('ui.agent.testsTab.waiting')}</span>;
   const graded = result.score >= 0;
   return (
     <div className="min-w-0">
       <div className="flex flex-wrap items-center gap-2">
         <Pill tone={!graded ? 'warn' : result.passed ? 'ok' : 'danger'}>
-          {!graded ? 'Not graded' : `${result.score} / 10`}
+          {!graded ? tr('ui.agent.testsTab.notGraded') : `${result.score} / 10`}
         </Pill>
-        <span className="text-[12px] text-fg-dim">{result.tokens.toLocaleString()} tokens, {Math.round(result.seconds)}s</span>
+        <span className="text-[12px] text-fg-dim">{result.tokens.toLocaleString()}{' '}{tr('ui.agent.testsTab.tokens')}{' '}{Math.round(result.seconds)}s</span>
       </div>
       {(result.error || result.note) && <p className="mt-1 text-[12.5px] leading-relaxed text-fg-dim">{result.error || result.note}</p>}
       <div className="mt-1 flex gap-3 text-[12.5px]">
         {result.answer && (
           <button type="button" className="text-accent-ink hover:underline" onClick={() => setOpen((v) => !v)}>
-            {open ? 'Hide answer' : 'Show answer'}
+            {open ? tr('ui.agent.testsTab.hideAnswer') : tr('ui.agent.testsTab.showAnswer')}
           </button>
         )}
-        <Link className="text-accent-ink hover:underline" to={`/home?chat=${result.session_id}`}>Open chat</Link>
+        <Link className="text-accent-ink hover:underline" to={`/home?chat=${result.session_id}`}>{tr('ui.agent.testsTab.openChat')}</Link>
       </div>
       {open && <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap rounded border border-line bg-bg p-2.5 text-[12.5px] leading-relaxed">{result.answer}</pre>}
     </div>
@@ -88,33 +89,33 @@ export default function TestsTab({ agent, draft }: TabProps) {
   };
 
   const add = async () => {
-    if (await act('add', () => api.post(`/agents/${agent.id}/bench/cases`, { prompt, done_when: doneWhen }), 'Could not add the request.')) {
+    if (await act('add', () => api.post(`/agents/${agent.id}/bench/cases`, { prompt, done_when: doneWhen }), tr('ui.agent.testsTab.couldNotAddTheRequest'))) {
       setPrompt('');
       setDoneWhen('');
     }
   };
 
-  if (loading && !data) return <p className="text-[13.5px] text-fg-dim">Loading</p>;
-  if (error || !data) return <p role="alert" className="text-[13.5px] text-danger-ink">{error || 'Could not load the test bench.'}</p>;
+  if (loading && !data) return <p className="text-[13.5px] text-fg-dim">{tr('ui.agent.testsTab.loading')}</p>;
+  if (error || !data) return <p role="alert" className="text-[13.5px] text-danger-ink">{error || tr('ui.agent.testsTab.couldNotLoadTheTest')}</p>;
 
   const byCase = (run: Run, id: string, setup: string) => run.results.find((r) => r.case_id === id && r.setup === setup);
   const compare = !!latest && (Object.keys(latest.proposed).length > 0);
 
   return (
     <div className="flex flex-col gap-4">
-      <Card title="Test requests" description="Things you would really ask this agent, and what a good answer must have.">
+      <Card title={tr('ui.agent.testsTab.testRequests')} description={tr('ui.agent.testsTab.thingsYouWouldReallyAsk')}>
         {data.cases.length === 0 ? (
-          <p className="text-[13.5px] text-fg-dim">No requests yet. Add two or three to start.</p>
+          <p className="text-[13.5px] text-fg-dim">{tr('ui.agent.testsTab.noRequestsYetAddTwo')}</p>
         ) : (
           <ul className="flex flex-col gap-2">
             {data.cases.map((c) => (
               <li key={c.id} className="flex items-start gap-3 rounded border border-line bg-bg px-3 py-2.5">
                 <div className="min-w-0 flex-1">
                   <div className="whitespace-pre-wrap text-[13.5px] leading-relaxed">{c.prompt}</div>
-                  {c.done_when && <div className="mt-1 whitespace-pre-wrap text-[12.5px] leading-relaxed text-fg-dim">Done when: {c.done_when}</div>}
+                  {c.done_when && <div className="mt-1 whitespace-pre-wrap text-[12.5px] leading-relaxed text-fg-dim">{tr('ui.agent.testsTab.doneWhenDoneWhen', { done_when: c.done_when })}</div>}
                 </div>
-                <button type="button" disabled={!!busy || running} aria-label="Remove this request" title="Remove this request"
-                  onClick={() => void act('remove', () => api.delete(`/agents/${agent.id}/bench/cases/${c.id}`), 'Could not remove the request.')}
+                <button type="button" disabled={!!busy || running} aria-label={tr('ui.agent.testsTab.removeThisRequest')} title={tr('ui.agent.testsTab.removeThisRequest')}
+                  onClick={() => void act('remove', () => api.delete(`/agents/${agent.id}/bench/cases/${c.id}`), tr('ui.agent.testsTab.couldNotRemoveTheRequest'))}
                   className="shrink-0 rounded p-1 text-fg-dim hover:text-fg disabled:opacity-50">
                   <X size={14} />
                 </button>
@@ -125,32 +126,31 @@ export default function TestsTab({ agent, draft }: TabProps) {
         {data.cases.length < data.max_cases && (
           <div className="mt-4 flex flex-col gap-2">
             <textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} className={textareaClass}
-              aria-label="Request" placeholder="A request, for example: Summarise this week's sales email for me" />
+              aria-label={tr('ui.agent.testsTab.request')} placeholder={tr('ui.agent.testsTab.aRequestForExampleSummarise')} />
             <input value={doneWhen} onChange={(e) => setDoneWhen(e.target.value)} className={cn(inputClass, 'w-full')}
-              aria-label="Done when" placeholder="Done when (optional), for example: Under 150 words, names the top three products" />
+              aria-label={tr('ui.agent.testsTab.doneWhen')} placeholder={tr('ui.agent.testsTab.doneWhenOptionalForExample')} />
             <div>
-              <button type="button" disabled={!prompt.trim() || !!busy} onClick={() => void add()} className={buttonClass}>Add request</button>
+              <button type="button" disabled={!prompt.trim() || !!busy} onClick={() => void add()} className={buttonClass}>{tr('ui.agent.testsTab.addRequest')}</button>
             </div>
           </div>
         )}
       </Card>
 
-      <Card title="Run the tests" description="Each request goes to the agent in a new chat, and a grader scores the answer out of 10.">
+      <Card title={tr('ui.agent.testsTab.runTheTests')} description={tr('ui.agent.testsTab.eachRequestGoesToThe')}>
         <p className="text-[13px] leading-relaxed text-fg-dim">
-          {hasChanges
-            ? `You have unsaved changes to this agent's ${changed}. A run tries each request on the saved setup and on your changes, so you can compare before you save.`
-            : 'To compare a change, edit the model or instructions on this page without saving, then run the tests here.'}
-          {' '}The agent really does the work: it uses its tools, and anything that needs your OK still asks. Test chats are kept out of your chat list.
+          {tr('ui.agent.testsTab.valueTheAgentReallyDoes', { value: hasChanges
+            ? tr('ui.agent.testsTab.youHaveUnsavedChangesTo', { changed })
+            : tr('ui.agent.testsTab.toCompareAChangeEdit') })}
         </p>
         <div className="mt-3 flex flex-wrap items-center gap-2">
           <button type="button" disabled={!!busy || running || data.cases.length === 0} className={primaryButtonClass}
-            onClick={() => void act('run', () => api.post(`/agents/${agent.id}/bench/run`, { proposed: hasChanges ? changes : null }), 'Could not start the tests.')}>
-            {running ? 'Running' : hasChanges ? 'Run on saved setup and my changes' : 'Run tests'}
+            onClick={() => void act('run', () => api.post(`/agents/${agent.id}/bench/run`, { proposed: hasChanges ? changes : null }), tr('ui.agent.testsTab.couldNotStartTheTests'))}>
+            {running ? tr('ui.agent.testsTab.running') : hasChanges ? tr('ui.agent.testsTab.runOnSavedSetupAnd') : tr('ui.agent.testsTab.runTests')}
           </button>
           {running && latest && (
             <button type="button" className={buttonClass}
-              onClick={() => void act('stop', () => api.post(`/agents/${agent.id}/bench/runs/${latest.id}/stop`), 'Could not stop the run.')}>
-              Stop after this request
+              onClick={() => void act('stop', () => api.post(`/agents/${agent.id}/bench/runs/${latest.id}/stop`), tr('ui.agent.testsTab.couldNotStopTheRun'))}>
+              {tr('ui.agent.testsTab.stopAfterThisRequest')}
             </button>
           )}
           {note && <p role="alert" className="text-[13px] text-danger-ink">{note}</p>}
@@ -158,8 +158,8 @@ export default function TestsTab({ agent, draft }: TabProps) {
       </Card>
 
       {latest && (
-        <Card title="Latest results" aside={<Pill tone={latest.status === 'done' ? 'ok' : latest.status === 'running' ? 'accent' : 'warn'}>
-          {latest.status === 'done' ? 'Finished' : latest.status === 'running' ? 'Running' : latest.status === 'stopped' ? 'Stopped' : 'Failed'}
+        <Card title={tr('ui.agent.testsTab.latestResults')} aside={<Pill tone={latest.status === 'done' ? 'ok' : latest.status === 'running' ? 'accent' : 'warn'}>
+          {latest.status === 'done' ? tr('ui.agent.testsTab.finished') : latest.status === 'running' ? tr('ui.agent.testsTab.running') : latest.status === 'stopped' ? tr('ui.agent.testsTab.stopped') : tr('ui.agent.testsTab.failed')}
         </Pill>}>
           {latest.error && <p className="mb-3 text-[13px] text-danger-ink">{latest.error}</p>}
           <div className={cn('grid gap-3', compare ? 'md:grid-cols-2' : '')}>
@@ -168,10 +168,10 @@ export default function TestsTab({ agent, draft }: TabProps) {
               if (!totals) return null;
               return (
                 <div key={setup} className="rounded border border-line bg-bg px-3 py-2.5">
-                  <div className="font-mono text-[10.5px] uppercase tracking-[0.12em] text-fg-dim">{setup === 'current' ? 'Saved setup' : 'Your changes'}</div>
-                  <div className="mt-1 text-[15px] font-semibold">{totals.passed} of {totals.requests} passed</div>
+                  <div className="font-mono text-[10.5px] uppercase tracking-[0.12em] text-fg-dim">{setup === 'current' ? tr('ui.agent.testsTab.savedSetup') : tr('ui.agent.testsTab.yourChanges')}</div>
+                  <div className="mt-1 text-[15px] font-semibold">{tr('ui.agent.testsTab.passedOfRequestsPassed', { passed: totals.passed, requests: totals.requests })}</div>
                   <div className="mt-0.5 text-[12.5px] text-fg-dim">
-                    {totals.model}. Average {totals.mean_score ?? 'no'} score, {totals.tokens.toLocaleString()} tokens, {Math.round(totals.seconds)}s.
+                    {totals.model}{tr('ui.agent.testsTab.average')}{' '}{totals.mean_score ?? tr('ui.agent.testsTab.no')}{' '}{tr('ui.agent.testsTab.score')}{' '}{totals.tokens.toLocaleString()}{' '}{tr('ui.agent.testsTab.tokens')}{' '}{Math.round(totals.seconds)}{tr('ui.agent.testsTab.s')}
                   </div>
                 </div>
               );
@@ -188,7 +188,7 @@ export default function TestsTab({ agent, draft }: TabProps) {
               </li>
             ))}
           </ul>
-          <p className="mt-3 text-[12px] text-fg-dim">A request passes at {data.pass_score} out of 10 or more.</p>
+          <p className="mt-3 text-[12px] text-fg-dim">{tr('ui.agent.testsTab.aRequestPassesAtPass', { pass_score: data.pass_score })}</p>
         </Card>
       )}
     </div>

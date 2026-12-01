@@ -313,7 +313,7 @@ export function AutomationPanel({
       setWatchMatch('');
       setWatchMinutes('');
       await load();
-    }, 'Could not start watching that');
+    }, tr('ui.automationPanel.couldNotStartWatchingThat'));
 
   const rotate = (id: string) =>
     act(`rotate:${id}`, async () => {
@@ -448,7 +448,7 @@ export function AutomationPanel({
                   <span className="min-w-0 break-all font-mono text-[11px] text-fg-dim">
                     {row.kind === 'calendar'
                       ? `${row.lead_minutes ?? 10} min before${row.match ? ` · "${row.match}"` : ''}`
-                      : `${row.target || ''}${row.match ? ` · ${row.match}` : ''} · every ${row.every_minutes ?? ''} min`}
+                      : tr('ui.automationPanel.targetValueEveryEveryMinutes', { target: row.target || '', value: row.match ? ` · ${row.match}` : '', every_minutes: row.every_minutes ?? '' })}
                   </span>
                 ) : (
                   <span className="font-mono text-[11px] text-fg-dim">…{row.token_hint}</span>
@@ -526,58 +526,58 @@ export function AutomationPanel({
 
         <form
           className="flex flex-wrap gap-2"
-          aria-label="Start when something changes"
+          aria-label={tr('ui.automationPanel.startWhenSomethingChanges')}
           onSubmit={(e) => {
             e.preventDefault();
             void addWatch();
           }}
         >
-          <label htmlFor="trigger-watch-kind" className="sr-only">What to watch</label>
+          <label htmlFor="trigger-watch-kind" className="sr-only">{tr('ui.automationPanel.whatToWatch')}</label>
           <select
             id="trigger-watch-kind"
             value={watchKind}
             onChange={(e) => setWatchKind(e.target.value)}
             className="h-9 rounded-[9px] border border-line bg-bg px-2 text-[13px] outline-none focus:border-accent"
           >
-            <option value="page">A web page changes</option>
-            <option value="feed">A feed or YouTube channel has something new</option>
-            <option value="folder">Files arrive in a folder</option>
-            <option value="calendar">A calendar event is about to start</option>
+            <option value="page">{tr('ui.automationPanel.aWebPageChanges')}</option>
+            <option value="feed">{tr('ui.automationPanel.aFeedOrYoutubeChannel')}</option>
+            <option value="folder">{tr('ui.automationPanel.filesArriveInAFolder')}</option>
+            <option value="calendar">{tr('ui.automationPanel.aCalendarEventIsAbout')}</option>
           </select>
           {watchKind !== 'calendar' && (
             <>
-              <label htmlFor="trigger-watch-target" className="sr-only">Address or folder</label>
+              <label htmlFor="trigger-watch-target" className="sr-only">{tr('ui.automationPanel.addressOrFolder')}</label>
               <input
                 id="trigger-watch-target"
                 value={watchTarget}
                 onChange={(e) => setWatchTarget(e.target.value)}
-                placeholder={watchKind === 'folder' ? 'Folder, e.g. C:\\Users\\me\\Downloads' : watchKind === 'feed' ? 'Feed or channel address' : 'Page address'}
+                placeholder={watchKind === 'folder' ? tr('ui.automationPanel.folderEGCUsers') : watchKind === 'feed' ? tr('ui.automationPanel.feedOrChannelAddress') : tr('ui.automationPanel.pageAddress')}
                 maxLength={2000}
                 required
                 className="h-9 min-w-[180px] flex-1 rounded-[9px] border border-line bg-bg px-3 text-[13px] outline-none focus:border-accent"
               />
             </>
           )}
-          <label htmlFor="trigger-watch-match" className="sr-only">Only this part</label>
+          <label htmlFor="trigger-watch-match" className="sr-only">{tr('ui.automationPanel.onlyThisPart')}</label>
           <input
             id="trigger-watch-match"
             value={watchMatch}
             onChange={(e) => setWatchMatch(e.target.value)}
-            placeholder={watchKind === 'page' ? 'Only this part (.price, or some words)' : watchKind === 'folder' ? 'Only these files (*.pdf)' : 'Only when the title has these words'}
+            placeholder={watchKind === 'page' ? tr('ui.automationPanel.onlyThisPartPriceOr') : watchKind === 'folder' ? tr('ui.automationPanel.onlyTheseFilesPdf') : tr('ui.automationPanel.onlyWhenTheTitleHas')}
             maxLength={200}
             className="h-9 min-w-[140px] flex-1 rounded-[9px] border border-line bg-bg px-3 text-[13px] outline-none focus:border-accent"
           />
-          <label htmlFor="trigger-watch-minutes" className="sr-only">Minutes</label>
+          <label htmlFor="trigger-watch-minutes" className="sr-only">{tr('ui.automationPanel.minutes')}</label>
           <input
             id="trigger-watch-minutes"
             inputMode="numeric"
             value={watchMinutes}
             onChange={(e) => setWatchMinutes(e.target.value.replace(/[^\d]/g, ''))}
-            placeholder={watchKind === 'calendar' ? 'Minutes before (10)' : watchKind === 'folder' ? 'Every … min (1)' : watchKind === 'feed' ? 'Every … min (15)' : 'Every … min (30)'}
+            placeholder={watchKind === 'calendar' ? tr('ui.automationPanel.minutesBefore10') : watchKind === 'folder' ? tr('ui.automationPanel.everyMin1') : watchKind === 'feed' ? tr('ui.automationPanel.everyMin15') : tr('ui.automationPanel.everyMin30')}
             className="h-9 w-[150px] rounded-[9px] border border-line bg-bg px-3 text-[13px] outline-none focus:border-accent"
           />
           <Button size="sm" type="submit" variant="outline" disabled={busy === 'add-watch'}>
-            {busy === 'add-watch' ? tr('ui.automationPanel.adding') : 'Start watching'}
+            {busy === 'add-watch' ? tr('ui.automationPanel.adding') : tr('ui.automationPanel.startWatching')}
           </Button>
         </form>
 

@@ -19,10 +19,9 @@ async def system_info(_ctx: AuthContext = Depends(get_auth_context)) -> dict[str
     """What the local engine is running on. Signed-in sessions only: it names
     folders on this machine."""
     from cognitrix import celery_worker
-    from cognitrix.common import coding_agents
-    from cognitrix.providers import harness
-    from cognitrix.common import addresses
+    from cognitrix.common import addresses, coding_agents
     from cognitrix.config import settings
+    from cognitrix.providers import harness
 
     return {
         'version': settings.version,

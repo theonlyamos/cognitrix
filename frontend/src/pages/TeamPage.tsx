@@ -124,8 +124,8 @@ export default function TeamPage() {
       <label className="flex items-start gap-2.5 text-[13px]">
         <input type="checkbox" className="mt-0.5" checked={shareLessons} onChange={(e) => setShareLessons(e.target.checked)} />
         <span>
-          Share lessons in this team
-          <span className="mt-0.5 block text-[12px] text-fg-dim">What one agent learns from its own work, the others in the team read too.</span>
+          {tr('ui.teamPage.shareLessonsInThisTeam')}
+          <span className="mt-0.5 block text-[12px] text-fg-dim">{tr('ui.teamPage.whatOneAgentLearnsFrom')}</span>
         </span>
       </label>
     </PageForm>

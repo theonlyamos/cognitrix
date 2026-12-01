@@ -416,7 +416,7 @@ export function partLabel(id: TabId): string {
   const words: Record<TabId, string> = {
     overview: tr('ui.agentTabs.overview'), general: tr('ui.agentTabs.setup'), tools: tr('ui.agentTabs.toolsAndApprovals'),
     folders: tr('ui.agentTabs.workingFolders'), connections: tr('ui.agentTabs.connections'), tasks: tr('ui.agentTabs.tasks'),
-    checkins: tr('ui.agentTabs.checkIns'), teams: tr('ui.agentTabs.teams'), sharing: tr('ui.agentTabs.sharing'), tests: 'Test bench',
+    checkins: tr('ui.agentTabs.checkIns'), teams: tr('ui.agentTabs.teams'), sharing: tr('ui.agentTabs.sharing'), tests: tr('ui.agentTabs.testBench'),
   };
   return words[id];
 }

@@ -1,60 +1,60 @@
 from ...api.routes.account import account_api
 from ...api.routes.admin import admin_api
+from ...api.routes.agent_bench import agent_bench_api
+from ...api.routes.agent_email import email_api
 from ...api.routes.agents import agents_api, agents_invoke_api
 from ...api.routes.api_keys import api_keys_api
-from ...api.routes.mcp import mcp_api
-from ...api.routes.connected_apps import apps_api
-from ...api.routes.credentials import credentials_api
-from ...api.routes.knowledge import knowledge_api
-from ...api.routes.memories import memories_api
-from ...api.routes.themes import themes_api
-from ...api.routes.swarms import swarms_api
-from ...api.routes.board import board_api
-from ...api.routes.artifacts import artifacts_api
-from ...api.routes.artifact_pages import artifact_frame_api, artifact_pages_api
-from ...api.routes.produced_files import produced_file_content_api, produced_files_api
+from ...api.routes.app_settings import app_settings_api
 from ...api.routes.app_views import app_view_frame_api, app_views_api
-from ...api.routes.agent_bench import agent_bench_api
+from ...api.routes.artifact_pages import artifact_frame_api, artifact_pages_api
+from ...api.routes.artifacts import artifacts_api
 from ...api.routes.assistant import assistant_api
-from ...api.routes.proactive import proactive_api
-from ...api.routes.automations import automations_api, hooks_api
-from ...api.routes.github_watches import github_hooks_api, github_watches_api
 from ...api.routes.audio import audio_api
+from ...api.routes.audit import audit_api
 from ...api.routes.auth import auth_api
-from ...api.routes.sign_ins import sign_ins_api
-from ...api.routes.passkeys import passkeys_api
-from ...api.routes.agent_email import email_api
+from ...api.routes.automations import automations_api, hooks_api
+from ...api.routes.base import api_router
+from ...api.routes.board import board_api
 from ...api.routes.channels import channel_hooks_api, channels_api
-from ...api.routes.meetings import meetings_api
-from ...api.routes.payments import payments_api
+from ...api.routes.chat_sharing import chat_sharing_api
 from ...api.routes.computer import computer_api
+from ...api.routes.computer_devices import devices_api, link_api
 from ...api.routes.computer_overlay import overlay_api
 from ...api.routes.computer_sandbox import sandbox_api
-from ...api.routes.computer_devices import devices_api, link_api
-from ...api.routes.projects import projects_api
+from ...api.routes.connected_apps import apps_api
+from ...api.routes.credentials import credentials_api
+from ...api.routes.folders import folders_api
+from ...api.routes.github_watches import github_hooks_api, github_watches_api
+from ...api.routes.hosted_apps import app_access_api, hosted_apps_api
+from ...api.routes.knowledge import knowledge_api
+from ...api.routes.mcp import mcp_api
+from ...api.routes.meetings import meetings_api
+from ...api.routes.memories import memories_api
 from ...api.routes.oauth import oauth_api
 from ...api.routes.onboarding import onboarding_api
-from ...api.routes.whats_new import whats_new_api
-from ...api.routes.folders import folders_api
-from ...api.routes.hosted_apps import app_access_api, hosted_apps_api
-from ...api.routes.base import api_router
-from ...api.routes.app_settings import app_settings_api
-from ...api.routes.server_setup import server_setup_api
+from ...api.routes.passkeys import passkeys_api
+from ...api.routes.payments import payments_api
+from ...api.routes.proactive import proactive_api
+from ...api.routes.produced_files import produced_file_content_api, produced_files_api
+from ...api.routes.projects import projects_api
 from ...api.routes.providers import providers_api
 from ...api.routes.public import public_api
 from ...api.routes.public_agents import public_agent_api, public_links_api
-from ...api.routes.chat_sharing import chat_sharing_api
+from ...api.routes.push import push_api
+from ...api.routes.server_setup import server_setup_api
 from ...api.routes.sessions import sessions_api
+from ...api.routes.sign_ins import sign_ins_api
 from ...api.routes.skills import skills_api
+from ...api.routes.swarms import swarms_api
 from ...api.routes.system import system_api
 from ...api.routes.tailscale import tailscale_api
 from ...api.routes.tasks import tasks_api, tasks_run_api
 from ...api.routes.team_chat import team_chat_api
 from ...api.routes.teams import teams_api, teams_run_api
+from ...api.routes.themes import themes_api
 from ...api.routes.tools import tools_api
-from ...api.routes.push import push_api
 from ...api.routes.usage import usage_api
-from ...api.routes.audit import audit_api
+from ...api.routes.whats_new import whats_new_api
 
 api_router.include_router(public_api)
 api_router.include_router(public_agent_api)
