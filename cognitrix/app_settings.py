@@ -355,6 +355,10 @@ def _registry() -> list[Setting]:
     add(Setting('COGNITRIX_PUBLIC_AGENT_LINKS', 'advanced', g, 'Public links to agents', kind=ON_OFF, default='1'))
     add(Setting('COGNITRIX_ARTIFACT_PUBLIC_LINKS', 'advanced', g, 'Public links to artifacts', kind=ON_OFF,
                 default='1'))
+    add(Setting('COGNITRIX_PAGE_VIEWER_QUESTIONS', 'advanced', g, 'Viewers can ask the agent about an artifact',
+                'People who can only view a page may ask its agent a question in a comment. It answers from the '
+                "page alone and can't change anything for them. The page's owner pays for the answer.",
+                kind=ON_OFF, default='1'))
     add(Setting('COGNITRIX_APPS', 'advanced', g, 'Apps agents build', kind=ON_OFF, default='1'))
     add(Setting('COGNITRIX_APPS_LOCAL', 'advanced', g, 'Run apps on this machine when the computer is off',
                 'Servers people share usually turn this off.', kind=ON_OFF, default='1'))

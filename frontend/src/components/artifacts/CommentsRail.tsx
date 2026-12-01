@@ -31,6 +31,8 @@ interface CommentsRailProps {
   page: PageDetail;
   threads: CommentThread[];
   canSend: boolean;
+  /** A viewer: the agent answers in the thread and can't change the page for them. */
+  askOnly?: boolean;
   activeThread: string | null;
   onActive: (id: string | null) => void;
   /** The spot picked on the page for a new comment, if any. */
@@ -46,7 +48,7 @@ interface CommentsRailProps {
 
 /** Comment threads beside an artifact, and the box to add one. */
 export function CommentsRail({
-  page, threads, canSend, activeThread, onActive, draftAnchor, picking, onPick, onClearAnchor, onSubmit, onResolve, onShowVersion, onClose,
+  page, threads, canSend, askOnly = false, activeThread, onActive, draftAnchor, picking, onPick, onClearAnchor, onSubmit, onResolve, onShowVersion, onClose,
 }: CommentsRailProps) {
   const [text, setText] = useState('');
   const [send, setSend] = useState(false);
@@ -69,7 +71,7 @@ export function CommentsRail({
     try {
       const status = await onSubmit(text.trim(), { threadId: replyTo?.id, sendToAgent: send && canSend });
       setText('');
-      setNote(status === 'sent' ? tr('ui.artifacts.commentsRail.sentToAgentnameItsReply', { agentName }) : status);
+      setNote(status === 'sent' ? tr('ui.artifacts.commentsRail.sentToAgentnameItsReply', { agentName }) : status === 'asked' ? `${agentName} will answer here in a moment.` : status);
     } catch (e) {
       setNote(e instanceof Error ? e.message : tr('ui.artifacts.commentsRail.couldNotPostTheComment'));
     } finally {
@@ -144,7 +146,8 @@ export function CommentsRail({
           {canSend && (
             <label className="inline-flex cursor-pointer items-center gap-1.5 text-[12.5px]">
               <input type="checkbox" className="h-3.5 w-3.5 accent-accent-ink" checked={send} onChange={(e) => setSend(e.target.checked)} />
-              {tr('ui.artifacts.commentsRail.sendTo')}{' '}<span className="font-medium">{agentName}</span>
+              {askOnly ? 'Ask' : tr('ui.artifacts.commentsRail.sendTo')}{' '}<span className="font-medium">{agentName}</span>
+              {askOnly && <span className="text-fg-dim">(it answers here; it can't change the page for you)</span>}
             </label>
           )}
           <button type="submit" disabled={busy || !text.trim()}

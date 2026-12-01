@@ -4,7 +4,11 @@ import { useTheme } from '@/context/ThemeContext';
 import { bridgeCall, frameSrc, previewMayCall, type CommentAnchor, type PagePower } from '@/lib/artifactPages';
 import { tr } from '@/lib/i18n';
 
-export interface FramePin { id: string; n: number; x: number; y: number; title: string; active: boolean }
+export interface FramePin {
+  id: string; n: number; x: number; y: number; title: string; active: boolean;
+  /** The words it was pinned to, and whether it was left on another version (it then follows those words). */
+  text?: string; moved?: boolean;
+}
 
 interface ArtifactFrameProps {
   /** "/api/v1/artifact-frame/..." from the API. */

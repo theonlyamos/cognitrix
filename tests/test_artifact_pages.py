@@ -297,19 +297,27 @@ async def test_comments_threads_resolve_and_alerts(db, monkeypatch):
         sent.append(comment.body)
         return 'sent'
 
+    asked = []
+
+    async def fake_answer(page, comment):
+        asked.append(comment.body)
+        return 'asked'
+
     monkeypatch.setattr(comments, 'send_to_agent', fake_send)
+    monkeypatch.setattr(comments, 'answer_viewer', fake_answer)
     amos = await _user('Amos', 'amos@example.com')
     kofi = await _user('Kofi', 'kofi@example.com')
     _as(amos, session_id='s1', agent_id='a1')
     pid = _page_id(await _tool('publish_artifact', title='T', content='one'))
     await routes.set_sharing(pid, routes.SharingUpdate(everyone='view'), _ctx(amos))
 
-    # A viewer comments; asking for the agent does nothing for them.
+    # A viewer comments; asking for the agent gets an answer in the thread (no tools, no
+    # change to the page), never a wake of the owner's agent in its chat.
     out = await routes.add_comment(pid, routes.CommentBody(
         body='Looks high', anchor={'x': 0.5, 'y': 2, 'text': '780 MB', 'junk': 1}, send_to_agent=True), _ctx(kofi))
     thread = out['threads'][0]
     assert thread['anchor'] == {'x': 0.5, 'y': 1.0, 'text': '780 MB'} and not thread['sent_to_agent']
-    assert sent == [] and 'Only people who can edit' in out['agent']
+    assert sent == [] and asked == ['Looks high'] and out['agent'] == 'asked'
     alerts = await AgentNotification.find({'user_id': str(amos.id)})
     assert len(alerts) == 1 and 'Kofi commented on T' in alerts[0].title and f'/artifacts/{pid}' in alerts[0].link
 
@@ -340,12 +348,14 @@ async def test_sending_to_the_agent_is_rate_limited(db, monkeypatch):
     page = await store.get_page(pid)
     delivered = []
 
-    async def fake_deliver(page, text):
-        delivered.append(text)
+    async def fake_deliver(page):
+        # What the agent gets: every comment that was waiting, as one message.
+        delivered.extend(comments._waiting.pop(str(page.id), []))
 
     monkeypatch.setattr(comments, '_deliver', fake_deliver)
     monkeypatch.setattr(comments, 'MAX_SENT_PER_HOUR', 2)
     comments._sent.clear()
+    comments._waiting.clear()
     row = await comments.add(page, author_id=str(amos.id), author_name='Amos', body='please fix')
     assert await comments.send_to_agent(page, row) == 'sent'
     assert await comments.send_to_agent(page, row) == 'sent'

@@ -65,6 +65,8 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
   const [source, setSource] = useState<{ version: number; text: string } | null>(null);
   const [threads, setThreads] = useState<CommentThread[]>([]);
   const [canSend, setCanSend] = useState(false);
+  // Someone who can only view: the agent answers their questions but changes nothing.
+  const [canAsk, setCanAsk] = useState(false);
   const [commentsOpen, setCommentsOpen] = useState(!!initialThread);
   const [activeThread, setActiveThread] = useState<string | null>(initialThread ?? null);
   const [picking, setPicking] = useState(false);
@@ -87,9 +89,10 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
 
   const loadComments = useCallback(async () => {
     try {
-      const { data } = await api.get<{ threads: CommentThread[]; can_send: boolean }>(`/artifact-pages/${pageId}/comments`);
+      const { data } = await api.get<{ threads: CommentThread[]; can_send: boolean; can_ask?: boolean }>(`/artifact-pages/${pageId}/comments`);
       setThreads(data.threads);
       setCanSend(data.can_send);
+      setCanAsk(Boolean(data.can_ask));
     } catch {
       // The page itself reports access problems.
     }
@@ -184,7 +187,7 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
     const list: FramePin[] = [];
     threads.forEach((thread, index) => {
       if (thread.resolved || thread.anchor.x === undefined || thread.anchor.y === undefined) return;
-      list.push({ id: thread.id, n: index + 1, x: thread.anchor.x, y: thread.anchor.y, title: thread.body.slice(0, 80), active: thread.id === activeThread });
+      list.push({ id: thread.id, n: index + 1, x: thread.anchor.x, y: thread.anchor.y, title: thread.body.slice(0, 80), active: thread.id === activeThread, text: thread.anchor.text, moved: Boolean(thread.version && shownVersion && thread.version !== shownVersion) });
     });
     if (draftAnchor?.x !== undefined && draftAnchor.y !== undefined) {
       list.push({ id: 'draft', n: threads.length + 1, x: draftAnchor.x, y: draftAnchor.y, title: tr('ui.artifacts.artifactViewer.newComment'), active: true });
@@ -457,7 +460,7 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
             // While placing a pin the sheet steps aside so the whole page can be clicked.
             picking && (wide ? 'max-md:hidden' : 'hidden'),
             wide ? 'md:static md:z-auto md:h-auto md:w-[340px] md:flex-none md:rounded-none md:border-l md:border-t-0 md:shadow-none' : 'md:h-[52%]')}>
-            <CommentsRail page={page} threads={threads} canSend={canSend} activeThread={activeThread} onActive={setActiveThread}
+            <CommentsRail page={page} threads={threads} canSend={canSend || canAsk} askOnly={canAsk && !canSend} activeThread={activeThread} onActive={setActiveThread}
               draftAnchor={draftAnchor} picking={picking}
               onPick={(on) => { setPicking(on); if (on) setView('preview'); }}
               onClearAnchor={() => setDraftAnchor(null)} onSubmit={submitComment}

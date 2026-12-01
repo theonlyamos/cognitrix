@@ -437,7 +437,10 @@ class CommentBody(BaseModel):
 async def list_comments(page_id: str, ctx: AuthContext = Depends(jwt_only)):
     page, role = await _page(page_id, ctx)
     rows = await page_comments.thread_rows(str(page.id))
-    return {'threads': page_comments.threads(rows), 'can_send': store.can_edit(role) and bool(page.agent_id)}
+    can_send = store.can_edit(role) and bool(page.agent_id)
+    return {'threads': page_comments.threads(rows), 'can_send': can_send,
+            # People who can only view may ask the agent a question; it answers in the thread.
+            'can_ask': bool(page.agent_id) and not can_send and page_comments.viewer_questions_on()}
 
 
 @artifact_pages_api.post('/{page_id}/comments')
@@ -462,6 +465,9 @@ async def add_comment(page_id: str, body: CommentBody, ctx: AuthContext = Depend
             from cognitrix.artifact_pages.models import ArtifactComment
 
             await ArtifactComment.update_one({'id': str(row.id)}, {'sent_to_agent': False})
+    elif wants_agent and page.agent_id and page_comments.viewer_questions_on():
+        # A viewer's question: answered in the thread from the page alone, with no tools.
+        status = await page_comments.answer_viewer(page, row)
     elif wants_agent and body.send_to_agent:
         status = 'Only people who can edit this artifact can send comments to its agent.'
     await page_comments.notify(page, row, people=people)
