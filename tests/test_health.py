@@ -64,6 +64,7 @@ async def test_model_check_explains_the_failure(monkeypatch):
     async def generate(llm, prompt, stream=False, tools=None, **kw):
         return LLMResponse(error='Error code: 429 - insufficient_quota')
 
+    monkeypatch.setenv('OPENAI_API_KEY', 'sk-test')
     monkeypatch.setattr(LLMManager, 'generate_response', staticmethod(generate))
     result = await health._model('openai')
     assert result.status == health.FAIL and 'out of credit' in result.fix

@@ -801,9 +801,16 @@ async def _with_backup(llm: 'LLM', once: Any, prompt: list[dict[str, Any]], stre
         reason = backup.failure_reason(getattr(first, 'error', None))
         spare = spare_for(reason) if reason else None
         if spare is None:
-            yield first
-            async for item in iterator:
-                yield item
+            # Closing this stream early must close the provider's stream too,
+            # here and now: task accounting settles the call when it closes.
+            try:
+                yield first
+                async for item in iterator:
+                    yield item
+            finally:
+                closer = getattr(iterator, 'aclose', None)
+                if closer is not None:
+                    await closer()
             return
         # The provider failed before saying anything: nothing was shown yet.
         closer = getattr(iterator, 'aclose', None)
