@@ -35,6 +35,7 @@ It runs as a **desktop app** (Windows, macOS, Linux), a **self-hosted web app**,
 - **Teach a task.** Show a task once on the sandbox desktop and Cognitrix turns the recording into a reusable skill.
 - **Reach it over Tailscale.** A private https address only your own devices can open, and a public one that only lets webhooks through, both from Settings. On the tailnet you can also sign in with your Tailscale login, share an App with people who have no account, and pair a PC without a code. Agents' computers on Fly can join your tailnet, and agents can run commands on the machines you allow, with your approval each time. See [docs/tailscale.md](docs/tailscale.md).
 - **Pair your own PC.** Let agents on a Cognitrix web server work in chosen folders, run commands and use apps on your computer with `cognitrix connect`. See [docs/pair-your-pc.md](docs/pair-your-pc.md).
+- **Browser extension.** Link your own Chrome or Edge, ask an agent about the page you are on, and send pages to a chat, project, task or knowledge. See [docs/browser-extension.md](docs/browser-extension.md).
 - **Working folders and a shell tool**, with per-folder read-only or read-write access.
 
 ### Tasks, automations and teams
@@ -379,6 +380,7 @@ More docs:
 
 - [Pair your PC with a web server](docs/pair-your-pc.md)
 - [Sign in with a code](docs/sign-in-with-a-code.md)
+- [The browser extension](docs/browser-extension.md)
 - [Tailscale: a private address and a public one for webhooks](docs/tailscale.md)
 - [Run the sandboxed computers on Fly.io](docs/sandbox-on-fly.md)
 - [MCP servers](MCP_DYNAMIC_SERVERS.md)

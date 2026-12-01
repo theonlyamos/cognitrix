@@ -10,6 +10,8 @@ import { FilesShelf } from '@/components/files/FilesShelf';
 import { MemoryNotice } from '@/components/MemoryNotice';
 import { SentQuotes } from '@/components/SelectionReply';
 import { splitQuotes } from '@/lib/quoteReply';
+import { splitPage } from '@/lib/pageContent';
+import { SentPageCard } from '@/components/SentPageCard';
 import { ThemeNotice } from '@/components/ThemeNotice';
 import type { ChatMessage, ToolArtifact } from '@/context/SessionContext';
 import {
@@ -59,11 +61,13 @@ interface ChatMessageRowProps {
 
 /** The person's words, with any quoted reply text shown as a quote above them. */
 function UserText({ content }: { content: string }) {
-  const { quotes, text } = splitQuotes(content);
+  const sent = splitPage(content);
+  const { quotes, text } = splitQuotes(sent.text);
   return (
     <>
       <SentQuotes quotes={quotes} />
       {text && <div className="whitespace-pre-wrap break-words leading-relaxed">{text}</div>}
+      {sent.page && <SentPageCard page={sent.page} />}
     </>
   );
 }

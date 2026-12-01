@@ -1,3 +1,4 @@
+import { splitPage } from '@/lib/pageContent';
 /**
  * Select text in an agent's reply and press Reply: the selection goes into
  * the next message as a quote, so the agent knows which part is meant.
@@ -46,7 +47,7 @@ export function replySourceOf(node: Node | null): HTMLElement | null {
 
 /** A one-line label for a sent message: its words, or the quote when it has none. */
 export function askLabel(content: string): string {
-  const { quotes, text } = splitQuotes(content);
+  const { quotes, text } = splitQuotes(splitPage(content).text);
   if (text.trim()) return text;
   return quotes.length ? `“${quotes[0]}”` : ''; // i18n-ignore
 }

@@ -47,7 +47,7 @@ export function sendBody({ kind, page, note = '', agentId = '', targetId = '', c
 export function webLink(server, result) {
   if (!server || !result) return '';
   if (result.task_id) return `${server}/tasks/${encodeURIComponent(result.task_id)}`;
-  if (result.session_id) return `${server}/chat/${encodeURIComponent(result.session_id)}`;
+  if (result.session_id) return `${server}/home?chat=${encodeURIComponent(result.session_id)}`;
   if (result.kind === 'knowledge') return `${server}/knowledge`;
   return server;
 }

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { errorMessage } from '@/lib/api';
 import {
-  answerPairRequest, listDevices, makePairCode, pairCodeStatus, pairRequests, platformLabel, renameDevice, unpairDevice,
+  answerPairRequest, listBrowsers, listDevices, makePairCode, pairCodeStatus, pairRequests, platformLabel, renameDevice, unpairDevice,
   type PairCode, type PairedDevice, type PairRequest,
 } from '@/lib/devices';
 import { Group, SettingRow, StatusPill, buttonClass, primaryButtonClass, quietButtonClass } from '@/components/settings/ui';
@@ -308,6 +308,94 @@ export function PairDialog({ onClose, onPaired }: { onClose: () => void; onPaire
   );
 }
 
+const BrowserIcon = () => (
+  <svg aria-hidden width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className="flex-none text-fg-dim">
+    <circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" />
+  </svg>
+);
+
+/** One linked browser: status, what it shares, and unlink. */
+function BrowserRow({ device, onRemove }: { device: PairedDevice; onRemove: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [confirm, setConfirm] = useState(false);
+
+  const unlink = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      await unpairDevice(device.id);
+      onRemove();
+    } catch (err) {
+      setError(errorMessage(err, tr('ui.browsers.couldNotUnlink')));
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="px-3.5 py-3">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <BrowserIcon />
+        <div className="min-w-0 flex-1 basis-[180px]">
+          <div className="flex flex-wrap items-center gap-2 text-[13.5px] font-medium">
+            <span className="truncate">{device.name}</span>
+            {device.paused
+              ? <StatusPill tone="warn">{tr('ui.computers.paused')}</StatusPill>
+              : device.online
+                ? <StatusPill tone="ok">{tr('ui.computers.online')}</StatusPill>
+                : <StatusPill tone="off">{tr('ui.computers.offline')}</StatusPill>}
+          </div>
+          <div className="mt-0.5 text-[12px] leading-snug text-fg-dim">
+            {device.powers.includes('page') ? tr('ui.browsers.sharesPagesYouSend') : tr('ui.browsers.sharesNothing')}
+          </div>
+        </div>
+        <div className="flex flex-none items-center gap-2">
+          {confirm ? (
+            <>
+              <button type="button" onClick={() => setConfirm(false)} className={quietButtonClass}>{tr('ui.computers.cancel')}</button>
+              <button type="button" onClick={() => void unlink()} disabled={busy} className={cn(buttonClass, 'border-danger/40 text-danger-ink')}>{tr('ui.browsers.unlink')}</button>
+            </>
+          ) : (
+            <button type="button" onClick={() => setConfirm(true)} className={buttonClass}>{tr('ui.browsers.unlink')}</button>
+          )}
+        </div>
+      </div>
+      {confirm && <p className="mt-2 text-[12.5px]">{tr('ui.browsers.unlinkNameItIsSignedOut', { name: device.name })}</p>}
+      {error && <p role="alert" className="mt-2 text-[12.5px] text-danger-ink">{error}</p>}
+    </div>
+  );
+}
+
+/** Settings › Computers: the browsers linked with the Cognitrix extension. */
+function Browsers() {
+  const [browsers, setBrowsers] = useState<PairedDevice[] | null>(null);
+  useEffect(() => {
+    const load = () => { listBrowsers().then(setBrowsers).catch(() => {}); };
+    load();
+    const t = setInterval(load, 15000);
+    return () => clearInterval(t);
+  }, []);
+
+  return (
+    <>
+      <h3 className="mb-2 mt-7 font-mono text-[11px] font-medium uppercase tracking-[0.08em] text-fg-dim">{tr('ui.browsers.yourBrowsers')}</h3>
+      {browsers && browsers.length > 0 ? (
+        <Group>
+          {browsers.map((b) => (
+            <BrowserRow key={b.id} device={b} onRemove={() => setBrowsers((all) => (all || []).filter((x) => x.id !== b.id))} />
+          ))}
+        </Group>
+      ) : (
+        <div className="rounded-[12px] border border-dashed border-line px-4 py-5 text-center">
+          <p className="text-[13.5px] font-medium">{tr('ui.browsers.noBrowsersLinkedYet')}</p>
+          <p className="mx-auto mt-1 max-w-[440px] text-[12.5px] leading-snug text-fg-dim">{tr('ui.browsers.installTheExtension')}</p>
+        </div>
+      )}
+      <p className="mt-2 text-[11.5px] leading-snug text-fg-dim">{tr('ui.browsers.aLinkedBrowserOnlySends')}</p>
+    </>
+  );
+}
+
 /** Settings › Computers: the sandbox, and the person's own paired PCs. */
 export function ComputersSettings({ sandboxHref = '/settings/access#computer-sandbox' }: { sandboxHref?: string }) {
   const [devices, setDevices] = useState<PairedDevice[] | null>(null);
@@ -385,6 +473,7 @@ export function ComputersSettings({ sandboxHref = '/settings/access#computer-san
           ))}
         </Group>
       )}
+      <Browsers />
       {pairing && <PairDialog onClose={() => setPairing(false)} onPaired={onPaired} />}
     </>
   );

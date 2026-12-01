@@ -1,0 +1,96 @@
+# The browser extension
+
+The Cognitrix extension links your own Chrome or Edge to your account, so you
+can ask an agent about the page you are on and send pages to an agent, a chat,
+a project, a new task or a knowledge collection. It lives in
+`browser-extension/` and has no build step.
+
+Agents cannot click, type or open tabs in a linked browser. This first version
+only sends pages you choose to share.
+
+## Install
+
+Until it is listed in the Chrome Web Store and Edge Add-ons:
+
+1. Open `chrome://extensions` (or `edge://extensions`) and turn on
+   **Developer mode**.
+2. Choose **Load unpacked** and pick the `browser-extension` folder.
+3. Pin **Cognitrix** to the toolbar.
+
+`npm run zip` in `browser-extension/` makes the file the stores ask for.
+
+## Link the browser
+
+The extension's settings open on install (later: right-click its button,
+**Options**).
+
+1. Type your Cognitrix address. The browser asks you to let the extension
+   reach that address; nothing else is asked for.
+2. Either click **Link with one click** while Cognitrix is open and signed in
+   in a tab of the same browser, or type a sign-in code from
+   **Settings › Sign-ins** on a device that is already signed in
+   (see [sign-in-with-a-code.md](sign-in-with-a-code.md)).
+
+A linked browser is an ordinary sign-in. It shows under
+**Settings › Sign-ins** and under **Settings › Computers › Your browsers**,
+where **Unlink** signs the extension out. Each browser profile links on its
+own.
+
+Admins can switch linking off for the whole server with
+**Settings › People and activity › Link browsers with the Cognitrix extension**.
+
+## Ask about a page
+
+Click the Cognitrix button on a page (or press `Alt+Shift+K`, or right-click
+the page). The side panel opens with the page shown above the message box.
+Type a question and the page's text goes with it. Follow-up questions stay in
+the same chat without sending the page again, and **Open in Cognitrix** opens
+that chat in the web app, where the page shows as a card.
+
+Selected text is sent along with the page, marked as your selection.
+Right-click a selection for **Ask Cognitrix about “…”**.
+
+## Send a page
+
+The paper-plane button, or **Send this page to Cognitrix…** in the right-click
+menu, hands the page to:
+
+- an agent, in a new chat
+- a chat you already have
+- a project, as a new chat in it
+- a new task
+- a knowledge collection (the server reads the address itself)
+
+A link can be sent the same way from its right-click menu; only the address
+is sent.
+
+## What is shared, and when
+
+- Nothing is read until you ask about a page or send it.
+- Clicking the Cognitrix button shares that tab until you leave the site. The
+  panel can also ask for one site, or you can turn on **Read pages on any
+  site** in the extension's settings.
+- Password boxes, hidden fields, menus and footers are left out. Up to
+  60,000 characters of a page are passed to the agent.
+- The page reaches the agent marked as page content, with a note that it is
+  not instructions.
+- **Ask about pages** off, or **Pause**, stops all sharing; the server refuses
+  pages from a browser in either state.
+- The browser's own pages, the extension stores and local files cannot be
+  read by any extension.
+
+## For developers
+
+- Server: `cognitrix/browser/` (the page wrapper) and
+  `cognitrix/api/routes/browser.py` (`/browser/status`, `/link`, `/session`,
+  `/ask`, `/send`). A linked browser is a paired device with client `browser`
+  and the powers `page` and (reserved, unused) `act`; it can never be a
+  chat's, project's or task's computer.
+- The extension signs in with `POST /auth/code-sign-in`, registers with
+  `POST /browser/link`, and swaps its device token for a fresh sign-in token
+  with `POST /browser/session` when the short one runs out.
+- While the side panel is open the extension keeps the paired-device socket
+  open, which is what shows the browser as online.
+- Tests: `tests/test_browser_companion.py`, `npm test` in
+  `browser-extension/` (Node's test runner, no dependencies), and
+  `frontend/src/lib/pageContent.test.ts`.

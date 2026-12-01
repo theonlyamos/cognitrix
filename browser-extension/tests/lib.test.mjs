@@ -84,7 +84,7 @@ test('send bodies name the right target', () => {
 });
 
 test('results link back into the web app', () => {
-  assert.equal(webLink('https://cog.example.com', { session_id: 'c 1' }), 'https://cog.example.com/chat/c%201');
+  assert.equal(webLink('https://cog.example.com', { session_id: 'c 1' }), 'https://cog.example.com/home?chat=c%201');
   assert.equal(webLink('https://cog.example.com', { task_id: 't1', run_id: 'r' }), 'https://cog.example.com/tasks/t1');
   assert.equal(webLink('https://cog.example.com', { kind: 'knowledge' }), 'https://cog.example.com/knowledge');
   assert.equal(webLink('', { session_id: 'c1' }), '');
