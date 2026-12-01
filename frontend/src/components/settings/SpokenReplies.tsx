@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   browserSpeechAvailable, getSpeechOptions, setSpeechPrefs, speakText, stopSpeaking, useSpeechPrefs, useSpeechState,
-  type SpeechOptions, voiceLabel,
+  onSpeechOptionsChanged, type SpeechOptions, voiceLabel,
 } from '@/lib/speech';
 import { Toggle } from '@/pages/Notifications';
 import { Group, SettingRow, buttonClass } from './ui';
@@ -19,7 +19,9 @@ export function SpokenRepliesSettings() {
   const [browserVoices, setBrowserVoices] = useState<string[]>([]);
 
   useEffect(() => {
-    getSpeechOptions().then(setOptions).catch(() => setOptions({ max_chars: 0, providers: [] }));
+    const fetchOptions = () => getSpeechOptions().then(setOptions).catch(() => setOptions({ max_chars: 0, providers: [] }));
+    void fetchOptions();
+    return onSpeechOptionsChanged(() => void fetchOptions());
   }, []);
 
   // A voice just made under "Your own voice" isn't in the list yet: fetch it again.

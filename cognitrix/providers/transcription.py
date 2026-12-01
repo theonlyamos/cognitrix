@@ -155,6 +155,10 @@ class WavInfo:
         return self.data_size / (self.sample_rate * frame) if frame and self.sample_rate else 0.0
 
 
+WAVE_PCM = 0x0001
+WAVE_EXTENSIBLE = 0xFFFE
+
+
 def parse_wav(audio: bytes) -> WavInfo | None:
     """Read a PCM WAV header; None when ``audio`` isn't one."""
     if len(audio) < 12 or audio[:4] != b'RIFF' or audio[8:12] != b'WAVE':
@@ -166,7 +170,11 @@ def parse_wav(audio: bytes) -> WavInfo | None:
         size = struct.unpack('<I', audio[pos + 4:pos + 8])[0]
         body = pos + 8
         if chunk_id == b'fmt ' and size >= 16:
-            _, channels, rate, _, _, bits = struct.unpack('<HHIIHH', audio[body:body + 16])
+            tag, channels, rate, _, _, bits = struct.unpack('<HHIIHH', audio[body:body + 16])
+            if tag == WAVE_EXTENSIBLE and size >= 26:
+                tag = struct.unpack('<H', audio[body + 24:body + 26])[0]  # the sub-format's first two bytes
+            if tag != WAVE_PCM or bits % 8 or not bits:
+                return None  # compressed (ADPCM, MP3 in WAV...): its size says nothing about its length
             fmt = (rate, channels, bits)
         elif chunk_id == b'data' and fmt:
             data_size = min(size, len(audio) - body)
@@ -349,13 +357,20 @@ def _fish_speakers(data: dict) -> str:
     return '\n'.join(lines)
 
 
-FISH_MARKS = re.compile(r'<\|speaker:\d+\|>|\[[a-z _-]{2,30}\]', re.I)
+# Fish marks speaker turns in the plain text; nothing else is taken out, so
+# words someone said in brackets stay.
+FISH_MARKS = re.compile(r'<\|speaker:\d+\|>')
+FISH_PRO = 'transcribe-1-pro'
+"""The Fish model that tells speakers apart (and takes the Pro-only fields)."""
 
 
 async def _fish(audio: bytes, mime: str, model: str, api_key: str, language: str | None,
                 speakers: bool = False) -> str:
-    form = {'ignore_timestamps': 'false' if speakers else 'true', 'diarize': 'true' if speakers else 'false',
-            'tag_audio_events': 'false'}
+    if speakers:
+        model = FISH_PRO  # the only Fish model that tells speakers apart
+    form = {'ignore_timestamps': 'false' if speakers else 'true'}
+    if model == FISH_PRO:
+        form.update(diarize='true' if speakers else 'false', tag_audio_events='false')
     if language:
         form['language'] = language
     async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=15)) as client:
@@ -368,9 +383,9 @@ async def _fish(audio: bytes, mime: str, model: str, api_key: str, language: str
         data = response.json()
     if speakers:
         lines = _fish_speakers(data)
-        if lines:
-            return lines
-    # Speaker marks and sound cues aren't words anyone said.
+        if not lines and ' '.join(FISH_MARKS.sub(' ', str(data.get('text') or '')).split()):
+            raise TranscriptionError("Fish Audio didn't tell the speakers apart in that recording.")
+        return lines
     return FISH_MARKS.sub(' ', str(data.get('text') or ''))
 
 

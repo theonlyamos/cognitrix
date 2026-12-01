@@ -65,6 +65,7 @@ PRIVATE = (
     ('cognitrix.models.computer_app', 'ComputerAppPermission', 'user_id'),
     ('cognitrix.models.paired_device', 'PairedDevice', 'user_id'),
     ('cognitrix.models.voice_settings', 'VoiceSettings', 'user_id'),
+    ('cognitrix.models.voice_settings', 'FishVoice', 'user_id'),
     ('cognitrix.themes', 'ThemeSettings', 'user_id'),
     ('cognitrix.skills.personal', 'PersonalSkill', 'user_id'),
     ('cognitrix.skills.drafts', 'SkillDraft', 'user_id'),
@@ -175,6 +176,29 @@ async def _pause_automations(key: str) -> int:
     return paused
 
 
+async def _delete_shared_voices(key: str) -> int:
+    """Voices they made on the server's Fish key belong to nobody once they
+    are gone: delete them at Fish. One that can't be deleted now stays on the
+    server's account, listed for an admin (Settings, Voice) to remove later."""
+    from cognitrix.models.voice_settings import FishVoice
+    from cognitrix.providers.speech import SpeechError, fish_forget
+    from cognitrix.providers.transcription import server_key
+
+    api_key = server_key('fish')
+    gone = 0
+    for voice in await FishVoice.find({'user_id': key}) or []:
+        if not voice.shared or not api_key:
+            continue  # on their own Fish account: theirs to manage there
+        try:
+            await fish_forget(voice.voice_id, api_key=api_key)
+            gone += 1
+        except SpeechError as exc:
+            if exc.status_code == 404:
+                continue
+            logger.warning('Removing a person: Fish voice %s left for an admin to remove (%s)', voice.voice_id, exc)
+    return gone
+
+
 async def remove(user: Any, *, new_owner: str | None) -> dict[str, Any]:
     """Delete ``user`` and their private data; move their work to
     ``new_owner`` (a principal key) or delete it when None."""
@@ -207,6 +231,11 @@ async def remove(user: Any, *, new_owner: str | None) -> dict[str, Any]:
                 deleted[name] = count
         except Exception:
             logger.exception('Removing a person: could not handle %s', name)
+
+    try:
+        await _delete_shared_voices(key)
+    except Exception:
+        logger.exception('Removing a person: could not delete their Fish voices')
 
     for module, name, field in PRIVATE:
         try:

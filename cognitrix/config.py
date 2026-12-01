@@ -916,7 +916,7 @@ async def _ensure_schema():
     from cognitrix.models.memory import Memory, MemorySettings
     from cognitrix.models.push_subscription import PushSubscription
     from cognitrix.models.usage import UsageDay
-    from cognitrix.models.voice_settings import VoiceSettings
+    from cognitrix.models.voice_settings import FishVoice, VoiceSettings
     from cognitrix.session_ownership import SessionOwnership
     from cognitrix.sessions.index import ChatIndex
     from cognitrix.tasks.events import TaskRunEvent
@@ -1012,6 +1012,7 @@ async def _ensure_schema():
         Artifact,
         TaskApproval,
         VoiceSettings,
+        FishVoice,
         TaskTrigger,
         TriggerEvent,
         TaskReport,

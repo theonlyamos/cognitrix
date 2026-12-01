@@ -25,6 +25,7 @@ import { SwarmSettings } from '@/components/settings/Swarms';
 import { PasswordChange } from '@/components/settings/PasswordChange';
 import { SpokenRepliesSettings } from '@/components/settings/SpokenReplies';
 import { OwnVoiceSettings } from '@/components/settings/OwnVoice';
+import { ServerVoicesSettings } from '@/components/settings/ServerVoices';
 import { PeopleSettings } from '@/components/settings/People';
 import { AuditLog } from '@/components/settings/AuditLog';
 import { ComputersSettings } from '@/components/settings/Computers';
@@ -527,6 +528,10 @@ function SectionBody({ id, desktopApp, admin }: { id: SectionId; desktopApp: boo
           <SpokenRepliesSettings />
           <SubHeading className="mt-7">{tr('ui.settings.yourOwnVoice')}</SubHeading>
           <OwnVoiceSettings />
+          {admin && (
+            <ServerVoicesSettings
+              heading={<SubHeading className="mt-7">{tr('ui.settings.serverVoices.voicesOnTheServersFish')}</SubHeading>} />
+          )}
         </>
       );
     case 'apps':

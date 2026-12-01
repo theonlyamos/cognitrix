@@ -81,6 +81,7 @@ class DesktopAudio:
         self.recorder: Recorder | None = None
         self._say_guard = threading.Lock()
         self._playing: subprocess.Popen | None = None  # the clip ``say`` is playing
+        self._playing_id = ''  # the id it was given, for a hush aimed at it
         self._hushed = False
         self.player: Player | None = None  # the stream playing, if any
 
@@ -161,7 +162,7 @@ class DesktopAudio:
         rec = self.recorder
         return rec.talking_s(since) if rec is not None else 0.0
 
-    def say(self, audio: bytes, suffix: str = '.wav', stop_on_talk: float = 0.0) -> dict:
+    def say(self, audio: bytes, suffix: str = '.wav', stop_on_talk: float = 0.0, play_id: str = '') -> dict:
         """Play ``audio`` into the desktop's microphone, waiting until it ends.
         ``stop_on_talk``: stop once someone in the call has talked over it for
         this many seconds (0: never)."""
@@ -189,6 +190,7 @@ class DesktopAudio:
             proc = subprocess.Popen(['paplay', '-d', self.names['feed'], playable],  # noqa: S603, S607
                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             self._playing = proc
+            self._playing_id = play_id
             interrupted = False
             try:
                 while proc.poll() is None:
@@ -245,16 +247,17 @@ class DesktopAudio:
             player.end()
         return {'ok': True, **player.status()}
 
-    def hush(self) -> dict:
-        """Stop whatever the agent is saying, now."""
-        self._hushed = True
+    def hush(self, play_id: str = '') -> dict:
+        """Stop whatever the agent is saying, now. With ``play_id``, only that
+        stream or clip: a call taken over by another worker keeps its new voice."""
         proc = self._playing
-        if proc is not None and proc.poll() is None:
+        if proc is not None and proc.poll() is None and (not play_id or self._playing_id == play_id):
+            self._hushed = True
             proc.terminate()
         player = self.player
-        if player is not None:
+        if player is not None and (not play_id or player.id == play_id):
             player.stop()
-        return {'ok': True}
+        return {'ok': True, 'targeted': bool(play_id)}
 
 
 class Player:

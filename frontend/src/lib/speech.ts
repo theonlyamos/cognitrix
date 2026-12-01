@@ -15,8 +15,23 @@ export interface SpeechProviderOption {
   voice_labels?: Record<string, string>;
   /** Any voice id from the service's library can be typed in (Fish Audio). */
   custom_voices?: boolean;
-  /** The person's own voices among ``voices`` (Fish Audio). */
+  /** The person's own voices (Fish Audio), ready or not. */
   own_voices?: string[];
+  /** Each own voice's state at Fish Audio: 'trained' is ready to read with. */
+  voice_states?: Record<string, string>;
+}
+
+const OPTIONS_CHANGED = 'cognitrix:speech-options';
+
+/** Tell every voice picker on the page to fetch the voices again (a key was
+ *  saved, a voice was made or deleted). */
+export function notifySpeechOptionsChanged() {
+  window.dispatchEvent(new Event(OPTIONS_CHANGED));
+}
+
+export function onSpeechOptionsChanged(listener: () => void) {
+  window.addEventListener(OPTIONS_CHANGED, listener);
+  return () => window.removeEventListener(OPTIONS_CHANGED, listener);
 }
 
 /** Services with a live speech-to-speech model ("Talk live"). */

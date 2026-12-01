@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { Input } from '@/lib/components/ui/input';
 import { Select } from '@/lib/components/ui/select';
 import { Choice } from '@/components/MeetingExtras';
-import { getSpeechOptions, voiceLabel, type SpeechProviderOption } from '@/lib/speech';
+import { getSpeechOptions, onSpeechOptionsChanged, voiceLabel, type SpeechProviderOption } from '@/lib/speech';
 import type { MicMode, VoiceEngine } from '@/components/meetings/types';
 import { tr } from '@/lib/i18n';
 
@@ -13,8 +13,12 @@ export function useVoiceServices(open = true) {
   useEffect(() => {
     if (!open) return;
     let gone = false;
-    getSpeechOptions().then((o) => { if (!gone) setProviders(o.providers); }).catch(() => { if (!gone) setProviders([]); });
-    return () => { gone = true; };
+    const fetchOptions = () => getSpeechOptions()
+      .then((o) => { if (!gone) setProviders(o.providers); })
+      .catch(() => { if (!gone) setProviders([]); });
+    void fetchOptions();
+    const stop = onSpeechOptionsChanged(() => void fetchOptions());
+    return () => { gone = true; stop(); };
   }, [open]);
   return providers;
 }

@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { Mic, Square, Upload } from 'lucide-react';
 import { api, errorMessage } from '@/lib/api';
-import { getSpeechOptions, setSpeechPrefs, useSpeechPrefs, voiceLabel, type SpeechProviderOption } from '@/lib/speech';
+import {
+  getSpeechOptions, notifySpeechOptionsChanged, onSpeechOptionsChanged, setSpeechPrefs, useSpeechPrefs, voiceLabel,
+  type SpeechProviderOption,
+} from '@/lib/speech';
 import { formatDuration } from '@/lib/voice';
 import { micErrorMessage, useVoiceRecorder } from '@/hooks/useVoiceRecorder';
 import { Waveform } from '@/components/VoiceInput';
@@ -9,7 +12,11 @@ import { Group, SettingRow, buttonClass, primaryButtonClass, quietButtonClass } 
 import { tr } from '@/lib/i18n';
 
 const MIN_SECONDS = 10;
-const MAX_SECONDS = 120;
+const MAX_RECORD_SECONDS = 120;
+const MAX_UPLOAD_SECONDS = 300;
+const READY_POLL_MS = 4000;
+const READY_WAIT_MS = 5 * 60_000;
+const UNFINISHED = new Set(['created', 'training', '']);
 const SCRIPT = 'Hi, this is my voice. I am recording it so my agents can read their answers aloud the way I sound. '
   + 'I like clear plans, short meetings and good coffee. Today I will go over the launch, the budget and who owns '
   + 'each next step, then I will send a short summary to everyone after the call.';
@@ -18,6 +25,23 @@ interface Made {
   id: string;
   title: string;
   state: string;
+}
+
+/** How long an audio file plays, read by the browser; undefined when it can't tell. */
+async function fileSeconds(file: Blob): Promise<number | undefined> {
+  const Ctx: typeof AudioContext | undefined = typeof window !== 'undefined'
+    ? window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    : undefined;
+  if (!Ctx || typeof file.arrayBuffer !== 'function') return undefined;
+  const context = new Ctx();
+  try {
+    const decoded = await context.decodeAudioData(await file.arrayBuffer());
+    return decoded.duration;
+  } catch {
+    return undefined;
+  } finally {
+    void context.close().catch(() => undefined);
+  }
 }
 
 /** Settings › Voice: make a Fish Audio voice from a recording of your own
@@ -32,15 +56,27 @@ export function OwnVoiceSettings() {
   const [error, setError] = useState('');
   const [note, setNote] = useState('');
   const [confirming, setConfirming] = useState('');
+  /** A voice just made here, still training at Fish: picked once it is ready
+   *  (unless another voice is picked first). */
+  const [waiting, setWaiting] = useState<{ id: string; since: number } | null>(null);
+  /** The voice whose meeting change failed: its button offers to try again. */
+  const [meetingFailed, setMeetingFailed] = useState('');
   const fileRef = useRef<HTMLInputElement>(null);
-  const recorder = useVoiceRecorder({ maxSeconds: MAX_SECONDS, onLimit: () => void stopRecording() });
+  /** Bumped by every new recording or file: a slower, older one never wins. */
+  const picks = useRef(0);
+  const mounted = useRef(Date.now());
+  const recorder = useVoiceRecorder({ maxSeconds: MAX_RECORD_SECONDS, onLimit: () => void stopRecording() });
 
   const load = () => getSpeechOptions()
     .then((o) => setFish(o.providers.find((p) => p.id === 'fish') ?? null))
     .catch(() => setFish(null));
-  useEffect(() => { void load(); }, []);
+  useEffect(() => {
+    void load();
+    return onSpeechOptionsChanged(() => void load());  // e.g. the Fish key was just saved above
+  }, []);
 
   const startRecording = async () => {
+    picks.current += 1;
     setError('');
     setClip(null);
     try {
@@ -51,30 +87,93 @@ export function OwnVoiceSettings() {
   };
 
   async function stopRecording() {
+    if (recorder.state === 'starting') {
+      recorder.cancel();  // still waiting for the microphone: never start after Stop
+      return;
+    }
     const seconds = recorder.elapsed;
+    const pick = picks.current;
     const audio = await recorder.stop();
-    if (audio) setClip({ audio, name: 'Recording', seconds });
+    if (audio && pick === picks.current) setClip({ audio, name: 'Recording', seconds });
   }
 
-  const pickFile = (file: File | undefined) => {
+  const pickFile = async (file: File | undefined) => {
+    const pick = ++picks.current;
     setError('');
+    setClip(null);  // a rejected file never leaves the last one ready to send
     if (!file) return;
     if (file.size > 25 * 1024 * 1024) {
       setError(tr('ui.settings.ownVoice.thatFileIsTooLarge'));
       return;
     }
-    setClip({ audio: file, name: file.name });
+    const seconds = await fileSeconds(file);
+    if (pick !== picks.current) return;  // another file or a recording came after this one
+    if (seconds !== undefined && seconds > MAX_UPLOAD_SECONDS) {
+      setError(tr('ui.settings.ownVoice.thatRecordingIsLongerThan', { minutes: MAX_UPLOAD_SECONDS / 60 }));
+      return;
+    }
+    setClip({ audio: file, name: file.name, seconds });
   };
 
   const pickVoice = async (voice: string) => {
     setSpeechPrefs({ provider: 'fish', voice });
+    notifySpeechOptionsChanged();
     try {
+      const meetings = (await api.get<{ voice_engine?: string }>('/meetings/settings')).data;
       await api.put('/meetings/settings', { speech_provider: 'fish', speech_voice: voice });
-      setNote(tr('ui.settings.ownVoice.repliesAndMeetingAnswersWill'));
+      setMeetingFailed('');
+      setNote(meetings?.voice_engine === 'realtime'
+        ? tr('ui.settings.ownVoice.meetingsTalkLiveSoSwitch')
+        : tr('ui.settings.ownVoice.repliesAndMeetingAnswersWill'));
     } catch {
+      setMeetingFailed(voice);
       setNote(tr('ui.settings.ownVoice.repliesOnThisDeviceWill'));
     }
   };
+
+  /** The person picked a voice: it wins over one still training. */
+  const choose = (voice: string) => {
+    setWaiting(null);
+    void pickVoice(voice);
+  };
+
+  // A voice can take a moment at Fish: the one in use stays until it is ready.
+  // Voices still training when the page opened are checked too.
+  const unfinished = (fish?.own_voices ?? []).filter((v) => UNFINISHED.has(fish?.voice_states?.[v] ?? 'trained'));
+  const watchKey = [waiting?.id ?? '', ...unfinished].join(',');
+  useEffect(() => {
+    const ids = watchKey.split(',').filter(Boolean);
+    if (!ids.length) return;
+    let gone = false;
+    const timer = window.setInterval(async () => {
+      if (waiting && Date.now() - waiting.since > READY_WAIT_MS) {
+        setWaiting(null);
+        setNote(tr('ui.settings.ownVoice.stillGettingReadyCheckBack'));
+        return;
+      }
+      if (!waiting && Date.now() - mounted.current > READY_WAIT_MS) {
+        window.clearInterval(timer);
+        return;
+      }
+      let changed = false;
+      for (const id of new Set(ids)) {
+        try {
+          const state = (await api.get<Made>(`/audio/fish/voices/${id}`)).data.state;
+          if (gone || UNFINISHED.has(state ?? '')) continue;
+          changed = true;
+          if (waiting?.id === id) {
+            setWaiting(null);
+            if (state === 'trained') await pickVoice(id);
+            else setError(tr('ui.settings.ownVoice.fishAudioCouldNotMake'));
+          }
+        } catch {
+          /* try again on the next tick */
+        }
+      }
+      if (changed && !gone) await load();
+    }, READY_POLL_MS);
+    return () => { gone = true; window.clearInterval(timer); };
+  }, [watchKey, waiting]);
 
   const make = async () => {
     if (!clip || !consent) return;
@@ -83,14 +182,18 @@ export function OwnVoiceSettings() {
     setNote('');
     try {
       const type = clip.audio.type || 'audio/wav';
+      const params: Record<string, unknown> = { title: title.trim() || 'My voice', consent: true };
+      if (clip.seconds !== undefined) params.seconds = Math.round(clip.seconds * 10) / 10;
       const made = (await api.post<Made>('/audio/fish/voices', clip.audio, {
-        params: { title: title.trim() || 'My voice', consent: true },
+        params,
         headers: { 'Content-Type': type },
         timeout: 240_000,
       })).data;
       setClip(null);
       await load();
-      await pickVoice(made.id);
+      notifySpeechOptionsChanged();
+      if (made.state === 'trained') await pickVoice(made.id);
+      else setWaiting({ id: made.id, since: Date.now() });
     } catch (err) {
       setError(errorMessage(err, tr('ui.settings.ownVoice.couldNotMakeTheVoice')));
     } finally {
@@ -98,14 +201,17 @@ export function OwnVoiceSettings() {
     }
   };
 
-  const remove = async (voice: string) => {
+  const remove = async (voice: string, localOnly = false) => {
     setBusy(voice);
     setError('');
     try {
-      await api.delete(`/audio/fish/voices/${voice}`);
+      // Also stops meetings asking for it. ``local_only``: a voice on another Fish account leaves the list only.
+      await api.delete(`/audio/fish/voices/${voice}`, localOnly ? { params: { local_only: true } } : undefined);
       if (prefs.provider === 'fish' && prefs.voice === voice) setSpeechPrefs({ voice: '' });
+      if (waiting?.id === voice) setWaiting(null);
       setConfirming('');
       await load();
+      notifySpeechOptionsChanged();
     } catch (err) {
       setError(errorMessage(err, tr('ui.settings.ownVoice.couldNotDeleteTheVoice')));
     } finally {
@@ -131,13 +237,26 @@ export function OwnVoiceSettings() {
       <Group>
         {own.map((voice) => {
           const inUse = prefs.provider === 'fish' && prefs.voice === voice;
+          const state = fish.voice_states?.[voice] ?? 'trained';
+          const ready = state === 'trained';
+          const elsewhere = state === 'elsewhere';
+          const detail = elsewhere ? tr('ui.settings.ownVoice.notOnTheFishAccount')
+            : state === 'failed' ? tr('ui.settings.ownVoice.fishAudioCouldNotMake')
+              : !ready ? tr('ui.settings.ownVoice.gettingReady')
+                : inUse && meetingFailed === voice ? tr('ui.settings.ownVoice.repliesOnThisDeviceWill')
+                  : inUse ? tr('ui.settings.ownVoice.readingRepliesOnThisDevice') : tr('ui.settings.ownVoice.yourFishAudioVoice');
           return (
-            <SettingRow key={voice} label={voiceLabel(fish, voice)} detail={inUse ? tr('ui.settings.ownVoice.readingRepliesOnThisDevice') : tr('ui.settings.ownVoice.yourFishAudioVoice')}>
-              {!inUse && <button type="button" className={buttonClass} onClick={() => void pickVoice(voice)}>{tr('ui.settings.ownVoice.useThisVoice')}</button>}
+            <SettingRow key={voice} label={voiceLabel(fish, voice)} detail={detail}>
+              {ready && (!inUse || meetingFailed === voice) && (
+                <button type="button" className={buttonClass} onClick={() => choose(voice)}>
+                  {inUse ? tr('ui.settings.ownVoice.tryMeetingsAgain') : tr('ui.settings.ownVoice.useThisVoice')}
+                </button>
+              )}
               {confirming === voice ? (
                 <>
-                  <button type="button" className={buttonClass} disabled={busy === voice} onClick={() => void remove(voice)}>
-                    {busy === voice ? tr('ui.settings.ownVoice.deleting') : tr('ui.settings.ownVoice.deleteForGood')}
+                  <button type="button" className={buttonClass} disabled={busy === voice} onClick={() => void remove(voice, elsewhere)}>
+                    {busy === voice ? tr('ui.settings.ownVoice.deleting')
+                      : elsewhere ? tr('ui.settings.ownVoice.removeFromList') : tr('ui.settings.ownVoice.deleteForGood')}
                   </button>
                   <button type="button" className={quietButtonClass} onClick={() => setConfirming('')}>{tr('ui.settings.ownVoice.keep')}</button>
                 </>
@@ -162,7 +281,7 @@ export function OwnVoiceSettings() {
                   <Square className="mr-1.5 h-3.5 w-3.5" aria-hidden />{tr('ui.settings.ownVoice.stop')}
                 </button>
                 <Waveform analyser={recorder.analyser} className="h-7 w-28" />
-                <span className="font-mono text-[12px] tabular-nums text-fg-dim">{formatDuration(recorder.elapsed)} / {formatDuration(MAX_SECONDS)}</span>
+                <span className="font-mono text-[12px] tabular-nums text-fg-dim">{formatDuration(recorder.elapsed)} / {formatDuration(MAX_RECORD_SECONDS)}</span>
               </>
             ) : (
               <>
@@ -173,7 +292,7 @@ export function OwnVoiceSettings() {
                   <Upload className="mr-1.5 h-3.5 w-3.5" aria-hidden />{tr('ui.settings.ownVoice.uploadARecording')}
                 </button>
                 <input ref={fileRef} type="file" hidden accept="audio/wav,audio/mpeg,audio/mp4,audio/x-m4a,audio/ogg,audio/opus,audio/flac,audio/webm,.wav,.mp3,.m4a,.opus,.flac"
-                  aria-label={tr('ui.settings.ownVoice.recordingOfYourVoice')} onChange={(e) => { pickFile(e.target.files?.[0]); e.target.value = ''; }} />
+                  aria-label={tr('ui.settings.ownVoice.recordingOfYourVoice')} onChange={(e) => { void pickFile(e.target.files?.[0]); e.target.value = ''; }} />
               </>
             )}
             {clip && !recording && (
