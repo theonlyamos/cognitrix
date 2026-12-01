@@ -17,7 +17,7 @@ const labelClass = 'flex flex-col gap-1.5 text-[13px] font-medium';
 
 export default function GeneralTab({ agent, draft, update, overview, catalog, remove }: TabProps) {
   const navigate = useNavigate();
-  const ids = { name: useId(), desc: useId(), provider: useId(), model: useId(), reasoning: useId(), temp: useId(), max: useId(), base: useId(), prompt: useId() };
+  const ids = { name: useId(), desc: useId(), provider: useId(), model: useId(), reasoning: useId(), temp: useId(), max: useId(), base: useId(), backup: useId(), backupModel: useId(), prompt: useId() };
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const noTemperature = ignoresTemperature(draft.provider, draft.model);
@@ -176,6 +176,26 @@ export default function GeneralTab({ agent, draft, update, overview, catalog, re
                 placeholder={BASE_URLS[draft.provider] || 'https://…'} className={cn(inputClass, 'font-mono text-[12px] font-normal')} />
             </label>
           </div>
+          {!isHarness(draft.provider) && (
+            <div className="mt-3.5 grid grid-cols-1 gap-x-[18px] gap-y-3.5 md:grid-cols-3">
+              <label htmlFor={ids.backup} className={labelClass}>
+                Backup model
+                <select id={ids.backup} value={draft.backupProvider} className={inputClass}
+                  onChange={(e) => update({ backupProvider: e.target.value, backupModel: MODELS[e.target.value]?.[0] || '' })}>
+                  <option value="">Automatic</option>
+                  <option value="none">Never switch</option>
+                  {PROVIDERS.filter((p) => p !== 'chatgpt').map((p) => <option key={p} value={p}>{PROVIDER_LABELS[p] || p}</option>)}
+                </select>
+              </label>
+              {draft.backupProvider && draft.backupProvider !== 'none' && (
+                <div className={labelClass}>
+                  <label htmlFor={ids.backupModel}>Backup model name</label>
+                  <ModelPicker id={ids.backupModel} provider={draft.backupProvider} value={draft.backupModel} onChange={(backupModel) => update({ backupModel })} className="font-normal" />
+                </div>
+              )}
+              <p className="self-end text-[12px] text-fg-dim md:col-span-1">Used when this agent's provider refuses its key, runs out of credit, is rate limited or is down.</p>
+            </div>
+          )}
         </details>
       </Card>
 

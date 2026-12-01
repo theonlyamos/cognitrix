@@ -686,6 +686,10 @@ class LLM(Model):
     fast_mode: bool = False
     """For a coding agent CLI that has a fast mode (harness.FAST_HARNESSES): turn it on.
     Off leaves the CLI on its own setting."""
+    backup_provider: str = ''
+    """Provider to switch to when this one fails (providers/backup.py). Empty = the
+    app's choice, 'none' = never switch."""
+    backup_model: str = ''
 
     def __init__(self, provider: str | None = None, **data: Any):
         if provider is not None or any(k in data for k in ('base_url', 'api_key', 'model')):
@@ -730,18 +734,92 @@ class LLM(Model):
         # the current one if that was a saved key replaced in Settings since.
         self.api_key = refresh_key(self.provider, self.api_key)
 
-        return await wrap_llm_result(
-            self,
-            prompt,
-            lambda runtime_llm: LLMManager.generate_response(
-                runtime_llm,
+        async def once(llm: 'LLM') -> Any:
+            return await wrap_llm_result(
+                llm,
                 prompt,
-                stream,
-                tools,
-                **kwds,
-            ),
-            stream=stream,
-        )
+                lambda runtime_llm: LLMManager.generate_response(
+                    runtime_llm,
+                    prompt,
+                    stream,
+                    tools,
+                    **kwds,
+                ),
+                stream=stream,
+            )
+
+        from cognitrix.providers import backup
+
+        if backup.active():
+            return await once(self)
+        return await _with_backup(self, once, prompt, stream, tools, kwds)
+
+
+async def _with_backup(llm: 'LLM', once: Any, prompt: list[dict[str, Any]], stream: bool, tools: Any,
+                       kwds: dict[str, Any]) -> Any:
+    """Run the request; when the provider itself fails, run it on the backup model."""
+    from cognitrix.providers import backup
+
+    async def on_backup(spare: 'LLM', reason: str, tell: bool) -> Any:
+        if tell:
+            await backup.tell_owner(llm, spare, reason)
+        with backup.using_backup():
+            return await spare(prompt, stream=stream, tools=tools, **kwds)
+
+    def spare_for(reason: str) -> 'LLM | None':
+        try:
+            return backup.backup_for(llm)
+        except Exception:
+            logger.debug('Could not pick a backup model', exc_info=True)
+            return None
+
+    down = backup.known_down(llm)
+    if down:
+        spare = spare_for(down)
+        if spare is not None:
+            return await on_backup(spare, down, False)
+
+    result = await once(llm)
+    if not stream:
+        reason = backup.failure_reason(getattr(result, 'error', None))
+        spare = spare_for(reason) if reason else None
+        if spare is None:
+            return result
+        backup.mark_down(llm, reason)
+        logger.warning('%s %s: using %s:%s', llm.provider, reason, spare.provider, spare.model)
+        return await on_backup(spare, reason, backup.first_time(llm, reason))
+
+    async def guarded():
+        iterator = result.__aiter__()
+        try:
+            first = await anext(iterator)
+        except StopAsyncIteration:
+            return
+        reason = backup.failure_reason(getattr(first, 'error', None))
+        spare = spare_for(reason) if reason else None
+        if spare is None:
+            yield first
+            async for item in iterator:
+                yield item
+            return
+        # The provider failed before saying anything: nothing was shown yet.
+        closer = getattr(iterator, 'aclose', None)
+        if closer is not None:
+            try:
+                await closer()
+            except Exception:
+                pass
+        backup.mark_down(llm, reason)
+        logger.warning('%s %s: using %s:%s', llm.provider, reason, spare.provider, spare.model)
+        tell = backup.first_time(llm, reason)
+        if tell and backup.show_notice.get() and not kwds.get('response_format', llm.response_format):
+            # Only the piece is shown; a consumer that builds the saved text
+            # from llm_response of later pieces is not affected.
+            yield LLMResponse(current_chunk=backup.notice(llm, spare, reason))
+        async for item in await on_backup(spare, reason, tell):
+            yield item
+
+    return guarded()
 
 
 LLMList: TypeAlias = list[LLM]

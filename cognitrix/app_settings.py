@@ -84,6 +84,13 @@ def _registry() -> list[Setting]:
     add(Setting('COGNITRIX_ANTHROPIC_NATIVE', 'models', g, "Use Anthropic's own API",
                 "Talk to Claude models in Anthropic's format (prompt caching, thinking). Off uses the "
                 'OpenAI-compatible endpoint.', kind=ON_OFF, default='1'))
+    add(Setting('COGNITRIX_BACKUP_ON', 'models', g, 'Switch to a backup model when a provider fails',
+                'When a key is refused, out of credit, rate limited or the provider is down, the reply '
+                'comes from another model you have a key for. You get one Inbox alert.',
+                kind=ON_OFF, default='1'))
+    add(Setting('COGNITRIX_BACKUP_MODEL', 'models', g, 'Backup model',
+                'Written as provider:model. Leave empty to use the first other provider with a key. '
+                'An agent can name its own on its page.', placeholder='anthropic:claude-sonnet-5-5'))
     add(Setting('HELICONE_API_KEY', 'models', g, 'Helicone key',
                 'Send model calls through Helicone for logging. Leave empty to call providers directly.',
                 kind='secret'))

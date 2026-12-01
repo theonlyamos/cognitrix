@@ -1335,6 +1335,8 @@ class Session(Model):
                             ),
                         ))
 
+                    from cognitrix.providers import backup as _backup
+                    _backup.show_notice.set(True)
                     # The prompt is now a complete history, not a single message
                     llm_result = await agent.llm(prompt, stream=stream, tools=_sent_tools())
 

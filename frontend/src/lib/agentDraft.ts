@@ -36,6 +36,8 @@ export interface AgentRecord {
     reasoning_effort?: string | null;
     harness_mode?: string | null;
     fast_mode?: boolean | null;
+    backup_provider?: string | null;
+    backup_model?: string | null;
   };
   tools?: ToolInfo[];
   mcp_servers?: string[];
@@ -78,6 +80,9 @@ export interface AgentDraft {
   temperature: number;
   maxTokens: string;
   baseUrl: string;
+  /** '' = the app's choice, 'none' = never switch, else a provider id. */
+  backupProvider: string;
+  backupModel: string;
   systemPrompt: string;
   tools: string[];
   toolPermissions: Record<string, ToolLevel>;
@@ -126,6 +131,8 @@ export function draftFrom(agent: AgentRecord): AgentDraft {
     temperature: agent.llm?.temperature ?? 0.4,
     maxTokens: agent.llm?.max_tokens ? String(agent.llm.max_tokens) : '',
     baseUrl: agent.llm?.base_url || '',
+    backupProvider: agent.llm?.backup_provider || '',
+    backupModel: agent.llm?.backup_model || '',
     systemPrompt: agent.system_prompt || '',
     tools: (agent.tools || []).map((t) => t.name),
     toolPermissions: { ...(agent.tool_permissions || {}) },
@@ -200,6 +207,8 @@ export function payloadFrom(id: string, draft: AgentDraft, catalog: ToolInfo[], 
       ...(isHarness(draft.provider) ? { harness_mode: draft.harnessMode } : {}),
       fast_mode: hasFastMode(draft.provider) && draft.fastMode,
       ...(draft.baseUrl ? { base_url: draft.baseUrl } : {}),
+      backup_provider: draft.backupProvider,
+      backup_model: draft.backupProvider && draft.backupProvider !== 'none' ? draft.backupModel.trim() : '',
       ...(draft.maxTokens ? { max_tokens: Number(draft.maxTokens) } : {}),
     },
     tools,
