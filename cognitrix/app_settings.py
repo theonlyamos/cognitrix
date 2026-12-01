@@ -338,7 +338,9 @@ def _registry() -> list[Setting]:
     add(Setting('COGNITRIX_AUTO_APPROVE', 'advanced', g, 'Approve every tool call',
                 'Dangerous: agents act without asking. Only for a throwaway machine.', kind=ON_OFF, default='0'))
     add(Setting('COGNITRIX_ALLOWED_FOLDERS', 'advanced', g, 'Folders people may add',
-                'One per line. Empty: anywhere on the desktop app, the working folder on a server.', kind='list'))
+                'Where on this machine people may give agents a working folder. With none named: anywhere on the '
+                'desktop app, only the working folder on a server. Protected places (keys, passwords, system '
+                'files) can never be added.', kind='list'))
     add(Setting('COGNITRIX_WEBFETCH_ALLOW_PRIVATE', 'advanced', g, 'Let agents fetch private network pages',
                 'localhost and LAN addresses.', kind=ON_OFF, default='0'))
     add(Setting('COGNITRIX_WEBHOOK_ALLOW_PRIVATE', 'advanced', g, 'Let webhooks call private network addresses',

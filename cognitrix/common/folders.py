@@ -305,6 +305,92 @@ def browse_folder(path: str | None = None, *, hidden: bool = False) -> dict[str,
             'writable': os.access(folder, os.W_OK)}
 
 
+# ---------------------------------------------------------------------------
+# Choosing the allowed folders (admins, Settings > Advanced)
+# ---------------------------------------------------------------------------
+
+def check_allowed(paths: Iterable[str]) -> list[dict[str, Any]]:
+    """How each folder an admin wants to allow looks on this machine."""
+    out: list[dict[str, Any]] = []
+    for raw in paths:
+        text = str(raw or '').strip()
+        if not text:
+            continue
+        row: dict[str, Any] = {'path': text, 'ok': False, 'problem': ''}
+        candidate = Path(text).expanduser()
+        if not candidate.is_absolute():
+            row['problem'] = 'Give the full path, starting from the top of the disk.'
+        else:
+            try:
+                resolved = candidate.resolve()
+            except OSError as exc:
+                row['problem'] = f"Can't be opened: {exc.strerror or exc}"
+                out.append(row)
+                continue
+            row['path'] = str(resolved)
+            if not resolved.exists():
+                row['problem'] = 'There is no folder here on this machine.'
+            elif not resolved.is_dir():
+                row['problem'] = 'This is a file, not a folder.'
+            elif is_blocked(resolved):
+                row['problem'] = 'Protected: it holds keys, passwords or system files, or is a whole disk.'
+            else:
+                row['ok'] = True
+                row['writable'] = os.access(resolved, os.W_OK)
+        out.append(row)
+    return out
+
+
+def admin_browse(path: str | None = None, *, hidden: bool = False) -> dict[str, Any]:
+    """Subfolders of any folder on this machine, for an admin choosing what to allow.
+    Protected locations are listed but can't be chosen or opened."""
+    def entry(target: Path, name: str | None = None) -> dict[str, Any]:
+        blocked = is_blocked(target) and target.parent != target
+        return {'name': name or target.name or str(target), 'path': str(target), 'can_allow': not is_blocked(target),
+                'can_open': not blocked}
+
+    if not path:
+        starts = [Path.home().resolve()]
+        if os.name == 'nt':
+            starts += [Path(f'{letter}:\\') for letter in 'CDEFGH' if Path(f'{letter}:\\').exists()]
+        else:
+            starts.append(Path('/'))
+        return {'path': None, 'parent': None, 'entries': [entry(p, str(p)) for p in starts if p.is_dir()],
+                'truncated': False}
+    candidate = Path(str(path).strip()).expanduser()
+    if not candidate.is_absolute():
+        raise FolderError('Give a full folder path')
+    try:
+        folder = candidate.resolve()
+    except OSError as exc:
+        raise FolderError(f"Can't open '{path}': {exc}") from None
+    if not folder.is_dir():
+        raise FolderError(f"'{path}' is not a folder on this machine")
+    if is_blocked(folder) and folder.parent != folder:
+        raise FolderError(f"'{path}' is protected and can't be opened here")
+    entries: list[dict[str, Any]] = []
+    truncated = False
+    try:
+        children = sorted(folder.iterdir(), key=lambda p: p.name.lower())
+    except OSError as exc:
+        raise FolderError(f"Can't read '{folder}': {exc.strerror or exc}") from None
+    for child in children:
+        if not hidden and child.name.startswith('.'):
+            continue
+        try:
+            if not child.is_dir():
+                continue
+            target = child.resolve()
+        except OSError:
+            continue
+        if len(entries) >= MAX_BROWSE_ENTRIES:
+            truncated = True
+            break
+        entries.append(entry(target, child.name))
+    return {'path': str(folder), 'parent': None if folder.parent == folder else str(folder.parent),
+            'entries': entries, 'truncated': truncated, 'can_allow': not is_blocked(folder)}
+
+
 def create_folder(parent: str, name: str) -> dict[str, Any]:
     """Make a new empty folder inside a browsable folder."""
     base = _open_browsable(parent)

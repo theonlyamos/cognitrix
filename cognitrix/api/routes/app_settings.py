@@ -37,6 +37,35 @@ async def read_app_settings(page: str | None = None, ctx: AuthContext = Depends(
     return {'groups': groups, 'can_edit': await is_admin(ctx.user)}
 
 
+class FolderPaths(BaseModel):
+    paths: list[str] = []
+
+
+@app_settings_api.post('/folders/check')
+async def check_allowed_folders(body: FolderPaths, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    """Whether each folder an admin wants people to add from exists and may be allowed."""
+    if not await is_admin(ctx.user):
+        raise HTTPException(status_code=403, detail='Only an admin can change these settings.')
+    from cognitrix.common import folders
+
+    return {'folders': await asyncio.to_thread(folders.check_allowed, body.paths[:200]),
+            'default': [str(p) for p in await asyncio.to_thread(folders.browse_roots)]}
+
+
+@app_settings_api.get('/folders/browse')
+async def browse_for_allowed_folders(path: str = '', hidden: bool = False,
+                                     ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    """Subfolders of any folder on the machine running Cognitrix, for an admin choosing what to allow."""
+    if not await is_admin(ctx.user):
+        raise HTTPException(status_code=403, detail='Only an admin can look through this machine.')
+    from cognitrix.common import folders
+
+    try:
+        return await asyncio.to_thread(folders.admin_browse, path or None, hidden=hidden)
+    except folders.FolderError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
 class SettingsBody(BaseModel):
     values: dict[str, str | bool | int | float | None]
 
