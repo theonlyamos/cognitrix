@@ -1,0 +1,11 @@
+{
+  "name": "cognitrix-browser-extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "The Cognitrix browser companion for Chrome and Edge. No build step: load this folder unpacked.",
+  "scripts": {
+    "test": "node --test",
+    "zip": "node scripts/zip.mjs"
+  }
+}

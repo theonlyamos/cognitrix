@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cognitrix</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="panel">
+  <div class="top">
+    <select id="agent" aria-label="Agent"></select>
+    <button class="icon" id="new" title="New chat" aria-label="New chat"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+    <button class="icon" id="sendto" title="Send this page to…" aria-label="Send this page to"><svg viewBox="0 0 24 24"><path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4z"/></svg></button>
+    <button class="icon" id="open" title="Open this chat in Cognitrix" aria-label="Open this chat in Cognitrix"><svg viewBox="0 0 24 24"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg></button>
+    <button class="icon" id="settings" title="Settings" aria-label="Settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-2.9-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0-1.2-2.9H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.2-2.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 2.9-1.2V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 2.9 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0 1.2 2.9h.1a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
+  </div>
+
+  <div class="banner hidden" id="banner" role="status"></div>
+
+  <div class="messages" id="messages" aria-live="polite"></div>
+
+  <div class="bottom" id="bottom">
+    <div class="chip" id="chip">
+      <svg viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>
+      <div class="what"><div class="title" id="chip-title">This page</div><div class="sub" id="chip-sub"></div></div>
+      <button class="link small" id="chip-action"></button>
+    </div>
+    <div class="compose">
+      <textarea id="input" rows="1" placeholder="Ask about this page" aria-label="Message"></textarea>
+      <button class="primary" id="go">Ask</button>
+    </div>
+  </div>
+</div>
+
+<dialog id="send-dialog">
+  <form method="dialog" id="send-form">
+    <h2>Send this page to</h2>
+    <div class="muted small" id="send-page"></div>
+    <label for="send-kind">Where</label>
+    <select id="send-kind"></select>
+    <div id="send-agent-row"><label for="send-agent">Agent</label><select id="send-agent"></select></div>
+    <div id="send-target-row"><label for="send-target" id="send-target-label">Target</label><select id="send-target"></select></div>
+    <div id="send-note-row"><label for="send-note">Note (optional)</label><textarea id="send-note" rows="2" placeholder="What should be done with it?"></textarea></div>
+    <div class="note bad hidden" id="send-error"></div>
+    <div class="actions">
+      <button type="button" id="send-cancel">Cancel</button>
+      <button type="submit" class="primary" id="send-go">Send</button>
+    </div>
+  </form>
+</dialog>
+<script type="module" src="src/sidepanel.js"></script>
+</body>
+</html>

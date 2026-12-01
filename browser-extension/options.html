@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cognitrix extension settings</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="page">
+  <h1>Cognitrix</h1>
+  <div class="muted">Ask your agents about the page you are on, and send pages to them.</div>
+
+  <div class="card" id="linked-card">
+    <div class="status"><span class="dot on"></span><span id="linked-title">Linked</span></div>
+    <p class="muted small" id="linked-sub"></p>
+    <div class="row">
+      <button id="open-app">Open Cognitrix</button>
+      <button class="danger" id="unlink">Unlink this browser</button>
+    </div>
+    <div class="note hidden" id="linked-note"></div>
+  </div>
+
+  <div class="card" id="link-card">
+    <h2>Link this browser</h2>
+    <p class="muted">Linking signs this browser's extension in to your account. It shows up in Cognitrix under Settings, Sign-ins, where you can end it at any time.</p>
+    <label class="small muted" for="server">Your Cognitrix address</label>
+    <div class="field">
+      <input type="text" id="server" placeholder="cognitrix.example.com" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="note" id="tab-row">
+      <button class="primary" id="link-tab">Link with one click</button>
+      <span class="muted small">Works when Cognitrix is open and signed in in a tab of this browser.</span>
+    </div>
+    <label class="small muted" for="code" style="display:block;margin-top:14px">Or type a sign-in code</label>
+    <div class="field code">
+      <input type="text" id="code" placeholder="CODE" autocomplete="off" spellcheck="false" maxlength="24">
+      <button class="primary" id="link-code">Link</button>
+    </div>
+    <ol class="steps muted small">
+      <li>Open Cognitrix where you are already signed in.</li>
+      <li>Go to Settings, Sign-ins, and choose to sign in another device.</li>
+      <li>Type the code it shows here.</li>
+    </ol>
+    <div class="note hidden" id="link-note"></div>
+  </div>
+
+  <div class="card" id="switches">
+    <h2>What this browser shares</h2>
+    <label class="switch">
+      <input type="checkbox" id="page">
+      <span class="text"><b>Ask about pages</b><span class="muted small">A page's text is sent only when you ask about it or send it. Password boxes are never read.</span></span>
+    </label>
+    <label class="switch">
+      <input type="checkbox" id="anysite">
+      <span class="text"><b>Read pages on any site</b><span class="muted small">Off: a tab is shared when you click the Cognitrix button on it, or site by site. On: the side panel can read whichever tab you are on when you ask. The browser will ask you to confirm.</span></span>
+    </label>
+    <label class="switch">
+      <input type="checkbox" id="paused">
+      <span class="text"><b>Pause</b><span class="muted small">Nothing is shared while paused. The link stays.</span></span>
+    </label>
+  </div>
+
+  <p class="muted small" style="margin-top:18px">Agents cannot click, type or open tabs in this browser. Shortcut: Alt+Shift+K opens the side panel.</p>
+</div>
+<script type="module" src="src/options.js"></script>
+</body>
+</html>
