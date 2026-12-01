@@ -1,10 +1,10 @@
 // The side panel: ask an agent about the page you are on, and send pages on.
 
-import { ask, lists, send } from './lib/api.js';
+import { ApiError, ask, lists, send, stop } from './lib/api.js';
 import { escapeHtml, renderMarkdown } from './lib/markdown.js';
 import { MAX_TEXT, readPage } from './lib/page.js';
 import { capture } from './lib/shot.js';
-import { KINDS, doneText, nameOf, sendBody, targetOf, webLink } from './lib/send.js';
+import { KINDS, doneText, nameOf, sendBody, targetOf, webLink, whatIsSent } from './lib/send.js';
 import { hostOf, originPattern, readable } from './lib/server.js';
 import { keepConnected } from './lib/socket.js';
 import { linked, load, onChange, save, takeIntent } from './lib/store.js';
@@ -17,10 +17,11 @@ const state = {
   data: { agents: [], chats: [], projects: [], collections: [] },
   tab: null,            // { id, url, title, canRead }
   include: true,        // send the page with the next message
-  selection: '',        // from the right-click menu
+  selection: null,      // from the right-click menu: { text, tabId, url } of the page it was made on
   sessionId: '',
   busy: false,
   abort: null,
+  stopWanted: false,    // Stop was pressed before the turn's chat was known
   connection: null,
   sendPage: null,       // the page the Send dialog is about
 };
@@ -64,6 +65,8 @@ async function lookAtTab(known) {
     title = seen.title;
   }
   state.tab = { id: tab.id, url, title, canRead: Boolean(seen), active: tab.active, windowId: tab.windowId };
+  // A selection belongs to the page it was made on, and nowhere else.
+  if (state.selection && (state.selection.tabId !== tab.id || state.selection.url !== url)) state.selection = null;
   drawChip();
 }
 
@@ -127,18 +130,62 @@ function explainSharing() {
     + 'To stop being asked, turn on "Read pages on any site" in settings.', 'warn', [['Settings', openSettings]]);
 }
 
+/** The tab is not showing what the panel says it is (another tab came to the front, or it went to another page). */
+class Moved extends Error {}
+
+const MOVED = 'This tab changed while it was being read, so nothing was sent. Check the page shown below, then try again.';
+const PAUSED = 'This browser is paused. Nothing is shared until you turn it back on in settings.';
+const PAGE_OFF = '"Ask about pages" is off, so pages are not sent from this browser. Turn it on in settings.';
+
+/** The tab as it is now, if it still shows the document `page` was read from. */
+async function sameDocument(tab, page) {
+  const now = await chrome.tabs.get(tab.id).catch(() => null);
+  if (!now || now.windowId !== tab.windowId) return null;
+  const seen = await inject(tab.id, () => ({ url: location.href, doc: performance.timeOrigin }));
+  return seen && seen.url === page.url && seen.doc === page.doc ? now : null;
+}
+
+/** The saved choices as they are now (not as they were when the panel was
+ *  drawn), applied to a page about to leave: '' when it may go, or why not. */
+async function mayShare(page) {
+  const config = await load();
+  state.config = config;
+  if (!linked(config)) return 'unlinked';
+  if (config.paused) return 'paused';
+  if (page && config.page === false) return 'off';
+  if (page && config.picture === false) delete page.shot;
+  return '';
+}
+
+function refuse(why) {
+  if (why === 'unlinked') showUnlinked();
+  else banner(why === 'paused' ? PAUSED : PAGE_OFF, 'warn', [['Settings', openSettings]]);
+}
+
+/** Read the page the chip shows. Null when it can't be read or isn't shared;
+ *  throws Moved when the tab no longer shows that page. The text, the
+ *  selection and the picture all come from one document in one tab. */
 async function readCurrent() {
   const tab = state.tab;
-  if (!tab || state.config?.page === false) return null;
+  if (!tab || (await mayShare({}))) return null;
+  if (!pinned) {
+    const front = await activeTab();
+    if (!front || front.id !== tab.id) throw new Moved();
+  }
   const page = await inject(tab.id, readPage, [MAX_TEXT]);
   if (!page) return null;
-  if (state.selection && !page.selection) page.selection = state.selection;
+  if (page.url !== tab.url) throw new Moved();
+  const chosen = state.selection;
+  if (chosen && chosen.tabId === tab.id && chosen.url === page.url && !page.selection) page.selection = chosen.text;
   if (state.config.picture !== false) {
-    // The tab may have changed since the chip was drawn: only picture the one that was read.
-    const now = await chrome.tabs.get(tab.id).catch(() => null);
-    const shot = now && (!now.url || now.url === page.url) ? await capture(now) : '';
-    if (shot) page.shot = shot;
+    // The browser pictures whichever tab is in front of the window: take it
+    // only while that is this document, and keep it only if it still was after.
+    const before = await sameDocument(tab, page);
+    const shot = before?.active ? await capture(before) : '';
+    const after = shot ? await sameDocument(tab, page) : null;
+    if (shot && after?.active) page.shot = shot;
   }
+  delete page.doc;
   return page;
 }
 
@@ -250,54 +297,119 @@ function explain(error) {
   return error.message || 'Something went wrong.';
 }
 
+function openChat() {
+  if (state.sessionId) chrome.tabs.create({ url: webLink(state.config.server, { session_id: state.sessionId }) });
+}
+
+/** End the turn on the server. Closing the stream alone would leave it running. */
+function stopTurn() {
+  state.stopWanted = true;
+  if (!state.turnStarted) return; // asked for as soon as the server says which chat it is
+  const listening = state.abort;
+  stop(state.sessionId).catch(() => {}).finally(() => setTimeout(() => listening?.abort(), 3000));
+}
+
 async function submit(text) {
   if (state.busy) return;
-  const agentId = $('agent').value;
-  const message = String(text ?? $('input').value).trim();
-  if (!agentId) {
-    banner('You have no agents yet. Make one in Cognitrix first.', 'warn');
-    return;
-  }
-  const wantsPage = state.include && state.config.page !== false && state.tab?.canRead;
-  const page = wantsPage ? await readCurrent() : null;
-  if (!message && !page) return;
-  banner('');
-  $('input').value = '';
-  grow();
-  addMessage('user', message || 'Summarize this page', page);
-  const reply = addMessage('agent', '');
-  reply.classList.add('dots');
+  // Before anything is awaited: a second Enter or click must find the panel busy.
   setBusy(true);
-  state.abort = new AbortController();
+  state.stopWanted = false;
+  state.turnStarted = false;
+  const message = String(text ?? $('input').value).trim();
+  let page = null;
+  let reply = null;
+  let asked = null;
+  let delivered = false; // the server took the message (and the page with it)
+  let stopped = false;
+  let waiting = false;
   let textSoFar = '';
   try {
+    const agentId = $('agent').value;
+    if (!agentId) {
+      banner('You have no agents yet. Make one in Cognitrix first.', 'warn');
+      return;
+    }
+    let why = await mayShare(null);
+    if (why) {
+      refuse(why);
+      return;
+    }
+    if (state.include && state.config.page !== false && state.tab?.canRead) page = await readCurrent();
+    if ((!message && !page) || state.stopWanted) return;
+    // Reading takes a moment: pause, "Ask about pages" or the picture may have been switched off meanwhile.
+    why = await mayShare(page);
+    if (why) {
+      page = null;
+      refuse(why);
+      return;
+    }
+    banner('');
+    $('input').value = '';
+    grow();
+    asked = addMessage('user', message || 'Summarize this page', page);
+    reply = addMessage('agent', '');
+    reply.classList.add('dots');
+    state.abort = new AbortController();
     await ask({ agent_id: agentId, message, page: page || undefined, session_id: state.sessionId || undefined,
       project_id: state.sessionId ? undefined : state.config.projectId || undefined },
     (event, data) => {
-      if (event === 'chunk') {
+      if (event === 'start') {
+        delivered = true;
+        state.turnStarted = true;
+        state.sessionId = String(data.session_id || state.sessionId);
+        $('open').disabled = !state.sessionId;
+        if (state.stopWanted) stopTurn();
+      } else if (event === 'chunk') {
+        if (waiting) banner(''); // it was answered: the turn is moving again
+        waiting = false;
         textSoFar += String(data.content || '');
         reply.classList.remove('dots');
         reply.innerHTML = renderMarkdown(textSoFar);
         $('messages').scrollTop = $('messages').scrollHeight;
-      } else if (event === 'done') {
-        state.sessionId = String(data.session_id || state.sessionId);
+      } else if (event === 'waiting') {
+        waiting = Boolean(data.on);
+        if (data.on) {
+          banner(data.on === 'approval' ? 'The agent needs your OK before it goes on. Answer in Cognitrix.'
+            : 'The agent has a question for you. Answer it in Cognitrix.', 'warn', [['Open in Cognitrix', openChat, true]]);
+        } else banner('');
+      } else if (event === 'stopped') {
+        stopped = true;
       } else if (event === 'error') {
         throw new Error(String(data.detail || 'The agent could not finish.'));
       }
     }, state.abort.signal);
-    if (!textSoFar) reply.textContent = '(No reply)';
+    if (waiting) banner('');
+    if (!textSoFar) reply.textContent = stopped ? 'Stopped.' : '(No reply)';
   } catch (error) {
-    if (error?.name === 'AbortError') {
+    if (error instanceof Moved) {
+      await lookAtTab();
+      banner(MOVED, 'warn');
+    } else if (!reply) {
+      banner(explain(error), 'warn');
+    } else if (error?.name === 'AbortError') {
       if (!textSoFar) reply.textContent = 'Stopped.';
+    } else if (delivered && !(error instanceof ApiError) && error?.name === 'TypeError') {
+      // The connection dropped; the turn itself goes on.
+      banner('Lost the connection to Cognitrix. The agent is still working on this: open the chat to see its reply.',
+        'warn', [['Open in Cognitrix', openChat, true]]);
+      if (!textSoFar) reply.remove();
     } else {
       reply.className = 'msg error';
       reply.textContent = explain(error);
     }
   } finally {
-    reply.classList.remove('dots');
-    // The page went with this message; later ones in the same chat don't need it again.
-    if (page) state.include = false;
-    state.selection = '';
+    reply?.classList.remove('dots');
+    if (delivered) {
+      // The page went with this message; later ones in the same chat don't need it again.
+      if (page) state.include = false;
+      state.selection = null;
+    } else if (asked) {
+      // Nothing was taken: the question, the page and the selection stay for another try.
+      asked.remove();
+      if (!$('input').value) $('input').value = message;
+      grow();
+    }
+    state.abort = null;
     setBusy(false);
     drawChip();
     $('open').disabled = !state.sessionId;
@@ -307,7 +419,7 @@ async function submit(text) {
 function newChat() {
   state.sessionId = '';
   state.include = true;
-  state.selection = '';
+  state.selection = null;
   $('messages').replaceChildren();
   $('open').disabled = true;
   emptyState();
@@ -325,24 +437,49 @@ function grow() {
 // ---------------------------------------------------------------------------
 
 async function openSend(intent) {
-  if (!linked(state.config)) return;
+  let why = await mayShare({});
+  if (why) {
+    refuse(why);
+    return;
+  }
   let page = null;
   if (intent?.linkOnly) page = { url: intent.url, title: intent.title || intent.url, text: '', selection: '' };
-  else page = (await readCurrent()) || (state.tab?.url ? { url: state.tab.url, title: state.tab.title, text: '', selection: '' } : null);
+  else {
+    try {
+      page = (await readCurrent()) || (state.tab?.url ? { url: state.tab.url, title: state.tab.title, text: '', selection: '' } : null);
+    } catch (error) {
+      if (!(error instanceof Moved)) throw error;
+      await lookAtTab();
+      banner(MOVED, 'warn');
+      return;
+    }
+  }
   if (!page || !/^https?:\/\//i.test(page.url || '')) {
     explainSharing();
     return;
   }
+  why = await mayShare(page);
+  if (why) {
+    refuse(why);
+    return;
+  }
   state.sendPage = page;
-  $('send-page').textContent = `${page.title || page.url}${page.text ? '' : ' (address only)'}`;
+  $('send-page').textContent = page.title || page.url;
   $('send-note').value = '';
   $('send-error').classList.add('hidden');
   drawSend();
   $('send-dialog').showModal();
 }
 
+function dropSend() {
+  state.sendPage = null;
+  if ($('send-dialog').open) $('send-dialog').close();
+}
+
 function drawSend() {
   const kind = $('send-kind').value || 'agent';
+  // Said from what will actually be sent, for where it is going.
+  $('send-what').textContent = whatIsSent(kind, state.sendPage);
   const target = targetOf(kind);
   $('send-agent-row').classList.toggle('hidden', kind === 'knowledge' || kind === 'chat');
   $('send-note-row').classList.toggle('hidden', kind === 'knowledge');
@@ -355,19 +492,30 @@ function drawSend() {
 
 async function submitSend(event) {
   event.preventDefault();
+  if ($('send-go').disabled || !state.sendPage) return;
+  $('send-go').disabled = true;
   const kind = $('send-kind').value;
+  // The dialog may have been open a while: the choices as they are now decide.
+  const why = await mayShare(state.sendPage);
+  if (why) {
+    $('send-go').disabled = false;
+    dropSend();
+    refuse(why);
+    return;
+  }
+  drawSend();
   const made = sendBody({ kind, page: state.sendPage, note: $('send-note').value, agentId: $('send-agent').value,
     targetId: $('send-target').value, chats: state.data.chats });
   const error = $('send-error');
   if (made.error) {
     error.textContent = made.error;
     error.classList.remove('hidden');
+    $('send-go').disabled = false;
     return;
   }
-  $('send-go').disabled = true;
   try {
     const result = await send(made.body);
-    $('send-dialog').close();
+    dropSend();
     const link = webLink(state.config.server, result);
     banner(doneText(kind), '', link ? [['Open in Cognitrix', () => chrome.tabs.create({ url: link })]] : []);
   } catch (err) {
@@ -401,8 +549,7 @@ async function start() {
   $('bottom').classList.remove('hidden');
   for (const id of ['agent', 'new', 'sendto']) $(id).disabled = false;
   $('open').disabled = !state.sessionId;
-  banner(state.config.paused ? 'This browser is paused. Nothing is shared until you turn it back on in settings.' : '',
-    'warn', [['Settings', openSettings]]);
+  banner(state.config.paused ? PAUSED : '', 'warn', [['Settings', openSettings]]);
   emptyState();
   state.connection ??= keepConnected({ version, onGone: showUnlinked });
   try {
@@ -417,12 +564,23 @@ async function start() {
 }
 
 async function handleIntent() {
-  const intent = await takeIntent();
+  // Every window's panel hears of a request; only the one in the window it was made in takes it.
+  const here = pinned ? null : (await chrome.windows.getCurrent().catch(() => null))?.id ?? null;
+  const intent = await takeIntent((asked) => (pinned
+    ? asked.tabId == null || asked.tabId === pinned
+    : asked.windowId == null || here == null || asked.windowId === here));
   await lookAtTab(intent);
   if (!intent || !linked(state.config)) return;
+  // It was asked on one tab and page. If something else is in front by now, it is not about that.
+  const tab = state.tab;
+  const onIt = Boolean(tab) && intent.tabId === tab.id && (!intent.url || !tab.url || intent.url === tab.url);
+  if (!intent.linkOnly && intent.tabId != null && !onIt) {
+    if (intent.kind === 'send' || intent.selection) banner(MOVED, 'warn');
+    return;
+  }
   if (intent.kind === 'send') await openSend(intent);
-  else if (intent.selection) {
-    state.selection = intent.selection;
+  else if (intent.selection && tab) {
+    state.selection = { text: intent.selection, tabId: tab.id, url: tab.url };
     state.include = true;
     drawChip();
     $('input').focus();
@@ -436,12 +594,15 @@ async function handleIntent() {
 $('send-kind').append(...KINDS.map((k) => Object.assign(document.createElement('option'), { value: k.id, textContent: k.label })));
 $('send-kind').onchange = drawSend;
 $('send-form').onsubmit = submitSend;
-$('send-cancel').onclick = () => $('send-dialog').close();
+$('send-cancel').onclick = dropSend;
+$('send-dialog').addEventListener('close', () => {
+  state.sendPage = null; // nothing read from a page is kept once the dialog is gone
+});
 $('settings').onclick = openSettings;
 $('new').onclick = newChat;
 $('sendto').onclick = () => openSend(null);
-$('open').onclick = () => state.sessionId && chrome.tabs.create({ url: webLink(state.config.server, { session_id: state.sessionId }) });
-$('go').onclick = () => (state.busy ? state.abort?.abort() : submit());
+$('open').onclick = openChat;
+$('go').onclick = () => (state.busy ? stopTurn() : submit());
 $('agent').onchange = async () => {
   await save({ agentId: $('agent').value });
   newChat();
@@ -456,7 +617,7 @@ $('input').onkeydown = (event) => {
 
 chrome.tabs.onActivated.addListener(() => lookAtTab());
 chrome.tabs.onUpdated.addListener((tabId, change) => {
-  if (state.tab && tabId === state.tab.id && (change.status === 'complete' || change.title)) lookAtTab();
+  if (state.tab && tabId === state.tab.id && (change.status === 'complete' || change.title || change.url)) lookAtTab();
 });
 chrome.storage.session.onChanged.addListener((changes) => {
   if (changes.intent?.newValue) handleIntent();
@@ -473,12 +634,25 @@ onChange(async (changes) => {
     }
     return;
   }
-  if ('page' in changes || 'paused' in changes) {
+  if ('page' in changes || 'paused' in changes || 'picture' in changes) {
+    // A page already read for the Send dialog goes when sharing is switched off; its picture goes with the picture switch.
+    if (state.sendPage) {
+      if (state.config.paused || state.config.page === false) dropSend();
+      else if (state.config.picture === false) {
+        delete state.sendPage.shot;
+        drawSend();
+      }
+    }
+    if ('picture' in changes && !('page' in changes || 'paused' in changes)) return;
     await state.connection?.state();
-    banner(state.config.paused ? 'This browser is paused. Nothing is shared until you turn it back on in settings.' : '',
-      'warn', [['Settings', openSettings]]);
+    banner(state.config.paused ? PAUSED : '', 'warn', [['Settings', openSettings]]);
     drawChip();
   }
 });
+
+// Back in use (this window's panel got the focus): be the one connected again.
+const wake = () => document.visibilityState === 'visible' && state.connection?.wake();
+document.addEventListener('visibilitychange', wake);
+window.addEventListener('focus', wake);
 
 start();

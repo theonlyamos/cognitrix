@@ -186,7 +186,9 @@ async def _make_device(user_id: str, *, name: str, platform: str, folders: Any, 
         tailnet_node=str(tailnet_node or '')[:80],
         client=BROWSER if client == BROWSER else '',
     )
-    await device.save()
+    # With its id already set, so the insert works on PostgreSQL and MySQL too.
+    from cognitrix.common.rows import insert_new
+    await insert_new(device)
     return device, token
 
 

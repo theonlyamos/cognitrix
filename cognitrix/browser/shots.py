@@ -80,18 +80,32 @@ def _prune(folder: Path) -> None:
 def find(user_id: str, shot_id: str) -> tuple[Path, str] | None:
     """(file, media type) of one of this person's pictures, or None.
 
-    The file is picked from what is in the person's folder, by name; no path
-    is built from the id that was asked for."""
+    Only this person's folder is looked in, and the file is picked from what
+    is in it by name; no path is built from the id that was asked for."""
     if not user_id or not _ID.match(str(shot_id or '')):
         return None
     wanted = {f'{shot_id}.{kind}': media for kind, media in _KINDS.items()}
-    root = _root()
     try:
-        folders = [d for d in root.iterdir() if d.is_dir() and d.name == _folder(user_id).name]
-        for folder in folders:
-            for path in folder.iterdir():
-                if path.name in wanted and path.is_file():
-                    return path, wanted[path.name]
+        for path in _folder(user_id).iterdir():
+            if path.name in wanted and path.is_file():
+                return path, wanted[path.name]
     except OSError:
         return None
     return None
+
+
+def remove_all(user_id: str) -> int:
+    """Delete every picture kept for a person (their account is being removed)."""
+    if not user_id:
+        return 0
+    folder = _folder(user_id)
+    count = 0
+    try:
+        for path in folder.iterdir():
+            if path.is_file():
+                path.unlink()
+                count += 1
+        folder.rmdir()
+    except OSError:
+        pass
+    return count

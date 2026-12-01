@@ -2,7 +2,7 @@
 // it has run out, the linked browser's own token gets a new one.
 
 import { readEvents } from './sse.js';
-import { forgetLink, load, powers, save } from './store.js';
+import { forgetLink, load, powers, sameLink, save } from './store.js';
 
 export class ApiError extends Error {
   constructor(message, status = 0, code = '') {
@@ -47,41 +47,52 @@ async function raw(server, path, { method = 'GET', body, token = '', signal } = 
   }
 }
 
-let renewing = null;
+const CHANGED = 'This browser was linked again while that was on its way. Try again.';
+const renewals = new Map(); // one renewal at a time for each link
 
-/** A fresh sign-in token from the linked browser's token, or '' when the link is gone. */
-export async function renew() {
-  renewing ??= (async () => {
-    const config = await load();
-    if (!config.server || !config.deviceToken) return '';
-    const response = await raw(config.server, '/browser/session', { method: 'POST', token: config.deviceToken });
-    if (response.status === 401) {
-      await forgetLink();
-      return '';
-    }
-    if (!response.ok) throw await failure(response);
-    const token = String((await response.json()).access_token || '');
-    await save({ token });
-    return token;
-  })().finally(() => {
-    renewing = null;
-  });
-  return renewing;
+/** A fresh sign-in token for the link in `config` (the saved one when left
+ *  out), or '' when the server says that link is gone. Everything stays with
+ *  that link: the request goes to its server, and the new token is saved (or
+ *  the link forgotten) only if it is still the link this browser has. */
+export async function renew(config) {
+  const link = config || (await load());
+  if (!link.server || !link.deviceToken) return '';
+  const key = `${link.server}\n${link.deviceToken}`;
+  let running = renewals.get(key);
+  if (!running) {
+    running = (async () => {
+      const response = await raw(link.server, '/browser/session', { method: 'POST', token: link.deviceToken });
+      if (response.status === 401) {
+        await forgetLink(link);
+        return '';
+      }
+      if (!response.ok) throw await failure(response);
+      const token = String((await response.json()).access_token || '');
+      if (!(await sameLink(link))) throw new ApiError(CHANGED, 0, 'changed');
+      await save({ token });
+      return token;
+    })().finally(() => renewals.delete(key));
+    renewals.set(key, running);
+  }
+  return running;
 }
 
-/** A signed-in call. Returns the Response (ok or not is the caller's to read with `json`/`stream`). */
+/** A signed-in call. Returns the Response (ok or not is the caller's to read with `json`/`stream`).
+ *  The call, its retry and anything it changes belong to the link saved when
+ *  it began; if the browser is linked again meanwhile, the answer is dropped. */
 export async function call(path, options = {}) {
   const config = await load();
   if (!config.server) throw new ApiError('Add your Cognitrix server in the extension settings first.', 0, 'no_server');
   let response = await raw(config.server, path, { ...options, token: config.token });
   if (response.status === 401 && config.deviceToken) {
-    const token = await renew();
+    const token = await renew(config);
     if (!token) throw new ApiError('This browser is not linked any more. Link it again in the extension settings.', 401, 'not_linked');
     response = await raw(config.server, path, { ...options, token });
   }
+  if (!(await sameLink(config))) throw new ApiError(CHANGED, 0, 'changed');
   if (!response.ok) {
     const error = await failure(response);
-    if (error.code === 'not_linked') await forgetLink();
+    if (error.code === 'not_linked') await forgetLink(config);
     throw error;
   }
   return response;
@@ -118,34 +129,58 @@ export async function link(server, code, name, platform, version) {
   return device;
 }
 
-/** End this browser's sign-in on the server (which unlinks it) and forget it here. */
+/** End this browser's sign-in on the server (which unlinks it), then forget
+ *  it here. Returns whether the server confirmed: when it didn't, the link is
+ *  kept so the person can try again, or choose to forget it here anyway
+ *  (`forgetHere`) and end it in Cognitrix, Settings, Sign-ins. */
 export async function unlink() {
   const config = await load();
-  try {
-    if (config.server && config.deviceToken) {
-      const token = config.token || (await renew());
-      if (token) {
-        let response = await raw(config.server, '/auth/sign-ins/sign-out', { method: 'POST', token });
-        if (response.status === 401) {
-          const fresh = await renew();
-          if (fresh) response = await raw(config.server, '/auth/sign-ins/sign-out', { method: 'POST', token: fresh });
-        }
-      }
-    }
-  } catch {
-    // Unreachable: the person can still end it in Settings, Sign-ins.
+  if (!config.server || !config.deviceToken) {
+    await forgetLink();
+    return true;
   }
-  await forgetLink();
+  const signOut = (token) => raw(config.server, '/auth/sign-ins/sign-out', { method: 'POST', token });
+  let confirmed = false;
+  try {
+    let response = config.token ? await signOut(config.token) : null;
+    if (!response || response.status === 401) {
+      // '' means the server no longer knows this link: it is already ended there.
+      const fresh = await renew(config);
+      if (!fresh) return true;
+      response = await signOut(fresh);
+    }
+    confirmed = response.ok;
+  } catch {
+    confirmed = false;
+  }
+  if (confirmed) await forgetLink(config);
+  return confirmed;
 }
 
-/** Ask an agent; onEvent gets ('chunk' | 'error' | 'done', data) as the reply streams. */
+export function forgetHere() {
+  return forgetLink();
+}
+
+/** Ask an agent. onEvent gets (event, data) as the turn goes: 'start' (the
+ *  chat's id), 'chunk', 'waiting' (on: 'approval' | 'question' | ''),
+ *  'stopped', 'error', 'done'. Aborting only stops listening; `stop` ends the turn. */
 export async function ask(body, onEvent, signal) {
   const response = await call('/browser/ask', { method: 'POST', body, signal });
   await readEvents(response, onEvent);
 }
 
+/** Stop the turn a chat is working on. */
+export function stop(sessionId) {
+  return json('/agents/stop', { method: 'POST', body: { session_id: sessionId } });
+}
+
 export function send(body) {
   return json('/browser/send', { method: 'POST', body });
+}
+
+/** The chats a page can be sent to: one agent's chats. A group chat has no single agent to hand it to. */
+export function agentChats(chats) {
+  return (chats || []).filter((c) => c && c.kind !== 'team' && !c.team_id && !c.archived);
 }
 
 /** Lists the pickers show. Each returns [] rather than failing the whole panel. */
@@ -160,7 +195,7 @@ export async function lists() {
   };
   const [agents, chats, projects, collections] = await Promise.all([
     safe('/agents', (d) => (Array.isArray(d) ? d : d.agents)),
-    safe('/sessions/chats', (d) => (Array.isArray(d) ? d : d.chats || d.sessions)),
+    safe('/sessions/chats', (d) => agentChats(Array.isArray(d) ? d : d.chats || d.sessions)),
     safe('/projects', (d) => (Array.isArray(d) ? d : d.projects)),
     safe('/knowledge', (d) => (Array.isArray(d) ? d : d.collections)),
   ]);

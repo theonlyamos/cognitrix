@@ -2,21 +2,30 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
-import { errorOf } from '../src/lib/api.js';
+import { agentChats, call, errorOf, renew, unlink } from '../src/lib/api.js';
 import { codeProblem } from '../src/lib/link.js';
 import { escapeHtml, renderMarkdown } from '../src/lib/markdown.js';
-import { doneText, sendBody, targetOf, webLink } from '../src/lib/send.js';
-import { browserName, hostOf, normalizeServer, originPattern, readable } from '../src/lib/server.js';
+import { doneText, sendBody, targetOf, webLink, whatIsSent } from '../src/lib/send.js';
+import { browserName, hostOf, isPlain, normalizeServer, originPattern, readable } from '../src/lib/server.js';
 import { fitSize } from '../src/lib/shot.js';
 import { hello, socketUrl } from '../src/lib/socket.js';
 import { takeEvents } from '../src/lib/sse.js';
-import { linked, powers } from '../src/lib/store.js';
+import { forgetLink, linked, load, powers, takeIntent } from '../src/lib/store.js';
 
 test('a typed server address becomes an origin', () => {
   assert.equal(normalizeServer('cognitrix.example.com'), 'https://cognitrix.example.com');
   assert.equal(normalizeServer(' https://cog.example.com/settings?x=1 '), 'https://cog.example.com');
   assert.equal(normalizeServer('localhost:8000'), 'http://localhost:8000');
-  assert.equal(normalizeServer('192.168.1.20:8000'), 'http://192.168.1.20:8000');
+  assert.equal(normalizeServer('127.0.0.1:8000'), 'http://127.0.0.1:8000');
+  assert.equal(normalizeServer('[::1]:8000'), 'http://[::1]:8000');
+  // Another machine, even on a private network, gets an encrypted connection unless http is typed out.
+  for (const host of ['192.168.1.20:8000', '10.0.0.5', '172.16.4.4', '100.100.1.1', 'box.local', 'box.tail1234.ts.net', '127.evil.example']) {
+    assert.equal(normalizeServer(host), `https://${host}`);
+  }
+  assert.equal(normalizeServer('http://192.168.1.20:8000'), 'http://192.168.1.20:8000');
+  assert.equal(isPlain('http://192.168.1.20:8000'), true);
+  assert.equal(isPlain('http://localhost:8000'), false);
+  assert.equal(isPlain('https://cog.example.com'), false);
   assert.equal(normalizeServer('http://cog.example.com'), 'http://cog.example.com');
   assert.equal(normalizeServer('ftp://cog.example.com'), '');
   assert.equal(normalizeServer('https://me:pw@cog.example.com'), '');
@@ -77,7 +86,10 @@ test('send bodies name the right target', () => {
     { kind: 'chat', page, note: '', agent_id: 'a9', session_id: 'c1' });
   assert.equal(sendBody({ kind: 'chat', page, targetId: 'nope', chats: [] }).error, 'Pick a chat.');
   assert.equal(sendBody({ kind: 'project', page, agentId: 'a1', targetId: 'p1' }).body.project_id, 'p1');
-  assert.equal(sendBody({ kind: 'knowledge', page, targetId: 'k1' }).body.collection_id, 'k1');
+  // Knowledge reads the address itself: no text, selection or picture goes with it.
+  const full = { ...page, selection: 'secret', shot: 'data:image/jpeg;base64,AAAA' };
+  assert.deepEqual(sendBody({ kind: 'knowledge', page: full, note: 'x', targetId: 'k1' }).body,
+    { kind: 'knowledge', note: '', collection_id: 'k1', page: { url: 'https://example.com', title: 'Example' } });
   assert.ok(sendBody({ kind: 'knowledge', page: { url: 'chrome://x' }, targetId: 'k1' }).error);
   assert.equal(sendBody({ kind: 'task', page, agentId: 'a1' }).body.kind, 'task');
   assert.equal(targetOf('agent'), null);
@@ -125,4 +137,122 @@ test('the manifest asks for no site access up front and never for acting', () =>
     assert.ok(!manifest.permissions.includes(forbidden), forbidden);
   }
   assert.equal(manifest.content_scripts, undefined);
+});
+
+test('the send dialog says what will really be sent', () => {
+  const address = { url: 'https://example.com', title: 'Example', text: '', selection: '' };
+  assert.equal(whatIsSent('agent', address), 'Sends the address only.');
+  assert.equal(whatIsSent('agent', { ...address, shot: 'data:x' }), 'Sends a picture of the tab.');
+  assert.equal(whatIsSent('task', { ...address, text: 'Hi', shot: 'data:x' }), 'Sends the page text and a picture of the tab.');
+  assert.equal(whatIsSent('chat', { ...address, text: 'Hi', selection: 'H' }), 'Sends the page text and your selection.');
+  assert.match(whatIsSent('knowledge', { ...address, text: 'Hi', shot: 'data:x' }), /address only/);
+});
+
+test('group chats are not offered as a place to send a page', () => {
+  const chats = [{ id: 'c1', agent_id: 'a1' }, { id: 'c2', kind: 'team', agent_id: null, team_id: 't1' }, { id: 'c3', agent_id: 'a1', archived: true }];
+  assert.deepEqual(agentChats(chats).map((c) => c.id), ['c1']);
+  assert.deepEqual(agentChats(undefined), []);
+});
+
+// --- a stand-in browser: saved values, and a server that can be told what to answer
+
+function fakeBrowser(saved) {
+  const local = { ...saved };
+  const session = {};
+  const area = (data) => ({
+    async get(keys) {
+      const names = typeof keys === 'string' ? [keys] : keys;
+      return Object.fromEntries(names.filter((k) => k in data).map((k) => [k, data[k]]));
+    },
+    async set(patch) {
+      Object.assign(data, patch);
+    },
+    async remove(key) {
+      delete data[key];
+    },
+  });
+  globalThis.chrome = { storage: { local: area(local), session: area(session) } };
+  return { local, session };
+}
+
+function fakeServer(answer) {
+  const seen = [];
+  globalThis.fetch = async (url, options) => {
+    const request = { url: String(url), token: (options.headers.Authorization || '').replace('Bearer ', '') };
+    seen.push(request);
+    const [status, body] = await answer(request, seen.length);
+    return { status, ok: status >= 200 && status < 300, json: async () => body };
+  };
+  return seen;
+}
+
+const OLD = { server: 'https://old.example', token: 'old-token', deviceToken: 'cgxd_old', deviceId: 'd1', account: 'Ada' };
+const NEW = { server: 'https://new.example', token: 'new-token', deviceToken: 'cgxd_new', deviceId: 'd2', account: 'Ada' };
+
+test('a renewal stays with the server it was for', async () => {
+  const { local } = fakeBrowser(OLD);
+  const seen = fakeServer(async (request) => {
+    if (request.url.endsWith('/browser/session')) {
+      Object.assign(local, NEW); // the person links another server while this is on its way
+      return [200, { access_token: 'renewed-for-old' }];
+    }
+    return [401, { detail: 'Expired' }];
+  });
+  await assert.rejects(call('/agents'), (error) => error.code === 'changed');
+  // Nothing went to the new server, and its sign-in was not replaced by the old server's answer.
+  assert.ok(seen.every((request) => request.url.startsWith('https://old.example/')));
+  assert.equal(local.token, 'new-token');
+  assert.equal(local.deviceToken, 'cgxd_new');
+});
+
+test('an old link ending does not undo a new one', async () => {
+  const { local } = fakeBrowser(OLD);
+  fakeServer(async () => {
+    Object.assign(local, NEW);
+    return [401, { detail: 'Gone' }];
+  });
+  assert.equal(await renew(OLD), '');
+  assert.equal(local.deviceToken, 'cgxd_new');
+  assert.equal(await forgetLink(OLD), false);
+  assert.equal(await forgetLink(NEW), true);
+  assert.equal((await load()).deviceToken, '');
+});
+
+test('a renewed token is used on the same server and saved', async () => {
+  const { local } = fakeBrowser(OLD);
+  const seen = fakeServer(async (request) => {
+    if (request.url.endsWith('/browser/session')) return [200, { access_token: 'fresh' }];
+    return request.token === 'fresh' ? [200, [{ id: 'a1' }]] : [401, {}];
+  });
+  assert.deepEqual(await (await call('/agents')).json(), [{ id: 'a1' }]);
+  assert.equal(local.token, 'fresh');
+  assert.deepEqual(seen.map((r) => r.token), ['old-token', 'cgxd_old', 'fresh']);
+});
+
+test('unlinking says whether the server confirmed it', async () => {
+  let { local } = fakeBrowser(OLD);
+  globalThis.fetch = async () => {
+    throw new TypeError('offline');
+  };
+  assert.equal(await unlink(), false);
+  assert.equal(local.deviceToken, 'cgxd_old'); // kept, so it can be tried again
+  fakeServer(async () => [500, {}]);
+  assert.equal(await unlink(), false);
+  assert.equal(local.deviceToken, 'cgxd_old');
+  fakeServer(async () => [200, {}]);
+  assert.equal(await unlink(), true);
+  assert.equal(local.deviceToken, '');
+  // The server no longer knows the link at all: that is ended too.
+  ({ local } = fakeBrowser(OLD));
+  fakeServer(async () => [401, {}]);
+  assert.equal(await unlink(), true);
+  assert.equal(local.deviceToken, '');
+});
+
+test('a request from the right-click menu goes only to the panel it is for', async () => {
+  const { session } = fakeBrowser({});
+  session.intent = { kind: 'ask', tabId: 7, windowId: 2, at: Date.now() };
+  assert.equal(await takeIntent((intent) => intent.windowId === 1), null);
+  assert.equal((await takeIntent((intent) => intent.windowId === 2)).tabId, 7);
+  assert.equal(await takeIntent(), null);
 });

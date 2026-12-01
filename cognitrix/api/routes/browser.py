@@ -120,7 +120,25 @@ async def session_token(request: Request) -> dict[str, Any]:
         raise gone
     if not await signins.is_live(str(device.sign_in_sid), str(user.id)):
         raise gone
+    if await _signed_in_before_cutoff(user, str(device.sign_in_sid)):
+        # The password was reset (or every device signed out) after this
+        # browser linked: its link ends with the rest.
+        await signins.end(str(user.id), str(device.sign_in_sid))
+        raise gone
     return {'access_token': signins.make_token(user, str(device.sign_in_sid)), 'token_type': 'bearer'}
+
+
+async def _signed_in_before_cutoff(user, sid: str) -> bool:
+    """True when the account's tokens were cut off after this sign-in was made."""
+    from cognitrix import signins
+    from cognitrix.models.sign_in import SignIn
+
+    cutoff = int(getattr(user, 'tokens_valid_after', None) or 0)
+    if not cutoff:
+        return False
+    row = await SignIn.find_one({'sid': sid})
+    made = signins._parse(getattr(row, 'created_at', '')) if row is not None else None
+    return made is None or int(made.timestamp()) < cutoff
 
 
 class Page(BaseModel):
@@ -170,18 +188,73 @@ async def _chat_for(ctx: AuthContext, agent_id: str, session_id: str | None, pro
     return agent, session, tool_context
 
 
+def _start_turn(ctx: AuthContext, session, agent, message: str, tool_context):
+    """Start the turn as a chat run: the one path the web app, chat apps and
+    the extension share, so a chat never has two turns at once, the web app
+    can follow the reply, and an approval the turn needs has somewhere to go
+    (the Inbox and a notification). Nothing is awaited between the check and
+    the start, so two requests can't both pass."""
+    from cognitrix.api.routes.agents import _user_key
+    from cognitrix.sessions import agent_chats
+    from cognitrix.sessions import runs as chat_runs
+
+    key = _user_key(ctx.user)
+    running = chat_runs.get_run(key, str(session.id))
+    if running is not None and running.running:
+        raise HTTPException(status_code=409, detail='This conversation is still working on its last message')
+    run = agent_chats.run_in_background(key, agent, session, message, tool_context=tool_context)
+    run.started_by_agent = False  # the person sent it, from their browser
+    return run
+
+
 @browser_api.post('/ask')
-async def ask(body: AskBody, ctx: AuthContext = Depends(jwt_only)):
-    """One agent turn about the page the person is on, streamed like
-    ``POST /agents/{id}/generate``: ``chunk`` events, then ``done`` with the chat's id."""
-    from cognitrix.api.routes.agents import _stream_generate
+async def ask(body: AskBody, request: Request, ctx: AuthContext = Depends(jwt_only)):
+    """One agent turn about the page the person is on, streamed: ``start``
+    with the chat's id, ``chunk`` events, ``waiting`` while the turn needs
+    the person (an approval or a question, answered in Cognitrix), then
+    ``done``, ``stopped`` or ``error``. Closing the stream does not stop the
+    turn; ``POST /agents/stop`` does."""
+    import json
+
+    from sse_starlette.sse import EventSourceResponse
+
+    from cognitrix.sessions import runs as chat_runs
 
     await _linked(ctx)
     page = body.page.model_dump() if body.page is not None else None
     if not body.message.strip() and not page:
         raise HTTPException(status_code=400, detail='message is required')
     agent, session, tool_context = await _chat_for(ctx, body.agent_id, body.session_id, body.project_id)
-    return _stream_generate(session, agent, browser.page_message(body.message, page, _keep_shot(ctx, page)), tool_context)
+    sid = str(session.id)
+    run = _start_turn(ctx, session, agent, browser.page_message(body.message, page, _keep_shot(ctx, page)), tool_context)
+
+    def event(name: str, **data: Any) -> dict[str, str]:
+        return {'event': name, 'data': json.dumps({'session_id': sid, **data})}
+
+    async def events():
+        yield event('start')
+        async for item in run.follow():
+            if await request.is_disconnected():
+                return
+            if item is chat_runs.IDLE:
+                yield {'event': 'ping', 'data': ''}
+                continue
+            kind = item.get('type')
+            if kind == 'generate' and isinstance(item.get('content'), str):
+                if item['content'] and 'Streaming error:' not in item['content']:
+                    yield event('chunk', content=item['content'])
+            elif kind in ('approval_request', 'question_request'):
+                yield event('waiting', on='approval' if kind == 'approval_request' else 'question')
+            elif kind in ('approval_resolved', 'question_resolved', 'question_answered'):
+                yield event('waiting', on='')
+            elif kind == 'turn_stopped':
+                yield event('stopped')
+            elif kind == 'error':
+                yield event('error', detail='The agent could not finish this turn.')
+            elif kind in chat_runs.TERMINAL_TYPES:
+                yield event('done')
+
+    return EventSourceResponse(events())
 
 
 def _keep_shot(ctx: AuthContext, page: dict[str, Any] | None) -> str:
@@ -199,8 +272,9 @@ async def shot(shot_id: str, ctx: AuthContext = Depends(jwt_only)):
     if found is None:
         raise HTTPException(status_code=404, detail='Picture not found')
     path, media = found
+    # Never kept by the browser: another person signing in on a shared profile must not be handed it.
     return FileResponse(path, media_type=media, headers={
-        'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff'})
+        'Cache-Control': 'private, no-store', 'Vary': 'Authorization', 'X-Content-Type-Options': 'nosniff'})
 
 
 class SendBody(BaseModel):
@@ -211,17 +285,6 @@ class SendBody(BaseModel):
     session_id: str | None = Field(default=None, max_length=80)
     project_id: str | None = Field(default=None, max_length=80)
     collection_id: str | None = Field(default=None, max_length=80)
-
-
-def _in_background(ctx: AuthContext, session, agent, message: str, tool_context) -> None:
-    """Run the turn after the request answered, as a chat run the web app can
-    follow: the reply lands in the chat, a second message waits for this one,
-    and an approval it needs shows in the Inbox."""
-    from cognitrix.api.routes.agents import _user_key
-    from cognitrix.sessions import agent_chats
-
-    run = agent_chats.run_in_background(_user_key(ctx.user), agent, session, message, tool_context=tool_context)
-    run.started_by_agent = False  # the person sent it, from their browser
 
 
 @browser_api.post('/send')
@@ -252,16 +315,17 @@ async def send(body: SendBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str
 
     if not body.agent_id:
         raise HTTPException(status_code=400, detail='agent_id is required')
-    message = browser.page_message(body.note, page, _keep_shot(ctx, page))
-
+    # The picture is kept only once the destination is known to be good.
     if body.kind == 'task':
         from cognitrix.api.routes.agents import _visible_agent_or_404
         from cognitrix.api.routes.tasks import _check_task_references, start_task_run
         from cognitrix.tasks.base import Task
         agent = await _visible_agent_or_404(body.agent_id, ctx)
         title = (body.note.strip().splitlines() or [''])[0][:200] or f"Read: {page.get('title') or page.get('url') or 'a page'}"[:200]
-        task = Task(title=title, description=message, assigned_agents=[str(agent.id)], owner_id=_user_id(ctx))
+        task = Task(title=title, description=browser.page_message(body.note, page),
+                    assigned_agents=[str(agent.id)], owner_id=_user_id(ctx))
         await _check_task_references(ctx, task)
+        task.description = browser.page_message(body.note, page, _keep_shot(ctx, page))
         await task.save()
         run = await start_task_run(str(task.id), None, ctx)
         note_it(f'a new task for {agent.name}')
@@ -275,6 +339,6 @@ async def send(body: SendBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str
         ctx, body.agent_id,
         body.session_id if body.kind == 'chat' else None,
         body.project_id if body.kind == 'project' else None)
-    _in_background(ctx, session, agent, message, tool_context)
+    _start_turn(ctx, session, agent, browser.page_message(body.note, page, _keep_shot(ctx, page)), tool_context)
     note_it(f'a chat with {agent.name}')
     return {'kind': body.kind, 'session_id': str(session.id), 'agent_id': str(agent.id)}

@@ -8,6 +8,7 @@ Persistence rule: ``save()`` once at pairing; later writes are partial
 ``update_one`` calls so a heartbeat can't undo a rename.
 """
 from odbms import Model
+from pydantic import field_validator
 
 
 class PairedDevice(Model):
@@ -34,6 +35,12 @@ class PairedDevice(Model):
     """'' for a PC; 'browser' for a browser linked with the Cognitrix extension (cognitrix/browser)."""
     sent_tasks: str = ''
     """Comma separated ids of tasks this PC handed to the web account (newest last, at most 50)."""
+
+    @field_validator('sign_in_sid', 'tailnet_node', 'client', 'sent_tasks', 'platform', 'version', mode='before')
+    @classmethod
+    def _none_is_empty(cls, value):
+        # Columns added after a PC was paired read back NULL for that PC.
+        return '' if value is None else value
 
 
 MODELS = (PairedDevice,)

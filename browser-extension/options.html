@@ -17,6 +17,7 @@
     <div class="row">
       <button id="open-app">Open Cognitrix</button>
       <button class="danger" id="unlink">Unlink this browser</button>
+      <button class="hidden" id="forget-here">Forget it here anyway</button>
     </div>
     <div class="note hidden" id="linked-note"></div>
   </div>
@@ -28,6 +29,7 @@
     <div class="field">
       <input type="text" id="server" placeholder="cognitrix.example.com" autocomplete="off" spellcheck="false">
     </div>
+    <div class="note warn hidden" id="server-note"></div>
     <div class="note" id="tab-row">
       <button class="primary" id="link-tab">Link with one click</button>
       <span class="muted small">Works when Cognitrix is open and signed in in a tab of this browser.</span>

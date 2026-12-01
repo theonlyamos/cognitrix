@@ -1,8 +1,8 @@
 // The settings page: the server, linking, and what this browser shares.
 
-import { ApiError, link, unlink } from './lib/api.js';
+import { ApiError, forgetHere, link, unlink } from './lib/api.js';
 import { codeProblem, makeCodeInTab } from './lib/link.js';
-import { browserName, normalizeServer, originPattern } from './lib/server.js';
+import { browserName, isPlain, normalizeServer, originPattern } from './lib/server.js';
 import { linked, load, onChange, save } from './lib/store.js';
 
 const $ = (id) => document.getElementById(id);
@@ -20,6 +20,13 @@ async function cognitrixTab(server) {
   return tabs[0] || null;
 }
 
+const PLAIN = 'This address is not encrypted (http). Pages you send and your sign-in could be read by others on the '
+  + 'same network. Use an https address if your server has one.';
+
+function warnIfPlain(server) {
+  note('server-note', isPlain(server) ? PLAIN : '', 'warn');
+}
+
 async function draw() {
   const config = await load();
   const isLinked = linked(config);
@@ -28,9 +35,11 @@ async function draw() {
   $('switches').classList.toggle('hidden', !isLinked);
   if (isLinked) {
     $('linked-title').textContent = `Linked${config.account ? ` to ${config.account}` : ''}`;
-    $('linked-sub').textContent = `${config.name || 'This browser'} · ${config.server}`;
-  } else if (document.activeElement !== $('server')) {
-    $('server').value = config.server || '';
+    $('linked-sub').textContent = `${config.name || 'This browser'} · ${config.server}${isPlain(config.server) ? ' · not encrypted' : ''}`;
+  } else {
+    $('forget-here').classList.add('hidden');
+    if (document.activeElement !== $('server')) $('server').value = config.server || '';
+    warnIfPlain(normalizeServer($('server').value));
   }
   $('page').checked = config.page !== false;
   $('paused').checked = Boolean(config.paused);
@@ -45,6 +54,7 @@ async function serverFromField() {
     note('link-note', 'Type your Cognitrix address first, like cognitrix.example.com.', 'bad');
     return '';
   }
+  warnIfPlain(server);
   const ok = await chrome.permissions.request({ origins: [originPattern(server)] }).catch(() => false);
   if (!ok) {
     note('link-note', 'The extension needs your permission to reach that address.', 'bad');
@@ -101,14 +111,33 @@ $('link-tab').onclick = async () => {
 
 $('server').onchange = async () => {
   const server = normalizeServer($('server').value);
+  warnIfPlain(server);
   if (server) await save({ server });
 };
+$('server').oninput = () => warnIfPlain(normalizeServer($('server').value));
 
 $('unlink').onclick = async () => {
   $('unlink').disabled = true;
-  await unlink();
+  note('linked-note', 'Unlinking…');
+  const confirmed = await unlink();
   $('unlink').disabled = false;
-  note('link-note', 'Unlinked. This browser is signed out of your account.', 'good');
+  if (confirmed) {
+    note('linked-note', '');
+    note('link-note', 'Unlinked. This browser is signed out of your account.', 'good');
+  } else {
+    // Not confirmed: the sign-in may still be live on the server, so say so and keep a way to finish.
+    note('linked-note', 'Could not reach your Cognitrix server, so this browser is still linked there. Try again when '
+      + 'the server can be reached. Or forget the link here, then end it yourself in Cognitrix under Settings, Sign-ins.', 'bad');
+    $('forget-here').classList.remove('hidden');
+  }
+  await draw();
+};
+
+$('forget-here').onclick = async () => {
+  await forgetHere();
+  note('linked-note', '');
+  note('link-note', 'Forgotten here. This browser may still be signed in on the server until you end it in Cognitrix '
+    + 'under Settings, Sign-ins.', 'warn');
   await draw();
 };
 

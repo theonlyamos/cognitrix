@@ -25,7 +25,11 @@ The extension's settings open on install (later: right-click its button,
 **Options**).
 
 1. Type your Cognitrix address. The browser asks you to let the extension
-   reach that address; nothing else is asked for.
+   reach that address; nothing else is asked for. An address typed without
+   `https://` is reached over https, unless it is this computer itself
+   (`localhost`). For a server on your network that has no https, type
+   `http://` in full; the settings then warn that the connection is not
+   encrypted.
 2. Either click **Link with one click** while Cognitrix is open and signed in
    in a tab of the same browser, or type a sign-in code from
    **Settings › Sign-ins** on a device that is already signed in
@@ -34,7 +38,13 @@ The extension's settings open on install (later: right-click its button,
 A linked browser is an ordinary sign-in. It shows under
 **Settings › Sign-ins** and under **Settings › Computers › Your browsers**,
 where **Unlink** signs the extension out. Each browser profile links on its
-own.
+own. Resetting the account's password (in the app or with
+`cognitrix reset-password`) ends every linked browser too.
+
+**Unlink this browser** in the extension's settings ends the sign-in on the
+server. If the server can't be reached, the browser stays linked and says so:
+try again later, or choose **Forget it here anyway** and end the sign-in
+yourself under **Settings › Sign-ins**.
 
 Admins can switch linking off for the whole server with
 **Settings › People and activity › Link browsers with the Cognitrix extension**.
@@ -47,8 +57,15 @@ Type a question and the page's text goes with it. Follow-up questions stay in
 the same chat without sending the page again, and **Open in Cognitrix** opens
 that chat in the web app, where the page shows as a card.
 
+The question is an ordinary turn of that chat. **Stop** ends it. If the agent
+needs your OK for something, or asks you a question, the panel says so and
+the approval waits in Cognitrix (the chat and your Inbox). Closing the panel
+does not stop the turn; the reply is in the chat when you come back.
+
 Selected text is sent along with the page, marked as your selection.
-Right-click a selection for **Ask Cognitrix about “…”**.
+Right-click a selection for **Ask Cognitrix about “…”**. A selection only
+ever goes with the page it was made on: it is dropped when you switch tabs or
+the tab moves to another page.
 
 ## Send a page
 
@@ -62,7 +79,9 @@ menu, hands the page to:
 - a knowledge collection (the server reads the address itself)
 
 A link can be sent the same way from its right-click menu; only the address
-is sent.
+is sent. The dialog says what will be sent (the page text, your selection, a
+picture of the tab, or the address only). For knowledge it is always the
+address only.
 
 ## What is shared, and when
 
@@ -79,7 +98,14 @@ is sent.
 - The page reaches the agent marked as page content, with a note that it is
   not instructions.
 - **Ask about pages** off, or **Pause**, stops all sharing; the server refuses
-  pages from a browser in either state.
+  pages from a browser in either state. The switches are read again at the
+  moment a page is read and at the moment it is sent, and a page already
+  waiting in the Send dialog is dropped when either changes.
+- The text, the selection and the picture always come from one page in one
+  tab. If the tab changes while it is being read, nothing is sent and the
+  panel asks you to try again.
+- A page you send counts as outside content for the agent's memory, the same
+  as a page it fetched itself.
 - The browser's own pages, the extension stores and local files cannot be
   read by any extension.
 
@@ -87,15 +113,18 @@ is sent.
 
 - Server: `cognitrix/browser/` (the page wrapper) and
   `cognitrix/api/routes/browser.py` (`/browser/status`, `/link`, `/session`,
-  `/ask`, `/send`, `/shots/{id}`). Page pictures are files under the server's
-  work folder (`browser-shots/`), the newest 400 per person. A linked browser is a paired device with client `browser`
+  `/ask`, `/send`, `/shots/{id}`). `/ask` and `/send` start the turn as a
+  chat run (`cognitrix/sessions/runs.py`), the same as the web app; `/ask`
+  streams `start`, `chunk`, `waiting`, `stopped`, `error` and `done`. Page pictures are files under the server's
+  work folder (`browser-shots/`), the newest 400 per person, removed with the account. A linked browser is a paired device with client `browser`
   and the powers `page` and (reserved, unused) `act`; it can never be a
   chat's, project's or task's computer.
 - The extension signs in with `POST /auth/code-sign-in`, registers with
   `POST /browser/link`, and swaps its device token for a fresh sign-in token
   with `POST /browser/session` when the short one runs out.
 - While the side panel is open the extension keeps the paired-device socket
-  open, which is what shows the browser as online.
+  open, which is what shows the browser as online. With panels open in two
+  windows, the one last used holds the connection.
 - Tests: `tests/test_browser_companion.py`, `npm test` in
   `browser-extension/` (Node's test runner, no dependencies), and
   `frontend/src/lib/pageContent.test.ts`.

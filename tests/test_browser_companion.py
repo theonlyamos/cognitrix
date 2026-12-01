@@ -221,14 +221,34 @@ def turns(monkeypatch):
         return (SimpleNamespace(user_id='u1', session_id=session_id or 's-new', agent_id='a1'),
                 SimpleNamespace(id=session_id or 's-new'))
 
-    def stream(session, agent, message, tool_context):
-        seen.messages.append(message)
-        return {'streamed': session.id, 'user': tool_context.user_id}
+    class Run:
+        async def follow(self):
+            for item in seen.events:
+                yield item
 
+    def start(ctx, session, agent, message, tool_context):
+        seen.messages.append(message)
+        seen.started.append(session.id)
+        return Run()
+
+    from cognitrix.api.routes import browser as routes
+    seen.events, seen.started = [{'type': 'generate', 'content': 'Hi'}, {'type': 'turn_complete'}], []
     monkeypatch.setattr(agents, '_visible_agent_or_404', agent_or_404)
     monkeypatch.setattr(agents, '_resolve_generate_session', resolve)
-    monkeypatch.setattr(agents, '_stream_generate', stream)
+    monkeypatch.setattr(routes, '_start_turn', start)
     return seen
+
+
+class _Request:
+    async def is_disconnected(self):
+        return False
+
+
+async def _ask(body, ctx=None):
+    """Ask, and read the whole stream: [(event, data)]."""
+    from cognitrix.api.routes import browser as routes
+    out = await routes.ask(body, _Request(), ctx or _ctx())
+    return [(item['event'], json.loads(item['data'] or '{}')) async for item in out.body_iterator]
 
 
 PAGE = {'url': 'https://example.com/post', 'title': 'A post', 'text': 'Hello from the page.'}
@@ -238,13 +258,14 @@ async def test_asking_about_a_page_sends_the_question_then_the_page(db, turns):
     from cognitrix.api.routes import browser as routes
 
     await _link()
-    out = await routes.ask(routes.AskBody(agent_id='a1', message='What is this?', page=routes.Page(**PAGE)), _ctx())
-    assert out == {'streamed': 's-new', 'user': 'u1'}
+    out = await _ask(routes.AskBody(agent_id='a1', message='What is this?', page=routes.Page(**PAGE)))
+    assert out == [('start', {'session_id': 's-new'}), ('chunk', {'session_id': 's-new', 'content': 'Hi'}),
+                   ('done', {'session_id': 's-new'})]
     assert turns.messages[0].startswith('What is this?\n\n<page_content url="https://example.com/post" title="A post">')
-    await routes.ask(routes.AskBody(agent_id='a1', message='And then?', session_id='s-new'), _ctx())
+    await _ask(routes.AskBody(agent_id='a1', message='And then?', session_id='s-new'))
     assert turns.messages[1] == 'And then?' and turns.sessions == [None, 's-new']
     with pytest.raises(HTTPException) as empty:
-        await routes.ask(routes.AskBody(agent_id='a1', message='  '), _ctx())
+        await _ask(routes.AskBody(agent_id='a1', message='  '))
     assert empty.value.status_code == 400
 
 
@@ -254,18 +275,18 @@ async def test_asking_needs_a_linked_unpaused_browser_that_may_send_pages(db, tu
 
     body = routes.AskBody(agent_id='a1', message='hi', page=routes.Page(**PAGE))
     with pytest.raises(HTTPException) as not_linked:
-        await routes.ask(body, _ctx())
+        await _ask(body)
     assert not_linked.value.detail['code'] == 'not_linked'
     out = await _link(powers=['act'])
     with pytest.raises(HTTPException) as no_page:
-        await routes.ask(body, _ctx())
+        await _ask(body)
     assert no_page.value.detail['code'] == 'no_page'
     await PairedDevice.update_one({'id': out['device_id']}, {'powers': 'page', 'paused': True})
     with pytest.raises(HTTPException) as paused:
-        await routes.ask(body, _ctx())
+        await _ask(body)
     assert paused.value.detail['code'] == 'paused'
     with pytest.raises(HTTPException) as other:  # someone else's sign-in is not this browser
-        await routes.ask(body, _ctx(user_id='u2'))
+        await _ask(body, _ctx(user_id='u2'))
     assert other.value.detail['code'] == 'not_linked'
     assert turns.messages == []
 
@@ -275,11 +296,7 @@ async def test_sending_to_an_agent_starts_the_turn_in_the_background(db, turns, 
 
     await _link()
     ran = []
-
-    def background(ctx, session, agent, message, tool_context):
-        ran.append((session.id, message))
-
-    monkeypatch.setattr(routes, '_in_background', background)
+    monkeypatch.setattr(routes, '_start_turn', lambda ctx, session, agent, message, tc: ran.append((session.id, message)))
     out = await routes.send(routes.SendBody(kind='agent', agent_id='a1', page=routes.Page(**PAGE)), _ctx())
     assert out == {'kind': 'agent', 'session_id': 's-new', 'agent_id': 'a1'}
     assert ran[0][1].startswith(browser.DEFAULT_NOTE)
@@ -311,10 +328,14 @@ async def test_a_sent_page_is_a_chat_run_so_a_second_turn_waits(db, monkeypatch)
             return None
 
     agent = SimpleNamespace(id='a1', name='Scout')
-    routes._in_background(_ctx(), Chat(), agent, 'Read this', None)
+    started = routes._start_turn(_ctx(), Chat(), agent, 'Read this', None)
+    # Two requests for one chat can't both start a turn: the second is refused at once.
+    with pytest.raises(HTTPException) as twice:
+        routes._start_turn(_ctx(), Chat(), agent, 'And this', None)
+    assert twice.value.status_code == 409
     await asyncio.sleep(0.05)
     run = chat_runs.get_run('u1', 's-run')
-    assert run is not None and run.running and not run.started_by_agent and seen == ['Read this']
+    assert run is started and run.running and not run.started_by_agent and seen == ['Read this']
 
     async def visible(agent_id, ctx):
         return agent
@@ -435,8 +456,8 @@ async def test_asking_keeps_the_picture_and_serves_it_to_the_sender(db, turns, t
 
     monkeypatch.setattr(shots, '_root', lambda: tmp_path / 'shots')
     await _link()
-    await routes.ask(routes.AskBody(agent_id='a1', message='What is this?',
-                                    page=routes.Page(**PAGE, shot=_data_url(_JPEG))), _ctx())
+    await _ask(routes.AskBody(agent_id='a1', message='What is this?',
+                               page=routes.Page(**PAGE, shot=_data_url(_JPEG))))
     sent = turns.messages[-1]
     shot_id = sent.split(' shot="')[1][:24]
     assert 'base64' not in sent and len(sent) < 2000
@@ -445,3 +466,108 @@ async def test_asking_keeps_the_picture_and_serves_it_to_the_sender(db, turns, t
     with pytest.raises(HTTPException) as other:
         await routes.shot(shot_id, _ctx(user_id='u2', sid='sid-2'))
     assert other.value.status_code == 404
+
+
+async def test_the_ask_stream_says_when_the_turn_waits_stops_or_fails(db, turns):
+    from cognitrix.api.routes import browser as routes
+
+    await _link()
+    turns.events = [{'type': 'approval_request'}, {'type': 'approval_resolved'}, {'type': 'turn_stopped'},
+                    {'type': 'error', 'content': 'secret detail'}]
+    out = await _ask(routes.AskBody(agent_id='a1', message='Do it'))
+    assert [(name, data.get('on')) for name, data in out[1:3]] == [('waiting', 'approval'), ('waiting', '')]
+    assert out[3][0] == 'stopped' and out[4] == ('error', {'session_id': 's-new',
+                                                           'detail': 'The agent could not finish this turn.'})
+
+
+async def test_a_picture_is_kept_only_when_the_page_is_sent(db, turns, tmp_path, monkeypatch):
+    from cognitrix.api.routes import browser as routes
+    from cognitrix.browser import shots
+
+    monkeypatch.setattr(shots, '_root', lambda: tmp_path / 'shots')
+    await _link()
+    page = routes.Page(**PAGE, shot=_data_url(_JPEG))
+    for bad in (dict(kind='agent', agent_id='nope'), dict(kind='task', agent_id='nope'), dict(kind='chat', agent_id='a1')):
+        with pytest.raises(HTTPException):
+            await routes.send(routes.SendBody(page=page, **bad), _ctx())
+    assert not (tmp_path / 'shots').exists()
+    await routes.send(routes.SendBody(kind='agent', agent_id='a1', page=page), _ctx())
+    assert len(list((tmp_path / 'shots' / 'u1').iterdir())) == 1
+    # Removing the person removes their pictures; someone else's stay.
+    shots.save('u2', _data_url(_JPEG))
+    shots.remove_all('u1')
+    assert not (tmp_path / 'shots' / 'u1').exists() and (tmp_path / 'shots' / 'u2').exists()
+    served = await routes.shot(shots.save('u2', _data_url(_JPEG)), _ctx(user_id='u2'))
+    assert served.headers['cache-control'] == 'private, no-store' and served.headers['vary'] == 'Authorization'
+
+
+async def test_a_password_reset_ends_the_browsers_sign_in_for_good(db):
+    from cognitrix import signins
+    from cognitrix.api.routes import browser as routes
+    from cognitrix.cli.handlers import set_account_password
+    from cognitrix.common.utils import Utils
+    from cognitrix.models import User
+
+    await User(name='Ada', email='ada@example.com', password=Utils.hash_password('pw')).save()
+    ada = await User.find_one({'email': 'ada@example.com'})
+    sid = await signins.start(ada, method='code', name='Chrome extension', kind='browser')
+    out = await _link(_ctx(user_id=str(ada.id), sid=sid))
+    request = SimpleNamespace(headers={'authorization': f"Bearer {out['token']}"})
+    assert (await routes.session_token(request))['access_token']
+    await asyncio.sleep(1.1)  # the cutoff is kept to the second
+    await set_account_password('ada@example.com', 'a-new-long-password')
+    with pytest.raises(HTTPException) as err:
+        await routes.session_token(request)
+    assert err.value.status_code == 401
+    assert not await signins.is_live(sid, str(ada.id))
+
+
+async def test_a_sign_in_older_than_the_cutoff_cannot_renew(db):
+    """Belt and braces: even if the sign-in row survived, a token cutoff after it stops renewal."""
+    import time
+
+    from cognitrix import signins
+    from cognitrix.api.routes import browser as routes
+    from cognitrix.common.utils import Utils
+    from cognitrix.models import User
+
+    await User(name='Ada', email='ada@example.com', password=Utils.hash_password('pw')).save()
+    ada = await User.find_one({'email': 'ada@example.com'})
+    sid = await signins.start(ada, method='code', name='Chrome extension', kind='browser')
+    out = await _link(_ctx(user_id=str(ada.id), sid=sid))
+    await User.update_one({'id': ada.id}, {'tokens_valid_after': int(time.time()) + 60})
+    with pytest.raises(HTTPException) as err:
+        await routes.session_token(SimpleNamespace(headers={'authorization': f"Bearer {out['token']}"}))
+    assert err.value.status_code == 401
+
+
+async def test_devices_paired_before_this_version_still_load(db):
+    """Rows added by the column migration have NULL in the new columns."""
+    from odbms import DBMS
+
+    from cognitrix.config import _backfill_paired_devices
+    from cognitrix.models.paired_device import PairedDevice
+
+    item = store.make_code('u1', 'Ada')
+    device, _ = await store.pair(item.code, '1.2.3.4', name='PC', platform='Linux', folders=[], powers=['files'])
+    await DBMS.Database.query('UPDATE paireddevices SET client = NULL, sign_in_sid = NULL, tailnet_node = NULL')
+    rows = await PairedDevice.find({'user_id': 'u1'})
+    assert rows[0].client == '' and store.view(rows[0])['client'] == 'pc'
+    await _backfill_paired_devices()
+    assert (await store.devices_of('u1'))[0].tailnet_node == ''
+    await _link()
+    assert {store.view(row)['client'] for row in await store.devices_of('u1')} == {'pc', 'browser'}
+
+
+async def test_a_page_in_a_message_counts_as_outside_content_for_memory():
+    from cognitrix.memory import guard
+
+    assert browser.has_page(browser.page_message('Look', PAGE)) and not browser.has_page('Look at <page_content')
+    assert browser.has_page({'content': browser.page_message('', PAGE)}) and not browser.has_page(None)
+    token = guard.start_turn()
+    try:
+        assert not guard.untrusted_reads()
+        guard.note_source(browser.SOURCE)
+        assert guard.untrusted_reads() == [browser.SOURCE]
+    finally:
+        guard.end_turn(token)

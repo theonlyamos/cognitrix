@@ -18,9 +18,17 @@ export function readPage(maxText) {
     const style = window.getComputedStyle(el);
     return style.display === 'none' || style.visibility === 'hidden';
   };
+  // Shown at all: neither it nor anything it sits in is hidden (a closed
+  // dialog's article, the last page's <main> a single-page app left behind).
+  const shown = (el) => {
+    for (let at = el; at && at !== document.documentElement; at = at.parentElement) {
+      if (hidden(at)) return false;
+    }
+    return true;
+  };
   const pick = () => {
-    const main = document.querySelector('main, [role="main"]');
-    const articles = Array.from(document.querySelectorAll('article'));
+    const main = Array.from(document.querySelectorAll('main, [role="main"]')).filter(shown)[0];
+    const articles = Array.from(document.querySelectorAll('article')).filter(shown);
     const article = articles.sort((a, b) => (b.innerText || '').length - (a.innerText || '').length)[0];
     const bodyLength = (document.body?.innerText || '').length;
     for (const candidate of [article, main]) {
@@ -67,6 +75,7 @@ export function readPage(maxText) {
   return {
     url: location.href,
     title: document.title || '',
+    doc: performance.timeOrigin, // which load of the page this was read from
     selection,
     text: text.slice(0, limit),
   };

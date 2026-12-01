@@ -1,13 +1,16 @@
 // Server addresses and the names a linked browser shows under.
 
 /** A typed server address as an origin ("https://host[:port]"), or '' when it isn't one.
- *  No scheme means https, except for this computer and private networks, where it means http. */
+ *  No scheme means https, except for this computer itself (localhost), where it means http.
+ *  A private network address is still another machine on a shared network, so it gets https
+ *  too; typing http:// in full is the way to say a plain connection is meant. */
 export function normalizeServer(value) {
   let text = String(value || '').trim();
   if (!text) return '';
   if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) {
-    const host = text.split('/')[0].split(':')[0].toLowerCase();
-    text = (isLocalHost(host) ? 'http://' : 'https://') + text;
+    const first = text.split('/')[0].toLowerCase();
+    const host = first.startsWith('[') ? first.slice(0, first.indexOf(']') + 1) : first.split(':')[0];
+    text = (isThisComputer(host) ? 'http://' : 'https://') + text;
   }
   let url;
   try {
@@ -20,11 +23,19 @@ export function normalizeServer(value) {
   return url.origin;
 }
 
-export function isLocalHost(host) {
+export function isThisComputer(host) {
   const h = String(host || '').toLowerCase();
-  return h === 'localhost' || h.endsWith('.localhost') || h === '[::1]' || /^127\./.test(h)
-    || /^10\./.test(h) || /^192\.168\./.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h)
-    || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h) || h.endsWith('.ts.net') || h.endsWith('.local');
+  return h === 'localhost' || h.endsWith('.localhost') || h === '[::1]' || h === '::1' || /^127\.\d+\.\d+\.\d+$/.test(h);
+}
+
+/** True when what is sent to this server (pages, the sign-in) could be read on the way. */
+export function isPlain(origin) {
+  try {
+    const url = new URL(String(origin || ''));
+    return url.protocol === 'http:' && !isThisComputer(url.hostname);
+  } catch {
+    return false;
+  }
 }
 
 /** The permission pattern for a server origin. */

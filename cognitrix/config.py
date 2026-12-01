@@ -810,6 +810,8 @@ async def _migrate_relational_task_schema(database) -> None:
             f"UPDATE meetingnotes SET {column} = '' WHERE {column} IS NULL"
         )
 
+    await _backfill_paired_devices()
+
     await database.query(
         "UPDATE taskruns SET authority_kind = 'system' "
         "WHERE authority_kind IS NULL OR authority_kind = ''"
@@ -1139,6 +1141,7 @@ async def _ensure_schema():
                     await DBMS.Database.query(f'ALTER TABLE {table} ADD COLUMN {column} {ctype}')
         except Exception:
             log.exception("Could not migrate %s schema", table)
+    await _backfill_paired_devices()
 
     for name, table, columns, unique in _BOARD_INDEXES:
         try:
@@ -1253,6 +1256,29 @@ def _patch_odbms_sqlite():
             existing_connection.execute(
                 f'PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}'
             )
+
+    if getattr(database, 'dbms', '') == 'postgresql':
+        # odbms writes ``UPDATE ... LIMIT 1``, which PostgreSQL refuses, so no
+        # update_one worked there. Update the one matching row by its ctid.
+        database_type = type(database)
+        if not getattr(database_type, '_cognitrix_update_one_patch', False):
+            from odbms.orms.postgresqldb import SQLIdentifier
+
+            async def _update_one(cls, table: str, filter: dict, data: dict) -> int:
+                if cls._pool is None:
+                    raise RuntimeError('Database not connected')
+                quote = lambda name: SQLIdentifier.quote_identifier(name, 'postgresql')  # noqa: E731
+                sets = ', '.join(f'{quote(k)} = %s' for k in data)
+                where = ' AND '.join(f'{quote(k)} = %s' for k in (filter or {}))
+                pick = f'SELECT ctid FROM {quote(table)}' + (f' WHERE {where}' if where else '') + ' LIMIT 1'
+                query = f'UPDATE {quote(table)} SET {sets} WHERE ctid = ({pick})'
+                async with cls._pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute(query, tuple(list(data.values()) + list((filter or {}).values())))
+                        return cur.rowcount
+
+            database_type.update_one = classmethod(_update_one)
+            database_type._cognitrix_update_one_patch = True
 
     # odbms 0.5.2 changed Model.create_table() from an awaitable operation to
     # a synchronous wrapper that merely schedules _create_table_async().  The
@@ -1400,6 +1426,19 @@ def _patch_odbms_sqlite():
         return _orig_normalise(cls, content, optype)
 
     Model.normalise = classmethod(_normalise)
+
+async def _backfill_paired_devices() -> None:
+    """A PC paired before a column was added has NULL in it; the model wants ''."""
+    from odbms import DBMS
+    for column, ctype in _PAIRED_DEVICE_MIGRATION_COLUMNS:
+        if ctype != 'TEXT':
+            continue
+        try:
+            await DBMS.Database.query(f"UPDATE paireddevices SET {column} = '' WHERE {column} IS NULL")
+        except Exception:
+            # No such table yet (a fresh database), or a database the model's own reading covers.
+            logger.debug('Could not backfill paireddevices.%s', column, exc_info=True)
+
 
 def get_settings() -> CognitrixSettings:
     """Get the global settings instance"""

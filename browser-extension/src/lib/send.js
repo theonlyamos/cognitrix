@@ -26,7 +26,8 @@ export function sendBody({ kind, page, note = '', agentId = '', targetId = '', c
   if (kind === 'knowledge') {
     if (!targetId) return { error: 'Pick a knowledge collection.' };
     if (!/^https?:\/\//i.test(page?.url || '')) return { error: 'Only web pages can be added to knowledge.' };
-    return { body: { ...body, collection_id: targetId } };
+    // Knowledge reads the address itself: nothing of the page as this browser sees it is sent.
+    return { body: { kind, note: '', collection_id: targetId, page: { url: page.url, title: String(page.title || '') } } };
   }
   if (kind === 'chat') {
     const chat = chats.find((c) => String(c.id) === String(targetId));
@@ -41,6 +42,16 @@ export function sendBody({ kind, page, note = '', agentId = '', targetId = '', c
     return { body: { ...body, agent_id: agentId, project_id: targetId } };
   }
   return { body: { ...body, agent_id: agentId } };
+}
+
+/** What of a page would leave this browser for a kind of send, in words. */
+export function whatIsSent(kind, page) {
+  if (kind === 'knowledge') return 'Sends the address only. Cognitrix reads the page itself.';
+  const parts = [];
+  if (page?.selection && !page?.text) parts.push('your selection');
+  else if (page?.text) parts.push(page.selection ? 'the page text and your selection' : 'the page text');
+  if (page?.shot) parts.push('a picture of the tab');
+  return parts.length ? `Sends ${parts.join(' and ')}.` : 'Sends the address only.';
 }
 
 /** Where in the web app the result of a send (or a chat) can be opened. */

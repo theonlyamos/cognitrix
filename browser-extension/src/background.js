@@ -25,7 +25,8 @@ function openPanel(tab) {
 }
 
 function about(tab) {
-  return { tabId: tab?.id ?? null, url: tab?.url || '', title: tab?.title || '' };
+  // Which window, tab and page it was asked on: the panel checks these before it reads anything.
+  return { tabId: tab?.id ?? null, windowId: tab?.windowId ?? null, url: tab?.url || '', title: tab?.title || '' };
 }
 
 chrome.action.onClicked.addListener((tab) => {
@@ -46,7 +47,7 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   else if (info.menuItemId === 'ask-selection') {
     setIntent({ kind: 'ask', ...about(tab), selection: String(info.selectionText || '').slice(0, 8000) });
   } else if (info.menuItemId === 'send-link') {
-    setIntent({ kind: 'send', tabId: null, url: String(info.linkUrl || ''), title: String(info.linkUrl || ''), linkOnly: true });
+    setIntent({ kind: 'send', tabId: null, windowId: tab?.windowId ?? null, url: String(info.linkUrl || ''), title: String(info.linkUrl || ''), linkOnly: true });
   }
 });
 

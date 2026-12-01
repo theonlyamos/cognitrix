@@ -17,6 +17,9 @@ export function hello(config, version) {
 }
 
 /** Keep a connection open until close() is called. onState(online) on changes; onGone() when unlinked. */
+/** The close code the server uses when another connection for the same browser took this one's place. */
+export const REPLACED = 4000;
+
 export function keepConnected({ version, onState = () => {}, onGone = () => {} }) {
   let socket = null;
   let closed = false;
@@ -52,17 +55,23 @@ export function keepConnected({ version, onState = () => {}, onGone = () => {} }
         }, 25000);
       } else if (message?.type === 'unpaired' || (message?.type === 'error' && message.code === 'revoked')) {
         closed = true;
-        await forgetLink();
-        onGone();
+        if (await forgetLink(config)) onGone();
       } else if (message?.type === 'call') {
         // Nothing an agent can ask of a browser yet.
         mine.send(JSON.stringify({ type: 'result', id: message.id, ok: false, error: 'This browser only shares pages you send.' }));
       }
     };
-    mine.onclose = () => {
+    mine.onclose = (event) => {
       clearInterval(ping);
       if (socket === mine) socket = null;
       onState(false);
+      // Another panel of this browser (a second window) connected: it speaks
+      // for the browser now. Reconnecting would only knock it off in turn, so
+      // this one waits until it is the panel in use again (`wake`).
+      if (event?.code === REPLACED) {
+        clearTimeout(timer);
+        return;
+      }
       again();
     };
     mine.onerror = () => {};
@@ -82,7 +91,16 @@ export function keepConnected({ version, onState = () => {}, onGone = () => {} }
       const config = await load();
       if (socket?.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify({ type: 'state', powers: powers(config), paused: Boolean(config.paused), folders: [] }));
+      } else {
+        this.wake(); // the hello carries the switches
       }
+    },
+    /** Connect now if not connected (the panel came back into use). */
+    wake() {
+      if (closed || socket) return;
+      clearTimeout(timer);
+      retry = 2000;
+      open();
     },
     close() {
       closed = true;
@@ -129,7 +147,7 @@ export async function reportOnce(version, wait = 8000) {
       }
       if (message?.type === 'welcome') done(true);
       else if (message?.type === 'unpaired' || message?.type === 'error') {
-        if (message.type === 'unpaired' || message.code === 'revoked') await forgetLink();
+        if (message.type === 'unpaired' || message.code === 'revoked') await forgetLink(config);
         done(false);
       }
     };
