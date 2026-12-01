@@ -22,8 +22,8 @@ not read again and the variables can be removed.
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
-import hmac
 import logging
 import os
 import secrets
@@ -226,6 +226,7 @@ def reset_key_cache() -> None:
     global _box
     with _lock:
         _box = None
+    fingerprint.cache_clear()
 
 
 def is_sealed(value: str | None) -> bool:
@@ -256,11 +257,13 @@ def unseal(value: str | None) -> str:
         ) from exc
 
 
+@functools.lru_cache(maxsize=256)
 def fingerprint(value: str, purpose: str) -> str:
-    """A keyed fingerprint of a secret (HMAC with this server's secrets key),
-    to recognise it later without storing it. Useless without the key."""
-    mac = hmac.new(_primary_key(), purpose.encode() + b'\0' + (value or '').encode(), hashlib.sha256)
-    return mac.hexdigest()
+    """A fingerprint of a secret, to recognise it later without storing it:
+    scrypt salted with this server's secrets key, so it is useless without
+    that key and slow to guess against. Kept in memory once worked out."""
+    salt = _primary_key() + b'\0' + purpose.encode()
+    return hashlib.scrypt((value or '').encode(), salt=salt, n=2 ** 14, r=8, p=1, dklen=32).hex()
 
 
 def unseal_or_empty(value: str | None) -> str:
