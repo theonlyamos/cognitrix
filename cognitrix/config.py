@@ -954,6 +954,7 @@ async def _ensure_schema():
                 await result
 
     from cognitrix.agent_email.models import MODELS as EMAIL_MODELS
+    from cognitrix.agents.bench import MODELS as BENCH_MODELS
     from cognitrix.artifact_pages.models import MODELS as ARTIFACT_PAGE_MODELS
     from cognitrix.assistant.models import MODELS as ASSISTANT_MODELS
     from cognitrix.board.models import MODELS as BOARD_MODELS
@@ -984,6 +985,7 @@ async def _ensure_schema():
     from cognitrix.tasks.standing import AgentOffer
 
     for model in (
+        *BENCH_MODELS,
         *ARTIFACT_PAGE_MODELS,
         *HOSTED_APP_MODELS,
         *APP_VIEW_MODELS,

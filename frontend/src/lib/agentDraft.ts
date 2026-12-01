@@ -373,7 +373,7 @@ export interface AgentOptions {
   default_max_runs_per_day: number;
 }
 
-export type TabId = 'overview' | 'checkins' | 'general' | 'tools' | 'folders' | 'connections' | 'tasks' | 'teams' | 'sharing';
+export type TabId = 'overview' | 'checkins' | 'general' | 'tools' | 'folders' | 'connections' | 'tasks' | 'teams' | 'sharing' | 'tests';
 
 /** `needs` is the least a person must be on the agent to see the tab:
  *  'edit' for people it was shared with to edit, 'owner' for its owner only. */
@@ -381,6 +381,7 @@ export const TABS: { id: TabId; label: string; needs?: 'edit' | 'owner' }[] = [
   { id: 'overview', label: 'Overview' },
   { id: 'checkins', label: 'Check-ins', needs: 'owner' },
   { id: 'general', label: 'General', needs: 'edit' },
+  { id: 'tests', label: 'Test bench', needs: 'edit' },
   { id: 'tools', label: 'Tools & approvals', needs: 'edit' },
   { id: 'folders', label: 'Working folders', needs: 'owner' },
   { id: 'connections', label: 'Connections', needs: 'owner' },
@@ -395,7 +396,7 @@ export type AgentRole = 'owner' | 'edit' | 'use';
  *  A group's id is its first section, so old links to any section still open. */
 export const TAB_GROUPS: { id: TabId; label: string; parts: TabId[] }[] = [
   { id: 'overview', get label() { return tr('ui.agentTabs.overview'); }, parts: ['overview'] },
-  { id: 'general', get label() { return tr('ui.agentTabs.setup'); }, parts: ['general'] },
+  { id: 'general', get label() { return tr('ui.agentTabs.setup'); }, parts: ['general', 'tests'] },
   { id: 'tools', get label() { return tr('ui.agentTabs.access'); }, parts: ['tools', 'folders', 'connections'] },
   { id: 'tasks', get label() { return tr('ui.agentTabs.work'); }, parts: ['tasks', 'checkins', 'teams'] },
   { id: 'sharing', get label() { return tr('ui.agentTabs.sharing'); }, parts: ['sharing'] },
@@ -415,7 +416,7 @@ export function partLabel(id: TabId): string {
   const words: Record<TabId, string> = {
     overview: tr('ui.agentTabs.overview'), general: tr('ui.agentTabs.setup'), tools: tr('ui.agentTabs.toolsAndApprovals'),
     folders: tr('ui.agentTabs.workingFolders'), connections: tr('ui.agentTabs.connections'), tasks: tr('ui.agentTabs.tasks'),
-    checkins: tr('ui.agentTabs.checkIns'), teams: tr('ui.agentTabs.teams'), sharing: tr('ui.agentTabs.sharing'),
+    checkins: tr('ui.agentTabs.checkIns'), teams: tr('ui.agentTabs.teams'), sharing: tr('ui.agentTabs.sharing'), tests: 'Test bench',
   };
   return words[id];
 }
