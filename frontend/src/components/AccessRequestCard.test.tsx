@@ -31,6 +31,19 @@ describe('AccessRequestCard', () => {
     expect(onAnswer.mock.calls).toEqual([['chat'], ['agent'], [null]]);
   });
 
+  it('asks for a site in the browser: this chat, always on this browser, or deny', async () => {
+    const onAnswer = vi.fn();
+    const site: AccessRequest = { kind: 'site', name: 'shop.example', label: 'shop.example', reason: 'Fill in the order', can_add: true, browser: 'Chrome on Windows' };
+    render(<AccessRequestCard access={site} agentName="Ada" onAnswer={onAnswer} />);
+    expect(screen.getByText('Site request')).toBeInTheDocument();
+    expect(screen.getByText(/Ada wants to work on/)).toBeInTheDocument();
+    expect(screen.getByText('Chrome on Windows')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Allow in this chat' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Always on this browser' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Deny' }));
+    expect(onAnswer.mock.calls).toEqual([['chat'], ['agent'], [null]]);
+  });
+
   it('only offers "Add to agent" to its owner', () => {
     render(<AccessRequestCard access={{ ...tool, can_add: false }} onAnswer={vi.fn()} />);
     expect(screen.queryByRole('button', { name: /Add to/ })).not.toBeInTheDocument();

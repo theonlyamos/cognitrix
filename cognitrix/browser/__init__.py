@@ -7,7 +7,7 @@ Sign-ins), registers the browser (``POST /browser/link``) and keeps the same
 outgoing socket a paired PC keeps, so the web shows it online and can unlink
 or pause it.
 
-What it does today: the person asks an agent about the page they are on, or
+Sharing pages: the person asks an agent about the page they are on, or
 sends a page to an agent, a chat, a project, a new task or a knowledge
 collection (``api/routes/browser.py``). The page's text travels inside the
 chat message, wrapped so the model (and the web app, which shows it as a
@@ -23,8 +23,9 @@ card) can tell it from what the person wrote:
 (``cognitrix/browser/shots.py``). The picture is for the card in the person's
 chat; the agent reads the text.
 
-Nothing here lets an agent act in the browser. The ``act`` power is reserved
-for that and no tool uses it yet.
+With the ``act`` power on (the extension's "Agents act in tabs" switch) a chat
+can also work in the browser's tabs, on sites the person allowed:
+``cognitrix/browser/act.py``.
 """
 from __future__ import annotations
 

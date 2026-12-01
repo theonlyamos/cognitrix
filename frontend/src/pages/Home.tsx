@@ -62,7 +62,7 @@ import { ACCEPT_ATTR, DOC_EXT, MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES, type 
 import { tr, dateLocale } from '@/lib/i18n';
 import ComputerChip from '@/components/ComputerChip';
 import { PcScreenPanel } from '@/components/PcScreen';
-import { getChatComputer, listDevices, setChatComputer, type PairedDevice } from '@/lib/devices';
+import { getChatComputer, listBrowsers, listDevices, setChatComputer, type PairedDevice } from '@/lib/devices';
 import { getProject, listProjects, projectSwatch, type Project } from '@/lib/projects';
 import { ChillScreen, ModeSwitch, type ChillRailItem } from '@/components/chill/ChillScreen';
 import { repliesOf, splitTurns, type ChillTurn } from '@/lib/chillTurns';
@@ -920,7 +920,15 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // A chat can work on one of them instead of its usual computer. A new chat
   // sends the pick with its first message.
   const [pcs, setPcs] = useState<PairedDevice[]>([]);
-  const refreshPcs = useCallback(() => { listDevices().then(setPcs).catch(() => {}); }, []);
+  // Linked browsers that let agents act in tabs: a chat can work there too.
+  // Every linked browser, so a chat that works in one is known as that (not an unknown PC)
+  // even when it can't act right now; only the ones that can are offered for a new pick.
+  const [browsers, setBrowsers] = useState<PairedDevice[]>([]);
+  const actBrowsers = useMemo(() => browsers.filter((b) => b.powers.includes('act')), [browsers]);
+  const refreshPcs = useCallback(() => {
+    listDevices().then(setPcs).catch(() => {});
+    listBrowsers().then(setBrowsers).catch(() => {});
+  }, []);
   useEffect(() => { refreshPcs(); }, [refreshPcs]);
   const [chatComputer, setChatComputerState] = useState<string | null>(null);
   const [draftComputer, setDraftComputer] = useState<string | null>(null);
@@ -938,14 +946,18 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       .catch(() => {});
     return () => { cancelled = true; };
   }, [activeSessionId]);
-  const chatPc = activeSessionId ? chatComputer : draftComputer;
+  const chatComputerId = activeSessionId ? chatComputer : draftComputer;
+  // A chat in a browser keeps the agent's usual computer and folders: only
+  // the tabs are the person's own.
+  const inBrowser = !!chatComputerId && browsers.some((b) => b.id === chatComputerId);
+  const chatPc = inBrowser ? null : chatComputerId;
   const chatPcDevice = chatPc ? pcs.find((d) => d.id === chatPc) ?? null : null;
   // Keep the picked PC's online state fresh while a chat works on it.
   useEffect(() => {
-    if (!chatPc) return;
+    if (!chatComputerId) return;
     const timer = setInterval(refreshPcs, 20000);
     return () => clearInterval(timer);
-  }, [chatPc, refreshPcs]);
+  }, [chatComputerId, refreshPcs]);
   // ── Project ──
   // /home?project=<id> starts a new chat in that project: it takes the
   // project's folders and computer, and the chat box shows the project.
@@ -2549,10 +2561,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             model={<ChatModelPicker agentLlm={currentAgent?.llm} value={chatModel} onChange={changeChatModel} />}
             settings={(
               <>
-                {(pcs.length > 0 || chatPc) && (
+                {(pcs.length > 0 || actBrowsers.length > 0 || chatComputerId) && (
                   <ComputerChip
                     devices={pcs}
-                    value={chatPc}
+                    browsers={inBrowser && !actBrowsers.some((b) => b.id === chatComputerId)
+                      ? [...actBrowsers, ...browsers.filter((b) => b.id === chatComputerId)] : actBrowsers}
+                    value={chatComputerId}
                     onChange={(id) => void changeComputer(id)}
                     usualIsSandbox={runInSandbox}
                     onPair={() => navigate('/settings/computers')}

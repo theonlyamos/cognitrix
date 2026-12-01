@@ -62,12 +62,26 @@
       <span class="text"><b>Read pages on any site</b><span class="muted small">Off: a tab is shared when you click the Cognitrix button on it, or site by site. On: the side panel can read whichever tab you are on when you ask. The browser will ask you to confirm.</span></span>
     </label>
     <label class="switch">
+      <input type="checkbox" id="ask-sites">
+      <span class="text"><b>Ask before a new site</b><span class="muted small">Agents can click and type in a tab you open the side panel on, and in tabs they open. While one works, the tab shows a border and a Stop button. Only paying or ordering, deleting, and typing a password or card details ask you first. On: an agent may only use the site of the tab you were on and the sites listed here, and a card in Cognitrix asks you about any other. Off: it may go to any site from there.</span></span>
+    </label>
+    <div class="hidden" id="sites-box" style="padding:0 0 12px 32px">
+      <div class="small"><b>Sites agents are always allowed on</b></div>
+      <div class="muted small">A site you allow from a chat "in this chat" is not kept here.</div>
+      <ul class="sites" id="sites"></ul>
+      <div class="field" style="margin-top:8px">
+        <input type="text" id="site-new" placeholder="example.com" autocomplete="off" spellcheck="false">
+        <button id="site-add">Always allow</button>
+      </div>
+      <div class="note hidden" id="sites-note"></div>
+    </div>
+    <label class="switch">
       <input type="checkbox" id="paused">
       <span class="text"><b>Pause</b><span class="muted small">Nothing is shared while paused. The link stays.</span></span>
     </label>
   </div>
 
-  <p class="muted small" style="margin-top:18px">Agents cannot click, type or open tabs in this browser. Shortcut: Alt+Shift+K opens the side panel.</p>
+  <p class="muted small" style="margin-top:18px">Agents never get your cookies, history, bookmarks or other tabs, and can never work in Cognitrix itself. Shortcut: Alt+Shift+K opens the side panel.</p>
 </div>
 <script type="module" src="src/options.js"></script>
 </body>

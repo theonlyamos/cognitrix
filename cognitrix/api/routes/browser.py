@@ -39,8 +39,9 @@ def _on() -> None:
             'code': 'companion_off', 'message': 'Linking browsers is switched off on this server.'})
 
 
-async def _linked(ctx: AuthContext):
-    """This sign-in's linked browser, allowed to send pages."""
+async def _linked(ctx: AuthContext, *, page: bool = True):
+    """This sign-in's linked browser. ``page``: it has to be allowed to send pages
+    (not needed for a message that carries none, like asking an agent to work in a tab)."""
     from cognitrix.computer.paired import PAGE
     from cognitrix.computer.paired.store import browser_of, powers_of
 
@@ -51,7 +52,7 @@ async def _linked(ctx: AuthContext):
             'code': 'not_linked', 'message': 'This browser is not linked to your account. Link it again in the extension.'})
     if device.paused:
         raise HTTPException(status_code=409, detail={'code': 'paused', 'message': 'This browser is paused.'})
-    if PAGE not in powers_of(device):
+    if page and PAGE not in powers_of(device):
         raise HTTPException(status_code=403, detail={
             'code': 'no_page', 'message': '"Ask about pages" is switched off in the extension.'})
     return device
@@ -156,9 +157,50 @@ class AskBody(BaseModel):
     page: Page | None = None
     session_id: str | None = Field(default=None, max_length=80)
     project_id: str | None = Field(default=None, max_length=80)
+    # "Let the agent work in this tab": the address of the tab the person
+    # shared. The chat then works in this browser, and may act on that site.
+    act_on: str | None = Field(default=None, max_length=2000)
 
 
-async def _chat_for(ctx: AuthContext, agent_id: str, session_id: str | None, project_id: str | None):
+# Chats an Ask is being set up for, from the first check until its turn has
+# started (or it failed): a second Ask for the same chat is turned away before
+# it loads or writes anything, so it can't put an old copy of the chat back.
+_asking: set[tuple[str, str]] = set()
+
+
+async def _let_agent_act(device, session, address: str) -> bool:
+    """The person shared a tab with the agent, in the extension: this chat
+    works in this browser from now on, and that tab's site is allowed in it.
+    True when the chat was working somewhere else until now. Only the two
+    fields involved are written, never the chat's messages."""
+    from cognitrix.browser import act
+    from cognitrix.computer.paired import ACT
+    from cognitrix.computer.paired.store import powers_of
+    from cognitrix.tools.access import merge_grant
+
+    if ACT not in powers_of(device):
+        raise HTTPException(status_code=403, detail={
+            'code': 'no_act', 'message': 'This version of the extension cannot let agents work in tabs. Update it.'})
+    host = act.clean_host(address)
+    if not host:
+        raise HTTPException(status_code=400, detail='Agents can only work on web pages (http or https).')
+    if getattr(session, 'run_id', None):
+        raise HTTPException(status_code=400, detail="A task run can't work in your browser.")
+    from cognitrix.sessions.base import Session
+    granted = getattr(session, 'granted_access', None)
+    before = str(getattr(session, 'computer', '') or '')
+    if before != str(device.id):
+        # Sites allowed for another browser (a work profile, say) don't come along.
+        granted = act.without_sites(granted)
+    session.computer = str(device.id)
+    session.granted_access = merge_grant(granted, 'site', host)
+    await Session.update_one({'id': session.id}, {
+        'computer': session.computer, 'granted_access': session.granted_access})
+    return bool(before) and before != str(device.id)
+
+
+async def _chat_for(ctx: AuthContext, agent_id: str, session_id: str | None, project_id: str | None,
+                    reserved: list | None = None):
     """(agent, session, tool context) for a turn: an existing chat of the person's, or a new one."""
     from cognitrix.api.routes.agents import _resolve_generate_session, _visible_agent_or_404
     from cognitrix.sessions import runs as chat_runs
@@ -166,9 +208,15 @@ async def _chat_for(ctx: AuthContext, agent_id: str, session_id: str | None, pro
 
     agent = await _visible_agent_or_404(agent_id, ctx)
     if session_id:
+        # Checked and reserved with nothing awaited in between, and before the chat is
+        # loaded: the copy loaded below can't be older than a turn that ran meanwhile.
+        key = (_user_id(ctx), str(session_id))
         running = chat_runs.get_run(_user_id(ctx), session_id)
-        if running is not None and running.running:
+        if (running is not None and running.running) or key in _asking:
             raise HTTPException(status_code=409, detail='This conversation is still working on its last message')
+        if reserved is not None:
+            _asking.add(key)
+            reserved.append(key)
     project = None
     if project_id and not session_id:
         from cognitrix.projects.store import project_of
@@ -220,19 +268,29 @@ async def ask(body: AskBody, request: Request, ctx: AuthContext = Depends(jwt_on
 
     from cognitrix.sessions import runs as chat_runs
 
-    await _linked(ctx)
+    device = await _linked(ctx, page=body.page is not None)
     page = body.page.model_dump() if body.page is not None else None
     if not body.message.strip() and not page:
         raise HTTPException(status_code=400, detail='message is required')
-    agent, session, tool_context = await _chat_for(ctx, body.agent_id, body.session_id, body.project_id)
-    sid = str(session.id)
-    run = _start_turn(ctx, session, agent, browser.page_message(body.message, page, _keep_shot(ctx, page)), tool_context)
+    reserved: list[tuple[str, str]] = []
+    moved = False
+    try:
+        agent, session, tool_context = await _chat_for(ctx, body.agent_id, body.session_id, body.project_id, reserved)
+        if body.act_on:
+            moved = await _let_agent_act(device, session, body.act_on)
+        sid = str(session.id)
+        run = _start_turn(ctx, session, agent, browser.page_message(body.message, page, _keep_shot(ctx, page)),
+                          tool_context)
+    finally:
+        for key in reserved:
+            _asking.discard(key)
 
     def event(name: str, **data: Any) -> dict[str, str]:
         return {'event': name, 'data': json.dumps({'session_id': sid, **data})}
 
     async def events():
-        yield event('start')
+        # moved: the chat was working on another computer and now works in this browser.
+        yield event('start', **({'moved': True} if moved else {}))
         async for item in run.follow():
             if await request.is_disconnected():
                 return
@@ -342,3 +400,30 @@ async def send(body: SendBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str
     _start_turn(ctx, session, agent, browser.page_message(body.note, page, _keep_shot(ctx, page)), tool_context)
     note_it(f'a chat with {agent.name}')
     return {'kind': body.kind, 'session_id': str(session.id), 'agent_id': str(agent.id)}
+
+
+class SiteBody(BaseModel):
+    host: str = Field(min_length=1, max_length=300)
+
+
+@browser_api.post('/devices/{device_id}/sites/remove')
+async def remove_site(device_id: str, body: SiteBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    """Stop always allowing agents on a site in one of the person's linked
+    browsers (Settings, Computers). The browser keeps the list, so it has to
+    be online to be told."""
+    from cognitrix.browser import act
+    from cognitrix.computer.paired import is_browser
+    from cognitrix.computer.paired.store import device_of, view
+
+    device = await device_of(_user_id(ctx), device_id)
+    if device is None or not is_browser(device):
+        raise HTTPException(status_code=404, detail='No such browser')
+    host = act.clean_host(body.host)
+    if not host or not await act.forget_site(device.id, host):
+        raise HTTPException(status_code=409, detail={
+            'code': 'offline', 'message': f'{device.name} is not online. Open that browser, or remove the site in '
+                                          "the extension's settings there."})
+    # The browser reports its new list in a moment; show it without the site meanwhile.
+    out = view(device)
+    out['sites'] = [site for site in out.get('sites') or [] if site != host]
+    return {'device': out}

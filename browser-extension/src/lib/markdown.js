@@ -28,6 +28,11 @@ function inline(text) {
 }
 
 /** Markdown to HTML: paragraphs, headings, lists, code blocks, quotes, bold, italics, code, links. */
+/** A reply without the model's thinking: whole <think> blocks, and one still being written. */
+export function withoutThinking(text) {
+  return String(text || '').replace(/<think>[\s\S]*?<\/think>/g, '').replace(/<think>[\s\S]*$/, '').replace(/^\s+/, '');
+}
+
 export function renderMarkdown(source) {
   const lines = String(source ?? '').replace(/\r\n/g, '\n').replace(/\u0000/g, '').split('\n');
   const html = [];

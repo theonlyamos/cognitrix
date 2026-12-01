@@ -206,6 +206,9 @@ async def look_on_pc(window_id: int) -> tuple[str, bytes | None] | str:
 
     ctx = current_execution_context()
     device_id = getattr(ctx, 'device', None)
+    if getattr(ctx, 'browser', None) and not device_id:
+        from cognitrix.browser.act import look
+        return await look(window_id)
     label = (hub.get(device_id).name if hub.get(device_id) else None) or _names.get(str(device_id)) or 'The PC'
     try:
         text, images = await hub.call_full(
@@ -234,6 +237,10 @@ async def run_remote(tool: Any, params: dict[str, Any]) -> str | None:
     ctx = current_execution_context()
     device_id = getattr(ctx, 'device', None)
     name = str(getattr(tool, 'name', '') or '')
+    if getattr(ctx, 'browser', None) and not device_id:
+        # The chat works in the person's linked browser: the window tools go there.
+        from cognitrix.browser.act import run_in_browser
+        return await run_in_browser(name, params)
     power = tool_power(name)
     if not device_id or power is None:
         return None

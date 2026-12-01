@@ -861,7 +861,9 @@ class AgentManager:
                 # request for the person to take over the agent's computer
                 # (they press Take over or Skip; "always allow" can't do it).
                 # Request Access too: only a person gives an agent more access.
-                if decision.action == 'run' and {'screen_takeover', 'person_takeover', 'access_request'} & set(
+                # And a step in the person's browser that sends, pays or deletes.
+                if decision.action == 'run' and {'screen_takeover', 'person_takeover', 'access_request',
+                                                 'browser_commit'} & set(
                         decision.risk.categories or []):
                     decision = ToolDecision('ask', decision.risk, decision.source, decision.reason)
 
@@ -926,6 +928,10 @@ class AgentManager:
                         full_shell or not getattr(approval, "cached", False)
                     )
                     access_grant = getattr(approval, 'grant', None)
+                    if 'browser_commit' in (risk.categories or []):
+                        # The yes goes with this call, for the step it was asked about.
+                        from cognitrix.browser import act as _browser_act
+                        _browser_act.approve_step(tool.name, args)
 
                 status_print(f"\nRunning tool '{tool.name.title()}' with parameters: {args}")
 

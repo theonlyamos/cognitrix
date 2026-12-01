@@ -3,12 +3,15 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 import { agentChats, call, errorOf, renew, unlink } from '../src/lib/api.js';
+import { clickNeedsOk, enterNeedsOk, secretField, typeNeedsOk, keyNeedsOk } from '../src/lib/commit.js';
+import { isEnter, parseKeys, activates } from '../src/lib/keys.js';
 import { codeProblem } from '../src/lib/link.js';
-import { escapeHtml, renderMarkdown } from '../src/lib/markdown.js';
+import { escapeHtml, renderMarkdown, withoutThinking } from '../src/lib/markdown.js';
 import { doneText, sendBody, targetOf, webLink, whatIsSent } from '../src/lib/send.js';
 import { browserName, hostOf, isPlain, normalizeServer, originPattern, readable } from '../src/lib/server.js';
 import { fitSize } from '../src/lib/shot.js';
-import { hello, socketUrl } from '../src/lib/socket.js';
+import { cleanSite, cleanSites, isAllowed, neverAllowed, siteOf, siteOk } from '../src/lib/sites.js';
+import { hello, socketUrl, stateOf } from '../src/lib/socket.js';
 import { takeEvents } from '../src/lib/sse.js';
 import { forgetLink, linked, load, powers, takeIntent } from '../src/lib/store.js';
 
@@ -108,9 +111,14 @@ test('the connection says what this browser shares', () => {
   assert.equal(socketUrl('https://cog.example.com'), 'wss://cog.example.com/api/v1/computer/devices/connect');
   assert.equal(socketUrl('http://localhost:8000'), 'ws://localhost:8000/api/v1/computer/devices/connect');
   const config = { deviceToken: 'cgxd_x', page: true, paused: true, name: 'Chrome on Linux', server: 'https://c' };
-  assert.deepEqual(hello(config, '0.1.0'), { type: 'hello', token: 'cgxd_x', powers: ['page'], paused: true,
-    folders: [], version: '0.1.0', platform: 'Chrome on Linux' });
-  assert.deepEqual(powers({ page: false }), []);
+  assert.deepEqual(hello({ ...config, sites: ['GitHub.com', 'nope nope'] }, '0.2.0'), { type: 'hello', token: 'cgxd_x', protocol: 2,
+    client: 'browser', powers: ['page', 'act'], paused: true, sites: ['github.com'], ask_sites: true, folders: [], version: '0.2.0', platform: 'Chrome on Linux' });
+  assert.deepEqual(stateOf({ page: true, sites: ['a.example'] }),
+    { type: 'state', powers: ['page', 'act'], paused: false, sites: ['a.example'], ask_sites: true, folders: [] });
+  // "Ask before a new site" off is reported, so Cognitrix can say any site goes.
+  assert.equal(stateOf({ askSites: false }).ask_sites, false);
+  // Agents can always work in tabs; "Ask about pages" only covers sending pages.
+  assert.deepEqual(powers({ page: false }), ['act']);
   assert.equal(linked(config), true);
   assert.equal(linked({ server: 'https://c', deviceToken: '' }), false);
 });
@@ -129,14 +137,105 @@ test('one-click linking explains what went wrong', () => {
   assert.match(codeProblem(null), /type a code/);
 });
 
-test('the manifest asks for no site access up front and never for acting', () => {
+test('the manifest asks for no site access up front, and for the debugger agents act with', () => {
   const manifest = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.host_permissions, undefined);
-  for (const forbidden of ['debugger', 'tabs', 'history', 'cookies', 'webRequest', '<all_urls>']) {
+  for (const forbidden of ['tabs', 'history', 'cookies', 'bookmarks', 'downloads', 'webRequest', '<all_urls>']) {
     assert.ok(!manifest.permissions.includes(forbidden), forbidden);
   }
+  assert.ok(manifest.permissions.includes('debugger') && manifest.permissions.includes('tabGroups'));
+  assert.equal(manifest.optional_permissions, undefined);
   assert.equal(manifest.content_scripts, undefined);
+});
+
+test('sites are named the way the server names them', () => {
+  assert.equal(siteOf('https://www.GitHub.com/a/b?x=1'), 'github.com');
+  assert.equal(siteOf('http://localhost:8124/x'), 'localhost:8124');
+  assert.equal(siteOf('https://gist.github.com/'), 'gist.github.com');
+  assert.equal(siteOf('https://www.com/'), 'www.com');
+  assert.equal(siteOf('https://xn--bcher-kva.example/'), 'xn--bcher-kva.example');
+  assert.equal(siteOf('https://bücher.example/'), 'xn--bcher-kva.example');
+  assert.equal(siteOf('chrome://settings'), '');
+  assert.equal(siteOf('file:///etc/passwd'), '');
+  assert.equal(cleanSite(' GitHub.com '), 'github.com');
+  assert.equal(cleanSite('https://www.example.com:8443/path'), 'example.com:8443');
+  assert.equal(cleanSite('not a site'), '');
+  assert.deepEqual(cleanSites(['a.example', 'A.example', '', 'b.example/x', 5]), ['a.example', 'b.example']);
+});
+
+test('a site is allowed only by name: no subdomains, no other ports', () => {
+  assert.equal(isAllowed('github.com', ['github.com'], []), true);
+  assert.equal(isAllowed('github.com', [], ['github.com']), true);
+  assert.equal(isAllowed('gist.github.com', ['github.com'], []), false);
+  assert.equal(isAllowed('github.com.evil.example', ['github.com'], []), false);
+  assert.equal(isAllowed('github.com:8443', ['github.com'], []), false);
+  assert.equal(isAllowed('', ['github.com'], ['']), false);
+});
+
+test('some pages are never an agent\'s, whatever is allowed', () => {
+  const server = 'https://cog.example.com';
+  assert.match(neverAllowed('chrome://extensions', server), /web pages/);
+  assert.match(neverAllowed('https://chromewebstore.google.com/detail/x', server), /store/);
+  assert.match(neverAllowed('https://cog.example.com/home', server), /Cognitrix itself/);
+  assert.match(neverAllowed('https://www.cog.example.com/', server), /Cognitrix itself/);
+  assert.equal(neverAllowed('https://example.com/', server), '');
+  assert.equal(neverAllowed('http://localhost:8124/', 'http://localhost:8123'), '');
+});
+
+test('only steps that pay or delete need the person\'s OK, not sending or ordinary forms', () => {
+  const button = (name, extra = {}) => ({ tag: 'button', role: 'button', name, type: '', form: null, scripted: true, ...extra });
+  assert.match(clickNeedsOk(button('Place order'), 'shop.example'), /Place order.*shop\.example/);
+  for (const plain of ['Send', 'Post', 'Reply', 'Submit', 'Confirm', 'Share', 'Subscribe', 'Remove from list', 'Sign up']) {
+    assert.equal(clickNeedsOk(button(plain), ''), '', plain);
+  }
+  assert.ok(clickNeedsOk(button('Buy now'), ''));
+  assert.ok(clickNeedsOk(button('Close account'), ''));
+  assert.ok(clickNeedsOk(button('Delete repository'), ''));
+  assert.ok(clickNeedsOk(button('Pay $40.00'), ''));
+  assert.equal(clickNeedsOk(button('Next'), ''), '');
+  assert.equal(clickNeedsOk(button('Show orders'), ''), '');     // "orders" is not "order"
+  assert.equal(clickNeedsOk(button('Postpone'), ''), '');
+  // A form's submit button: asks only for a form that holds a password or card details.
+  assert.equal(clickNeedsOk(button('Continue', { type: 'submit', form: { method: 'post', secret: false } }), ''), '');
+  assert.ok(clickNeedsOk(button('Sign in', { type: 'submit', form: { method: 'get', secret: true } }), ''));
+  assert.equal(clickNeedsOk(button('Search', { type: 'submit', form: { method: 'get', secret: false } }), ''), '');
+  // A plain link only goes somewhere; a scripted one named like an action asks.
+  assert.equal(clickNeedsOk({ tag: 'a', role: 'link', name: 'Delete', scripted: false, form: null }, ''), '');
+  assert.ok(clickNeedsOk({ tag: 'a', role: 'link', name: 'Delete', scripted: true, form: null }, ''));
+  assert.equal(clickNeedsOk({ tag: 'input', role: 'textbox', name: 'Send to', type: 'text', form: null }, ''), '');
+  assert.equal(clickNeedsOk(null, ''), '');
+});
+
+test('typing a password or card number, and Enter that submits, need the person\'s OK', () => {
+  assert.equal(secretField({ type: 'password' }), 'password');
+  assert.equal(secretField({ type: 'text', autocomplete: 'cc-number' }), 'card');
+  assert.equal(secretField({ type: 'text', nameAttr: 'cardNumber' }), 'card');
+  assert.equal(secretField({ type: 'text', nameAttr: 'cvv' }), 'card');
+  assert.equal(secretField({ type: 'text', nameAttr: 'discard_reason' }), '');
+  assert.equal(secretField({ type: 'email', nameAttr: 'email' }), '');
+  assert.match(typeNeedsOk({ type: 'password' }, 'bank.example'), /password field on bank\.example/);
+  assert.equal(typeNeedsOk({ type: 'text', nameAttr: 'q' }, ''), '');
+  assert.equal(enterNeedsOk({ tag: 'input', name: 'Email', form: { method: 'post', secret: false } }, ''), '');
+  assert.ok(enterNeedsOk({ tag: 'input', name: 'Email', form: { method: 'post', secret: true } }, ''));
+  assert.equal(enterNeedsOk({ tag: 'input', name: 'Search', form: { method: 'get', secret: false } }, ''), '');
+  assert.equal(enterNeedsOk({ tag: 'textarea', name: 'Notes', form: { method: 'post', secret: false } }, ''), '');
+  assert.equal(enterNeedsOk({ tag: 'div', name: 'Message', editable: true, form: null }, ''), '');
+  assert.equal(enterNeedsOk({ tag: 'input', name: 'Filter', form: null }, ''), '');
+});
+
+test('key names become key presses', () => {
+  assert.deepEqual(parseKeys('ctrl+a'), { key: 'a', code: 'KeyA', keyCode: 65, text: undefined, modifiers: 2 });
+  assert.deepEqual(parseKeys('Enter'), { key: 'Enter', code: 'Enter', keyCode: 13, text: '\r', modifiers: 0 });
+  assert.equal(parseKeys('Page Down').key, 'PageDown');
+  assert.equal(parseKeys('shift+tab').modifiers, 8);
+  assert.equal(parseKeys('f5').keyCode, 116);
+  assert.equal(parseKeys('ctrl+nonsense'), null);
+  assert.equal(parseKeys('hyper+a'), null);
+  assert.equal(parseKeys(''), null);
+  assert.equal(isEnter(parseKeys('enter')), true);
+  assert.equal(isEnter(parseKeys('shift+enter')), false);
+  assert.equal(isEnter(parseKeys('tab')), false);
 });
 
 test('the send dialog says what will really be sent', () => {
@@ -255,4 +354,38 @@ test('a request from the right-click menu goes only to the panel it is for', asy
   assert.equal(await takeIntent((intent) => intent.windowId === 1), null);
   assert.equal((await takeIntent((intent) => intent.windowId === 2)).tabId, 7);
   assert.equal(await takeIntent(), null);
+});
+
+test('a reply is shown without the model\'s thinking, also while it is still being written', () => {
+  assert.equal(withoutThinking('<think>plan</think>Done. <think>more</think>All set.'), 'Done. All set.');
+  assert.equal(withoutThinking('<think>still going'), '');
+  assert.equal(withoutThinking('Hi <think>half'), 'Hi ');
+  assert.equal(withoutThinking('No thinking here'), 'No thinking here');
+});
+
+test('an agent asks before a new site, unless the person turned that off', () => {
+  assert.equal(siteOk('shop.example', { askSites: false }), true);
+  assert.equal(siteOk('', { askSites: false }), false);
+  assert.equal(siteOk('shop.example', {}), false);
+  const asking = { askSites: true, sites: ['always.example'] };
+  assert.equal(siteOk('shop.example', asking), false);
+  assert.equal(siteOk('always.example', asking), true);
+  assert.equal(siteOk('shop.example', asking, ['shop.example']), true);
+});
+
+test('Space or Enter on a focused button asks like a click on it would', () => {
+  const order = { tag: 'button', role: 'button', name: 'Place order', type: 'button', form: null };
+  assert.match(keyNeedsOk(order, 'shop.example'), /Place order/);
+  assert.match(keyNeedsOk(order, 'shop.example', false), /Place order/);
+  assert.equal(keyNeedsOk({ tag: 'button', role: 'button', name: 'Check stock', type: 'button', form: null }, 'shop.example'), '');
+  // Space in a text field is only a space; Enter there submits a posting form.
+  const field = { tag: 'input', role: 'textbox', name: 'Name', type: 'text', form: { method: 'post', secret: true } };
+  assert.equal(keyNeedsOk(field, 'shop.example', false), '');
+  assert.match(keyNeedsOk(field, 'shop.example'), /submits a form with a password/);
+  assert.equal(activates(parseKeys('space')), true);
+  assert.equal(activates(parseKeys('enter')), true);
+  assert.equal(activates(parseKeys('shift+enter')), true);
+  assert.equal(activates(parseKeys('ctrl+enter')), true);
+  assert.equal(activates(parseKeys('ctrl+a')), false);
+  assert.equal(activates(parseKeys('tab')), false);
 });

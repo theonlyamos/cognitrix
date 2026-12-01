@@ -1,9 +1,14 @@
-// The extension's background worker: opens the side panel from the toolbar
+// The extension's background worker. It opens the side panel from the toolbar
 // button, the right-click menu and the shortcut, and hands the panel what was
-// asked for. It keeps nothing running between those.
+// asked for. It also holds this browser's one connection to the server: while
+// the browser is linked (agents can work in tabs whenever it is open), so
+// an agent's calls can reach the tab driver.
 
-import { reportOnce } from './lib/socket.js';
+import { handleCall, handleMessage, isShared, releaseAll, setStopHandler, shareTab, forgetTabs } from './driver.js';
+import { keepConnected, reportOnce } from './lib/socket.js';
 import { linked, load, setIntent } from './lib/store.js';
+
+const version = chrome.runtime.getManifest().version;
 
 const MENUS = [
   { id: 'ask-page', title: 'Ask Cognitrix about this page', contexts: ['page'] },
@@ -51,9 +56,122 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   }
 });
 
-// When a switch changes and no side panel is open to say so, tell the server.
-chrome.storage.onChanged.addListener(async (changes, area) => {
-  if (area !== 'local' || !('page' in changes || 'paused' in changes)) return;
-  const panels = await chrome.runtime.getContexts({ contextTypes: ['SIDE_PANEL'] }).catch(() => []);
-  if (!panels.length) await reportOnce(chrome.runtime.getManifest().version);
+// ---------------------------------------------------------------------------
+// The connection
+// ---------------------------------------------------------------------------
+
+let connection = null;
+const panels = new Set();
+
+/** Agents can act here: the browser gives the debugger. */
+function canAct() {
+  return Boolean(chrome.debugger);
+}
+
+async function sync() {
+  const config = await load();
+  const wanted = linked(config) && (panels.size > 0 || canAct(config));
+  if (wanted && !connection) {
+    connection = keepConnected({
+      version, onCall: handleCall,
+      onMessage: (message) => {
+        if (message.type === 'stop_ack' || message.type === 'turn_end') heardStop(message);
+        return handleMessage(message);
+      },
+      onState: (on) => { if (on) flushStops(); },
+      onGone: () => {
+        connection = null;
+        releaseAll();
+      },
+    });
+  } else if (!wanted && connection) {
+    connection.close();
+    connection = null;
+    await releaseAll();
+  } else if (connection) {
+    connection.wake();
+  }
+  flushStops();
+}
+
+// Stops the server has not said it heard yet (the connection was down when Stop was
+// pressed, or dropped just after). They are kept with the browser session, so a worker
+// that was put to sleep still has them, and sent again on every connection until the
+// server answers or that chat's turn ends.
+const STOP_KEEP_MS = 12 * 3600_000;
+let stopsChanging = Promise.resolve();
+
+function changeStops(fn) {
+  stopsChanging = stopsChanging.then(async () => {
+    const { unsentStops = [] } = await chrome.storage.session.get('unsentStops');
+    const kept = fn(unsentStops.filter((stop) => Date.now() - stop.at < STOP_KEEP_MS));
+    await chrome.storage.session.set({ unsentStops: kept });
+    return kept;
+  }).catch(() => []);
+  return stopsChanging;
+}
+
+async function flushStops() {
+  const stops = await changeStops((list) => list);
+  for (const stop of stops) connection?.send({ type: 'stop', session_id: stop.session, turn: stop.turn });
+}
+
+function heardStop(message) {
+  const session = String(message.session_id || '');
+  const turn = String(message.turn || '');
+  changeStops((list) => list.filter((stop) => !(stop.session === session && (!turn || !stop.turn || stop.turn === turn))));
+}
+
+setStopHandler((session, turn) => {
+  changeStops((list) => [...list.filter((stop) => !(stop.session === session && stop.turn === turn)), { session, turn, at: Date.now() }])
+    .then(flushStops);
 });
+
+// A side panel is open for as long as its port is.
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== 'panel') return;
+  panels.add(port);
+  sync();
+  port.onDisconnect.addListener(() => {
+    panels.delete(port);
+    sync();
+  });
+});
+
+// The side panel shares a tab with the agent, or takes it back.
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (sender.id !== chrome.runtime.id || !message || typeof message.tabId !== 'number') return false;
+  if (message.type === 'share-tab') shareTab(message.tabId, Boolean(message.on), String(message.chat || '')).then(() => respond(true));
+  else if (message.type === 'is-shared') isShared(message.tabId).then(respond);
+  else return false;
+  return true;
+});
+
+chrome.storage.onChanged.addListener(async (changes, area) => {
+  if (area !== 'local') return;
+  if ('deviceToken' in changes || 'server' in changes) {
+    // Another link: the old connection is for the old one.
+    connection?.close();
+    connection = null;
+    await releaseAll();
+    await forgetTabs(); // tabs shared under the old link are not the new one's
+    await changeStops(() => []);
+    await sync();
+    return;
+  }
+  if (!('page' in changes || 'paused' in changes || 'askSites' in changes || 'sites' in changes)) return;
+  const config = await load();
+  if (config.paused || !canAct(config)) await releaseAll();
+  await sync();
+  // Tell the server what changed, through the open connection or a short one.
+  if (connection) await connection.state();
+  else await reportOnce(version);
+});
+
+// The browser may put this worker to sleep; an alarm brings the connection back.
+chrome.alarms.create('keep-connected', { periodInMinutes: 1 });
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === 'keep-connected') sync();
+});
+chrome.runtime.onStartup.addListener(sync);
+sync();

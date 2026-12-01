@@ -66,6 +66,9 @@ svg { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-width:
 .chip .title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chip .sub { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chip svg { flex: none; }
+.sites { list-style: none; margin: 8px 0 0; padding: 0; }
+.sites li { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid var(--line); }
+.sites li span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .compose { display: flex; gap: 6px; align-items: flex-end; }
 .compose textarea { resize: none; min-height: 40px; max-height: 160px; }
 .row { display: flex; gap: 6px; align-items: center; }

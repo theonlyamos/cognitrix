@@ -61,6 +61,9 @@ class ToolExecutionContext:
     device_host: bool = False
     # A helper agent of a chat on a PC: it may look at the PC, never change it.
     device_read_only: bool = False
+    # A linked browser (cognitrix/browser/act.py): the id of the person's
+    # browser this turn's window tools work in. Not handed on to helper agents.
+    browser: str | None = None
 
     @property
     def restricted(self) -> bool:
