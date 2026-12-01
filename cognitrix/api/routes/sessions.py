@@ -626,6 +626,47 @@ async def branch_session(
     return {**_session_summary(branch), 'agent_id': agent_id, 'branched_from': session_id}
 
 
+class SessionPlaybook(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    name: str = Field(default='', max_length=64)
+
+
+@sessions_api.post('/{session_id}/playbook', dependencies=[Depends(jwt_only)])
+async def save_playbook(
+    session_id: str,
+    body: SessionPlaybook,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    """Save how this chat got its job done as a playbook: one of the person's
+    own skills, run again with /its-name (skills/playbooks.py)."""
+    from cognitrix import usage
+    from cognitrix.agents import Agent
+    from cognitrix.skills import personal, playbooks
+
+    _, session = await _load_authorized_session(session_id, ctx)
+    if getattr(session, 'incognito', False):
+        raise HTTPException(status_code=422, detail="A private chat can't be saved as a playbook.")
+    if _chat_is_running(ctx, session_id):
+        raise HTTPException(status_code=409, detail='This chat is still working. Save it once it finishes.')
+    user_id = principal_key(ctx.user)
+    agent = await Agent.get(session.agent_id) if session.agent_id else None
+    llm = None
+    if agent is not None:
+        from cognitrix.sessions.side_questions import _load_llm
+
+        llm = _load_llm(agent)
+    token = usage.set_owner(user_id, str(getattr(agent, 'id', '') or ''))
+    try:
+        row = await playbooks.from_chat(user_id, session, llm, name=body.name,
+                                        author=str(getattr(agent, 'name', '') or ''))
+    except playbooks.PlaybookError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    finally:
+        usage.reset_owner(token)
+    return personal.public(row)
+
+
 @sessions_api.post('/{session_id}/rewind', dependencies=[Depends(jwt_only)])
 async def rewind_session(
     session_id: str,

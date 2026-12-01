@@ -49,6 +49,8 @@ interface ChatMessageRowProps {
   onRegenerate?: () => void;
   /** Start a new chat that keeps everything up to and including this reply. */
   onBranch?: (message: ChatMessage) => void;
+  /** Save how this chat did its job as a playbook (the last reply only). */
+  onPlaybook?: () => void;
   /** Say yes to the "Next step: …" a reply ends with (the latest reply only). */
   onNextStep?: (step: string) => void;
   /** Tool call ids (comma separated) whose page card a later version in the same turn replaces. */
@@ -159,6 +161,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   onEdit,
   onRegenerate,
   onBranch,
+  onPlaybook,
   onNextStep,
   supersededCards,
 }: ChatMessageRowProps) {
@@ -382,6 +385,9 @@ export const ChatMessageRow = memo(function ChatMessageRow({
             )}
             {!isUser && onBranch && (
               <button type="button" className={actionClass} title="Start a new chat from here. This chat stays as it is." onClick={() => onBranch(message)}>Branch</button>
+            )}
+            {!isUser && onPlaybook && (
+              <button type="button" className={actionClass} title="Save the steps that worked in this chat, to run again with a /name or on a schedule." onClick={onPlaybook}>Save as playbook</button>
             )}
           </>
           )}

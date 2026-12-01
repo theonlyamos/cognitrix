@@ -1955,6 +1955,21 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     // restore effect picks up this agent's own last conversation
   };
 
+  // Save how this chat got its job done as a playbook (one of the person's skills).
+  const [playbookNote, setPlaybookNote] = useState<{ text: string; name?: string; bad?: boolean } | null>(null);
+  const savePlaybook = async () => {
+    if (!activeSessionId || playbookNote?.text === 'Writing the playbook') return;
+    setPlaybookNote({ text: 'Writing the playbook' });
+    try {
+      const { data } = await api.post<{ name: string }>(`/sessions/${encodeURIComponent(activeSessionId)}/playbook`, {});
+      setSkills(null);
+      setPlaybookNote({ text: `Saved. Type /${data.name} in any chat to run it again.`, name: data.name });
+    } catch (error) {
+      setPlaybookNote({ text: errorMessage(error, 'Could not save a playbook from this chat'), bad: true });
+    }
+  };
+  useEffect(() => { setPlaybookNote(null); }, [activeSessionId]);
+
   // A new chat that starts as a copy of this one up to the end of a reply.
   const branchFrom = async (message: ChatMessage) => {
     const all = messagesRef.current;
@@ -2421,6 +2436,23 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         {liveVoice && (
           <div className="border-b border-line">
             <LiveVoicePanel live={live} approvals={approvals} question={question} onExit={() => setLiveVoice(false)} />
+          </div>
+        )}
+        {playbookNote && (
+          <div className="flex items-center justify-between gap-3 border-b border-line px-3 py-1.5 text-[12px] text-fg-dim" role="status">
+            <span className={playbookNote.bad ? 'text-danger-ink' : undefined}>{playbookNote.text}</span>
+            <span className="flex flex-none items-center gap-3">
+              {playbookNote.name && (
+                <a className="text-accent-ink hover:underline"
+                  href={`/tasks/new?repeat=1&title=${encodeURIComponent(playbookNote.name.replace(/-/g, ' '))}&description=${encodeURIComponent(`Run the /${playbookNote.name} playbook.`)}`}>
+                  Run on a schedule
+                </a>
+              )}
+              {playbookNote.name && <a className="text-accent-ink hover:underline" href="/settings/skills">Edit</a>}
+              {playbookNote.text !== 'Writing the playbook' && (
+                <button type="button" className="font-mono text-[10.5px] hover:text-fg" onClick={() => setPlaybookNote(null)}>Close</button>
+              )}
+            </span>
           </div>
         )}
         {(rework || reworkError) && (
@@ -3166,6 +3198,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                   onEdit={canRework && isUserTurn(message) ? startRework : undefined}
                   onRegenerate={canRework && index === lastReplyIndex && canRegenerate ? regenerate : undefined}
                   onBranch={canRework && !message.steered && !(busy && index === messages.length - 1) ? branchFrom : undefined}
+                  onPlaybook={canRework && index === lastReplyIndex && !busy && index === messages.length - 1 ? savePlaybook : undefined}
                   onNextStep={index === messages.length - 1 && index === lastReplyIndex && !busy ? acceptNextStep : undefined}
                   supersededCards={supersededCards.get(message.id)}
                 />
