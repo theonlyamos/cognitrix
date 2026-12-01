@@ -24,7 +24,7 @@ One pass:
    only ever proposed. With memory set to "Ask me first" or "Only when I ask",
    everything is a proposal.
 
-Nightly runs happen in the person's quiet hours (default 03:00 local), only
+Nightly runs happen in the person's quiet hours (default 21:00 local), only
 when something changed, never after a week away, and within the daily token
 limit for proactive work. The Tidy now button runs one immediately.
 """
@@ -45,7 +45,7 @@ from cognitrix.memory import saved
 
 logger = logging.getLogger('cognitrix.log')
 
-DREAM_HOUR = 3
+DREAM_HOUR = 21
 """Local hour the nightly dream may start (until DREAM_HOUR + DREAM_WINDOW_HOURS)."""
 DREAM_WINDOW_HOURS = 3
 MIN_HOURS_BETWEEN = 20

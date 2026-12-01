@@ -290,7 +290,7 @@ async def test_nightly_window_and_dream_waits(db):  # noqa: F811
 
     user = await _user('Amos', 'amos@example.com')
     uid = str(user.id)
-    night = datetime(2026, 11, 22, 3, 30, tzinfo=UTC)
+    night = datetime(2026, 11, 22, 21, 30, tzinfo=UTC)
     noon = datetime(2026, 11, 22, 12, 0, tzinfo=UTC)
     assert await review.review_due(uid, night)
     assert not await review.review_due(uid, noon)
