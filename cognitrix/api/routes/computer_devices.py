@@ -40,7 +40,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSo
 from pydantic import BaseModel, Field
 
 from cognitrix.common.security import AuthContext, jwt_only
-from cognitrix.computer.paired import PROTOCOL, clean_folders, clean_powers
+from cognitrix.computer.paired import PROTOCOL, clean_folders, clean_powers, is_browser
 
 logger = logging.getLogger('cognitrix.paired')
 
@@ -166,7 +166,8 @@ async def unpair_device(device_id: str, ctx: AuthContext = Depends(jwt_only)) ->
         from cognitrix import signins
         await signins.end(_user_id(ctx), device.sign_in_sid)
     from cognitrix import audit
-    audit.record('settings', f'Unpaired the PC {device.name}', user_id=_user_id(ctx),
+    what = 'Unlinked the browser' if is_browser(device) else 'Unpaired the PC'
+    audit.record('settings', f'{what} {device.name}', user_id=_user_id(ctx),
                  actor=str(getattr(ctx.user, 'email', '') or ''), outcome='ok')
     return {'ok': True}
 
@@ -210,7 +211,7 @@ async def _calling_pc(request: Request):
     device = await device_for_token(token)
     if device is None:
         raise HTTPException(status_code=401, detail='This PC is not paired with this server any more.')
-    if TASKS not in powers_of(device):
+    if is_browser(device) or TASKS not in powers_of(device):
         raise HTTPException(status_code=403, detail="This PC isn't allowed to send tasks to the web account. "
                             'Switch on "Send tasks" on the PC.')
     user = await User.get(device.user_id)
@@ -335,8 +336,11 @@ async def put_chat_computer(session_id: str, body: ChatComputerBody,
     _, session = await _load_authorized_session(session_id, ctx)
     if session.run_id:
         raise HTTPException(status_code=400, detail="A task run's computer can't be changed")
-    if body.computer and await device_of(_user_id(ctx), body.computer) is None:
+    device = await device_of(_user_id(ctx), body.computer) if body.computer else None
+    if body.computer and device is None:
         raise HTTPException(status_code=404, detail='No such PC')
+    if device is not None and is_browser(device):
+        raise HTTPException(status_code=400, detail="A linked browser can't be a chat's computer yet")
     session.computer = body.computer or None
     await session.save()
     return await _chat_view(session, ctx)
@@ -644,8 +648,10 @@ async def connect(websocket: WebSocket) -> None:
         finally:
             await websocket.close(code=4401)
         return
-    folders = clean_folders(hello.get('folders'))
-    powers = clean_powers(hello.get('powers'))
+    from cognitrix.computer.paired.store import powers_for
+    browser = is_browser(device)
+    folders = [] if browser else clean_folders(hello.get('folders'))
+    powers = powers_for(device, hello.get('powers'))
     paused = bool(hello.get('paused'))
     await PairedDevice.update_one({'id': device.id}, {
         'last_seen_at': now_stamp(), 'folders_json': json.dumps(folders), 'powers': ','.join(powers),
@@ -677,8 +683,8 @@ async def connect(websocket: WebSocket) -> None:
             if kind == 'result':
                 hub.answer(conn, message)
             elif kind == 'state':
-                conn.folders = clean_folders(message.get('folders'))
-                conn.powers = clean_powers(message.get('powers'))
+                conn.folders = [] if browser else clean_folders(message.get('folders'))
+                conn.powers = powers_for(device, message.get('powers'))
                 conn.paused = bool(message.get('paused'))
                 await PairedDevice.update_one({'id': device.id}, {
                     'folders_json': json.dumps(conn.folders), 'powers': ','.join(conn.powers), 'paused': conn.paused})

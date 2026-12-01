@@ -63,6 +63,9 @@ async def device_view(user_id: Any, device_id: Any, *, read_only: bool = False) 
         return None
     if device is None:
         return None
+    from cognitrix.computer.paired import is_browser
+    if is_browser(device):
+        return None  # a linked browser has no files or commands: never a chat's computer
     out = view(device)
     from cognitrix.computer.paired.hub import hub, status
     if not hub.serving and not out['online']:

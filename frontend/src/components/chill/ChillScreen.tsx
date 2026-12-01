@@ -12,6 +12,8 @@ import { plainText } from '@/lib/plainText';
 import { tr } from '@/lib/i18n';
 import { SentQuotes } from '@/components/SelectionReply';
 import { splitQuotes } from '@/lib/quoteReply';
+import { splitPage } from '@/lib/pageContent';
+import { SentPageCard } from '@/components/SentPageCard';
 
 const MarkdownMessage = lazy(() => import('@/components/MarkdownMessage'));
 
@@ -188,7 +190,8 @@ export function ChillScreen(props: ChillScreenProps) {
     cards, extras, rail, railActive, onRail, suggestions, onSuggestion, onFullMode,
     turns = [], turnIndex = Math.max(0, turns.length - 1), onTurn, replying = false,
   } = props;
-  const asked = question ? splitQuotes(question) : null;
+  const sentPage = question ? splitPage(question) : null;
+  const asked = sentPage ? splitQuotes(sentPage.text) : null;
   const first = (name || '').trim().split(/\s+/)[0];
   const answerRef = useRef<HTMLDivElement>(null);
   // Follow a reply as it streams in.
@@ -308,6 +311,7 @@ export function ChillScreen(props: ChillScreenProps) {
                         <span className="font-medium">{tr('ui.chill.you')}</span>{' '}{asked.text}
                       </p>
                     )}
+                    {sentPage?.page && <SentPageCard page={sentPage.page} className="max-w-[560px]" />}
                   </div>
                 )}
                 {answer && (

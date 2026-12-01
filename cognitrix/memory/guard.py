@@ -53,6 +53,14 @@ def note_tool(tool: Any) -> None:
             seen.append(label)
 
 
+def note_source(label: str) -> None:
+    """Record outside content that reached this turn without a tool: for
+    example a web page a linked browser put in the person's message."""
+    seen = _turn.get()
+    if seen is not None and label and label not in seen:
+        seen.append(label)
+
+
 def untrusted_reads() -> list[str]:
     """Names of the outside-content tools this turn ran, in order."""
     return list(_turn.get() or [])

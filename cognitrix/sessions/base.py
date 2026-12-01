@@ -668,6 +668,10 @@ class Session(Model):
         token = turn_goal.set(_goal_text(message.goal if isinstance(message, ContinueTurn) else message))
         # Memory saves after reading web or app content need the person's OK.
         guard_token = memory_guard.start_turn()
+        # A page sent from a linked browser is outside content too, though no tool read it.
+        from cognitrix import browser as browser_pages
+        if browser_pages.has_page(message):
+            memory_guard.note_source(browser_pages.SOURCE)
         # Model calls in this turn count toward this person's usage totals.
         owner = self.user_id or getattr(kwargs.get('tool_context'), 'user_id', None)
         usage_token = usage.set_owner(owner, getattr(agent, 'id', None))

@@ -136,6 +136,10 @@ def _registry() -> list[Setting]:
                 kind='list'))
     add(Setting('COGNITRIX_CODE_SIGNIN', 'people', g, 'Sign in with a code from another device',
                 kind=ON_OFF, default='1'))
+    add(Setting('COGNITRIX_BROWSER_COMPANION', 'people', g, 'Link browsers with the Cognitrix extension',
+                'People link Chrome or Edge to their account with a sign-in code, then ask about pages and send '
+                'them to agents. Needs sign in with a code. Off unlinks nothing but refuses new links and requests.',
+                kind=ON_OFF, default='1'))
     add(Setting('COGNITRIX_PASSKEYS', 'people', g, 'Sign in with a passkey',
                 'Windows Hello, Touch ID, a phone or a security key. People add theirs in Settings, Sign-ins.',
                 kind=ON_OFF, default='1'))

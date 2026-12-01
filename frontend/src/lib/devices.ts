@@ -1,7 +1,7 @@
 import { api } from '@/lib/api';
 
 /** What a paired PC lets agents do: work with files, run commands. */
-export type DevicePower = 'files' | 'commands' | 'apps' | 'tasks';
+export type DevicePower = 'files' | 'commands' | 'apps' | 'tasks' | 'page' | 'act';
 
 export interface DeviceFolder {
   path: string;
@@ -22,6 +22,8 @@ export interface PairedDevice {
   last_seen_at?: string;
   /** Its machine name on the tailnet, when it paired through the Tailscale private address. */
   tailnet_node?: string;
+  /** 'browser' for a browser linked with the Cognitrix extension, else a PC. */
+  client?: 'pc' | 'browser';
 }
 
 /** A PC on my tailnet asking to pair without a code, waiting for my yes. */
@@ -60,8 +62,18 @@ export type PairCodeStatus =
   | { status: 'expired' }
   | { status: 'paired'; device_id: string; device?: PairedDevice };
 
-export async function listDevices(): Promise<PairedDevice[]> {
+async function everyDevice(): Promise<PairedDevice[]> {
   return (await api.get<{ devices: PairedDevice[] }>('/computer/devices')).data.devices || [];
+}
+
+/** The person's paired PCs: the computers a chat, project or task can work on. */
+export async function listDevices(): Promise<PairedDevice[]> {
+  return (await everyDevice()).filter((d) => d.client !== 'browser');
+}
+
+/** The person's linked browsers (the Cognitrix extension). They share pages; they are not computers. */
+export async function listBrowsers(): Promise<PairedDevice[]> {
+  return (await everyDevice()).filter((d) => d.client === 'browser');
 }
 
 export async function makePairCode(): Promise<PairCode> {

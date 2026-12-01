@@ -284,6 +284,10 @@ async def set_account_password(email: str, password: str) -> str | None:
         'password': Utils.hash_password(password),
         'tokens_valid_after': int(time.time()),
     })
+    # Every signed-in device, linked browser and paired PC goes with the old password.
+    from cognitrix import signins
+
+    await signins.end_all(str(user.id))
     return None
 
 

@@ -104,9 +104,11 @@ async def clean_computer(user_id: str, value: Any) -> str:
     computer = str(value or '').strip()
     if computer in ('', 'sandbox'):
         return computer
+    from cognitrix.computer.paired import is_browser
     from cognitrix.computer.paired.store import device_of
 
-    if await device_of(user_id, computer) is None:
+    device = await device_of(user_id, computer)
+    if device is None or is_browser(device):
         raise ProjectError('unknown_computer', 'That computer is not one of your paired PCs.')
     return computer
 

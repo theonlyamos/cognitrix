@@ -20,11 +20,14 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from cognitrix.computer.paired import (
+    BROWSER,
+    BROWSER_POWERS,
     CODE_TTL_S,
     IDLE_DAYS,
     clean_folders,
     clean_powers,
     hash_token,
+    is_browser,
     new_code,
     new_token,
     normalize_code,
@@ -159,13 +162,14 @@ def _pc_label(name: str, client: str) -> str:
 
 
 async def _make_device(user_id: str, *, name: str, platform: str, folders: Any, powers: Any,
-                       version: str, sign_in_sid: str, tailnet_node: str = '') -> tuple[Any, str]:
+                       version: str, sign_in_sid: str, tailnet_node: str = '',
+                       client: str = '') -> tuple[Any, str]:
     from cognitrix.models.paired_device import PairedDevice
 
     existing = await PairedDevice.find({'user_id': user_id}) or []
     if len(existing) >= MAX_DEVICES_PER_USER:
-        raise PairingError('too_many_devices', f'This account already has {MAX_DEVICES_PER_USER} paired PCs. '
-                           'Unpair one on the web first.', 409)
+        raise PairingError('too_many_devices', f'This account already has {MAX_DEVICES_PER_USER} paired PCs '
+                           'and browsers. Unpair one on the web first.', 409)
     token = new_token()
     stamp = now_stamp()
     device = PairedDevice(
@@ -180,8 +184,11 @@ async def _make_device(user_id: str, *, name: str, platform: str, folders: Any, 
         last_seen_at=stamp,
         sign_in_sid=sign_in_sid,
         tailnet_node=str(tailnet_node or '')[:80],
+        client=BROWSER if client == BROWSER else '',
     )
-    await device.save()
+    # With its id already set, so the insert works on PostgreSQL and MySQL too.
+    from cognitrix.common.rows import insert_new
+    await insert_new(device)
     return device, token
 
 
@@ -235,6 +242,43 @@ async def pair_with_sign_in_code(code: str, address: str, *, name: str, platform
 # ---------------------------------------------------------------------------
 # Pairing without a code: a PC on the tailnet asks, its owner says yes on the web
 # ---------------------------------------------------------------------------
+
+async def link_browser(user_id: str, sid: str, *, name: str, platform: str, version: str,
+                       powers: Any) -> tuple[Any, str]:
+    """Make the device record of a browser whose extension is already signed in
+    (with a sign-in code): (device, token). One browser per sign-in: linking
+    again replaces the old record, so its old token stops working."""
+    from cognitrix.models.paired_device import PairedDevice
+
+    if not sid:
+        raise PairingError('no_sign_in', 'Sign the extension in with a code first.', 400)
+    for old in await PairedDevice.find({'sign_in_sid': sid}) or []:
+        if str(old.user_id) != str(user_id):
+            continue
+        if not is_browser(old):
+            raise PairingError('is_a_pc', 'This sign-in belongs to a paired PC.', 409)
+        await PairedDevice.delete_many({'id': old.id})
+        try:
+            from cognitrix.computer.paired.hub import hub
+            await hub.drop(old.id, code=4000)
+        except Exception:  # noqa: BLE001 - not connected here
+            pass
+    powers = [p for p in clean_powers(powers) if p in BROWSER_POWERS]
+    return await _make_device(str(user_id), name=(str(name or '').strip() or 'My browser'), platform=platform,
+                              folders=[], powers=powers, version=version, sign_in_sid=sid, client=BROWSER)
+
+
+async def browser_of(user_id: Any, sid: Any):
+    """The linked browser behind a sign-in, or None."""
+    from cognitrix.models.paired_device import PairedDevice
+
+    if not user_id or not sid:
+        return None
+    for device in await PairedDevice.find({'sign_in_sid': str(sid)}) or []:
+        if str(device.user_id) == str(user_id) and is_browser(device):
+            return device
+    return None
+
 
 def _request_view(item: PairRequest) -> dict[str, Any]:
     return {'id': item.id, 'name': item.name, 'platform': item.platform, 'login': item.login, 'node': item.node,
@@ -461,8 +505,15 @@ def folders_of(device: Any) -> list[dict[str, Any]]:
         return []
 
 
+def powers_for(device: Any, value: Any) -> list[str]:
+    """The powers a device may have: a browser never gets a PC's (files, commands, apps),
+    and a PC never gets a browser's, whatever it reports."""
+    browser = is_browser(device)
+    return [p for p in clean_powers(value) if (p in BROWSER_POWERS) == browser]
+
+
 def powers_of(device: Any) -> list[str]:
-    return clean_powers(str(device.powers or '').split(','))
+    return powers_for(device, str(device.powers or '').split(','))
 
 
 def view(device: Any) -> dict[str, Any]:
@@ -482,4 +533,5 @@ def view(device: Any) -> dict[str, Any]:
         'paired_at': device.paired_at,
         'last_seen_at': now_stamp() if conn is not None else device.last_seen_at,
         'tailnet_node': str(getattr(device, 'tailnet_node', '') or ''),
+        'client': BROWSER if is_browser(device) else 'pc',
     }

@@ -95,6 +95,20 @@ jobs:
       - name: Type check and build
         run: pnpm run build
 
+  # The browser extension (browser-extension/): plain modules, no dependencies.
+  browser-extension:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: browser-extension
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test
+        run: npm test
+
   # Windows pipes and files default to cp1252, which is where the
   # "'charmap' codec can't encode" tool failures came from. Runs the tests that
   # cover tool calls and text encoding on a real Windows interpreter.

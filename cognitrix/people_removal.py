@@ -272,6 +272,13 @@ async def remove(user: Any, *, new_owner: str | None) -> dict[str, Any]:
     except Exception:
         logger.debug('Removing a person: could not delete their health results', exc_info=True)
     try:
+        # Pictures of pages they sent from a linked browser (files, not a table).
+        from cognitrix.browser import shots
+
+        shots.remove_all(key)
+    except Exception:
+        logger.debug('Removing a person: could not delete their page pictures', exc_info=True)
+    try:
         from cognitrix.usage import caps
 
         caps.forget(key)
