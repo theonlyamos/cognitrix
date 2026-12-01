@@ -3,8 +3,8 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 import { agentChats, call, errorOf, renew, unlink } from '../src/lib/api.js';
-import { clickNeedsOk, enterNeedsOk, secretField, typeNeedsOk } from '../src/lib/commit.js';
-import { isEnter, parseKeys } from '../src/lib/keys.js';
+import { clickNeedsOk, enterNeedsOk, secretField, typeNeedsOk, keyNeedsOk } from '../src/lib/commit.js';
+import { isEnter, parseKeys, activates } from '../src/lib/keys.js';
 import { codeProblem } from '../src/lib/link.js';
 import { escapeHtml, renderMarkdown, withoutThinking } from '../src/lib/markdown.js';
 import { doneText, sendBody, targetOf, webLink, whatIsSent } from '../src/lib/send.js';
@@ -364,4 +364,21 @@ test('an agent asks before a new site, unless the person turned that off', () =>
   assert.equal(siteOk('shop.example', asking), false);
   assert.equal(siteOk('always.example', asking), true);
   assert.equal(siteOk('shop.example', asking, ['shop.example']), true);
+});
+
+test('Space or Enter on a focused button asks like a click on it would', () => {
+  const order = { tag: 'button', role: 'button', name: 'Place order', type: 'button', form: null };
+  assert.match(keyNeedsOk(order, 'shop.example'), /Place order/);
+  assert.match(keyNeedsOk(order, 'shop.example', false), /Place order/);
+  assert.equal(keyNeedsOk({ tag: 'button', role: 'button', name: 'Check stock', type: 'button', form: null }, 'shop.example'), '');
+  // Space in a text field is only a space; Enter there submits a posting form.
+  const field = { tag: 'input', role: 'textbox', name: 'Name', type: 'text', form: { method: 'post', secret: false } };
+  assert.equal(keyNeedsOk(field, 'shop.example', false), '');
+  assert.match(keyNeedsOk(field, 'shop.example'), /submits a form/);
+  assert.equal(activates(parseKeys('space')), true);
+  assert.equal(activates(parseKeys('enter')), true);
+  assert.equal(activates(parseKeys('shift+enter')), true);
+  assert.equal(activates(parseKeys('ctrl+enter')), true);
+  assert.equal(activates(parseKeys('ctrl+a')), false);
+  assert.equal(activates(parseKeys('tab')), false);
 });

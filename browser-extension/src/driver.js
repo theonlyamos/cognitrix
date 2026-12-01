@@ -6,9 +6,9 @@
 // agent opened itself. Which sites: the browser's own "always" list plus the
 // ones allowed in the chat the call comes from (sent with each call).
 
-import { clickNeedsOk, enterNeedsOk, typeNeedsOk } from './lib/commit.js';
+import { clickNeedsOk, keyNeedsOk, typeNeedsOk } from './lib/commit.js';
 import { install } from './lib/inpage.js';
-import { isEnter, parseKeys } from './lib/keys.js';
+import { activates, parseKeys } from './lib/keys.js';
 import { readPage } from './lib/page.js';
 import { cleanSite, cleanSites, neverAllowed, siteOf, siteOk } from './lib/sites.js';
 import { load, save } from './lib/store.js';
@@ -462,6 +462,8 @@ async function typeInWindow(args, ctx) {
   const { tabId, tab, site } = await open(args.window_id, ctx);
   if (args.x !== undefined && args.x !== null && args.y !== undefined && args.y !== null) {
     const point = pagePoint(tab, args.x, args.y, ctx);
+    // The click that puts the cursor there is a click like any other.
+    needsOk(clickNeedsOk(await evaluate(tabId, `__cgx.at(${point.x}, ${point.y})`), site), ctx);
     await click(tabId, point.x, point.y);
     await pause(120);
   }
@@ -470,7 +472,7 @@ async function typeInWindow(args, ctx) {
   const submit = /\r?\n$/.test(text);
   if (submit) text = text.replace(/\r?\n$/, '');
   needsOk(typeNeedsOk(what, site), ctx);
-  if (submit) needsOk(enterNeedsOk(what, site), ctx);
+  if (submit) needsOk(keyNeedsOk(what, site), ctx);
   await typeText(tabId, text);
   if (submit) await key(tabId, parseKeys('enter'));
   await settle(tabId, submit ? 350 : 150);
@@ -485,7 +487,8 @@ async function pressKey(args, ctx) {
   if (parsed.modifiers & 6 && ['w', 't', 'n', 'q'].includes(parsed.key.toLowerCase())) {
     throw new Refused('failed', "That shortcut belongs to the browser, not the page, and isn't pressed for agents.");
   }
-  if (isEnter(parsed)) needsOk(enterNeedsOk(await evaluate(tabId, '__cgx.at(null, null)'), site), ctx);
+  // Enter or Space on a focused button presses it; Enter in a form field submits the form.
+  if (activates(parsed)) needsOk(keyNeedsOk(await evaluate(tabId, '__cgx.at(null, null)'), site, parsed.key === 'Enter' && !(parsed.modifiers & 8)), ctx);
   await key(tabId, parsed);
   await settle(tabId);
   return `Pressed ${args.keys}.`;

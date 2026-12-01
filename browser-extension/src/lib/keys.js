@@ -43,6 +43,12 @@ export function parseKeys(keys) {
   return null;
 }
 
+/** The keys that press a focused button or link, or send what was typed: Enter (Ctrl+Enter
+ *  sends in many apps) and a plain Space. */
+export function activates(parsed) {
+  return Boolean(parsed) && (parsed.key === 'Enter' || (parsed.key === ' ' && !(parsed.modifiers & 7)));
+}
+
 export function isEnter(parsed) {
   return Boolean(parsed) && parsed.key === 'Enter' && !(parsed.modifiers & 8);
 }

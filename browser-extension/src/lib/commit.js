@@ -42,6 +42,12 @@ export function clickNeedsOk(el, site) {
   return reads(el.name) ? `Press ${quoted(el.name)}${where}` : '';
 }
 
+/** Why pressing Enter or Space on the focused control needs the person's OK, or '':
+ *  on a button or link it is a click, and Enter in a form field submits. */
+export function keyNeedsOk(el, site, enter = true) {
+  return clickNeedsOk(el, site) || (enter ? enterNeedsOk(el, site) : '');
+}
+
 /** Why typing into this field needs the person's OK, or ''. */
 export function typeNeedsOk(el, site) {
   const kind = secretField(el);
