@@ -22,6 +22,14 @@ export function SpokenRepliesSettings() {
     getSpeechOptions().then(setOptions).catch(() => setOptions({ max_chars: 0, providers: [] }));
   }, []);
 
+  // A voice just made under "Your own voice" isn't in the list yet: fetch it again.
+  const unknownVoice = !!prefs.voice && !!options
+    && !options.providers.find((p) => p.id === prefs.provider)?.voices.includes(prefs.voice);
+  useEffect(() => {
+    if (!unknownVoice || prefs.provider !== 'fish') return;
+    getSpeechOptions().then(setOptions).catch(() => undefined);
+  }, [unknownVoice, prefs.provider, prefs.voice]);
+
   useEffect(() => {
     if (!browserSpeechAvailable()) return;
     const synth = window.speechSynthesis;

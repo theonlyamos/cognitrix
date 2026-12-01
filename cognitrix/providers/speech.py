@@ -326,7 +326,10 @@ async def fish_voices(api_key: str) -> list[dict]:
                     voice_id = str(item.get('_id') or '')
                     if not FISH_VOICE_ID.match(voice_id) or voice_id in seen:
                         continue
-                    if item.get('state') not in (None, 'trained') or item.get('type') not in (None, 'tts'):
+                    if item.get('type') not in (None, 'tts'):
+                        continue
+                    # A voice the person just made may still say 'created'; public ones must be ready.
+                    if item.get('state') not in ((None, 'trained', 'created') if own else (None, 'trained')):
                         continue
                     seen.add(voice_id)
                     found.append({'id': voice_id, 'title': str(item.get('title') or voice_id)[:80], 'own': own})
@@ -335,6 +338,77 @@ async def fish_voices(api_key: str) -> list[dict]:
         return hit[1] if hit else []
     _fish_voices[cache_key] = (time.monotonic(), found)
     return found
+
+
+CLONE_MIN_BYTES = 16000 * 2 * 8  # about 8 seconds of 16 kHz speech; Fish asks for 10 s or more
+CLONE_MAX_BYTES = 25 * 1024 * 1024
+CLONE_FORMATS = {'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/wave': 'wav', 'audio/mpeg': 'mp3',
+                 'audio/mp3': 'mp3', 'audio/mp4': 'm4a', 'audio/m4a': 'm4a', 'audio/x-m4a': 'm4a',
+                 'audio/ogg': 'opus', 'audio/opus': 'opus', 'audio/webm': 'webm', 'audio/flac': 'flac'}
+
+
+def _forget_voices(api_key: str) -> None:
+    _fish_voices.pop(api_key[-12:], None)
+
+
+async def fish_clone(audio: bytes, *, mime: str, title: str, api_key: str) -> dict:
+    """Make a private Fish Audio voice from a recording of someone speaking
+    (``POST /model``, trained fast so it can be used at once). Returns
+    {id, title, state}. Raises SpeechError."""
+    if not api_key:
+        raise SpeechError('No Fish Audio API key. Add one under Settings, Voice.', 400)
+    kind = CLONE_FORMATS.get((mime or '').split(';')[0].strip().lower())
+    if not kind:
+        raise SpeechError('Send the recording as WAV, MP3, M4A, Opus or FLAC.', 415)
+    if len(audio) > CLONE_MAX_BYTES:
+        raise SpeechError('The recording is too large (25 MB at most).', 413)
+    if len(audio) < (CLONE_MIN_BYTES if kind == 'wav' else 40_000):
+        raise SpeechError('The recording is too short. Read for at least 10 seconds.', 400)
+    title = ' '.join((title or '').split())[:60] or 'My voice'
+    data = {'type': 'tts', 'title': title, 'train_mode': 'fast', 'visibility': 'private',
+            'enhance_audio_quality': 'true', 'description': 'Cloned in Cognitrix'}
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(180, connect=15)) as client:
+            response = await client.post(f'{FISH_URL}/model', data=data,
+                                         files=[('voices', (f'voice.{kind}', audio, mime))],
+                                         headers={'Authorization': f'Bearer {api_key}'})
+            if response.status_code >= 400:
+                logger.warning('Fish voice clone failed: %s %s', response.status_code, response.text[:300])
+                if response.status_code in (400, 422):
+                    raise SpeechError("Fish Audio couldn't make a voice from that recording. Try a clearer one.", 400)
+                raise _friendly('fish', response.status_code)
+            made = response.json()
+    except SpeechError:
+        raise
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning('Fish voice clone failed: %s', exc)
+        raise SpeechError("Fish Audio couldn't make the voice. Try again.") from exc
+    _forget_voices(api_key)
+    voice_id = str(made.get('_id') or made.get('id') or '')
+    if not FISH_VOICE_ID.match(voice_id):
+        raise SpeechError("Fish Audio didn't say which voice it made. Check your voices on fish.audio.")
+    if made.get('state') == 'failed':
+        raise SpeechError("Fish Audio couldn't make a voice from that recording. Try a clearer one.", 400)
+    return {'id': voice_id, 'title': str(made.get('title') or title), 'state': str(made.get('state') or '')}
+
+
+async def fish_forget(voice_id: str, *, api_key: str) -> None:
+    """Delete one of the person's own Fish Audio voices. Raises SpeechError."""
+    if not FISH_VOICE_ID.match(voice_id or ''):
+        raise SpeechError('That is not a Fish Audio voice.', 400)
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.delete(f'{FISH_URL}/model/{voice_id}',
+                                           headers={'Authorization': f'Bearer {api_key}'})
+    except httpx.HTTPError as exc:
+        raise SpeechError("Fish Audio couldn't delete the voice. Try again.") from exc
+    if response.status_code == 404:
+        _forget_voices(api_key)
+        return
+    if response.status_code >= 400:
+        logger.warning('Fish voice delete failed: %s %s', response.status_code, response.text[:300])
+        raise _friendly('fish', response.status_code)
+    _forget_voices(api_key)
 
 
 def voice_allowed(provider: str, voice: str) -> bool:
@@ -409,5 +483,6 @@ async def speak(text: str, *, provider: str, voice: str = '', api_key: str) -> t
         raise _friendly(provider, None) from exc
 
 
-__all__ = ['MAX_SPEECH_CHARS', 'SPEECH_PROVIDERS', 'SpeechError', 'SpeechProvider', 'fish_stream', 'fish_voices',
+__all__ = ['MAX_SPEECH_CHARS', 'SPEECH_PROVIDERS', 'SpeechError', 'SpeechProvider', 'fish_clone', 'fish_forget',
+           'fish_stream', 'fish_voices',
            'pcm_to_wav', 'speak', 'voice_allowed']

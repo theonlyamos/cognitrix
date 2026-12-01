@@ -15,6 +15,8 @@ export interface SpeechProviderOption {
   voice_labels?: Record<string, string>;
   /** Any voice id from the service's library can be typed in (Fish Audio). */
   custom_voices?: boolean;
+  /** The person's own voices among ``voices`` (Fish Audio). */
+  own_voices?: string[];
 }
 
 /** Services with a live speech-to-speech model ("Talk live"). */

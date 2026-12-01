@@ -24,6 +24,7 @@ import { UsageSettings } from '@/components/settings/Usage';
 import { SwarmSettings } from '@/components/settings/Swarms';
 import { PasswordChange } from '@/components/settings/PasswordChange';
 import { SpokenRepliesSettings } from '@/components/settings/SpokenReplies';
+import { OwnVoiceSettings } from '@/components/settings/OwnVoice';
 import { PeopleSettings } from '@/components/settings/People';
 import { AuditLog } from '@/components/settings/AuditLog';
 import { ComputersSettings } from '@/components/settings/Computers';
@@ -524,6 +525,8 @@ function SectionBody({ id, desktopApp, admin }: { id: SectionId; desktopApp: boo
           <div className="rounded-[12px] border border-line bg-panel p-3.5"><VoiceSettingsCard /></div>
           <SubHeading className="mt-7">{tr('ui.settings.spokenReplies')}</SubHeading>
           <SpokenRepliesSettings />
+          <SubHeading className="mt-7">{tr('ui.settings.yourOwnVoice')}</SubHeading>
+          <OwnVoiceSettings />
         </>
       );
     case 'apps':
