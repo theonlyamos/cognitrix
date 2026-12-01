@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import ipaddress
 import logging
-import select
 import socket
 import socketserver
 import struct
@@ -81,9 +80,14 @@ def _exactly(sock: socket.socket, count: int) -> bytes:
 
 def _pump(a: socket.socket, b: socket.socket) -> None:
     """Pass bytes both ways until either side closes."""
+    import selectors
+    # Not select(): it fails outright once the process has more than 1024 files open.
+    watch = selectors.DefaultSelector()
     try:
+        watch.register(a, selectors.EVENT_READ)
+        watch.register(b, selectors.EVENT_READ)
         while True:
-            ready, _, _ = select.select([a, b], [], [], 3600)
+            ready = [key.fileobj for key, _ in watch.select(3600)]
             if not ready:
                 return  # nothing either way for an hour (a still screen someone watches is quiet for long)
             for src in ready:
@@ -91,9 +95,10 @@ def _pump(a: socket.socket, b: socket.socket) -> None:
                 if not data:
                     return
                 (b if src is a else a).sendall(data)
-    except OSError:
+    except (OSError, ValueError):
         return
     finally:
+        watch.close()
         for sock in (a, b):
             try:
                 sock.close()
