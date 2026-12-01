@@ -446,8 +446,10 @@ async def test_cloning_a_voice_needs_consent_and_deleting_needs_it_to_be_yours(m
     async def forget(voice_id, **kwargs):
         gone.append(voice_id)
 
+    at_fish = {'state': 'training'}
+
     async def model(voice_id, *, api_key, fresh=False):
-        return {'id': voice_id, 'title': 'Ama', 'state': 'trained', 'visibility': 'private'}
+        return {'id': voice_id, 'title': 'Ama', 'state': at_fish['state'], 'visibility': 'private'}
 
     who = {'key': 'u1'}
     monkeypatch.setattr(audio, '_load', load)
@@ -478,8 +480,13 @@ async def test_cloning_a_voice_needs_consent_and_deleting_needs_it_to_be_yours(m
     fish = next(p for p in options['providers'] if p['id'] == 'fish')
     assert fish['own_voices'] == ['c' * 32] and fish['voice_states'] == {'c' * 32: 'training'}
     assert fish['voices'] == ['b' * 32]  # still training: not offered yet; 'd' is not theirs
+    at_fish['state'] = 'trained'
     assert await audio.voice_status('c' * 32, ctx=None) == {'id': 'c' * 32, 'title': 'Ama', 'state': 'trained'}
     assert (await FishVoice.find({'voice_id': 'c' * 32}))[0].state == 'trained'
+    # Settings opened again later, after training finished without anyone watching: the list catches up.
+    await FishVoice.update_many({'voice_id': 'c' * 32}, {'state': 'training'})
+    fish = next(p for p in (await audio.speech_options(ctx=None))['providers'] if p['id'] == 'fish')
+    assert fish['voice_states'] == {'c' * 32: 'trained'} and 'c' * 32 in fish['voices']
 
     assert not await audio.fish_voice_allowed('u1', None, 'd' * 32)
     assert await audio.fish_voice_allowed('u2', None, 'd' * 32)

@@ -303,6 +303,9 @@ def _fish_key(row: VoiceSettings | None) -> tuple[str, bool]:
     return (own, False) if own else (server_key('fish'), True)
 
 
+UNFINISHED = ('created', 'training', '')
+
+
 async def _made_here(user_key: str, api_key: str) -> list[FishVoice]:
     return await FishVoice.find({'user_id': user_key, 'key_id': key_id(api_key)}) or []
 
@@ -312,8 +315,19 @@ async def fish_voice_list(user_key: str, row: VoiceSettings | None) -> list[dict
     api_key, shared = _fish_key(row)
     if not api_key:
         return []
+    rows = await _made_here(user_key, api_key)
+    for row in rows:
+        if row.state in UNFINISHED:  # it may have finished training since: ask Fish (kept a few minutes)
+            try:
+                model = await fish_model(row.voice_id, api_key=api_key)
+            except SpeechError:
+                continue
+            state = (model or {}).get('state') or ('failed' if model is None else '')
+            if state and state != row.state:
+                await FishVoice.update_many({'voice_id': row.voice_id, 'user_id': user_key}, {'state': state})
+                row.state = state
     mine = [{'id': v.voice_id, 'title': v.title or v.voice_id, 'own': True, 'state': v.state or 'trained'}
-            for v in await _made_here(user_key, api_key)]
+            for v in rows]
     seen = {v['id'] for v in mine}
     listed = await fish_voices(api_key, account=not shared)
     for voice in listed:
