@@ -511,6 +511,7 @@ _SESSION_MIGRATION_COLUMNS = (
     ('started_by', 'TEXT'),
     ('incognito', 'BOOLEAN'),
     ('title', 'TEXT'), ('pinned', 'BOOLEAN'), ('archived', 'BOOLEAN'),
+    ('imported_from', 'TEXT'), ('imported_key', 'TEXT'),
     ('pending_messages', 'TEXT'),
     ('public_link_id', 'TEXT'), ('visitor_key', 'TEXT'),
     ('loaded_tools', 'TEXT'),

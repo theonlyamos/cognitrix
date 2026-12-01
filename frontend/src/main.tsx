@@ -16,3 +16,9 @@ void loadLanguage().finally(() => createRoot(document.getElementById('root')!).r
     </LanguageRoot>
   </StrictMode>,
 ))
+
+// The service worker shows push alerts and receives "Share to Cognitrix" from
+// the phone's share sheet. It caches nothing, so registering it is harmless.
+if ('serviceWorker' in navigator && /^https?:$/.test(window.location.protocol) && !import.meta.env.DEV) {
+  window.addEventListener('load', () => { void navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {}); });
+}

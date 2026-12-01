@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, Navigate, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { api, errorMessage } from '@/lib/api';
 import type { AppList } from '@/lib/hostedApps';
@@ -170,6 +170,39 @@ function AccountSection() {
     }
   };
 
+  const importInput = useRef<HTMLInputElement>(null);
+  const [importing, setImporting] = useState(false);
+  const [importShow, setImportShow] = useState(false);
+  const [importNote, setImportNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const importData = async (file: File | undefined) => {
+    if (!file) return;
+    setImporting(true);
+    setImportNote(null);
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      form.append('show', importShow ? 'true' : 'false');
+      const { data } = await api.post<{
+        source_name: string; chats: number; already_here: number; left_out: number;
+        memories: number; skills: number; agents: number; archived: boolean;
+      }>('/account/import', form, { timeout: 600_000 });
+      const parts = [`${data.chats} chats from ${data.source_name}`];
+      if (data.memories) parts.push(`${data.memories} memories`);
+      if (data.skills) parts.push(`${data.skills} skills`);
+      if (data.agents) parts.push(`${data.agents} agents`);
+      let text = `Brought in ${parts.join(', ')}.`;
+      if (data.already_here) text += ` ${data.already_here} were already here.`;
+      if (data.left_out) text += ` ${data.left_out} were left out (too many for one import).`;
+      if (data.chats && data.archived) text += ' They are in your archived chats and show up in search. The nightly review will suggest memories from them.';
+      setImportNote({ ok: true, text });
+    } catch (err) {
+      setImportNote({ ok: false, text: errorMessage(err, 'Could not import that file') });
+    } finally {
+      setImporting(false);
+      if (importInput.current) importInput.current.value = '';
+    }
+  };
+
   return (
     <>
       <SectionHeader title={tr('ui.settings.account')} description={tr('ui.settings.whoYouReSignedIn')} />
@@ -196,6 +229,39 @@ function AccountSection() {
           </button>
         </SettingRow>
         {exportError && <p role="alert" className="px-3.5 pb-3 text-[12px] text-danger-ink">{exportError}</p>}
+        <SettingRow
+          label="Bring in your chats"
+          detail="From a ChatGPT, Claude or Gemini export, or a file you downloaded here. Upload the zip or JSON file as it was sent to you."
+        >
+          <label className="mr-2 inline-flex items-center gap-1.5 text-[12px] text-fg-dim">
+            <input type="checkbox" checked={importShow} onChange={(e) => setImportShow(e.target.checked)} className="accent-[var(--accent)]" />
+            Show them in my chat list
+          </label>
+          <input ref={importInput} type="file" accept=".zip,.json,application/zip,application/json" className="hidden"
+            aria-label="Export file to bring in" onChange={(e) => void importData(e.target.files?.[0])} />
+          <button type="button" onClick={() => importInput.current?.click()} disabled={importing} className={buttonClass}>
+            {importing ? 'Importing…' : 'Choose file'}
+          </button>
+        </SettingRow>
+        <SettingRow
+          label="Send pages to Cognitrix"
+          detail="Drag this button to your browser's bookmarks bar. Pressing it on any page opens a new chat with the page's title, address and any text you selected. On a phone, install Cognitrix to your home screen and it appears in the Share menu."
+        >
+          <a
+            ref={(node) => {
+              // Set directly: React refuses javascript: addresses in href.
+              node?.setAttribute('href', `javascript:(()=>{const s=String(getSelection()||'');window.open(${JSON.stringify(window.location.origin)}+'/home?new=1&shared_text='+encodeURIComponent(document.title+'\\n'+location.href+(s?'\\n\\n'+s:'')),'_blank')})()`);
+            }}
+            onClick={(e) => e.preventDefault()}
+            className={cn(buttonClass, 'cursor-grab')}
+            title="Drag me to the bookmarks bar"
+          >
+            Send to Cognitrix
+          </a>
+        </SettingRow>
+        {importNote && (
+          <p role={importNote.ok ? 'status' : 'alert'} className={cn('px-3.5 pb-3 text-[12px]', importNote.ok ? 'text-fg-dim' : 'text-danger-ink')}>{importNote.text}</p>
+        )}
       </Group>
 
       <SubHeading className="mt-7">{tr('ui.settings.dangerZone')}</SubHeading>

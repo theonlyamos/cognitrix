@@ -348,6 +348,27 @@ def _top_level_build_files() -> dict[str, str]:
     return files
 
 
+@app.post('/share-target')
+async def share_target(request: Request):
+    """Share to Cognitrix when the service worker isn't running yet: the
+    shared text opens in a new chat (files need the service worker, which
+    handles this address itself once it is installed; see frontend/public/sw.js)."""
+    from urllib.parse import quote
+
+    from fastapi.responses import RedirectResponse
+
+    try:
+        form = await request.form()
+    except Exception:
+        form = {}
+    parts: list[str] = []
+    for name in ('title', 'text', 'url'):
+        value = form.get(name)
+        if isinstance(value, str) and value.strip() and value.strip() not in parts:
+            parts.append(value.strip()[:4000])
+    return RedirectResponse('/home?new=1&shared_text=' + quote('\n'.join(parts)[:6000]), status_code=303)
+
+
 # SPA fallback — MUST be registered last so real routes (api, /health, the
 # static mounts) aren't shadowed by this catch-all.
 @app.get("/{path:path}")

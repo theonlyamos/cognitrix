@@ -225,11 +225,14 @@ class Work:
     """One finished piece of work to learn from."""
 
     def __init__(self, kind: str, source_id: str, title: str, transcript: str, stamp: datetime | None, *,
-                 messages: int = 0, agent_id: str = '', project_id: str = '', short: bool = False, link: str = ''):
+                 messages: int = 0, agent_id: str = '', project_id: str = '', short: bool = False, link: str = '',
+                 imported: bool = False):
         self.kind, self.source_id, self.title, self.transcript = kind, source_id, title, transcript
         self.link = link
         self.stamp, self.messages, self.agent_id, self.project_id = stamp, messages, agent_id, project_id
         self.short = short
+        self.imported = imported
+        """From another assistant's export: what is learned from it is only proposed."""
 
 
 def _used_tools(chat: list[dict[str, Any]]) -> bool:
@@ -283,7 +286,8 @@ async def _chats(user_id: str, since: datetime, idle: datetime,
         out.append(Work('chat', str(session.id), _chat_title(session), transcript, stamp, messages=len(chat),
                         agent_id=_text(getattr(session, 'agent_id', '')),
                         project_id=_text(getattr(session, 'project_id', '')),
-                        short=too_short(part, transcript), link=f'/home?chat={session.id}'))
+                        short=too_short(part, transcript), link=f'/home?chat={session.id}',
+                        imported=bool(getattr(session, 'imported_from', None))))
     return out
 
 
@@ -450,7 +454,7 @@ async def _save_facts(user_id: str, run_id: str, work: Work, facts: list[dict[st
     settings = await saved.get_settings(user_id)
     if not settings.enabled:
         return 0
-    pending = settings.auto_save != 'auto'
+    pending = settings.auto_save != 'auto' or getattr(work, 'imported', False)
     count = 0
     for fact in facts:
         try:

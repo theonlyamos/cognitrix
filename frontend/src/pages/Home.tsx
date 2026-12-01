@@ -2083,6 +2083,43 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [linkedNew, agents.length, agentsLoading]);
 
+  // Shared from the phone's share sheet or the "Send to Cognitrix" bookmark:
+  // the text goes in the message box and the files are attached, ready to send.
+  const sharedFlag = searchParams.get('shared');
+  const sharedText = searchParams.get('shared_text');
+  useEffect(() => {
+    if ((!sharedFlag && sharedText === null) || linkedNew) return;
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      next.delete('shared');
+      next.delete('shared_text');
+      return next;
+    }, { replace: true });
+    if (sharedText) setInput((current) => (current ? `${current}\n${sharedText}` : sharedText));
+    if (sharedFlag && typeof caches !== 'undefined') {
+      void (async () => {
+        try {
+          const cache = await caches.open('cognitrix-share');
+          const meta = await cache.match('/__share/meta');
+          if (!meta) return;
+          const info = await meta.json() as { text?: string; files?: { name: string; type: string }[] };
+          if (info.text) setInput((current) => (current ? `${current}\n${info.text}` : info.text || ''));
+          const files: File[] = [];
+          for (let i = 0; i < (info.files || []).length; i += 1) {
+            const kept = await cache.match(`/__share/file/${i}`);
+            if (kept) files.push(new File([await kept.blob()], info.files![i].name || `shared-${i + 1}`, { type: info.files![i].type }));
+          }
+          if (files.length) addFiles(files);
+          for (const key of await cache.keys()) await cache.delete(key);
+        } catch {
+          // Nothing to pick up.
+        }
+      })();
+    }
+    window.setTimeout(() => inputRef.current?.focus(), 0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sharedFlag, sharedText, linkedNew]);
+
   // /home?project=<id> (a project's New chat): after ?new= is handled.
   const linkedProject = searchParams.get('project');
   useEffect(() => {
