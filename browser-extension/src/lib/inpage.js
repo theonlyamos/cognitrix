@@ -74,7 +74,7 @@ export function install() {
       tag, role: roleOf(el), name: nameOf(el), type: (el.getAttribute('type') || '').toLowerCase(),
       autocomplete: el.getAttribute('autocomplete') || '', nameAttr: el.getAttribute('name') || '', id: el.id || '',
       editable: Boolean(el.isContentEditable), scripted: tag !== 'a' || !el.getAttribute('href') || el.getAttribute('href').startsWith('#')
-        || el.getAttribute('href').toLowerCase().startsWith('javascript:') || el.hasAttribute('onclick'),
+        || /^\s*(javascript|data|vbscript):/i.test(el.getAttribute('href')) || el.hasAttribute('onclick'),
       form: form ? {
         method: (form.getAttribute('method') || 'get').toLowerCase(),
         secret: Boolean(form.querySelector('input[type="password"], [autocomplete^="cc-"]')),
