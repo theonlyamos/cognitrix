@@ -928,6 +928,10 @@ class AgentManager:
                         full_shell or not getattr(approval, "cached", False)
                     )
                     access_grant = getattr(approval, 'grant', None)
+                    if 'browser_commit' in (risk.categories or []):
+                        # The yes goes with this call, for the step it was asked about.
+                        from cognitrix.browser import act as _browser_act
+                        _browser_act.approve_step(tool.name, args)
 
                 status_print(f"\nRunning tool '{tool.name.title()}' with parameters: {args}")
 

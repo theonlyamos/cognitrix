@@ -694,20 +694,45 @@ async def test_a_step_that_sends_or_pays_asks_the_person_first(tab):
     assert (await act.run_in_browser('Click Element', {'window_id': 3, 'element': 10})) == 'done'
     assert tab.calls[1]['ctx']['commit_ok'] is False
 
-    # Once it is let through, the browser is told the person said yes: once.
-    assert await act.run_in_browser('Click Element', dict(args)) == 'done'
-    assert tab.calls[2]['ctx']['commit_ok'] is True
-    assert act.waiting_step('Click Element', args) is None
+    # Being sent back is not a yes: the same call run again without one (two of
+    # them batched, say) still goes to the browser as not approved.
     await act.run_in_browser('Click Element', dict(args))
-    assert tab.calls[3]['ctx']['commit_ok'] is False
+    assert tab.calls[2]['ctx']['commit_ok'] is False and tab.calls[2]['ctx']['commit_step'] == ''
+    assert act.waiting_step('Click Element', args)
+
+    # The gate's yes is recorded for that call and that step, and used once.
+    assert act.approve_step('Click Element', dict(args)) is True
+    assert act.approve_step('Click Element', {'window_id': 3, 'element': 10}) is False
+    assert await act.run_in_browser('Click Element', dict(args)) == 'done'
+    assert tab.calls[3]['ctx']['commit_ok'] is True
+    assert tab.calls[3]['ctx']['commit_step'] == 'Click "Place order" on shop.example'
+    assert tab.calls[3]['ctx']['turn'] and act.waiting_step('Click Element', args) is None
+    await act.run_in_browser('Click Element', dict(args))
+    assert tab.calls[4]['ctx']['commit_ok'] is False
 
 
 def test_a_step_waiting_for_an_ok_always_asks():
-    """browser_commit is asked whatever the agent's approval setting says."""
+    """browser_commit is asked whatever the agent's approval setting says, with no
+    "for session" answer, and the yes is handed to the browser call it was for."""
     import inspect
 
     from cognitrix.agents import base
-    assert "'browser_commit'" in inspect.getsource(base)
+    from cognitrix.safety.approval_gate import ALWAYS_ASK_CATEGORIES
+    source = inspect.getsource(base)
+    assert "'browser_commit'" in source and 'approve_step' in source
+    assert 'browser_commit' in ALWAYS_ASK_CATEGORIES
+
+
+async def test_a_yes_for_one_browser_is_not_a_yes_in_another(tab):
+    from cognitrix.browser import act
+
+    tab.replies.append({'ok': False, 'error': 'needs_ok', 'message': 'Click "Pay"'})
+    await act.run_in_browser('Click Element', {'window_id': 1, 'element': 2})
+    assert act.approve_step('Click Element', {'window_id': 1, 'element': 2})
+    key = next(iter(act._approved))
+    act._approved[key] = (act._approved[key][0], 'another-browser')
+    await act.run_in_browser('Click Element', {'window_id': 1, 'element': 2})
+    assert tab.calls[-1]['ctx']['commit_ok'] is False
 
 
 async def test_saved_sign_ins_and_page_scripts_never_go_to_the_persons_browser(tab):
@@ -758,9 +783,20 @@ async def test_asking_for_a_site_shows_a_card_and_the_answer_decides_how_long(ta
     assert not [m for m in tab.sent if m.get('type') == 'grant']
 
     always = await access.precheck(agent, {'kind': 'site', 'name': 'docs.example', 'reason': 'x'})
-    await access.grant(agent, always.target, 'agent')
+    kept.clear()
+    token = access.set_grant_sink(lambda kind, name: kept.append((kind, name)))
+    try:
+        await access.grant(agent, always.target, 'agent')
+    finally:
+        access.reset_grant_sink(token)
     assert {'type': 'grant', 'host': 'docs.example', 'scope': 'always'} in tab.sent
     assert 'docs.example' in act.turn_sites('chat-1')
+    # The browser's list holds it: the chat keeps no copy that would outlive its removal there.
+    assert kept == []
+
+    from cognitrix.api.routes import browser as routes
+    await routes.remove_site(tab.device_id, routes.SiteBody(host='docs.example'), _ctx())
+    assert 'docs.example' not in act.turn_sites('chat-1') and 'mail.example' in act.turn_sites('chat-1')
 
 
 async def test_a_site_the_browser_always_allows_needs_no_card(tab):
@@ -804,7 +840,8 @@ async def test_the_end_of_a_turn_tells_the_browser_and_forgets_waiting_steps(tab
     await act.run_in_browser('Click Element', {'window_id': 1, 'element': 2})
     assert act.waiting_step('Click Element', {'window_id': 1, 'element': 2})
     await act.end_turn('chat-1')
-    assert {'type': 'turn_end', 'session_id': 'chat-1'} in tab.sent
+    ended = [m for m in tab.sent if m.get('type') == 'turn_end']
+    assert len(ended) == 1 and ended[0]['session_id'] == 'chat-1' and ended[0]['turn']
     assert act.waiting_step('Click Element', {'window_id': 1, 'element': 2}) is None and act.turn_sites('chat-1') == []
 
 
@@ -848,14 +885,18 @@ async def test_a_browser_reports_its_sites_and_stop_ends_only_its_owners_turn(db
             assert store.view(await store.device_of('u1', out['device_id']))['sites'] == ['shop.example']
             await ws.send(json.dumps({'type': 'state', 'powers': ['page', 'act'], 'paused': False,
                                       'sites': ['shop.example', 'mail.example']}))
-            await ws.send(json.dumps({'type': 'stop', 'session_id': 'chat-7'}))
+            from cognitrix.browser import act
+            # A Stop for a chat that isn't working in this browser, or for an older turn, does nothing.
+            await ws.send(json.dumps({'type': 'stop', 'session_id': 'chat-8'}))
+            act.begin_turn('chat-7', out['device_id'], 'Ada', [])
+            await ws.send(json.dumps({'type': 'stop', 'session_id': 'chat-7', 'turn': 'an-older-turn'}))
+            await ws.send(json.dumps({'type': 'stop', 'session_id': 'chat-7', 'turn': act._turns['chat-7']['turn']}))
             for _ in range(100):
                 if stopped:
                     break
                 await asyncio.sleep(0.05)
             assert stopped == [('u1', 'chat-7')] and conn.sites == ['shop.example', 'mail.example']
 
-            from cognitrix.browser import act
             assert await act.allow_always(out['device_id'], 'docs.example')
             assert json.loads(await ws.recv()) == {'type': 'grant', 'host': 'docs.example', 'scope': 'always'}
     finally:
@@ -895,6 +936,11 @@ async def test_sharing_a_tab_makes_the_chat_work_in_the_browser_on_that_site(db)
     await routes._let_agent_act(device, chat, 'https://www.shop.example/cart')
     assert chat.computer == str(device.id) and chat.saved
     assert chat.granted_access['sites'] == ['shop.example'] and chat.granted_access['tools'] == ['bash']
+    # The same chat moved to another browser: the first one's sites don't come along.
+    other = await store.device_of('u1', (await _link(_ctx(sid='sid-2'), powers=['page', 'act']))['device_id'])
+    await routes._let_agent_act(other, chat, 'https://mail.example/inbox')
+    assert chat.computer == str(other.id) and chat.granted_access['sites'] == ['mail.example']
+    assert chat.granted_access['tools'] == ['bash']
     for bad in ('chrome://settings', 'file:///C:/x.html'):
         with pytest.raises(HTTPException) as wrong:
             await routes._let_agent_act(device, Chat(computer=None, granted_access=None, run_id=None), bad)
@@ -910,3 +956,14 @@ async def test_a_chat_keeps_its_site_grants_apart_from_tools_and_apps():
     granted = merge_grant(merge_grant(None, 'tool', 'Bash'), 'site', 'shop.example')
     assert chat_sites(granted) == ['shop.example'] and 'sign_ins' not in granted
     assert 'sites' not in merge_grant(None, 'tool', 'Bash') and chat_sites(None) == []
+
+
+async def test_working_in_a_tab_needs_no_page_sharing(db, turns):
+    """A browser with "Ask about pages" off can still be asked to work in a tab: no page is sent."""
+    from cognitrix.api.routes import browser as routes
+
+    await _link(powers=['act'])
+    with pytest.raises(HTTPException) as no_page:
+        await _ask(routes.AskBody(agent_id='a1', message='What is this?', page=routes.Page(**PAGE)))
+    assert no_page.value.status_code == 403
+    assert await routes._linked(_ctx(), page=False) is not None

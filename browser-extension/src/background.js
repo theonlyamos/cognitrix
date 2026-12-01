@@ -4,7 +4,7 @@
 // the browser is linked (agents can work in tabs whenever it is open), so
 // an agent's calls can reach the tab driver.
 
-import { handleCall, handleMessage, isShared, releaseAll, setStopHandler, shareTab } from './driver.js';
+import { handleCall, handleMessage, isShared, releaseAll, setStopHandler, shareTab, forgetTabs } from './driver.js';
 import { keepConnected, reportOnce } from './lib/socket.js';
 import { linked, load, setIntent } from './lib/store.js';
 
@@ -74,6 +74,7 @@ async function sync() {
   if (wanted && !connection) {
     connection = keepConnected({
       version, onCall: handleCall, onMessage: handleMessage,
+      onState: (on) => { if (on) flushStops(); },
       onGone: () => {
         connection = null;
         releaseAll();
@@ -86,10 +87,23 @@ async function sync() {
   } else if (connection) {
     connection.wake();
   }
+  flushStops();
 }
 
-setStopHandler((session) => {
-  connection?.send({ type: 'stop', session_id: session });
+// Stops the server has not heard yet (the connection was down when Stop was pressed).
+const unsentStops = [];
+
+function flushStops() {
+  while (unsentStops.length && connection) {
+    const stop = unsentStops[0];
+    if (Date.now() - stop.at < 120_000 && !connection.send({ type: 'stop', session_id: stop.session, turn: stop.turn })) return;
+    unsentStops.shift();
+  }
+}
+
+setStopHandler((session, turn) => {
+  unsentStops.push({ session, turn, at: Date.now() });
+  flushStops();
 });
 
 // A side panel is open for as long as its port is.
@@ -106,7 +120,7 @@ chrome.runtime.onConnect.addListener((port) => {
 // The side panel shares a tab with the agent, or takes it back.
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (sender.id !== chrome.runtime.id || !message || typeof message.tabId !== 'number') return false;
-  if (message.type === 'share-tab') shareTab(message.tabId, Boolean(message.on)).then(() => respond(true));
+  if (message.type === 'share-tab') shareTab(message.tabId, Boolean(message.on), String(message.chat || '')).then(() => respond(true));
   else if (message.type === 'is-shared') isShared(message.tabId).then(respond);
   else return false;
   return true;
@@ -119,6 +133,7 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     connection?.close();
     connection = null;
     await releaseAll();
+    await forgetTabs(); // tabs shared under the old link are not the new one's
     await sync();
     return;
   }

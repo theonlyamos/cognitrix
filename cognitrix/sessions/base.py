@@ -1995,6 +1995,12 @@ class Session(Model):
             if turn_sandbox and not bound.sandbox:
                 import dataclasses as _dc
                 bound = _dc.replace(bound, sandbox=True)
+            # A chat that works in the person's browser: the CLI's window tools go there too.
+            from cognitrix.browser.act import turn_browser_id
+            _browser_id = turn_browser_id(self.id)
+            if _browser_id and not getattr(bound, 'browser', None):
+                import dataclasses as _dc
+                bound = _dc.replace(bound, browser=_browser_id)
             grant_token = set_grant_sink(
                 self._folder_grant_sink(turn_folders) if turn_folders and not inherited_folders else None
             )

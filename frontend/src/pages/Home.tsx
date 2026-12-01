@@ -921,10 +921,13 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // sends the pick with its first message.
   const [pcs, setPcs] = useState<PairedDevice[]>([]);
   // Linked browsers that let agents act in tabs: a chat can work there too.
-  const [actBrowsers, setActBrowsers] = useState<PairedDevice[]>([]);
+  // Every linked browser, so a chat that works in one is known as that (not an unknown PC)
+  // even when it can't act right now; only the ones that can are offered for a new pick.
+  const [browsers, setBrowsers] = useState<PairedDevice[]>([]);
+  const actBrowsers = useMemo(() => browsers.filter((b) => b.powers.includes('act')), [browsers]);
   const refreshPcs = useCallback(() => {
     listDevices().then(setPcs).catch(() => {});
-    listBrowsers().then((all) => setActBrowsers(all.filter((b) => b.powers.includes('act')))).catch(() => {});
+    listBrowsers().then(setBrowsers).catch(() => {});
   }, []);
   useEffect(() => { refreshPcs(); }, [refreshPcs]);
   const [chatComputer, setChatComputerState] = useState<string | null>(null);
@@ -946,7 +949,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const chatComputerId = activeSessionId ? chatComputer : draftComputer;
   // A chat in a browser keeps the agent's usual computer and folders: only
   // the tabs are the person's own.
-  const inBrowser = !!chatComputerId && actBrowsers.some((b) => b.id === chatComputerId);
+  const inBrowser = !!chatComputerId && browsers.some((b) => b.id === chatComputerId);
   const chatPc = inBrowser ? null : chatComputerId;
   const chatPcDevice = chatPc ? pcs.find((d) => d.id === chatPc) ?? null : null;
   // Keep the picked PC's online state fresh while a chat works on it.
@@ -2561,7 +2564,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                 {(pcs.length > 0 || actBrowsers.length > 0 || chatComputerId) && (
                   <ComputerChip
                     devices={pcs}
-                    browsers={actBrowsers}
+                    browsers={inBrowser && !actBrowsers.some((b) => b.id === chatComputerId)
+                      ? [...actBrowsers, ...browsers.filter((b) => b.id === chatComputerId)] : actBrowsers}
                     value={chatComputerId}
                     onChange={(id) => void changeComputer(id)}
                     usualIsSandbox={runInSandbox}

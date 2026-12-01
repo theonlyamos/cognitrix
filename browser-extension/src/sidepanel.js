@@ -363,7 +363,7 @@ async function submit(text) {
     state.abort = new AbortController();
     // The tab the panel sits beside is the agent's to work in, from this message on.
     const actTab = !actProblem() ? state.tab : null;
-    if (actTab) await chrome.runtime.sendMessage({ type: 'share-tab', tabId: actTab.id, on: true });
+    if (actTab) await chrome.runtime.sendMessage({ type: 'share-tab', tabId: actTab.id, on: true, chat: state.sessionId || '' });
     await ask({ agent_id: agentId, message, page: page || undefined, session_id: state.sessionId || undefined,
       project_id: state.sessionId ? undefined : state.config.projectId || undefined,
       act_on: actTab ? actTab.url : undefined },
@@ -372,6 +372,8 @@ async function submit(text) {
         delivered = true;
         state.turnStarted = true;
         state.sessionId = String(data.session_id || state.sessionId);
+        // The tab is this chat's alone, now that the chat is known.
+        if (actTab && state.sessionId) chrome.runtime.sendMessage({ type: 'share-tab', tabId: actTab.id, on: true, chat: state.sessionId }).catch(() => {});
         $('open').disabled = !state.sessionId;
         if (state.stopWanted) stopTurn();
       } else if (event === 'chunk') {

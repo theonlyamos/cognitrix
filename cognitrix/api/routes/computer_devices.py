@@ -343,6 +343,10 @@ async def put_chat_computer(session_id: str, body: ChatComputerBody,
         from cognitrix.browser import companion_on
         if not companion_on():
             raise HTTPException(status_code=400, detail='Linked browsers are switched off on this server')
+    if str(session.computer or '') != str(body.computer or ''):
+        # Sites allowed in a linked browser were for that browser: they don't follow the chat to another.
+        from cognitrix.browser.act import without_sites
+        session.granted_access = without_sites(getattr(session, 'granted_access', None))
     session.computer = body.computer or None
     await session.save()
     return await _chat_view(session, ctx)
@@ -699,8 +703,12 @@ async def connect(websocket: WebSocket) -> None:
             elif kind == 'stop' and browser:
                 # Stop pressed in the browser, on the tab an agent is working in: end that chat's turn.
                 # Only the browser owner's own chats can be reached this way.
+                # the turn that is working in this browser right now (a late Stop for an older turn is dropped).
+                from cognitrix.browser.act import stop_from_browser
                 from cognitrix.sessions import runs as chat_runs
-                chat_runs.stop_run(str(device.user_id), str(message.get('session_id') or '')[:80])
+                stop_sid = str(message.get('session_id') or '')[:80]
+                if stop_from_browser(device.id, stop_sid, str(message.get('turn') or '')[:40]):
+                    chat_runs.stop_run(str(device.user_id), stop_sid)
             elif kind == 'unpair':
                 await PairedDevice.delete_many({'id': device.id})
                 break

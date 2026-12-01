@@ -181,17 +181,21 @@ test('some pages are never an agent\'s, whatever is allowed', () => {
   assert.equal(neverAllowed('http://localhost:8124/', 'http://localhost:8123'), '');
 });
 
-test('steps that send, pay, delete or submit need the person\'s OK', () => {
+test('only steps that pay or delete need the person\'s OK, not sending or ordinary forms', () => {
   const button = (name, extra = {}) => ({ tag: 'button', role: 'button', name, type: '', form: null, scripted: true, ...extra });
   assert.match(clickNeedsOk(button('Place order'), 'shop.example'), /Place order.*shop\.example/);
-  assert.ok(clickNeedsOk(button('Send'), ''));
+  for (const plain of ['Send', 'Post', 'Reply', 'Submit', 'Confirm', 'Share', 'Subscribe', 'Remove from list', 'Sign up']) {
+    assert.equal(clickNeedsOk(button(plain), ''), '', plain);
+  }
+  assert.ok(clickNeedsOk(button('Buy now'), ''));
+  assert.ok(clickNeedsOk(button('Close account'), ''));
   assert.ok(clickNeedsOk(button('Delete repository'), ''));
   assert.ok(clickNeedsOk(button('Pay $40.00'), ''));
   assert.equal(clickNeedsOk(button('Next'), ''), '');
   assert.equal(clickNeedsOk(button('Show orders'), ''), '');     // "orders" is not "order"
   assert.equal(clickNeedsOk(button('Postpone'), ''), '');
-  // A form's submit button: asks for a form that posts or holds a secret, not for a search.
-  assert.ok(clickNeedsOk(button('Continue', { type: 'submit', form: { method: 'post', secret: false } }), ''));
+  // A form's submit button: asks only for a form that holds a password or card details.
+  assert.equal(clickNeedsOk(button('Continue', { type: 'submit', form: { method: 'post', secret: false } }), ''), '');
   assert.ok(clickNeedsOk(button('Sign in', { type: 'submit', form: { method: 'get', secret: true } }), ''));
   assert.equal(clickNeedsOk(button('Search', { type: 'submit', form: { method: 'get', secret: false } }), ''), '');
   // A plain link only goes somewhere; a scripted one named like an action asks.
@@ -210,10 +214,11 @@ test('typing a password or card number, and Enter that submits, need the person\
   assert.equal(secretField({ type: 'email', nameAttr: 'email' }), '');
   assert.match(typeNeedsOk({ type: 'password' }, 'bank.example'), /password field on bank\.example/);
   assert.equal(typeNeedsOk({ type: 'text', nameAttr: 'q' }, ''), '');
-  assert.ok(enterNeedsOk({ tag: 'input', name: 'Email', form: { method: 'post', secret: false } }, ''));
+  assert.equal(enterNeedsOk({ tag: 'input', name: 'Email', form: { method: 'post', secret: false } }, ''), '');
+  assert.ok(enterNeedsOk({ tag: 'input', name: 'Email', form: { method: 'post', secret: true } }, ''));
   assert.equal(enterNeedsOk({ tag: 'input', name: 'Search', form: { method: 'get', secret: false } }, ''), '');
   assert.equal(enterNeedsOk({ tag: 'textarea', name: 'Notes', form: { method: 'post', secret: false } }, ''), '');
-  assert.ok(enterNeedsOk({ tag: 'div', name: 'Message', editable: true, form: null }, ''));
+  assert.equal(enterNeedsOk({ tag: 'div', name: 'Message', editable: true, form: null }, ''), '');
   assert.equal(enterNeedsOk({ tag: 'input', name: 'Filter', form: null }, ''), '');
 });
 
@@ -372,9 +377,9 @@ test('Space or Enter on a focused button asks like a click on it would', () => {
   assert.match(keyNeedsOk(order, 'shop.example', false), /Place order/);
   assert.equal(keyNeedsOk({ tag: 'button', role: 'button', name: 'Check stock', type: 'button', form: null }, 'shop.example'), '');
   // Space in a text field is only a space; Enter there submits a posting form.
-  const field = { tag: 'input', role: 'textbox', name: 'Name', type: 'text', form: { method: 'post', secret: false } };
+  const field = { tag: 'input', role: 'textbox', name: 'Name', type: 'text', form: { method: 'post', secret: true } };
   assert.equal(keyNeedsOk(field, 'shop.example', false), '');
-  assert.match(keyNeedsOk(field, 'shop.example'), /submits a form/);
+  assert.match(keyNeedsOk(field, 'shop.example'), /submits a form with a password/);
   assert.equal(activates(parseKeys('space')), true);
   assert.equal(activates(parseKeys('enter')), true);
   assert.equal(activates(parseKeys('shift+enter')), true);

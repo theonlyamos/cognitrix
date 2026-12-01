@@ -39,8 +39,9 @@ def _on() -> None:
             'code': 'companion_off', 'message': 'Linking browsers is switched off on this server.'})
 
 
-async def _linked(ctx: AuthContext):
-    """This sign-in's linked browser, allowed to send pages."""
+async def _linked(ctx: AuthContext, *, page: bool = True):
+    """This sign-in's linked browser. ``page``: it has to be allowed to send pages
+    (not needed for a message that carries none, like asking an agent to work in a tab)."""
     from cognitrix.computer.paired import PAGE
     from cognitrix.computer.paired.store import browser_of, powers_of
 
@@ -51,7 +52,7 @@ async def _linked(ctx: AuthContext):
             'code': 'not_linked', 'message': 'This browser is not linked to your account. Link it again in the extension.'})
     if device.paused:
         raise HTTPException(status_code=409, detail={'code': 'paused', 'message': 'This browser is paused.'})
-    if PAGE not in powers_of(device):
+    if page and PAGE not in powers_of(device):
         raise HTTPException(status_code=403, detail={
             'code': 'no_page', 'message': '"Ask about pages" is switched off in the extension.'})
     return device
@@ -177,8 +178,12 @@ async def _let_agent_act(device, session, address: str) -> None:
         raise HTTPException(status_code=400, detail='Agents can only work on web pages (http or https).')
     if getattr(session, 'run_id', None):
         raise HTTPException(status_code=400, detail="A task run can't work in your browser.")
+    granted = getattr(session, 'granted_access', None)
+    if str(getattr(session, 'computer', '') or '') != str(device.id):
+        # Sites allowed for another browser (a work profile, say) don't come along.
+        granted = act.without_sites(granted)
     session.computer = str(device.id)
-    session.granted_access = merge_grant(getattr(session, 'granted_access', None), 'site', host)
+    session.granted_access = merge_grant(granted, 'site', host)
     await session.save()
 
 
@@ -244,7 +249,7 @@ async def ask(body: AskBody, request: Request, ctx: AuthContext = Depends(jwt_on
 
     from cognitrix.sessions import runs as chat_runs
 
-    device = await _linked(ctx)
+    device = await _linked(ctx, page=body.page is not None)
     page = body.page.model_dump() if body.page is not None else None
     if not body.message.strip() and not page:
         raise HTTPException(status_code=400, detail='message is required')

@@ -378,12 +378,12 @@ async def _site_precheck(agent: Any, name: str, reason: str, person: str | None)
         return Precheck(answer=ToolOutcome.failure(
             'not_owner', 'Only the person whose browser this is can allow a site there. Tell them what you need.'))
     if host in (browser.get('sites') or []):
-        act.allow_in_chat(ctx.session_id, host)
+        act.note_always(ctx.session_id, host)
         return Precheck(answer=ToolOutcome.success(f'The person always allows {host} in that browser. Carry on.'))
     label = str(browser.get('name') or 'your browser')
     target = Target(kind='site', name=host, label=host,
                     description=f'{getattr(agent, "name", "The agent")} could read and act on pages of {host} '
-                                f'in {label}, signed in as you. Steps that send, pay or delete still ask.')
+                                f'in {label}, signed in as you. Paying, deleting and typing passwords or card details still ask.')
     card = card_for(target, reason, can_add=True)
     card['agent'] = str(getattr(agent, 'name', '') or '')
     card['browser'] = label
@@ -400,10 +400,14 @@ async def _grant_site(target: Target, how: str) -> ToolOutcome:
     if how == 'agent' and getattr(ctx, 'browser', None):
         # "Always on this browser": the browser keeps its own list, so it has to be there to be told.
         kept = await act.allow_always(ctx.browser, host)
-    sink = _grant_sink.get()
-    if sink is not None:
-        sink('site', host)
-    act.allow_in_chat(ctx.session_id, host)
+    if kept:
+        # The browser's own list holds it; the chat keeps no copy, so removing it there removes it.
+        act.note_always(ctx.session_id, host)
+    else:
+        sink = _grant_sink.get()
+        if sink is not None:
+            sink('site', host)
+        act.allow_in_chat(ctx.session_id, host)
     where = 'from now on in that browser' if kept else 'in this chat'
     return ToolOutcome.success(f'The person lets you work on {host} {where}. Carry on with the task.')
 

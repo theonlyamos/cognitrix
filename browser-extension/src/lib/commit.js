@@ -1,11 +1,14 @@
-// Steps that need the person's OK every time, whatever site is allowed:
-// pressing something that sends, posts, pays, deletes or submits, and typing
-// into a password or card field. The page side (driver.js) describes the
-// control at the moment it is used; these decide from that description.
+// Steps that need the person's OK every time, whatever site is allowed. Kept
+// to what is really sensitive or can't be undone, so agents can get on with
+// the rest by themselves: spending money, deleting or closing something, and
+// typing a password or card details (or submitting a form that holds them).
+// Sending, posting, replying and ordinary forms do not ask. The page side
+// (driver.js) describes the control at the moment it is used; these decide
+// from that description.
 
-const WORDS = ['send', 'post', 'publish', 'pay', 'buy', 'purchase', 'order', 'checkout', 'check out', 'transfer',
-  'delete', 'remove', 'submit', 'confirm', 'donate', 'book', 'subscribe', 'unsubscribe', 'merge', 'sign up',
-  'place order', 'tweet', 'reply', 'share', 'withdraw', 'cancel subscription', 'close account', 'deactivate'];
+const WORDS = ['pay', 'pay now', 'buy', 'buy now', 'purchase', 'order', 'place order', 'checkout', 'check out',
+  'transfer', 'donate', 'withdraw', 'book now', 'confirm purchase', 'confirm payment', 'confirm order',
+  'delete', 'erase', 'destroy', 'close account', 'delete account', 'deactivate', 'cancel subscription'];
 
 function reads(name) {
   const text = ` ${String(name || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()} `;
@@ -34,8 +37,8 @@ export function clickNeedsOk(el, site) {
   const where = site ? ` on ${site}` : '';
   const submits = (el.tag === 'button' && (el.type === 'submit' || (!el.type && el.form)))
     || (el.tag === 'input' && (el.type === 'submit' || el.type === 'image'));
-  if (submits && el.form && (el.form.method === 'post' || el.form.secret)) {
-    return `Press ${quoted(el.name)}${where}, which submits a form`;
+  if (submits && el.form && el.form.secret) {
+    return `Press ${quoted(el.name)}${where}, which submits a form with a password or card details`;
   }
   if (!['button', 'link', 'menuitem', 'tab', 'option', 'switch', 'checkbox', 'radio'].includes(el.role) && !submits) return '';
   if (el.role === 'link' && !el.scripted) return ''; // an ordinary link only goes somewhere
@@ -59,9 +62,8 @@ export function typeNeedsOk(el, site) {
 export function enterNeedsOk(el, site) {
   if (!el) return '';
   const where = site ? ` on ${site}` : '';
-  if (el.form && (el.form.method === 'post' || el.form.secret) && el.tag !== 'textarea') {
-    return `Press Enter in ${quoted(el.name || 'a form field')}${where}, which submits a form`;
+  if (el.form && el.form.secret && el.tag !== 'textarea') {
+    return `Press Enter in ${quoted(el.name || 'a form field')}${where}, which submits a form with a password or card details`;
   }
-  if (el.editable) return `Press Enter in ${quoted(el.name || 'a message box')}${where}, which may send it`;
   return '';
 }

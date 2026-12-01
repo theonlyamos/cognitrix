@@ -95,25 +95,46 @@ address only.
 
 What keeps it in bounds:
 
-- **Tabs.** The agent sees the tabs you asked from in the side panel and the ones it opened itself
-  (kept together in a tab group named Cognitrix). Your other tabs are never
-  listed.
-- **Sites.** The agent may only read and act on sites you allowed. When it
+- **Tabs.** The agent sees the tabs you asked from in the side panel and the
+  ones it opened itself (kept together in a tab group named Cognitrix). A tab
+  belongs to the chat it was shared with: another chat, even on the same
+  browser, cannot list or use it, and linking the browser again (or to
+  another account) drops every shared tab. Your other tabs are never listed.
+- **Sites.** The agent may only read and act on sites you allowed. Asking
+  from the side panel on a tab allows that tab's site for the chat. When it
   needs another one, a link it pressed stays unopened and a card in the chat
   asks: **Allow in this chat**, **Always on this browser** or **Deny**. The
   always list lives in the extension (its settings page, and Settings >
   Computers on the web, where you can remove a site while the browser is
-  online). Turn **Ask before a new site** off in the extension's settings to
-  let agents use any site without a card. Cognitrix itself, the extension stores and the browser's own pages
-  can never be allowed.
-- **Steps that count.** A button that sends, posts, pays, orders, deletes or
-  submits, Enter in a form, and typing into a password or card field are held
-  back. The agent has to ask, and you get an approval card each time. There
-  is no "for this session" or "always" answer for these.
+  online; removing one takes effect at once, also for a turn that is
+  running). A chat's own sites are dropped when the chat moves to another
+  browser or computer. Turn **Ask before a new site** off in the extension's
+  settings to let agents use any site without a card. Cognitrix itself, the
+  extension stores and the browser's own pages can never be allowed.
+- **Embedded pages.** A page inside the page (an embedded frame) that comes
+  from a site you have not allowed is blanked out of the picture the agent
+  gets, left out of the text, and cannot be clicked or typed into.
+- **Secrets.** What is in a password, card number, security code or one-time
+  code field is never read out to the agent, and those fields are covered in
+  the picture.
+- **Steps that ask first.** Agents get on with the work by themselves:
+  clicking, typing, sending, posting and filling in ordinary forms need no
+  OK. Only the really sensitive steps are held back: a button that pays,
+  buys, orders, transfers money, deletes, or closes an account; typing into
+  a password or card field; and submitting a form that holds one. The rule
+  is the same whether the agent clicks, presses Enter or Space, or types.
+  For these you get an approval card each time, with no "for this session"
+  or "always" answer, and your yes counts for that one step on that browser
+  only. If you turned on **Auto-approve everything** for the chat, that
+  answers these cards too.
 - **Stop.** While an agent works, the tab has a coloured border and a pill
   with **Stop**, and the browser shows its own "is debugging this browser"
-  bar. Stop (or closing that bar) ends the agent's turn. The extension lets
-  go of a tab a minute after the agent's last step, and when the turn ends.
+  bar. Stop (or closing that bar) ends that chat's turn; if the connection
+  is down at that moment the agent is still cut off in the browser at once
+  and the server is told as soon as it is back. The border and pill go away
+  by themselves within a few seconds of the agent letting go. The extension
+  lets go of a tab a minute after the agent's last step, and when the turn
+  ends.
 - Saved sign-ins are never typed into your own browser: you are signed in
   there already. Page scripts are not run there either.
 - **Pause** or unlinking stops it at once.

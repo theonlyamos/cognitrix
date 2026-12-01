@@ -50,11 +50,20 @@ export function install() {
     return clip(own, 80);
   };
 
+  // A password, or a card's number or code: never read out, and dotted over in pictures.
+  const secret = (el) => {
+    if (!el || !el.tagName) return false;
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    const hint = `${el.getAttribute('autocomplete') || ''} ${el.getAttribute('name') || ''} ${el.id || ''}`.toLowerCase();
+    return type === 'password' || /current-password|new-password|one-time-code/.test(hint)
+      || /\bcc-(number|csc|exp)|card.?(number|num|no)\b|\b(cvc|cvv|ccnum|cardnumber|securitycode|iban|ssn)\b/.test(hint);
+  };
+
   const valueOf = (el) => {
     const tag = el.tagName.toLowerCase();
+    if (secret(el)) return el.value ? '(hidden)' : '';
     if (tag === 'input') {
       const type = (el.type || 'text').toLowerCase();
-      if (type === 'password') return el.value ? '(hidden)' : '';
       if (type === 'checkbox' || type === 'radio') return el.checked ? 'checked' : 'not checked';
       if (['submit', 'button', 'reset', 'image', 'file'].includes(type)) return null;
       return clip(el.value, 80);
@@ -73,6 +82,13 @@ export function install() {
     return {
       tag, role: roleOf(el), name: nameOf(el), type: (el.getAttribute('type') || '').toLowerCase(),
       autocomplete: el.getAttribute('autocomplete') || '', nameAttr: el.getAttribute('name') || '', id: el.id || '',
+      // Something that takes typing, and whether it is a control at all (not just page text).
+      field: Boolean(el.isContentEditable) || tag === 'textarea' || tag === 'select'
+        || (tag === 'input' && !['submit', 'button', 'reset', 'image', 'checkbox', 'radio', 'file', 'range', 'color'].includes((el.type || 'text').toLowerCase()))
+        || ['textbox', 'searchbox', 'combobox'].includes((el.getAttribute('role') || '').toLowerCase()),
+      control: Boolean(el.matches && el.matches(SELECTOR)),
+      // An embedded page: what is typed or clicked there goes to that page's site.
+      frame: tag === 'iframe' || tag === 'frame' ? String(el.src || '') : '',
       editable: Boolean(el.isContentEditable), scripted: tag !== 'a' || !el.getAttribute('href') || el.getAttribute('href').startsWith('#')
         || /^\s*(javascript|data|vbscript):/i.test(el.getAttribute('href')) || el.hasAttribute('onclick'),
       form: form ? {
@@ -82,7 +98,16 @@ export function install() {
     };
   };
 
-  const state = { els: [] };
+  const state = { els: [], beat: Date.now(), masked: [] };
+
+  // True when a click at the control's middle would land on it (or its label), not on something over it.
+  const reachable = (el, at) => {
+    const hit = document.elementFromPoint(at.x, at.y);
+    if (!hit) return false;
+    if (hit === el || el.contains(hit)) return true;
+    const label = hit.closest('label');
+    return Boolean(label && label.control === el) || hit.closest(SELECTOR) === el;
+  };
 
   const centre = (el) => {
     const rect = el.getBoundingClientRect();
@@ -98,7 +123,7 @@ export function install() {
       const vh = window.innerHeight;
       return {
         url: location.href, title: document.title || '', width: vw, height: vh, ratio: window.devicePixelRatio || 1,
-        scrollY: Math.round(window.scrollY), pageHeight: Math.round(document.documentElement.scrollHeight),
+        scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY), pageHeight: Math.round(document.documentElement.scrollHeight),
         controls: found.map((el, index) => {
           const at = centre(el);
           return {
@@ -118,7 +143,12 @@ export function install() {
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         at = centre(el);
       }
-      return { ...at, what: describe(el), isSelect: el.tagName === 'SELECT' };
+      if (!reachable(el, at)) {
+        // Cut off by a scrolling panel, or under something: bring it into its panel's view and try once more.
+        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        at = centre(el);
+      }
+      return { ...at, what: describe(el), isSelect: el.tagName === 'SELECT', covered: !reachable(el, at) };
     },
     /** What is under a point, or the focused control when no point is given. */
     at(x, y) {
@@ -155,6 +185,39 @@ export function install() {
       el.dispatchEvent(new Event('change', { bubbles: true }));
       return true;
     },
+    /** Embedded pages on this one: [{ i, src }]. */
+    frames() {
+      return Array.from(document.querySelectorAll('iframe, frame')).map((el, i) => ({ i, src: String(el.src || '') }));
+    },
+    /** Before a picture: hide the embedded pages named, and dot over secret fields. */
+    mask(hide) {
+      this.unmask();
+      const frames = Array.from(document.querySelectorAll('iframe, frame'));
+      for (const i of hide || []) {
+        const el = frames[i];
+        if (el) state.masked.push([el, 'visibility', el.style.getPropertyValue('visibility'), el.style.getPropertyPriority('visibility')]);
+        if (el) el.style.setProperty('visibility', 'hidden', 'important');
+      }
+      for (const el of document.querySelectorAll('input, textarea')) {
+        if (!secret(el) || !el.value || (el.getAttribute('type') || '').toLowerCase() === 'password') continue;
+        state.masked.push([el, '-webkit-text-security', el.style.getPropertyValue('-webkit-text-security'), el.style.getPropertyPriority('-webkit-text-security')]);
+        el.style.setProperty('-webkit-text-security', 'disc', 'important');
+      }
+      return state.masked.length;
+    },
+    unmask() {
+      for (const [el, prop, value, priority] of state.masked) {
+        if (value) el.style.setProperty(prop, value, priority);
+        else el.style.removeProperty(prop);
+      }
+      state.masked = [];
+      return true;
+    },
+    /** The driver is still here. Without this for a few seconds the sign takes itself away. */
+    beat() {
+      state.beat = Date.now();
+      return true;
+    },
     /** Show, or take away, the sign that an agent is working in this tab. */
     overlay(agent) {
       document.querySelectorAll(`[${MARK}]`).forEach((old) => old.remove());
@@ -181,6 +244,15 @@ export function install() {
       pill.append(label, stop);
       root.append(glow, pill);
       document.documentElement.append(host);
+      // If the driver goes away without saying (the debugging bar was closed), don't leave the sign up.
+      state.beat = Date.now();
+      const watch = setInterval(() => {
+        if (!host.isConnected) clearInterval(watch);
+        else if (Date.now() - state.beat > 6000) {
+          host.remove();
+          clearInterval(watch);
+        }
+      }, 1000);
     },
     /** Where the Stop pill is, so the driver never clicks it for an agent. */
     pill() {

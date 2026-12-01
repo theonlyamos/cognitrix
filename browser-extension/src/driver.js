@@ -29,7 +29,8 @@ class Refused extends Error {
 
 // tabId -> { ctxId, frameId, session, agent, sites, blocked, shot, idle }
 const attached = new Map();
-const stopped = new Set();       // chats whose person pressed Stop, until their turn ends
+const stopped = new Map();       // chat -> { turn, at }: the person pressed Stop on that turn
+const STOP_MS = 180_000;         // a Stop with no turn to pin it to wears off
 let onStop = () => {};           // tells the server (set by the background worker)
 let listening = false;
 let acting = 0;                  // agent calls running right now
@@ -40,32 +41,62 @@ const GUARD_MS = 4000;           // a page change this soon after an agent's ste
 // Which tabs an agent may use (kept for the browser session)
 // ---------------------------------------------------------------------------
 
+// Each tab belongs to one chat of one link: { id, kind: 'shared' | 'agent', chat, link }.
+// A tab just shared from the side panel has no chat until the panel learns
+// which chat its message started, or that chat's agent first uses it.
 async function known() {
-  const { agentTabs = [], sharedTabs = [] } = await chrome.storage.session.get(['agentTabs', 'sharedTabs']);
-  return { agentTabs, sharedTabs };
+  const [{ agentWork = [] }, config] = await Promise.all([chrome.storage.session.get('agentWork'), load()]);
+  const link = String(config.deviceId || '');
+  const mine = agentWork.filter((entry) => entry.link === link);
+  if (mine.length !== agentWork.length) await chrome.storage.session.set({ agentWork: mine });
+  return { link, tabs: mine };
 }
 
-export async function shareTab(tabId, on = true) {
-  const { sharedTabs } = await known();
-  const next = sharedTabs.filter((id) => id !== tabId);
-  if (on) next.push(tabId);
-  await chrome.storage.session.set({ sharedTabs: next });
-  if (!on) await release(tabId);
+async function keep(tabs) {
+  await chrome.storage.session.set({ agentWork: tabs });
+}
+
+export async function shareTab(tabId, on = true, chat = '') {
+  const { link, tabs } = await known();
+  const had = tabs.find((entry) => entry.id === tabId);
+  const next = tabs.filter((entry) => entry.id !== tabId);
+  if (on) next.push({ id: tabId, kind: had?.kind === 'agent' ? 'agent' : 'shared', chat: String(chat || had?.chat || ''), link });
+  await keep(next);
+  // Taken back, or handed to another chat: the chat that had it lets go at once.
+  if (!on || (had?.chat && chat && had.chat !== chat)) await release(tabId);
 }
 
 export async function isShared(tabId) {
-  return (await known()).sharedTabs.includes(tabId);
+  return (await known()).tabs.some((entry) => entry.id === tabId);
 }
 
-async function usable(tabId) {
-  const { agentTabs, sharedTabs } = await known();
-  return agentTabs.includes(tabId) || sharedTabs.includes(tabId);
+/** The tabs this chat may use. One shared but not yet claimed becomes this chat's. */
+async function tabsOf(chat) {
+  const { tabs } = await known();
+  let claimed = false;
+  for (const entry of tabs) {
+    if (!entry.chat && chat) {
+      entry.chat = chat;
+      claimed = true;
+    }
+  }
+  if (claimed) await keep(tabs);
+  return tabs.filter((entry) => entry.chat === chat);
+}
+
+async function usable(tabId, chat) {
+  return (await tabsOf(chat)).some((entry) => entry.id === tabId);
 }
 
 async function forget(tabId) {
-  const { agentTabs, sharedTabs } = await known();
-  await chrome.storage.session.set({
-    agentTabs: agentTabs.filter((id) => id !== tabId), sharedTabs: sharedTabs.filter((id) => id !== tabId) });
+  const { tabs } = await known();
+  await keep(tabs.filter((entry) => entry.id !== tabId));
+}
+
+/** Another link, or none: no tab stays the agents'. */
+export async function forgetTabs() {
+  await chrome.storage.session.remove('agentWork');
+  stopped.clear();
 }
 
 /** tabId -> { url, title } for every open tab (the debugger can see these without reading any page). */
@@ -92,7 +123,7 @@ function listen() {
     const tab = attached.get(source.tabId);
     if (!tab) return;
     if (method === 'Fetch.requestPaused') guard(source.tabId, tab, params);
-    else if (method === 'Runtime.bindingCalled' && params.name === 'cognitrixStop') stopChat(tab.session);
+    else if (method === 'Runtime.bindingCalled' && params.name === 'cognitrixStop') stopChat(tab.session, tab.turn);
     else if (method === 'Page.frameNavigated' && !params.frame.parentId) {
       tab.ctxId = 0; // the page changed: its controls have to be looked at again
       tab.frameId = params.frame.id;
@@ -103,10 +134,11 @@ function listen() {
     const tab = attached.get(source.tabId);
     if (!tab) return;
     clearTimeout(tab.idle);
+    clearInterval(tab.beat);
     attached.delete(source.tabId);
     badge();
     // The person closed the browser's "is being debugged" bar: that is a Stop.
-    if (reason === 'canceled_by_user') stopChat(tab.session);
+    if (reason === 'canceled_by_user') stopChat(tab.session, tab.turn);
   });
   chrome.tabs.onRemoved.addListener((tabId) => {
     attached.delete(tabId);
@@ -151,7 +183,11 @@ async function attach(tabId, ctx) {
     } catch (error) {
       throw new Refused('failed', `The browser would not let an agent into that tab (${String(error?.message || error).slice(0, 120)}).`);
     }
-    tab = { ctxId: 0, frameId: '', session: '', agent: '', sites: [], blocked: '', shot: null, idle: null };
+    tab = { ctxId: 0, frameId: '', session: '', turn: '', agent: '', sites: [], blocked: '', shot: null, idle: null, beat: null };
+    // Keeps the sign in the page up; it takes itself away when these stop coming.
+    tab.beat = setInterval(() => {
+      if (tab.ctxId) send(tabId, 'Runtime.evaluate', { expression: 'globalThis.__cgx && __cgx.beat()', contextId: tab.ctxId }).catch(() => {});
+    }, 2000);
     attached.set(tabId, tab);
     await send(tabId, 'Page.enable');
     await send(tabId, 'Runtime.enable');
@@ -162,6 +198,7 @@ async function attach(tabId, ctx) {
     badge();
   }
   tab.session = String(ctx.session_id || '');
+  tab.turn = String(ctx.turn || '');
   tab.agent = String(ctx.agent || 'An agent');
   tab.sites = Array.isArray(ctx.sites) ? ctx.sites : [];
   clearTimeout(tab.idle);
@@ -174,6 +211,7 @@ export async function release(tabId) {
   const tab = attached.get(tabId);
   if (!tab) return;
   clearTimeout(tab.idle);
+  clearInterval(tab.beat);
   try {
     if (tab.ctxId) await evaluate(tabId, '__cgx.overlay("")');
   } catch {
@@ -194,12 +232,25 @@ async function releaseChat(session) {
   }
 }
 
-/** The person pressed Stop: nothing more runs for that chat, and the server ends its turn. */
-function stopChat(session) {
+/** The person pressed Stop: nothing more runs for that turn, and the server ends it. */
+function stopChat(session, turn = '') {
   if (!session) return;
-  stopped.add(session);
-  onStop(session);
+  stopped.set(session, { turn, at: Date.now() });
+  onStop(session, turn);
   releaseChat(session);
+}
+
+/** Is this call from a turn the person stopped? A later turn of the chat is not. */
+function wasStopped(ctx) {
+  const session = String(ctx.session_id || '');
+  const stop = stopped.get(session);
+  if (!stop) return false;
+  const turn = String(ctx.turn || '');
+  if ((stop.turn && turn && stop.turn !== turn) || (!(stop.turn && turn) && Date.now() - stop.at > STOP_MS)) {
+    stopped.delete(session);
+    return false;
+  }
+  return true;
 }
 
 function badge() {
@@ -257,7 +308,7 @@ async function settle(tabId, ms = 350) {
 /** The tab a call names, checked: one the agent may use, on a site that is allowed. Attached. */
 async function open(windowId, ctx) {
   const tabId = Number(windowId);
-  if (!Number.isInteger(tabId) || !(await usable(tabId))) throw new Refused('tab_gone');
+  if (!Number.isInteger(tabId) || !(await usable(tabId, String(ctx.session_id || '')))) throw new Refused('tab_gone');
   const info = (await targets()).get(tabId);
   if (!info) {
     await forget(tabId);
@@ -274,20 +325,20 @@ async function open(windowId, ctx) {
   return { tabId, tab, site };
 }
 
-async function listWindows(args) {
-  const { agentTabs, sharedTabs } = await known();
+async function listWindows(args, ctx) {
+  const tabs = await tabsOf(String(ctx.session_id || ''));
   const all = await targets();
   const query = String(args.search || '').toLowerCase();
   const lines = [];
-  for (const tabId of [...new Set([...sharedTabs, ...agentTabs])]) {
-    const info = all.get(tabId);
+  for (const entry of tabs) {
+    const info = all.get(entry.id);
     if (!info) continue;
     const site = siteOf(info.url) || 'not a web page';
     if (query && !`${info.title} ${site}`.toLowerCase().includes(query)) continue;
-    lines.push(`${tabId}: ${JSON.stringify(info.title || site)} (${site})${sharedTabs.includes(tabId) ? ' - shared by the person' : ' - opened by you'}`);
+    lines.push(`${entry.id}: ${JSON.stringify(info.title || site)} (${site})${entry.kind === 'shared' ? ' - shared by the person' : ' - opened by you'}`);
   }
   return lines.length ? lines.join('\n')
-    : 'No tabs are shared with you. Open one with open_app and a web address, or ask the person to share a tab from the Cognitrix side panel.';
+    : 'No tabs are shared with you in this chat. Open one with open_app and a web address, or ask the person to open the Cognitrix side panel on a tab and ask from there.';
 }
 
 async function openApp(args, ctx) {
@@ -298,9 +349,10 @@ async function openApp(args, ctx) {
   if (never) throw new Refused('never_allowed', `${never} In the person's browser, open_app only opens web addresses.`);
   const site = siteOf(url);
   if (!siteOk(site, config, ctx.sites || [])) throw new Refused(`site_not_allowed:${site}`);
-  const created = await chrome.tabs.create({ url, active: false });
-  const { agentTabs } = await known();
-  await chrome.storage.session.set({ agentTabs: [...agentTabs, created.id] });
+  // An empty tab first, so the guard is watching before the address (and any redirect) loads.
+  const created = await chrome.tabs.create({ url: 'about:blank', active: false });
+  const { link, tabs } = await known();
+  await keep([...tabs, { id: created.id, kind: 'agent', chat: String(ctx.session_id || ''), link }]);
   try {
     // The agent's tabs sit together in a group named for what they are.
     const [group] = await chrome.tabGroups.query({ title: GROUP_TITLE, windowId: created.windowId });
@@ -310,6 +362,9 @@ async function openApp(args, ctx) {
     // tab groups are a nicety
   }
   await attach(created.id, ctx);
+  acted();
+  await send(created.id, 'Page.navigate', { url });
+  await pause(300);
   for (let i = 0; i < 40; i += 1) {
     const now = await chrome.tabs.get(created.id).catch(() => null);
     if (!now || now.status === 'complete') break;
@@ -319,11 +374,41 @@ async function openApp(args, ctx) {
   return `Opened tab ${created.id} in the background. Look at it with look_at_window.`;
 }
 
-async function screenshot(tabId, view) {
+/** Embedded pages the agent may not see: of another site that is not allowed, or never allowed. */
+async function hiddenFrames(tabId, site, ctx) {
+  const config = await load();
+  const frames = await evaluate(tabId, '__cgx.frames()').catch(() => []);
+  return (frames || []).filter((frame) => frameRefusal(frame.src, site, config, ctx)).map((frame) => frame.i);
+}
+
+/** Why an embedded page is off limits ('' when it is fine): its site, or 'never'. */
+function frameRefusal(src, site, config, ctx) {
+  const inner = siteOf(src);
+  if (!inner || inner === site) return ''; // same site, or no page of its own (about:blank, srcdoc)
+  if (neverAllowed(src, config.server)) return 'never';
+  return siteOk(inner, config, ctx.sites || []) ? '' : inner;
+}
+
+/** Refuse a click or typing that would land in an embedded page the agent may not use. */
+async function frameCheck(what, site, ctx) {
+  if (!what?.frame) return;
+  const refusal = frameRefusal(what.frame, site, await load(), ctx);
+  if (refusal === 'never') throw new Refused('never_allowed', 'Agents can never work in that embedded page.');
+  if (refusal) throw new Refused(`site_not_allowed:${refusal}`);
+}
+
+async function screenshot(tabId, view, site, ctx) {
   const scale = Math.min(1, SHOT_WIDTH / view.width);
-  const take = send(tabId, 'Page.captureScreenshot', {
-    format: 'jpeg', quality: 70, clip: { x: 0, y: 0, width: view.width, height: view.height, scale } });
-  const out = await Promise.race([take, pause(6000).then(() => null)]);
+  // The part of the page on screen: clicks are given in the same terms.
+  const clip = { x: view.scrollX || 0, y: view.scrollY || 0, width: view.width, height: view.height, scale };
+  let out = null;
+  try {
+    await evaluate(tabId, `__cgx.mask(${JSON.stringify(await hiddenFrames(tabId, site, ctx))})`);
+    const take = send(tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 70, clip });
+    out = await Promise.race([take, pause(6000).then(() => null)]);
+  } finally {
+    await evaluate(tabId, '__cgx.unmask()').catch(() => {});
+  }
   if (!out?.data) return null;
   let width = Math.round(view.width * scale * view.ratio);
   try {
@@ -346,7 +431,7 @@ function describeControl(control) {
 async function lookAtWindow(args, ctx) {
   const { tabId, tab, site } = await open(args.window_id, ctx);
   const view = await evaluate(tabId, '__cgx.collect()');
-  const shot = await screenshot(tabId, view);
+  const shot = await screenshot(tabId, view, site, ctx);
   tab.shot = shot ? { factor: shot.factor } : { factor: 1 };
   tab.view = { width: view.width, height: view.height };
   const normal = Boolean(ctx.coords_normalized);
@@ -404,9 +489,13 @@ async function click(tabId, x, y, { button = 'left', count = 1 } = {}) {
   }
 }
 
-/** Refuse, for the person's OK, unless this very call already has it. */
+/** Refuse, for the person's OK, unless the person said yes to this very step. */
 function needsOk(why, ctx) {
-  if (why && !ctx.commit_ok) throw new Refused('needs_ok', why);
+  if (why && !(ctx.commit_ok && ctx.commit_step === why)) throw new Refused('needs_ok', why);
+}
+
+function acted() {
+  actedAt = Date.now();
 }
 
 async function clickElement(args, ctx) {
@@ -414,6 +503,9 @@ async function clickElement(args, ctx) {
   const target = await evaluate(tabId, `__cgx.target(${Number(args.element) || 0})`);
   if (!target) throw new Refused('look_again', `There is no control ${args.element} from your last look at this tab.`);
   if (target.isSelect) return 'That is a list to choose from: use set_text on it with the option you want.';
+  if (target.covered) {
+    throw new Refused('look_again', `Control ${args.element} is covered or cut off right now, so it was not clicked. Look at the tab again, scroll it into view, or use click_in_window on what you see.`);
+  }
   needsOk(clickNeedsOk(target.what, site), ctx);
   await click(tabId, target.x, target.y);
   await settle(tabId);
@@ -424,6 +516,7 @@ async function clickInWindow(args, ctx) {
   const { tabId, tab, site } = await open(args.window_id, ctx);
   const point = pagePoint(tab, args.x, args.y, ctx);
   const what = await evaluate(tabId, `__cgx.at(${point.x}, ${point.y})`);
+  await frameCheck(what, site, ctx);
   needsOk(clickNeedsOk(what, site), ctx);
   await click(tabId, point.x, point.y, { button: args.button === 'right' ? 'right' : 'left', count: args.double ? 2 : 1 });
   await settle(tabId);
@@ -463,11 +556,17 @@ async function typeInWindow(args, ctx) {
   if (args.x !== undefined && args.x !== null && args.y !== undefined && args.y !== null) {
     const point = pagePoint(tab, args.x, args.y, ctx);
     // The click that puts the cursor there is a click like any other.
-    needsOk(clickNeedsOk(await evaluate(tabId, `__cgx.at(${point.x}, ${point.y})`), site), ctx);
+    const spot = await evaluate(tabId, `__cgx.at(${point.x}, ${point.y})`);
+    await frameCheck(spot, site, ctx);
+    if (spot?.control && !spot.field) {
+      throw new Refused('look_again', `(${args.x},${args.y}) is ${spot.role} ${JSON.stringify(spot.name || '')} now, not a field, so nothing was typed. Look at the tab again.`);
+    }
+    needsOk(clickNeedsOk(spot, site), ctx);
     await click(tabId, point.x, point.y);
     await pause(120);
   }
   const what = await evaluate(tabId, '__cgx.at(null, null)');
+  await frameCheck(what, site, ctx);
   let text = String(args.text ?? '');
   const submit = /\r?\n$/.test(text);
   if (submit) text = text.replace(/\r?\n$/, '');
@@ -488,7 +587,9 @@ async function pressKey(args, ctx) {
     throw new Refused('failed', "That shortcut belongs to the browser, not the page, and isn't pressed for agents.");
   }
   // Enter or Space on a focused button presses it; Enter in a form field submits the form.
-  if (activates(parsed)) needsOk(keyNeedsOk(await evaluate(tabId, '__cgx.at(null, null)'), site, parsed.key === 'Enter' && !(parsed.modifiers & 8)), ctx);
+  const focused = await evaluate(tabId, '__cgx.at(null, null)');
+  await frameCheck(focused, site, ctx);
+  if (activates(parsed)) needsOk(keyNeedsOk(focused, site, parsed.key === 'Enter' && !(parsed.modifiers & 8)), ctx);
   await key(tabId, parsed);
   await settle(tabId);
   return `Pressed ${args.keys}.`;
@@ -526,7 +627,7 @@ export async function handleCall(message) {
     if (config.paused) throw new Refused('paused');
     if (!chrome.debugger) throw new Refused('no_act');
     if (!tool) throw new Refused('failed', 'This browser does not know that tool.');
-    if (stopped.has(String(ctx.session_id || ''))) throw new Refused('stopped');
+    if (wasStopped(ctx)) throw new Refused('stopped');
     acting += 1;
     let out;
     try {
@@ -546,7 +647,8 @@ export async function handleCall(message) {
 export async function handleMessage(message) {
   if (message.type === 'turn_end') {
     const session = String(message.session_id || '');
-    stopped.delete(session);
+    const stop = stopped.get(session);
+    if (stop && (!stop.turn || !message.turn || stop.turn === String(message.turn))) stopped.delete(session);
     await releaseChat(session);
   } else if (message.type === 'grant') {
     // The person answered a site request in Cognitrix with "Always on this browser",
