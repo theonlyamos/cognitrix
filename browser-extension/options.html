@@ -75,6 +75,16 @@
       </div>
       <div class="note hidden" id="sites-note"></div>
     </div>
+    <div style="padding:4px 0 12px 32px">
+      <div class="small"><b>Sites where agents may run page scripts</b></div>
+      <div class="muted small">Off everywhere unless listed. A page script lets an agent read and change a page much faster, but it can also press anything on that site, as you, without the checks above (it is not asked before paying or deleting). Add only sites where that is fine. The site still has to be one the agent is allowed on.</div>
+      <ul class="sites" id="script-sites"></ul>
+      <div class="field" style="margin-top:8px">
+        <input type="text" id="script-site-new" placeholder="example.com" autocomplete="off" spellcheck="false">
+        <button id="script-site-add">Allow page scripts</button>
+      </div>
+      <div class="note hidden" id="script-sites-note"></div>
+    </div>
     <label class="switch">
       <input type="checkbox" id="paused">
       <span class="text"><b>Pause</b><span class="muted small">Nothing is shared while paused. The link stays.</span></span>

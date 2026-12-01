@@ -7,7 +7,7 @@ import { Textarea } from '@/lib/components/ui/textarea';
 import { Select } from '@/lib/components/ui/select';
 import { LoadingState, FilterChips } from '@/components/list-ui';
 import { Field, PageForm, CheckList } from '@/components/form';
-import { getPcLink, listDevices, remoteAgents, sendTaskToWeb, type PairedDevice } from '@/lib/devices';
+import { getPcLink, listBrowsers, listDevices, remoteAgents, sendTaskToWeb, type PairedDevice } from '@/lib/devices';
 import { isDesktop } from '@/lib/desktop';
 import { modelName } from '@/lib/plain';
 import { tr, dateLocale } from '@/lib/i18n';
@@ -104,7 +104,12 @@ export default function TaskPage() {
   const [readMemory, setReadMemory] = useState(false);
   const [computer, setComputer] = useState('');
   const [pcs, setPcs] = useState<PairedDevice[]>([]);
-  useEffect(() => { listDevices().then(setPcs).catch(() => {}); }, []);
+  // Linked browsers that let agents work in tabs: a task can be given one, to use the person's own sign-ins.
+  const [browsers, setBrowsers] = useState<PairedDevice[]>([]);
+  useEffect(() => {
+    listDevices().then(setPcs).catch(() => {});
+    listBrowsers().then((all) => setBrowsers(all.filter((b) => b.powers.includes('act')))).catch(() => {});
+  }, []);
   // Desktop app linked to a web account that takes tasks from this PC: a new
   // task can be sent there instead of running here.
   const [webAccount, setWebAccount] = useState('');
@@ -495,12 +500,15 @@ export default function TaskPage() {
         />
       </Field>
 
-      {(pcs.length > 0 || computer) && (
+      {(pcs.length > 0 || browsers.length > 0 || computer) && (
         <Field label={tr('ui.taskPage.computer')} hint={tr('ui.taskPage.computerHint')}>
           <Select value={computer} onChange={(e) => setComputer(e.target.value)}>
             <option value="">{tr('ui.taskPage.agentsUsualComputer')}</option>
             {pcs.map((d) => (
               <option key={d.id} value={d.id}>{d.online ? d.name : tr('ui.taskPage.nameOffline', { name: d.name })}</option>
+            ))}
+            {browsers.map((d) => (
+              <option key={d.id} value={d.id}>{tr('ui.taskPage.browserOption', { name: d.online ? d.name : tr('ui.taskPage.nameOffline', { name: d.name }) })}</option>
             ))}
           </Select>
         </Field>

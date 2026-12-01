@@ -166,7 +166,10 @@ class Hub:
         if reply is None:
             raise DeviceUnavailable('offline')
         if reply.get('error'):
-            raise DeviceUnavailable(str(reply['error']))
+            refused = DeviceUnavailable(str(reply['error']))
+            if reply.get('detail'):
+                refused.detail = str(reply['detail'])[:600]  # a linked browser says what the step was
+            raise refused
         return str(reply.get('text') or ''), list(reply.get('images') or [])
 
     async def _call(self, conn: Connection, tool: str, args: dict[str, Any], ctx: dict[str, Any],
@@ -191,7 +194,7 @@ class Hub:
             code = str(reply.get('error') or 'failed')
             if code in ('paused', f'no_{FILES}', f'no_{COMMANDS}', f'no_{APPS}'):
                 raise DeviceUnavailable(code)
-            if code in _BROWSER_CODES or code.startswith('site_not_allowed:'):
+            if code in _BROWSER_CODES or code.startswith(('site_not_allowed:', 'scripts_off:')):
                 refused = DeviceUnavailable(code[:400])
                 refused.detail = str(reply.get('message') or '')[:600]
                 raise refused

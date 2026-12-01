@@ -12,6 +12,7 @@
     <select id="agent" aria-label="Agent"></select>
     <button class="icon" id="new" title="New chat" aria-label="New chat"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
     <button class="icon" id="sendto" title="Send this page to…" aria-label="Send this page to"><svg viewBox="0 0 24 24"><path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4z"/></svg></button>
+    <button class="icon" id="teach" title="Teach a task: show it once in this tab" aria-label="Teach a task"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg></button>
     <button class="icon" id="open" title="Open this chat in Cognitrix" aria-label="Open this chat in Cognitrix"><svg viewBox="0 0 24 24"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg></button>
     <button class="icon" id="settings" title="Settings" aria-label="Settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-2.9-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0-1.2-2.9H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.2-2.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 2.9-1.2V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 2.9 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0 1.2 2.9h.1a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
   </div>
@@ -47,6 +48,31 @@
     <div class="actions">
       <button type="button" id="send-cancel">Cancel</button>
       <button type="submit" class="primary" id="send-go">Send</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="teach-dialog">
+  <form method="dialog" id="teach-form">
+    <h2>Teach a task</h2>
+    <div class="muted small" id="teach-steps"></div>
+    <div id="teach-ask">
+      <label for="teach-title">What is this task?</label>
+      <input type="text" id="teach-title" placeholder="Download last month's invoice" maxlength="200" autocomplete="off">
+      <label for="teach-note">Anything to know (optional)</label>
+      <textarea id="teach-note" rows="2" maxlength="2000" placeholder="What changes each time, what to check"></textarea>
+    </div>
+    <div id="teach-draft" class="hidden">
+      <label for="teach-name">Skill name</label>
+      <input type="text" id="teach-name" maxlength="80" autocomplete="off">
+      <label for="teach-description">When to use it</label>
+      <input type="text" id="teach-description" maxlength="300" autocomplete="off">
+      <label for="teach-body">Steps for the agent</label>
+      <textarea id="teach-body" rows="10"></textarea>
+    </div>
+    <div class="note bad hidden" id="teach-error"></div>
+    <div class="actions">
+      <button type="button" id="teach-cancel">Cancel</button>
+      <button type="submit" class="primary" id="teach-go">Write the skill</button>
     </div>
   </form>
 </dialog>

@@ -402,6 +402,41 @@ async def send(body: SendBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str
     return {'kind': body.kind, 'session_id': str(session.id), 'agent_id': str(agent.id)}
 
 
+class TeachBody(BaseModel):
+    steps: list[dict[str, Any]] = Field(default_factory=list, max_length=400)
+    title: str = Field(default='', max_length=200)
+    note: str = Field(default='', max_length=2000)
+    agent_id: str | None = Field(default=None, max_length=80)
+
+
+@browser_api.post('/teach/draft')
+async def teach_draft(body: TeachBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    """Write a skill from a task the person showed in a tab. Nothing is saved:
+    they read it in the side panel, then save it with POST /skills/mine."""
+    import secrets
+
+    from cognitrix.agents import access as agent_access
+    from cognitrix.api.routes.computer_sandbox import _teaching_agent
+    from cognitrix.browser import teach
+    from cognitrix.skills import personal
+    from cognitrix.skills.drafts import DraftError, slug
+    from cognitrix.skills.teach import draft_from_steps
+
+    await _linked(ctx, page=False)
+    agent = await _teaching_agent(ctx, body.agent_id, None)
+    note = teach.NOTE + (f'\n{body.note.strip()}' if body.note.strip() else '')
+    try:
+        name, description, text = await draft_from_steps(
+            getattr(agent, 'llm', None), teach.clean_steps(body.steps), body.title, note)
+    except DraftError:
+        raise HTTPException(status_code=422, detail='Nothing was recorded. Press the record button, then do the '
+                                                    'task in the tab.') from None
+    me = agent_access.owner_key(ctx.user)
+    if await personal.name_taken(me, name):
+        name = slug(f'{name}-{secrets.token_hex(2)}')
+    return {'name': name, 'description': description, 'body': text, 'agent': str(getattr(agent, 'name', '') or '')}
+
+
 class SiteBody(BaseModel):
     host: str = Field(min_length=1, max_length=300)
 
