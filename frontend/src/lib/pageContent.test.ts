@@ -8,13 +8,19 @@ describe('a page sent from a linked browser', () => {
     const sent = `Is this safe?\n\n<page_content url="https://example.com/a?b=1&amp;c=2" title="Tuning &quot;autovacuum&quot; &lt;now&gt;">\n${NOTE}\n\n[Selected by the person]\nLine two.\n\n[Page text]\nLine one.\n</page_content>`;
     expect(splitPage(sent)).toEqual({
       text: 'Is this safe?',
-      page: { url: 'https://example.com/a?b=1&c=2', title: 'Tuning "autovacuum" <now>', selection: true, addressOnly: false },
+      page: { url: 'https://example.com/a?b=1&c=2', title: 'Tuning "autovacuum" <now>', selection: true, addressOnly: false, shot: '' },
     });
   });
 
   it('knows when only the address came', () => {
     const sent = `Read this\n\n<page_content url="https://example.com" title="">\n${NOTE}\n\n[Only the address was sent, with no page text. Fetch it if you need what the page says.]\n</page_content>`;
-    expect(splitPage(sent).page).toEqual({ url: 'https://example.com', title: '', selection: false, addressOnly: true });
+    expect(splitPage(sent).page).toEqual({ url: 'https://example.com', title: '', selection: false, addressOnly: true, shot: '' });
+  });
+
+  it('carries the id of the picture that came with the page', () => {
+    const sent = `x\n\n<page_content url="https://example.com" title="T" shot="0123456789abcdef01234567">\n${NOTE}\n\n[Page text]\nHi\n</page_content>`;
+    expect(splitPage(sent)).toEqual({ text: 'x', page: { url: 'https://example.com', title: 'T', selection: false, addressOnly: false, shot: '0123456789abcdef01234567' } });
+    expect(splitPage(sent.replace('0123456789abcdef01234567', '../../etc')).page).toBeNull();
   });
 
   it('leaves ordinary messages alone, and drops odd addresses', () => {

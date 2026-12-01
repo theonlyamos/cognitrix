@@ -3,6 +3,7 @@
 import { ask, lists, send } from './lib/api.js';
 import { escapeHtml, renderMarkdown } from './lib/markdown.js';
 import { MAX_TEXT, readPage } from './lib/page.js';
+import { capture } from './lib/shot.js';
 import { KINDS, doneText, nameOf, sendBody, targetOf, webLink } from './lib/send.js';
 import { hostOf, originPattern, readable } from './lib/server.js';
 import { keepConnected } from './lib/socket.js';
@@ -62,7 +63,7 @@ async function lookAtTab(known) {
     url = seen.url;
     title = seen.title;
   }
-  state.tab = { id: tab.id, url, title, canRead: Boolean(seen) };
+  state.tab = { id: tab.id, url, title, canRead: Boolean(seen), active: tab.active, windowId: tab.windowId };
   drawChip();
 }
 
@@ -132,6 +133,12 @@ async function readCurrent() {
   const page = await inject(tab.id, readPage, [MAX_TEXT]);
   if (!page) return null;
   if (state.selection && !page.selection) page.selection = state.selection;
+  if (state.config.picture !== false) {
+    // The tab may have changed since the chip was drawn: only picture the one that was read.
+    const now = await chrome.tabs.get(tab.id).catch(() => null);
+    const shot = now && (!now.url || now.url === page.url) ? await capture(now) : '';
+    if (shot) page.shot = shot;
+  }
   return page;
 }
 

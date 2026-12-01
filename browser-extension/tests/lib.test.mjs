@@ -7,6 +7,7 @@ import { codeProblem } from '../src/lib/link.js';
 import { escapeHtml, renderMarkdown } from '../src/lib/markdown.js';
 import { doneText, sendBody, targetOf, webLink } from '../src/lib/send.js';
 import { browserName, hostOf, normalizeServer, originPattern, readable } from '../src/lib/server.js';
+import { fitSize } from '../src/lib/shot.js';
 import { hello, socketUrl } from '../src/lib/socket.js';
 import { takeEvents } from '../src/lib/sse.js';
 import { linked, powers } from '../src/lib/store.js';
@@ -100,6 +101,13 @@ test('the connection says what this browser shares', () => {
   assert.deepEqual(powers({ page: false }), []);
   assert.equal(linked(config), true);
   assert.equal(linked({ server: 'https://c', deviceToken: '' }), false);
+});
+
+test('a page picture is shrunk to fit and never enlarged', () => {
+  assert.deepEqual(fitSize(1920, 1080), { width: 640, height: 360 });
+  assert.deepEqual(fitSize(1000, 4000), { width: 200, height: 800 });
+  assert.deepEqual(fitSize(320, 200), { width: 320, height: 200 });
+  assert.deepEqual(fitSize(0, 0), { width: 1, height: 1 });
 });
 
 test('one-click linking explains what went wrong', () => {

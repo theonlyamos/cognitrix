@@ -15,9 +15,13 @@ card) can tell it from what the person wrote:
 
     <question>
 
-    <page_content url="..." title="...">
+    <page_content url="..." title="..." shot="...">
     ...
     </page_content>
+
+``shot`` is there when the extension sent a picture of the tab with the page
+(``cognitrix/browser/shots.py``). The picture is for the card in the person's
+chat; the agent reads the text.
 
 Nothing here lets an agent act in the browser. The ``act`` power is reserved
 for that and no tool uses it yet.
@@ -62,12 +66,13 @@ def clean_url(value: Any) -> str:
     return url if re.match(r'^https?://[^\s<>"]+$', url, flags=re.IGNORECASE) else ''
 
 
-def page_block(page: dict[str, Any]) -> str:
+def page_block(page: dict[str, Any], shot_id: str = '') -> str:
     """The wrapped page, as it goes into a chat message."""
     url = clean_url(page.get('url'))
     selection, _ = _body(page.get('selection'), MAX_SELECTION_CHARS)
     text, cut = _body(page.get('text'), MAX_PAGE_CHARS)
-    lines = [f'{OPEN_TAG} url="{_attr(url, 2000)}" title="{_attr(page.get("title"), 300)}">', NOTE]
+    shot = f' shot="{shot_id}"' if re.fullmatch(r'[0-9a-f]{24}', str(shot_id or '')) else ''
+    lines = [f'{OPEN_TAG} url="{_attr(url, 2000)}" title="{_attr(page.get("title"), 300)}"{shot}>', NOTE]
     if selection:
         lines += ['', '[Selected by the person]', selection]
     if text:
@@ -80,9 +85,9 @@ def page_block(page: dict[str, Any]) -> str:
     return '\n'.join(lines)
 
 
-def page_message(note: Any, page: dict[str, Any] | None) -> str:
+def page_message(note: Any, page: dict[str, Any] | None, shot_id: str = '') -> str:
     """What the person wrote, then the page they sent with it."""
     asked = str(note or '').strip()
     if not page:
         return asked
-    return f'{asked or DEFAULT_NOTE}\n\n{page_block(page)}'
+    return f'{asked or DEFAULT_NOTE}\n\n{page_block(page, shot_id)}'

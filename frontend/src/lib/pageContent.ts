@@ -8,9 +8,11 @@ export interface SentPage {
   selection: boolean;
   /** Only the address was sent. */
   addressOnly: boolean;
+  /** The id of the picture of the tab that came with it, '' when there is none. */
+  shot: string;
 }
 
-const BLOCK = /\n*<page_content url="([^"\n]*)" title="([^"\n]*)">\n([\s\S]*?)\n<\/page_content>\s*$/;
+const BLOCK = /\n*<page_content url="([^"\n]*)" title="([^"\n]*)"(?: shot="([0-9a-f]{24})")?>\n([\s\S]*?)\n<\/page_content>\s*$/;
 
 const unescape = (text: string) =>
   text.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
@@ -25,8 +27,9 @@ export function splitPage(content: string): { text: string; page: SentPage | nul
     page: {
       url: /^https?:\/\//i.test(url) ? url : '',
       title: unescape(match[2]),
-      selection: match[3].includes('\n[Selected by the person]\n'),
-      addressOnly: match[3].includes('\n[Only the address was sent'),
+      selection: match[4].includes('\n[Selected by the person]\n'),
+      addressOnly: match[4].includes('\n[Only the address was sent'),
+      shot: match[3] || '',
     },
   };
 }

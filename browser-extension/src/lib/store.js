@@ -9,6 +9,7 @@ export const DEFAULTS = {
   account: '',
   name: '',          // "Chrome on Windows"
   page: true,        // "Ask about pages"
+  picture: true,     // send a small picture of the tab with a page
   paused: false,
   agentId: '',
   projectId: '',

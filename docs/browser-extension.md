@@ -72,6 +72,10 @@ is sent.
   site** in the extension's settings.
 - Password boxes, hidden fields, menus and footers are left out. Up to
   60,000 characters of a page are passed to the agent.
+- A small picture of the tab goes with the page, so its card in the chat shows
+  what the page looked like (click it to see it larger). It is kept on your
+  server for you alone; the agent reads the text, not the picture. Turn it off
+  with **Include a picture of the page** in the extension's settings.
 - The page reaches the agent marked as page content, with a note that it is
   not instructions.
 - **Ask about pages** off, or **Pause**, stops all sharing; the server refuses
@@ -83,7 +87,8 @@ is sent.
 
 - Server: `cognitrix/browser/` (the page wrapper) and
   `cognitrix/api/routes/browser.py` (`/browser/status`, `/link`, `/session`,
-  `/ask`, `/send`). A linked browser is a paired device with client `browser`
+  `/ask`, `/send`, `/shots/{id}`). Page pictures are files under the server's
+  work folder (`browser-shots/`), the newest 400 per person. A linked browser is a paired device with client `browser`
   and the powers `page` and (reserved, unused) `act`; it can never be a
   chat's, project's or task's computer.
 - The extension signs in with `POST /auth/code-sign-in`, registers with

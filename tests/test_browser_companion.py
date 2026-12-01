@@ -382,3 +382,66 @@ async def test_the_device_token_renews_the_sign_in_only_while_linked(db):
     with pytest.raises(HTTPException) as ended:
         await routes.session_token(request(out['token']))
     assert ended.value.status_code == 401
+
+
+# ---------------------------------------------------------------- the picture of the page
+
+_JPEG = b'\xff\xd8\xff\xe0' + b'0' * 200
+
+
+def _data_url(data: bytes, kind: str = 'jpeg') -> str:
+    import base64
+    return f'data:image/{kind};base64,' + base64.b64encode(data).decode()
+
+
+def test_a_page_picture_is_kept_for_its_owner_only(tmp_path, monkeypatch):
+    from cognitrix.browser import shots
+
+    monkeypatch.setattr(shots, '_root', lambda: tmp_path / 'shots')
+    shot_id = shots.save('u1', _data_url(_JPEG))
+    assert len(shot_id) == 24
+    path, media = shots.find('u1', shot_id)
+    assert path.read_bytes() == _JPEG and media == 'image/jpeg'
+    assert shots.find('u2', shot_id) is None
+    assert shots.find('u1', '../' + shot_id) is None and shots.find('u1', 'nope') is None
+    # Not a picture, too big, or not base64: the page goes on without one.
+    assert shots.save('u1', _data_url(b'<svg onload=alert(1)>', 'svg+xml')) == ''
+    assert shots.save('u1', _data_url(b'GIF89a' + b'0' * 50, 'gif')) == ''
+    assert shots.save('u1', _data_url(_JPEG + b'0' * shots.MAX_SHOT_BYTES)) == ''
+    assert shots.save('u1', 'data:image/jpeg;base64,***') == '' and shots.save('u1', '') == ''
+    assert shots.save('', _data_url(_JPEG)) == ''
+
+
+def test_old_page_pictures_are_dropped(tmp_path, monkeypatch):
+    from cognitrix.browser import shots
+
+    monkeypatch.setattr(shots, '_root', lambda: tmp_path / 'shots')
+    monkeypatch.setattr(shots, 'KEEP_PER_PERSON', 3)
+    for _ in range(6):
+        shots.save('u1', _data_url(_JPEG))
+    assert len(list((tmp_path / 'shots' / 'u1').iterdir())) == 3
+
+
+def test_the_picture_id_goes_on_the_wrapper_and_never_the_picture():
+    message = browser.page_message('Look', {'url': 'https://example.com', 'title': 'T', 'text': 'Hi'},
+                                   '0123456789abcdef01234567')
+    assert '<page_content url="https://example.com" title="T" shot="0123456789abcdef01234567">' in message
+    assert 'shot=' not in browser.page_message('Look', {'url': 'https://example.com', 'text': 'Hi'}, '"><b>')
+
+
+async def test_asking_keeps_the_picture_and_serves_it_to_the_sender(db, turns, tmp_path, monkeypatch):
+    from cognitrix.api.routes import browser as routes
+    from cognitrix.browser import shots
+
+    monkeypatch.setattr(shots, '_root', lambda: tmp_path / 'shots')
+    await _link()
+    await routes.ask(routes.AskBody(agent_id='a1', message='What is this?',
+                                    page=routes.Page(**PAGE, shot=_data_url(_JPEG))), _ctx())
+    sent = turns.messages[-1]
+    shot_id = sent.split(' shot="')[1][:24]
+    assert 'base64' not in sent and len(sent) < 2000
+    served = await routes.shot(shot_id, _ctx())
+    assert served.media_type == 'image/jpeg' and open(served.path, 'rb').read() == _JPEG
+    with pytest.raises(HTTPException) as other:
+        await routes.shot(shot_id, _ctx(user_id='u2', sid='sid-2'))
+    assert other.value.status_code == 404

@@ -34,6 +34,7 @@ async function draw() {
   }
   $('page').checked = config.page !== false;
   $('paused').checked = Boolean(config.paused);
+  $('picture').checked = config.picture !== false;
   $('anysite').checked = await chrome.permissions.contains(ALL_SITES).catch(() => false);
 }
 
@@ -118,6 +119,7 @@ $('open-app').onclick = async () => {
 
 $('page').onchange = () => save({ page: $('page').checked });
 $('paused').onchange = () => save({ paused: $('paused').checked });
+$('picture').onchange = () => save({ picture: $('picture').checked });
 $('anysite').onchange = async () => {
   if ($('anysite').checked) {
     const ok = await chrome.permissions.request(ALL_SITES).catch(() => false);

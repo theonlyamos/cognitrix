@@ -1,10 +1,37 @@
+import { useEffect, useState } from 'react';
+import { api } from '@/lib/api';
 import { pageHost, type SentPage } from '@/lib/pageContent';
 import { tr } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 
+/** The picture of the tab that came with a page (only its owner can fetch it). */
+function usePagePicture(shot: string) {
+  const [url, setUrl] = useState('');
+  useEffect(() => {
+    if (!shot) return;
+    let made = '';
+    let gone = false;
+    api.get(`/browser/shots/${shot}`, { responseType: 'blob' })
+      .then((r) => {
+        if (gone) return;
+        made = URL.createObjectURL(r.data as Blob);
+        setUrl(made);
+      })
+      .catch(() => {});
+    return () => {
+      gone = true;
+      if (made) URL.revokeObjectURL(made);
+      setUrl('');
+    };
+  }, [shot]);
+  return url;
+}
+
 /** The page a linked browser sent with a message, shown in place of its text. */
 export function SentPageCard({ page, className }: { page: SentPage; className?: string }) {
   const host = pageHost(page.url);
+  const picture = usePagePicture(page.shot);
+  const [open, setOpen] = useState(false);
   const detail = [
     host,
     page.addressOnly ? tr('ui.sentPage.addressOnly') : page.selection ? tr('ui.sentPage.pageAndSelection') : tr('ui.sentPage.pageText'),
@@ -20,8 +47,25 @@ export function SentPageCard({ page, className }: { page: SentPage; className?: 
       </span>
     </>
   );
-  const box = cn('mt-1.5 flex max-w-full items-center gap-2 rounded-lg border border-line bg-panel-2/60 px-2.5 py-1.5 text-left', className);
-  return page.url
-    ? <a href={page.url} target="_blank" rel="noopener noreferrer" title={tr('ui.sentPage.sentFromYourBrowser')} className={cn(box, 'transition-colors hover:border-accent')}>{body}</a>
-    : <div title={tr('ui.sentPage.sentFromYourBrowser')} className={box}>{body}</div>;
+  const text = 'flex min-w-0 flex-1 items-center gap-2 px-2.5 py-1.5 text-left';
+  return (
+    <div className={cn('mt-1.5 flex max-w-full items-stretch overflow-hidden rounded-lg border border-line bg-panel-2/60', className)}>
+      {page.url
+        ? <a href={page.url} target="_blank" rel="noopener noreferrer" title={tr('ui.sentPage.sentFromYourBrowser')} className={cn(text, 'transition-colors hover:bg-panel-2')}>{body}</a>
+        : <div title={tr('ui.sentPage.sentFromYourBrowser')} className={text}>{body}</div>}
+      {picture && (
+        <button type="button" onClick={() => setOpen(true)} aria-label={tr('ui.sentPage.showThePicture')} className="flex-none border-l border-line">
+          <img src={picture} alt="" className="block h-[52px] w-[84px] object-cover object-top" />
+        </button>
+      )}
+      {open && picture && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 p-4" onClick={() => setOpen(false)}>
+          <div role="dialog" aria-modal="true" aria-label={tr('ui.sentPage.pictureOfThePage')} onKeyDown={(e) => { if (e.key === 'Escape') setOpen(false); }}>
+            <img src={picture} alt={page.title || host} className="max-h-[85vh] max-w-full rounded-lg border border-line shadow-lg" />
+            <button type="button" autoFocus onClick={() => setOpen(false)} className="sr-only">{tr('ui.sentPage.close')}</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }

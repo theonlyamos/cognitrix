@@ -8,6 +8,7 @@ call here carries an ordinary sign-in, shown in Settings, Sign-ins.
     POST   /browser/session  (the device token) -> a fresh sign-in token
     POST   /browser/ask      {agent_id, message, page?, session_id?, project_id?} -> the reply, streamed
     POST   /browser/send     {kind, page, note?, ...}: hand a page to an agent, chat, project, task or knowledge
+    GET    /browser/shots/{id}  the picture of a page this person sent
 
 Everything else the extension shows (agents, chats, projects, knowledge
 collections) comes from the same routes the web app uses.
@@ -127,6 +128,8 @@ class Page(BaseModel):
     title: str = Field(default='', max_length=300)
     text: str = Field(default='', max_length=400_000)
     selection: str = Field(default='', max_length=40_000)
+    # A small picture of the tab, as a data URL (cognitrix/browser/shots.py).
+    shot: str = Field(default='', max_length=600_000)
 
 
 class AskBody(BaseModel):
@@ -178,7 +181,26 @@ async def ask(body: AskBody, ctx: AuthContext = Depends(jwt_only)):
     if not body.message.strip() and not page:
         raise HTTPException(status_code=400, detail='message is required')
     agent, session, tool_context = await _chat_for(ctx, body.agent_id, body.session_id, body.project_id)
-    return _stream_generate(session, agent, browser.page_message(body.message, page), tool_context)
+    return _stream_generate(session, agent, browser.page_message(body.message, page, _keep_shot(ctx, page)), tool_context)
+
+
+def _keep_shot(ctx: AuthContext, page: dict[str, Any] | None) -> str:
+    """Keep the picture that came with a page; its id goes on the page's card."""
+    from cognitrix.browser import shots
+    return shots.save(_user_id(ctx), page.pop('shot', '')) if page else ''
+
+
+@browser_api.get('/shots/{shot_id}')
+async def shot(shot_id: str, ctx: AuthContext = Depends(jwt_only)):
+    from fastapi.responses import FileResponse
+
+    from cognitrix.browser import shots
+    found = shots.find(_user_id(ctx), shot_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail='Picture not found')
+    path, media = found
+    return FileResponse(path, media_type=media, headers={
+        'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff'})
 
 
 class SendBody(BaseModel):
@@ -230,7 +252,7 @@ async def send(body: SendBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str
 
     if not body.agent_id:
         raise HTTPException(status_code=400, detail='agent_id is required')
-    message = browser.page_message(body.note, page)
+    message = browser.page_message(body.note, page, _keep_shot(ctx, page))
 
     if body.kind == 'task':
         from cognitrix.api.routes.agents import _visible_agent_or_404
