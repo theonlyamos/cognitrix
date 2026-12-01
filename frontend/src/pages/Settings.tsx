@@ -15,6 +15,7 @@ import { ComputerAppsCard } from '@/components/ComputerAppsCard';
 import { ComputerSandboxCard } from '@/components/ComputerSandboxCard';
 import { ProviderKeys } from '@/components/settings/ProviderKeys';
 import { CodingAgents } from '@/components/settings/CodingAgents';
+import { HealthSettings } from '@/components/settings/Health';
 import { ChatGPTPlanCard } from '@/components/settings/ChatGPTPlan';
 import { AppearanceSettings } from '@/components/settings/Appearance';
 import { MemorySettings } from '@/components/settings/Memory';
@@ -43,7 +44,7 @@ const onWindows = typeof navigator !== 'undefined' && /Windows/i.test(navigator.
 
 const STATUS_TEXT = { starting: 'Starting', running: 'Running', stopped: 'Stopped', failed: 'Failed' } as const;
 
-type SectionId = 'account' | 'appearance' | 'notifications' | 'models' | 'usage' | 'assistant' | 'memory' | 'voice' | 'apps' | 'computers' | 'people' | 'tailscale' | 'advanced' | 'desktop' | 'engine';
+type SectionId = 'account' | 'appearance' | 'notifications' | 'models' | 'usage' | 'assistant' | 'memory' | 'voice' | 'apps' | 'computers' | 'people' | 'tailscale' | 'advanced' | 'health' | 'desktop' | 'engine';
 
 /** Menu label key for each section. Typed so a new section can't ship without its label. */
 const SECTION_KEY: Record<SectionId, MessageKey> = {
@@ -53,7 +54,7 @@ const SECTION_KEY: Record<SectionId, MessageKey> = {
   memory: 'settings.section.memory', voice: 'settings.section.voice', apps: 'settings.section.apps',
   computers: 'settings.section.computers', people: 'settings.section.people',
   tailscale: 'settings.section.tailscale',
-  advanced: 'settings.section.advanced', desktop: 'settings.section.desktop', engine: 'settings.section.engine',
+  advanced: 'settings.section.advanced', health: 'settings.section.health', desktop: 'settings.section.desktop', engine: 'settings.section.engine',
 };
 
 interface SectionMeta {
@@ -79,6 +80,7 @@ const SECTIONS: SectionMeta[] = [
   { id: 'people', get label() { return tr('ui.settings.people'); }, group: 'SERVER', keywords: 'users admin invite invitation members roles disable remove delete accounts email smtp reset spending limit cap budget audit log activity history who did what tool calls approvals sign ins security' },
   { id: 'tailscale', get label() { return tr('ui.tailscale.tailscale'); }, group: 'SERVER', keywords: 'tailnet vpn private network remote access from my phone away from home magicdns serve funnel public address webhooks https secure address wireguard' },
   { id: 'advanced', get label() { return tr('ui.settings.advanced'); }, group: 'SERVER', keywords: 'environment variables env setup server public url address web address safety reviewer shell allowlist auto approve folders private network webhooks limits timeouts rate limit tool rounds swarm automation sharing public links apps' },
+  { id: 'health', label: 'Health', group: 'SERVER', keywords: 'health check test diagnose diagnostics status working broken failing verify connection provider key sandbox email sms twilio fish audio fly troubleshoot problem' },
   { id: 'desktop', get label() { return tr('ui.settings.desktopApp'); }, group: 'THIS COMPUTER', keywords: 'startup windows login tray notifications hotkey quick ask update version upgrade', desktopOnly: true },
   { id: 'engine', get label() { return tr('ui.settings.engine'); }, group: 'THIS COMPUTER', keywords: 'server status restart log version database queue worker data folder' },
 ];
@@ -564,6 +566,7 @@ function SectionBody({ id, desktopApp, admin }: { id: SectionId; desktopApp: boo
       return <TailscaleSettings />;
     case 'advanced':
       return (<><SectionHeader title={tr('ui.settings.advanced')} description={tr('ui.settings.advancedDescription')} /><AppSettings page="advanced" /></>);
+    case 'health': return <HealthSettings />;
     case 'desktop': return <DesktopSection />;
     case 'engine': return <EngineSection desktopApp={desktopApp} />;
   }

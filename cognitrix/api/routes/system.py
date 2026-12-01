@@ -6,6 +6,7 @@ import os
 from typing import Any
 
 from fastapi import APIRouter, Depends
+from pydantic import BaseModel
 
 from cognitrix.common.security import AuthContext, get_auth_context, jwt_only
 from cognitrix.session_ownership import principal_key
@@ -132,3 +133,36 @@ async def inbox(ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
     items[:0] = pending_chat_approvals(user_key)
     items.extend(_pending_questions(user_key))
     return {'items': items, 'count': len(items)}
+
+
+# --- health check (cognitrix/health.py) ------------------------------------------
+
+@system_api.get('/health/checks')
+async def health_checks(ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    """Every check that applies to this person, with the last result of each."""
+    from cognitrix import health
+
+    return await health.get_status(ctx.user)
+
+
+class HealthRun(BaseModel):
+    only: str | None = None
+    """One check's id; empty runs every quick check."""
+    full: bool = False
+    """Also the checks that do something visible (a test email, starting the sandbox)."""
+    nightly: bool | None = None
+
+
+@system_api.post('/health/run')
+async def health_run(body: HealthRun, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    from cognitrix import health
+
+    return await health.run(ctx.user, (body.only or '').strip()[:200] or None, full=body.full)
+
+
+@system_api.put('/health/nightly')
+async def health_nightly(body: HealthRun, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    from cognitrix import health
+
+    health.set_nightly(ctx.user, bool(body.nightly))
+    return await health.get_status(ctx.user)

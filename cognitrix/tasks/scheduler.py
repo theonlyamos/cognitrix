@@ -207,6 +207,12 @@ async def automation_tick(now: datetime | None = None) -> int:
     except Exception:
         logger.exception('Could not check for new mail')
     try:
+        from cognitrix import health
+
+        await health.nightly_tick()
+    except Exception:
+        logger.exception('Nightly health check failed')
+    try:
         from cognitrix.tasks.watch_triggers import poll_watch_triggers
 
         await poll_watch_triggers(now)
