@@ -1961,14 +1961,15 @@ async def test_a_computer_that_cannot_run_page_code_gives_a_transcript_without_n
     assert tries == [1] and c.page_off and 'too old' in c.state['page']['off']  # asked once, not for every piece
 
 
-async def test_names_are_only_read_in_meet_and_never_while_paused(call, monkeypatch):
+async def test_names_are_only_read_on_known_call_pages_and_never_while_paused(call, monkeypatch):
     c = await _found(await _in_call(call))
     asked = _page(call)
     await c.set_paused(True, by='Sam')
     await c.read_page(force=True)
     assert asked == []
+    # Teams and Zoom pages are read too (callpage.WATCHERS); any other call is not.
     teams = await _in_call(call)
-    teams.row.platform = 'teams'
+    teams.row.platform = 'webex'
     other = call.live._Call(teams.item, teams.row, teams.desk, teams.agent, 'Sam', ('groq', 'whisper', 'key'),
                             teams.settings, [])
     await other.read_page(force=True)
