@@ -75,7 +75,7 @@ def page_block(page: dict[str, Any]) -> str:
     if cut:
         lines.append('[... the rest of the page was left out ...]')
     if not selection and not text:
-        lines += ['', '[The page had no readable text.]']
+        lines += ['', '[Only the address was sent, with no page text. Fetch it if you need what the page says.]']
     lines.append(CLOSE_TAG)
     return '\n'.join(lines)
 

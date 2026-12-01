@@ -80,7 +80,7 @@ def test_long_pages_are_cut_and_odd_addresses_dropped():
     assert browser.clean_url('https://example.com/x') == 'https://example.com/x'
     assert browser.clean_url('file:///etc/passwd') == '' and browser.clean_url('https://a b') == ''
     assert browser.page_message('just a question', None) == 'just a question'
-    assert 'no readable text' in browser.page_message('q', {'url': 'https://example.com'})
+    assert 'Only the address was sent' in browser.page_message('q', {'url': 'https://example.com'})
 
 
 # ---------------------------------------------------------------- linking
