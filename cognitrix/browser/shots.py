@@ -78,12 +78,20 @@ def _prune(folder: Path) -> None:
 
 
 def find(user_id: str, shot_id: str) -> tuple[Path, str] | None:
-    """(file, media type) of one of this person's pictures, or None."""
+    """(file, media type) of one of this person's pictures, or None.
+
+    The file is picked from what is in the person's folder, by name; no path
+    is built from the id that was asked for."""
     if not user_id or not _ID.match(str(shot_id or '')):
         return None
-    folder = _folder(user_id)
-    for kind, media in _KINDS.items():
-        path = folder / f'{shot_id}.{kind}'
-        if path.is_file():
-            return path, media
+    wanted = {f'{shot_id}.{kind}': media for kind, media in _KINDS.items()}
+    root = _root()
+    try:
+        folders = [d for d in root.iterdir() if d.is_dir() and d.name == _folder(user_id).name]
+        for folder in folders:
+            for path in folder.iterdir():
+                if path.name in wanted and path.is_file():
+                    return path, wanted[path.name]
+    except OSError:
+        return None
     return None
