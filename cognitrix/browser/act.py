@@ -3,8 +3,9 @@
 A chat whose computer is a linked browser (``Session.computer``) sends the
 window tools there: tabs stand in for windows. Three things decide a call:
 
-- The browser's own switch, "Agents act in tabs" (the ``act`` power), off
-  until the person turns it on in the extension.
+- The tab. An agent only gets tabs the person opened the extension's side
+  panel on and asked from, and tabs it opened itself. (An extension older
+  than 0.2 can't do this: it reports no ``act`` power.) Pause stops it.
 - The site. An agent may only look at and act on pages of sites the person
   allowed: for one chat (kept on the chat, sent with each call) or always
   (kept in the extension). The extension checks every call and every page
@@ -151,8 +152,8 @@ def browser_prompt(device: dict[str, Any], sites: list[str]) -> str:
     elif device.get('paused'):
         lines.append(f'The person paused Cognitrix in {name}. Tell them if you need it.')
     elif ACT not in powers:
-        lines.append(f'"Agents act in tabs" is switched off in {name}, so these tools will be refused. '
-                     "Ask the person to turn it on in the extension's settings if the task needs it.")
+        lines.append(f"The Cognitrix extension in {name} is too old to let agents work in tabs, so these tools "
+                     'will be refused. Tell the person to update it if the task needs it.')
     return '\n'.join(lines)
 
 
@@ -239,8 +240,8 @@ def _refused(code: str, detail: str, name: str, tool_name: str) -> str:
     if code == 'paused':
         return f"Error: The person paused Cognitrix in {name}, so this didn't run. Ask them to resume it."
     if code == f'no_{ACT}':
-        return (f'Error: "Agents act in tabs" is off in {name}. Ask the person to turn it on in the '
-                "extension's settings.")
+        return (f"Error: The Cognitrix extension in {name} can't let agents work in tabs (it is too old, or the "
+                'browser does not allow it). Tell the person.')
     if code.startswith('site_not_allowed:'):
         host = clean_host(code.split(':', 1)[1]) or code.split(':', 1)[1][:200]
         return (f"Error: The person hasn't allowed you to work on {host}. Call Request Access with kind "

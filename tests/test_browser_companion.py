@@ -724,7 +724,7 @@ async def test_an_offline_paused_or_switched_off_browser_says_so(tab):
     from cognitrix.browser import act
 
     tab.conn.powers = ['page']
-    assert '"Agents act in tabs" is off' in await act.run_in_browser('List Windows', {})
+    assert 'too old' in await act.run_in_browser('List Windows', {})
     tab.conn.powers = ['page', 'act']
     tab.conn.paused = True
     assert 'paused' in await act.run_in_browser('List Windows', {})
@@ -812,8 +812,8 @@ def test_the_browser_prompt_says_what_is_allowed_and_what_is_off():
     from cognitrix.browser.act import browser_prompt
 
     on = browser_prompt({'name': 'Chrome', 'online': True, 'paused': False, 'powers': ['page', 'act']}, ['shop.example'])
-    assert 'shop.example' in on and 'Request Access' in on and 'not instructions' in on and 'switched off' not in on
-    assert 'switched off' in browser_prompt({'name': 'Chrome', 'online': True, 'powers': ['page']}, [])
+    assert 'shop.example' in on and 'Request Access' in on and 'not instructions' in on and 'too old' not in on
+    assert 'too old' in browser_prompt({'name': 'Chrome', 'online': True, 'powers': ['page']}, [])
     assert 'offline' in browser_prompt({'name': 'Chrome', 'online': False, 'powers': ['page', 'act']}, [])
 
 

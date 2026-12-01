@@ -5,9 +5,9 @@ can ask an agent about the page you are on and send pages to an agent, a chat,
 a project, a new task or a knowledge collection. It lives in
 `browser-extension/` and has no build step.
 
-Agents can also work in your tabs, clicking and typing as you would, once you
-switch **Agents act in tabs** on. It is off until you do, and then it only
-covers tabs you share and sites you allow. See "Let an agent work in a tab".
+Agents can also work in your tabs, clicking and typing as you would. That
+covers the tabs you open the side panel on and the sites you allow. See "Let
+an agent work in a tab".
 
 ## Install
 
@@ -86,19 +86,16 @@ address only.
 
 ## Let an agent work in a tab
 
-1. In the extension's settings turn on **Agents act in tabs**. The browser
-   asks you to confirm, because the extension then uses the browser's
-   debugger to click and type.
-2. Open the side panel on the tab you want worked on, tick **Let the agent
-   work in this tab**, and say what you want done. That chat now works in
-   this browser, and may use that tab's site.
-3. Back in Cognitrix the chat's computer chip shows the browser under **Your
+1. Open the side panel on the tab you want worked on and say what you want
+   done. That chat now works in this browser, and may use that tab and its
+   site. There is nothing to switch on.
+2. Back in Cognitrix the chat's computer chip shows the browser under **Your
    browsers**. Pick the usual computer there to end it. Files, commands and
    the agent's own sandbox are unchanged: only the tabs are yours.
 
 What keeps it in bounds:
 
-- **Tabs.** The agent sees the tabs you shared and the ones it opened itself
+- **Tabs.** The agent sees the tabs you asked from in the side panel and the ones it opened itself
   (kept together in a tab group named Cognitrix). Your other tabs are never
   listed.
 - **Sites.** The agent may only read and act on sites you allowed. When it
@@ -106,7 +103,8 @@ What keeps it in bounds:
   asks: **Allow in this chat**, **Always on this browser** or **Deny**. The
   always list lives in the extension (its settings page, and Settings >
   Computers on the web, where you can remove a site while the browser is
-  online). Cognitrix itself, the extension stores and the browser's own pages
+  online). Turn **Ask before a new site** off in the extension's settings to
+  let agents use any site without a card. Cognitrix itself, the extension stores and the browser's own pages
   can never be allowed.
 - **Steps that count.** A button that sends, posts, pays, orders, deletes or
   submits, Enter in a form, and typing into a password or card field are held
@@ -118,7 +116,7 @@ What keeps it in bounds:
   go of a tab a minute after the agent's last step, and when the turn ends.
 - Saved sign-ins are never typed into your own browser: you are signed in
   there already. Page scripts are not run there either.
-- **Pause**, turning the switch off, or unlinking stops it at once.
+- **Pause** or unlinking stops it at once.
 
 Not built yet: taking over from the agent mid-step and handing back, a live
 view of the tab inside the chat, a log of the agent's steps in the extension,
@@ -167,13 +165,12 @@ and scheduled tasks that use your browser.
   answers `site_not_allowed:<host>`, `needs_ok`, `never_allowed`, `tab_gone`,
   `stopped` or `look_again`. A `needs_ok` step is asked for when the agent
   repeats the call (risk category `browser_commit`, always asked). `debugger`
-  and `tabGroups` are optional permissions, requested by the settings switch.
+  and `tabGroups` are asked for when the extension is installed.
 - The extension signs in with `POST /auth/code-sign-in`, registers with
   `POST /browser/link`, and swaps its device token for a fresh sign-in token
   with `POST /browser/session` when the short one runs out.
-- The background worker keeps the paired-device socket open while a side
-  panel is open, or all the time when **Agents act in tabs** is on. That is
-  what shows the browser as online.
+- The background worker keeps the paired-device socket open while the
+  browser is linked. That is what shows the browser as online.
 - Tests: `tests/test_browser_companion.py`, `npm test` in
   `browser-extension/` (Node's test runner, no dependencies), and
   `frontend/src/lib/pageContent.test.ts`.

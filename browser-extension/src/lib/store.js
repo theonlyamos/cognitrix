@@ -11,8 +11,8 @@ export const DEFAULTS = {
   page: true,        // "Ask about pages"
   picture: true,     // send a small picture of the tab with a page
   paused: false,
-  act: false,        // "Agents act in tabs": agents may work in tabs, on allowed sites
-  sites: [],         // sites agents are always allowed on in this browser
+  askSites: true,    // "Ask before a new site": agents only work on sites allowed here or in the chat
+  sites: [],         // with askSites: the sites agents are always allowed on in this browser
   agentId: '',
   projectId: '',
 };
@@ -48,7 +48,8 @@ export function linked(config) {
 
 /** The powers this browser reports to the server. */
 export function powers(config) {
-  return [...(config.page ? ['page'] : []), ...(config.act ? ['act'] : [])];
+  // Agents can always work in tabs the person opened the side panel on (Pause stops it).
+  return [...(config.page ? ['page'] : []), 'act'];
 }
 
 /** Call fn(changes) whenever something saved changes (from any extension page). */

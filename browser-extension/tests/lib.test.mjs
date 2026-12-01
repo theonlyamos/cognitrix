@@ -10,7 +10,7 @@ import { escapeHtml, renderMarkdown, withoutThinking } from '../src/lib/markdown
 import { doneText, sendBody, targetOf, webLink, whatIsSent } from '../src/lib/send.js';
 import { browserName, hostOf, isPlain, normalizeServer, originPattern, readable } from '../src/lib/server.js';
 import { fitSize } from '../src/lib/shot.js';
-import { cleanSite, cleanSites, isAllowed, neverAllowed, siteOf } from '../src/lib/sites.js';
+import { cleanSite, cleanSites, isAllowed, neverAllowed, siteOf, siteOk } from '../src/lib/sites.js';
 import { hello, socketUrl, stateOf } from '../src/lib/socket.js';
 import { takeEvents } from '../src/lib/sse.js';
 import { forgetLink, linked, load, powers, takeIntent } from '../src/lib/store.js';
@@ -112,10 +112,11 @@ test('the connection says what this browser shares', () => {
   assert.equal(socketUrl('http://localhost:8000'), 'ws://localhost:8000/api/v1/computer/devices/connect');
   const config = { deviceToken: 'cgxd_x', page: true, paused: true, name: 'Chrome on Linux', server: 'https://c' };
   assert.deepEqual(hello({ ...config, sites: ['GitHub.com', 'nope nope'] }, '0.2.0'), { type: 'hello', token: 'cgxd_x', protocol: 2,
-    client: 'browser', powers: ['page'], paused: true, sites: ['github.com'], folders: [], version: '0.2.0', platform: 'Chrome on Linux' });
-  assert.deepEqual(stateOf({ page: true, act: true, sites: ['a.example'] }),
+    client: 'browser', powers: ['page', 'act'], paused: true, sites: ['github.com'], folders: [], version: '0.2.0', platform: 'Chrome on Linux' });
+  assert.deepEqual(stateOf({ page: true, sites: ['a.example'] }),
     { type: 'state', powers: ['page', 'act'], paused: false, sites: ['a.example'], folders: [] });
-  assert.deepEqual(powers({ page: false }), []);
+  // Agents can always work in tabs; "Ask about pages" only covers sending pages.
+  assert.deepEqual(powers({ page: false }), ['act']);
   assert.equal(linked(config), true);
   assert.equal(linked({ server: 'https://c', deviceToken: '' }), false);
 });
@@ -134,15 +135,15 @@ test('one-click linking explains what went wrong', () => {
   assert.match(codeProblem(null), /type a code/);
 });
 
-test('the manifest asks for no site access up front, and for acting only when it is turned on', () => {
+test('the manifest asks for no site access up front, and for the debugger agents act with', () => {
   const manifest = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.host_permissions, undefined);
-  for (const forbidden of ['debugger', 'tabGroups', 'tabs', 'history', 'cookies', 'bookmarks', 'downloads', 'webRequest', '<all_urls>']) {
+  for (const forbidden of ['tabs', 'history', 'cookies', 'bookmarks', 'downloads', 'webRequest', '<all_urls>']) {
     assert.ok(!manifest.permissions.includes(forbidden), forbidden);
   }
-  // Acting needs the debugger: asked for from the settings switch, never at install.
-  assert.deepEqual(manifest.optional_permissions, ['debugger', 'tabGroups']);
+  assert.ok(manifest.permissions.includes('debugger') && manifest.permissions.includes('tabGroups'));
+  assert.equal(manifest.optional_permissions, undefined);
   assert.equal(manifest.content_scripts, undefined);
 });
 
@@ -353,4 +354,14 @@ test('a reply is shown without the model\'s thinking, also while it is still bei
   assert.equal(withoutThinking('<think>still going'), '');
   assert.equal(withoutThinking('Hi <think>half'), 'Hi ');
   assert.equal(withoutThinking('No thinking here'), 'No thinking here');
+});
+
+test('an agent asks before a new site, unless the person turned that off', () => {
+  assert.equal(siteOk('shop.example', { askSites: false }), true);
+  assert.equal(siteOk('', { askSites: false }), false);
+  assert.equal(siteOk('shop.example', {}), false);
+  const asking = { askSites: true, sites: ['always.example'] };
+  assert.equal(siteOk('shop.example', asking), false);
+  assert.equal(siteOk('always.example', asking), true);
+  assert.equal(siteOk('shop.example', asking, ['shop.example']), true);
 });

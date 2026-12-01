@@ -42,6 +42,12 @@ export function isAllowed(site, always = [], chat = []) {
   return Boolean(site) && (always.includes(site) || chat.includes(site));
 }
 
+/** May an agent use `site`? Only the ones allowed always or in the chat, unless the person
+ *  turned "Ask before a new site" off: then any web page. */
+export function siteOk(site, config, chat = []) {
+  return Boolean(site) && (config?.askSites === false || isAllowed(site, config?.sites || [], chat));
+}
+
 /** A tidy list of sites: cleaned, no repeats, at most 200. */
 export function cleanSites(list) {
   const out = [];

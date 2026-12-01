@@ -9,7 +9,6 @@ import { linked, load, onChange, save } from './lib/store.js';
 const $ = (id) => document.getElementById(id);
 const ALL_SITES = { origins: ['https://*/*', 'http://*/*'] };
 // What acting in tabs needs from the browser. Asked for only when the person turns it on.
-const ACTING = { permissions: ['debugger', 'tabGroups'] };
 const version = chrome.runtime.getManifest().version;
 
 function note(id, text, tone = '') {
@@ -48,11 +47,8 @@ async function draw() {
   $('paused').checked = Boolean(config.paused);
   $('picture').checked = config.picture !== false;
   $('anysite').checked = await chrome.permissions.contains(ALL_SITES).catch(() => false);
-  // On only while the browser still gives what it needs (the person can take it back in the browser's own settings).
-  const canAct = Boolean(config.act) && await chrome.permissions.contains(ACTING).catch(() => false);
-  if (config.act && !canAct) await save({ act: false });
-  $('act').checked = canAct;
-  $('sites-box').classList.toggle('hidden', !canAct || !isLinked);
+  $('ask-sites').checked = config.askSites !== false;
+  $('sites-box').classList.toggle('hidden', config.askSites === false || !isLinked);
   const list = $('sites');
   list.replaceChildren();
   for (const site of cleanSites(config.sites)) {
@@ -175,17 +171,7 @@ $('open-app').onclick = async () => {
 $('page').onchange = () => save({ page: $('page').checked });
 $('paused').onchange = () => save({ paused: $('paused').checked });
 $('picture').onchange = () => save({ picture: $('picture').checked });
-$('act').onchange = async () => {
-  if ($('act').checked) {
-    // From the click, so the browser shows its own prompt.
-    const ok = await chrome.permissions.request(ACTING).catch(() => false);
-    await save({ act: Boolean(ok) });
-    $('act').checked = Boolean(ok);
-  } else {
-    await save({ act: false });
-    await chrome.permissions.remove(ACTING).catch(() => false);
-  }
-};
+$('ask-sites').onchange = () => save({ askSites: $('ask-sites').checked });
 $('site-add').onclick = async () => {
   const site = cleanSite($('site-new').value);
   const config = await load();

@@ -21,7 +21,6 @@ const state = {
   sessionId: '',
   busy: false,
   abort: null,
-  actHere: false,       // "Let the agent work in this tab" is on for the next message
   stopWanted: false,    // Stop was pressed before the turn's chat was known
   port: null,           // open while the panel is: the background worker keeps the browser connected
   sendPage: null,       // the page the Send dialog is about
@@ -67,7 +66,6 @@ async function lookAtTab(known) {
   }
   state.tab = { id: tab.id, url, title, canRead: Boolean(seen), active: tab.active, windowId: tab.windowId };
   // The switch shows whether this tab is one the agent was let into.
-  state.actHere = Boolean(state.config?.act) && Boolean(await chrome.runtime.sendMessage({ type: 'is-shared', tabId: tab.id }).catch(() => false));
   // A selection belongs to the page it was made on, and nowhere else.
   if (state.selection && (state.selection.tabId !== tab.id || state.selection.url !== url)) state.selection = null;
   drawChip();
@@ -111,30 +109,17 @@ function drawChip() {
     };
     if (!state.include) chip.classList.add('off');
   }
-  drawAct();
-  $('input').placeholder = state.actHere ? 'What should the agent do here?'
+  $('input').placeholder = !actProblem() ? 'Ask, or say what to do in this tab'
     : pageOn && tab?.canRead && state.include ? 'Ask about this page' : 'Ask anything';
   $('sendto').disabled = !pageOn || !tab || !(tab.canRead || tab.url);
 }
 
-/** Can an agent be let into the tab the panel sits beside? '' when it can, else why not. */
+/** Can an agent work in the tab the panel sits beside? '' when it can, else why not. */
 function actProblem() {
   const tab = state.tab;
-  if (!state.config?.act) return 'off';
+  if (state.config?.paused) return 'paused';
   if (!tab?.url) return 'no-tab';
   return neverAllowed(tab.url, state.config.server);
-}
-
-function drawAct() {
-  const row = $('act-row');
-  const problem = actProblem();
-  // Shown only when the person turned "Agents act in tabs" on, on a page an agent could work on.
-  row.classList.toggle('hidden', Boolean(problem));
-  if (problem) state.actHere = false;
-  $('act-here').checked = state.actHere;
-  $('act-sub').textContent = state.actHere
-    ? `The agent can click and type in this tab, on ${siteOf(state.tab?.url)} only, signed in as you. Steps that send, pay or delete ask you first.`
-    : 'Let the agent click and type in this tab for you.';
 }
 
 async function allowSite(url) {
@@ -376,7 +361,8 @@ async function submit(text) {
     reply = addMessage('agent', '');
     reply.classList.add('dots');
     state.abort = new AbortController();
-    const actTab = state.actHere && !actProblem() ? state.tab : null;
+    // The tab the panel sits beside is the agent's to work in, from this message on.
+    const actTab = !actProblem() ? state.tab : null;
     if (actTab) await chrome.runtime.sendMessage({ type: 'share-tab', tabId: actTab.id, on: true });
     await ask({ agent_id: agentId, message, page: page || undefined, session_id: state.sessionId || undefined,
       project_id: state.sessionId ? undefined : state.config.projectId || undefined,
@@ -451,7 +437,6 @@ function newChat() {
   state.sessionId = '';
   state.include = true;
   state.selection = null;
-  state.actHere = false;
   $('messages').replaceChildren();
   $('open').disabled = true;
   emptyState();
@@ -663,7 +648,6 @@ onChange(async (changes) => {
     }
     return;
   }
-  if ('act' in changes) drawChip();
   if ('page' in changes || 'paused' in changes || 'picture' in changes) {
     // A page already read for the Send dialog goes when sharing is switched off; its picture goes with the picture switch.
     if (state.sendPage) {
@@ -678,13 +662,6 @@ onChange(async (changes) => {
     drawChip();
   }
 });
-
-$('act-here').onchange = async () => {
-  state.actHere = $('act-here').checked;
-  // Taking it back also takes the tab away from the agent at once.
-  if (!state.actHere && state.tab) await chrome.runtime.sendMessage({ type: 'share-tab', tabId: state.tab.id, on: false });
-  drawChip();
-};
 
 function openPort() {
   const port = chrome.runtime.connect({ name: 'panel' });

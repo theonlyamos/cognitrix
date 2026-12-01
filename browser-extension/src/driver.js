@@ -10,7 +10,7 @@ import { clickNeedsOk, enterNeedsOk, typeNeedsOk } from './lib/commit.js';
 import { install } from './lib/inpage.js';
 import { isEnter, parseKeys } from './lib/keys.js';
 import { readPage } from './lib/page.js';
-import { cleanSite, cleanSites, isAllowed, neverAllowed, siteOf } from './lib/sites.js';
+import { cleanSite, cleanSites, neverAllowed, siteOf, siteOk } from './lib/sites.js';
 import { load, save } from './lib/store.js';
 
 const WORLD = 'cognitrix';
@@ -125,7 +125,7 @@ async function guard(tabId, tab, params) {
     // Only what the agent set off: when the person moves the tab on themselves it just goes,
     // and the agent's next call finds itself on a site it may not use.
     const agents = acting > 0 || Date.now() - actedAt < GUARD_MS;
-    if (agents && (neverAllowed(params.request.url, config.server) || !isAllowed(site, config.sites, tab.sites))) {
+    if (agents && (neverAllowed(params.request.url, config.server) || !siteOk(site, config, tab.sites))) {
       block = site || 'that page';
     }
   }
@@ -267,7 +267,7 @@ async function open(windowId, ctx) {
   const never = neverAllowed(info.url, config.server);
   if (never) throw new Refused('never_allowed', never);
   const site = siteOf(info.url);
-  if (!isAllowed(site, config.sites, ctx.sites || [])) throw new Refused(`site_not_allowed:${site}`);
+  if (!siteOk(site, config, ctx.sites || [])) throw new Refused(`site_not_allowed:${site}`);
   const tab = await attach(tabId, ctx);
   tab.blocked = '';
   await world(tabId);
@@ -297,7 +297,7 @@ async function openApp(args, ctx) {
   const never = neverAllowed(url, config.server);
   if (never) throw new Refused('never_allowed', `${never} In the person's browser, open_app only opens web addresses.`);
   const site = siteOf(url);
-  if (!isAllowed(site, config.sites, ctx.sites || [])) throw new Refused(`site_not_allowed:${site}`);
+  if (!siteOk(site, config, ctx.sites || [])) throw new Refused(`site_not_allowed:${site}`);
   const created = await chrome.tabs.create({ url, active: false });
   const { agentTabs } = await known();
   await chrome.storage.session.set({ agentTabs: [...agentTabs, created.id] });
@@ -521,7 +521,7 @@ export async function handleCall(message) {
   try {
     const config = await load();
     if (config.paused) throw new Refused('paused');
-    if (!config.act || !chrome.debugger) throw new Refused('no_act');
+    if (!chrome.debugger) throw new Refused('no_act');
     if (!tool) throw new Refused('failed', 'This browser does not know that tool.');
     if (stopped.has(String(ctx.session_id || ''))) throw new Refused('stopped');
     acting += 1;

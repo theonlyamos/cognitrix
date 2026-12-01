@@ -1,7 +1,7 @@
 // The extension's background worker. It opens the side panel from the toolbar
 // button, the right-click menu and the shortcut, and hands the panel what was
 // asked for. It also holds this browser's one connection to the server: while
-// a side panel is open, and all the time when "Agents act in tabs" is on, so
+// the browser is linked (agents can work in tabs whenever it is open), so
 // an agent's calls can reach the tab driver.
 
 import { handleCall, handleMessage, isShared, releaseAll, setStopHandler, shareTab } from './driver.js';
@@ -63,9 +63,9 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
 let connection = null;
 const panels = new Set();
 
-/** Agents can act here: the switch is on and the browser gave the debugger. */
-function canAct(config) {
-  return Boolean(config.act && chrome.debugger);
+/** Agents can act here: the browser gives the debugger. */
+function canAct() {
+  return Boolean(chrome.debugger);
 }
 
 async function sync() {
@@ -122,7 +122,7 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     await sync();
     return;
   }
-  if (!('page' in changes || 'paused' in changes || 'act' in changes || 'sites' in changes)) return;
+  if (!('page' in changes || 'paused' in changes || 'askSites' in changes || 'sites' in changes)) return;
   const config = await load();
   if (config.paused || !canAct(config)) await releaseAll();
   await sync();

@@ -171,7 +171,7 @@ async def _let_agent_act(device, session, address: str) -> None:
 
     if ACT not in powers_of(device):
         raise HTTPException(status_code=403, detail={
-            'code': 'no_act', 'message': '"Agents act in tabs" is switched off in the extension.'})
+            'code': 'no_act', 'message': 'This version of the extension cannot let agents work in tabs. Update it.'})
     host = act.clean_host(address)
     if not host:
         raise HTTPException(status_code=400, detail='Agents can only work on web pages (http or https).')

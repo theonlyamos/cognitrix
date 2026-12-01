@@ -33,7 +33,9 @@
     "contextMenus",
     "activeTab",
     "scripting",
-    "alarms"
+    "alarms",
+    "debugger",
+    "tabGroups"
   ],
   "optional_host_permissions": [
     "https://*/*",
@@ -46,9 +48,5 @@
       },
       "description": "Ask Cognitrix about this page"
     }
-  },
-  "optional_permissions": [
-    "debugger",
-    "tabGroups"
-  ]
+  }
 }
