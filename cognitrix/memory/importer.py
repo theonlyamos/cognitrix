@@ -142,7 +142,9 @@ async def _llm(user_id: str):
 
     agents = [a for a in await agent_access.visible_agents(user_id) if getattr(a, 'llm', None) is not None]
     agents = primary_first(agents, user_id)
-    return agents[0].llm if agents else None
+    from cognitrix.providers.side import side_llm
+
+    return side_llm(agents[0].llm) if agents else None
 
 
 def _chunks(text: str, size: int = CHUNK_CHARS) -> list[str]:

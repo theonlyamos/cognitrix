@@ -90,6 +90,9 @@ async def write_title(session: Any, agent: Any) -> str:
     llm = _load_llm(agent)
     if llm is None:
         return ''
+    from cognitrix.providers.side import side_llm
+
+    llm = side_llm(llm)
     prompt = [
         {'role': 'system', 'content': SYSTEM_PROMPT},
         {'role': 'user', 'content': f'The person wrote:\n{asked[:SNIPPET_CHARS]}\n\nThe reply began:\n{reply[:SNIPPET_CHARS]}'},

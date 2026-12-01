@@ -29,11 +29,7 @@ STARTER_TEAM_DESCRIPTION = (
 
 # Smaller models of the same provider for the specialists whose work is mostly
 # reading and writing text. A provider that isn't listed keeps the assistant's model.
-FAST_MODELS = {
-    'anthropic': 'claude-haiku-5-5',
-    'openai': 'gpt-5.4-mini',
-    'google': 'gemini-3.5-flash-lite',
-}
+from cognitrix.providers.side import SMALL_MODELS as FAST_MODELS  # noqa: E402 - the one list of small models
 
 # Shared by every specialist. `{name}` is filled in on every turn and
 # `{user_name}` once, when the agent is created.

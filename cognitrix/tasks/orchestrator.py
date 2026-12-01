@@ -169,18 +169,12 @@ def _prepare_proactive_run(task: Any, run_rec: Any, roster: Sequence[Agent]) -> 
         usage.set_sink(usage_sink(owner))
     kind = getattr(run_rec, 'trigger_kind', None)
     if kind in CHECKIN_FAST_KINDS:
-        from cognitrix.agents.starter_team import FAST_MODELS
+        from cognitrix.providers.side import side_llm
 
         for agent in roster:
             llm = getattr(agent, 'llm', None)
-            fast = FAST_MODELS.get(str(getattr(llm, 'provider', '') or '').lower())
-            if llm is not None and fast and getattr(llm, 'model', '') != fast:
-                try:
-                    copy = llm.model_copy(deep=True)
-                    copy.model = fast
-                    agent.llm = copy
-                except Exception:
-                    logger.debug('Could not switch check-in to the small model', exc_info=True)
+            if llm is not None:
+                agent.llm = side_llm(llm)
     if kind == 'brief':
         from cognitrix.tools.base import ToolManager
 

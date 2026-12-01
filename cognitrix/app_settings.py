@@ -91,6 +91,12 @@ def _registry() -> list[Setting]:
     add(Setting('COGNITRIX_BACKUP_MODEL', 'models', g, 'Backup model',
                 'Written as provider:model. Leave empty to use the first other provider with a key. '
                 'An agent can name its own on its page.', placeholder='anthropic:claude-sonnet-5-5'))
+    add(Setting('COGNITRIX_SIDE_MODELS', 'models', g, 'Use a small model for side work',
+                "Chat titles, memory tidy-ups, routine check-ins and reading pasted text run on the provider's "
+                'small model. The Usage page shows what this saved.', kind=ON_OFF, default='1'))
+    add(Setting('COGNITRIX_SIDE_MODEL', 'models', g, 'Small model',
+                "Written as provider:model. Leave empty to use each provider's own small model.",
+                placeholder='google:gemini-3.5-flash-lite'))
     add(Setting('HELICONE_API_KEY', 'models', g, 'Helicone key',
                 'Send model calls through Helicone for logging. Leave empty to call providers directly.',
                 kind='secret'))

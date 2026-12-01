@@ -394,6 +394,10 @@ _TRIGGER_MIGRATION_COLUMNS = (
     ('match', 'TEXT'), ('error', 'TEXT'), ('every_minutes', 'INTEGER'),
 )
 
+_USAGE_MIGRATION_COLUMNS = (
+    ('side_for', 'TEXT'),
+)
+
 _TEAM_MIGRATION_COLUMNS = (
     ('owner_id', 'TEXT'),
 )
@@ -761,6 +765,7 @@ async def _migrate_relational_task_schema(database) -> None:
         ('sessions', _SESSION_MIGRATION_COLUMNS),
         ('agents', _AGENT_MIGRATION_COLUMNS),
         ('teams', _TEAM_MIGRATION_COLUMNS),
+        ('usagedays', _USAGE_MIGRATION_COLUMNS),
         ('users', _USER_MIGRATION_COLUMNS),
         ('mcpservers', _MCP_SERVER_MIGRATION_COLUMNS),
         ('agentnotifications', _NOTIFICATION_MIGRATION_COLUMNS),
@@ -1099,6 +1104,7 @@ async def _ensure_schema():
         ('taskruns', _TASKRUN_MIGRATION_COLUMNS),
         ('taskrunheads', _TASKRUN_HEAD_MIGRATION_COLUMNS),
         ('teams', _TEAM_MIGRATION_COLUMNS),
+        ('usagedays', _USAGE_MIGRATION_COLUMNS),
         ('users', _USER_MIGRATION_COLUMNS),
         ('mcpservers', _MCP_SERVER_MIGRATION_COLUMNS),
         ('agentnotifications', _NOTIFICATION_MIGRATION_COLUMNS),

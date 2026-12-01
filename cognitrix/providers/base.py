@@ -690,6 +690,9 @@ class LLM(Model):
     """Provider to switch to when this one fails (providers/backup.py). Empty = the
     app's choice, 'none' = never switch."""
     backup_model: str = ''
+    side_for: str = ''
+    """Set on a copy made for side work (providers/side.py): the "provider/model"
+    it stands in for, so usage can say what the small model saved."""
 
     def __init__(self, provider: str | None = None, **data: Any):
         if provider is not None or any(k in data for k in ('base_url', 'api_key', 'model')):
@@ -989,7 +992,7 @@ class LLMManager:
             from cognitrix import usage as usage_log
             from cognitrix.config import settings
 
-            usage_log.note_model(llm.provider, llm.model)
+            usage_log.note_model(llm.provider, llm.model, getattr(llm, 'side_for', ''))
 
             # A person over their monthly spending cap gets a plain message
             # instead of a model call (cognitrix/usage/caps.py).

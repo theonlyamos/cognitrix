@@ -24,8 +24,10 @@ class UsageDay(Model):
     """The part of prompt_tokens read from the provider's cache."""
     cache_write_tokens: int = 0
     """The part of prompt_tokens written to the provider's cache."""
+    side_for: str = ''
+    """For side work run on a small model: the "provider/model" it replaced."""
 
-    @field_validator('agent_id', 'provider', 'model', mode='before')
+    @field_validator('agent_id', 'provider', 'model', 'side_for', mode='before')
     @classmethod
     def _text_default(cls, value):
         return '' if value is None else str(value)

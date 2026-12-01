@@ -438,18 +438,15 @@ def parse_reply(text: str) -> dict[str, Any]:
 
 async def dream_llm(user_id: str) -> Any | None:
     """The person's main assistant's model, on the provider's small model when there is one."""
-    from cognitrix.agents.starter_team import FAST_MODELS
     from cognitrix.assistant.setup import main_assistant
+    from cognitrix.providers.side import side_llm
 
     agent = await main_assistant(str(user_id))
     llm = getattr(agent, 'llm', None) if agent is not None else None
     if llm is None:
         return None
-    copy = llm.model_copy(deep=True)
-    fast = FAST_MODELS.get(str(getattr(llm, 'provider', '') or '').lower())
-    if fast:
-        copy.model = fast
-    return copy, str(agent.id)
+    small = side_llm(llm)
+    return (llm.model_copy(deep=True) if small is llm else small), str(agent.id)
 
 
 # ---------------------------------------------------------------- applying
