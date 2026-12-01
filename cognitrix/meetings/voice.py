@@ -32,7 +32,7 @@ import re
 import time
 import uuid
 from array import array
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -479,6 +479,9 @@ class Mouth:
         self.talker = talker
         self.streams = True  # the computer can play speech as it arrives (newer images)
         self.mic_now = ''  # what the call's page last showed
+        self.still_mine: Callable[[], bool] = lambda: True
+        """False once another worker has taken the call over: its voice and
+        microphone are then left alone."""
 
     async def _do(self, fn, *args) -> Any:
         from cognitrix.computer import HumanControl
@@ -555,8 +558,15 @@ class Mouth:
                 if i == 0 and not await ready:
                     out.muted = True
                     break
-                played = await self.desk.audio('POST', 'say', {
-                    'audio': base64.b64encode(audio).decode(), 'suffix': suffix, 'stop_on_talk': self.stop_on_talk})
+                clip_id = uuid.uuid4().hex[:12]
+                try:
+                    played = await self.desk.audio('POST', 'say', {
+                        'audio': base64.b64encode(audio).decode(), 'suffix': suffix,
+                        'stop_on_talk': self.stop_on_talk, 'id': clip_id})
+                except asyncio.CancelledError:
+                    with contextlib.suppress(Exception):  # stopping part way: this clip stops too
+                        await asyncio.wait_for(self.desk.audio('POST', 'hush', {'id': clip_id}), 10)
+                    raise
                 if not played.get('ok'):
                     out.error = str(played.get('message') or 'playing failed')
                     break
@@ -568,8 +578,9 @@ class Mouth:
             for task in (ready, coming):
                 if task is not None and not task.done():
                     task.cancel()
-            if said or ready.done():
-                await self._done_talking()
+            if (said or ready.done()) and self.still_mine():
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(self._done_talking(), 15)
         out.text = ' '.join(said)
         out.how = 'voice' if said else ''
         return out
@@ -593,14 +604,16 @@ class Mouth:
         made_all = False
         heard_s: float | None = None  # how much of it played before it was cut off
         started = False
+        dispatched = False  # some of it went to the computer (it may be playing before we hear back)
 
         async def push(end: bool = False) -> dict:
-            nonlocal sent
+            nonlocal sent, dispatched
             body: dict[str, Any] = {'id': play_id, 'rate': 24000, 'stop_on_talk': self.stop_on_talk, 'end': end}
             chunk = bytes(pending)
             pending.clear()
             if chunk:
                 body['audio'] = base64.b64encode(chunk).decode()
+                dispatched = True
             reply = await self.desk.audio('POST', 'stream', body)
             if reply.get('error') == 'not_found':
                 self.streams = False  # an older computer: everything is played in one go at the end
@@ -665,9 +678,10 @@ class Mouth:
                         if whole:
                             from cognitrix.providers.speech import pcm_to_wav
 
+                            dispatched = True
                             played = await self.desk.audio('POST', 'say', {
                                 'audio': base64.b64encode(pcm_to_wav(bytes(whole), 24000)).decode(), 'suffix': '.wav',
-                                'stop_on_talk': self.stop_on_talk})
+                                'stop_on_talk': self.stop_on_talk, 'id': play_id})
                             out.interrupted = bool(played.get('interrupted') or played.get('hushed'))
                             sent = len(whole) if played.get('ok') else 0
                             heard_s = float(played.get('seconds') or 0)
@@ -680,31 +694,34 @@ class Mouth:
                         elif whole:  # the computer turned out not to stream: play it in one go
                             from cognitrix.providers.speech import pcm_to_wav
 
+                            dispatched = True
                             played = await self.desk.audio('POST', 'say', {
                                 'audio': base64.b64encode(pcm_to_wav(bytes(whole), 24000)).decode(), 'suffix': '.wav',
-                                'stop_on_talk': self.stop_on_talk})
+                                'stop_on_talk': self.stop_on_talk, 'id': play_id})
                             out.interrupted = bool(played.get('interrupted') or played.get('hushed'))
                             sent = len(whole) if played.get('ok') else 0
                             heard_s = float(played.get('seconds') or 0)
                 elif started and self.streams and sent:
                     last = await self.desk.audio('POST', 'stream', {'id': play_id})
                     heard_s = float(last.get('played_s') or 0) if last.get('known', True) else 0.0
-                    await self.desk.audio('POST', 'hush')
+                    await self.desk.audio('POST', 'hush', {'id': play_id})
                     out.interrupted = True  # stopped part way: what it went on to say was never heard
             finally:
                 if ready is not None and not ready.done():
                     ready.cancel()
-                if started:
+                if started and self.still_mine():
                     await self._done_talking()
         except asyncio.CancelledError:
             # Cognitrix is stopping (or the call ended) part way: never leave the
-            # microphone on or the stream playing.
+            # microphone on or this answer playing. Only this answer: another
+            # worker that took the call over may be speaking already.
             if ready is not None and not ready.done():
                 ready.cancel()
-            with contextlib.suppress(Exception):
-                if started and self.streams and sent:
-                    await asyncio.wait_for(self.desk.audio('POST', 'hush'), 10)
-                if started:
+            if dispatched:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(self.desk.audio('POST', 'hush', {'id': play_id}), 10)
+            if started and self.still_mine():
+                with contextlib.suppress(Exception):  # tried even when the hush failed
                     await asyncio.wait_for(self._done_talking(), 15)
             raise
         spoken = ''.join(words).strip()

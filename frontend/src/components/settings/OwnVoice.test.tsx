@@ -72,7 +72,7 @@ describe('OwnVoiceSettings', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
     serve(() => options([]));
     fireEvent.click(screen.getByRole('button', { name: 'Delete for good' }));
-    await waitFor(() => expect(apiDelete).toHaveBeenCalledWith(`/audio/fish/voices/${MINE}`));
+    await waitFor(() => expect(apiDelete).toHaveBeenCalledWith(`/audio/fish/voices/${MINE}`, undefined));
   });
 
   it('asks for a Fish Audio key first', async () => {
@@ -130,5 +130,95 @@ describe('OwnVoiceSettings', () => {
     await waitFor(() => expect(screen.queryByText('ok.mp3')).not.toBeInTheDocument());
     fireEvent.click(screen.getByRole('checkbox'));
     expect(screen.getByRole('button', { name: 'Make voice' })).toBeDisabled();
+  });
+
+  it('only takes a voice on another Fish account off the list', async () => {
+    serve(() => options([MINE], { [MINE]: 'elsewhere' }));
+    render(<OwnVoiceSettings />);
+    expect(await screen.findByText(/Not on the Fish Audio account you use now/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Use this voice' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Remove from list' }));
+    await waitFor(() => expect(apiDelete).toHaveBeenCalledWith(`/audio/fish/voices/${MINE}`, { params: { local_only: true } }));
+  });
+
+  it('keeps the newest file when an older one finishes reading later', async () => {
+    const slow: Array<(n: number) => void> = [];
+    class FakeContext {
+      decodeAudioData() { return new Promise<{ duration: number }>((resolve) => slow.push((n) => resolve({ duration: n }))); }
+      close() { return Promise.resolve(); }
+    }
+    (window as unknown as { AudioContext: unknown }).AudioContext = FakeContext;
+    try {
+      render(<OwnVoiceSettings />);
+      await screen.findByText('Kofi');
+      const input = screen.getByLabelText('Recording of your voice');
+      const file = (name: string) => Object.assign(new File([new Uint8Array(100)], name, { type: 'audio/mpeg' }),
+        { arrayBuffer: () => Promise.resolve(new ArrayBuffer(8)) });
+      fireEvent.change(input, { target: { files: [file('a.mp3')] } });
+      fireEvent.change(input, { target: { files: [file('b.mp3')] } });
+      await waitFor(() => expect(slow).toHaveLength(2));
+      slow[1](30);  // B is read first
+      expect(await screen.findByText('Recorded 0:30')).toBeInTheDocument();
+      slow[0](20);  // then A, which was replaced
+      await new Promise((r) => setTimeout(r, 20));
+      expect(screen.getByText('Recorded 0:30')).toBeInTheDocument();
+      expect(screen.queryByText('Recorded 0:20')).not.toBeInTheDocument();
+    } finally {
+      delete (window as unknown as { AudioContext?: unknown }).AudioContext;
+    }
+  });
+
+  it('a voice picked by hand wins over one that finishes training later', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let state = 'training';
+      apiPost.mockResolvedValue({ data: { id: NEW, title: 'Ama', state: 'training' } });
+      render(<OwnVoiceSettings />);
+      await screen.findByText('Kofi');
+      fireEvent.change(screen.getByLabelText('Recording of your voice'), {
+        target: { files: [new File([new Uint8Array(200_000)], 'me.mp3', { type: 'audio/mpeg' })] },
+      });
+      await screen.findByText('me.mp3');
+      fireEvent.click(screen.getByRole('checkbox'));
+      serve(() => options([MINE, NEW], { [NEW]: state }), 'speech', () => state);
+      fireEvent.click(screen.getByRole('button', { name: 'Make voice' }));
+      await screen.findByText('Getting ready…');
+      fireEvent.click(screen.getByRole('button', { name: 'Use this voice' }));  // Kofi, by hand
+      await waitFor(() => expect(getSpeechPrefs()).toMatchObject({ voice: MINE }));
+      state = 'trained';
+      await vi.advanceTimersByTimeAsync(9000);
+      expect(getSpeechPrefs()).toMatchObject({ voice: MINE });
+      expect(apiPut).not.toHaveBeenCalledWith('/meetings/settings', { speech_provider: 'fish', speech_voice: NEW });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('checks on a voice still training when the page opens', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let state = 'training';
+      serve(() => options([MINE, NEW], { [NEW]: state }), 'speech', () => state);
+      render(<OwnVoiceSettings />);
+      await screen.findByText('Getting ready…');
+      state = 'trained';
+      await vi.advanceTimersByTimeAsync(4100);
+      await waitFor(() => expect(screen.queryByText('Getting ready…')).not.toBeInTheDocument());
+      expect(screen.getAllByRole('button', { name: 'Use this voice' })).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('offers to try meetings again when saving there failed', async () => {
+    apiPut.mockRejectedValueOnce(new Error('offline'));
+    render(<OwnVoiceSettings />);
+    await screen.findByText('Kofi');
+    fireEvent.click(screen.getByRole('button', { name: 'Use this voice' }));
+    const retry = await screen.findByRole('button', { name: 'Try meetings again' });
+    fireEvent.click(retry);
+    await waitFor(() => expect(apiPut).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Try meetings again' })).not.toBeInTheDocument());
   });
 });

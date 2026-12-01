@@ -24,8 +24,10 @@ class FishVoice(Model):
     person who made them: only they see, use and delete them."""
     user_id: str
     voice_id: str
-    key_id: str = ''
-    """Which Fish account it was made on (``providers.speech.key_id``)."""
+    account: str = ''
+    """The Fish account it was made on (the model's author), when Fish says."""
+    shared: bool = False
+    """Made with the key the whole server shares (an admin can then manage it)."""
     title: str = ''
     state: str = ''
     created_at: str = ''

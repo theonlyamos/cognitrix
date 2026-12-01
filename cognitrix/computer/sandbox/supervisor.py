@@ -29,7 +29,7 @@ container's token (``Authorization: Bearer <COGNITRIX_SANDBOX_TOKEN>``):
                                           acknowledged up to M, so an engine restart can read them again)
     POST   /desktops/<name>/audio/say     play audio into the desktop's microphone
     POST   /desktops/<name>/audio/stream  play speech into it as it arrives (id, audio, rate, end)
-    POST   /desktops/<name>/audio/hush    stop whatever the agent is saying
+    POST   /desktops/<name>/audio/hush    stop whatever the agent is saying (id: only that stream)
     GET    /apps                          apps and whether each is running (see apps.py)
     GET    /apps/<slug>                   one app's status
     POST   /apps/<slug>/deploy            unpack, install and start a version
@@ -666,7 +666,8 @@ def make_server(sup: Supervisor, port: int = SERVICE_PORT, host: str | None = No
                     stop_on_talk = float(body.get('stop_on_talk') or 0)
                 except (TypeError, ValueError):
                     stop_on_talk = 0.0
-                self._reply(200, audio.say(data, str(body.get('suffix') or '.wav'), stop_on_talk))
+                self._reply(200, audio.say(data, str(body.get('suffix') or '.wav'), stop_on_talk,
+                                           str(body.get('id') or '')))
             elif method == 'POST' and action == 'stream':
                 body = self._body()
                 try:
@@ -679,7 +680,11 @@ def make_server(sup: Supervisor, port: int = SERVICE_PORT, host: str | None = No
                 self._reply(200, audio.stream(str(body.get('id') or ''), data, rate=rate,
                                               end=bool(body.get('end')), stop_on_talk=stop_on_talk))
             elif method == 'POST' and action == 'hush':
-                self._reply(200, audio.hush())
+                try:
+                    play_id = str(self._body().get('id') or '')
+                except (ValueError, AttributeError):
+                    play_id = ''
+                self._reply(200, audio.hush(play_id))
             else:
                 self._reply(404, {'ok': False, 'error': 'not_found'})
 

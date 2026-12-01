@@ -155,6 +155,10 @@ class WavInfo:
         return self.data_size / (self.sample_rate * frame) if frame and self.sample_rate else 0.0
 
 
+WAVE_PCM = 0x0001
+WAVE_EXTENSIBLE = 0xFFFE
+
+
 def parse_wav(audio: bytes) -> WavInfo | None:
     """Read a PCM WAV header; None when ``audio`` isn't one."""
     if len(audio) < 12 or audio[:4] != b'RIFF' or audio[8:12] != b'WAVE':
@@ -166,7 +170,11 @@ def parse_wav(audio: bytes) -> WavInfo | None:
         size = struct.unpack('<I', audio[pos + 4:pos + 8])[0]
         body = pos + 8
         if chunk_id == b'fmt ' and size >= 16:
-            _, channels, rate, _, _, bits = struct.unpack('<HHIIHH', audio[body:body + 16])
+            tag, channels, rate, _, _, bits = struct.unpack('<HHIIHH', audio[body:body + 16])
+            if tag == WAVE_EXTENSIBLE and size >= 26:
+                tag = struct.unpack('<H', audio[body + 24:body + 26])[0]  # the sub-format's first two bytes
+            if tag != WAVE_PCM or bits % 8 or not bits:
+                return None  # compressed (ADPCM, MP3 in WAV...): its size says nothing about its length
             fmt = (rate, channels, bits)
         elif chunk_id == b'data' and fmt:
             data_size = min(size, len(audio) - body)

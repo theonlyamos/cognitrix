@@ -361,7 +361,7 @@ async def test_fish_audio_reads_answers_but_never_talks_live(monkeypatch, voice_
     monkeypatch.setattr(audio, '_speech_key', lambda row, p: 'fk' if p == 'fish' else '')
     settings = SimpleNamespace(speech_provider='fish', speech_voice='f' * 32, realtime_provider='fish',
                                realtime_voice='', realtime_model='')
-    await FishVoice(user_id='u1', voice_id='f' * 32, key_id='k', state='trained').save()
+    await FishVoice(user_id='u1', voice_id='f' * 32, state='trained').save()
     reader, talker = await voice.voices_for('u1', settings)
     assert (reader.provider, reader.voice) == ('fish', 'f' * 32) and not talker
     # Someone else's private voice is never used, even if their settings name it.
@@ -396,15 +396,15 @@ async def test_a_fish_audio_voice_is_made_from_a_recording_kept_private(monkeypa
         return httpx.Response(201, json={'_id': 'e' * 32, 'title': 'Ama', 'state': 'trained'})
 
     _fish_http(monkeypatch, speech, handler)
-    speech._fish_voices[f"{speech.key_id('key-123456789012')}:1"] = (time.monotonic(), [])
+    speech._fish_voices[('key-123456789012', True)] = (time.monotonic(), [])
     wav = speech.pcm_to_wav(b'\0\0' * 16000 * 12, 16000)
     made = await speech.fish_clone(wav, mime='audio/wav', title='  Ama ', api_key='key-123456789012')
-    assert made == {'id': 'e' * 32, 'title': 'Ama', 'state': 'trained'}
+    assert made == {'id': 'e' * 32, 'title': 'Ama', 'state': 'trained', 'author': ''}
     assert seen['url'].endswith('/model')
     for field in (b'name="visibility"\r\n\r\nprivate', b'name="train_mode"\r\n\r\nfast', b'name="type"\r\n\r\ntts',
                   b'name="voices"; filename="voice.wav"'):
         assert field in seen['body']
-    assert f"{speech.key_id('key-123456789012')}:1" not in speech._fish_voices  # the list is fetched again
+    assert ('key-123456789012', True) not in speech._fish_voices  # the list is fetched again
     with pytest.raises(speech.SpeechError, match='too short'):
         await speech.fish_clone(wav[:2000], mime='audio/wav', title='x', api_key='k')
     # The length comes from the recording itself, not from what the app says.
@@ -474,7 +474,7 @@ async def test_cloning_a_voice_needs_consent_and_deleting_needs_it_to_be_yours(m
     assert out['id'] == 'c' * 32 and made[0]['mime'] == 'audio/wav' and made[0]['api_key'] == 'fk'
     assert made[0]['seconds'] == 42.0
     # Someone else on the same key made 'd': it is theirs alone.
-    await FishVoice(user_id='u2', voice_id='d' * 32, key_id=audio.key_id('fk'), state='trained').save()
+    await FishVoice(user_id='u2', voice_id='d' * 32, shared=True, state='trained').save()
 
     options = await audio.speech_options(ctx=None)
     fish = next(p for p in options['providers'] if p['id'] == 'fish')
@@ -564,7 +564,8 @@ async def test_stopping_part_way_hushes_the_call_and_turns_the_microphone_off():
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert ('hush', {}) in desk.calls
+    play_id = desk.calls[0][1]['id']
+    assert ('hush', {'id': play_id}) in desk.calls  # only this answer: never another worker's
     assert desk.mic[-1] is False
 
 
@@ -580,3 +581,284 @@ async def test_a_speaker_pass_that_tells_nobody_apart_says_so(monkeypatch):
     wav = transcription._wav_bytes(b'\0\0' * 16000, transcription.WavInfo(16000, 1, 16, 44, 32000))
     with pytest.raises(transcription.TranscriptionError, match='tell the speakers apart'):
         await transcription.transcribe_speakers(wav, mime='audio/wav', provider='fish', model='', api_key='fk')
+
+
+class _Fish:
+    """Fish accounts by key: which voices each can reach, and deletes."""
+
+    def __init__(self, accounts):
+        self.accounts = accounts  # key -> {voice_id: {title, state, visibility}}
+        self.deleted = []
+
+    def owner(self, key):
+        return 'acct-' + key
+
+    async def model(self, voice_id, *, api_key, fresh=False):
+        found = self.accounts.get(api_key, {}).get(voice_id)
+        return None if found is None else {'id': voice_id, 'author': self.owner(api_key), **found}
+
+    async def forget(self, voice_id, *, api_key):
+        from cognitrix.providers.speech import SpeechError
+
+        if voice_id not in self.accounts.get(api_key, {}):
+            raise SpeechError("Fish Audio doesn't have that voice on this account.", 404)
+        self.deleted.append((api_key, voice_id))
+        del self.accounts[api_key][voice_id]
+
+    async def voices(self, api_key, *, account=True):
+        items = self.accounts.get(api_key, {}) if account else {}
+        return [{'id': v, 'title': m['title'], 'own': True, 'state': m['state']} for v, m in items.items()]
+
+
+def _fish_routes(monkeypatch, fish, keys, server='server-key'):
+    from cognitrix.api.routes import audio
+
+    who = {'key': 'u1'}
+
+    async def load(user):
+        return SimpleNamespace(user=user)
+
+    monkeypatch.setattr(audio, '_load', load)
+    monkeypatch.setattr(audio, '_keys', lambda row: {'fish': keys[row.user]} if keys.get(row.user) else {})
+    monkeypatch.setattr(audio, 'server_key', lambda p: server if p == 'fish' else '')
+    monkeypatch.setattr(audio, 'fish_model', fish.model)
+    monkeypatch.setattr(audio, 'fish_forget', fish.forget)
+    monkeypatch.setattr(audio, 'fish_voices', fish.voices)
+    monkeypatch.setattr(audio, '_user_key', lambda ctx: who['key'])
+    return audio, who
+
+
+async def test_a_voice_on_another_fish_account_is_never_reported_deleted(monkeypatch, voice_db):
+    from fastapi import HTTPException
+
+    from cognitrix.models.voice_settings import FishVoice
+
+    v = 'a' * 32
+    fish = _Fish({'key-one': {v: {'title': 'Mine', 'state': 'trained', 'visibility': 'private'}}, 'key-two': {}})
+    keys = {'u1': 'key-two'}  # made with key-one, switched to key-two since
+    audio, _who = _fish_routes(monkeypatch, fish, keys)
+    await FishVoice(user_id='u1', voice_id=v, account='acct-key-one', state='trained').save()
+
+    listed = await audio.fish_voice_list('u1', await audio._load('u1'))
+    assert listed == [{'id': v, 'title': v, 'own': True, 'state': 'elsewhere'}]
+    with pytest.raises(HTTPException) as elsewhere:
+        await audio.delete_voice(v, ctx=None)
+    assert elsewhere.value.status_code == 409 and not fish.deleted
+    assert await FishVoice.find({'voice_id': v})  # still theirs
+    assert (await audio.voice_status(v, ctx=None))['state'] == 'elsewhere'
+
+    keys['u1'] = 'key-one'  # back on the account it was made on: shown and deletable again
+    assert (await audio.fish_voice_list('u1', await audio._load('u1')))[0]['state'] == 'trained'
+    assert await audio.delete_voice(v, ctx=None) == {'status': 'deleted'}
+    assert fish.deleted == [('key-one', v)] and not await FishVoice.find({'voice_id': v})
+
+
+async def test_a_voice_elsewhere_can_be_taken_off_the_list(monkeypatch, voice_db):
+    from cognitrix.models.voice_settings import FishVoice
+
+    v = 'a' * 32
+    fish = _Fish({'key-two': {}})
+    audio, _who = _fish_routes(monkeypatch, fish, {'u1': 'key-two'})
+    await FishVoice(user_id='u1', voice_id=v, state='trained').save()
+    assert await audio.delete_voice(v, local_only=True, ctx=None) == {'status': 'forgotten'}
+    assert not fish.deleted and not await FishVoice.find({'voice_id': v})
+
+
+async def test_other_peoples_voices_stay_hidden_whatever_key_is_saved(monkeypatch, voice_db):
+    from cognitrix.models.voice_settings import FishVoice
+
+    theirs, mine = 'b' * 32, 'c' * 32
+    fish = _Fish({'server-key': {theirs: {'title': 'Ama', 'state': 'trained', 'visibility': 'private'},
+                                 mine: {'title': 'Mine', 'state': 'trained', 'visibility': 'private'}}})
+    # u1 saved the server's own key as theirs: it is still treated as shared.
+    audio, _who = _fish_routes(monkeypatch, fish, {'u1': 'server-key'})
+    await FishVoice(user_id='u2', voice_id=theirs, shared=True, state='trained').save()
+    listed = await audio.fish_voice_list('u1', await audio._load('u1'))
+    assert theirs not in {v['id'] for v in listed} and mine not in {v['id'] for v in listed}
+    assert audio._fish_key(await audio._load('u1')) == ('server-key', True)
+
+    # A personal key that happens to reach someone else's voice still never lists it as theirs.
+    fish.accounts['personal'] = fish.accounts.pop('server-key')
+    audio, _who = _fish_routes(monkeypatch, fish, {'u1': 'personal'})
+    ids = {v['id'] for v in await audio.fish_voice_list('u1', await audio._load('u1'))}
+    assert theirs not in ids and mine in ids
+    assert not await audio.fish_voice_allowed('u1', await audio._load('u1'), theirs)
+
+
+async def test_admins_give_or_delete_voices_nobody_here_owns(monkeypatch, voice_db):
+    from fastapi import HTTPException
+
+    from cognitrix.agents import access
+    from cognitrix.models import User
+    from cognitrix.models.voice_settings import FishVoice
+
+    old, kept = 'd' * 32, 'e' * 32
+    fish = _Fish({'server-key': {old: {'title': 'Old clone', 'state': 'trained', 'visibility': 'private'},
+                                 kept: {'title': 'Ama', 'state': 'trained', 'visibility': 'private'}}})
+    audio, _who = _fish_routes(monkeypatch, fish, {})
+    admin = {'yes': False}
+
+    async def is_admin(_user):
+        return admin['yes']
+
+    person = SimpleNamespace(id='p1', email='kofi@example.com', name='Kofi')
+
+    async def get(user_id):
+        return person if user_id == 'p1' else None
+
+    async def everyone():
+        return [person]
+
+    monkeypatch.setattr(access, 'is_admin', is_admin)
+    monkeypatch.setattr(access, 'owner_key', lambda user: 'u-' + str(getattr(user, 'id', '')))
+    monkeypatch.setattr(User, 'get', get)
+    monkeypatch.setattr(User, 'all', everyone)
+    ctx = SimpleNamespace(user=SimpleNamespace(id='admin'))
+    await FishVoice(user_id='u-p2', voice_id=kept, shared=True, state='trained').save()
+
+    with pytest.raises(HTTPException) as no:
+        await audio.server_voices(ctx=ctx)
+    assert no.value.status_code == 403
+    admin['yes'] = True
+    listed = {v['id']: v['owner'] for v in (await audio.server_voices(ctx=ctx))['voices']}
+    assert listed == {old: '', kept: 'u-p2'}
+
+    await audio.give_server_voice(old, audio.VoiceOwner(user_id='p1'), ctx=ctx)
+    row = (await FishVoice.find({'voice_id': old}))[0]
+    assert row.user_id == 'u-p1' and row.shared and row.account == 'acct-server-key'
+    assert (await audio.fish_voice_list('u-p1', await audio._load('u-p1')))[0]['id'] == old  # theirs again
+
+    await audio.delete_server_voice(kept, ctx=ctx)
+    assert fish.deleted == [('server-key', kept)] and not await FishVoice.find({'voice_id': kept})
+
+
+async def test_a_voice_whose_save_fails_is_deleted_at_fish(monkeypatch, voice_db):
+    from fastapi import HTTPException
+
+    from cognitrix.models.voice_settings import FishVoice
+
+    fish = _Fish({'server-key': {}})
+    audio, _who = _fish_routes(monkeypatch, fish, {})
+
+    async def clone(body, **kwargs):
+        fish.accounts['server-key']['f' * 32] = {'title': 'x', 'state': 'trained', 'visibility': 'private'}
+        return {'id': 'f' * 32, 'title': 'x', 'state': 'trained', 'author': 'acct-server-key'}
+
+    async def broken(self):
+        raise RuntimeError('database is locked')
+
+    monkeypatch.setattr(audio, 'fish_clone', clone)
+    monkeypatch.setattr(FishVoice, 'save', broken)
+
+    class Body:
+        headers = {'content-type': 'audio/wav', 'content-length': '10'}
+
+        async def stream(self):
+            yield b'RIFF....'
+
+    with pytest.raises(HTTPException) as failed:
+        await audio.clone_voice(Body(), title='x', consent=True, ctx=None)
+    assert failed.value.status_code == 500 and fish.deleted == [('server-key', 'f' * 32)]
+
+
+async def test_removing_someone_deletes_their_voices_on_the_server_key(monkeypatch, voice_db):
+    from cognitrix import people_removal
+    from cognitrix.models.voice_settings import FishVoice
+    from cognitrix.providers import speech, transcription
+
+    fish = _Fish({'server-key': {'a' * 32: {'title': 'x', 'state': 'trained', 'visibility': 'private'}}})
+    monkeypatch.setattr(speech, 'fish_forget', fish.forget)
+    monkeypatch.setattr(transcription, 'server_key', lambda p: 'server-key' if p == 'fish' else '')
+    await FishVoice(user_id='gone', voice_id='a' * 32, shared=True).save()
+    await FishVoice(user_id='gone', voice_id='b' * 32, shared=False).save()  # on their own account
+    assert await people_removal._delete_shared_voices('gone') == 1
+    assert fish.deleted == [('server-key', 'a' * 32)]
+
+
+def test_compressed_wavs_are_measured_by_their_media_not_their_size(monkeypatch):
+    import struct
+
+    from cognitrix.providers import speech
+    from cognitrix.providers.transcription import parse_wav
+
+    adpcm = b'RIFF' + struct.pack('<I', 0) + b'WAVE' + b'fmt ' + struct.pack('<IHHIIHH', 20, 0x11, 1, 16000, 8000, 256, 4)
+    adpcm += b'\0' * 4 + b'data' + struct.pack('<I', 120000) + b'\0' * 120000
+    assert parse_wav(adpcm) is None
+    probed = []
+
+    def run(cmd, **kwargs):
+        probed.append(cmd[0])
+        return SimpleNamespace(returncode=0, stdout=b'15.0\n')
+
+    monkeypatch.setattr(speech.shutil, 'which', lambda name: '/usr/bin/ffprobe')
+    monkeypatch.setattr(speech.subprocess, 'run', run)
+    assert speech.audio_seconds(adpcm, 'wav') == 15.0 and probed == ['/usr/bin/ffprobe']
+    assert speech.audio_seconds(speech.pcm_to_wav(b'\0\0' * 16000 * 12, 16000), 'wav') == 12.0
+
+
+async def test_stopping_right_after_sending_hushes_even_before_the_computer_answers():
+    import asyncio
+
+    class SlowDesk(_Desk):
+        async def audio(self, method, route, body=None):
+            if route == 'stream':
+                self.calls.append((route, dict(body or {})))
+                self.streaming.set()
+                await asyncio.Event().wait()  # the computer took it, its answer never comes
+            return await super().audio(method, route, body)
+
+    async def source():
+        yield 'audio', b'\0' * 4800
+        await asyncio.sleep(0.05)
+        yield 'audio', b'\0' * 4800
+
+    desk = SlowDesk()
+    task = asyncio.create_task(_mouth(desk).answer_live(instructions='', text='', source=source()))
+    await asyncio.wait_for(desk.streaming.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert any(route == 'hush' for route, _ in desk.calls) and desk.mic[-1] is False
+
+
+async def test_a_failed_hush_still_turns_the_microphone_off_and_a_lost_call_keeps_it():
+    import asyncio
+
+    class BadHush(_Desk):
+        async def audio(self, method, route, body=None):
+            if route == 'hush':
+                raise OSError('the computer went away')
+            return await super().audio(method, route, body)
+
+    async def source():
+        yield 'audio', b'\0' * 4800
+        await asyncio.sleep(0.05)
+        yield 'audio', b'\0' * 4800
+        await asyncio.Event().wait()
+        yield 'audio', b''
+
+    for lost in (False, True):
+        desk = BadHush()
+        mouth = _mouth(desk)
+        mouth.still_mine = lambda lost=lost: not lost
+        task = asyncio.create_task(mouth.answer_live(instructions='', text='', source=source()))
+        await asyncio.wait_for(desk.streaming.wait(), 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        if lost:  # another worker has the call now: its microphone is left alone
+            assert desk.mic == [True]
+        else:
+            assert desk.mic[-1] is False
+
+
+def test_a_hush_with_an_id_only_stops_that_stream():
+    from cognitrix.computer.sandbox.audio import DesktopAudio
+
+    box = DesktopAudio.__new__(DesktopAudio)
+    box._playing, box._playing_id, box._hushed = None, '', False
+    stopped = []
+    box.player = SimpleNamespace(id='new', stop=lambda: stopped.append('new'))
+    assert box.hush('old')['ok'] and not stopped
+    box.hush('new')
+    assert stopped == ['new']

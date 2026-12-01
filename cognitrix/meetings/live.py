@@ -2200,6 +2200,7 @@ async def _give_voice(call: _Call, settings: Any, join: bool = True) -> None:
         logger.info('Meeting %s: no voice settings', call.id, exc_info=True)
         return
     call.mouth = voice.Mouth(call.desk, settings, reader, talker)
+    call.mouth.still_mine = lambda item=call.item: not item.lost  # taken over: leave the new worker's voice be
     if call.row.test:
         call.mouth.stop_on_talk = 0.0  # the practice call plays the agent's own voice back to it
     call.engine = call.row.voice_engine or str(getattr(settings, 'voice_engine', '') or 'speech')

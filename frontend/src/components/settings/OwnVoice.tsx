@@ -16,6 +16,7 @@ const MAX_RECORD_SECONDS = 120;
 const MAX_UPLOAD_SECONDS = 300;
 const READY_POLL_MS = 4000;
 const READY_WAIT_MS = 5 * 60_000;
+const UNFINISHED = new Set(['created', 'training', '']);
 const SCRIPT = 'Hi, this is my voice. I am recording it so my agents can read their answers aloud the way I sound. '
   + 'I like clear plans, short meetings and good coffee. Today I will go over the launch, the budget and who owns '
   + 'each next step, then I will send a short summary to everyone after the call.';
@@ -55,9 +56,15 @@ export function OwnVoiceSettings() {
   const [error, setError] = useState('');
   const [note, setNote] = useState('');
   const [confirming, setConfirming] = useState('');
-  /** A voice just made here, still training at Fish: picked once it is ready. */
+  /** A voice just made here, still training at Fish: picked once it is ready
+   *  (unless another voice is picked first). */
   const [waiting, setWaiting] = useState<{ id: string; since: number } | null>(null);
+  /** The voice whose meeting change failed: its button offers to try again. */
+  const [meetingFailed, setMeetingFailed] = useState('');
   const fileRef = useRef<HTMLInputElement>(null);
+  /** Bumped by every new recording or file: a slower, older one never wins. */
+  const picks = useRef(0);
+  const mounted = useRef(Date.now());
   const recorder = useVoiceRecorder({ maxSeconds: MAX_RECORD_SECONDS, onLimit: () => void stopRecording() });
 
   const load = () => getSpeechOptions()
@@ -69,6 +76,7 @@ export function OwnVoiceSettings() {
   }, []);
 
   const startRecording = async () => {
+    picks.current += 1;
     setError('');
     setClip(null);
     try {
@@ -84,11 +92,13 @@ export function OwnVoiceSettings() {
       return;
     }
     const seconds = recorder.elapsed;
+    const pick = picks.current;
     const audio = await recorder.stop();
-    if (audio) setClip({ audio, name: 'Recording', seconds });
+    if (audio && pick === picks.current) setClip({ audio, name: 'Recording', seconds });
   }
 
   const pickFile = async (file: File | undefined) => {
+    const pick = ++picks.current;
     setError('');
     setClip(null);  // a rejected file never leaves the last one ready to send
     if (!file) return;
@@ -97,6 +107,7 @@ export function OwnVoiceSettings() {
       return;
     }
     const seconds = await fileSeconds(file);
+    if (pick !== picks.current) return;  // another file or a recording came after this one
     if (seconds !== undefined && seconds > MAX_UPLOAD_SECONDS) {
       setError(tr('ui.settings.ownVoice.thatRecordingIsLongerThan', { minutes: MAX_UPLOAD_SECONDS / 60 }));
       return;
@@ -110,37 +121,59 @@ export function OwnVoiceSettings() {
     try {
       const meetings = (await api.get<{ voice_engine?: string }>('/meetings/settings')).data;
       await api.put('/meetings/settings', { speech_provider: 'fish', speech_voice: voice });
+      setMeetingFailed('');
       setNote(meetings?.voice_engine === 'realtime'
         ? tr('ui.settings.ownVoice.meetingsTalkLiveSoSwitch')
         : tr('ui.settings.ownVoice.repliesAndMeetingAnswersWill'));
     } catch {
+      setMeetingFailed(voice);
       setNote(tr('ui.settings.ownVoice.repliesOnThisDeviceWill'));
     }
   };
 
-  // A new voice can take a moment at Fish: the one in use stays until it is ready.
+  /** The person picked a voice: it wins over one still training. */
+  const choose = (voice: string) => {
+    setWaiting(null);
+    void pickVoice(voice);
+  };
+
+  // A voice can take a moment at Fish: the one in use stays until it is ready.
+  // Voices still training when the page opened are checked too.
+  const unfinished = (fish?.own_voices ?? []).filter((v) => UNFINISHED.has(fish?.voice_states?.[v] ?? 'trained'));
+  const watchKey = [waiting?.id ?? '', ...unfinished].join(',');
   useEffect(() => {
-    if (!waiting) return;
+    const ids = watchKey.split(',').filter(Boolean);
+    if (!ids.length) return;
     let gone = false;
     const timer = window.setInterval(async () => {
-      if (Date.now() - waiting.since > READY_WAIT_MS) {
+      if (waiting && Date.now() - waiting.since > READY_WAIT_MS) {
         setWaiting(null);
         setNote(tr('ui.settings.ownVoice.stillGettingReadyCheckBack'));
         return;
       }
-      try {
-        const state = (await api.get<Made>(`/audio/fish/voices/${waiting.id}`)).data.state;
-        if (gone || state === 'training' || state === 'created' || !state) return;
-        setWaiting(null);
-        await load();
-        if (state === 'trained') await pickVoice(waiting.id);
-        else setError(tr('ui.settings.ownVoice.fishAudioCouldNotMake'));
-      } catch {
-        /* try again on the next tick */
+      if (!waiting && Date.now() - mounted.current > READY_WAIT_MS) {
+        window.clearInterval(timer);
+        return;
       }
+      let changed = false;
+      for (const id of new Set(ids)) {
+        try {
+          const state = (await api.get<Made>(`/audio/fish/voices/${id}`)).data.state;
+          if (gone || UNFINISHED.has(state ?? '')) continue;
+          changed = true;
+          if (waiting?.id === id) {
+            setWaiting(null);
+            if (state === 'trained') await pickVoice(id);
+            else setError(tr('ui.settings.ownVoice.fishAudioCouldNotMake'));
+          }
+        } catch {
+          /* try again on the next tick */
+        }
+      }
+      if (changed && !gone) await load();
     }, READY_POLL_MS);
     return () => { gone = true; window.clearInterval(timer); };
-  }, [waiting]);
+  }, [watchKey, waiting]);
 
   const make = async () => {
     if (!clip || !consent) return;
@@ -168,11 +201,12 @@ export function OwnVoiceSettings() {
     }
   };
 
-  const remove = async (voice: string) => {
+  const remove = async (voice: string, localOnly = false) => {
     setBusy(voice);
     setError('');
     try {
-      await api.delete(`/audio/fish/voices/${voice}`);  // also stops meetings asking for it
+      // Also stops meetings asking for it. ``local_only``: a voice on another Fish account leaves the list only.
+      await api.delete(`/audio/fish/voices/${voice}`, localOnly ? { params: { local_only: true } } : undefined);
       if (prefs.provider === 'fish' && prefs.voice === voice) setSpeechPrefs({ voice: '' });
       if (waiting?.id === voice) setWaiting(null);
       setConfirming('');
@@ -205,16 +239,24 @@ export function OwnVoiceSettings() {
           const inUse = prefs.provider === 'fish' && prefs.voice === voice;
           const state = fish.voice_states?.[voice] ?? 'trained';
           const ready = state === 'trained';
-          const detail = state === 'failed' ? tr('ui.settings.ownVoice.fishAudioCouldNotMake')
-            : !ready ? tr('ui.settings.ownVoice.gettingReady')
-              : inUse ? tr('ui.settings.ownVoice.readingRepliesOnThisDevice') : tr('ui.settings.ownVoice.yourFishAudioVoice');
+          const elsewhere = state === 'elsewhere';
+          const detail = elsewhere ? tr('ui.settings.ownVoice.notOnTheFishAccount')
+            : state === 'failed' ? tr('ui.settings.ownVoice.fishAudioCouldNotMake')
+              : !ready ? tr('ui.settings.ownVoice.gettingReady')
+                : inUse && meetingFailed === voice ? tr('ui.settings.ownVoice.repliesOnThisDeviceWill')
+                  : inUse ? tr('ui.settings.ownVoice.readingRepliesOnThisDevice') : tr('ui.settings.ownVoice.yourFishAudioVoice');
           return (
             <SettingRow key={voice} label={voiceLabel(fish, voice)} detail={detail}>
-              {ready && !inUse && <button type="button" className={buttonClass} onClick={() => void pickVoice(voice)}>{tr('ui.settings.ownVoice.useThisVoice')}</button>}
+              {ready && (!inUse || meetingFailed === voice) && (
+                <button type="button" className={buttonClass} onClick={() => choose(voice)}>
+                  {inUse ? tr('ui.settings.ownVoice.tryMeetingsAgain') : tr('ui.settings.ownVoice.useThisVoice')}
+                </button>
+              )}
               {confirming === voice ? (
                 <>
-                  <button type="button" className={buttonClass} disabled={busy === voice} onClick={() => void remove(voice)}>
-                    {busy === voice ? tr('ui.settings.ownVoice.deleting') : tr('ui.settings.ownVoice.deleteForGood')}
+                  <button type="button" className={buttonClass} disabled={busy === voice} onClick={() => void remove(voice, elsewhere)}>
+                    {busy === voice ? tr('ui.settings.ownVoice.deleting')
+                      : elsewhere ? tr('ui.settings.ownVoice.removeFromList') : tr('ui.settings.ownVoice.deleteForGood')}
                   </button>
                   <button type="button" className={quietButtonClass} onClick={() => setConfirming('')}>{tr('ui.settings.ownVoice.keep')}</button>
                 </>
