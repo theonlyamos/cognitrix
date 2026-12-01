@@ -1997,8 +1997,8 @@ class Session(Model):
                 import dataclasses as _dc
                 bound = _dc.replace(bound, sandbox=True)
             # A chat that works in the person's browser: the CLI's window tools go there too.
-            from cognitrix.browser.act import turn_browser_id
-            _browser_id = turn_browser_id(self.id)
+            from cognitrix.browser.act import turn_browser_id, work_id
+            _browser_id = turn_browser_id(work_id(self))
             if _browser_id and not getattr(bound, 'browser', None):
                 import dataclasses as _dc
                 bound = _dc.replace(bound, browser=_browser_id)

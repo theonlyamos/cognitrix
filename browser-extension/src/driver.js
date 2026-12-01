@@ -823,11 +823,22 @@ async function runPageScript(args, ctx) {
   const seconds = Math.max(1, Math.min(60, Number(args.timeout_s) || 10));
   const contextId = await world(tabId);
   acted();
+  const began = Date.now();
   const run = send(tabId, 'Runtime.evaluate', {
     expression: `(async () => {\n${code}\n})()`, contextId, returnByValue: true, awaitPromise: true, userGesture: false,
+    timeout: seconds * 1000,   // the browser itself ends code that is still running (a loop that never ends)
   });
-  const out = await Promise.race([run, pause(seconds * 1000).then(() => 'late')]).catch(() => null);
-  if (out === 'late') throw new Refused('failed', `The code did not finish within ${seconds} seconds.`);
+  const out = await Promise.race([run, pause(seconds * 1000 + 500).then(() => 'late')])
+    // The browser answers its own time limit with a plain error, so go by the clock.
+    .catch(() => (Date.now() - began >= seconds * 1000 - 50 ? 'ended' : null));
+  if (out === 'ended') throw new Refused('failed', `The code was still running after ${seconds} seconds and was ended.`);
+  if (out === 'late') {
+    // Code that is waiting on something (a fetch, a timer) cannot be taken back: cut what is
+    // running now and say plainly that a later part of it may still happen.
+    await send(tabId, 'Runtime.terminateExecution').catch(() => {});
+    throw new Refused('failed', `The code did not finish within ${seconds} seconds and was cut off. If it was waiting on `
+      + 'something, a later part of it may still run in the page: look at the tab to see what it did before you do any of it again.');
+  }
   if (!out) throw new Refused('failed', 'The page went away while the code ran. Look at the tab again.');
   if (out.exceptionDetails) {
     const why = String(out.exceptionDetails.exception?.description || out.exceptionDetails.text || 'it threw an error').slice(0, 400);
