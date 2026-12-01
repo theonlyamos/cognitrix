@@ -35,4 +35,14 @@ describe('ComputerChip', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: /Pair a computer/ }));
     expect(onPair).toHaveBeenCalled();
   });
+
+  it('lists linked browsers that let agents act, under Your browsers', () => {
+    const onChange = vi.fn();
+    const chrome = pc({ id: 'b1', name: 'Chrome on Windows', platform: 'Chrome on Windows', folders: [], powers: ['page', 'act'], client: 'browser' });
+    render(<ComputerChip devices={[pc()]} browsers={[chrome]} value={null} onChange={onChange} usualIsSandbox onPair={() => {}} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Computer: Sandbox' }));
+    expect(screen.getByText('Your browsers')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('menuitemradio', { name: /Chrome on Windows.*Your own tabs/ }));
+    expect(onChange).toHaveBeenCalledWith('b1');
+  });
 });

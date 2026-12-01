@@ -174,6 +174,14 @@ def _sandboxed_computer() -> bool:
     return sandbox_mode() is not None
 
 
+def _in_browser_turn() -> bool:
+    try:
+        from cognitrix.browser.act import in_browser_turn
+        return in_browser_turn()
+    except Exception:
+        return False
+
+
 def _on_persons_computer(params: dict) -> bool:
     """A window tool call that asks for the person's own computer by name."""
     from cognitrix.computer import PERSON, which_computer
@@ -451,6 +459,17 @@ class DestructiveOpDetector:
                 RiskLevel.MEDIUM, ['person_takeover'],
                 f"Needs you to take over its computer: {reason}. Press Take over, do it on the screen, then "
                 'press Hand back; the agent waits until you do')
+        if name in _SANDBOX_WINDOW_TOOLS and _in_browser_turn():
+            # The person's own browser tab, on a site they allowed. A step that
+            # sends, pays, deletes or submits came back for their OK first
+            # (cognitrix/browser/act.py): this is that step, asked again.
+            from cognitrix.browser import act
+            step = act.waiting_step(tool_name, params)
+            if step:
+                return RiskAssessment(RiskLevel.MEDIUM, [act.COMMIT_CATEGORY],
+                                      f"In your browser, signed in as you: {step}")
+            return RiskAssessment(RiskLevel.LOW, [act.TAB_CATEGORY],
+                                  f"'{tool_name}' works in a browser tab on a site the person allowed")
         if name in _SANDBOX_WINDOW_TOOLS and _sandboxed_computer() and not _on_persons_computer(params):
             # The agents' own computer in a container, not the person's screen.
             return RiskAssessment(RiskLevel.LOW, ['sandbox_computer'],

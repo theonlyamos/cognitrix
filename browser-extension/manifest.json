@@ -1,17 +1,54 @@
 {
   "manifest_version": 3,
   "name": "Cognitrix",
-  "description": "Ask your Cognitrix agents about the page you are on, and send pages to an agent, chat, project, task or knowledge.",
-  "version": "0.1.0",
+  "description": "Ask your Cognitrix agents about the page you are on, send pages to them, and let them work in tabs on sites you allow.",
+  "version": "0.2.0",
   "minimum_chrome_version": "116",
-  "icons": { "16": "icons/icon-16.png", "48": "icons/icon-48.png", "128": "icons/icon-128.png" },
-  "action": { "default_title": "Ask Cognitrix about this page", "default_icon": { "16": "icons/icon-16.png", "48": "icons/icon-48.png" } },
-  "background": { "service_worker": "src/background.js", "type": "module" },
-  "side_panel": { "default_path": "sidepanel.html" },
-  "options_ui": { "page": "options.html", "open_in_tab": true },
-  "permissions": ["storage", "sidePanel", "contextMenus", "activeTab", "scripting"],
-  "optional_host_permissions": ["https://*/*", "http://*/*"],
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "Ask Cognitrix about this page",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png"
+    }
+  },
+  "background": {
+    "service_worker": "src/background.js",
+    "type": "module"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "permissions": [
+    "storage",
+    "sidePanel",
+    "contextMenus",
+    "activeTab",
+    "scripting",
+    "alarms"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
   "commands": {
-    "open-panel": { "suggested_key": { "default": "Alt+Shift+K" }, "description": "Ask Cognitrix about this page" }
-  }
+    "open-panel": {
+      "suggested_key": {
+        "default": "Alt+Shift+K"
+      },
+      "description": "Ask Cognitrix about this page"
+    }
+  },
+  "optional_permissions": [
+    "debugger",
+    "tabGroups"
+  ]
 }

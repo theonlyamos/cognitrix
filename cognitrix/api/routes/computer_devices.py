@@ -340,7 +340,9 @@ async def put_chat_computer(session_id: str, body: ChatComputerBody,
     if body.computer and device is None:
         raise HTTPException(status_code=404, detail='No such PC')
     if device is not None and is_browser(device):
-        raise HTTPException(status_code=400, detail="A linked browser can't be a chat's computer yet")
+        from cognitrix.browser import companion_on
+        if not companion_on():
+            raise HTTPException(status_code=400, detail='Linked browsers are switched off on this server')
     session.computer = body.computer or None
     await session.save()
     return await _chat_view(session, ctx)
@@ -653,14 +655,17 @@ async def connect(websocket: WebSocket) -> None:
     folders = [] if browser else clean_folders(hello.get('folders'))
     powers = powers_for(device, hello.get('powers'))
     paused = bool(hello.get('paused'))
+    from cognitrix.browser.act import clean_sites
+    sites = clean_sites(hello.get('sites')) if browser else []
     await PairedDevice.update_one({'id': device.id}, {
         'last_seen_at': now_stamp(), 'folders_json': json.dumps(folders), 'powers': ','.join(powers),
         'paused': paused, 'version': str(hello.get('version') or '')[:40],
         'platform': str(hello.get('platform') or device.platform or '')[:80],
+        **({'sites_json': json.dumps(sites)} if browser else {}),
     })
     conn = Connection(device_id=str(device.id), user_id=str(device.user_id), name=device.name, socket=websocket,
                       loop=asyncio.get_running_loop(), platform=str(hello.get('platform') or device.platform or ''),
-                      folders=folders, powers=powers, paused=paused)
+                      folders=folders, powers=powers, paused=paused, sites=sites)
     old = hub.register(conn)
     if old is not None:
         try:
@@ -686,8 +691,16 @@ async def connect(websocket: WebSocket) -> None:
                 conn.folders = [] if browser else clean_folders(message.get('folders'))
                 conn.powers = powers_for(device, message.get('powers'))
                 conn.paused = bool(message.get('paused'))
+                if browser and 'sites' in message:
+                    conn.sites = clean_sites(message.get('sites'))
                 await PairedDevice.update_one({'id': device.id}, {
-                    'folders_json': json.dumps(conn.folders), 'powers': ','.join(conn.powers), 'paused': conn.paused})
+                    'folders_json': json.dumps(conn.folders), 'powers': ','.join(conn.powers), 'paused': conn.paused,
+                    **({'sites_json': json.dumps(conn.sites)} if browser else {})})
+            elif kind == 'stop' and browser:
+                # Stop pressed in the browser, on the tab an agent is working in: end that chat's turn.
+                # Only the browser owner's own chats can be reached this way.
+                from cognitrix.sessions import runs as chat_runs
+                chat_runs.stop_run(str(device.user_id), str(message.get('session_id') or '')[:80])
             elif kind == 'unpair':
                 await PairedDevice.delete_many({'id': device.id})
                 break

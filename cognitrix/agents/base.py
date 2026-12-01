@@ -861,7 +861,9 @@ class AgentManager:
                 # request for the person to take over the agent's computer
                 # (they press Take over or Skip; "always allow" can't do it).
                 # Request Access too: only a person gives an agent more access.
-                if decision.action == 'run' and {'screen_takeover', 'person_takeover', 'access_request'} & set(
+                # And a step in the person's browser that sends, pays or deletes.
+                if decision.action == 'run' and {'screen_takeover', 'person_takeover', 'access_request',
+                                                 'browser_commit'} & set(
                         decision.risk.categories or []):
                     decision = ToolDecision('ask', decision.risk, decision.source, decision.reason)
 

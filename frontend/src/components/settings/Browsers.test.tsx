@@ -30,12 +30,27 @@ describe('linked browsers', () => {
     del.mockResolvedValue({ data: { ok: true } });
     render(<MemoryRouter><ComputersSettings /></MemoryRouter>);
     expect(await screen.findByText('Chrome on Windows')).toBeInTheDocument();
-    expect(screen.getByText('Shares the pages you ask about or send')).toBeInTheDocument();
+    expect(screen.getByText(/Shares the pages you ask about or send · Agents cannot act there/)).toBeInTheDocument();
     expect(screen.getAllByText('Work laptop')).toHaveLength(1);
     fireEvent.click(screen.getByRole('button', { name: 'Unlink' }));
     expect(screen.getByText(/Unlink Chrome on Windows\? Its extension is signed out/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Unlink' }));
     await waitFor(() => expect(del).toHaveBeenCalledWith('/computer/devices/b1'));
     expect(await screen.findByText('No browsers linked yet')).toBeInTheDocument();
+  });
+
+  it('show the sites agents may always act on, and take one off', async () => {
+    const acting = { ...chrome, powers: ['page', 'act'], sites: ['shop.example', 'mail.example'] };
+    get.mockImplementation((url: string) => Promise.resolve({
+      data: url === '/computer/devices/pair-requests' ? { requests: [] } : { devices: [acting] },
+    }));
+    post.mockResolvedValue({ data: { device: { ...acting, sites: ['mail.example'] } } });
+    render(<MemoryRouter><ComputersSettings /></MemoryRouter>);
+    expect(await screen.findByText('shop.example')).toBeInTheDocument();
+    expect(screen.getByText(/Agents act in tabs on sites you allow/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove shop.example' }));
+    await waitFor(() => expect(post).toHaveBeenCalledWith('/browser/devices/b1/sites/remove', { host: 'shop.example' }));
+    await waitFor(() => expect(screen.queryByText('shop.example')).not.toBeInTheDocument());
+    expect(screen.getByText('mail.example')).toBeInTheDocument();
   });
 });

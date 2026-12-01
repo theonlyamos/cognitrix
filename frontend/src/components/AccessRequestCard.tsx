@@ -6,13 +6,15 @@ import { tr } from '@/lib/i18n';
 
 /** What an agent asks for with Request Access (the approval event's `access`). */
 export interface AccessRequest {
-  kind: 'tool' | 'app';
+  kind: 'tool' | 'app' | 'site';
   name: string;
   label: string;
   reason?: string;
   description?: string;
   /** "Add to agent" is offered: the person owns the agent. */
   can_add?: boolean;
+  /** For a site: the linked browser it is asked for. */
+  browser?: string;
   app?: { id: string | null; connected: boolean; can_connect: boolean; setup?: string };
 }
 
@@ -33,6 +35,7 @@ export function AccessRequestCard({
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const isApp = access.kind === 'app';
+  const isSite = access.kind === 'site';
   const who = agentName || tr('ui.accessRequestCard.theAgent');
 
   const connect = async () => {
@@ -54,16 +57,17 @@ export function AccessRequestCard({
   const canConnect = isApp && !connected && !!access.app?.can_connect;
   return (
     <PanelCard
-      tag={<>{isApp ? tr('ui.accessRequestCard.appRequest') : tr('ui.accessRequestCard.toolRequest')}</>}
+      tag={<>{isSite ? tr('ui.accessRequestCard.siteRequest') : isApp ? tr('ui.accessRequestCard.appRequest') : tr('ui.accessRequestCard.toolRequest')}</>}
       title={(
         <>
-          {tr('ui.accessRequestCard.whoWantsToUse', { who })}{' '}
+          {isSite ? tr('ui.accessRequestCard.whoWantsToWorkOn', { who }) : tr('ui.accessRequestCard.whoWantsToUse', { who })}{' '}
           <span className="text-accent-ink">{access.label}</span>
         </>
       )}
       subtitle={access.reason || undefined}
       fields={[
-        { label: isApp ? tr('ui.accessRequestCard.app') : tr('ui.accessRequestCard.tool'), value: access.label },
+        { label: isSite ? tr('ui.accessRequestCard.site') : isApp ? tr('ui.accessRequestCard.app') : tr('ui.accessRequestCard.tool'), value: access.label },
+        ...(isSite && access.browser ? [{ label: tr('ui.accessRequestCard.browser'), value: access.browser }] : []),
         ...(isApp ? [{
           label: tr('ui.accessRequestCard.status'),
           value: connected
@@ -85,8 +89,9 @@ export function AccessRequestCard({
           )}
           {access.can_add && (
             <PanelButton disabled={!connected} onClick={() => onAnswer('agent')}
-              title={tr('ui.accessRequestCard.savedOnTheAgentFor')}>
-              {agentName ? tr('ui.accessRequestCard.addToWho', { who: agentName }) : tr('ui.accessRequestCard.addToAgent')}
+              title={isSite ? tr('ui.accessRequestCard.everyChatOnThisBrowser') : tr('ui.accessRequestCard.savedOnTheAgentFor')}>
+              {isSite ? tr('ui.accessRequestCard.alwaysOnThisBrowser')
+                : agentName ? tr('ui.accessRequestCard.addToWho', { who: agentName }) : tr('ui.accessRequestCard.addToAgent')}
             </PanelButton>
           )}
           <span className="grow" />

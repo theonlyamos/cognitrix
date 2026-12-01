@@ -534,4 +534,12 @@ def view(device: Any) -> dict[str, Any]:
         'last_seen_at': now_stamp() if conn is not None else device.last_seen_at,
         'tailnet_node': str(getattr(device, 'tailnet_node', '') or ''),
         'client': BROWSER if is_browser(device) else 'pc',
+        'sites': _sites(device, conn),
     }
+
+
+def _sites(device: Any, conn: Any) -> list[str]:
+    if not is_browser(device):
+        return []
+    from cognitrix.browser.act import sites_of
+    return list(conn.sites) if conn is not None else sites_of(device)

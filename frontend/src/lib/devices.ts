@@ -24,6 +24,8 @@ export interface PairedDevice {
   tailnet_node?: string;
   /** 'browser' for a browser linked with the Cognitrix extension, else a PC. */
   client?: 'pc' | 'browser';
+  /** A browser's always-allowed sites: where agents may act without asking for the site. */
+  sites?: string[];
 }
 
 /** A PC on my tailnet asking to pair without a code, waiting for my yes. */
@@ -74,6 +76,11 @@ export async function listDevices(): Promise<PairedDevice[]> {
 /** The person's linked browsers (the Cognitrix extension). They share pages; they are not computers. */
 export async function listBrowsers(): Promise<PairedDevice[]> {
   return (await everyDevice()).filter((d) => d.client === 'browser');
+}
+
+/** Take a site off a browser's always-allowed list (the browser has to be online). */
+export async function removeBrowserSite(id: string, host: string): Promise<PairedDevice> {
+  return (await api.post<{ device: PairedDevice }>(`/browser/devices/${encodeURIComponent(id)}/sites/remove`, { host })).data.device;
 }
 
 export async function makePairCode(): Promise<PairCode> {

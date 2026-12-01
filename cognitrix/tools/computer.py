@@ -409,7 +409,9 @@ async def show_screenshot(window_id: int, caption: str = '', computer: str = AGE
     from cognitrix.produced_files.sources import SourceError
     from cognitrix.tools.utils import current_execution_context
 
-    on_pc = bool(getattr(current_execution_context(), 'device', None))
+    _where = current_execution_context()
+    # A paired PC, or the person's linked browser (its tabs are the windows).
+    on_pc = bool(getattr(_where, 'device', None) or getattr(_where, 'browser', None))
     title, controls = '', ''
     if on_pc:
         # The chat works on a paired PC: the window ids are that PC's. Its

@@ -156,6 +156,30 @@ class AskBody(BaseModel):
     page: Page | None = None
     session_id: str | None = Field(default=None, max_length=80)
     project_id: str | None = Field(default=None, max_length=80)
+    # "Let the agent work in this tab": the address of the tab the person
+    # shared. The chat then works in this browser, and may act on that site.
+    act_on: str | None = Field(default=None, max_length=2000)
+
+
+async def _let_agent_act(device, session, address: str) -> None:
+    """The person shared a tab with the agent, in the extension: this chat
+    works in this browser from now on, and that tab's site is allowed in it."""
+    from cognitrix.browser import act
+    from cognitrix.computer.paired import ACT
+    from cognitrix.computer.paired.store import powers_of
+    from cognitrix.tools.access import merge_grant
+
+    if ACT not in powers_of(device):
+        raise HTTPException(status_code=403, detail={
+            'code': 'no_act', 'message': '"Agents act in tabs" is switched off in the extension.'})
+    host = act.clean_host(address)
+    if not host:
+        raise HTTPException(status_code=400, detail='Agents can only work on web pages (http or https).')
+    if getattr(session, 'run_id', None):
+        raise HTTPException(status_code=400, detail="A task run can't work in your browser.")
+    session.computer = str(device.id)
+    session.granted_access = merge_grant(getattr(session, 'granted_access', None), 'site', host)
+    await session.save()
 
 
 async def _chat_for(ctx: AuthContext, agent_id: str, session_id: str | None, project_id: str | None):
@@ -220,11 +244,13 @@ async def ask(body: AskBody, request: Request, ctx: AuthContext = Depends(jwt_on
 
     from cognitrix.sessions import runs as chat_runs
 
-    await _linked(ctx)
+    device = await _linked(ctx)
     page = body.page.model_dump() if body.page is not None else None
     if not body.message.strip() and not page:
         raise HTTPException(status_code=400, detail='message is required')
     agent, session, tool_context = await _chat_for(ctx, body.agent_id, body.session_id, body.project_id)
+    if body.act_on:
+        await _let_agent_act(device, session, body.act_on)
     sid = str(session.id)
     run = _start_turn(ctx, session, agent, browser.page_message(body.message, page, _keep_shot(ctx, page)), tool_context)
 
@@ -342,3 +368,30 @@ async def send(body: SendBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str
     _start_turn(ctx, session, agent, browser.page_message(body.note, page, _keep_shot(ctx, page)), tool_context)
     note_it(f'a chat with {agent.name}')
     return {'kind': body.kind, 'session_id': str(session.id), 'agent_id': str(agent.id)}
+
+
+class SiteBody(BaseModel):
+    host: str = Field(min_length=1, max_length=300)
+
+
+@browser_api.post('/devices/{device_id}/sites/remove')
+async def remove_site(device_id: str, body: SiteBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    """Stop always allowing agents on a site in one of the person's linked
+    browsers (Settings, Computers). The browser keeps the list, so it has to
+    be online to be told."""
+    from cognitrix.browser import act
+    from cognitrix.computer.paired import is_browser
+    from cognitrix.computer.paired.store import device_of, view
+
+    device = await device_of(_user_id(ctx), device_id)
+    if device is None or not is_browser(device):
+        raise HTTPException(status_code=404, detail='No such browser')
+    host = act.clean_host(body.host)
+    if not host or not await act.forget_site(device.id, host):
+        raise HTTPException(status_code=409, detail={
+            'code': 'offline', 'message': f'{device.name} is not online. Open that browser, or remove the site in '
+                                          "the extension's settings there."})
+    # The browser reports its new list in a moment; show it without the site meanwhile.
+    out = view(device)
+    out['sites'] = [site for site in out.get('sites') or [] if site != host]
+    return {'device': out}

@@ -1,12 +1,12 @@
 // The side panel: ask an agent about the page you are on, and send pages on.
 
 import { ApiError, ask, lists, send, stop } from './lib/api.js';
-import { escapeHtml, renderMarkdown } from './lib/markdown.js';
+import { escapeHtml, renderMarkdown, withoutThinking } from './lib/markdown.js';
 import { MAX_TEXT, readPage } from './lib/page.js';
 import { capture } from './lib/shot.js';
 import { KINDS, doneText, nameOf, sendBody, targetOf, webLink, whatIsSent } from './lib/send.js';
 import { hostOf, originPattern, readable } from './lib/server.js';
-import { keepConnected } from './lib/socket.js';
+import { neverAllowed, siteOf } from './lib/sites.js';
 import { linked, load, onChange, save, takeIntent } from './lib/store.js';
 
 const $ = (id) => document.getElementById(id);
@@ -21,8 +21,9 @@ const state = {
   sessionId: '',
   busy: false,
   abort: null,
+  actHere: false,       // "Let the agent work in this tab" is on for the next message
   stopWanted: false,    // Stop was pressed before the turn's chat was known
-  connection: null,
+  port: null,           // open while the panel is: the background worker keeps the browser connected
   sendPage: null,       // the page the Send dialog is about
 };
 
@@ -65,6 +66,8 @@ async function lookAtTab(known) {
     title = seen.title;
   }
   state.tab = { id: tab.id, url, title, canRead: Boolean(seen), active: tab.active, windowId: tab.windowId };
+  // The switch shows whether this tab is one the agent was let into.
+  state.actHere = Boolean(state.config?.act) && Boolean(await chrome.runtime.sendMessage({ type: 'is-shared', tabId: tab.id }).catch(() => false));
   // A selection belongs to the page it was made on, and nowhere else.
   if (state.selection && (state.selection.tabId !== tab.id || state.selection.url !== url)) state.selection = null;
   drawChip();
@@ -108,8 +111,30 @@ function drawChip() {
     };
     if (!state.include) chip.classList.add('off');
   }
-  $('input').placeholder = pageOn && tab?.canRead && state.include ? 'Ask about this page' : 'Ask anything';
+  drawAct();
+  $('input').placeholder = state.actHere ? 'What should the agent do here?'
+    : pageOn && tab?.canRead && state.include ? 'Ask about this page' : 'Ask anything';
   $('sendto').disabled = !pageOn || !tab || !(tab.canRead || tab.url);
+}
+
+/** Can an agent be let into the tab the panel sits beside? '' when it can, else why not. */
+function actProblem() {
+  const tab = state.tab;
+  if (!state.config?.act) return 'off';
+  if (!tab?.url) return 'no-tab';
+  return neverAllowed(tab.url, state.config.server);
+}
+
+function drawAct() {
+  const row = $('act-row');
+  const problem = actProblem();
+  // Shown only when the person turned "Agents act in tabs" on, on a page an agent could work on.
+  row.classList.toggle('hidden', Boolean(problem));
+  if (problem) state.actHere = false;
+  $('act-here').checked = state.actHere;
+  $('act-sub').textContent = state.actHere
+    ? `The agent can click and type in this tab, on ${siteOf(state.tab?.url)} only, signed in as you. Steps that send, pay or delete ask you first.`
+    : 'Let the agent click and type in this tab for you.';
 }
 
 async function allowSite(url) {
@@ -322,6 +347,7 @@ async function submit(text) {
   let delivered = false; // the server took the message (and the page with it)
   let stopped = false;
   let waiting = false;
+  let raw = '';           // the reply as it came, thinking and all
   let textSoFar = '';
   try {
     const agentId = $('agent').value;
@@ -350,8 +376,11 @@ async function submit(text) {
     reply = addMessage('agent', '');
     reply.classList.add('dots');
     state.abort = new AbortController();
+    const actTab = state.actHere && !actProblem() ? state.tab : null;
+    if (actTab) await chrome.runtime.sendMessage({ type: 'share-tab', tabId: actTab.id, on: true });
     await ask({ agent_id: agentId, message, page: page || undefined, session_id: state.sessionId || undefined,
-      project_id: state.sessionId ? undefined : state.config.projectId || undefined },
+      project_id: state.sessionId ? undefined : state.config.projectId || undefined,
+      act_on: actTab ? actTab.url : undefined },
     (event, data) => {
       if (event === 'start') {
         delivered = true;
@@ -362,7 +391,9 @@ async function submit(text) {
       } else if (event === 'chunk') {
         if (waiting) banner(''); // it was answered: the turn is moving again
         waiting = false;
-        textSoFar += String(data.content || '');
+        raw += String(data.content || '');
+        textSoFar = withoutThinking(raw);
+        if (!textSoFar) return;
         reply.classList.remove('dots');
         reply.innerHTML = renderMarkdown(textSoFar);
         $('messages').scrollTop = $('messages').scrollHeight;
@@ -420,6 +451,7 @@ function newChat() {
   state.sessionId = '';
   state.include = true;
   state.selection = null;
+  state.actHere = false;
   $('messages').replaceChildren();
   $('open').disabled = true;
   emptyState();
@@ -531,8 +563,6 @@ async function submitSend(event) {
 // ---------------------------------------------------------------------------
 
 function showUnlinked() {
-  state.connection?.close();
-  state.connection = null;
   $('bottom').classList.add('hidden');
   $('messages').replaceChildren();
   for (const id of ['agent', 'new', 'sendto', 'open']) $(id).disabled = true;
@@ -551,7 +581,8 @@ async function start() {
   $('open').disabled = !state.sessionId;
   banner(state.config.paused ? PAUSED : '', 'warn', [['Settings', openSettings]]);
   emptyState();
-  state.connection ??= keepConnected({ version, onGone: showUnlinked });
+  // The background worker holds the connection; it stays up while this panel is open.
+  state.port ??= openPort();
   try {
     state.data = await lists();
   } catch (error) {
@@ -627,13 +658,12 @@ onChange(async (changes) => {
   state.config = await load();
   if ('deviceToken' in changes || 'server' in changes) {
     if (linked(state.config) !== before || 'deviceToken' in changes) {
-      state.connection?.close();
-      state.connection = null;
       newChat();
       await start();
     }
     return;
   }
+  if ('act' in changes) drawChip();
   if ('page' in changes || 'paused' in changes || 'picture' in changes) {
     // A page already read for the Send dialog goes when sharing is switched off; its picture goes with the picture switch.
     if (state.sendPage) {
@@ -644,15 +674,28 @@ onChange(async (changes) => {
       }
     }
     if ('picture' in changes && !('page' in changes || 'paused' in changes)) return;
-    await state.connection?.state();
     banner(state.config.paused ? PAUSED : '', 'warn', [['Settings', openSettings]]);
     drawChip();
   }
 });
 
-// Back in use (this window's panel got the focus): be the one connected again.
-const wake = () => document.visibilityState === 'visible' && state.connection?.wake();
-document.addEventListener('visibilitychange', wake);
-window.addEventListener('focus', wake);
+$('act-here').onchange = async () => {
+  state.actHere = $('act-here').checked;
+  // Taking it back also takes the tab away from the agent at once.
+  if (!state.actHere && state.tab) await chrome.runtime.sendMessage({ type: 'share-tab', tabId: state.tab.id, on: false });
+  drawChip();
+};
+
+function openPort() {
+  const port = chrome.runtime.connect({ name: 'panel' });
+  port.onDisconnect.addListener(() => {
+    // The worker restarted: connect again so it knows a panel is open.
+    state.port = null;
+    setTimeout(() => {
+      if (linked(state.config || {})) state.port ??= openPort();
+    }, 1000);
+  });
+  return port;
+}
 
 start();

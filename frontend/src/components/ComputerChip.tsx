@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { composerBtn, composerPopover, composerWarn } from '@/components/composerStyles';
 import { platformLabel, type PairedDevice } from '@/lib/devices';
 import { tr } from '@/lib/i18n';
@@ -14,12 +14,20 @@ const BoxIcon = ({ size = 15 }: { size?: number }) => (
     <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" /><path d="M3.27 6.96L12 12.01l8.73-5.05M12 22.08V12" />
   </svg>
 );
+const GlobeIcon = ({ size = 15 }: { size?: number }) => (
+  <svg aria-hidden width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" className="flex-none">
+    <circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" />
+  </svg>
+);
 const Check = () => (
   <svg aria-hidden width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" className="flex-none text-accent-ink"><path d="M5 12l5 5L20 7" /></svg>
 );
 
 interface Props {
   devices: PairedDevice[];
+  /** Linked browsers that let agents act in tabs: the agent works in the
+   *  person's own tabs there, and keeps its usual computer for the rest. */
+  browsers?: PairedDevice[];
   /** The PC this chat works on, or null for the agent's usual computer. */
   value: string | null;
   onChange: (deviceId: string | null) => void;
@@ -35,10 +43,11 @@ interface Props {
  * use. The agent's usual one (normally the sandbox), or one of the person's
  * own paired PCs.
  */
-export default function ComputerChip({ devices, value, onChange, usualIsSandbox, onPair, onOpen, disabled }: Props) {
+export default function ComputerChip({ devices, browsers = [], value, onChange, usualIsSandbox, onPair, onOpen, disabled }: Props) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
-  const picked = value ? devices.find((d) => d.id === value) ?? null : null;
+  const pickedBrowser = value ? browsers.find((d) => d.id === value) ?? null : null;
+  const picked = pickedBrowser ?? (value ? devices.find((d) => d.id === value) ?? null : null);
 
   useEffect(() => {
     if (!open) return;
@@ -72,13 +81,15 @@ export default function ComputerChip({ devices, value, onChange, usualIsSandbox,
         aria-expanded={open}
         disabled={disabled}
         title={picked
-          ? (offline ? tr('ui.computerChip.nameIsOfflineAgentsCan', { name: picked.name }) : tr('ui.computerChip.commandsAndFilesInThis', { name: picked.name }))
+          ? (offline ? tr('ui.computerChip.nameIsOfflineAgentsCan', { name: picked.name })
+            : pickedBrowser ? tr('ui.computerChip.agentsWorkInYourTabs', { name: picked.name })
+              : tr('ui.computerChip.commandsAndFilesInThis', { name: picked.name }))
           : tr('ui.computerChip.whichComputerThisChatWorks')}
         aria-label={tr('ui.computerChip.computerLabel', { label })}
         onClick={() => { setOpen((v) => !v); onOpen?.(); }}
         className={cn(composerBtn, picked && !offline && 'text-accent-ink', offline && composerWarn)}
       >
-        {picked ? <PcIcon /> : <BoxIcon />}
+        {pickedBrowser ? <GlobeIcon /> : picked ? <PcIcon /> : <BoxIcon />}
         <span className="hidden max-w-[9rem] truncate sm:inline">{label}</span>
         {picked && <span aria-hidden className={cn('h-1.5 w-1.5 flex-none rounded-full', offline ? 'bg-warn-ink' : 'bg-ok')} />}
       </button>
@@ -92,19 +103,23 @@ export default function ComputerChip({ devices, value, onChange, usualIsSandbox,
               <span className="min-w-0 flex-1">{usualLabel}<span className={sub}>{usualIsSandbox ? tr('ui.computerChip.theAgentsOwnComputerSafe') : tr('ui.computerChip.whereThisAgentNormallyWorks')}</span></span>
               {!value && <Check />}
             </button>
-            {devices.map((d) => {
-              const kind = platformLabel(d.platform);
+            {[...devices, ...browsers].map((d, i) => {
+              const isBrowser = i >= devices.length;
+              const kind = isBrowser ? tr('ui.computerChip.yourOwnTabs') : platformLabel(d.platform);
               const state = d.paused ? tr('ui.computerChip.paused') : d.online ? tr('ui.computerChip.online') : tr('ui.computerChip.offline');
               return (
+                <Fragment key={d.id}>
+                {isBrowser && i === devices.length && (
+                  <div className="px-2.5 pb-1 pt-2 font-mono text-[10.5px] uppercase tracking-[0.08em] text-fg-dim">{tr('ui.computerChip.yourBrowsers')}</div>
+                )}
                 <button
-                  key={d.id}
                   type="button"
                   role="menuitemradio"
                   aria-checked={value === d.id}
                   className={cn(item, !d.online && 'text-fg-dim')}
                   onClick={() => pick(d.id)}
                 >
-                  <PcIcon />
+                  {isBrowser ? <GlobeIcon /> : <PcIcon />}
                   <span className="min-w-0 flex-1">
                     <span className="block truncate">{d.name}</span>
                     <span className={sub}>
@@ -114,6 +129,7 @@ export default function ComputerChip({ devices, value, onChange, usualIsSandbox,
                   </span>
                   {value === d.id && <Check />}
                 </button>
+                </Fragment>
               );
             })}
             <div className="mx-1 my-1 h-px bg-line" />

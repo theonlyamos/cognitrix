@@ -5,8 +5,9 @@ can ask an agent about the page you are on and send pages to an agent, a chat,
 a project, a new task or a knowledge collection. It lives in
 `browser-extension/` and has no build step.
 
-Agents cannot click, type or open tabs in a linked browser. This first version
-only sends pages you choose to share.
+Agents can also work in your tabs, clicking and typing as you would, once you
+switch **Agents act in tabs** on. It is off until you do, and then it only
+covers tabs you share and sites you allow. See "Let an agent work in a tab".
 
 ## Install
 
@@ -83,6 +84,46 @@ is sent. The dialog says what will be sent (the page text, your selection, a
 picture of the tab, or the address only). For knowledge it is always the
 address only.
 
+## Let an agent work in a tab
+
+1. In the extension's settings turn on **Agents act in tabs**. The browser
+   asks you to confirm, because the extension then uses the browser's
+   debugger to click and type.
+2. Open the side panel on the tab you want worked on, tick **Let the agent
+   work in this tab**, and say what you want done. That chat now works in
+   this browser, and may use that tab's site.
+3. Back in Cognitrix the chat's computer chip shows the browser under **Your
+   browsers**. Pick the usual computer there to end it. Files, commands and
+   the agent's own sandbox are unchanged: only the tabs are yours.
+
+What keeps it in bounds:
+
+- **Tabs.** The agent sees the tabs you shared and the ones it opened itself
+  (kept together in a tab group named Cognitrix). Your other tabs are never
+  listed.
+- **Sites.** The agent may only read and act on sites you allowed. When it
+  needs another one, a link it pressed stays unopened and a card in the chat
+  asks: **Allow in this chat**, **Always on this browser** or **Deny**. The
+  always list lives in the extension (its settings page, and Settings >
+  Computers on the web, where you can remove a site while the browser is
+  online). Cognitrix itself, the extension stores and the browser's own pages
+  can never be allowed.
+- **Steps that count.** A button that sends, posts, pays, orders, deletes or
+  submits, Enter in a form, and typing into a password or card field are held
+  back. The agent has to ask, and you get an approval card each time. There
+  is no "for this session" or "always" answer for these.
+- **Stop.** While an agent works, the tab has a coloured border and a pill
+  with **Stop**, and the browser shows its own "is debugging this browser"
+  bar. Stop (or closing that bar) ends the agent's turn. The extension lets
+  go of a tab a minute after the agent's last step, and when the turn ends.
+- Saved sign-ins are never typed into your own browser: you are signed in
+  there already. Page scripts are not run there either.
+- **Pause**, turning the switch off, or unlinking stops it at once.
+
+Not built yet: taking over from the agent mid-step and handing back, a live
+view of the tab inside the chat, a log of the agent's steps in the extension,
+and scheduled tasks that use your browser.
+
 ## What is shared, and when
 
 - Nothing is read until you ask about a page or send it.
@@ -117,14 +158,22 @@ address only.
   chat run (`cognitrix/sessions/runs.py`), the same as the web app; `/ask`
   streams `start`, `chunk`, `waiting`, `stopped`, `error` and `done`. Page pictures are files under the server's
   work folder (`browser-shots/`), the newest 400 per person, removed with the account. A linked browser is a paired device with client `browser`
-  and the powers `page` and (reserved, unused) `act`; it can never be a
-  chat's, project's or task's computer.
+  and the powers `page` and `act`. It can be a chat's computer (then only the
+  window tools go to it, `cognitrix/browser/act.py`), never a project's or a
+  task's, and it never gets files or commands.
+- Acting: the server sends window tool calls over the device socket with the
+  chat's allowed sites; `src/driver.js` runs them through `chrome.debugger`
+  and is the one that checks the site and spots steps that need an OK. It
+  answers `site_not_allowed:<host>`, `needs_ok`, `never_allowed`, `tab_gone`,
+  `stopped` or `look_again`. A `needs_ok` step is asked for when the agent
+  repeats the call (risk category `browser_commit`, always asked). `debugger`
+  and `tabGroups` are optional permissions, requested by the settings switch.
 - The extension signs in with `POST /auth/code-sign-in`, registers with
   `POST /browser/link`, and swaps its device token for a fresh sign-in token
   with `POST /browser/session` when the short one runs out.
-- While the side panel is open the extension keeps the paired-device socket
-  open, which is what shows the browser as online. With panels open in two
-  windows, the one last used holds the connection.
+- The background worker keeps the paired-device socket open while a side
+  panel is open, or all the time when **Agents act in tabs** is on. That is
+  what shows the browser as online.
 - Tests: `tests/test_browser_companion.py`, `npm test` in
   `browser-extension/` (Node's test runner, no dependencies), and
   `frontend/src/lib/pageContent.test.ts`.

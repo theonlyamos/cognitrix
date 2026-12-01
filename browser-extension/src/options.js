@@ -3,10 +3,13 @@
 import { ApiError, forgetHere, link, unlink } from './lib/api.js';
 import { codeProblem, makeCodeInTab } from './lib/link.js';
 import { browserName, isPlain, normalizeServer, originPattern } from './lib/server.js';
+import { cleanSite, cleanSites, neverAllowed } from './lib/sites.js';
 import { linked, load, onChange, save } from './lib/store.js';
 
 const $ = (id) => document.getElementById(id);
 const ALL_SITES = { origins: ['https://*/*', 'http://*/*'] };
+// What acting in tabs needs from the browser. Asked for only when the person turns it on.
+const ACTING = { permissions: ['debugger', 'tabGroups'] };
 const version = chrome.runtime.getManifest().version;
 
 function note(id, text, tone = '') {
@@ -45,6 +48,29 @@ async function draw() {
   $('paused').checked = Boolean(config.paused);
   $('picture').checked = config.picture !== false;
   $('anysite').checked = await chrome.permissions.contains(ALL_SITES).catch(() => false);
+  // On only while the browser still gives what it needs (the person can take it back in the browser's own settings).
+  const canAct = Boolean(config.act) && await chrome.permissions.contains(ACTING).catch(() => false);
+  if (config.act && !canAct) await save({ act: false });
+  $('act').checked = canAct;
+  $('sites-box').classList.toggle('hidden', !canAct || !isLinked);
+  const list = $('sites');
+  list.replaceChildren();
+  for (const site of cleanSites(config.sites)) {
+    const row = document.createElement('li');
+    const name = document.createElement('span');
+    name.textContent = site;
+    const remove = document.createElement('button');
+    remove.textContent = 'Remove';
+    remove.onclick = async () => save({ sites: cleanSites((await load()).sites).filter((item) => item !== site) });
+    row.append(name, remove);
+    list.append(row);
+  }
+  if (!list.children.length) {
+    const none = document.createElement('li');
+    none.className = 'muted small';
+    none.textContent = 'None yet.';
+    list.append(none);
+  }
 }
 
 /** The typed server, allowed to be reached. Asked from a click so the browser can prompt. */
@@ -149,6 +175,32 @@ $('open-app').onclick = async () => {
 $('page').onchange = () => save({ page: $('page').checked });
 $('paused').onchange = () => save({ paused: $('paused').checked });
 $('picture').onchange = () => save({ picture: $('picture').checked });
+$('act').onchange = async () => {
+  if ($('act').checked) {
+    // From the click, so the browser shows its own prompt.
+    const ok = await chrome.permissions.request(ACTING).catch(() => false);
+    await save({ act: Boolean(ok) });
+    $('act').checked = Boolean(ok);
+  } else {
+    await save({ act: false });
+    await chrome.permissions.remove(ACTING).catch(() => false);
+  }
+};
+$('site-add').onclick = async () => {
+  const site = cleanSite($('site-new').value);
+  const config = await load();
+  const never = site ? neverAllowed(`https://${site}/`, config.server) : 'Type a site like example.com.';
+  if (never) {
+    note('sites-note', never, 'bad');
+    return;
+  }
+  note('sites-note', '');
+  $('site-new').value = '';
+  await save({ sites: cleanSites([...config.sites, site]) });
+};
+$('site-new').onkeydown = (event) => {
+  if (event.key === 'Enter') $('site-add').click();
+};
 $('anysite').onchange = async () => {
   if ($('anysite').checked) {
     const ok = await chrome.permissions.request(ALL_SITES).catch(() => false);

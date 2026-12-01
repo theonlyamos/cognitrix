@@ -33,14 +33,17 @@ class PairedDevice(Model):
     """The machine's name on the tailnet, when it paired through the Tailscale private address."""
     client: str = ''
     """'' for a PC; 'browser' for a browser linked with the Cognitrix extension (cognitrix/browser)."""
+    sites_json: str = '[]'
+    """A linked browser: JSON list of the sites its owner always allows agents on (the browser enforces its own copy)."""
     sent_tasks: str = ''
     """Comma separated ids of tasks this PC handed to the web account (newest last, at most 50)."""
 
-    @field_validator('sign_in_sid', 'tailnet_node', 'client', 'sent_tasks', 'platform', 'version', mode='before')
+    @field_validator('sign_in_sid', 'tailnet_node', 'client', 'sent_tasks', 'platform', 'version', 'sites_json',
+                     mode='before')
     @classmethod
     def _none_is_empty(cls, value):
         # Columns added after a PC was paired read back NULL for that PC.
-        return '' if value is None else value
+        return '' if value is None else value  # '' reads as no sites
 
 
 MODELS = (PairedDevice,)

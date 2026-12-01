@@ -29,7 +29,14 @@ logger = logging.getLogger('cognitrix.paired')
 
 
 class DeviceUnavailable(RuntimeError):
-    """The PC is offline, paused, or doesn't allow this (message is model-facing)."""
+    """The PC is offline, paused, or doesn't allow this (message is model-facing).
+    A linked browser's refusals carry a code as the message and what it said in ``detail``."""
+
+    detail: str = ''
+
+
+# What a linked browser answers when it won't run a call (cognitrix/browser/act.py).
+_BROWSER_CODES = ('never_allowed', 'tab_gone', 'stopped', 'look_again', 'needs_ok')
 
 
 @dataclass
@@ -42,6 +49,8 @@ class Connection:
     platform: str = ''
     folders: list[dict[str, Any]] = field(default_factory=list)
     powers: list[str] = field(default_factory=list)
+    # A linked browser: the sites its owner always allows agents on.
+    sites: list[str] = field(default_factory=list)
     paused: bool = False
     connected_at: float = field(default_factory=time.time)
     pending: dict[str, asyncio.Future] = field(default_factory=dict)
@@ -102,6 +111,18 @@ class Hub:
         except Exception:
             pass
         self.unregister(conn)
+
+    async def tell(self, device_id: Any, message: dict[str, Any]) -> bool:
+        """Send a device a message that needs no answer. False when it isn't connected here."""
+        conn = self.get(device_id)
+        if conn is None:
+            return False
+        try:
+            await _on_loop(conn.loop, conn.send(message))
+        except Exception:
+            logger.debug('Could not reach %s', conn.name, exc_info=True)
+            return False
+        return True
 
     def answer(self, conn: Connection, message: dict[str, Any]) -> None:
         fut = conn.pending.pop(str(message.get('id') or ''), None)
@@ -168,6 +189,10 @@ class Hub:
             code = str(reply.get('error') or 'failed')
             if code in ('paused', f'no_{FILES}', f'no_{COMMANDS}', f'no_{APPS}'):
                 raise DeviceUnavailable(code)
+            if code in _BROWSER_CODES or code.startswith('site_not_allowed:'):
+                refused = DeviceUnavailable(code[:400])
+                refused.detail = str(reply.get('message') or '')[:600]
+                raise refused
             return f"Error: {reply.get('message') or 'The call failed on the PC.'}", []
         text = str(reply.get('text') or '')
         if len(text) > MAX_RESULT_CHARS:

@@ -47,6 +47,8 @@ BROWSER = 'browser'
 # the PC's own screen.
 APP_TOOLS = ('List Windows', 'Open App', 'Look At Window', 'Click Element', 'Set Text', 'Click In Window',
              'Type In Window', 'Press Key In Window', 'Scroll Window')
+# In a linked browser the same tools work on tabs (cognitrix/browser/act.py).
+BROWSER_TOOLS = APP_TOOLS
 # Not a tool: the web's view of the PC's screen.
 SCREEN = '__screen__'
 

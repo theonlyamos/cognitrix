@@ -29,8 +29,10 @@ _NEVER_AUTO_APPROVED = frozenset({'request_folder', 'copy_back_from_sandbox', 'r
 # bypass or reviewer stands in. Only the person's own "Auto-approve
 # everything" setting answers them for the person (never person_takeover). Taking over the person's
 # screen, the person taking over the agent's computer, and an agent asking
-# for a tool or connected app it doesn't have (Request Access).
-ALWAYS_ASK_CATEGORIES = frozenset({'screen_takeover', 'person_takeover', 'access_request'})
+# for a tool or connected app it doesn't have (Request Access). And a step in
+# the person's own browser that sends, pays, deletes or submits
+# (cognitrix/browser/act.py): "approve for session" would stop it asking.
+ALWAYS_ASK_CATEGORIES = frozenset({'screen_takeover', 'person_takeover', 'access_request', 'browser_commit'})
 
 # How long a request to take over the agent's computer waits for Take over or
 # Skip (other approvals wait the gate's usual timeout).

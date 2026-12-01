@@ -92,7 +92,7 @@ def reset_grant_sink(token) -> None:
     _grant_sink.reset(token)
 
 
-_GRANT_BUCKETS = {'tool': 'tools', 'app': 'apps', 'sign_in': 'sign_ins'}
+_GRANT_BUCKETS = {'tool': 'tools', 'app': 'apps', 'sign_in': 'sign_ins', 'site': 'sites'}
 
 
 def merge_grant(granted: dict | None, kind: str, name: str) -> dict:
@@ -101,8 +101,9 @@ def merge_grant(granted: dict | None, kind: str, name: str) -> dict:
     bucket = out[_GRANT_BUCKETS.get(kind, 'apps')]
     if name and name not in bucket:
         bucket.append(name)
-    if not out['sign_ins']:
-        del out['sign_ins']  # chats without one keep their old shape
+    for optional in ('sign_ins', 'sites'):
+        if not out[optional]:
+            del out[optional]  # chats without one keep their old shape
     return out
 
 
@@ -278,6 +279,8 @@ class Precheck:
 
 def _normal_kind(kind: Any) -> str:
     kind = str(kind or '').strip().lower()
+    if kind in ('site', 'sites', 'website', 'web site', 'host', 'domain'):
+        return 'site'
     return 'app' if kind in ('app', 'apps', 'connected_app', 'connected app', 'connection', 'integration') else 'tool'
 
 
@@ -290,6 +293,8 @@ async def precheck(agent: Any, args: dict[str, Any]) -> Precheck:
         return Precheck(answer=ToolOutcome.failure('missing_name', 'Say which tool or app you need (name).'))
     person = _person(agent)
 
+    if kind == 'site':
+        return await _site_precheck(agent, name, reason, person)
     if kind == 'tool':
         found = find_tool(name)
         if found is None:
@@ -350,6 +355,59 @@ async def precheck(agent: Any, args: dict[str, Any]) -> Precheck:
     return Precheck(target=target, card=card)
 
 
+async def _site_precheck(agent: Any, name: str, reason: str, person: str | None) -> Precheck:
+    """A site in the person's linked browser (cognitrix/browser/act.py): only
+    in a chat that works in one, and only that person can allow it."""
+    from cognitrix.browser import act
+    from cognitrix.tools.utils import current_execution_context
+
+    ctx = current_execution_context()
+    device_id = getattr(ctx, 'browser', None)
+    if not device_id:
+        return Precheck(answer=ToolOutcome.failure(
+            'no_browser', "Sites are only asked for in a chat that works in the person's own browser. Use your "
+                          'own browser or web tools for this instead.'))
+    host = act.clean_host(name)
+    if not host:
+        return Precheck(answer=ToolOutcome.failure(
+            'bad_site', f"'{name[:120]}' isn't a site. Give its name as it shows in the address, like example.com."))
+    if host in act.turn_sites(ctx.session_id):
+        return Precheck(answer=ToolOutcome.success(f'You may already work on {host} in this chat. Carry on.'))
+    browser = await act.browser_view(person, device_id)
+    if browser is None:
+        return Precheck(answer=ToolOutcome.failure(
+            'not_owner', 'Only the person whose browser this is can allow a site there. Tell them what you need.'))
+    if host in (browser.get('sites') or []):
+        act.allow_in_chat(ctx.session_id, host)
+        return Precheck(answer=ToolOutcome.success(f'The person always allows {host} in that browser. Carry on.'))
+    label = str(browser.get('name') or 'your browser')
+    target = Target(kind='site', name=host, label=host,
+                    description=f'{getattr(agent, "name", "The agent")} could read and act on pages of {host} '
+                                f'in {label}, signed in as you. Steps that send, pay or delete still ask.')
+    card = card_for(target, reason, can_add=True)
+    card['agent'] = str(getattr(agent, 'name', '') or '')
+    card['browser'] = label
+    return Precheck(target=target, card=card)
+
+
+async def _grant_site(target: Target, how: str) -> ToolOutcome:
+    from cognitrix.browser import act
+    from cognitrix.tools.utils import current_execution_context
+
+    ctx = current_execution_context()
+    host = target.name
+    kept = False
+    if how == 'agent' and getattr(ctx, 'browser', None):
+        # "Always on this browser": the browser keeps its own list, so it has to be there to be told.
+        kept = await act.allow_always(ctx.browser, host)
+    sink = _grant_sink.get()
+    if sink is not None:
+        sink('site', host)
+    act.allow_in_chat(ctx.session_id, host)
+    where = 'from now on in that browser' if kept else 'in this chat'
+    return ToolOutcome.success(f'The person lets you work on {host} {where}. Carry on with the task.')
+
+
 def card_for(target: Target, reason: str, *, can_add: bool) -> dict[str, Any]:
     """What the approval card shows (the ``access`` part of the event)."""
     card: dict[str, Any] = {
@@ -371,6 +429,10 @@ def card_for(target: Target, reason: str, *, can_add: bool) -> dict[str, Any]:
 
 
 def risk_details(args: dict[str, Any]) -> str:
+    if _normal_kind(args.get('kind')) == 'site':
+        site = str(args.get('name') or '').strip()[:120] or '?'
+        why = str(args.get('reason') or '').strip()[:300]
+        return f'Asks to work on {site} in your browser, signed in as you' + (f': {why}' if why else '')
     kind = 'the connected app' if _normal_kind(args.get('kind')) == 'app' else 'the tool'
     name = str(args.get('name') or '').strip()[:120] or '?'
     reason = str(args.get('reason') or '').strip()[:300]
@@ -433,6 +495,8 @@ async def _save_on_agent(agent: Any, target: Target) -> bool:
 
 async def grant(agent: Any, target: Target, how: str) -> ToolOutcome:
     """Give the agent the tool or app: in this chat, or saved on the agent."""
+    if target.kind == 'site':
+        return await _grant_site(target, how)
     if how == 'agent' and not _owns(agent, _person(agent)):
         how = 'chat'
     if target.kind == 'app' and not target.connected:
@@ -538,7 +602,9 @@ async def request_access(name: str, reason: str, kind: str = 'tool', *, parent: 
     Args:
         name (str): The tool's name (like "Bash" or "Web Fetch") or the app's name (like "Gmail", "GitHub").
         reason (str): One sentence on why you need it for this task, shown to the person.
-        kind (str): 'tool' for one of Cognitrix's tools, 'app' for a connected app.
+        kind (str): 'tool' for one of Cognitrix's tools, 'app' for a connected app, 'site' for a website in
+            the person's own browser (only in a chat that works in their browser; name is the site, like
+            "github.com").
     """
     if parent is None:
         return ToolOutcome.failure('no_agent', 'Request Access needs an agent.')

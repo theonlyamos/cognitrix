@@ -3,6 +3,7 @@
 // carries its switches (Ask about pages, paused). It is open while the side
 // panel is, and briefly after a switch changes.
 
+import { cleanSites } from './sites.js';
 import { forgetLink, linked, load, powers } from './store.js';
 
 export function socketUrl(server) {
@@ -11,16 +12,22 @@ export function socketUrl(server) {
 
 export function hello(config, version) {
   return {
-    type: 'hello', token: config.deviceToken, powers: powers(config), paused: Boolean(config.paused),
+    type: 'hello', token: config.deviceToken, protocol: 2, client: 'browser', powers: powers(config),
+    paused: Boolean(config.paused), sites: cleanSites(config.sites),
     folders: [], version, platform: config.name || 'Browser',
   };
+}
+
+/** What the server is told when a switch or the site list changes. */
+export function stateOf(config) {
+  return { type: 'state', powers: powers(config), paused: Boolean(config.paused), sites: cleanSites(config.sites), folders: [] };
 }
 
 /** Keep a connection open until close() is called. onState(online) on changes; onGone() when unlinked. */
 /** The close code the server uses when another connection for the same browser took this one's place. */
 export const REPLACED = 4000;
 
-export function keepConnected({ version, onState = () => {}, onGone = () => {} }) {
+export function keepConnected({ version, onState = () => {}, onGone = () => {}, onCall = null, onMessage = () => {} }) {
   let socket = null;
   let closed = false;
   let retry = 2000;
@@ -57,8 +64,18 @@ export function keepConnected({ version, onState = () => {}, onGone = () => {} }
         closed = true;
         if (await forgetLink(config)) onGone();
       } else if (message?.type === 'call') {
-        // Nothing an agent can ask of a browser yet.
-        mine.send(JSON.stringify({ type: 'result', id: message.id, ok: false, error: 'This browser only shares pages you send.' }));
+        // An agent's tool call (the tab driver answers it), or nothing this browser does.
+        let result = { ok: false, error: 'failed', message: 'This browser only shares pages you send.' };
+        if (onCall) {
+          try {
+            result = await onCall(message);
+          } catch {
+            result = { ok: false, error: 'failed', message: 'The call failed in the browser.' };
+          }
+        }
+        if (mine.readyState === WebSocket.OPEN) mine.send(JSON.stringify({ type: 'result', id: message.id, ...result }));
+      } else if (message?.type) {
+        onMessage(message);
       }
     };
     mine.onclose = (event) => {
@@ -90,10 +107,16 @@ export function keepConnected({ version, onState = () => {}, onGone = () => {} }
     async state() {
       const config = await load();
       if (socket?.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify({ type: 'state', powers: powers(config), paused: Boolean(config.paused), folders: [] }));
+        socket.send(JSON.stringify(stateOf(config)));
       } else {
         this.wake(); // the hello carries the switches
       }
+    },
+    /** Say something to the server (Stop pressed in a tab). False when not connected. */
+    send(message) {
+      if (socket?.readyState !== WebSocket.OPEN) return false;
+      socket.send(JSON.stringify(message));
+      return true;
     },
     /** Connect now if not connected (the panel came back into use). */
     wake() {
