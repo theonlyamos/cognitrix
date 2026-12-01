@@ -382,3 +382,32 @@ async def test_removing_an_older_note_after_an_update(db, notes):  # noqa: F811
     assert any('Reports > Export CSV' in t for t in notes.values())
     await review.remove(items[0])  # and the original can still be removed
     assert notes == {}
+
+
+async def test_lessons_are_kept_for_the_agent_and_shared_in_its_team(tmp_path):
+    from types import SimpleNamespace
+
+    from cognitrix.memory import review, saved
+    from cognitrix.models.memory import Memory, MemoryChange, MemoryProfile, MemorySettings
+    from cognitrix.teams.base import Team
+    from tests.test_session_ownership_routes import _initialize_routes_db
+
+    await _initialize_routes_db(tmp_path)
+    for model in (Memory, MemoryChange, MemoryProfile, MemorySettings, review.LearnedItem, Team):
+        await model._create_table_async()
+    await saved.save_settings('u1', auto_save='auto')
+    work = review.Work('chat', 's1', 'Report', 'x', None, agent_id='a1')
+    plan = review.parse_reply('{"summary": "s", "completed": true, "lessons": '
+                              '[{"content": "Check the totals against the ledger before sending a report."}]}')
+    assert await review._save_lessons('u1', 'r1', work, plan['lessons']) == 1
+    own = await saved.visible_memories('u1', SimpleNamespace(id='a1', memory={}))
+    assert [m.kind for m in own] == ['lesson']
+    assert await saved.visible_memories('u1', SimpleNamespace(id='a2', memory={})) == []
+    team = Team(name='Books', description='d', assigned_agents=['a1', 'a2'])
+    await team.save()
+    mate = await saved.visible_memories('u1', SimpleNamespace(id='a2', memory={}))
+    assert [m.content for m in mate] == ['Check the totals against the ledger before sending a report.']
+    block = await saved.prompt_block('u1', SimpleNamespace(id='a2', memory={}))
+    assert "lesson from a team-mate's work" in block
+    await Team.update_one({'id': team.id}, {'share_lessons': False})
+    assert await saved.visible_memories('u1', SimpleNamespace(id='a2', memory={})) == []

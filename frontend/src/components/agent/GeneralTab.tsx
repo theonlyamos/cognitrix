@@ -12,6 +12,7 @@ import { handleFor, payloadFrom, promptSummary, type TabProps } from '@/lib/agen
 import { Card, Check, Eyebrow, buttonClass, inputClass, linkButtonClass } from '@/components/agent/ui';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
+import Lessons from '@/components/agent/Lessons';
 
 const labelClass = 'flex flex-col gap-1.5 text-[13px] font-medium';
 
@@ -227,6 +228,7 @@ export default function GeneralTab({ agent, draft, update, overview, catalog, re
             detail={tr('ui.agent.generalTab.offKeepsWhatItLearns')}
           />
         </div>
+        {agent?.id && <Lessons agentId={String(agent.id)} />}
       </Card>
 
       <Card>

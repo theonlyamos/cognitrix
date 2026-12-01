@@ -275,7 +275,8 @@ def _turn_project():
         return None
 
 
-def _visible(row: Memory, agent_id: str | None, read_global: bool) -> bool:
+def _visible(row: Memory, agent_id: str | None, read_global: bool,
+             team_mates: frozenset[str] = frozenset()) -> bool:
     if row.pending or expired(row):
         return False
     project = _turn_project()
@@ -283,7 +284,10 @@ def _visible(row: Memory, agent_id: str | None, read_global: bool) -> bool:
         # Project memories are seen only inside their project.
         return project is not None and row.project_id == project.id
     if row.scope == 'agent':
-        return bool(agent_id) and row.agent_id == str(agent_id)
+        if bool(agent_id) and row.agent_id == str(agent_id):
+            return True
+        # A team-mate's lesson, when their team shares lessons.
+        return row.kind == 'lesson' and row.agent_id in team_mates
     if project is not None and not project.use_account_memory:
         return False
     return read_global
@@ -324,7 +328,28 @@ async def visible_memories(user_id: str, agent: Any) -> list[Memory]:
     agent_id = str(getattr(agent, 'id', '') or '')
     read_global = agent_reads_global(agent)
     rows = await Memory.find({'user_id': str(user_id)})
-    return _order([r for r in rows if _visible(r, agent_id, read_global)])
+    mates = await lesson_team_mates(agent_id) if any(
+        r.kind == 'lesson' and r.agent_id != agent_id for r in rows) else frozenset()
+    return _order([r for r in rows if _visible(r, agent_id, read_global, mates)])
+
+
+async def lesson_team_mates(agent_id: str) -> frozenset[str]:
+    """The other agents in this agent's teams that share lessons."""
+    if not agent_id:
+        return frozenset()
+    try:
+        from cognitrix.teams.base import Team
+
+        mates: set[str] = set()
+        for team in await Team.all() or []:
+            members = [str(a) for a in (team.assigned_agents or [])]
+            if agent_id in members and team.share_lessons is not False:
+                mates.update(members)
+        mates.discard(agent_id)
+        return frozenset(mates)
+    except Exception:
+        logger.debug('Could not read teams for shared lessons', exc_info=True)
+        return frozenset()
 
 
 SHORT_ID_LEN = 8
@@ -509,7 +534,8 @@ async def prompt_block(user_id: str | None, agent: Any, query: str = '',
             relevant = [r for r in rank(rest, query) if words & _words(r.content)][:RELEVANT_IN_PROMPT]
         if relevant:
             await mark_used(relevant)
-    block = _build_block(rows, query, budget, profile_text=profile_text, relevant=relevant)
+    block = _build_block(rows, query, budget, profile_text=profile_text, relevant=relevant,
+                         own=str(getattr(agent, 'id', '') or ''))
     if key is not None:
         _block_cache[key] = (print_key, block)
         _block_cache.move_to_end(key)
@@ -519,7 +545,7 @@ async def prompt_block(user_id: str | None, agent: Any, query: str = '',
 
 
 def _build_block(rows: list[Memory], query: str, budget: int, *, profile_text: str = '',
-                 relevant: list[Memory] | None = None) -> str:
+                 relevant: list[Memory] | None = None, own: str = '') -> str:
     pinned = [r for r in rows if r.pinned]
     rest = [r for r in rows if not r.pinned]
     lines: list[str] = []
@@ -536,7 +562,11 @@ def _build_block(rows: list[Memory], query: str, budget: int, *, profile_text: s
         else:
             ordered = pinned + rank(rest, query)
     for row in ordered:
-        line = f"- {row.content}" + (" [this agent only]" if row.scope == 'agent' else '') + f" (id {short_id(row)})"
+        if row.kind == 'lesson':
+            tag = " [lesson from your own past work]" if row.agent_id == own else " [lesson from a team-mate's work]"
+        else:
+            tag = " [this agent only]" if row.scope == 'agent' else ''
+        line = f"- {row.content}{tag} (id {short_id(row)})"
         if used + len(line) > budget and not row.pinned:
             left_out += 1
             continue

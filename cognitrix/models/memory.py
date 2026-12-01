@@ -14,8 +14,9 @@ from pydantic import field_validator
 SCOPES = ('global', 'agent', 'project')
 SOURCES = ('user', 'agent', 'import', 'dream')
 AUTO_SAVE_MODES = ('auto', 'ask', 'explicit')
-KINDS = ('about', 'preference', 'person', 'project', 'howto', 'other')
-"""What a memory is about. '' means not sorted yet (dream mode sorts them)."""
+KINDS = ('about', 'preference', 'person', 'project', 'howto', 'other', 'lesson')
+"""What a memory is about. '' means not sorted yet (dream mode sorts them).
+'lesson' is something an agent learned about doing its own work (cognitrix/memory/review.py)."""
 CHANGE_ACTIONS = ('create', 'update', 'delete', 'approve')
 
 

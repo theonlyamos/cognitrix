@@ -400,6 +400,7 @@ _USAGE_MIGRATION_COLUMNS = (
 
 _TEAM_MIGRATION_COLUMNS = (
     ('owner_id', 'TEXT'),
+    ('share_lessons', 'INTEGER'),
 )
 
 _ARTIFACT_MIGRATION_COLUMNS = (

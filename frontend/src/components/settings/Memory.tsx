@@ -317,6 +317,7 @@ function kindLabel(kind: string) {
     case 'person': return 'PERSON';
     case 'project': return 'PROJECT';
     case 'howto': return 'HOW-TO';
+    case 'lesson': return 'LESSON';
     default: return 'OTHER';
   }
 }

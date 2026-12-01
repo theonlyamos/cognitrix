@@ -68,6 +68,7 @@ MEMORIES_MAX_CHARS = 6_000
 RELATED_SKILLS = 3
 SKILL_SIMILAR = 0.9
 MAX_FACTS = 5
+MAX_LESSONS = 3
 KNOWLEDGE_MAX_CHARS = 6_000
 COLLECTION_NAME = 'Learned from work'
 MIN_HOURS_BETWEEN = 20
@@ -354,10 +355,11 @@ You get:
 - <related_skills>: the full instructions of the existing skills closest to this work. Only these can be improved.
 
 Return one JSON object:
-{{"summary": "one sentence on what the work was", "completed": true, "facts": [...], "skill": null, "knowledge": null}}
+{{"summary": "one sentence on what the work was", "completed": true, "facts": [...], "lessons": [...], "skill": null, "knowledge": null}}
 
 - "completed": true when the job the person asked for got done.
 - "facts" (at most {MAX_FACTS}, usually none): lasting facts about the person, their work, the people and tools they use, or how they like things done, that the work shows clearly and <memories> doesn't have yet. Each is {{"content": "one fact, in the third person, at most 300 characters", "kind": "about|preference|person|project|howto|other", "evidence": "the words that show it"}}. Never one-off details of this job, guesses, moods, or secrets (passwords, keys, tokens).
+- "lessons" (at most {MAX_LESSONS}, usually none): what the agent that did this work should do differently, or keep doing, the next time it does any work like it. Take them only from what the transcript shows: something that went wrong and what fixed it, something the person corrected, or a way of working the person said they liked. Each is {{"content": "one instruction to the agent, starting with a verb, at most 300 characters", "evidence": "the words that show it"}}. Not facts about the person (those are "facts"), not the steps of one job (that is a "skill"), nothing that only mattered this once.
 - "skill": when "completed" is true and the job is one a person could ask for again (checking, fetching, reporting, preparing, fixing something) and doing it took tool calls or a correction. A dead end the agent hit, a better command it switched to, or an output format the person asked for are exactly what a skill should keep, so the next agent goes straight to what worked. Write the most direct way to do it: the steps and tools that worked, in order, without the dead ends, retries and corrections, plus what the person corrected. Generalise: replace this job's names, dates and values with inputs. Shape: {{"update": "", "name": "2 to 5 lowercase words joined by dashes", "description": "one sentence saying when to use it", "body": "Markdown with ## When to use, ## Inputs, ## Steps (numbered, naming the tools), ## Decision rules, ## Output, ## Ask first"}}.
   When a skill in <related_skills> already covers this job, improve it instead: set "update" to its name and "body" to the whole improved instructions, keeping what is still right. Don't make a new skill that does what a listed skill does; give null instead. Use null when there is nothing new worth keeping.
 - "knowledge": reference material the work turned up that the next agent doing the same job would need and couldn't easily find again: where things live, IDs, settings, figures, contacts' roles, formats that worked. Not facts about the person and not steps (those go in a skill). Shape: {{"title": "a short title", "content": "Markdown, at most {KNOWLEDGE_MAX_CHARS} characters"}}. Usually null.
@@ -420,10 +422,12 @@ def parse_reply(text: str) -> dict[str, Any]:
     facts = data.get('facts')
     skill = data.get('skill')
     note = data.get('knowledge')
+    lessons = data.get('lessons')
     return {
         'summary': ' '.join(str(data.get('summary') or '').split())[:300],
         'completed': bool(data.get('completed')),
         'facts': [f for f in facts if isinstance(f, dict)][:MAX_FACTS] if isinstance(facts, list) else [],
+        'lessons': [x for x in lessons if isinstance(x, dict)][:MAX_LESSONS] if isinstance(lessons, list) else [],
         'skill': skill if isinstance(skill, dict) and skill.get('body') else None,
         'knowledge': note if isinstance(note, dict) and note.get('content') else None,
     }
@@ -468,6 +472,31 @@ async def _save_facts(user_id: str, run_id: str, work: Work, facts: list[dict[st
             continue
         await _record(user_id, run_id, work, 'memory', action='proposed' if pending else 'created',
                       target_id=str(row.id), content=row.content)
+        count += 1
+    return count
+
+
+async def _save_lessons(user_id: str, run_id: str, work: Work, lessons: list[dict[str, Any]]) -> int:
+    """What the agent that did the work learned about its own work: memories only it
+    (and, in a team that shares lessons, its team-mates) reads."""
+    settings = await saved.get_settings(user_id)
+    if not settings.enabled or not work.agent_id or getattr(work, 'imported', False):
+        return 0
+    pending = settings.auto_save != 'auto'
+    count = 0
+    for lesson in lessons:
+        try:
+            row, created = await saved.add(
+                user_id, lesson.get('content'), scope='agent', agent_id=work.agent_id, source='dream',
+                session_id=work.source_id if work.kind == 'chat' else '', kind='lesson', pending=pending,
+                by='dream', dream_id=f'review:{run_id}')
+        except saved.MemoryError_ as exc:
+            logger.debug('Review skipped a lesson: %s', exc.message)
+            continue
+        if not created:
+            continue
+        await _record(user_id, run_id, work, 'memory', action='proposed' if pending else 'created',
+                      target_id=str(row.id), content=row.content, name='lesson')
         count += 1
     return count
 
@@ -662,6 +691,9 @@ def _summary(counts: dict[str, int]) -> str:
     if counts.get('facts'):
         n = counts['facts']
         parts.append(f"kept {n} fact{'s' if n != 1 else ''} about you")
+    if counts.get('lessons'):
+        n = counts['lessons']
+        parts.append(f"gave your agents {n} lesson{'s' if n != 1 else ''} from their own work")
     if counts.get('notes'):
         n = counts['notes']
         parts.append(f"saved {n} note{'s' if n != 1 else ''} to Knowledge")
@@ -704,7 +736,7 @@ async def run_review(user_id: str, trigger: str = 'manual', *, run: ReviewRun | 
             idle = now - (timedelta(minutes=IDLE_MINUTES_MANUAL) if trigger == 'manual'
                           else timedelta(hours=IDLE_HOURS))
             work = await finished_work(user_id, since=since, idle=idle)
-            counts = {'reviewed': 0, 'facts': 0, 'skills_new': 0, 'skills_improved': 0, 'notes': 0, 'short': 0}
+            counts = {'reviewed': 0, 'facts': 0, 'lessons': 0, 'skills_new': 0, 'skills_improved': 0, 'notes': 0, 'short': 0}
             for item in [w for w in work if w.short]:
                 await _mark(user_id, run_id, item, 'short')
                 counts['short'] += 1
@@ -763,6 +795,10 @@ async def run_review(user_id: str, trigger: str = 'manual', *, run: ReviewRun | 
                     n = await _save_facts(user_id, run_id, item, plan['facts'])
                     counts['facts'] += n
                     learned += n
+                if plan['lessons']:
+                    n = await _save_lessons(user_id, run_id, item, plan['lessons'])
+                    counts['lessons'] += n
+                    learned += n
                 if plan['skill'] and plan['completed']:
                     made = await _save_skill(user_id, run_id, item, plan['skill'], related)
                     if made:
@@ -779,7 +815,7 @@ async def run_review(user_id: str, trigger: str = 'manual', *, run: ReviewRun | 
                                     error="The model couldn't read the chats")
             summary = _summary(counts)
             done = await finish(DONE, summary, counts)
-            if counts['facts'] or counts['skills_new'] or counts['skills_improved'] or counts['notes']:
+            if counts['facts'] or counts['lessons'] or counts['skills_new'] or counts['skills_improved'] or counts['notes']:
                 await _tell(user_id, summary)
             if counts['skills_new'] or counts['skills_improved']:
                 from cognitrix.skills import notion_backup as skills_backup
