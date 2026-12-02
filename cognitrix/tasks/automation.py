@@ -135,6 +135,9 @@ class TaskTrigger(Model):
     """A webhook URL secret made by an agent, sealed, waiting for the owner to
     copy it once in the app (Task › Notes and triggers). Never in tool output."""
     pending_secret_until: str | None = None
+    credential_name: str | None = None
+    """A webhook whose URL an agent may send on: the saved sign-in (owner's
+    vault) holding the URL, usable only for the hosts it names."""
 
     @validator('enabled', pre=True)
     def _null_enabled(cls, value):
@@ -197,6 +200,7 @@ def public_trigger(trigger: TaskTrigger) -> dict[str, Any]:
         'secret_waiting': bool(data.get('pending_secret'))
         and str(data.get('pending_secret_until') or '') > utcnow_str(),
         'created_by_agent': data.get('created_by_agent') or None,
+        'credential_name': data.get('credential_name') or None,
         **_watch_view(trigger),
     }
 

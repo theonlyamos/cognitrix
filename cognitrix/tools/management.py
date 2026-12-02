@@ -157,7 +157,7 @@ TRIGGERS_SCHEMA = {
         'type': 'object',
         'properties': {
             'kind': {'type': 'string', 'enum': ['webhook', 'gmail', 'page', 'feed', 'folder', 'calendar'],
-                     'description': 'webhook: a secret URL the person copies from the task page; gmail: new '
+                     'description': 'webhook: a secret URL (shown to you, since you made the task); gmail: new '
                                     'mail; page: a web page changes; feed: new RSS/Atom/YouTube items; folder: '
                                     'new or changed files; calendar: an event is about to start'},
             'name': {'type': 'string', 'description': 'A short name for the trigger'},
@@ -167,6 +167,9 @@ TRIGGERS_SCHEMA = {
                                                        'text in the event title'},
             'every_minutes': {'type': 'integer', 'description': 'page/feed/folder/calendar: how often to look'},
             'lead_minutes': {'type': 'integer', 'description': 'calendar: minutes before the event starts'},
+            'send_to_hosts': {'type': 'array', 'items': {'type': 'string'},
+                              'description': 'webhook, optional: exact API hosts (e.g. api.github.com) '
+                                             'that may also get the URL as a {{secret:NAME}} placeholder'},
         },
         'required': ['kind'],
     },

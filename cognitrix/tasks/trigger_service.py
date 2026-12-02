@@ -119,7 +119,9 @@ def _app_label(kind: str) -> str:
 
 async def create(task: Any, who: TriggerAuthority, *, kind: str = WEBHOOK, name: str = '', match: str = '',
                  target: str = '', every_minutes: int | None = None, lead_minutes: int | None = None,
-                 agent: Any = None, runner_id: str | None = None) -> tuple[TaskTrigger, str | None, str | None]:
+                 agent: Any = None, runner_id: str | None = None,
+                 send_to_hosts: list[str] | None = None,
+                 show_agent: bool = False) -> tuple[TaskTrigger, str | None, str | None]:
     """Add a trigger to ``task``. Returns (trigger, webhook secret, note).
 
     The secret comes back only for a webhook a person made (an agent's waits
@@ -127,6 +129,9 @@ async def create(task: Any, who: TriggerAuthority, *, kind: str = WEBHOOK, name:
     and ``runner_id`` an agent to assign when the task has none yet: that only
     happens once everything else checked out, and only if the task still has
     no agent then. The note says who runs the task when it was assigned here.
+    ``send_to_hosts`` (webhooks only) saves the URL as a sign-in the agent may
+    send to those hosts only (``share_url``). ``show_agent`` returns the
+    secret to the agent too: only for a task that agent made (or is making).
     """
     from cognitrix.tasks import watch_triggers as watch
 
@@ -135,6 +140,11 @@ async def create(task: Any, who: TriggerAuthority, *, kind: str = WEBHOOK, name:
         raise TriggerError('Pull request triggers are added with Watch Pull Request')
     if kind not in creatable_kinds():
         raise TriggerError(f'Unknown kind of trigger "{kind}". Use one of: {", ".join(creatable_kinds())}')
+    hosts = clean_hosts(send_to_hosts)
+    if hosts and kind != WEBHOOK:
+        raise TriggerError('Only a webhook has a URL to send to other services')
+    if hosts and not who.owner:
+        raise TriggerError('Saving the URL for other services needs a signed-in person')
     runners = [str(a) for a in task.assigned_agents or []] or ([str(runner_id)] if runner_id else [])
     if not runners:
         raise TriggerError('Assign an agent or team to the task first')
@@ -218,7 +228,10 @@ async def create(task: Any, who: TriggerAuthority, *, kind: str = WEBHOOK, name:
     if agent is not None:
         _hold_secret(trigger, token)
     await trigger.save()
-    return trigger, None if agent is not None else token, await _assign_runner(task, runner_id)
+    if hosts:
+        await share_url(trigger, token, hosts, who.owner, agent, task)
+    shown = token if agent is None or show_agent else None
+    return trigger, shown, await _assign_runner(task, runner_id)
 
 
 def _minutes(kind: str, every_minutes: Any, lead: int) -> int:
@@ -277,19 +290,159 @@ async def reveal(trigger: TaskTrigger) -> str:
     return token
 
 
+# --- sending a webhook URL to another service ----------------------------------------
+
+MAX_SEND_HOSTS = 5
+
+
+def clean_hosts(hosts: Any) -> list[str]:
+    """Exact host names a webhook URL may be sent to. No wildcards: an agent
+    names the service it registers the URL with, nothing broader."""
+    if hosts in (None, '', []):
+        return []
+    if isinstance(hosts, str):
+        hosts = [h for h in hosts.replace(',', ' ').split() if h]
+    if not isinstance(hosts, list):
+        raise TriggerError('send_to_hosts must be a list of host names, like ["api.github.com"]')
+    from cognitrix.credentials import normalize_host
+
+    out: list[str] = []
+    for raw in hosts:
+        try:
+            host = normalize_host(str(raw))
+        except ValueError as exc:
+            raise TriggerError(str(exc)) from None
+        if '*' in host:
+            raise TriggerError(f"'{raw}' is a pattern. Name the exact host the URL goes to, like api.github.com")
+        if host not in out:
+            out.append(host)
+    if len(out) > MAX_SEND_HOSTS:
+        raise TriggerError(f'Name at most {MAX_SEND_HOSTS} hosts')
+    return out
+
+
+def full_hook_url(trigger_id: str, token: str) -> tuple[str, bool]:
+    """The webhook's full URL, and whether services on the internet can reach it."""
+    from cognitrix.common import addresses
+    from cognitrix.config import API_VERSION
+
+    path = f'/api/{API_VERSION}/hooks/{trigger_id}/{token}'
+    base = (addresses.hooks_url() or '').rstrip('/')
+    if base:
+        return base + path, True
+    people = (addresses.people_url() or '').rstrip('/')
+    return (people + path) if people else path, False
+
+
+def _credential_name(trigger: TaskTrigger, taken: set[str]) -> str:
+    import re
+
+    slug = re.sub(r'[^A-Z0-9]+', '_', str(trigger.name or 'WEBHOOK').upper()).strip('_')[:40] or 'HOOK'
+    base = f'WEBHOOK_{slug}' if not slug.startswith('WEBHOOK') else slug
+    name, n = base, 2
+    while name in taken:
+        name, n = f'{base}_{n}', n + 1
+    return name[:64]
+
+
+async def share_url(trigger: TaskTrigger, token: str, hosts: list[str], owner: str, agent: Any = None,
+                    task: Any = None) -> str:
+    """Save the webhook URL as one of the owner's saved sign-ins, so an agent can
+    register it with another service without ever seeing it.
+
+    The agent writes ``{{secret:NAME}}`` in an Http Request; the app fills the
+    URL in only for a request to ``hosts`` (exact names), and scrubs it out of
+    every tool result. ``hosts`` empty keeps the hosts already saved (a new URL
+    for the same services). The calling agent may use it even when its saved
+    sign-ins are limited to a list: it is a sign-in it made, for this URL only.
+    """
+    from cognitrix.credentials import forget_cached, hint_for, load_rows, seal_secret
+    from cognitrix.models.credential import Credential
+
+    if not owner:
+        raise TriggerError('Saving the URL for other services needs a signed-in person')
+    url, _reachable = full_hook_url(str(trigger.id), token)
+    values = {'value': url}
+    rows = await load_rows(owner)
+    row = next((r for r in rows if trigger.credential_name and r.name == trigger.credential_name), None)
+    what = f"task '{getattr(task, 'title', '') or trigger.task_id}'"
+    description = (f'Webhook URL that starts a run of {what} (trigger "{trigger.name}"). '
+                   'Put {{secret:NAME}} where a service asks for the webhook or payload URL.')
+    if row is not None:
+        changes: dict[str, Any] = {'secret': seal_secret(values), 'hint': hint_for(values)}
+        if hosts:
+            changes['allowed_hosts'] = hosts
+        await Credential.update_one({'id': row.id}, changes)
+        name = row.name
+    else:
+        name = _credential_name(trigger, {r.name for r in rows})
+        await Credential(owner_id=owner, name=name, kind='token',
+                         description=description.replace('NAME', name)[:500],
+                         allowed_hosts=hosts, secret=seal_secret(values), hint=hint_for(values)).save()
+        await TaskTrigger.update_one({'id': trigger.id}, {'credential_name': name})
+        trigger.credential_name = name
+    forget_cached(owner)
+    await _let_agent_use(agent, name)
+    return name
+
+
+async def _let_agent_use(agent: Any, name: str) -> None:
+    allowed = getattr(agent, 'credentials', None)
+    if not isinstance(allowed, list) or name in allowed or not getattr(agent, 'id', None):
+        return
+    try:
+        from cognitrix.agents import Agent
+
+        stored = await Agent.get(str(agent.id))
+        if stored is None or not isinstance(getattr(stored, 'credentials', None), list):
+            return
+        await Agent.update_one({'id': stored.id}, {'credentials': [*stored.credentials, name]})
+        agent.credentials = [*allowed, name]
+    except Exception:
+        logger.exception('Could not let agent %s use %s', getattr(agent, 'id', ''), name)
+
+
+async def _drop_saved_url(owner: str, name: str) -> None:
+    from cognitrix.credentials import forget_cached
+    from cognitrix.models.credential import Credential
+
+    try:
+        await Credential.delete_many({'owner_id': owner, 'name': name})
+        forget_cached(owner)
+    except Exception:
+        logger.exception('Could not remove the saved webhook URL %s', name)
+
+
+async def saved_url_hosts(trigger: TaskTrigger) -> list[str]:
+    if not trigger.credential_name or not trigger.owner_id:
+        return []
+    from cognitrix.credentials import find_row
+
+    row = await find_row(str(trigger.owner_id), trigger.credential_name)
+    return list(getattr(row, 'allowed_hosts', None) or []) if row is not None else []
+
+
 # --- update ---------------------------------------------------------------------
 
 async def update(trigger: TaskTrigger, who: TriggerAuthority, *, name: str | None = None,
                  enabled: bool | None = None, match: str | None = None, every_minutes: int | None = None,
                  lead_minutes: int | None = None, new_secret: bool = False,
-                 agent: Any = None) -> tuple[TaskTrigger, str | None]:
+                 agent: Any = None, send_to_hosts: list[str] | None = None,
+                 show_agent: bool = False) -> tuple[TaskTrigger, str | None]:
     """Rename, pause or resume, change what a trigger watches, or give a webhook
     a new secret. Only what is passed changes. Everything is checked before
-    anything is saved. Returns (trigger, new secret for a person's call)."""
+    anything is saved. Returns (trigger, new secret for a person's call, or
+    for an agent's call when ``show_agent``: a task that agent made)."""
     from cognitrix.tasks import watch_triggers as watch
 
     if new_secret and trigger.kind != WEBHOOK:
         raise TriggerError('Only webhook triggers have a URL')
+    hosts = clean_hosts(send_to_hosts)
+    if hosts and not new_secret:
+        raise TriggerError('Name the hosts together with a new URL (new_webhook_url): '
+                           'the current URL is not kept anywhere it could be sent from.')
+    if hosts and not who.owner:
+        raise TriggerError('Saving the URL for other services needs a signed-in person')
     was_enabled = bool(trigger.enabled)
     if enabled and not was_enabled and trigger.kind == GITHUB_KIND:
         await _require_live_pr_watch(trigger)
@@ -337,7 +490,11 @@ async def update(trigger: TaskTrigger, who: TriggerAuthority, *, name: str | Non
         await TaskTrigger.update_one({'id': trigger.id}, dict(updates))
         for key, value in updates.items():
             setattr(trigger, key, value)
-    return trigger, (token if agent is None else None)
+    if token and (hosts or trigger.credential_name):
+        # The saved copy follows the new URL (and an app rotation), so what an
+        # agent sends out is never a dead address.
+        await share_url(trigger, token, hosts, str(trigger.owner_id or who.owner or ''), agent)
+    return trigger, (token if agent is None or show_agent else None)
 
 
 async def _require_live_pr_watch(trigger: TaskTrigger) -> None:
@@ -373,6 +530,8 @@ async def delete(trigger: TaskTrigger) -> None:
             if watch.status == pr_watch.WATCHING:
                 await pr_watch.stop(watch, 'Its trigger was deleted from the task.')
             await pr_watch.PullRequestWatch.delete_many({'id': watch.id})
+    if trigger.credential_name and trigger.owner_id:
+        await _drop_saved_url(str(trigger.owner_id), trigger.credential_name)
     await TaskTrigger.delete_many({'id': trigger.id})
     for event in await TriggerEvent.find({'trigger_id': trigger.id, 'status': PENDING}) or []:
         await TriggerEvent.update_one({'id': event.id, 'status': PENDING},

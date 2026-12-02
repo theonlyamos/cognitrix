@@ -19,6 +19,7 @@ async def db(tmp_path, monkeypatch):
 
     from cognitrix.config import _patch_odbms_sqlite
     from cognitrix.models.api_key import APIKey
+    from cognitrix.models.credential import Credential
     from cognitrix.models.user import User
     from cognitrix.tasks.pr_watch import PullRequestWatch
     from cognitrix.tasks.run import TaskRunHead
@@ -30,7 +31,7 @@ async def db(tmp_path, monkeypatch):
         DBMS.initialize('sqlite', database=db_file)
     _patch_odbms_sqlite()
     for model in (Task, TaskRun, TaskRunHead, TaskTrigger, TriggerEvent, AgentNotification, APIKey,
-                  PullRequestWatch, User):
+                  PullRequestWatch, User, Credential):
         create = getattr(model, '_create_table_async', None) or model.create_table
         await create()
     real_get = User.get
@@ -143,6 +144,82 @@ async def test_agent_webhook_url_waits_for_the_owner_and_shows_once(db):
     with pytest.raises(HTTPException) as other:
         await automations.reveal_trigger_url(task.id, row.id, _ctx('intruder'))
     assert other.value.status_code == 404
+
+
+def _url_in(text):
+    return next((word for line in text.splitlines() for word in line.split() if '/hooks/' in word), None)
+
+
+class Other(Me):
+    id = 'agent-other'
+
+
+@pytest.mark.asyncio
+async def test_an_agent_sees_the_webhook_url_of_a_task_it_made(db):
+    from cognitrix.tools.triggers import add_task_trigger, update_task_trigger
+
+    task = await _task(created_by={'agent_id': 'agent-me', 'user_id': 'u1'})
+    with _as('u1'):
+        mine = await add_task_trigger.run('webhook', task_ref='Watch prices', name='CI', parent=Me())
+        theirs = await add_task_trigger.run('webhook', task_ref='Watch prices', name='Other', parent=Other())
+    assert mine.outcome.status == 'success' and theirs.outcome.status == 'success'
+    row = next(r for r in await TaskTrigger.find({'task_id': str(task.id)}) if r.name == 'CI')
+    url = _url_in(mine.outcome.text)
+    assert url and url.startswith('https://cog.example/') and token_matches(row, url.rsplit('/', 1)[-1])
+    assert _url_in(theirs.outcome.text) is None, 'an agent that did not make the task never sees it'
+    with _as('u1'):
+        new = await update_task_trigger.run('CI', task_ref='Watch prices', new_webhook_url=True, parent=Me())
+        other_new = await update_task_trigger.run('Other', task_ref='Watch prices', new_webhook_url=True,
+                                                  parent=Me())
+    new_url = _url_in(new.outcome.text)
+    assert new_url and new_url != url and token_matches(await TaskTrigger.get(row.id), new_url.rsplit('/', 1)[-1])
+    assert _url_in(other_new.outcome.text), 'its own task, whoever made the trigger'
+
+
+@pytest.mark.asyncio
+async def test_send_to_hosts_saves_the_url_as_a_sign_in_for_exact_hosts(db, monkeypatch):
+    from cognitrix import agents
+    from cognitrix.credentials import find_row, open_secret
+    from cognitrix.tools.triggers import add_task_trigger, delete_task_trigger, update_task_trigger
+
+    saved: dict = {}
+
+    async def get_agent(agent_id, *a, **k):
+        return SimpleNamespace(id=agent_id, credentials=['GITHUB_TOKEN'])
+
+    async def update_agent(query, changes, *a, **k):
+        saved.update(changes)
+
+    monkeypatch.setattr(agents.Agent, 'get', get_agent)
+    monkeypatch.setattr(agents.Agent, 'update_one', update_agent)
+
+    class Limited(Me):
+        credentials = ['GITHUB_TOKEN']
+
+    task = await _task()
+    with _as('u1'):
+        star = await add_task_trigger.run('webhook', task_ref='Watch prices', send_to_hosts=['*.github.com'],
+                                          parent=Limited())
+        out = await add_task_trigger.run('webhook', task_ref='Watch prices', name='Pushes',
+                                         send_to_hosts=['https://api.github.com/'], parent=Limited())
+    assert star.outcome.status != 'success' and 'exact host' in star.outcome.error.message
+    assert out.outcome.status == 'success', out.outcome
+    [row] = await TaskTrigger.find({'task_id': str(task.id)})
+    assert row.credential_name == 'WEBHOOK_PUSHES' and _url_in(out.outcome.text) is None
+    assert '{{secret:WEBHOOK_PUSHES}}' in out.outcome.text and 'api.github.com' in out.outcome.text
+    cred = await find_row('u1', 'WEBHOOK_PUSHES')
+    assert cred.allowed_hosts == ['api.github.com'] and cred.kind == 'token'
+    first = open_secret(cred)['value']
+    assert token_matches(row, first.rsplit('/', 1)[-1])
+    assert saved['credentials'] == ['GITHUB_TOKEN', 'WEBHOOK_PUSHES'], 'the agent may use the sign-in it made'
+
+    with _as('u1'):
+        await update_task_trigger.run('Pushes', task_ref='Watch prices', new_webhook_url=True, parent=Limited())
+    second = open_secret(await find_row('u1', 'WEBHOOK_PUSHES'))['value']
+    assert second != first and token_matches(await TaskTrigger.get(row.id), second.rsplit('/', 1)[-1])
+    with _as('u1'):
+        await delete_task_trigger.run('Pushes', task_ref='Watch prices')
+    assert await find_row('u1', 'WEBHOOK_PUSHES') is None
 
 
 @pytest.mark.asyncio
@@ -454,7 +531,10 @@ async def test_create_task_adds_triggers_and_needs_a_kind_for_each(db):
     [task] = [t for t in await Task.all() if t.title == 'Release notes']
     assert task.assigned_agents == ['agent-me'] and task.schedule_enabled is False
     [row] = await TaskTrigger.find({'task_id': str(task.id)})
-    assert row.name == 'GitHub release' and row.pending_secret and '/hooks/' not in out.outcome.text
+    # The agent is making this task, so it sees the URL (to register it itself).
+    url = next(line for line in out.outcome.text.splitlines() if '/hooks/' in line).split()[-1]
+    assert row.name == 'GitHub release' and url.endswith(f'/hooks/{row.id}/' + url.rsplit('/', 1)[-1])
+    assert token_matches(row, url.rsplit('/', 1)[-1])
     assert any('telepathy' in w and 'not added' in w for w in out.outcome.warnings)
     assert no_kind.outcome.status != 'success' and 'kind' in no_kind.outcome.error.message
     assert not [t for t in await Task.all() if t.title == 'Feed']
