@@ -10,6 +10,7 @@ import { themeTokens } from '@/lib/theme/themes';
 import { cn } from '@/lib/utils';
 import { buttonClass, primaryButtonClass } from './ui';
 import { tr } from '@/lib/i18n';
+import { useReducedMotion } from '@/hooks/useReducedMotion';
 
 function PasteDialog({ onDone, onClose }: { onDone: (art: Artwork) => void; onClose: () => void }) {
   const [text, setText] = useState('');
@@ -57,6 +58,7 @@ export function ArtworkPicker() {
   const override = selection.artwork[shown.id];
   const tokens = useMemo(() => themeTokens(shown, appearance), [shown, appearance]);
   const colors = useMemo(() => artworkColors(tokens, tokens.bg), [tokens]);
+  const still = useReducedMotion();
   const [pasting, setPasting] = useState(false);
   const [error, setError] = useState('');
   const [strength, setStrength] = useState(current?.strength ?? DEFAULT_STRENGTH);
@@ -123,7 +125,7 @@ export function ArtworkPicker() {
                   className={cn('w-full rounded-[10px] border p-1.5 text-left transition-colors',
                     selectedKey === o.key ? 'border-accent ring-1 ring-accent' : 'border-line hover:border-fg-dim')}>
                   <span className="relative grid aspect-[5/2] place-items-center overflow-hidden rounded-md border border-line" style={{ background: tokens.bg }}>
-                    {svg ? <img src={artworkImage(svg, colors)} alt="" className="h-full w-full object-cover" />
+                    {svg ? <img src={artworkImage(svg, colors, still)} alt="" className="h-full w-full object-cover" />
                       : <span className="text-[11.5px]" style={{ color: tokens['fg-dim'] }}>{tr('ui.settings.artworkPicker.noArtwork')}</span>}
                   </span>
                   <span className={cn('mt-1 block truncate text-[12px]', removable && 'pr-5')} title={o.label}>{o.label}</span>

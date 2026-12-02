@@ -93,7 +93,8 @@ def fitting_artwork(name: str, accent: str = '') -> str:
     return 'moon-cat'
 
 
-_DRAW_NEXT = ('Next, without waiting to be asked: draw artwork that fits this theme and its mood, and set it '
+_DRAW_NEXT = ('Next, without waiting to be asked: draw animated artwork (gentle SMIL animation, see "artwork") '
+              'that fits this theme and its mood, and set it '
               'with set_theme action "artwork" (svg, name{theme}). Use the theme words (accent, fg, warn, ...) as '
               'colours. Skip this only if the person said they want no artwork.')
 
@@ -144,7 +145,7 @@ async def set_theme(action: str, theme: str = '', mode: str = '', name: str = ''
       version, the dark version, or both: *_background, *_text, *_accent). The app derives panels,
       borders and secondary colours and keeps text readable. contrast: 0-100 (default 50).
       Saving under an existing name replaces that theme (keeping its artwork unless you give new).
-      ALWAYS give svg too: a drawing that fits the theme's mood (see "artwork" for the rules). The
+      ALWAYS give svg too: an animated drawing that fits the theme's mood (see "artwork" for the rules). The
       person expects every theme an agent makes or changes to come with fitting artwork, without
       asking for it. Only leave it out if they said they want no artwork (then artwork: "none").
       Without svg the theme gets the closest built-in drawing and you are asked to draw one.
@@ -157,7 +158,16 @@ async def set_theme(action: str, theme: str = '', mode: str = '', name: str = ''
       the lower half, the ground along the bottom, and the main subjects in the middle two thirds of
       the width (the sides are cropped on narrow windows). Keep the top half quiet, since messages
       are read over it. Shapes only: path, circle, ellipse, rect, line, polyline, polygon, g, linearGradient,
-      radialGradient, mask, feGaussianBlur. No text, images, scripts or styles. Colours are theme words
+      radialGradient, mask, feGaussianBlur. No text, images, scripts or styles. Make it ANIMATED: add
+      gentle SMIL animation inside the shapes (animate, animateTransform, animateMotion, set), such as
+      stars that twinkle, clouds or waves that drift, a glow that breathes. Keep it slow and calm
+      (dur 4s-30s, repeatCount="indefinite", no flashing), move only a few shapes, and keep the top half
+      quiet. Each animation changes its parent shape only: attributeName is one the shape may set
+      (opacity, fill, stroke, cx, r, d, stroke-dashoffset...; transform via animateTransform), and the
+      values use the same rules as still attributes. Example:
+      <circle cx="300" cy="90" r="2" fill="fg"><animate attributeName="opacity" values="0.2;0.9;0.2"
+      dur="6s" repeatCount="indefinite"/></circle>. People who ask their computer for less motion see it
+      still. Only leave the animation out if the person asked for a still drawing. Colours are theme words
       so the drawing follows the theme: accent, fg (text), fg-dim, warn, info, violet, ok, danger,
       panel-2, and surface (what the drawing sits on; use it to hide shapes behind others). Use
       opacity for softer tones. Keep it under 24 KB. Applies to the themes in use, or to `theme`.

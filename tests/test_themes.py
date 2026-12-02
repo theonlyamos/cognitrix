@@ -478,3 +478,45 @@ async def test_themes_agents_make_always_get_artwork(db):
         await themes._save(uid, {'themes': json.dumps(custom)})
         assert 'no artwork yet' in _text(await _tool(action='apply', theme='Old'))
         assert '\n' not in _text(await _tool(action='apply', theme='Nord'))
+
+
+ANIMATED_DIRTY = (
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 400 160">'
+    '<circle cx="10" cy="10" r="2" fill="text">'
+    '<animate attributeName="opacity" values="0.2; 0.9;0.2" dur="6s" begin="0s;b.end+1s" repeatCount="indefinite"/>'
+    '<animate attributeName="fill" values="accent;violet" dur="8s" fill="freeze"/>'
+    '<animate attributeName="href" to="javascript:x" dur="1s"/>'
+    '<set attributeName="fill" to="url(https://evil)" begin="click"/>'
+    '<animate attributeName="r" from="1" to="javascript:x" dur="1s" onbegin="x()"/>'
+    '<animate xlink:href="#other" attributeName="cx" to="20" dur="2s"><script>x</script></animate>'
+    '</circle>'
+    '<g><animateTransform attributeName="transform" type="rotate" values="0 200 80;360 200 80" dur="30s"'
+    ' repeatCount="indefinite"/><animateTransform type="matrix" to="url(x)" dur="2s"/></g>'
+    '<path d="M0 0L9 9"><animateMotion id="b" path="M0 0 L 10 10" dur="12s" rotate="auto" keyPoints="0;1"'
+    ' keyTimes="0;1" calcMode="linear"/></path>'
+    '</svg>')
+ANIMATED_CLEAN = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 160">'
+    '<circle cx="10" cy="10" r="2" fill="fg">'
+    '<animate attributeName="opacity" values="0.2;0.9;0.2" dur="6s" begin="0s;b.end+1s" repeatCount="indefinite"/>'
+    '<animate attributeName="fill" values="accent;violet" dur="8s" fill="freeze"/>'
+    '<set attributeName="fill"/>'
+    '<animate attributeName="r" from="1" dur="1s"/>'
+    '<animate attributeName="cx" to="20" dur="2s"/>'
+    '</circle>'
+    '<g><animateTransform attributeName="transform" type="rotate" values="0 200 80;360 200 80" dur="30s"'
+    ' repeatCount="indefinite"/><animateTransform dur="2s"/></g>'
+    '<path d="M0 0L9 9"><animateMotion id="b" path="M0 0 L 10 10" dur="12s" rotate="auto" keyPoints="0;1"'
+    ' keyTimes="0;1" calcMode="linear"/></path>'
+    '</svg>')
+
+
+def test_artwork_keeps_safe_animation():
+    from cognitrix import themes
+
+    clean = themes.clean_artwork_svg(ANIMATED_DIRTY)
+    assert clean == ANIMATED_CLEAN
+    assert themes.clean_artwork_svg(clean) == clean
+    # Nothing that points outside, runs code, or animates an attribute a drawing can't set survives.
+    for bad in ('href', 'javascript', 'evil', 'script', 'onbegin', 'click', 'matrix'):
+        assert bad not in clean
