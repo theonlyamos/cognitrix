@@ -56,6 +56,7 @@ export const ABILITIES: Ability[] = [
     get help() { return tr('ui.abilities.teamworkHelp'); },
     tools: [
       'Call Agent', 'List Agents', 'Assign Task', 'Create Task', 'Start Task', 'Get Task', 'List Tasks', 'Update Task',
+      'Add Task Trigger', 'List Task Triggers', 'Update Task Trigger', 'Delete Task Trigger',
       'Start Chat', 'Message Chat', 'Check Chat', 'Spawn Workers', 'Swarm',
     ],
   },

@@ -312,7 +312,7 @@ def _policy_action(tool: Any, risk: RiskAssessment) -> str:
 READ_ONLY_TOOLS = frozenset({
     'read', 'grep', 'glob', 'search', 'tavily_search', 'webfetch', 'web_fetch',
     'search_knowledge', 'search_chats', 'read_chat', 'check_chat',
-    'list_agents', 'list_tasks', 'get_task', 'list_mcp_tools', 'list_credentials',
+    'list_agents', 'list_tasks', 'get_task', 'list_task_triggers', 'list_mcp_tools', 'list_credentials',
     'load_skill', 'bash_output', 'list_windows', 'look_at_window', 'take_screenshot', 'list_tailnet_devices',
     # the check-in's own notes, alerts and offers
     'read_notes', 'update_notes', 'schedule_next_check', 'notify_me', 'offer_help',

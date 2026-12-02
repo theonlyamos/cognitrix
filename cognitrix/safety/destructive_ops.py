@@ -88,6 +88,8 @@ _KNOWN_LOW = frozenset({
     # looking at tasks, and starting or stopping a run (a stopped run can be
     # resumed; the run's own risky tool calls still ask)
     'list_tasks', 'get_task', 'start_task', 'cancel_task_run',
+    # a task's triggers: adding, changing, pausing or resuming one (removing one asks)
+    'add_task_trigger', 'list_task_triggers', 'update_task_trigger',
     'list_tailnet_devices',  # reads the tailnet's machine list (Run On Tailnet Device always asks, below)
     'run_mcp_tool',  # the MCP action itself is checked in the agent loop
     # always-on agents: notes and alerts go to the run's own owner

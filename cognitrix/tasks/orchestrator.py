@@ -232,6 +232,10 @@ def _add_automation_tools(roster: Sequence[Agent], offers: bool = False) -> None
     from cognitrix.tools.cards import CARD_TOOL_CATEGORY
 
     extra.extend(ToolManager.get_tools_by_category(CARD_TOOL_CATEGORY))
+    # Triggers: a run can make its own task (or another it may change) start on events.
+    from cognitrix.tools.triggers import TRIGGER_TOOL_CATEGORY
+
+    extra.extend(ToolManager.get_tools_by_category(TRIGGER_TOOL_CATEGORY))
     # Apps too: a task can publish an app and keep it current.
     from cognitrix.tools.hosted_apps import APP_TOOL_CATEGORY
 
@@ -332,9 +336,9 @@ async def _planner_plan(task: 'Task', roster: list[Agent], leader: Agent) -> lis
     # Automation tools are always available to every step; the planner
     # doesn't need to plan around them.
     tools = list({t.name: t for a in roster for t in (a.tools or [])
-                  if t.category != 'automation'}.values())
+                  if t.category not in ('automation', 'triggers')}.values())
     always = sorted({t.name for a in roster for t in (a.tools or [])
-                     if t.category == 'automation'})
+                     if t.category in ('automation', 'triggers')})
     plan = await StructuredPlanner(leader.llm).create_plan(
         _with_automation_brief(with_done_when(task.description, task)), roster, tools,
         always_available=always)

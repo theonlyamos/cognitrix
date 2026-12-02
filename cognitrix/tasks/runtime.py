@@ -698,12 +698,12 @@ def build_runtime_snapshot(
         )
     tools = _select_tools(agent, required_tools)
     if required_tools is not None and bool(agent.llm.supports_tool_use):
-        # Automation tools (notes, next check, notify) are available to every
-        # step, whatever tools the planner asked for.
+        # Automation tools (notes, next check, notify) and task triggers are
+        # available to every step, whatever tools the planner asked for.
         chosen = {tool.name for tool in tools}
         tools = [*tools, *(
             tool for tool in (agent.tools or [])
-            if tool.category in ("automation", "swarm") and tool.name not in chosen
+            if tool.category in ("automation", "swarm", "triggers") and tool.name not in chosen
         )]
     llm = agent.llm
     return AgentRuntimeSnapshot(

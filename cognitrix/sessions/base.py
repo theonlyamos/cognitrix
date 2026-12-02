@@ -818,10 +818,12 @@ class Session(Model):
                 from cognitrix.tools.artifact_pages import ARTIFACT_TOOL_CATEGORY
                 from cognitrix.tools.base import ToolManager
                 from cognitrix.tools.hosted_apps import APP_TOOL_CATEGORY
+                from cognitrix.tools.triggers import TRIGGER_TOOL_CATEGORY
 
                 names = {str(getattr(t, 'name', '')).lower() for t in agent.tools}
-                # Apps (Publish App, App Status) ride along with artifacts.
-                extra = [t for category in (ARTIFACT_TOOL_CATEGORY, APP_TOOL_CATEGORY)
+                # Apps (Publish App, App Status) ride along with artifacts, and so do
+                # task triggers (Add Task Trigger and friends: what starts a task's runs).
+                extra = [t for category in (ARTIFACT_TOOL_CATEGORY, APP_TOOL_CATEGORY, TRIGGER_TOOL_CATEGORY)
                          for t in ToolManager.get_tools_by_category(category)
                          if t.name.lower() not in names]
                 if extra:

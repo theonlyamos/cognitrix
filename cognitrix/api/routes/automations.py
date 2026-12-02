@@ -26,11 +26,7 @@ from cognitrix.tasks import Task
 from cognitrix.tasks.automation import (
     DISPATCHED,
     EVENT_MAX_BYTES,
-    GITHUB_KIND,
-    MAIL_KIND,
-    MATCH_MAX_CHARS,
     MAX_PENDING_EVENTS,
-    MAX_TRIGGERS_PER_TASK,
     NOTES_MAX_CHARS,
     PENDING,
     WAKE_FIELDS,
@@ -38,7 +34,6 @@ from cognitrix.tasks.automation import (
     TaskTrigger,
     TriggerEvent,
     dispatch_trigger_events,
-    new_trigger_token,
     public_notification,
     public_trigger,
     token_matches,
@@ -159,184 +154,69 @@ def _secret_response(trigger: TaskTrigger, token: str) -> dict[str, Any]:
     }
 
 
+def _trigger_authority(ctx: AuthContext):
+    from cognitrix.tasks.trigger_service import TriggerAuthority
+
+    requested_by, _actor = _run_identity(ctx)
+    authority_kind, authority_id = _run_authority(ctx)
+    return TriggerAuthority(owner=_user_key(ctx), requested_by=requested_by,
+                            authority_kind=authority_kind, authority_id=authority_id)
+
+
 @automations_api.get('/tasks/{task_id}/triggers')
 async def list_triggers(task_id: str, ctx: AuthContext = Depends(get_auth_context)):
+    from cognitrix.tasks import trigger_service
+
     task = _require_task_view(await _visible_task(task_id), ctx)
-    rows = await TaskTrigger.find({'task_id': task.id}) or []
-    rows.sort(key=lambda row: str(row.json().get('created_at') or ''))
-    return [public_trigger(row) for row in rows]
+    return [public_trigger(row) for row in await trigger_service.for_task(task)]
 
 
 @automations_api.post('/tasks/{task_id}/triggers', status_code=201)
 async def create_trigger(task_id: str, body: TriggerCreate, ctx: AuthContext = Depends(get_auth_context)):
-    """Create a webhook trigger. The secret URL is returned once, here."""
+    """Add a trigger. A webhook's secret URL is returned once, here."""
+    from cognitrix.tasks import trigger_service
+
     task = await _require_task_edit(await _visible_task(task_id), ctx)
-    if not task.assigned_agents:
-        raise HTTPException(status_code=422, detail='Assign an agent or team to the task first')
-    existing = await TaskTrigger.find({'task_id': task.id}) or []
-    if len(existing) >= MAX_TRIGGERS_PER_TASK:
-        raise HTTPException(status_code=422, detail=f'A task can have at most {MAX_TRIGGERS_PER_TASK} triggers')
-    token, token_hash = new_trigger_token()
-    requested_by, _actor = _run_identity(ctx)
-    authority_kind, authority_id = _run_authority(ctx)
-    kind = (body.kind or 'webhook').strip().lower()
-    if kind == MAIL_KIND:
-        from cognitrix.tasks.mail_triggers import gmail_connection
-
-        gmail = await gmail_connection(_user_key(ctx))
-        if gmail is None or (gmail.status or '') != 'connected':
-            raise HTTPException(status_code=422, detail='Connect Gmail in Settings › Connected apps first')
-        if any(row.kind == MAIL_KIND for row in existing):
-            raise HTTPException(status_code=422, detail='This task already starts on new mail')
-        trigger = TaskTrigger(
-            task_id=str(task.id),
-            owner_id=_user_key(ctx),
-            name=(body.name or '').strip()[:80] or f'New mail in {gmail.account or "Gmail"}',
-            kind=MAIL_KIND,
-            # Never usable as a URL: the receiver only serves webhook triggers.
-            token_hash=token_hash,
-            source_id=str(gmail.id),
-            match=body.match.strip()[:MATCH_MAX_CHARS],
-            requested_by=requested_by,
-            authority_kind=authority_kind,
-            authority_id=authority_id,
-        )
-        await trigger.save()
-        return public_trigger(trigger)
-    from cognitrix.tasks import watch_triggers as watch
-
-    if kind in watch.WATCH_KINDS:
-        import json as _json
-
-        try:
-            target = watch.clean_target(kind, body.target)
-        except watch.WatchError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        if kind == watch.CALENDAR:
-            from cognitrix.meetings.calendar_calls import calendar_connection
-
-            calendar = await calendar_connection(_user_key(ctx))
-            if calendar is None or (calendar.status or '') != 'connected':
-                raise HTTPException(status_code=422,
-                                    detail='Connect Google Calendar in Settings › Connected apps first')
-        default_name = {
-            watch.PAGE: f'Changes on {target}', watch.FEED: f'New items in {target}',
-            watch.FOLDER: f'Files in {target}', watch.CALENDAR: 'Event about to start',
-        }[kind]
-        trigger = TaskTrigger(
-            task_id=str(task.id),
-            owner_id=_user_key(ctx),
-            name=((body.name or '').strip() or default_name)[:80],
-            kind=kind,
-            token_hash=token_hash,  # never usable as a URL: only webhook triggers are served
-            source_id=target or None,
-            match=body.match.strip()[:MATCH_MAX_CHARS],
-            every_minutes=watch.clean_minutes(kind, body.every_minutes),
-            cursor=_json.dumps({'lead': watch.clean_lead(body.lead_minutes)}) if kind == watch.CALENDAR else None,
-            requested_by=requested_by,
-            authority_kind=authority_kind,
-            authority_id=authority_id,
-            # Checked "now" from the start: the timed check must not look at
-            # it while the first look below is still running, or one event
-            # could start two runs.
-            checked_at=utcnow_str(),
-        )
-        await trigger.save()
-        try:
-            # The first look records what is there now, and tells the person at once if it can't be read.
-            await watch.check_now(trigger)
-            await TaskTrigger.update_many({'id': trigger.id}, {'checked_at': utcnow_str()})
-        except watch.WatchError as exc:
-            await TaskTrigger.delete_many({'id': trigger.id})
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except Exception:
-            logger.exception('First look failed for a new %s trigger', kind)
-        return public_trigger(trigger)
-    if kind != 'webhook':
-        raise HTTPException(status_code=422, detail='Unknown kind of trigger')
-    trigger = TaskTrigger(
-        task_id=str(task.id),
-        owner_id=_user_key(ctx),
-        name=(body.name or 'Webhook').strip()[:80] or 'Webhook',
-        token_hash=token_hash,
-        token_hint=token[-4:],
-        requested_by=requested_by,
-        authority_kind=authority_kind,
-        authority_id=authority_id,
-    )
-    await trigger.save()
-    return _secret_response(trigger, token)
+    try:
+        trigger, token = await trigger_service.create(
+            task, _trigger_authority(ctx), kind=body.kind, name=body.name, match=body.match,
+            target=body.target, every_minutes=body.every_minutes, lead_minutes=body.lead_minutes)
+    except trigger_service.TriggerError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return _secret_response(trigger, token) if token else public_trigger(trigger)
 
 
 @automations_api.post('/tasks/{task_id}/triggers/{trigger_id}/rotate')
 async def rotate_trigger(task_id: str, trigger_id: str, ctx: AuthContext = Depends(get_auth_context)):
     """Replace the trigger's secret; the old URL stops working at once."""
+    from cognitrix.tasks import trigger_service
+
     _task, trigger = await _owned_trigger(task_id, trigger_id, ctx)
-    if trigger.kind != 'webhook':
-        raise HTTPException(status_code=422, detail='Only webhook triggers have a URL')
-    token, token_hash = new_trigger_token()
-    await TaskTrigger.update_one({'id': trigger.id}, {'token_hash': token_hash, 'token_hint': token[-4:]})
-    trigger.token_hash, trigger.token_hint = token_hash, token[-4:]
+    try:
+        token = await trigger_service.rotate(trigger)
+    except trigger_service.TriggerError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return _secret_response(trigger, token)
 
 
 @automations_api.patch('/tasks/{task_id}/triggers/{trigger_id}')
 async def update_trigger(task_id: str, trigger_id: str, body: TriggerPatch,
                          ctx: AuthContext = Depends(get_auth_context)):
+    from cognitrix.tasks import trigger_service
+
     _task, trigger = await _owned_trigger(task_id, trigger_id, ctx)
-    updates: dict[str, Any] = {}
-    if body.name is not None:
-        updates['name'] = body.name.strip()[:80] or 'Webhook'
-    from cognitrix.tasks import watch_triggers as watch
-
-    if body.match is not None and (trigger.kind == MAIL_KIND or trigger.kind in watch.WATCH_KINDS):
-        updates['match'] = body.match.strip()[:MATCH_MAX_CHARS]
-        if trigger.kind in (watch.PAGE, watch.FOLDER) and updates['match'] != (trigger.match or ''):
-            updates['cursor'] = None  # another part is watched now: start from what is there
-    if trigger.kind in watch.WATCH_KINDS:
-        if body.every_minutes is not None:
-            updates['every_minutes'] = watch.clean_minutes(trigger.kind, body.every_minutes)
-        if body.lead_minutes is not None and trigger.kind == watch.CALENDAR:
-            import json as _json
-
-            state = watch.state_of(trigger)
-            state['lead'] = watch.clean_lead(body.lead_minutes)
-            updates['cursor'] = _json.dumps(state)
-    if body.enabled is not None:
-        updates['enabled'] = body.enabled
-        if body.enabled:
-            # Mail that arrived while it was off doesn't start runs later.
-            if trigger.kind == MAIL_KIND or trigger.kind in (watch.PAGE, watch.FEED, watch.FOLDER):
-                # Changes made while it was off don't start runs later.
-                updates.update(cursor=None, error=None)
-            # Re-enabling hands the trigger the current owner's authority.
-            requested_by, _actor = _run_identity(ctx)
-            authority_kind, authority_id = _run_authority(ctx)
-            updates.update(requested_by=requested_by, authority_kind=authority_kind,
-                           authority_id=authority_id)
-    if updates:
-        await TaskTrigger.update_one({'id': trigger.id}, dict(updates))
-        for key, value in updates.items():
-            setattr(trigger, key, value)
+    trigger = await trigger_service.update(
+        trigger, _trigger_authority(ctx), name=body.name, enabled=body.enabled, match=body.match,
+        every_minutes=body.every_minutes, lead_minutes=body.lead_minutes)
     return public_trigger(trigger)
 
 
 @automations_api.delete('/tasks/{task_id}/triggers/{trigger_id}')
 async def delete_trigger(task_id: str, trigger_id: str, ctx: AuthContext = Depends(get_auth_context)):
-    _task, trigger = await _owned_trigger(task_id, trigger_id, ctx)
-    if trigger.kind == GITHUB_KIND and trigger.source_id:
-        # The pull request watch behind it stops (and its webhook goes) too.
-        from cognitrix.tasks import pr_watch
+    from cognitrix.tasks import trigger_service
 
-        watch = await pr_watch.PullRequestWatch.get(trigger.source_id)
-        if watch is not None:
-            if watch.status == pr_watch.WATCHING:
-                await pr_watch.stop(watch, 'Its trigger was deleted from the task.')
-            await pr_watch.PullRequestWatch.delete_many({'id': watch.id})
-    await TaskTrigger.delete_many({'id': trigger.id})
-    for event in await TriggerEvent.find({'trigger_id': trigger.id, 'status': PENDING}) or []:
-        await TriggerEvent.update_one({'id': event.id, 'status': PENDING},
-                                      {'status': 'dropped', 'error': 'trigger deleted'})
+    _task, trigger = await _owned_trigger(task_id, trigger_id, ctx)
+    await trigger_service.delete(trigger)
     return {'deleted': True}
 
 
