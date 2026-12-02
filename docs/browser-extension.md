@@ -168,7 +168,11 @@ the address the tab had a moment before.
 
 A script lives only as long as its call. When it returns, runs out of time, or
 you press Stop or Pause, anything it left waiting (a timer, a request, a
-listener) does not run. It also runs apart from the page's own scripts and
+listener) does not run, and its timers, listeners and observers are taken
+back out of the page. Taking the site off the page scripts list, or off the
+sites agents may use, ends a script that is running there as well, and Pause
+is checked again at the moment a script would start. When two steps of a task
+work in the same tab, a step ending ends its own script only. It also runs apart from the page's own scripts and
 from the extension's own helpers, so it cannot change how later steps are
 checked.
 
@@ -197,16 +201,25 @@ computer.
 - Steps that run side by side share the run's tabs, and each keeps its own
   permissions and questions. A yes to one ask-first step covers that one step.
 - **Stop** in a tab cancels the run, all of its steps. It only counts from the
-  browser the run is working in.
+  browser the run is working in. The run remembers which browser that is, so
+  Stop still works after the server restarts, and the extension keeps sending
+  it until the server says the run is cancelled or over.
+- A step's "do this?" card for paying, ordering or deleting in a tab is yours
+  to answer. The automatic action reviewer never answers it for you; only
+  **Auto-approve everything**, which you switch on yourself, does.
 - Removing a site from the browser's always-allowed list takes effect on the
   run's next step in a tab.
 - A task run started with an API key cannot use a browser, and a key cannot
-  put a task on one.
+  put a task on one, start one, or switch on or edit its schedule. This is
+  checked wherever a run is queued, so it holds for every way of starting.
 - Each step's answer is reviewed before the run moves on. For a step that
   worked in a tab, the reviewer sees the system's own record of what the step
-  did and what the page showed, and judges the state the page ended in. A
-  step that is tried again is told what its first try already did, so it does
-  not press the same thing twice.
+  did and what the page showed, and judges the state the page ended in. Only
+  what really happened counts: a call the browser refused, or one that only
+  explained what to do, is listed as such and not as an action. The last look
+  at the page is always kept, however long the step was. A step that is tried
+  again is told what its first try already did, so it does not press the same
+  thing twice. Actions made through Run Code are in that record too.
 
 ## Teach a task
 
@@ -219,8 +232,11 @@ can edit before saving. It is saved as one of your own skills.
 Passwords and card numbers are never recorded, only that one was typed. A
 field counts as private by what the page calls it and by the label you see
 beside it, and any long run of digits is left out whatever the field is
-called. Nothing leaves the browser until you send the steps for a draft, and
-the panel lists every step that would be sent.
+called. A choice in a dropdown is treated the same way, and a dropdown's name
+never includes its choices. Nothing leaves the browser until you send the
+steps for a draft, and the panel lists every step that would be sent. The
+steps go only to the account the browser was linked to when you recorded
+them.
 
 Pausing the extension, unlinking it or linking it to another account ends a
 recording and throws its steps away.

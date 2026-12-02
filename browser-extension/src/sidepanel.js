@@ -654,8 +654,19 @@ function teachBanner() {
 
 const startRecorder = (tabId, teach) => inject(tabId, record, [SENSITIVE.source, teach.id], true);
 
+let teachStarting = false;
+
 async function startTeach() {
-  if (state.teach || state.busy) return;
+  if (state.teach || state.busy || teachStarting) return;
+  teachStarting = true;
+  try {
+    await beginTeach();
+  } finally {
+    teachStarting = false;
+  }
+}
+
+async function beginTeach() {
   const tab = state.tab;
   if (!tab?.canRead) {
     banner('To teach a task, share this tab first: click the Cognitrix button in the toolbar while you are on it.', 'warn');
