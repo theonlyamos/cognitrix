@@ -6,8 +6,8 @@ import { timeAgo } from '@/lib/agentDraft';
 import { cn } from '@/lib/utils';
 import {
   addMemory, approveMemory, convertLegacyMemory, deleteAllMemories, deleteLegacyMemory, deleteMemory, exportMemories,
-  importMemories, legacyMemoryCount, listMemories, saveMemorySettings, settlePendingMemories, updateMemory,
-  type ImportResult, type MemoryList, type MemoryScope, type SavedMemory,
+  codingAgentSources, importCodingAgents, importMemories, legacyMemoryCount, listMemories, saveMemorySettings, settlePendingMemories, updateMemory,
+  type CodingAgentComputer, type CodingAgentSources, type ImportResult, type MemoryList, type MemoryScope, type SavedMemory,
 } from '@/lib/memories';
 import { Group, Segmented, SettingRow, SubHeading, buttonClass, primaryButtonClass, quietButtonClass } from '@/components/settings/ui';
 import { tr } from '@/lib/i18n';
@@ -36,6 +36,7 @@ export function MemorySettings() {
   const [legacy, setLegacy] = useState(0);
   const [confirmAll, setConfirmAll] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [agentSources, setAgentSources] = useState<CodingAgentSources | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
 
@@ -47,6 +48,7 @@ export function MemorySettings() {
     void load();
     api.get<AgentLite[]>('/agents').then((r) => setAgents((r.data || []).map((a) => ({ id: a.id, name: a.name })))).catch(() => {});
     legacyMemoryCount().then(setLegacy).catch(() => {});
+    codingAgentSources().then(setAgentSources).catch(() => {});
   }, []);
 
   const pending = useMemo(() => (data ? data.memories.filter((m) => m.pending) : []), [data]);
@@ -88,6 +90,18 @@ export function MemorySettings() {
     if (!r.proposed && !r.duplicates) parts.splice(0, 1, tr('ui.settings.memory.nothingWorthKeepingWasFound', { what }));
     setNotice(parts.join(' '));
   };
+  const importFromCodingAgents = () => void run(async () => {
+    const result = await importCodingAgents();
+    const labels = [...new Set(result.sources.map((x) => x.label))];
+    proposedNotice(result, labels.join(', ') || tr('ui.settings.memory.yourCodingAgents'));
+    const missed = unreachable(result.computers);
+    if (missed) setNotice((n) => `${n ?? ''} ${missed}`.trim());
+    setAgentSources((old) => ({ local: old?.local ?? false, computers: result.computers }));
+  }, tr('ui.settings.memory.couldNotImportThoseMemories'));
+  const foundLabels = [...new Set((agentSources?.computers ?? []).flatMap((c) => (c.found ?? []).map((h) => h.label)))];
+  const foundWhere = (agentSources?.computers ?? []).filter((c) => c.found?.length)
+    .map((c) => `${c.where}: ${(c.found ?? []).map((h) => `${h.label} (${h.files.join(', ')})`).join('; ')}`).join('\n');
+  const canReadAgents = !!agentSources && (agentSources.local || agentSources.computers.length > 0);
   const chips = [
     { id: 'all', label: tr('ui.settings.memory.all') },
     { id: 'global', label: tr('ui.settings.memory.global') },
@@ -238,6 +252,18 @@ export function MemorySettings() {
         <button type="button" className="text-fg-dim hover:text-fg hover:underline" onClick={() => { setError(null); setImporting(true); }}>
           {tr('ui.settings.memory.import_4834')}
         </button>
+        {canReadAgents && (
+          <span className="inline-flex items-center gap-1.5">
+            <button type="button" disabled={busy} className="text-fg-dim hover:text-fg hover:underline disabled:opacity-60"
+              title={foundWhere || undefined}
+              onClick={() => { setError(null); setNotice(null); importFromCodingAgents(); }}>
+              {busy ? tr('ui.settings.memory.reading') : tr('ui.settings.memory.importFromCodingAgents')}
+            </button>
+            <span className="text-[11.5px] text-fg-dim">
+              {foundLabels.length ? `(${foundLabels.join(', ')})` : tr('ui.settings.memory.noneFoundYet')}
+            </span>
+          </span>
+        )}
         <MemoryHistory reloadKey={reloadKey} onChanged={reload} />
         {saved.length > 0 && (
           <>
@@ -306,6 +332,12 @@ function PendingRow({ memory, busy, highlighted, replaced, onApprove, onDiscard 
       </div>
     </li>
   );
+}
+
+/** "Couldn't read Work PC: offline." for each computer the import couldn't reach. */
+function unreachable(computers: CodingAgentComputer[]): string {
+  return computers.filter((c) => c.error)
+    .map((c) => tr('ui.settings.memory.couldNotReadWhere', { where: c.where, reason: c.error ?? '' })).join(' ');
 }
 
 function ImportForm({ busy, onImport, onCancel }: { busy: boolean; onImport: (text: string) => void; onCancel: () => void }) {

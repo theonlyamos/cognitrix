@@ -51,6 +51,10 @@ APP_TOOLS = ('List Windows', 'Open App', 'Look At Window', 'Click Element', 'Set
 BROWSER_TOOLS = APP_TOOLS
 # Not a tool: the web's view of the PC's screen.
 SCREEN = '__screen__'
+# Not a tool either: the person's own Settings › Memory reading what the coding
+# agent CLIs on the PC keep about them (cognitrix/memory/harness_sources.py).
+# Needs the files power; reads only those fixed places, never other files.
+HARNESS_MEMORY = '__harness_memory__'
 
 # The tools that run on a paired PC, and the power each one needs.
 PC_TOOLS: dict[str, str] = {
