@@ -24,7 +24,31 @@ from cognitrix.tools.tool import tool
 from cognitrix.tools.utils import EntityRef, ToolOutcome, current_execution_context
 
 TRIGGER_TOOL_CATEGORY = 'triggers'
-"""Every tool-using agent gets these in chats and task runs (sessions/base.py, tasks/orchestrator.py)."""
+"""Agents that can manage tasks get these on every turn, wherever they are reached
+(``with_trigger_tools``, from sessions/base.py), and every agent gets them in a task
+run, for the task it is running (tasks/orchestrator.py)."""
+
+TASK_TOOL_NAMES = frozenset({
+    'create task', 'update task', 'assign task', 'delete task',
+    'list tasks', 'get task', 'start task', 'cancel task run',
+})
+"""Having any of these means the agent can manage tasks, so it can manage their triggers too."""
+
+
+def manages_tasks(tools: list[Any]) -> bool:
+    return any(str(getattr(t, 'name', '')).strip().lower() in TASK_TOOL_NAMES for t in tools or [])
+
+
+def with_trigger_tools(agent: Any) -> Any:
+    """The agent, with the trigger tools added (as a copy) when it can manage tasks."""
+    from cognitrix.tools.base import ToolManager
+
+    tools = list(getattr(agent, 'tools', None) or [])
+    if not manages_tasks(tools):
+        return agent
+    names = {str(getattr(t, 'name', '')).strip().lower() for t in tools}
+    extra = [t for t in ToolManager.get_tools_by_category(TRIGGER_TOOL_CATEGORY) if t.name.lower() not in names]
+    return agent.model_copy(update={'tools': [*tools, *extra]}) if extra else agent
 
 
 def _authority():

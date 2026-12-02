@@ -291,3 +291,22 @@ def test_every_step_and_chat_gets_the_trigger_tools():
                             is_multimodal=False, extra_body={}, response_format=None),
     )
     assert build_runtime_snapshot(agent, []).tool_names == ('Add Task Trigger',)
+
+
+def test_agents_that_manage_tasks_get_the_trigger_tools():
+    from pydantic import BaseModel
+
+    from cognitrix.tools.triggers import with_trigger_tools
+
+    class Agent(BaseModel):
+        model_config = {'arbitrary_types_allowed': True}
+        tools: list = []
+
+    create = ToolManager.get_by_name('create_task')
+    search = ToolManager.get_by_name('search')
+    manager = with_trigger_tools(Agent(tools=[create]))
+    names = {t.name for t in manager.tools}
+    assert {'Add Task Trigger', 'List Task Triggers', 'Update Task Trigger', 'Delete Task Trigger'} <= names
+    assert with_trigger_tools(manager) is manager, 'nothing added twice'
+    plain = Agent(tools=[search] if search else [])
+    assert with_trigger_tools(plain) is plain

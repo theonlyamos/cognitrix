@@ -778,6 +778,15 @@ class Session(Model):
             except Exception:
                 pass
 
+        # Task triggers (Add, List, Update, Delete Task Trigger): every agent
+        # that can manage tasks gets them, in any chat, chat app, email or CLI turn.
+        try:
+            from cognitrix.tools.triggers import with_trigger_tools
+
+            agent = with_trigger_tools(agent)
+        except Exception:
+            logger.debug('Trigger tools unavailable', exc_info=True)
+
         # Memory (save, update, forget what the agent remembers about the
         # person) and Search Chats / Read Chat (look through past chats) are
         # added per turn for signed-in chats while their switches are on, and
@@ -818,12 +827,10 @@ class Session(Model):
                 from cognitrix.tools.artifact_pages import ARTIFACT_TOOL_CATEGORY
                 from cognitrix.tools.base import ToolManager
                 from cognitrix.tools.hosted_apps import APP_TOOL_CATEGORY
-                from cognitrix.tools.triggers import TRIGGER_TOOL_CATEGORY
 
                 names = {str(getattr(t, 'name', '')).lower() for t in agent.tools}
-                # Apps (Publish App, App Status) ride along with artifacts, and so do
-                # task triggers (Add Task Trigger and friends: what starts a task's runs).
-                extra = [t for category in (ARTIFACT_TOOL_CATEGORY, APP_TOOL_CATEGORY, TRIGGER_TOOL_CATEGORY)
+                # Apps (Publish App, App Status) ride along with artifacts.
+                extra = [t for category in (ARTIFACT_TOOL_CATEGORY, APP_TOOL_CATEGORY)
                          for t in ToolManager.get_tools_by_category(category)
                          if t.name.lower() not in names]
                 if extra:
