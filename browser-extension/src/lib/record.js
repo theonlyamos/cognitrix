@@ -47,6 +47,8 @@ export function looksSecret(value) {
  *  until they press Done; a password or card number is never recorded, only that one was typed.
  *  `sensitive` is SENSITIVE's source, passed in because this function is injected as text. */
 export function record(sensitive) {
+  // A recording starts with nothing held over from an earlier one in the same page.
+  if (typeof window.__cgxTeachReset === 'function') window.__cgxTeachReset();
   window.__cgxTeachOn = true;
   if (window.__cgxTeach) return true;
   window.__cgxTeach = true;
@@ -111,7 +113,10 @@ export function record(sensitive) {
   // Fields the person typed in whose content has not been told yet. It is told when they
   // leave the field, press Enter, or click something: always before the step that follows.
   const dirty = new Set();
-  const told = new WeakMap();
+  let told = new WeakMap();
+  // Fields edited outside a recording: the browser's "changed" notice for them, which
+  // comes when they are left, is about that earlier typing and is not told.
+  const outside = new WeakSet();
   const flush = (el) => {
     if (!dirty.delete(el)) return;
     const value = editable(el) ? el.innerText : el.value;
@@ -134,7 +139,13 @@ export function record(sensitive) {
   document.addEventListener('input', (event) => {
     if (!event.isTrusted) return;
     const el = fieldOf(event.target);
-    if (el) dirty.add(el);
+    if (!el) return;
+    if (!window.__cgxTeachOn) {
+      outside.add(el); // nothing is held while no recording runs
+      return;
+    }
+    outside.delete(el);
+    dirty.add(el);
   }, true);
   document.addEventListener('focusout', (event) => {
     const el = fieldOf(event.target);
@@ -156,6 +167,10 @@ export function record(sensitive) {
     if (!event.isTrusted || !(el instanceof Element)) return;
     if (el.tagName.toLowerCase() === 'select') tell({ kind: 'type', text: clip(el.selectedOptions[0]?.innerText, 200), target: describe(el) });
     else if (isField(el)) {
+      if (outside.has(el)) {
+        outside.delete(el);
+        return;
+      }
       dirty.add(el); // filled in without typing (autofill, a picker): still told once
       flush(el);
     }
@@ -172,6 +187,11 @@ export function record(sensitive) {
   }, true);
   window.addEventListener('pagehide', flushAll, true);
   window.__cgxTeachFlush = flushAll;
+  window.__cgxTeachReset = () => {
+    for (const el of dirty) outside.add(el);
+    dirty.clear();
+    told = new WeakMap();
+  };
   return true;
 }
 
@@ -179,5 +199,6 @@ export function record(sensitive) {
 export function stopRecording(drop) {
   if (!drop && typeof window.__cgxTeachFlush === 'function') window.__cgxTeachFlush();
   window.__cgxTeachOn = false;
+  if (typeof window.__cgxTeachReset === 'function') window.__cgxTeachReset();
   return true;
 }
