@@ -110,7 +110,7 @@ async def test_rejects_bad_keys_and_unknown_providers(db):
     from cognitrix.api.routes import providers
 
     admin = _ctx(await _user('Ada', 'ada@example.com'))
-    for bad in ('', 'has space', 'x' * 600):
+    for bad in ('', 'has space', 'x' * 5000):
         with pytest.raises(HTTPException) as err:
             await providers.save_provider_key('groq', providers.KeyBody(api_key=bad), admin)
         assert err.value.status_code == 400

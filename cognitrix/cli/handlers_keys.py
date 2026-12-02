@@ -26,6 +26,7 @@ ENV_NAMES: dict[str, tuple[str, ...]] = {
     'openrouter': ('OPENROUTER_API_KEY',),
     'groq': ('GROQ_API_KEY',),
     'cerebras': ('CEREBRAS_API_KEY',),
+    'bedrock': ('AWS_BEARER_TOKEN_BEDROCK', 'BEDROCK_API_KEY'),
     'cohere': ('CO_API_KEY', 'COHERE_API_KEY'),
     'together': ('TOGETHER_API_KEY',),
     'huggingface': ('HUGGINGFACE_ACCESS_TOKEN', 'HF_TOKEN'),

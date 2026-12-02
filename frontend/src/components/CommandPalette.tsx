@@ -129,7 +129,7 @@ export default function CommandPalette({ open, onClose }: { open: boolean; onClo
       { id: 'settings-account', group: 'Settings', label: tr('ui.commandPalette.accountAndDevices'), keywords: 'password sign out export profile signed in sessions', run: go('/settings/account') },
       { id: 'settings-appearance', group: 'Settings', label: tr('ui.commandPalette.appearance'), keywords: 'theme dark light language', run: go('/settings/appearance') },
       { id: 'settings-notifications', group: 'Settings', label: tr('ui.commandPalette.notifications'), keywords: 'alerts bell push', run: go('/settings/notifications') },
-      { id: 'settings-models', group: 'Settings', label: tr('ui.commandPalette.modelsAndKeys'), keywords: 'provider api key openai anthropic gemini groq chatgpt', run: go('/settings/models') },
+      { id: 'settings-models', group: 'Settings', label: tr('ui.commandPalette.modelsAndKeys'), keywords: 'provider api key openai anthropic gemini bedrock amazon groq chatgpt', run: go('/settings/models') },
       { id: 'settings-usage', group: 'Settings', label: tr('ui.commandPalette.usageAndLimits'), keywords: 'cost spend tokens money helpers swarm', run: go('/settings/usage') },
       { id: 'settings-assistant', group: 'Settings', label: tr('ui.commandPalette.assistant'), keywords: 'check in morning brief quiet hours proactive', run: go('/settings/assistant') },
       { id: 'settings-memory', group: 'Settings', label: tr('ui.commandPalette.memoryAndSkills'), keywords: 'remember forget tidy instructions', run: go('/settings/memory') },

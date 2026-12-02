@@ -61,7 +61,7 @@ ON_OFF = 'toggle'
 # Providers whose address can be changed (same list as KEY_PROVIDERS).
 _ADDRESS_PROVIDERS = (
     ('openrouter', 'OpenRouter'), ('openai', 'OpenAI'), ('anthropic', 'Anthropic'),
-    ('google', 'Google Gemini'), ('groq', 'Groq'), ('cerebras', 'Cerebras'), ('ollama', 'Ollama'),
+    ('google', 'Google Gemini'), ('bedrock', 'Amazon Bedrock'), ('groq', 'Groq'), ('cerebras', 'Cerebras'), ('ollama', 'Ollama'),
 )
 
 

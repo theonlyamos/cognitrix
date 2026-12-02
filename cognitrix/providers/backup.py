@@ -24,7 +24,7 @@ from typing import Any
 
 logger = logging.getLogger('cognitrix.log')
 
-AUTO_ORDER = ('anthropic', 'openai', 'google', 'openrouter', 'groq', 'cerebras', 'together', 'cohere')
+AUTO_ORDER = ('anthropic', 'openai', 'google', 'openrouter', 'bedrock', 'groq', 'cerebras', 'together', 'cohere')
 """Providers tried, in this order, when no backup was named."""
 
 KEY, CREDIT, RATE, DOWN = 'key', 'credit', 'rate', 'down'
@@ -176,7 +176,7 @@ def notice(llm: Any, backup: Any, reason: str) -> str:
 def provider_label(provider: str) -> str:
     names = {
         'openai': 'OpenAI', 'chatgpt': 'ChatGPT', 'anthropic': 'Anthropic', 'google': 'Google',
-        'openrouter': 'OpenRouter', 'groq': 'Groq', 'cerebras': 'Cerebras', 'ollama': 'Ollama',
+        'openrouter': 'OpenRouter', 'bedrock': 'Amazon Bedrock', 'groq': 'Groq', 'cerebras': 'Cerebras', 'ollama': 'Ollama',
         'together': 'Together', 'cohere': 'Cohere',
     }
     return names.get((provider or '').lower(), (provider or 'The provider').title())

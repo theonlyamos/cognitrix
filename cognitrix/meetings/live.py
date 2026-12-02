@@ -54,6 +54,12 @@ from cognitrix.meetings.notes import MeetingError, MeetingNote
 
 logger = logging.getLogger('cognitrix.log')
 
+
+def _sees_images(llm: Any) -> bool:
+    from cognitrix.providers.base import sees_images
+
+    return llm is not None and sees_images(llm)
+
 JOINING, WAITING, LIVE = 'joining', 'waiting', 'live'
 LIVE_STATES = (JOINING, WAITING, LIVE)
 REPLY_MODES = ('chat', 'voice', 'off')
@@ -1280,7 +1286,7 @@ class _Call:
         self.page_off = not callpage.can_watch(row.platform) or bool(row.test)
         self.listening_since = time.monotonic()
         self.slides_on = (bool(getattr(settings, 'slides', True)) and not row.test
-                          and bool(getattr(agent.llm, 'is_multimodal', True)))
+                          and _sees_images(agent.llm))
         # A record of the call's page by itself: only when the person turned it on.
         self.records_on = bool(getattr(settings, 'page_records', False)) and not row.test
         self.presenting = ''  # the words on the window that say someone presents

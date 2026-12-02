@@ -119,7 +119,7 @@ class CognitrixSettings:
     # Keys and provider choices come from Settings (app_settings and the
     # provider key store), read live so a change applies without a restart.
     _SAVED_KEY_PROVIDERS = frozenset({
-        'openai', 'openrouter', 'anthropic', 'google', 'groq', 'cerebras', 'cohere', 'together',
+        'openai', 'openrouter', 'anthropic', 'google', 'bedrock', 'groq', 'cerebras', 'cohere', 'together',
         'huggingface', 'clarifai', 'aimlapi', 'minds', 'deepgram', 'fish',
     })
     _SETTING_KEYS = {
@@ -186,6 +186,7 @@ class CognitrixSettings:
             'google': 'gemini-3.6-flash',
             'groq': 'openai/gpt-oss-120b',
             'cerebras': 'gpt-oss-120b',
+            'bedrock': 'global.amazon.ergo-1.0',
             'ollama': 'llama3.2',
             'cohere': 'command-r-plus',
             'together': 'meta-llama/llama-3.3-70b-instruct',
