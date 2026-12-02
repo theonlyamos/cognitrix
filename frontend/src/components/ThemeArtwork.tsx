@@ -1,19 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useOptionalTheme } from '@/context/ThemeContext';
 import { artworkAspect, artworkColors, artworkImage, backdropFit } from '@/lib/theme/artwork';
+import { useReducedMotion } from '@/hooks/useReducedMotion';
 import { cn } from '@/lib/utils';
 
 /** The theme's drawing as an image, painted in the theme's colours for the surface it sits on. */
 function useArtworkSrc(surface: 'bg' | 'panel') {
   const artwork = useOptionalTheme()?.artwork ?? null;
+  const still = useReducedMotion();
   return useMemo(() => {
     if (!artwork) return null;
     return {
-      src: artworkImage(artwork.svg, artworkColors(artwork.tokens, artwork.tokens[surface])),
+      src: artworkImage(artwork.svg, artworkColors(artwork.tokens, artwork.tokens[surface]), still),
       strength: artwork.strength,
       aspect: artworkAspect(artwork.svg),
     };
-  }, [artwork, surface]);
+  }, [artwork, surface, still]);
 }
 
 /** A band at the top of the sidebar that fades out under the first items. */
