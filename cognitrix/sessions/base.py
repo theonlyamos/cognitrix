@@ -182,7 +182,7 @@ def _browser_block(turn_browser, session) -> str:
     if not turn_browser:
         return ''
     from cognitrix.browser import act
-    return act.browser_prompt(turn_browser, act.turn_sites(act.work_id(session)))
+    return act.browser_prompt(turn_browser, act.turn_sites(act.turn_key(session)))
 
 
 def _with_folder_block(prompt, folders, sandbox: tuple | None = None) -> Any:
@@ -1024,6 +1024,7 @@ class Session(Model):
         # where it is, so the sandbox carries on as usual. A task run whose task was
         # given the browser works there too, on the sites the browser always allows.
         turn_browser = None
+        browser_turn = ''
         if self.computer and turn_device is None and interface in ('web', 'ws', 'task') \
                 and not getattr(tool_context, 'restricted', False) and not getattr(tool_context, 'sandbox', False):
             try:
@@ -1037,8 +1038,9 @@ class Session(Model):
                              if t is not None and t.name.lower() not in have]
                     if extra:
                         agent = agent.model_copy(update={'tools': [*agent.tools, *extra]})
-                    _browser_act.begin_turn(_browser_act.work_id(self), turn_browser['id'], getattr(agent, 'name', ''),
-                                            _browser_act.chat_sites(getattr(self, 'granted_access', None)))
+                    browser_turn = _browser_act.begin_turn(
+                        _browser_act.work_id(self), turn_browser['id'], getattr(agent, 'name', ''),
+                        _browser_act.chat_sites(getattr(self, 'granted_access', None)))
             except Exception:
                 logger.debug('Could not load the linked browser', exc_info=True)
                 turn_browser = None
@@ -1866,7 +1868,7 @@ class Session(Model):
             if turn_browser:
                 try:
                     from cognitrix.browser import act as _browser_act
-                    await _browser_act.end_turn(_browser_act.work_id(self))
+                    await _browser_act.end_turn(browser_turn)
                 except Exception:
                     logger.debug('Could not close the browser turn', exc_info=True)
 
@@ -1972,6 +1974,10 @@ class Session(Model):
         the same permission and approval checks, and shows the same tool cards,
         as a tool call from any other model. Returns (text, worked?, images).
         """
+        # The browser turn this caller is made in: the CLI's calls can arrive
+        # outside the turn's own context, so they are put back into it.
+        from cognitrix.browser import act as _browser_act
+        _browser_turn = _browser_act.turn_key(self)
         import uuid as _uuid
 
         async def call(name: str, arguments: dict[str, Any]) -> tuple[str, bool, list[str]]:
@@ -1997,8 +2003,7 @@ class Session(Model):
                 import dataclasses as _dc
                 bound = _dc.replace(bound, sandbox=True)
             # A chat that works in the person's browser: the CLI's window tools go there too.
-            from cognitrix.browser.act import turn_browser_id, work_id
-            _browser_id = turn_browser_id(work_id(self))
+            _browser_id = _browser_act.turn_browser_id(_browser_turn)
             if _browser_id and not getattr(bound, 'browser', None):
                 import dataclasses as _dc
                 bound = _dc.replace(bound, browser=_browser_id)
@@ -2007,6 +2012,7 @@ class Session(Model):
             )
             artifact_token = set_session(str(self.id), str(agent.id), bound.user_id)
             execution_token = set_execution_context(bound)
+            browser_token = _browser_act.enter_turn(_browser_turn) if _browser_id else None
             images_token, images = _misc.start_image_collection()
             item: dict[str, Any] = {}
             tool_call = {'name': name, 'tool_call_id': tcid, 'arguments': arguments}
@@ -2026,6 +2032,8 @@ class Session(Model):
             finally:
                 reset_grant_sink(grant_token)
                 reset_execution_context(execution_token)
+                if browser_token is not None:
+                    _browser_act.leave_turn(browser_token)
                 reset_session(artifact_token)
                 _misc.end_image_collection(images_token)
                 if shows_cards:

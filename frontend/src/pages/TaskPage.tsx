@@ -155,6 +155,11 @@ export default function TaskPage() {
     );
     setAssigned(new Set(existing.assigned_agents || []));
     setTeamId(existing.team_id || '');
+    // The saved computer is kept even when it is not in the lists right now
+    // (unlinked for a moment, or the lists have not loaded): saving sends it back.
+    setComputer(existing.computer || '');
+    setSwarm(!!existing.swarm);
+    setReadMemory(!!existing.read_memory);
     setCronZone(existing.schedule_tz ?? null);
     if (existing.schedule_at) {
       setWhen('later');
@@ -510,6 +515,9 @@ export default function TaskPage() {
             {browsers.map((d) => (
               <option key={d.id} value={d.id}>{tr('ui.taskPage.browserOption', { name: d.online ? d.name : tr('ui.taskPage.nameOffline', { name: d.name }) })}</option>
             ))}
+            {computer && !pcs.some((d) => d.id === computer) && !browsers.some((d) => d.id === computer) && (
+              <option value={computer}>{tr('ui.taskPage.savedComputerUnavailable')}</option>
+            )}
           </Select>
         </Field>
       )}

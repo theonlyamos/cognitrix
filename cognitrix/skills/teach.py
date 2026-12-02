@@ -97,21 +97,28 @@ def fallback_skill(steps: list[dict], title: str = '', note: str = '') -> tuple[
     return clean(name, description[:200], '\n'.join(lines))
 
 
-async def draft_from_steps(llm: Any, steps: list[dict], title: str = '', note: str = '') -> tuple[str, str, str]:
+class NothingRecorded(DraftError):
+    """The steps hold nothing a person did."""
+
+
+async def draft_from_steps(llm: Any, steps: list[dict], title: str = '', note: str = '',
+                           fallback: Any = None) -> tuple[str, str, str]:
     """Ask ``llm`` to write a skill from recorded steps; falls back to a
-    plain skill from the steps when there is no model or it fails."""
+    plain skill from the steps when there is no model or it fails.
+    ``fallback`` writes that plain skill (the desktop one when not given)."""
     if not _has_actions(steps):
-        raise DraftError("Nothing was recorded. Take over, press Record, then do the task on the screen.")
+        raise NothingRecorded("Nothing was recorded. Take over, press Record, then do the task on the screen.")
+    plain = fallback or fallback_skill
     if llm is None:
-        return fallback_skill(steps, title, note)
+        return plain(steps, title, note)
     try:
         response = await llm(prompt_for(steps, title, note), stream=False)
     except Exception:
-        return fallback_skill(steps, title, note)
+        return plain(steps, title, note)
     if response is None or getattr(response, 'error', None):
-        return fallback_skill(steps, title, note)
+        return plain(steps, title, note)
     try:
         name, description, body = parse_draft(getattr(response, 'llm_response', '') or '')
     except DraftError:
-        return fallback_skill(steps, title, note)
+        return plain(steps, title, note)
     return name, description, body

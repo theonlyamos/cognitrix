@@ -5267,6 +5267,7 @@ const uiEn = {
   "ui.taskPage.loadingTask": "loading task…",
   "ui.taskPage.minutes": "minutes",
   "ui.taskPage.moreOptions": "More options",
+  "ui.taskPage.savedComputerUnavailable": "The computer saved for this task (not available right now)",
   "ui.taskPage.browserOption": "{name} (your browser tabs)",
   "ui.taskPage.nameOffline": "{name} (offline)",
   "ui.taskPage.newTask": "New task",

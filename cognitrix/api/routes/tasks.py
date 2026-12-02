@@ -730,6 +730,12 @@ async def save_task(request: Request, task: Task, background_tasks: BackgroundTa
             from cognitrix.browser import companion_on
             if not companion_on() or ACT not in powers_of(device):
                 raise HTTPException(status_code=422, detail="That browser can't let agents work in its tabs.")
+            if ctx.api_key is not None and str(getattr(stored, 'computer', '') or '') != str(task.computer):
+                # A run started with an API key never gets the person's browser
+                # (their signed-in tabs are outside what a key may reach), so
+                # saying yes here would save a task that cannot work.
+                raise HTTPException(status_code=422, detail="A task made with an API key can't use a browser. "
+                                                            'Pick the browser for the task while signed in.')
     if task.project_id:
         from cognitrix.projects.store import project_of
         project = await project_of(task.owner_id, task.project_id)
@@ -837,6 +843,7 @@ async def save_task(request: Request, task: Task, background_tasks: BackgroundTa
 
     autostart_run = None
     if task.autostart:
+        await _refuse_browser_run_for_key(ctx, task)
         requested_by, actor_key = _run_identity(ctx)
         authority_kind, authority_id = _run_authority(ctx)
         autostart_run = await _enqueue_task_start(
@@ -1068,6 +1075,21 @@ class TaskRunRequest(BaseModel):
     budget: TaskBudget | None = None
 
 
+async def _refuse_browser_run_for_key(ctx: AuthContext, task: Task) -> None:
+    """A run started with an API key never gets the person's browser (their
+    signed-in tabs are outside what a key may reach). Say so instead of
+    running the task somewhere it was not meant to work."""
+    if ctx.api_key is None or not getattr(task, 'computer', None):
+        return
+    from cognitrix.computer.paired import is_browser
+    from cognitrix.computer.paired.store import device_of
+
+    device = await device_of(task.owner_id, task.computer)
+    if device is not None and is_browser(device):
+        raise HTTPException(status_code=422, detail="This task works in a browser, which a run started with an "
+                                                    "API key can't use. Start it while signed in.")
+
+
 @tasks_run_api.post('/{task_id}/run', status_code=202)
 async def start_task_run(task_id: str, body: TaskRunRequest | None = None,
                          ctx: AuthContext = Depends(get_auth_context)):
@@ -1076,6 +1098,7 @@ async def start_task_run(task_id: str, body: TaskRunRequest | None = None,
     body = body or TaskRunRequest()
     task = _require_task_view(await Task.get(task_id), ctx)
     _check_task_allowlists(ctx, task)
+    await _refuse_browser_run_for_key(ctx, task)
     await _set_callback(task, body.callback_url, ctx)
     requested_by, actor_key = _run_identity(ctx)
     authority_kind, authority_id = _run_authority(ctx)

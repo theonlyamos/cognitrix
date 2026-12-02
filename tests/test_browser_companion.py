@@ -864,10 +864,13 @@ async def test_a_task_on_a_browser_gets_the_window_tools_and_is_told_where_it_wo
         assert other.tools == [] and orchestrator._browser_note.get() == ''
 
 
-async def test_stop_in_a_tab_cancels_the_task_run_working_there(db, monkeypatch):
+async def test_stop_in_a_tab_cancels_the_run_that_works_there_and_says_so_only_then(db, monkeypatch):
+    """Stop is bound to the browser the run uses, not to what the task says now."""
     from cognitrix.api.routes import computer_devices as routes
     from cognitrix.api.routes import tasks as task_routes
+    from cognitrix.tasks import run as run_module
     from cognitrix.tasks.base import Task
+    from cognitrix.tasks.run import TaskRunStatus
 
     device_id = (await _link(powers=['page', 'act']))['device_id']
     device = await store.device_of('u1', device_id)
@@ -875,22 +878,245 @@ async def test_stop_in_a_tab_cancels_the_task_run_working_there(db, monkeypatch)
     await mine.save()
     elsewhere = Task(title='Other', description='x', owner_id='u1')
     await elsewhere.save()
-    runs = {str(mine.id): SimpleNamespace(id='r1'), str(elsewhere.id): SimpleNamespace(id='r2')}
+    theirs = Task(title='Theirs', description='x', owner_id='u2', computer=device_id)
+    await theirs.save()
+    runs = {'r1': SimpleNamespace(id='r1', task_id=str(mine.id), status=TaskRunStatus.RUNNING),
+            'r2': SimpleNamespace(id='r2', task_id=str(elsewhere.id), status=TaskRunStatus.RUNNING),
+            'r3': SimpleNamespace(id='r3', task_id=str(theirs.id), status=TaskRunStatus.RUNNING),
+            'r4': SimpleNamespace(id='r4', task_id=str(mine.id), status=TaskRunStatus.COMPLETED)}
     cancelled = []
 
-    async def active(task_id):
-        return runs.get(str(task_id))
+    async def get(run_id):
+        return runs.get(run_id)
 
     async def cancel(task, run):
         cancelled.append((str(task.id), run.id))
+        return SimpleNamespace(status=cancel.outcome)
 
-    monkeypatch.setattr(task_routes, '_active_run', active)
+    cancel.outcome = TaskRunStatus.CANCELLING
+    monkeypatch.setattr(run_module.TaskRun, 'get', get)
     monkeypatch.setattr(task_routes, 'cancel_active_run', cancel)
-    await routes._stop_task_run(device, 'r2')   # a run that does not work in this browser
-    await routes._stop_task_run(device, 'nope')
+    routes._run_browsers.clear()
+    assert await routes._stop_task_run(device, 'r2') is False   # a run that does not work in this browser
+    assert await routes._stop_task_run(device, 'r3') is False   # somebody else's task
     assert cancelled == []
-    await routes._stop_task_run(device, 'r1')
+    assert await routes._stop_task_run(device, 'nope') is True  # nothing left to stop
+    assert await routes._stop_task_run(device, 'r4') is True    # already over
+    assert await routes._stop_task_run(device, 'r1') is True
     assert cancelled == [(str(mine.id), 'r1')]
+
+    # The task was edited to its usual computer while the run goes on in the browser:
+    # the run's calls still go to that browser, so its Stop still cancels the run.
+    await Task.update_one({'id': mine.id}, {'computer': None})
+    assert await routes._stop_task_run(device, 'r1') is False   # nothing says the run works here
+    routes._note_run_browser({'session_id': 'run:r1'}, device_id)
+    assert await routes._stop_task_run(device, 'r1') is True
+    assert cancelled[-1] == (str(mine.id), 'r1') and len(cancelled) == 2
+    # A cancel that did not take is not called heard: the browser keeps the Stop.
+    cancel.outcome = TaskRunStatus.RUNNING
+    assert await routes._stop_task_run(device, 'r1') is False
+    # And a run seen in another browser is not this one's to stop.
+    routes._note_run_browser({'session_id': 'run:r1'}, 'another-browser')
+    assert await routes._stop_task_run(device, 'r1') is False
+    routes._run_browsers.clear()
+
+
+async def test_steps_of_one_run_share_tabs_and_nothing_else(db, monkeypatch):
+    """Two steps at once: each has its own agent, turn, sites and waiting steps, and
+    one ending does not end the other."""
+    from cognitrix.browser import act
+    from cognitrix.tools.utils import ToolExecutionContext
+
+    told = []
+
+    async def tell(device_id, message):
+        told.append(message)
+        return True
+
+    monkeypatch.setattr(hub, 'tell', tell)
+    ctx = ToolExecutionContext(user_id='u1', task_id='t1', run_id='r9', browser='dev-1')
+    seen = {}
+
+    async def step(name, sites, hold, go):
+        key = act.begin_turn('run:r9', 'dev-1', name, sites)
+        seen[name] = key
+        await hold.wait()
+        # The state this step's calls find is its own, whatever started since.
+        state = act._turns[act.turn_key(ctx)]
+        seen[name + ':state'] = {**state, 'sites': list(state['sites'])}
+        act.note_always(act.turn_key(ctx), f'{name.lower()}.example')
+        await go.wait()
+        await act.end_turn(key)
+
+    hold_a, hold_b, go_a, go_b = (asyncio.Event() for _ in range(4))
+    a = asyncio.create_task(step('Ada', ['a.example'], hold_a, go_a))
+    await asyncio.sleep(0)
+    b = asyncio.create_task(step('Bo', ['b.example'], hold_b, go_b))
+    await asyncio.sleep(0)
+    assert seen['Ada'] != seen['Bo'] and all(key.startswith('run:r9#') for key in (seen['Ada'], seen['Bo']))
+    hold_a.set()
+    hold_b.set()
+    await asyncio.sleep(0.01)
+    assert seen['Ada:state']['agent'] == 'Ada' and seen['Ada:state']['sites'] == ['a.example']
+    assert seen['Bo:state']['agent'] == 'Bo' and seen['Bo:state']['sites'] == ['b.example']
+    assert seen['Ada:state']['turn'] != seen['Bo:state']['turn']
+    assert seen['Ada:state']['owner'] == seen['Bo:state']['owner'] == 'run:r9'
+    act._pending[(seen['Bo'], 'k')] = ('Click "Pay"', 0.0, 'dev-1', 'id-b')
+    go_a.set()
+    await a
+    # Ada's end names Ada's turn of the run, and Bo still has everything.
+    assert told == [{'type': 'turn_end', 'session_id': 'run:r9', 'turn': seen['Ada:state']['turn']}]
+    assert seen['Bo'] in act._turns and (seen['Bo'], 'k') in act._pending
+    assert act._turns[seen['Bo']]['sites'] == ['b.example', 'bo.example']
+    assert act.run_browser_id('r9') == 'dev-1'
+    # Stop from the browser marks the whole run, whichever step's turn it names.
+    assert act.stop_from_browser('dev-1', 'run:r9', seen['Ada:state']['turn']) is True
+    assert act._turns[seen['Bo']]['stopped'] is True
+    go_b.set()
+    await b
+    assert not any(key.startswith('run:r9') for key in act._turns) and act.run_browser_id('r9') == ''
+    assert not any(key[0] == seen['Bo'] for key in act._pending)
+
+
+async def test_a_yes_is_for_one_time_a_step_came_back_never_a_later_look_alike(tab, db):
+    """The same control number can be another action later in the run."""
+    from cognitrix.browser import act
+    from cognitrix.tasks import approvals
+
+    tab.replies.append({'ok': False, 'error': 'needs_ok', 'message': 'Click "Archive"'})
+    await act.run_in_browser('Click Element', {'window_id': 7, 'element': 3})
+    first = act.waiting_id('Click Element', {'window_id': 7, 'element': 3})
+    assert first
+    run = {'run_id': 'r1', 'user_id': 'u1'}
+    row = approvals.TaskApproval(run_id='r1', user_id='u1', tool_name='Click Element', params={'window_id': 7, 'element': 3},
+                                 op_hash=approvals.operation_hash('Click Element', {'window_id': 7, 'element': 3}, first),
+                                 status=approvals.APPROVED)
+    await row.save()
+    assert await approvals.prior_decision(run, 'Click Element', {'window_id': 7, 'element': 3}, first) is True
+    assert act.approve_step('Click Element', {'window_id': 7, 'element': 3}) is True
+    tab.replies.append({'ok': True, 'text': 'Clicked.'})
+    await act.run_in_browser('Click Element', {'window_id': 7, 'element': 3})
+
+    # A later step: control 3 is now "Delete account", and the browser sends it back again.
+    tab.replies.append({'ok': False, 'error': 'needs_ok', 'message': 'Click "Delete account"'})
+    await act.run_in_browser('Click Element', {'window_id': 7, 'element': 3})
+    second = act.waiting_id('Click Element', {'window_id': 7, 'element': 3})
+    assert second and second != first
+    assert await approvals.prior_decision(run, 'Click Element', {'window_id': 7, 'element': 3}, second) is None
+    assert approvals.operation_hash('Click Element', {'element': 3}) != approvals.operation_hash('Click Element', {'element': 3}, 'x')
+    # Calls that are not browser confirmations keep the hash they always had.
+    assert approvals.operation_hash('Write', {'a': 1}) == approvals.operation_hash('Write', {'a': 1}, '')
+
+
+async def test_a_site_the_browser_always_allows_is_left_to_the_browser(tab):
+    """It is not copied into the calls, so taking it off the list counts at once, in every process."""
+    from cognitrix.browser import act
+
+    act.note_always('chat-1', 'news.example')
+    assert act.turn_sites('chat-1') == ['shop.example', 'news.example']   # the agent is still told it may
+    tab.replies.append({'ok': True, 'text': 'ok'})
+    await act.run_in_browser('List Windows', {})
+    assert tab.calls[-1]['ctx']['sites'] == ['shop.example']
+    tab.replies.append({'ok': True, 'text': 'ok', 'images': []})
+    await act.look(7)
+    assert tab.calls[-1]['ctx']['sites'] == ['shop.example']
+
+
+async def test_each_run_waits_for_a_closed_browser_and_a_disabled_one_is_said_before_the_step(db, monkeypatch):
+    from cognitrix import app_settings
+    from cognitrix.computer.paired import turn
+    from cognitrix.computer.paired import hub as hub_module
+    from cognitrix.tasks import automation
+
+    told = []
+
+    async def fake_notify(user_id, title, message, **kw):
+        told.append(title)
+
+    monkeypatch.setattr(automation, 'create_notification', fake_notify)
+    monkeypatch.setenv('COGNITRIX_PAIRED_TASK_WAIT_S', '0.3')
+    monkeypatch.setattr(hub, 'serving', True)
+    turn._gave_up.clear()
+    device_id = (await _link(powers=['page', 'act']))['device_id']
+    for run_id in ('run-1', 'run-2'):
+        started = asyncio.get_running_loop().time()
+        why = await turn.wait_before_step(device_id, task_id='t-sched', user_id='u1', run_id=run_id)
+        assert why and 'offline' in why
+        assert asyncio.get_running_loop().time() - started >= 0.25, 'the second run waits for itself'
+    assert len(told) == 2
+    # Within one run the wait is not repeated.
+    started = asyncio.get_running_loop().time()
+    assert await turn.wait_before_step(device_id, task_id='t-sched', user_id='u1', run_id='run-2')
+    assert asyncio.get_running_loop().time() - started < 0.2 and len(told) == 2
+
+    live = {'online': True, 'paused': False, 'powers': ['page', 'act']}
+
+    async def status(_id):
+        return dict(live)
+
+    monkeypatch.setattr(hub_module, 'status', status)
+    assert await turn.wait_before_step(device_id, task_id='t', user_id='u1', run_id='run-3') is None
+    live['paused'] = True
+    assert 'paused' in await turn.wait_before_step(device_id, task_id='t', user_id='u1', run_id='run-3')
+    live.update(paused=False, powers=['page'])
+    assert "can't let agents work in tabs" in await turn.wait_before_step(device_id, task_id='t', user_id='u1', run_id='run-3')
+    live['powers'] = ['page', 'act']
+    app_settings.override('COGNITRIX_BROWSER_COMPANION', '0')
+    assert 'switched off' in await turn.wait_before_step(device_id, task_id='t', user_id='u1', run_id='run-3')
+
+
+async def test_a_long_demonstration_still_gets_a_browser_skill_and_real_errors_are_kept(db, monkeypatch):
+    from cognitrix.api.routes import browser as routes
+    from cognitrix.api.routes import computer_sandbox
+    from cognitrix.browser import teach
+    from cognitrix.skills import teach as skills_teach
+    from cognitrix.skills.drafts import BODY_MAX, DraftError
+
+    async def agent(ctx, agent_id, _):
+        return SimpleNamespace(name='Scout', llm=None)   # no model: the plain skill is written
+
+    monkeypatch.setattr(computer_sandbox, '_teaching_agent', agent)
+    await _link(powers=['page', 'act'])
+    steps = [{'kind': 'window_opened', 'app': 'shop.example', 'window': 'Shop'}]
+    for n in range(90):
+        steps.append({'kind': 'click', 'app': 'shop.example', 'window': 'A fairly long page title number ' + str(n),
+                      'target': 'the button "' + ('Item %d ' % n) * 12 + '"'})
+    out = await routes.teach_draft(routes.TeachBody(steps=steps, title='Restock the shelves'), _ctx())
+    assert len(out['body']) <= BODY_MAX and 'more steps were shown than fit' in out['body']
+    assert "the person's browser" in out['body'] and 'open_app' in out['body']
+    # Nothing a linked browser refuses: no saved sign-ins, no desktop of the agent's own.
+    for wrong in ('{{secret', 'list_credentials', 'ask_for_sign_in', 'your own desktop', 'ask_to_take_over'):
+        assert wrong not in out['body']
+
+    async def broken(*args, **kwargs):
+        raise DraftError('Keep the description under 1024 characters')
+
+    monkeypatch.setattr(skills_teach, 'draft_from_steps', broken)
+    with pytest.raises(HTTPException) as failed:
+        await routes.teach_draft(routes.TeachBody(steps=steps, title='x'), _ctx())
+    assert failed.value.status_code == 422 and 'Keep the description' in failed.value.detail
+    assert 'Nothing was recorded' not in failed.value.detail
+
+    # A long number is never kept as typed text, whatever sent the steps.
+    cleaned = teach.clean_steps([{'kind': 'type', 'text': '4111 1111 1111 1111', 'target': 'the field "Reference"'},
+                                 {'kind': 'type', 'text': 'Order 12345 for 2 jars', 'target': 'the field "Note"'}])
+    assert [step['text'] for step in cleaned] == [teach.SECRET, 'Order 12345 for 2 jars']
+
+
+async def test_a_task_started_or_made_with_an_api_key_cannot_use_a_browser(db):
+    from cognitrix.api.routes import tasks as task_routes
+    from cognitrix.tasks.base import Task
+
+    device_id = (await _link(powers=['page', 'act']))['device_id']
+    task = Task(title='T', description='x', owner_id='u1', computer=device_id)
+    signed_in = _ctx()
+    key = _ctx()
+    key.api_key = SimpleNamespace(id='k1')
+    await task_routes._refuse_browser_run_for_key(signed_in, task)
+    with pytest.raises(HTTPException) as refused:
+        await task_routes._refuse_browser_run_for_key(key, task)
+    assert refused.value.status_code == 422 and 'API key' in refused.value.detail
+    await task_routes._refuse_browser_run_for_key(key, Task(title='T', description='x', owner_id='u1'))
 
 
 async def test_an_offline_paused_or_switched_off_browser_says_so(tab):

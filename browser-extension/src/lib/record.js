@@ -16,6 +16,8 @@ export function addStep(steps, step) {
     steps[steps.length - 1] = step;
     return steps;
   }
+  // Enter in a form also presses its button: that press is part of the Enter, not a step of its own.
+  if (last && step.kind === 'click' && step.implicit && last.kind === 'key' && last.keys === 'Enter') return steps;
   if (last && step.kind === 'window_opened' && last.kind === 'window_opened' && last.app === step.app && last.window === step.window) return steps;
   if (steps.length < MAX_STEPS) steps.push(step);
   return steps;
@@ -30,22 +32,36 @@ export function stepText(step) {
   return '';
 }
 
+/** Words that mark a field as one whose content is never recorded, wherever they show:
+ *  in what the page calls the field, or in what a person sees beside it. */
+export const SENSITIVE = /pass(word|code|phrase)?\b|\bpin\b|one[- ]?time|\botp\b|\b2fa\b|verification code|security (code|answer|question)|secret|\btoken\b|api[- ]?key|card|credit|debit|\bcvc\b|\bcvv\b|\bcsc\b|expir|\bcc-|ccnum|iban|\bbic\b|swift|account (number|no)|routing|sort code|\bssn\b|social security|national (id|insurance)|tax (id|number)|passport|licen[cs]e (number|no)/i;
+
+/** Does this typed text look like a card or account number, whatever the field is called?
+ *  A long run of digits (spaces and dashes aside) is left out rather than guessed about. */
+export function looksSecret(value) {
+  const digits = String(value || '').replace(/[\s-]/g, '');
+  return /^\d{12,19}$/.test(digits) || /\b(?:\d[ -]?){13,19}\b/.test(String(value || ''));
+}
+
 /** Runs in the page: tell the extension what the person does. Nothing is sent anywhere
- *  until they press Done; a password or card number is never recorded, only that one was typed. */
-export function record() {
+ *  until they press Done; a password or card number is never recorded, only that one was typed.
+ *  `sensitive` is SENSITIVE's source, passed in because this function is injected as text. */
+export function record(sensitive) {
   window.__cgxTeachOn = true;
   if (window.__cgxTeach) return true;
   window.__cgxTeach = true;
+  const SENSITIVE_RE = new RegExp(sensitive, 'i');
   const SELECTOR = 'a[href], button, input, select, textarea, summary, [role="button"], [role="link"], [role="checkbox"], '
     + '[role="radio"], [role="tab"], [role="menuitem"], [role="option"], [role="switch"], [role="textbox"], [role="combobox"]';
   const clip = (text, n) => String(text || '').replace(/\s+/g, ' ').trim().slice(0, n);
+  const editable = (el) => el instanceof HTMLElement && el.isContentEditable;
   const roleOf = (el) => {
     const given = (el.getAttribute('role') || '').toLowerCase();
     if (given) return given;
     const tag = el.tagName.toLowerCase();
     if (tag === 'a') return 'link';
     if (tag === 'select') return 'list';
-    if (tag === 'textarea') return 'field';
+    if (tag === 'textarea' || editable(el)) return 'field';
     if (tag === 'input') {
       const type = (el.type || 'text').toLowerCase();
       if (type === 'checkbox' || type === 'radio') return type;
@@ -53,17 +69,35 @@ export function record() {
     }
     return tag === 'button' || tag === 'summary' ? 'button' : 'item';
   };
+  const labelled = (el) => {
+    const ids = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean);
+    return ids.map((id) => document.getElementById(id)?.innerText || '').join(' ');
+  };
   const nameOf = (el) => {
     const tag = el.tagName.toLowerCase();
-    return clip(el.getAttribute('aria-label') || (el.labels && el.labels[0] && el.labels[0].innerText)
+    const field = tag === 'input' || tag === 'textarea' || tag === 'select' || editable(el);
+    return clip(el.getAttribute('aria-label') || labelled(el) || (el.labels && el.labels[0] && el.labels[0].innerText)
       || (tag === 'input' && ['submit', 'button', 'reset'].includes(el.type) ? el.value : '')
-      || (tag === 'input' || tag === 'textarea' || tag === 'select' ? '' : el.innerText)
+      || (field ? '' : el.innerText)
       || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || el.getAttribute('name') || '', 60);
   };
-  const secret = (el) => {
-    const hint = `${el.getAttribute('autocomplete') || ''} ${el.getAttribute('name') || ''} ${el.id || ''}`.toLowerCase();
-    return (el.getAttribute('type') || '').toLowerCase() === 'password'
-      || /password|one-time-code|\bcc-|card.?(number|num|no)\b|\b(cvc|cvv|ccnum|cardnumber|securitycode|iban|ssn|otp)\b/.test(hint);
+  const isField = (el) => {
+    if (!(el instanceof Element)) return false;
+    const tag = el.tagName.toLowerCase();
+    return tag === 'textarea' || (tag === 'input' && roleOf(el) === 'field') || editable(el);
+  };
+  /** Everything that says what a field is for: what the page calls it and what a person
+   *  reads beside it. One sensitive word anywhere and its content is left out. */
+  const secret = (el, value) => {
+    if ((el.getAttribute('type') || '').toLowerCase() === 'password') return true;
+    const labels = el.labels ? Array.from(el.labels).map((label) => label.innerText).join(' ') : '';
+    const hint = [el.getAttribute('autocomplete'), el.getAttribute('name'), el.id, el.getAttribute('aria-label'), labelled(el),
+      labels, el.getAttribute('placeholder'), el.getAttribute('title'),
+      el.closest('label')?.innerText].filter(Boolean).join(' ');
+    if (SENSITIVE_RE.test(hint)) return true;
+    // Nothing names it, so go by what was typed: a long number is not copied on a guess.
+    const digits = String(value || '').replace(/[\s-]/g, '');
+    return /^\d{12,19}$/.test(digits) || /\b(?:\d[ -]?){13,19}\b/.test(String(value || ''));
   };
   const describe = (el) => `the ${roleOf(el)} ${JSON.stringify(nameOf(el))}`;
   const tell = (step) => {
@@ -74,33 +108,71 @@ export function record() {
       // the extension went away
     }
   };
+  // Fields the person typed in whose content has not been told yet. It is told when they
+  // leave the field, press Enter, or click something: always before the step that follows.
+  const dirty = new Set();
+  const flush = (el) => {
+    if (!dirty.delete(el)) return;
+    const value = editable(el) ? el.innerText : el.value;
+    tell({ kind: 'type', text: secret(el, value) ? '{password}' : clip(value, 200), target: describe(el) });
+  };
+  const flushAll = () => {
+    for (const el of [...dirty]) flush(el);
+  };
+  const fieldOf = (target) => {
+    if (!(target instanceof Element)) return null;
+    if (isField(target)) return target;
+    const host = target.closest('[contenteditable]:not([contenteditable="false"])');
+    return host && editable(host) ? host : null;
+  };
+  let enterAt = 0;
+  document.addEventListener('input', (event) => {
+    if (!event.isTrusted) return;
+    const el = fieldOf(event.target);
+    if (el) dirty.add(el);
+  }, true);
+  document.addEventListener('focusout', (event) => {
+    const el = fieldOf(event.target);
+    if (el) flush(el);
+  }, true);
   document.addEventListener('click', (event) => {
     if (!event.isTrusted || !(event.target instanceof Element)) return;
     const el = event.target.closest(SELECTOR);
     if (!el) return; // a click on plain page text does nothing worth repeating
     const tag = el.tagName.toLowerCase();
-    if (tag === 'select' || tag === 'textarea' || (tag === 'input' && roleOf(el) === 'field')) return; // what goes in is recorded
-    tell({ kind: 'click', target: describe(el) });
+    if (tag === 'select' || isField(el)) return; // what goes in is recorded
+    flushAll();
+    // Enter in a form presses its button by itself (no pointer, right after the key).
+    const implicit = event.detail === 0 && Date.now() - enterAt < 400;
+    tell({ kind: 'click', target: describe(el), ...(implicit ? { implicit: true } : {}) });
   }, true);
   document.addEventListener('change', (event) => {
     const el = event.target;
     if (!event.isTrusted || !(el instanceof Element)) return;
-    const tag = el.tagName.toLowerCase();
-    if (tag === 'select') tell({ kind: 'type', text: clip(el.selectedOptions[0]?.innerText, 200), target: describe(el) });
-    else if (tag === 'textarea' || (tag === 'input' && roleOf(el) === 'field')) {
-      tell({ kind: 'type', text: secret(el) ? '{password}' : clip(el.value, 200), target: describe(el) });
+    if (el.tagName.toLowerCase() === 'select') tell({ kind: 'type', text: clip(el.selectedOptions[0]?.innerText, 200), target: describe(el) });
+    else if (isField(el)) {
+      dirty.add(el); // filled in without typing (autofill, a picker): still told once
+      flush(el);
     }
   }, true);
   document.addEventListener('keydown', (event) => {
     if (!event.isTrusted || event.isComposing) return;
-    if (event.key === 'Enter' && !(event.target instanceof HTMLTextAreaElement)) tell({ kind: 'key', keys: 'Enter' });
-    else if (event.key === 'Escape') tell({ kind: 'key', keys: 'Escape' });
+    const field = fieldOf(event.target);
+    const multiline = field && (field.tagName.toLowerCase() === 'textarea' || editable(field));
+    if (event.key === 'Enter' && !multiline) {
+      if (field) flush(field); // what was typed comes before the Enter that sends it
+      enterAt = Date.now();
+      tell({ kind: 'key', keys: 'Enter' });
+    } else if (event.key === 'Escape') tell({ kind: 'key', keys: 'Escape' });
   }, true);
+  window.addEventListener('pagehide', flushAll, true);
+  window.__cgxTeachFlush = flushAll;
   return true;
 }
 
-/** Runs in the page: stop telling. */
-export function stopRecording() {
+/** Runs in the page: stop telling (what was typed and not yet told is told first, unless dropped). */
+export function stopRecording(drop) {
+  if (!drop && typeof window.__cgxTeachFlush === 'function') window.__cgxTeachFlush();
   window.__cgxTeachOn = false;
   return true;
 }

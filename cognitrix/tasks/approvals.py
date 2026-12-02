@@ -64,8 +64,13 @@ class TaskApproval(Model):
     decided_at: str | None = None
 
 
-def operation_hash(tool_name: str, params: dict[str, Any]) -> str:
-    payload = json.dumps({'tool': tool_name, 'params': params}, sort_keys=True, default=str)
+def operation_hash(tool_name: str, params: dict[str, Any], occurrence: str = '') -> str:
+    """What an answer is for: the call, and when ``occurrence`` is given that
+    one time it came up (the same call can mean another action later on)."""
+    body: dict[str, Any] = {'tool': tool_name, 'params': params}
+    if occurrence:
+        body['occurrence'] = occurrence
+    payload = json.dumps(body, sort_keys=True, default=str)
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
@@ -95,9 +100,9 @@ async def _emit(ctx: dict, kind: str, data: dict[str, Any]) -> None:
         logger.exception('Could not emit %s for run %s', kind, ctx.get('run_id'))
 
 
-async def prior_decision(ctx: dict, tool_name: str, params: dict[str, Any]) -> bool | None:
+async def prior_decision(ctx: dict, tool_name: str, params: dict[str, Any], occurrence: str = '') -> bool | None:
     """A person's earlier answer for this exact call in this run, if any."""
-    op_hash = operation_hash(tool_name, params)
+    op_hash = operation_hash(tool_name, params, occurrence)
     for row in await TaskApproval.find({'run_id': str(ctx['run_id']), 'op_hash': op_hash}) or []:
         if row.status == APPROVED:
             return True
@@ -106,7 +111,8 @@ async def prior_decision(ctx: dict, tool_name: str, params: dict[str, Any]) -> b
     return None
 
 
-async def request_task_approval(ctx: dict, tool_name: str, params: dict[str, Any], risk) -> tuple[bool, str | None]:
+async def request_task_approval(ctx: dict, tool_name: str, params: dict[str, Any], risk,
+                                occurrence: str = '') -> tuple[bool, str | None]:
     """Park a risky task tool call until its run's owner answers.
 
     Returns (approved, error). A decision already recorded for the same call
@@ -114,9 +120,9 @@ async def request_task_approval(ctx: dict, tool_name: str, params: dict[str, Any
     """
     run_id = str(ctx['run_id'])
     user_id = str(ctx['user_id'])
-    op_hash = operation_hash(tool_name, params)
+    op_hash = operation_hash(tool_name, params, occurrence)
 
-    earlier = await prior_decision(ctx, tool_name, params)
+    earlier = await prior_decision(ctx, tool_name, params, occurrence)
     if earlier is not None:
         return earlier, None
 

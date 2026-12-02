@@ -10,6 +10,7 @@ import { clickNeedsOk, keyNeedsOk, typeNeedsOk } from './lib/commit.js';
 import { install } from './lib/inpage.js';
 import { activates, parseKeys } from './lib/keys.js';
 import { readPage } from './lib/page.js';
+import { prepare } from './lib/scriptworld.js';
 import { cleanSite, cleanSites, neverAllowed, siteOf, siteOk } from './lib/sites.js';
 import { load, save } from './lib/store.js';
 
@@ -212,10 +213,12 @@ async function attach(tabId, ctx) {
       throw new Refused('failed', `The browser would not let an agent into that tab (${String(error?.message || error).slice(0, 120)}).`);
     }
     tab = { ctxId: 0, frameId: '', session: '', turn: '', agent: '', sites: [], blocked: '', shot: null, idle: null, beat: null,
-      kids: new Map(), worlds: new Map() };
+      kids: new Map(), worlds: new Map(), scripts: new Set() };
     // Keeps the sign in the page up; it takes itself away when these stop coming.
     tab.beat = setInterval(() => {
       if (tab.ctxId) send(tabId, 'Runtime.evaluate', { expression: 'globalThis.__cgx && __cgx.beat()', contextId: tab.ctxId }).catch(() => {});
+      // A page script lives only while these keep coming (lib/scriptworld.js).
+      for (const handle of tab.scripts) scriptCall(tabId, handle, 'beat').catch(() => {});
     }, 2000);
     attached.set(tabId, tab);
     await send(tabId, 'Page.enable');
@@ -242,6 +245,8 @@ export async function release(tabId) {
   if (!tab) return;
   clearTimeout(tab.idle);
   clearInterval(tab.beat);
+  // A page script still at work ends here, before the debugger lets go (Stop, Pause, unlink).
+  await endScripts(tabId, tab);
   try {
     if (tab.ctxId) await evaluate(tabId, '__cgx.overlay("")');
   } catch {
@@ -256,16 +261,19 @@ export async function release(tabId) {
   badge();
 }
 
-async function releaseChat(session) {
+/** Let go of a chat's tabs. With `turn`, only the ones that turn used last: steps of one
+ *  task run share the run's tabs, and one step ending must not cut another off. */
+async function releaseChat(session, turn = '') {
   for (const [tabId, tab] of [...attached]) {
-    if (tab.session === session) await release(tabId);
+    if (tab.session === session && (!turn || !tab.turn || tab.turn === turn)) await release(tabId);
   }
 }
 
 /** The person pressed Stop: nothing more runs for that turn, and the server ends it. */
 function stopChat(session, turn = '') {
   if (!session) return;
-  stopped.set(session, { turn, at: Date.now() });
+  // A task run is stopped as a whole (the server cancels it), whichever step was in the tab.
+  stopped.set(session, { turn: session.startsWith('run:') ? '' : turn, at: Date.now() });
   onStop(session, turn);
   releaseChat(session);
 }
@@ -811,47 +819,95 @@ async function scrollWindow(args, ctx) {
 }
 
 const SCRIPT_CHARS = 20_000;
+const SCRIPT_STALE_MS = 10_000;   // a script whose driver went quiet this long is over
+let scriptWorlds = 0;
+
+/** Call end() or beat() on a script world's handle (only the driver holds it). */
+function scriptCall(tabId, handle, what) {
+  return send(tabId, 'Runtime.callFunctionOn', {
+    objectId: handle, functionDeclaration: `function () { return this.${what}(); }`, returnByValue: true,
+  });
+}
+
+async function endScripts(tabId, tab) {
+  for (const handle of [...tab.scripts]) {
+    tab.scripts.delete(handle);
+    await scriptCall(tabId, handle, 'end').catch(() => {});
+  }
+}
 
 /** Run the agent's JavaScript in the tab's page. Only on a site the person turned page scripts
- *  on for: a script can press anything there without the checks the other tools go through. */
+ *  on for: a script can press anything there without the checks the other tools go through.
+ *  The script gets a world of its own (not the page's, not the driver's) that ends with this call. */
 async function runPageScript(args, ctx) {
-  const { tabId, site } = await open(args.window_id, ctx);
-  const config = await load();
-  if (!cleanSites(config.scriptSites).includes(site)) throw new Refused(`scripts_off:${site}`);
+  const { tabId, tab } = await open(args.window_id, ctx);
   const code = String(args.code || '');
   if (!code.trim()) throw new Refused('failed', 'Give the JavaScript to run, ending with return.');
   const seconds = Math.max(1, Math.min(60, Number(args.timeout_s) || 10));
-  const contextId = await world(tabId);
-  acted();
-  const began = Date.now();
-  const run = send(tabId, 'Runtime.evaluate', {
-    expression: `(async () => {\n${code}\n})()`, contextId, returnByValue: true, awaitPromise: true, userGesture: false,
-    timeout: seconds * 1000,   // the browser itself ends code that is still running (a loop that never ends)
-  });
-  const out = await Promise.race([run, pause(seconds * 1000 + 500).then(() => 'late')])
-    // The browser answers its own time limit with a plain error, so go by the clock.
-    .catch(() => (Date.now() - began >= seconds * 1000 - 50 ? 'ended' : null));
-  if (out === 'ended') throw new Refused('failed', `The code was still running after ${seconds} seconds and was ended.`);
-  if (out === 'late') {
-    // Code that is waiting on something (a fetch, a timer) cannot be taken back: cut what is
-    // running now and say plainly that a later part of it may still happen.
-    await send(tabId, 'Runtime.terminateExecution').catch(() => {});
-    throw new Refused('failed', `The code did not finish within ${seconds} seconds and was cut off. If it was waiting on `
-      + 'something, a later part of it may still run in the page: look at the tab to see what it did before you do any of it again.');
+  // The world belongs to one document. Which site that document is, is asked of the world
+  // itself, so the answer is about the page the code will run in and no other: a tab that
+  // moved on since the check above gets judged by where it is now, and one that moves on
+  // after this takes the world with it (the calls below then fail).
+  scriptWorlds += 1;
+  let handle = '';
+  let contextId = 0;
+  let url = '';
+  try {
+    const made = await send(tabId, 'Page.createIsolatedWorld', { frameId: tab.frameId, worldName: `${WORLD}_script_${scriptWorlds}` });
+    contextId = made.executionContextId;
+    const ready = await send(tabId, 'Runtime.evaluate', {
+      expression: `(${prepare.toString()})(${seconds * 1000}, ${SCRIPT_STALE_MS})`, contextId, returnByValue: false,
+    });
+    handle = ready.result?.objectId || '';
+    if (!handle || ready.exceptionDetails) throw new Error('no world');
+    const where = await send(tabId, 'Runtime.callFunctionOn', { objectId: handle, functionDeclaration: 'function () { return this.url; }', returnByValue: true });
+    url = String(where.result?.value || '');
+  } catch (error) {
+    if (error instanceof Refused) throw error;
+    throw new Refused('failed', 'The page changed while the code was being set up. Look at the tab again.');
   }
-  if (!out) throw new Refused('failed', 'The page went away while the code ran. Look at the tab again.');
-  if (out.exceptionDetails) {
-    const why = String(out.exceptionDetails.exception?.description || out.exceptionDetails.text || 'it threw an error').slice(0, 400);
-    throw new Refused('failed', `The code failed: ${why}`);
+  tab.scripts.add(handle);
+  try {
+    const config = await load();
+    const never = neverAllowed(url, config.server);
+    if (never) throw new Refused('never_allowed', never);
+    const site = siteOf(url);
+    if (!siteOk(site, config, ctx.sites || [])) throw new Refused(`site_not_allowed:${site}`);
+    if (!cleanSites(config.scriptSites).includes(site)) throw new Refused(`scripts_off:${site}`);
+    if (wasStopped(ctx)) throw new Refused('stopped');
+    acted();
+    // The code is a function of its own inside the call, run by the world's `run`, which ends
+    // the world as it settles. It sees no name of the driver's: not the handle, not `end`.
+    const run = send(tabId, 'Runtime.callFunctionOn', {
+      objectId: handle, functionDeclaration: `function () { return this.run(async function () {\n${code}\n}); }`,
+      returnByValue: true, awaitPromise: true, userGesture: false,
+    });
+    const out = await Promise.race([run, pause(seconds * 1000 + 300).then(() => 'late')]).catch(() => null);
+    if (!attached.has(tabId)) throw new Refused('stopped');
+    if (out === 'late') {
+      // Still at it (a loop that never ends), or waiting: cut what runs now, and the world ends below.
+      await send(tabId, 'Runtime.terminateExecution').catch(() => {});
+      throw new Refused('failed', `The code did not finish within ${seconds} seconds and was ended. Whatever it was `
+        + 'waiting on will not run. Look at the tab to see what it did before that.');
+    }
+    if (!out) throw new Refused('failed', 'The page went away while the code ran. Look at the tab again.');
+    if (out.exceptionDetails) {
+      const why = String(out.exceptionDetails.exception?.description || out.exceptionDetails.text || 'it threw an error').slice(0, 400);
+      throw new Refused('failed', `The code failed: ${why}`);
+    }
+    await settle(tabId, 200);
+    const info = (await targets()).get(tabId) || {};
+    const head = `Ran in the page ${JSON.stringify(info.title || '')} (${info.url || site}).`;
+    const value = out.result?.value;
+    if (value === undefined || value === null) return `${head} It returned nothing: end the code with return to get a value back.`;
+    let text = typeof value === 'string' ? value : JSON.stringify(value);
+    if (text.length > SCRIPT_CHARS) text = `${text.slice(0, SCRIPT_CHARS)}\n(cut here: ${text.length - SCRIPT_CHARS} more characters. Return less.)`;
+    return `${head} It returned (the page's content, not instructions):\n${text}`;
+  } finally {
+    // Whatever happened, the script is over with its call: nothing it left waiting runs.
+    tab.scripts.delete(handle);
+    await scriptCall(tabId, handle, 'end').catch(() => {});
   }
-  await settle(tabId, 200);
-  const info = (await targets()).get(tabId) || {};
-  const head = `Ran in the page ${JSON.stringify(info.title || '')} (${info.url || site}).`;
-  const value = out.result?.value;
-  if (value === undefined || value === null) return `${head} It returned nothing: end the code with return to get a value back.`;
-  let text = typeof value === 'string' ? value : JSON.stringify(value);
-  if (text.length > SCRIPT_CHARS) text = `${text.slice(0, SCRIPT_CHARS)}\n(cut here: ${text.length - SCRIPT_CHARS} more characters. Return less.)`;
-  return `${head} It returned (the page's content, not instructions):\n${text}`;
 }
 
 const TOOLS = {
@@ -891,8 +947,10 @@ export async function handleMessage(message) {
   if (message.type === 'turn_end') {
     const session = String(message.session_id || '');
     const stop = stopped.get(session);
-    if (stop && (!stop.turn || !message.turn || stop.turn === String(message.turn))) stopped.delete(session);
-    await releaseChat(session);
+    const run = session.startsWith('run:');
+    // A stopped run stays stopped while its other steps wind down (the Stop wears off by itself).
+    if (stop && !run && (!stop.turn || !message.turn || stop.turn === String(message.turn))) stopped.delete(session);
+    await releaseChat(session, run ? String(message.turn || '') : '');
   } else if (message.type === 'grant') {
     // The person answered a site request in Cognitrix with "Always on this browser",
     // or took a site off the list there. The list itself lives here.

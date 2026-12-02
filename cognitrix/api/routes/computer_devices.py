@@ -306,6 +306,7 @@ async def relay_call(request: Request) -> dict[str, Any]:
                                                    'turn': str(message.get('turn') or '')[:40]})}
     if data.get('op') != 'call':
         raise HTTPException(status_code=400, detail='Unknown op')
+    _note_run_browser(data.get('ctx'), device_id)
     try:
         text, images = await hub.call_full(
             device_id, str(data.get('tool') or ''), data.get('args') or {}, power=str(data.get('power') or ''),
@@ -632,21 +633,50 @@ async def prove_same_server(body: ProveBody) -> dict[str, str]:
         raise _pairing_error(exc) from None
 
 
-async def _stop_task_run(device: Any, run_id: str) -> None:
-    """Cancel the task run a browser's Stop names, when it is its owner's own
-    task and that task works in this browser."""
-    try:
-        from cognitrix.api.routes.tasks import _active_run, cancel_active_run
-        from cognitrix.tasks.base import Task
+# run id -> the browser its steps send their calls to, as seen by this (the
+# web) process when a task worker relays them. Newest last, a few hundred kept.
+_run_browsers: dict[str, str] = {}
 
-        found = await Task.find({'owner_id': str(device.user_id), 'computer': str(device.id)})
-        for task in found or []:
-            run = await _active_run(task.id)
-            if run is not None and str(run.id) == run_id:
-                await cancel_active_run(task, run)
-                return
+
+def _note_run_browser(ctx: Any, device_id: str) -> None:
+    owner = str((ctx or {}).get('session_id') or '') if isinstance(ctx, dict) else ''
+    if not owner.startswith('run:') or not device_id:
+        return
+    _run_browsers.pop(owner[4:], None)
+    _run_browsers[owner[4:]] = device_id
+    while len(_run_browsers) > 400:
+        _run_browsers.pop(next(iter(_run_browsers)))
+
+
+async def _stop_task_run(device: Any, run_id: str) -> bool:
+    """Cancel the task run a browser's Stop names. Only its owner's own run,
+    and only one that works in this browser: the browser the run's calls go to
+    (a task edited since the run began still points the run at the browser it
+    started with), else the one saved on the task. True when the run is being
+    cancelled or is already over, so the browser may stop repeating the Stop."""
+    try:
+        from cognitrix.api.routes.tasks import cancel_active_run
+        from cognitrix.browser import act
+        from cognitrix.tasks.base import Task
+        from cognitrix.tasks.run import TaskRun, TaskRunStatus
+
+        run = await TaskRun.get(run_id)
+        if run is None:
+            return True
+        task = await Task.get(run.task_id)
+        if task is None or str(getattr(task, 'owner_id', '')) != str(device.user_id):
+            return False
+        seen = _run_browsers.get(run_id) or act.run_browser_id(run_id)
+        if (seen or str(getattr(task, 'computer', '') or '')) != str(device.id):
+            return False
+        over = (TaskRunStatus.COMPLETED, TaskRunStatus.FAILED, TaskRunStatus.CANCELLED, TaskRunStatus.CANCELLING)
+        if run.status in over:
+            return True
+        after = await cancel_active_run(task, run)
+        return after is not None and after.status in (TaskRunStatus.CANCELLED, TaskRunStatus.CANCELLING)
     except Exception:
         logger.debug('Could not stop the task run from the browser', exc_info=True)
+        return False
 
 
 @devices_api.websocket('/connect')
@@ -743,17 +773,20 @@ async def connect(websocket: WebSocket) -> None:
                 from cognitrix.sessions import runs as chat_runs
                 stop_sid = str(message.get('session_id') or '')[:80]
                 stop_turn = str(message.get('turn') or '')[:40]
+                heard = True
                 if stop_sid.startswith('run:'):
-                    # A task run working in this browser: Stop cancels the run.
+                    # A task run working in this browser: Stop cancels the run. It is
+                    # only called heard once the run is being cancelled or is over.
                     stop_from_browser(device.id, stop_sid, stop_turn)
-                    await _stop_task_run(device, stop_sid[4:])
+                    heard = await _stop_task_run(device, stop_sid[4:])
                 elif stop_from_browser(device.id, stop_sid, stop_turn):
                     chat_runs.stop_run(str(device.user_id), stop_sid)
                 # Heard: the browser keeps a Stop until it is told so (or the turn ends).
-                try:
-                    await conn.send({'type': 'stop_ack', 'session_id': stop_sid, 'turn': stop_turn})
-                except Exception:
-                    pass
+                if heard:
+                    try:
+                        await conn.send({'type': 'stop_ack', 'session_id': stop_sid, 'turn': stop_turn})
+                    except Exception:
+                        pass
             elif kind == 'unpair':
                 await PairedDevice.delete_many({'id': device.id})
                 break
