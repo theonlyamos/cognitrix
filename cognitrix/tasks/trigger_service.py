@@ -5,15 +5,27 @@ triggers) and by the agent tools (``cognitrix/tools/triggers.py``): the same
 checks, the same first look for watch triggers, the same authority stored on
 the trigger. Errors are ``TriggerError`` with a message for the person or the
 agent.
+
+What differs when an agent adds a trigger (``agent`` is passed):
+
+* New mail and calendar triggers read one of the person's connected apps and
+  hand what they find to the task's runs, so every agent that runs the task
+  must have that app (the same grant its tools need). The pollers check this
+  again before every look (``still_allowed``).
+* A webhook's secret is not handed back to the agent: it waits, sealed, for
+  the owner to copy it once in the app (``reveal``). Tool output is saved in
+  chats and run events, where anyone who can read them would find it.
 """
 from __future__ import annotations
 
 import json
 import logging
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any
 
 from cognitrix.tasks.automation import (
+    FMT,
     GITHUB_KIND,
     MAIL_KIND,
     MATCH_MAX_CHARS,
@@ -22,12 +34,15 @@ from cognitrix.tasks.automation import (
     TaskTrigger,
     TriggerEvent,
     new_trigger_token,
+    utcnow,
     utcnow_str,
 )
 
 logger = logging.getLogger('cognitrix.log')
 
 WEBHOOK = 'webhook'
+SECRET_WAIT_HOURS = 24
+APP_KINDS = (MAIL_KIND, 'calendar')
 
 
 class TriggerError(ValueError):
@@ -52,64 +67,127 @@ def creatable_kinds() -> tuple[str, ...]:
 
 
 def clean_kind(kind: str | None) -> str:
-    kind = (kind or WEBHOOK).strip().lower()
+    kind = (kind or '').strip().lower()
     aliases = {'email': MAIL_KIND, 'mail': MAIL_KIND, 'rss': 'feed', 'youtube': 'feed', 'web_page': 'page',
                'webpage': 'page', 'url': 'page', 'directory': 'folder'}
     return aliases.get(kind, kind)
 
 
+def _stamp(who: TriggerAuthority) -> dict[str, Any]:
+    return {'requested_by': who.requested_by, 'authority_kind': who.authority_kind,
+            'authority_id': who.authority_id}
+
+
+# --- connected apps -------------------------------------------------------------
+
+async def _app_connection(kind: str, owner: str | None) -> Any:
+    """The person's connected Gmail or Google Calendar for this kind, or None."""
+    if not owner:
+        return None
+    if kind == MAIL_KIND:
+        from cognitrix.tasks.mail_triggers import gmail_connection
+
+        row = await gmail_connection(owner)
+    else:
+        from cognitrix.meetings.calendar_calls import calendar_connection
+
+        row = await calendar_connection(owner)
+    return row if row is not None and (row.status or '') == 'connected' else None
+
+
+async def agents_without_app(agent_ids: list[str], server_id: str, known: dict[str, Any] | None = None) -> list[str]:
+    """Names of the agents (by id) that may not use the connected app ``server_id``."""
+    from cognitrix.agents import Agent
+    from cognitrix.mcp.registry import agent_servers
+
+    missing: list[str] = []
+    for agent_id in agent_ids:
+        agent = (known or {}).get(str(agent_id)) or await Agent.get(str(agent_id))
+        if agent is None:
+            missing.append(str(agent_id))
+            continue
+        if not any(str(c.id or '') == str(server_id) for c in await agent_servers(agent)):
+            missing.append(str(getattr(agent, 'name', '') or agent_id))
+    return missing
+
+
+def _app_label(kind: str) -> str:
+    return 'Gmail' if kind == MAIL_KIND else 'Google Calendar'
+
+
+# --- create ---------------------------------------------------------------------
+
 async def create(task: Any, who: TriggerAuthority, *, kind: str = WEBHOOK, name: str = '', match: str = '',
-                 target: str = '', every_minutes: int | None = None,
-                 lead_minutes: int | None = None) -> tuple[TaskTrigger, str | None]:
-    """Add a trigger to ``task``. Returns it, and the webhook secret (only
-    for a webhook: it is never stored and can't be shown again)."""
-    if not task.assigned_agents:
+                 target: str = '', every_minutes: int | None = None, lead_minutes: int | None = None,
+                 agent: Any = None, runner_id: str | None = None) -> tuple[TaskTrigger, str | None, str | None]:
+    """Add a trigger to ``task``. Returns (trigger, webhook secret, note).
+
+    The secret comes back only for a webhook a person made (an agent's waits
+    for the owner, see the module notes). ``agent`` is the agent adding it,
+    and ``runner_id`` an agent to assign when the task has none yet: that only
+    happens once everything else checked out, and only if the task still has
+    no agent then. The note says who runs the task when it was assigned here.
+    """
+    from cognitrix.tasks import watch_triggers as watch
+
+    kind = clean_kind(kind)
+    if kind == GITHUB_KIND:
+        raise TriggerError('Pull request triggers are added with Watch Pull Request')
+    if kind not in creatable_kinds():
+        raise TriggerError(f'Unknown kind of trigger "{kind}". Use one of: {", ".join(creatable_kinds())}')
+    runners = [str(a) for a in task.assigned_agents or []] or ([str(runner_id)] if runner_id else [])
+    if not runners:
         raise TriggerError('Assign an agent or team to the task first')
     existing = await TaskTrigger.find({'task_id': str(task.id)}) or []
     if len(existing) >= MAX_TRIGGERS_PER_TASK:
         raise TriggerError(f'A task can have at most {MAX_TRIGGERS_PER_TASK} triggers')
-    kind = clean_kind(kind)
     name, match = str(name or '').strip(), str(match or '').strip()[:MATCH_MAX_CHARS]
     token, token_hash = new_trigger_token()
-    base = dict(task_id=str(task.id), owner_id=who.owner, requested_by=who.requested_by,
-                authority_kind=who.authority_kind, authority_id=who.authority_id)
-    if kind == MAIL_KIND:
-        from cognitrix.tasks.mail_triggers import gmail_connection
+    base: dict[str, Any] = dict(task_id=str(task.id), owner_id=who.owner, **_stamp(who),
+                                created_by_agent=str(agent.id) if agent is not None else None)
 
-        gmail = await gmail_connection(who.owner)
-        if gmail is None or (gmail.status or '') != 'connected':
-            raise TriggerError('Connect Gmail in Settings › Connected apps first')
-        if any(row.kind == MAIL_KIND for row in existing):
+    connection = None
+    if kind in APP_KINDS:
+        connection = await _app_connection(kind, who.owner)
+        if connection is None:
+            raise TriggerError(f'Connect {_app_label(kind)} in Settings › Connected apps first')
+        if kind == MAIL_KIND and any(row.kind == MAIL_KIND for row in existing):
             raise TriggerError('This task already starts on new mail')
+        if agent is not None:
+            # What the app finds goes to the task's runs: every agent that runs it needs the app.
+            missing = await agents_without_app(runners, str(connection.id), {str(agent.id): agent})
+            if missing:
+                raise TriggerError(
+                    f'{", ".join(missing)} may not use {_app_label(kind)}, and this trigger would hand '
+                    f"{_app_label(kind)} contents to the task's runs. Ask for the app with Request Access, "
+                    'or the person can add the app to the agent, or add this trigger themselves in '
+                    'Task › Notes and triggers.')
+
+    if kind == MAIL_KIND:
         trigger = TaskTrigger(
             **base,
-            name=name[:80] or f'New mail in {gmail.account or "Gmail"}',
+            name=name[:80] or f'New mail in {connection.account or "Gmail"}',
             kind=MAIL_KIND,
             # Never usable as a URL: the receiver only serves webhook triggers.
             token_hash=token_hash,
-            source_id=str(gmail.id),
+            source_id=str(connection.id),
             match=match,
         )
         await trigger.save()
-        return trigger, None
-
-    from cognitrix.tasks import watch_triggers as watch
+        return trigger, None, await _assign_runner(task, runner_id)
 
     if kind in watch.WATCH_KINDS:
+        if kind == watch.FOLDER and not str(target or '').strip():
+            raise TriggerError('Say which folder to watch (target)')
         try:
             target = watch.clean_target(kind, target)
         except watch.WatchError as exc:
             raise TriggerError(str(exc)) from exc
-        if kind == watch.CALENDAR:
-            from cognitrix.meetings.calendar_calls import calendar_connection
-
-            calendar = await calendar_connection(who.owner) if who.owner else None
-            if calendar is None or (calendar.status or '') != 'connected':
-                raise TriggerError('Connect Google Calendar in Settings › Connected apps first')
         default_name = {
             watch.PAGE: f'Changes on {target}', watch.FEED: f'New items in {target}',
             watch.FOLDER: f'Files in {target}', watch.CALENDAR: 'Event about to start',
         }[kind]
+        lead = watch.clean_lead(lead_minutes)
         trigger = TaskTrigger(
             **base,
             name=(name or default_name)[:80],
@@ -117,8 +195,8 @@ async def create(task: Any, who: TriggerAuthority, *, kind: str = WEBHOOK, name:
             token_hash=token_hash,  # never usable as a URL: only webhook triggers are served
             source_id=target or None,
             match=match,
-            every_minutes=watch.clean_minutes(kind, every_minutes),
-            cursor=json.dumps({'lead': watch.clean_lead(lead_minutes)}) if kind == watch.CALENDAR else None,
+            every_minutes=_minutes(kind, every_minutes, lead),
+            cursor=json.dumps({'lead': lead}) if kind == watch.CALENDAR else None,
             # Checked "now" from the start: the timed check must not look at
             # it while the first look below is still running, or one event
             # could start two runs.
@@ -134,27 +212,91 @@ async def create(task: Any, who: TriggerAuthority, *, kind: str = WEBHOOK, name:
             raise TriggerError(str(exc)) from exc
         except Exception:
             logger.exception('First look failed for a new %s trigger', kind)
-        return trigger, None
+        return trigger, None, await _assign_runner(task, runner_id)
 
-    if kind == GITHUB_KIND:
-        raise TriggerError('Pull request triggers are added with Watch Pull Request')
-    if kind != WEBHOOK:
-        raise TriggerError(f'Unknown kind of trigger "{kind}". Use one of: {", ".join(creatable_kinds())}')
-    trigger = TaskTrigger(
-        **base,
-        name=name[:80] or 'Webhook',
-        token_hash=token_hash,
-        token_hint=token[-4:],
-    )
+    trigger = TaskTrigger(**base, name=name[:80] or 'Webhook', token_hash=token_hash, token_hint=token[-4:])
+    if agent is not None:
+        _hold_secret(trigger, token)
     await trigger.save()
-    return trigger, token
+    return trigger, None if agent is not None else token, await _assign_runner(task, runner_id)
 
+
+def _minutes(kind: str, every_minutes: Any, lead: int) -> int:
+    """How often to look. A calendar trigger looks at least once per lead time,
+    so it says so about ``lead`` minutes before the start, not up to a whole
+    interval earlier."""
+    from cognitrix.tasks import watch_triggers as watch
+
+    minutes = watch.clean_minutes(kind, every_minutes)
+    if kind == watch.CALENDAR:
+        minutes = max(watch.MIN_MINUTES[kind], min(minutes, lead))
+    return minutes
+
+
+async def _assign_runner(task: Any, runner_id: str | None) -> str | None:
+    """Make ``runner_id`` run a task that has no agent, unless another got there first."""
+    from cognitrix.tasks.base import Task
+
+    if task.assigned_agents or not runner_id:
+        return None
+    if await Task.update_one({'id': task.id, 'assigned_agents': []}, {'assigned_agents': [str(runner_id)]}) == 1:
+        task.assigned_agents = [str(runner_id)]
+        return 'The task had no agent, so you were assigned to run it.'
+    fresh = await Task.get(task.id)
+    task.assigned_agents = list(getattr(fresh, 'assigned_agents', None) or [])
+    return (f'Another change assigned the task first; it is run by {", ".join(task.assigned_agents)}.'
+            if task.assigned_agents else None)
+
+
+# --- webhook secrets --------------------------------------------------------------
+
+def _hold_secret(trigger: TaskTrigger, token: str) -> None:
+    from cognitrix.common.secret_box import seal
+
+    trigger.pending_secret = seal(token)
+    trigger.pending_secret_until = (utcnow() + timedelta(hours=SECRET_WAIT_HOURS)).strftime(FMT)
+
+
+async def reveal(trigger: TaskTrigger) -> str:
+    """The webhook secret an agent made, once: it is gone after this."""
+    from cognitrix.common.secret_box import unseal_or_empty
+
+    if trigger.kind != WEBHOOK or not trigger.pending_secret:
+        raise TriggerError('There is no URL waiting to be copied. Make a new one to get one.')
+    if str(trigger.pending_secret_until or '') <= utcnow_str():
+        await TaskTrigger.update_one({'id': trigger.id}, {'pending_secret': None, 'pending_secret_until': None})
+        raise TriggerError('The URL waited more than a day and was not kept. Make a new one to get one.')
+    # Claim it, so two clicks can't both see it.
+    if await TaskTrigger.update_one({'id': trigger.id, 'pending_secret': trigger.pending_secret},
+                                    {'pending_secret': None, 'pending_secret_until': None}) != 1:
+        raise TriggerError('The URL was already copied. Make a new one to get one.')
+    token = unseal_or_empty(trigger.pending_secret)
+    trigger.pending_secret = trigger.pending_secret_until = None
+    if not token:
+        raise TriggerError("The URL couldn't be read. Make a new one to get one.")
+    return token
+
+
+# --- update ---------------------------------------------------------------------
 
 async def update(trigger: TaskTrigger, who: TriggerAuthority, *, name: str | None = None,
                  enabled: bool | None = None, match: str | None = None, every_minutes: int | None = None,
-                 lead_minutes: int | None = None) -> TaskTrigger:
-    """Rename, pause or resume, or change what a trigger watches. Only what is passed changes."""
+                 lead_minutes: int | None = None, new_secret: bool = False,
+                 agent: Any = None) -> tuple[TaskTrigger, str | None]:
+    """Rename, pause or resume, change what a trigger watches, or give a webhook
+    a new secret. Only what is passed changes. Everything is checked before
+    anything is saved. Returns (trigger, new secret for a person's call)."""
     from cognitrix.tasks import watch_triggers as watch
+
+    if new_secret and trigger.kind != WEBHOOK:
+        raise TriggerError('Only webhook triggers have a URL')
+    was_enabled = bool(trigger.enabled)
+    if enabled and not was_enabled and trigger.kind == GITHUB_KIND:
+        await _require_live_pr_watch(trigger)
+    if enabled and not was_enabled and trigger.kind in APP_KINDS and trigger.created_by_agent:
+        reason = await _app_reason(trigger)
+        if reason:
+            raise TriggerError(reason)
 
     updates: dict[str, Any] = {}
     if name is not None:
@@ -164,27 +306,62 @@ async def update(trigger: TaskTrigger, who: TriggerAuthority, *, name: str | Non
         if trigger.kind in (watch.PAGE, watch.FOLDER) and updates['match'] != (trigger.match or ''):
             updates['cursor'] = None  # another part is watched now: start from what is there
     if trigger.kind in watch.WATCH_KINDS:
-        if every_minutes is not None:
-            updates['every_minutes'] = watch.clean_minutes(trigger.kind, every_minutes)
+        state = watch.state_of(trigger)
+        lead = watch.clean_lead(state.get('lead'))
         if lead_minutes is not None and trigger.kind == watch.CALENDAR:
-            state = watch.state_of(trigger)
-            state['lead'] = watch.clean_lead(lead_minutes)
+            lead = state['lead'] = watch.clean_lead(lead_minutes)
             updates['cursor'] = json.dumps(state)
-    if enabled is not None:
+        if every_minutes is not None or (lead_minutes is not None and trigger.kind == watch.CALENDAR):
+            wanted = every_minutes if every_minutes is not None else trigger.every_minutes
+            updates['every_minutes'] = _minutes(trigger.kind, wanted, lead)
+    if enabled is not None and enabled != was_enabled:
         updates['enabled'] = enabled
-        if enabled:
-            if trigger.kind == MAIL_KIND or trigger.kind in (watch.PAGE, watch.FEED, watch.FOLDER):
-                # Mail or changes that came while it was off don't start runs later.
-                updates.update(cursor=None, error=None)
-            # Turning it back on hands the trigger the current authority.
-            updates.update(requested_by=who.requested_by, authority_kind=who.authority_kind,
-                           authority_id=who.authority_id)
+        if enabled and (trigger.kind == MAIL_KIND or trigger.kind in (watch.PAGE, watch.FEED, watch.FOLDER)):
+            # Mail or changes that came while it was off don't start runs later.
+            updates.update(cursor=None, error=None)
+    token = None
+    if new_secret:
+        token, token_hash = new_trigger_token()
+        updates.update(token_hash=token_hash, token_hint=token[-4:])
+        if agent is not None:
+            from cognitrix.common.secret_box import seal
+
+            updates.update(pending_secret=seal(token),
+                           pending_secret_until=(utcnow() + timedelta(hours=SECRET_WAIT_HOURS)).strftime(FMT))
+    if updates and updates.get('enabled', was_enabled):
+        # Whoever changes a trigger that is on (or turns it on) becomes the
+        # authority its runs use, as with a task's schedule: a narrower key
+        # can't change what runs under broader stored authority.
+        updates.update(_stamp(who))
     if updates:
         await TaskTrigger.update_one({'id': trigger.id}, dict(updates))
         for key, value in updates.items():
             setattr(trigger, key, value)
-    return trigger
+    return trigger, (token if agent is None else None)
 
+
+async def _require_live_pr_watch(trigger: TaskTrigger) -> None:
+    state = await pr_watch_state(trigger)
+    if state is not None and state != 'watching':
+        raise TriggerError('The pull request watch behind this trigger has stopped '
+                           f'({state}). Start a new one with Watch Pull Request.')
+
+
+async def pr_watch_state(trigger: TaskTrigger) -> str | None:
+    """For a pull request trigger: "watching", or why it stopped. None for other kinds."""
+    if trigger.kind != GITHUB_KIND:
+        return None
+    if not trigger.source_id:
+        return 'not watching'
+    from cognitrix.tasks import pr_watch
+
+    watch = await pr_watch.PullRequestWatch.get(trigger.source_id)
+    if watch is None:
+        return 'not watching'
+    return 'watching' if watch.status == pr_watch.WATCHING else str(watch.status or 'stopped')
+
+
+# --- delete ---------------------------------------------------------------------
 
 async def delete(trigger: TaskTrigger) -> None:
     """Remove a trigger, stop the pull request watch behind it, and drop its waiting events."""
@@ -202,17 +379,64 @@ async def delete(trigger: TaskTrigger) -> None:
                                       {'status': 'dropped', 'error': 'trigger deleted'})
 
 
-async def rotate(trigger: TaskTrigger) -> str:
-    """A new webhook secret; the old URL stops working at once."""
-    if trigger.kind != WEBHOOK:
-        raise TriggerError('Only webhook triggers have a URL')
-    token, token_hash = new_trigger_token()
-    await TaskTrigger.update_one({'id': trigger.id}, {'token_hash': token_hash, 'token_hint': token[-4:]})
-    trigger.token_hash, trigger.token_hint = token_hash, token[-4:]
-    return token
+async def rotate(trigger: TaskTrigger, who: TriggerAuthority) -> str:
+    """A new webhook secret (for the app); the old URL stops working at once."""
+    _trigger, token = await update(trigger, who, new_secret=True)
+    return token or ''
 
 
 async def for_task(task: Any) -> list[TaskTrigger]:
     rows = await TaskTrigger.find({'task_id': str(task.id)}) or []
     rows.sort(key=lambda row: str(row.json().get('created_at') or ''))
     return rows
+
+
+# --- before each look -------------------------------------------------------------
+
+async def _authority_reason(trigger: TaskTrigger) -> str | None:
+    kind = str(trigger.authority_kind or 'system')
+    if kind == 'api_key':
+        from cognitrix.models.api_key import APIKey
+
+        key = await APIKey.get(trigger.authority_id) if trigger.authority_id else None
+        if (key is None or key.revoked or key.is_expired() or str(key.user_id) != str(trigger.requested_by or '')
+                or not key.has_scope('run')):
+            return 'Paused: the API key that set it up was revoked, expired or lost its run access.'
+    elif kind == 'jwt':
+        from cognitrix.models.user import User
+
+        user_id = str(trigger.authority_id or trigger.requested_by or '')
+        user = await User.get(user_id) if user_id else None
+        if user is None or user_id != str(trigger.requested_by or ''):
+            return 'Paused: the account that set it up no longer exists.'
+    return None
+
+
+async def _app_reason(trigger: TaskTrigger, task: Any = None) -> str | None:
+    """Why an agent-made Gmail or Calendar trigger may not read the app any more."""
+    from cognitrix.tasks.base import Task
+
+    task = task or await Task.get(trigger.task_id)
+    connection = await _app_connection(trigger.kind, str(trigger.owner_id or '') or None)
+    if task is None or connection is None:
+        return None  # the look itself says the app is not connected
+    missing = await agents_without_app([str(a) for a in task.assigned_agents or []], str(connection.id))
+    if missing or not task.assigned_agents:
+        who = ', '.join(missing) or 'no agent'
+        return (f'Paused: {who} may not use {_app_label(trigger.kind)} any more, so its contents '
+                "can't go to the task's runs. Add the app to the agent, then turn the trigger back on.")
+    return None
+
+
+async def still_allowed(trigger: TaskTrigger, task: Any = None) -> bool:
+    """Check before a poller reads anything for ``trigger``. A trigger whose
+    authority is gone (or whose agents lost the app) is paused, with the
+    reason as its error, and False comes back."""
+    reason = await _authority_reason(trigger)
+    if reason is None and trigger.created_by_agent and trigger.kind in APP_KINDS:
+        reason = await _app_reason(trigger, task)
+    if reason is None:
+        return True
+    await TaskTrigger.update_many({'id': trigger.id}, {'enabled': False, 'error': reason[:300]})
+    trigger.enabled, trigger.error = False, reason[:300]
+    return False

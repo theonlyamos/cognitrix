@@ -3,8 +3,10 @@
 Add Task Trigger, List Task Triggers, Update Task Trigger and Delete Task
 Trigger work like Task > Notes and triggers in the app, through the same rules
 (``cognitrix/tasks/trigger_service.py``): the caller must be allowed to change
-the task, the trigger keeps the caller's authority, and a webhook's secret URL
-is shown once, in the result of the call that made it.
+the task, and the trigger keeps the caller's authority. Two things differ for
+agents: a webhook's secret URL never appears in tool output (the owner copies
+it once in the app), and a new-mail or calendar trigger needs every agent that
+runs the task to have that connected app.
 
 From a chat, name the task. Inside a task run, leaving the task out means the
 task being run.
@@ -46,8 +48,13 @@ def with_trigger_tools(agent: Any) -> Any:
     tools = list(getattr(agent, 'tools', None) or [])
     if not manages_tasks(tools):
         return agent
+    from cognitrix.safety.permissions import is_denied
+
     names = {str(getattr(t, 'name', '')).strip().lower() for t in tools}
-    extra = [t for t in ToolManager.get_tools_by_category(TRIGGER_TOOL_CATEGORY) if t.name.lower() not in names]
+    # A trigger tool set to "never" on the agent (the editor does that when one is
+    # unticked while task tools stay) is left out.
+    extra = [t for t in ToolManager.get_tools_by_category(TRIGGER_TOOL_CATEGORY)
+             if t.name.lower() not in names and not is_denied(agent, t.name)]
     return agent.model_copy(update={'tools': [*tools, *extra]}) if extra else agent
 
 
@@ -103,21 +110,44 @@ def hook_url(trigger_id: str, token: str) -> tuple[str, bool]:
     return (people + path) if people else path, False
 
 
-def _secret_lines(trigger: Any, token: str) -> list[str]:
-    url, reachable = hook_url(str(trigger.id), token)
-    lines = [f'Webhook URL (shown only this once; give it to the person or the service that will call it): {url}',
-             'POST to it (any JSON or text body, up to 16 KB) to start a run; the body reaches the run as data.']
+async def _secret_receipt(task: Any, trigger: Any) -> list[str]:
+    """What the agent is told about a webhook URL it made: never the URL itself.
+    The owner gets an Inbox alert and copies it once from the task's page."""
+    _url, reachable = hook_url(str(trigger.id), 'x')
+    lines = [f'Its secret URL (ending …{trigger.token_hint}) is not shown here, so it never lands in saved '
+             'chats or run logs. The person can copy it once, within 24 hours, from the task\'s page '
+             '(Notes and triggers); they have an Inbox alert about it. Something that POSTs to it '
+             '(any JSON or text body, up to 16 KB) starts a run, and the body reaches the run as data.']
     if not reachable:
-        lines.append('This server has no public address yet, so services on the internet can\'t reach it. '
+        lines.append("This server has no public address yet, so services on the internet can't reach it. "
                      'The person can set one in Settings › Server, or turn on Tailscale Funnel.')
+    owner = str(getattr(task, 'owner_id', '') or current_execution_context().user_id or '')
+    if owner:
+        try:
+            from cognitrix.tasks.automation import create_notification
+
+            await create_notification(
+                owner, f'Webhook URL ready to copy: {trigger.name}'[:120],
+                f"An agent made a webhook for '{task.title}'. Copy its URL once from the task page "
+                '(Notes and triggers) within 24 hours.',
+                task_id=str(task.id), link=f'/tasks/{task.id}')
+        except Exception:
+            import logging
+
+            logging.getLogger('cognitrix.log').exception('Could not send the webhook URL alert')
     return lines
 
 
-def describe(trigger: Any) -> str:
+async def describe(trigger: Any) -> str:
+    from cognitrix.tasks import trigger_service
     from cognitrix.tasks.automation import public_trigger
 
     data = public_trigger(trigger)
-    parts = [f"- {data['name']} (id {data['id']}): {data['kind']}, {'on' if data['enabled'] else 'paused'}"]
+    state = 'on' if data['enabled'] else 'paused'
+    watch = await trigger_service.pr_watch_state(trigger)
+    if watch is not None and watch != 'watching':
+        state = f'stopped ({watch}; start a new one with Watch Pull Request)'
+    parts = [f"- {data['name']} (id {data['id']}): {data['kind']}, {state}"]
     if data.get('target'):
         parts.append(f"watches {data['target']}")
     if data.get('match'):
@@ -125,7 +155,10 @@ def describe(trigger: Any) -> str:
     if data.get('every_minutes'):
         parts.append(f"looks every {data['every_minutes']} min")
     if data.get('lead_minutes'):
-        parts.append(f"{data['lead_minutes']} min before the event")
+        parts.append(f"fires {max(0, data['lead_minutes'] - (data.get('every_minutes') or 0))}"
+                     f"-{data['lead_minutes']} min before the event")
+    if data.get('secret_waiting'):
+        parts.append('URL waiting for the person to copy it')
     if data['kind'] == 'webhook' and data.get('token_hint'):
         parts.append(f"URL ends …{data['token_hint']}")
     parts.append(f"started {data['fire_count']} run(s)"
@@ -142,28 +175,37 @@ def _folder_target(target: str) -> str:
     ctx = current_execution_context()
     if ctx.device:
         raise ValueError("Folder triggers watch folders on the Cognitrix server, not on the person's PC.")
+    if ctx.sandbox:
+        raise ValueError("Folder triggers watch folders on the Cognitrix server, not in your sandbox computer. "
+                         'Watch a working folder of this chat outside the sandbox, or check the sandbox '
+                         'folder on a schedule instead.')
+    if not str(target or '').strip():
+        raise ValueError('Say which folder to watch (target)')
     try:
         return str(resolve_path(target))
     except Exception as exc:  # PathEscapesRoot and friends: say why in words
         raise ValueError(str(exc)) from None
 
 
-async def _ensure_runner(task: Any, parent: Any) -> str | None:
-    """A trigger starts runs, so the task needs an agent: the calling agent when none is assigned."""
-    if task.assigned_agents:
-        return None
+def _runner_id(parent: Any) -> str | None:
+    """The calling agent, to run a task that has no agent yet (checked against API-key limits)."""
     self_id = str(getattr(parent, 'id', '') or '')
     if not self_id:
         return None
-    from cognitrix.tasks.base import Task
-
     _authorize_agent_ids([self_id])
-    task.assigned_agents = [self_id]
-    await Task.update_one({'id': task.id}, {'assigned_agents': task.assigned_agents})
-    return 'The task had no agent, so you were assigned to run it.'
+    return self_id
 
 
-async def add_triggers(task: Any, specs: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+def _caller(parent: Any) -> Any:
+    """The agent making the call. Without one (an odd caller) it is still treated as an agent."""
+    if parent is not None and getattr(parent, 'id', None):
+        return parent
+    from types import SimpleNamespace
+
+    return SimpleNamespace(id='unknown-agent', name='This agent', mcp_servers=[], owner_id=None)
+
+
+async def add_triggers(task: Any, specs: list[dict[str, Any]], parent: Any = None) -> tuple[list[str], list[str]]:
     """Add triggers from create_task's ``triggers``. Returns (result lines, warnings)."""
     from cognitrix.tasks import trigger_service
 
@@ -171,18 +213,21 @@ async def add_triggers(task: Any, specs: list[dict[str, Any]]) -> tuple[list[str
     warnings: list[str] = []
     who = _authority()
     for spec in specs:
-        if not isinstance(spec, dict):
-            warnings.append('A trigger was skipped: each one must be an object with a "kind".')
+        kind = str(spec.get('kind') or '').strip() if isinstance(spec, dict) else ''
+        if not kind:
+            warnings.append('A trigger was not added: each one needs a "kind" (webhook, gmail, page, feed, '
+                            'folder or calendar).')
             continue
-        kind = str(spec.get('kind') or 'webhook')
         try:
-            trigger, token = await _create(task, who, spec)
+            trigger, _token, note = await _create(task, who, spec, parent)
         except (ValueError, trigger_service.TriggerError) as exc:
             warnings.append(f'The {kind} trigger was not added: {exc}')
             continue
-        lines.append('Trigger added: ' + describe(trigger))
-        if token:
-            lines.extend(_secret_lines(trigger, token))
+        lines.append('Trigger added: ' + await describe(trigger))
+        if trigger.kind == trigger_service.WEBHOOK:
+            lines.extend(await _secret_receipt(task, trigger))
+        if note:
+            warnings.append(note)
     return lines, warnings
 
 
@@ -197,17 +242,22 @@ def _int_or_none(value: Any, field: str) -> int | None:
         raise ValueError(f'{field} must be a whole number') from None
 
 
-async def _create(task: Any, who: Any, spec: dict[str, Any]):
+async def _create(task: Any, who: Any, spec: dict[str, Any], parent: Any):
+    """Check the request completely, then add the trigger (and assign a runner) in one go."""
     from cognitrix.tasks import trigger_service
 
-    kind = trigger_service.clean_kind(str(spec.get('kind') or 'webhook'))
+    kind = trigger_service.clean_kind(str(spec.get('kind') or ''))
+    if not kind:
+        raise ValueError('Say what kind of trigger: webhook, gmail, page, feed, folder or calendar')
     target = str(spec.get('target') or '')
     if kind == 'folder':
         target = _folder_target(target)
+    every = _int_or_none(spec.get('every_minutes'), 'every_minutes')
+    lead = _int_or_none(spec.get('lead_minutes'), 'lead_minutes')
+    runner = _runner_id(parent) if not task.assigned_agents else None
     return await trigger_service.create(
         task, who, kind=kind, name=str(spec.get('name') or ''), match=str(spec.get('match') or ''),
-        target=target, every_minutes=_int_or_none(spec.get('every_minutes'), 'every_minutes'),
-        lead_minutes=_int_or_none(spec.get('lead_minutes'), 'lead_minutes'))
+        target=target, every_minutes=every, lead_minutes=lead, agent=_caller(parent), runner_id=runner)
 
 
 def _entity(task: Any) -> list[EntityRef]:
@@ -220,14 +270,15 @@ async def add_task_trigger(kind: str, task_ref: str | None = None, name: str = '
                            lead_minutes: int | None = None, *, parent=None) -> ToolOutcome:
     """Make something other than the schedule start a run of a task. Each event starts one run, and what
     happened (the webhook body, the new mail, what changed) reaches that run as data.
-    kind is one of: "webhook" (a secret URL that starts a run when something POSTs to it; the URL is
-    shown once, in this result), "gmail" (new mail in the person's connected Gmail; match = text in the
+    kind is one of: "webhook" (a secret URL that starts a run when something POSTs to it; the person
+    copies the URL once from the task's page, it is never shown to you), "gmail" (new mail in the person's connected Gmail; match = text in the
     sender or subject), "page" (a web page changes; target = its address, match = a CSS selector or text
     to watch only part of it), "feed" (new items in an RSS/Atom feed or a YouTube channel; target = its
     address), "folder" (new or changed files in a folder; target = the folder, match = a file pattern
     like *.pdf), "calendar" (an event in the person's connected Google Calendar is about to start;
-    match = text in its title, lead_minutes = how long before, default 10). every_minutes is how often
-    page, feed, folder and calendar triggers look. Pull requests are watched with Watch Pull Request.
+    match = text in its title, lead_minutes = how long before, default 10). Gmail and calendar need every
+    agent that runs the task to have that connected app. every_minutes is how often page, feed, folder and
+    calendar triggers look (a calendar trigger looks at least once per lead time). Pull requests are watched with Watch Pull Request.
     For a time-based start use the task's schedule (Update Task) or Schedule Next Check instead.
     task_ref: the task's title or id; leave it out inside a task run to mean that task.
     """
@@ -237,19 +288,16 @@ async def add_task_trigger(kind: str, task_ref: str | None = None, name: str = '
         _require_scope('write')
         _require_scope('run')
         task = await _target_task(task_ref)
-        note = await _ensure_runner(task, parent)
-        trigger, token = await _create(task, _authority(), {
+        trigger, _token, note = await _create(task, _authority(), {
             'kind': kind, 'name': name, 'target': target, 'match': match,
-            'every_minutes': every_minutes, 'lead_minutes': lead_minutes})
+            'every_minutes': every_minutes, 'lead_minutes': lead_minutes}, parent)
     except ToolAuthorizationError as exc:
         return ToolOutcome.failure('authorization_denied', str(exc), denied=True)
-    except trigger_service.TriggerError as exc:
+    except (ValueError, trigger_service.TriggerError) as exc:
         return ToolOutcome.failure('invalid_trigger', str(exc))
-    except ValueError as exc:
-        return ToolOutcome.failure('invalid_trigger', str(exc))
-    lines = [f"Trigger added to '{task.title}': " + describe(trigger)]
-    if token:
-        lines.extend(_secret_lines(trigger, token))
+    lines = [f"Trigger added to '{task.title}': " + await describe(trigger)]
+    if trigger.kind == trigger_service.WEBHOOK:
+        lines.extend(await _secret_receipt(task, trigger))
     return ToolOutcome.success('\n'.join(lines), warnings=[note] if note else [], entities=_entity(task))
 
 
@@ -273,7 +321,7 @@ async def list_task_triggers(task_ref: str | None = None) -> ToolOutcome:
     if getattr(task, 'wake_pending', False) and getattr(task, 'wake_at', None):
         lines.append(f'Next check (Schedule Next Check): {task.wake_at} UTC')
     lines.append('Triggers:' if rows else 'Triggers: none')
-    lines.extend(describe(row) for row in rows)
+    lines.extend([await describe(row) for row in rows])
     return ToolOutcome.success('\n'.join(lines), entities=_entity(task))
 
 
@@ -284,7 +332,8 @@ async def update_task_trigger(trigger_ref: str, task_ref: str | None = None, ena
                               new_webhook_url: bool = False) -> ToolOutcome:
     """Pause (enabled false) or resume (enabled true) a task's trigger, rename it, or change what it watches
     (match, every_minutes, lead_minutes). Only what you pass changes. new_webhook_url true gives a webhook
-    trigger a new secret URL (shown once) and stops the old one.
+    trigger a new secret URL (the person copies it once from the task's page) and stops the old one.
+    Changing a trigger that is on makes you the authority its runs use.
     trigger_ref: the trigger's id or name (List Task Triggers shows them). task_ref: the task's title or id;
     leave it out inside a task run to mean that task."""
     from cognitrix.tasks import trigger_service
@@ -296,22 +345,24 @@ async def update_task_trigger(trigger_ref: str, task_ref: str | None = None, ena
         return ToolOutcome.failure('nothing_to_update', 'Pass at least one thing to change')
     try:
         _require_scope('write')
-        if enabled:
-            _require_scope('run')
+        every = _int_or_none(every_minutes, 'every_minutes')
+        lead = _int_or_none(lead_minutes, 'lead_minutes')
         task = await _target_task(task_ref)
         trigger = await _find_trigger(task, trigger_ref)
-        trigger = await trigger_service.update(
-            trigger, _authority(), name=name, enabled=enabled, match=match,
-            every_minutes=_int_or_none(every_minutes, 'every_minutes'),
-            lead_minutes=_int_or_none(lead_minutes, 'lead_minutes'))
-        token = await trigger_service.rotate(trigger) if new_webhook_url else None
+        # A trigger that is on after this call starts runs under the caller's
+        # authority (see the service), and so does a new URL: both need "run".
+        if enabled or new_webhook_url or (enabled is None and trigger.enabled):
+            _require_scope('run')
+        trigger, _token = await trigger_service.update(
+            trigger, _authority(), name=name, enabled=enabled, match=match, every_minutes=every,
+            lead_minutes=lead, new_secret=new_webhook_url, agent=_caller(None))
     except ToolAuthorizationError as exc:
         return ToolOutcome.failure('authorization_denied', str(exc), denied=True)
     except (ValueError, trigger_service.TriggerError) as exc:
         return ToolOutcome.failure('invalid_trigger', str(exc))
-    lines = ['Trigger updated: ' + describe(trigger)]
-    if token:
-        lines.extend(_secret_lines(trigger, token))
+    lines = ['Trigger updated: ' + await describe(trigger)]
+    if new_webhook_url:
+        lines.extend(await _secret_receipt(task, trigger))
     return ToolOutcome.success('\n'.join(lines), entities=_entity(task))
 
 

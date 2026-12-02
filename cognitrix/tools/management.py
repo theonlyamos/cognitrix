@@ -150,7 +150,31 @@ def _steps(steps: list[str] | None) -> dict[str, dict[str, str]]:
             for i, step in enumerate(steps or []) if step and step.strip()}
 
 
-@tool(category='system', retryable=False, max_attempts=1, approval_mode='assigned_only')
+TRIGGERS_SCHEMA = {
+    'description': 'Start runs on events too. Each item needs a kind; the other fields depend on it '
+                   '(see Add Task Trigger). A trigger that cannot be added comes back as a warning.',
+    'items': {
+        'type': 'object',
+        'properties': {
+            'kind': {'type': 'string', 'enum': ['webhook', 'gmail', 'page', 'feed', 'folder', 'calendar'],
+                     'description': 'webhook: a secret URL the person copies from the task page; gmail: new '
+                                    'mail; page: a web page changes; feed: new RSS/Atom/YouTube items; folder: '
+                                    'new or changed files; calendar: an event is about to start'},
+            'name': {'type': 'string', 'description': 'A short name for the trigger'},
+            'target': {'type': 'string', 'description': 'page/feed: the address; folder: the folder'},
+            'match': {'type': 'string', 'description': 'gmail: text in sender or subject; page: CSS selector '
+                                                       'or text; folder: file pattern like *.pdf; calendar: '
+                                                       'text in the event title'},
+            'every_minutes': {'type': 'integer', 'description': 'page/feed/folder/calendar: how often to look'},
+            'lead_minutes': {'type': 'integer', 'description': 'calendar: minutes before the event starts'},
+        },
+        'required': ['kind'],
+    },
+}
+
+
+@tool(category='system', retryable=False, max_attempts=1, approval_mode='assigned_only',
+      param_schemas={'triggers': TRIGGERS_SCHEMA})
 async def create_task(title: str, description: str, steps: list[str] | None = None,
                       agent_refs: list[str] | None = None, team_ref: str | None = None,
                       start_now: bool = False, schedule_at: str | None = None,
@@ -170,9 +194,7 @@ async def create_task(title: str, description: str, steps: list[str] | None = No
     "always" (default), "failure", or "changed" (only when the result differs from the last one).
     done_when says what a finished result must have (e.g. "a table of 5 vendors with prices and links"):
     each run's result is checked against it and sent back for fixing when it falls short.
-    triggers starts runs on events too: a list of objects like {"kind": "page", "target": "https://...",
-    "match": ".price"} with the fields of Add Task Trigger (kind webhook, gmail, page, feed, folder or
-    calendar; name, target, match, every_minutes, lead_minutes). A webhook's secret URL is in the result."""
+    triggers (see its schema) makes events start runs too."""
     from cognitrix.tasks.base import Task
     from cognitrix.tasks.scheduler import compute_next_run, normalize_schedule_at, validate_schedule
     _require_scope('write')
@@ -189,9 +211,10 @@ async def create_task(title: str, description: str, steps: list[str] | None = No
     reason = reports.validate_report_fields(report_to, report_only_on)
     if reason:
         return ToolOutcome.failure('invalid_task', reason)
-    if triggers is not None and (not isinstance(triggers, list)
-                                 or not all(isinstance(spec, dict) for spec in triggers)):
-        return ToolOutcome.failure('invalid_trigger', 'triggers must be a list of objects, each with a "kind"')
+    if triggers is not None and (not isinstance(triggers, list) or not all(
+            isinstance(spec, dict) and str(spec.get('kind') or '').strip() for spec in triggers)):
+        return ToolOutcome.failure('invalid_trigger', 'triggers must be a list of objects, each with a "kind" '
+                                                      '(webhook, gmail, page, feed, folder or calendar)')
     try:
         created_by = await reports.creator_snapshot(parent, current_execution_context())
     except ValueError as exc:
@@ -253,7 +276,7 @@ async def create_task(title: str, description: str, steps: list[str] | None = No
         lines = [f"Task '{task.title}' created."]
         if triggers:
             from cognitrix.tools.triggers import add_triggers
-            added, trigger_warnings = await add_triggers(task, triggers)
+            added, trigger_warnings = await add_triggers(task, triggers, parent)
             lines.extend(added)
             warnings.extend(trigger_warnings)
         if start_now:

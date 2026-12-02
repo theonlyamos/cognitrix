@@ -1268,6 +1268,8 @@ const uiEn = {
   "ui.automationPanel.copied": "Copied",
   "ui.automationPanel.copy": "Copy",
   "ui.automationPanel.copyThisUrlNowIt": "Copy this URL now. It won't be shown again.",
+  "ui.automationPanel.copyUrlOnce": "Copy URL (once)",
+  "ui.automationPanel.agentMadeWebhookCopyOnce": "An agent made this webhook: copy its URL once, within a day.",
   "ui.automationPanel.couldNotCancelTheCheck": "Could not cancel the check.",
   "ui.automationPanel.couldNotCreateTheWebhook": "Could not create the webhook.",
   "ui.automationPanel.couldNotDeleteTheTrigger": "Could not delete the trigger.",

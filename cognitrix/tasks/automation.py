@@ -129,6 +129,12 @@ class TaskTrigger(Model):
     # is the address or folder, ``cursor`` what was seen last time (JSON).
     every_minutes: int | None = None
     """How often a watch trigger looks."""
+    created_by_agent: str | None = None
+    """The agent that added it with Add Task Trigger (None when a person did, in the app)."""
+    pending_secret: str | None = None
+    """A webhook URL secret made by an agent, sealed, waiting for the owner to
+    copy it once in the app (Task › Notes and triggers). Never in tool output."""
+    pending_secret_until: str | None = None
 
     @validator('enabled', pre=True)
     def _null_enabled(cls, value):
@@ -188,6 +194,9 @@ def public_trigger(trigger: TaskTrigger) -> dict[str, Any]:
         'match': data.get('match') or '',
         'checked_at': data.get('checked_at'),
         'error': data.get('error') or None,
+        'secret_waiting': bool(data.get('pending_secret'))
+        and str(data.get('pending_secret_until') or '') > utcnow_str(),
+        'created_by_agent': data.get('created_by_agent') or None,
         **_watch_view(trigger),
     }
 

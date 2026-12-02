@@ -934,15 +934,25 @@ async def test_orchestrator_rebinds_snapshot_tools_from_actor_scoped_assignments
         "cognitrix.tasks.authority.User.get",
         AsyncMock(return_value=SimpleNamespace(id="user-1")),
     )
-    monkeypatch.setattr(
-        "cognitrix.tasks.runtime.ToolManager.get_by_name",
-        staticmethod(lambda _name: pytest.fail("assigned dynamic tools must not use global lookup")),
-    )
+    from cognitrix.tools.base import ToolManager
+
+    real_lookup = ToolManager.get_by_name
+    dynamic = {"Remote Search", "Private Transform"}
+
+    def lookup(name):
+        # Built-in tools every run gets (the task trigger tools) still bind
+        # by name; the assigned dynamic ones never may.
+        if name in dynamic:
+            pytest.fail("assigned dynamic tools must not use global lookup")
+        return real_lookup(name)
+
+    monkeypatch.setattr("cognitrix.tasks.runtime.ToolManager.get_by_name", staticmethod(lookup))
 
     result = await orchestrator.run(task, run_record=queued)
 
     assert result is not None and result.status == TaskRunStatus.COMPLETED
-    assert resolved == [remote, private]
+    assert resolved[:2] == [remote, private]
+    assert all(getattr(t, "category", "") == "triggers" for t in resolved[2:])
 
 
 @pytest.mark.asyncio

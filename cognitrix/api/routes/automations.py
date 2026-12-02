@@ -178,8 +178,8 @@ async def create_trigger(task_id: str, body: TriggerCreate, ctx: AuthContext = D
 
     task = await _require_task_edit(await _visible_task(task_id), ctx)
     try:
-        trigger, token = await trigger_service.create(
-            task, _trigger_authority(ctx), kind=body.kind, name=body.name, match=body.match,
+        trigger, token, _note = await trigger_service.create(
+            task, _trigger_authority(ctx), kind=body.kind or 'webhook', name=body.name, match=body.match,
             target=body.target, every_minutes=body.every_minutes, lead_minutes=body.lead_minutes)
     except trigger_service.TriggerError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -193,7 +193,20 @@ async def rotate_trigger(task_id: str, trigger_id: str, ctx: AuthContext = Depen
 
     _task, trigger = await _owned_trigger(task_id, trigger_id, ctx)
     try:
-        token = await trigger_service.rotate(trigger)
+        token = await trigger_service.rotate(trigger, _trigger_authority(ctx))
+    except trigger_service.TriggerError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return _secret_response(trigger, token)
+
+
+@automations_api.post('/tasks/{task_id}/triggers/{trigger_id}/reveal')
+async def reveal_trigger_url(task_id: str, trigger_id: str, ctx: AuthContext = Depends(get_auth_context)):
+    """The URL of a webhook an agent made, shown to the task's owner once."""
+    from cognitrix.tasks import trigger_service
+
+    _task, trigger = await _owned_trigger(task_id, trigger_id, ctx)
+    try:
+        token = await trigger_service.reveal(trigger)
     except trigger_service.TriggerError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return _secret_response(trigger, token)
@@ -205,9 +218,12 @@ async def update_trigger(task_id: str, trigger_id: str, body: TriggerPatch,
     from cognitrix.tasks import trigger_service
 
     _task, trigger = await _owned_trigger(task_id, trigger_id, ctx)
-    trigger = await trigger_service.update(
-        trigger, _trigger_authority(ctx), name=body.name, enabled=body.enabled, match=body.match,
-        every_minutes=body.every_minutes, lead_minutes=body.lead_minutes)
+    try:
+        trigger, _token = await trigger_service.update(
+            trigger, _trigger_authority(ctx), name=body.name, enabled=body.enabled, match=body.match,
+            every_minutes=body.every_minutes, lead_minutes=body.lead_minutes)
+    except trigger_service.TriggerError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return public_trigger(trigger)
 
 

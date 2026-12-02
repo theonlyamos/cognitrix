@@ -17,7 +17,7 @@ import { listMcpServers, type McpServer } from '@/lib/mcp';
 import FolderChips from '@/components/FolderChips';
 import ModelPicker from '@/components/ModelPicker';
 import { folderInfo, type WorkFolder } from '@/lib/folders';
-import { ABILITIES, AGENT_TEMPLATES, abilityState, toolsFor, type Ability, type AgentTemplate } from '@/lib/abilities';
+import { ABILITIES, AGENT_TEMPLATES, TASK_TOOLS, TRIGGER_TOOLS, abilityState, toolsFor, type Ability, type AgentTemplate } from '@/lib/abilities';
 import { modelName } from '@/lib/plain';
 import { tr } from '@/lib/i18n';
 
@@ -30,6 +30,18 @@ const AGENT_LEVELS: { value: AgentLevel; label: string; help: string }[] = [
   { value: 'ask', get label() { return tr('ui.agentPage.askBeforeEveryAction'); }, get help() { return tr('ui.agentPage.everyToolCallWaitsFor'); } },
   { value: 'allow', get label() { return tr('ui.agentPage.donTAsk'); }, get help() { return tr('ui.agentPage.toolsRunWithoutAskingIncluding'); } },
 ];
+
+/** An agent that manages tasks gets the trigger tools on its own: unticking one
+ * while task tools stay ticked saves it as "never", so it really stays off. */
+function withTriggerChoices(levels: Record<string, ToolLevel>, selected: Set<string>): Record<string, ToolLevel> {
+  const next = { ...levels };
+  const managesTasks = TASK_TOOLS.some((n) => selected.has(n));
+  for (const n of TRIGGER_TOOLS) {
+    if (managesTasks && !selected.has(n)) next[n] = 'deny';
+    else if (next[n] === 'deny' && selected.has(n)) delete next[n];
+  }
+  return next;
+}
 
 const TOOL_LEVELS: { value: ToolLevel; label: string }[] = [
   { value: 'auto', get label() { return tr('ui.agentPage.default'); } },
@@ -114,7 +126,14 @@ export default function AgentPage() {
     setHarnessMode(existing.llm?.harness_mode || 'edit');
     setFastMode(existing.llm?.fast_mode === true);
     setSystemPrompt(existing.system_prompt || '');
-    setSelected(new Set((existing.tools || []).map((t) => t.name)));
+    // Agents that manage tasks also have the trigger tools unless one was turned off:
+    // show what the agent really gets.
+    const stored = (existing.tools || []).map((t) => t.name);
+    const denied = existing.tool_permissions || {};
+    const effective = stored.some((n) => TASK_TOOLS.includes(n))
+      ? [...stored, ...TRIGGER_TOOLS.filter((n) => denied[n] !== 'deny')]
+      : stored;
+    setSelected(new Set(effective));
     setMaxTokens(existing.llm?.max_tokens ? String(existing.llm.max_tokens) : '');
     setBaseUrl(existing.llm?.base_url || '');
     setSelectedServers(existing.mcp_servers || []);
@@ -240,9 +259,9 @@ export default function AgentPage() {
         permission_level: permissionLevel,
         // Levels for tools the agent no longer has are dropped, except MCP
         // tools, which aren't in the list but can still be set by name.
-        tool_permissions: Object.fromEntries(
+        tool_permissions: withTriggerChoices(Object.fromEntries(
           Object.entries(toolPermissions).filter(([n]) => selected.has(n) || !(toolList || []).some((t) => t.name === n)),
-        ),
+        ), selected),
       };
       const response = await api.post('/agents', payload);
       const id = agentId || response.data?.id;

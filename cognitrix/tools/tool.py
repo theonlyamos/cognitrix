@@ -107,6 +107,7 @@ def tool(*args: Any, **kwargs: Any):
             runs_in_thread=not inspect.iscoroutinefunction(func),
             approval_mode=kwargs.get('approval_mode', 'risk_based'),
             internal_params=internal,
+            param_schemas=kwargs.get('param_schemas') or {},
         )
 
         func_parameters = func_signatures.parameters
