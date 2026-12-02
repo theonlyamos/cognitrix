@@ -1500,3 +1500,37 @@ async def test_a_coding_agent_helper_gets_no_browser_from_the_turn_around_it(tab
     assert params['browser_turn'].default == ''
     source = inspect.getsource(Session._cli_tool_caller)
     assert 'turn_key(self)' not in source
+
+
+async def test_stop_still_cancels_the_run_after_the_server_restarted_and_the_task_was_edited(db, monkeypatch):
+    """The browser the run works in is saved on the run, so nothing kept in memory is needed."""
+    from cognitrix.api.routes import computer_devices as routes
+    from cognitrix.api.routes import tasks as task_routes
+    from cognitrix.tasks import run as run_module
+    from cognitrix.tasks.base import Task
+    from cognitrix.tasks.run import TaskRun, TaskRunStatus
+
+    assert 'computer' in TaskRun.model_fields
+    device_id = (await _link(powers=['page', 'act']))['device_id']
+    device = await store.device_of('u1', device_id)
+    task = Task(title='Mine', description='x', owner_id='u1', computer=None)   # edited away since the run began
+    await task.save()
+    run = SimpleNamespace(id='r1', task_id=str(task.id), status=TaskRunStatus.RUNNING, computer=device_id)
+    cancelled = []
+
+    async def get(run_id):
+        return run if run_id == 'r1' else None
+
+    async def cancel(_task, found):
+        cancelled.append(found.id)
+        return SimpleNamespace(status=TaskRunStatus.CANCELLING)
+
+    monkeypatch.setattr(run_module.TaskRun, 'get', get)
+    monkeypatch.setattr(task_routes, 'cancel_active_run', cancel)
+    routes._run_browsers.clear()            # what a restart of the web process loses
+    assert await routes._stop_task_run(device, 'r1') is True
+    assert cancelled == ['r1']
+    # A run saved as working somewhere else is not this browser's to stop, whatever memory says.
+    run.computer = 'another-browser'
+    routes._note_run_browser({'session_id': 'run:r1'}, device_id)
+    assert await routes._stop_task_run(device, 'r1') is False

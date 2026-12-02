@@ -75,7 +75,12 @@ async function sync() {
     connection = keepConnected({
       version, onCall: handleCall,
       onMessage: (message) => {
-        if (message.type === 'stop_ack' || message.type === 'turn_end') heardStop(message);
+        // A chat's Stop is over when the server says it heard it, or when that turn ends.
+        // A task run's Stop is for the whole run: a step ending does not answer it. It is
+        // kept, and sent again, until the server says the run is cancelled or over.
+        const run = String(message.session_id || '').startsWith('run:');
+        if (message.type === 'stop_ack' || (message.type === 'turn_end' && !run)) heardStop(message);
+        else if (message.type === 'turn_end') flushStops();
         return handleMessage(message);
       },
       onState: (on) => { if (on) flushStops(); },
@@ -119,7 +124,9 @@ async function flushStops() {
 function heardStop(message) {
   const session = String(message.session_id || '');
   const turn = String(message.turn || '');
-  changeStops((list) => list.filter((stop) => !(stop.session === session && (!turn || !stop.turn || stop.turn === turn))));
+  // A run's Stop names whichever step was in the tab; the answer is for the run.
+  const whole = session.startsWith('run:');
+  changeStops((list) => list.filter((stop) => !(stop.session === session && (whole || !turn || !stop.turn || stop.turn === turn))));
 }
 
 setStopHandler((session, turn) => {

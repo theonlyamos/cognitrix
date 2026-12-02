@@ -1563,6 +1563,15 @@ async def run(
         return await TaskRun.get(queued.id)
     run_record = await TaskRun.get(queued.id) or queued
     resume = resume or bool(run_record.resume_from_run_id)
+    # Where this run works is written on the run itself: the task can be edited
+    # while it goes on, and a Stop pressed in the browser is checked against this.
+    run_computer = str(getattr(task, 'computer', None) or '')
+    if run_computer and getattr(run_record, 'computer', None) != run_computer:
+        try:
+            await TaskRun.update_one({'id': run_record.id}, {'computer': run_computer})
+            run_record.computer = run_computer
+        except Exception:
+            logger.debug('Could not note the run\'s computer', exc_info=True)
 
     run_rec = run_record
     metrics = TaskRunPhaseRecorder(
