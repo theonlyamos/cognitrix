@@ -1088,6 +1088,26 @@ async def test_a_long_demonstration_still_gets_a_browser_skill_and_real_errors_a
     for wrong in ('{{secret', 'list_credentials', 'ask_for_sign_in', 'your own desktop', 'ask_to_take_over'):
         assert wrong not in out['body']
 
+    # With a model, it is told about a browser too, not about a desktop.
+    asked = []
+
+    async def llm(messages, stream=False):
+        asked.append(messages)
+        return SimpleNamespace(error=None, llm_response='{"name": "restock-the-shelves", "description": "d", "body": "## Steps"}')
+
+    async def with_model(ctx, agent_id, _):
+        return SimpleNamespace(name='Scout', llm=llm)
+
+    monkeypatch.setattr(computer_sandbox, '_teaching_agent', with_model)
+    out = await routes.teach_draft(routes.TeachBody(steps=steps[:5], title='Restock the shelves', note='Mondays'), _ctx())
+    assert out['name'].startswith('restock-the-shelves')
+    system, user = asked[0][0]['content'], asked[0][1]['content']
+    assert "in a tab of the person's browser" in system and '{"name": "...", "description"' in system
+    for wrong in ('Linux desktop', 'list_credentials', 'ask_for_sign_in', 'ask_to_take_over', '{{secret'):
+        assert wrong not in system and wrong not in user
+    assert '<note>Mondays</note>' in user
+    monkeypatch.setattr(computer_sandbox, '_teaching_agent', agent)
+
     async def broken(*args, **kwargs):
         raise DraftError('Keep the description under 1024 characters')
 

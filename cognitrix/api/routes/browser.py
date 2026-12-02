@@ -424,11 +424,12 @@ async def teach_draft(body: TeachBody, ctx: AuthContext = Depends(jwt_only)) -> 
 
     await _linked(ctx, page=False)
     agent = await _teaching_agent(ctx, body.agent_id, None)
-    note = teach.NOTE + (f'\n{body.note.strip()}' if body.note.strip() else '')
     try:
+        # The model is told it was a browser, and which tools work in one: the desktop
+        # instructions would have it write about saved sign-ins and a desktop of its own.
         name, description, text = await draft_from_steps(
-            getattr(agent, 'llm', None), teach.clean_steps(body.steps), body.title, note,
-            fallback=teach.fallback_skill)
+            getattr(agent, 'llm', None), teach.clean_steps(body.steps), body.title, body.note.strip(),
+            fallback=teach.fallback_skill, system=teach.SYSTEM_PROMPT)
     except NothingRecorded:
         raise HTTPException(status_code=422, detail='Nothing was recorded. Press the record button, then do the '
                                                     'task in the tab.') from None

@@ -54,7 +54,7 @@ def _clip(text: str) -> str:
     return text if len(text) <= MAX_STEPS_TEXT else text[:MAX_STEPS_TEXT] + '\n(more steps left out)'
 
 
-def prompt_for(steps: list[dict], title: str = '', note: str = '') -> list[dict[str, Any]]:
+def prompt_for(steps: list[dict], title: str = '', note: str = '', system: str = '') -> list[dict[str, Any]]:
     parts = []
     if title:
         parts.append(f'<task>{title.strip()[:200]}</task>')
@@ -62,7 +62,7 @@ def prompt_for(steps: list[dict], title: str = '', note: str = '') -> list[dict[
         parts.append(f'<note>{note.strip()[:2000]}</note>')
     parts.append(f'<steps>\n{_clip(steps_as_text(steps))}\n</steps>')
     return [
-        {'role': 'system', 'type': 'text', 'content': TEACH_SYSTEM_PROMPT},
+        {'role': 'system', 'type': 'text', 'content': system or TEACH_SYSTEM_PROMPT},
         {'role': 'user', 'type': 'text', 'content': '\n'.join(parts)},
     ]
 
@@ -102,17 +102,19 @@ class NothingRecorded(DraftError):
 
 
 async def draft_from_steps(llm: Any, steps: list[dict], title: str = '', note: str = '',
-                           fallback: Any = None) -> tuple[str, str, str]:
+                           fallback: Any = None, system: str = '') -> tuple[str, str, str]:
     """Ask ``llm`` to write a skill from recorded steps; falls back to a
     plain skill from the steps when there is no model or it fails.
-    ``fallback`` writes that plain skill (the desktop one when not given)."""
+    ``fallback`` writes that plain skill and ``system`` is the model's
+    instructions (the desktop ones when not given): a demonstration in the
+    person's browser brings its own of both."""
     if not _has_actions(steps):
         raise NothingRecorded("Nothing was recorded. Take over, press Record, then do the task on the screen.")
     plain = fallback or fallback_skill
     if llm is None:
         return plain(steps, title, note)
     try:
-        response = await llm(prompt_for(steps, title, note), stream=False)
+        response = await llm(prompt_for(steps, title, note, system), stream=False)
     except Exception:
         return plain(steps, title, note)
     if response is None or getattr(response, 'error', None):
