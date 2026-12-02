@@ -295,13 +295,13 @@ async def add_task_trigger(kind: str, task_ref: str | None = None, name: str = '
                            match: str = '', every_minutes: int | None = None,
                            lead_minutes: int | None = None, send_to_hosts: list[str] | None = None,
                            *, parent=None) -> ToolOutcome:
-    """Make something other than the schedule start a run of a task: a webhook, new Gmail mail, a web page change, new feed or YouTube items, files in a folder, or a calendar event about to start. Each event starts one run, and what happened reaches that run as data. For a task you made, a webhook's URL is shown to you so you can register it with the service that should call it; for other tasks the person copies it once from the task's page, and send_to_hosts lets you register it without seeing it. Gmail and calendar need every agent that runs the task to have that connected app. Pull requests are watched with Watch Pull Request; time-based starts use the task's schedule (Update Task) or Schedule Next Check.
+    """Make something other than the schedule start a run of a task: a webhook, new mail in Gmail or Outlook, a web page change, new feed or YouTube items, files in a folder, or a calendar event about to start. Each event starts one run, and what happened reaches that run as data. For a task you made, a webhook's URL is shown to you so you can register it with the service that should call it; for other tasks the person copies it once from the task's page, and send_to_hosts lets you register it without seeing it. Mail and calendar triggers need every agent that runs the task to have that connected app. Pull requests are watched with Watch Pull Request; time-based starts use the task's schedule (Update Task) or Schedule Next Check.
 
     Args:
-        kind (str): webhook, gmail, page, feed, folder or calendar.
+        kind (str): webhook, gmail (new mail in Gmail or Outlook), page, feed, folder or calendar.
         task_ref (str): the task's title or id; leave it out inside a task run to mean that task.
         name (str): a short name for the trigger.
-        target (str): page/feed: its address (a YouTube channel works for feed); folder: the folder.
+        target (str): page/feed: its address (a YouTube channel works for feed); folder: the folder; gmail: "gmail" or "outlook" when the person has both connected.
         match (str): gmail: text in the sender or subject; page: a CSS selector or text to watch; folder: a file pattern like *.pdf; calendar: text in the event title.
         every_minutes (int): how often page, feed, folder and calendar triggers look.
         lead_minutes (int): calendar: how long before the event to start (default 10).

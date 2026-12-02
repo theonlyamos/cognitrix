@@ -25,14 +25,15 @@ A server tool that belongs to an option (`AppOption.tools`) is hidden from agent
 
 ## Setting up the apps (admin)
 
-Google, GitHub and Slack don't let Cognitrix register itself, so an admin creates an OAuth app with each once. **Settings › Connected apps › Set up sign-in** walks through it: the steps for each provider with the redirect address, scopes, `gcloud` command and Slack app manifest ready to copy, a form for the client ID and secret, and a **Check** button that says what is still wrong (unknown client, redirect address not registered, http where https is needed).
+Google, GitHub, Slack and Microsoft don't let Cognitrix register itself, so an admin creates an OAuth app with each once. **Settings › Connected apps › Set up sign-in** walks through it: the steps for each provider with the redirect address, scopes, `gcloud` command and Slack app manifest ready to copy, a form for the client ID and secret, and a **Check** button that says what is still wrong (unknown client, redirect address not registered, http where https is needed).
 
-The client ID and secret can be saved on that page (encrypted with the saved keys) or set in the environment, which wins: `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`, `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET`, `SLACK_CLIENT_ID` / `SLACK_CLIENT_SECRET`. "Sign in with Google / GitHub" on the login page still reads the environment only.
+The client ID and secret can be saved on that page (encrypted with the saved keys) or set in the environment, which wins: `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`, `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET`, `SLACK_CLIENT_ID` / `SLACK_CLIENT_SECRET`, `MICROSOFT_CLIENT_ID` / `MICROSOFT_CLIENT_SECRET`. "Sign in with Google / GitHub" on the login page still reads the environment only.
 
 The redirect addresses are `<base>/api/v1/auth/oauth/<provider>/callback`, where `<base>` is `COGNITRIX_PUBLIC_URL`, or `http://127.0.0.1:48210` in the desktop app.
 
 - **GitHub** uses the hosted server at `https://api.githubcopilot.com/mcp/` with the scopes `repo read:org read:user`. Organizations may have to approve the OAuth app. Anyone can paste a personal access token instead.
 - **Google** uses Google's Workspace MCP servers (developer preview, see developers.google.com/workspace/guides/configure-mcp-servers), for example `https://gmailmcp.googleapis.com/mcp/v1`. Contacts is served at `https://people.googleapis.com/mcp/v1` and Search all of Google (one `search_corpus` tool over Gmail, Drive, Calendar and Chat) at `https://workspacemcp.googleapis.com/mcp/v1`. Each app needs its normal API and its MCP API turned on, the scopes added to the consent screen, and a "Web application" client with "Use this client for an AI-powered agent" ticked; Google refuses MCP calls from a client without it. Google Classroom is only offered when an admin turns on **Offer Google Classroom** (`COGNITRIX_GOOGLE_CLASSROOM`) in Settings › Connected apps; its APIs and scopes then join the setup steps.
+- **Microsoft** (Outlook, Outlook Calendar, Outlook Contacts) has no MCP server: Microsoft's own Outlook MCP servers (Work IQ / Agent 365) only serve work or school tenants with a Microsoft 365 Copilot license. These apps are built in (`CatalogApp.native`, tools in `cognitrix/mcp/outlook.py`) and call Microsoft Graph (`https://graph.microsoft.com/v1.0`) with the person's sign-in. The admin registers one app in Microsoft Entra with "Accounts in any organizational directory and personal Microsoft accounts", a **Web** redirect URI, a client secret, and the delegated Graph permissions the setup page lists (`User.Read`, `Mail.ReadWrite`, `Mail.Send`, `Calendars.Read`, `Calendars.ReadWrite`, `MailboxSettings.Read`, `Contacts.Read`, `Contacts.ReadWrite`, `offline_access`). None needs admin consent, so Outlook.com, Hotmail and work accounts can all connect; a work tenant that blocks user consent needs its admin to approve the app once. Sign-in goes through `login.microsoftonline.com/common`. Microsoft has no revocation endpoint, so signing out only forgets the tokens. Client secrets expire (24 months at most); save a new one on the setup page before then.
 - **Slack** uses Slack's server at `https://mcp.slack.com/mcp` with a user token. Slack only lets apps internal to a workspace (or in its Marketplace) use it, and only accepts https redirect addresses.
 
 **Notion, Linear, Sentry and servers added by address** need no setup. Cognitrix reads the server's sign-in metadata and registers itself, with a client ID metadata document when the server has a public https address, or dynamic client registration otherwise. On a shared server, every address in that metadata must be public https.
@@ -49,12 +50,13 @@ A person can add their own Composio API key under Connected apps to reach apps t
 
 ## Starting a task from new mail
 
-A task's Automation panel can add a **new Gmail** trigger next to webhooks (`TaskTrigger` of kind `gmail`, `cognitrix/tasks/mail_triggers.py`). The scheduler asks Gmail's history API what arrived in the inbox since the last look, every `COGNITRIX_MAIL_CHECK_SECONDS` (default 120, minimum 30), and queues one event per check. The event is handled like a webhook: one run, with the mail passed as untrusted data.
+A task's Automation panel can add a **new mail** trigger (Gmail or Outlook) next to webhooks (`TaskTrigger` of kind `gmail`, `cognitrix/tasks/mail_triggers.py`). The scheduler asks Gmail's history API what arrived in the inbox since the last look, every `COGNITRIX_MAIL_CHECK_SECONDS` (default 120, minimum 30), and queues one event per check. The event is handled like a webhook: one run, with the mail passed as untrusted data.
 
 - Only the sender, subject, date and Gmail's short snippet of up to 10 messages go into the event. The agent reads the rest with its Gmail tools.
 - An optional filter keeps only mail whose sender or subject contains some text.
 - Mail that was already there when the trigger was added, or while it was off, never starts a run.
 - It needs the owner's Gmail connection and the Gmail API turned on in the Google Cloud project. A failed check shows its reason on the trigger.
+- With Outlook connected instead, the check asks Microsoft Graph for inbox mail received after the newest receive time it saw (`outlook.new_mail`). When both are connected Gmail is used, unless an agent's trigger sets `target` to `outlook`. Calendar triggers and calendar call suggestions read Outlook Calendar the same way when Google Calendar isn't connected.
 
 ## Watching a GitHub pull request
 

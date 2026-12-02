@@ -1327,7 +1327,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.automationPanel.saveEachRunSResult": "Enregistrer le résultat de chaque exécution sous forme de page",
   "ui.automationPanel.saveNotes": "Enregistrer les notes",
   "ui.automationPanel.saving": "Enregistrement…",
-  "ui.automationPanel.startOnNewGmail": "+ Démarrer à chaque nouveau Gmail",
+  "ui.automationPanel.startOnNewGmail": "+ Démarrer à chaque nouvel e-mail",
   "ui.automationPanel.startOnNewMail": "Démarrer à chaque nouvel e-mail",
   "ui.automationPanel.startWatching": "Commencer la surveillance",
   "ui.automationPanel.startWhenSomethingChanges": "Démarrer quand quelque chose change",

@@ -12,7 +12,7 @@ is handled like a webhook: one run, the event as untrusted data):
 * ``folder``: a folder on this computer or server, inside the folders people
   may add (``common/folders.py``). ``match`` is an optional file pattern
   (``*.pdf``). The event lists new and changed files.
-* ``calendar``: an event in the owner's connected Google Calendar is about
+* ``calendar``: an event in the owner's connected Google or Outlook calendar is about
   to start. ``match`` is optional text in the event's title; ``lead`` is how
   many minutes before the start.
 
@@ -393,13 +393,15 @@ async def _check_calendar(trigger: TaskTrigger, state: dict[str, Any], now: date
 
     row = await cal.calendar_connection(str(trigger.owner_id or ''))
     if row is None:
-        raise WatchError('Google Calendar is not connected. Connect it in Settings › Connected apps.')
+        raise WatchError('No calendar is connected. Connect Google Calendar or Outlook Calendar in Settings › '
+                         'Connected apps.')
+    label = cal.calendar_label(row)
     try:
         token = await oauth.access_token(row)
     except oauth.ReconnectNeeded:
-        raise WatchError('Google Calendar needs reconnecting in Settings › Connected apps.') from None
+        raise WatchError(f'{label} needs reconnecting in Settings › Connected apps.') from None
     except httpx.HTTPError:
-        raise WatchError("Couldn't reach Google to renew the Calendar sign-in.") from None
+        raise WatchError(f"Couldn't reach {label} to renew its sign-in.") from None
     lead = clean_lead(state.get('lead'))
     # Look at least one check ahead: with a lead shorter than the time between
     # checks, an event could start in the gap and never be seen in time.
@@ -413,7 +415,7 @@ async def _check_calendar(trigger: TaskTrigger, state: dict[str, Any], now: date
     except ValueError:
         pass
     try:
-        events = await cal.upcoming_events(token, since, hours=max(1, (ahead + 59) // 60 + 1))
+        events = await cal.upcoming_events(token, since, hours=max(1, (ahead + 59) // 60 + 1), app=getattr(row, 'catalog_id', None))
     except cal.CalendarError as exc:
         raise WatchError(str(exc)) from None
     told = [str(x) for x in state.get('told') or []]

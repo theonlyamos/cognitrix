@@ -1,7 +1,7 @@
 """New mail for the main assistant, sorted by plain rules before any model sees it.
 
-When the person has Gmail connected, each check-in first asks Gmail what
-arrived since last time (``tasks/mail_triggers.new_mail``: metadata only, no
+When the person has Gmail or Outlook connected, each check-in first asks the mailbox
+what arrived since last time (``tasks/mail_triggers.new_mail_for``: metadata only, no
 model). Each message is sorted by rules:
 
 * ``skip``: newsletters, receipts and no-reply senders. Never shown to a model.
@@ -107,18 +107,18 @@ async def _known(user_id: str) -> list[str]:
 async def check_new_mail(user_id: str, settings: Any, now: datetime | None = None) -> list[AssistantMail]:
     """Fetch and sort what arrived since the last check. Returns the new non-skip rows."""
     from cognitrix.mcp import oauth
-    from cognitrix.tasks.mail_triggers import gmail_connection, new_mail
+    from cognitrix.tasks.mail_triggers import mail_connection, new_mail_for
 
     from .proactivity import save_settings
 
-    row = await gmail_connection(str(user_id))
+    row = await mail_connection(str(user_id))
     if row is None:
         return []
     try:
         token = await oauth.access_token(row)
-        cursor, mails, _more = await new_mail(token, getattr(settings, 'mail_cursor', '') or None)
+        cursor, mails, _more = await new_mail_for(row, token, getattr(settings, 'mail_cursor', '') or None)
     except Exception:
-        logger.info('Could not check Gmail for %s', user_id, exc_info=True)
+        logger.info('Could not check mail for %s', user_id, exc_info=True)
         return []
     await save_settings(str(user_id), mail_cursor=cursor)
     known = await _known(user_id)

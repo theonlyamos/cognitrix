@@ -195,7 +195,7 @@ async def test_setup_guide_is_for_admins_and_fills_in_this_server(db):
 
     guide = await connected_apps.app_setup_guide(_request(), _ctx(admin))
     by_id = {p['id']: p for p in guide['providers']}
-    assert set(by_id) == {'google', 'github', 'slack'}
+    assert set(by_id) == {'google', 'github', 'slack', 'microsoft'}
     slack = by_id['slack']
     assert slack['source'] == 'none' and slack['can_edit'] is True
     assert slack['redirect_uri'] == 'https://cog.example.com/api/v1/auth/oauth/slack/callback'

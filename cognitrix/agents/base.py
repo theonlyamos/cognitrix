@@ -1323,7 +1323,10 @@ class AgentManager:
             if not await ensure_connected(client, config):
                 logger.warning("MCP server '%s' is not connected; skipping tool import", server)
                 return
-            tools_list = await client.list_tools(config.key)
+            from cognitrix.mcp import apps
+
+            # Through apps.list_tools so built-in app tools (Outlook) come too.
+            tools_list = await apps.list_tools(client, config)
             for tool_def in (tools_list or []):
                 self.add_tool(create_mcp_tool_wrapper(config.name, tool_def, config.key, config.tool_timeout))
         except Exception as e:

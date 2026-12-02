@@ -1,4 +1,4 @@
-"""Calls from the person's Google Calendar that an agent could join.
+"""Calls from the person's Google or Outlook calendar that an agent could join.
 
 Every few minutes (``poll``, from the scheduler's automation tick) the
 connected Google Calendar of each person who has this on is read for the
@@ -44,6 +44,8 @@ from cognitrix.meetings.live import platform_of
 logger = logging.getLogger('cognitrix.log')
 
 CALENDAR_APP = 'google-calendar'
+OUTLOOK_CALENDAR_APP = 'outlook-calendar'
+CALENDAR_APPS = (CALENDAR_APP, OUTLOOK_CALENDAR_APP)
 CALENDAR_API = 'https://www.googleapis.com/calendar/v3'
 FMT = '%Y-%m-%d %H:%M:%S'
 HTTP_TIMEOUT = 20
@@ -228,7 +230,22 @@ def to_call(event: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-async def upcoming_events(token: str, now: datetime, hours: int = LOOKAHEAD_HOURS) -> list[dict[str, Any]]:
+def calendar_label(row_or_app: Any) -> str:
+    app = row_or_app if isinstance(row_or_app, str) else getattr(row_or_app, 'catalog_id', None)
+    return 'Outlook Calendar' if app == OUTLOOK_CALENDAR_APP else 'Google Calendar'
+
+
+async def upcoming_events(token: str, now: datetime, hours: int = LOOKAHEAD_HOURS,
+                          app: str | None = None) -> list[dict[str, Any]]:
+    """Events from ``now`` for ``hours`` (Google Calendar's shape, whichever ``app`` it is)."""
+    if app == OUTLOOK_CALENDAR_APP:
+        from cognitrix.mcp import outlook
+        from cognitrix.mcp.native import NativeToolError
+
+        try:
+            return await outlook.upcoming_events(token, now, hours, most=MAX_EVENTS)
+        except NativeToolError as exc:
+            raise CalendarError(str(exc)) from None
     params = {
         'timeMin': now.strftime('%Y-%m-%dT%H:%M:%SZ'),
         'timeMax': (now + timedelta(hours=hours)).strftime('%Y-%m-%dT%H:%M:%SZ'),
@@ -262,12 +279,13 @@ async def upcoming_events(token: str, now: datetime, hours: int = LOOKAHEAD_HOUR
 # ------------------------------------------------------------ settings and rules
 
 async def calendar_connection(user_id: str) -> Any | None:
+    """The person's Google Calendar, or else their Outlook Calendar."""
     from cognitrix.models.mcp_server import MCPServer
 
-    for row in await MCPServer.find({'owner_id': str(user_id)}) or []:
-        if (row.catalog_id or '') == CALENDAR_APP and (row.auth_type or '') == 'oauth':
-            return row
-    return None
+    found = [row for row in await MCPServer.find({'owner_id': str(user_id)}) or []
+             if (row.catalog_id or '') in CALENDAR_APPS and (row.auth_type or '') == 'oauth']
+    found.sort(key=lambda r: ((r.status or '') != 'connected', CALENDAR_APPS.index(r.catalog_id)))
+    return found[0] if found else None
 
 
 async def settings_for(user_id: str) -> CalendarCallSettings:
@@ -362,14 +380,15 @@ async def check(user_id: str, now: datetime | None = None) -> list[CalendarCall]
     settings = await settings_for(user_id)
     row = await calendar_connection(user_id)
     if row is None:
-        raise CalendarError('Connect Google Calendar in Settings › Connected apps first.')
+        raise CalendarError('Connect Google Calendar or Outlook Calendar in Settings › Connected apps first.')
+    label = calendar_label(row)
     try:
         token = await oauth.access_token(row)
     except oauth.ReconnectNeeded:
-        raise CalendarError('Google Calendar needs reconnecting in Settings › Connected apps.')
+        raise CalendarError(f'{label} needs reconnecting in Settings › Connected apps.')
     except httpx.HTTPError:
-        raise CalendarError("Couldn't reach Google to renew the Calendar sign-in.")
-    events = await upcoming_events(token, now)
+        raise CalendarError(f"Couldn't reach {label} to renew its sign-in.")
+    events = await upcoming_events(token, now, app=getattr(row, 'catalog_id', None))
     calls = await sync(user_id, settings, events, now)
     await CalendarCallSettings.update_many({'id': settings.id}, {'checked_at': now.strftime(FMT), 'error': ''})
     return calls
@@ -390,7 +409,7 @@ async def poll(now: datetime | None = None) -> int:
     now = now or utcnow()
     due_before = (now - timedelta(seconds=check_seconds())).strftime(FMT)
     try:
-        connections = await MCPServer.find({'catalog_id': CALENDAR_APP}) or []
+        connections = [r for app in CALENDAR_APPS for r in await MCPServer.find({'catalog_id': app}) or []]
     except Exception as exc:
         if 'no such table' in str(exc).lower():
             return 0

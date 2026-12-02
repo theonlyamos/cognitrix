@@ -288,7 +288,7 @@ async def test_a_failed_call_changes_nothing(db, monkeypatch):
     async def no_servers(_agent, **_k):
         return []
 
-    monkeypatch.setattr('cognitrix.tasks.mail_triggers.gmail_connection', gmail)
+    monkeypatch.setattr('cognitrix.tasks.mail_triggers.mail_connection', gmail)
     monkeypatch.setattr('cognitrix.mcp.registry.agent_servers', no_servers)
     _serve_page(monkeypatch, {'https://feed.test/x': '<rss><channel></channel></rss>'})
     bare = await _task('Bare', assigned_agents=[])
@@ -311,7 +311,7 @@ async def test_gmail_and_calendar_need_the_connected_app_and_the_agents_grant(db
     async def none(*_a, **_k):
         return None
 
-    monkeypatch.setattr('cognitrix.tasks.mail_triggers.gmail_connection', none)
+    monkeypatch.setattr('cognitrix.tasks.mail_triggers.mail_connection', none)
     monkeypatch.setattr('cognitrix.meetings.calendar_calls.calendar_connection', none)
     await _task()
     with _as('u1'):
@@ -331,7 +331,7 @@ async def test_gmail_and_calendar_need_the_connected_app_and_the_agents_grant(db
     async def get_agent(agent_id):
         return Me() if agent_id == 'agent-me' else SimpleNamespace(id=agent_id, name='Other', mcp_servers=[])
 
-    monkeypatch.setattr('cognitrix.tasks.mail_triggers.gmail_connection', gmail)
+    monkeypatch.setattr('cognitrix.tasks.mail_triggers.mail_connection', gmail)
     monkeypatch.setattr('cognitrix.mcp.registry.agent_servers', servers)
     monkeypatch.setattr('cognitrix.agents.Agent.get', get_agent)
     mine = await _task('Mine', assigned_agents=['agent-me'])

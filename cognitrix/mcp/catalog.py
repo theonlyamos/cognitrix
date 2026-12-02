@@ -18,6 +18,12 @@ Services > Library, search "<app> MCP"), and the client must be marked "Use
 this client for an AI-powered agent". Classroom is only offered when an admin
 turns it on (``setting``), since most servers have no use for it.
 
+Outlook (mail, calendar, contacts) is ``native``: Microsoft's own MCP servers
+only serve work or school tenants with a Copilot license, so its tools are
+built in (``cognitrix/mcp/outlook.py``) and call Microsoft Graph with the
+person's sign-in. It signs in through a Microsoft Entra app registration
+(``microsoft`` provider) that accepts work, school and personal accounts.
+
 Slack's MCP server only accepts a Slack app you registered yourself
 (``SLACK_CLIENT_ID`` / ``SLACK_CLIENT_SECRET``); it has no sign-in button of
 its own in Cognitrix, so its callback is still the provider one.
@@ -87,6 +93,9 @@ class CatalogApp:
     # An app setting (``cognitrix/app_settings.py``) that must be on for the
     # app to be offered. Empty means always offered.
     setting: str = ''
+    # No MCP server: every tool is built in (``native.py``), and ``url`` only
+    # names the API the tools call.
+    native: bool = False
 
 
 def _google(app_id: str, name: str, description: str, host: str, scopes: tuple[str, ...],
@@ -106,6 +115,29 @@ def _google(app_id: str, name: str, description: str, host: str, scopes: tuple[s
         extra_params={'access_type': 'offline', 'prompt': 'consent', 'include_granted_scopes': 'true'},
         options=options,
         setting=setting,
+    )
+
+
+# Asked with every Microsoft app: who is signed in, and a refresh token.
+_MICROSOFT_PROFILE = ('openid', 'email', 'offline_access', 'User.Read')
+
+
+def _microsoft(app_id: str, name: str, description: str, scopes: tuple[str, ...],
+               options: tuple[AppOption, ...] = ()) -> CatalogApp:
+    return CatalogApp(
+        id=app_id,
+        name=name,
+        description=description,
+        url='https://graph.microsoft.com/v1.0',
+        auth='provider',
+        provider='microsoft',
+        scopes=_MICROSOFT_PROFILE + scopes,
+        category='Microsoft',
+        setup='Works with personal Outlook.com accounts and work or school Microsoft 365 accounts.',
+        # Lets a person pick which Microsoft account to connect.
+        extra_params={'prompt': 'select_account'},
+        options=options,
+        native=True,
     )
 
 
@@ -201,6 +233,22 @@ CATALOG: tuple[CatalogApp, ...] = (
                 'https://www.googleapis.com/auth/classroom.topics',
             ), setup='Turn on the Google Classroom API and Classroom MCP API in the Google Cloud project that owns GOOGLE_CLIENT_ID.',
             setting='COGNITRIX_GOOGLE_CLASSROOM'),
+    _microsoft('outlook-mail', 'Outlook', 'Search, read, file and draft Outlook mail.', ('Mail.ReadWrite',), options=(
+        AppOption('send', 'Send email', 'Agents can send mail, replies and saved drafts. Each send asks you first.',
+                  scopes=('Mail.Send',)),
+    )),
+    _microsoft('outlook-calendar', 'Outlook Calendar', 'Your Outlook calendars, events and free time.',
+               ('Calendars.Read', 'MailboxSettings.Read'), options=(
+        AppOption('edit', 'Create and change events',
+                  'Agents can add, change and delete events, and answer invitations. Each change asks you first.',
+                  scopes=('Calendars.ReadWrite',)),
+    )),
+    _microsoft('outlook-contacts', 'Outlook Contacts', 'Look up the people in your Outlook contacts.',
+               ('Contacts.Read',), options=(
+        AppOption('edit', 'Add and change contacts',
+                  'Agents can add, change and delete contacts. Each change asks you first.',
+                  scopes=('Contacts.ReadWrite',)),
+    )),
     CatalogApp(
         id='slack', name='Slack', description='Search and read messages, and send them.',
         url='https://mcp.slack.com/mcp', auth='provider', provider='slack', scopes=SLACK_SCOPES,
@@ -223,7 +271,7 @@ CATALOG: tuple[CatalogApp, ...] = (
 
 _BY_ID = {app.id: app for app in CATALOG}
 
-PROVIDER_LABEL = {'google': 'Google', 'github': 'GitHub', 'slack': 'Slack'}
+PROVIDER_LABEL = {'google': 'Google', 'github': 'GitHub', 'slack': 'Slack', 'microsoft': 'Microsoft'}
 PROVIDERS = tuple(PROVIDER_LABEL)
 
 

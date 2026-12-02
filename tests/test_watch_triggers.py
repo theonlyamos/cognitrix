@@ -155,7 +155,7 @@ async def test_calendar_event_about_to_start(db, monkeypatch):
     async def token(row):
         return 't'
 
-    async def upcoming(tok, now, hours=1):
+    async def upcoming(tok, now, hours=1, app=None):
         return events
 
     monkeypatch.setattr(cal, 'calendar_connection', connection)
@@ -225,7 +225,7 @@ def _calendar(monkeypatch, events):
     async def token(row):
         return 't'
 
-    async def upcoming(tok, now, hours=1):
+    async def upcoming(tok, now, hours=1, app=None):
         return events
 
     monkeypatch.setattr(cal, 'calendar_connection', connection)

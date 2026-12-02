@@ -1,4 +1,4 @@
-"""Start a task when new mail arrives in a connected Gmail account.
+"""Start a task when new mail arrives in a connected Gmail or Outlook account.
 
 A new-mail trigger is a ``TaskTrigger`` of kind "gmail" that points at its
 owner's Gmail connection (Settings > Connected apps). Nothing calls us when
@@ -12,7 +12,10 @@ go into the event. The agent reads the rest with its Gmail tools, under the
 usual approval rules.
 
 Checks use Gmail's REST API with the connection's sign-in, so the Gmail API
-has to be on in the Google Cloud project (the setup guide turns it on).
+has to be on in the Google Cloud project (the setup guide turns it on). An
+Outlook connection is asked through Microsoft Graph instead
+(``cognitrix/mcp/outlook.py`` ``new_mail``): what arrived in the inbox since
+the newest receive time seen.
 """
 from __future__ import annotations
 
@@ -39,6 +42,8 @@ logger = logging.getLogger('cognitrix.log')
 
 GMAIL_API = 'https://gmail.googleapis.com/gmail/v1/users/me'
 GMAIL_APP = 'gmail'
+OUTLOOK_APP = 'outlook-mail'
+MAIL_APPS = (GMAIL_APP, OUTLOOK_APP)
 HTTP_TIMEOUT = 20
 MAX_MESSAGES = 10          # per event; more are counted, not listed
 MAX_HISTORY_PAGES = 3
@@ -56,19 +61,49 @@ def check_seconds() -> int:
         return DEFAULT_SECONDS
 
 
-async def gmail_connection(owner: str | None, source_id: str | None = None) -> Any | None:
-    """The owner's signed-in Gmail connection (the one named, when given)."""
+async def mail_connection(owner: str | None, source_id: str | None = None, prefer: str = '') -> Any | None:
+    """The owner's Gmail or Outlook connection: the one named, when given.
+
+    ``prefer`` ('gmail' or 'outlook') picks between the two when both are
+    connected; otherwise Gmail comes first.
+    """
     from cognitrix.models.mcp_server import MCPServer
 
     if not owner:
         return None
+    found = []
     for row in await MCPServer.find({'owner_id': str(owner)}) or []:
-        if (row.catalog_id or '') != GMAIL_APP or (row.auth_type or '') != 'oauth':
+        if (row.catalog_id or '') not in MAIL_APPS or (row.auth_type or '') != 'oauth':
             continue
         if source_id and str(row.id) != str(source_id):
             continue
-        return row
-    return None
+        found.append(row)
+    wanted = OUTLOOK_APP if 'outlook' in prefer.lower() else GMAIL_APP
+    found.sort(key=lambda r: (r.catalog_id != wanted, (r.status or '') != 'connected'))
+    return found[0] if found else None
+
+
+async def gmail_connection(owner: str | None, source_id: str | None = None) -> Any | None:
+    """The owner's mail connection (kept for older callers; Outlook counts too)."""
+    return await mail_connection(owner, source_id)
+
+
+def label(row: Any) -> str:
+    return 'Outlook' if (getattr(row, 'catalog_id', None) or '') == OUTLOOK_APP else 'Gmail'
+
+
+async def new_mail_for(row: Any, token: str, cursor: str | None,
+                       match: str = '') -> tuple[str, list[dict[str, str]], int]:
+    """``new_mail`` for whichever mail app ``row`` is."""
+    if label(row) == 'Outlook':
+        from cognitrix.mcp import outlook
+
+        return await outlook.new_mail(token, cursor, match)
+    from cognitrix.mcp import outlook
+
+    if cursor and cursor.startswith(outlook.CURSOR_PREFIX):
+        cursor = None  # the trigger moved from Outlook to Gmail: start again from now
+    return await new_mail(token, cursor, match)
 
 
 async def _get(client: httpx.AsyncClient, path: str, params: Any) -> tuple[int, Any]:
@@ -209,17 +244,18 @@ async def _check(trigger: TaskTrigger, now: datetime) -> bool:
     """Check one trigger. True when it queued an event."""
     from cognitrix.mcp import oauth
 
-    row = await gmail_connection(trigger.owner_id, trigger.source_id)
+    row = await mail_connection(trigger.owner_id, trigger.source_id)
     if row is None:
-        raise MailCheckError('Gmail is no longer connected. Connect it in Settings › Connected apps.')
+        raise MailCheckError('The mail account is no longer connected. Connect it in Settings › Connected apps.')
+    app = label(row)
     try:
         token = await oauth.access_token(row)
     except oauth.ReconnectNeeded:
-        raise MailCheckError('Gmail needs reconnecting in Settings › Connected apps.')
+        raise MailCheckError(f'{app} needs reconnecting in Settings › Connected apps.')
     except httpx.HTTPError:
-        raise MailCheckError("Couldn't reach Google to renew the Gmail sign-in.")
+        raise MailCheckError(f"Couldn't reach {'Microsoft' if app == 'Outlook' else 'Google'} to renew the {app} sign-in.")
 
-    cursor, mails, more = await new_mail(token, trigger.cursor, trigger.match or '')
+    cursor, mails, more = await new_mail_for(row, token, trigger.cursor, trigger.match or '')
     queued = False
     if mails:
         waiting = await TriggerEvent.find({'task_id': trigger.task_id, 'status': PENDING}) or []

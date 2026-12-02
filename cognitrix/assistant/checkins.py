@@ -366,7 +366,7 @@ async def run_extras(task: Any, run: Any, agent: Any) -> str:
     if rows:
         parts.append(
             'New mail since recent check-ins, sorted by plain rules (newsletters and no-reply senders are '
-            'already left out). Decide what really needs a reply; you may read a thread with the Gmail '
+            'already left out). Decide what really needs a reply; you may read a thread with the Gmail or Outlook '
             'tools and prepare a draft reply as an Offer Help, but never send.\n'
             + untrusted_text_block('New mail', mail.describe(rows), 6000))
     note = proactivity.feedback_note(settings)

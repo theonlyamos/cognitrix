@@ -80,14 +80,14 @@ def _stamp(who: TriggerAuthority) -> dict[str, Any]:
 
 # --- connected apps -------------------------------------------------------------
 
-async def _app_connection(kind: str, owner: str | None) -> Any:
-    """The person's connected Gmail or Google Calendar for this kind, or None."""
+async def _app_connection(kind: str, owner: str | None, prefer: str = '') -> Any:
+    """The person's connected mail (Gmail or Outlook) or calendar for this kind, or None."""
     if not owner:
         return None
     if kind == MAIL_KIND:
-        from cognitrix.tasks.mail_triggers import gmail_connection
+        from cognitrix.tasks.mail_triggers import mail_connection
 
-        row = await gmail_connection(owner)
+        row = await mail_connection(owner, prefer=prefer)
     else:
         from cognitrix.meetings.calendar_calls import calendar_connection
 
@@ -111,8 +111,14 @@ async def agents_without_app(agent_ids: list[str], server_id: str, known: dict[s
     return missing
 
 
-def _app_label(kind: str) -> str:
-    return 'Gmail' if kind == MAIL_KIND else 'Google Calendar'
+def _app_label(kind: str, row: Any = None) -> str:
+    if row is not None:
+        from cognitrix.mcp import catalog
+
+        app = catalog.get(getattr(row, 'catalog_id', None))
+        if app is not None:
+            return app.name
+    return 'Gmail or Outlook' if kind == MAIL_KIND else 'Google Calendar or Outlook Calendar'
 
 
 # --- create ---------------------------------------------------------------------
@@ -158,7 +164,8 @@ async def create(task: Any, who: TriggerAuthority, *, kind: str = WEBHOOK, name:
 
     connection = None
     if kind in APP_KINDS:
-        connection = await _app_connection(kind, who.owner)
+        # For new mail, target may say which mailbox: "gmail" or "outlook".
+        connection = await _app_connection(kind, who.owner, str(target or '') if kind == MAIL_KIND else '')
         if connection is None:
             raise TriggerError(f'Connect {_app_label(kind)} in Settings › Connected apps first')
         if kind == MAIL_KIND and any(row.kind == MAIL_KIND for row in existing):
@@ -168,15 +175,15 @@ async def create(task: Any, who: TriggerAuthority, *, kind: str = WEBHOOK, name:
             missing = await agents_without_app(runners, str(connection.id), {str(agent.id): agent})
             if missing:
                 raise TriggerError(
-                    f'{", ".join(missing)} may not use {_app_label(kind)}, and this trigger would hand '
-                    f"{_app_label(kind)} contents to the task's runs. Ask for the app with Request Access, "
+                    f'{", ".join(missing)} may not use {_app_label(kind, connection)}, and this trigger would hand '
+                    f"{_app_label(kind, connection)} contents to the task's runs. Ask for the app with Request Access, "
                     'or the person can add the app to the agent, or add this trigger themselves in '
                     'Task › Notes and triggers.')
 
     if kind == MAIL_KIND:
         trigger = TaskTrigger(
             **base,
-            name=name[:80] or f'New mail in {connection.account or "Gmail"}',
+            name=name[:80] or f'New mail in {connection.account or _app_label(kind, connection)}',
             kind=MAIL_KIND,
             # Never usable as a URL: the receiver only serves webhook triggers.
             token_hash=token_hash,
@@ -576,13 +583,20 @@ async def _app_reason(trigger: TaskTrigger, task: Any = None) -> str | None:
     from cognitrix.tasks.base import Task
 
     task = task or await Task.get(trigger.task_id)
-    connection = await _app_connection(trigger.kind, str(trigger.owner_id or '') or None)
+    owner = str(trigger.owner_id or '') or None
+    if trigger.kind == MAIL_KIND and trigger.source_id:
+        from cognitrix.tasks.mail_triggers import mail_connection
+
+        found = await mail_connection(owner, trigger.source_id)
+        connection = found if found is not None and (found.status or '') == 'connected' else None
+    else:
+        connection = await _app_connection(trigger.kind, owner)
     if task is None or connection is None:
         return None  # the look itself says the app is not connected
     missing = await agents_without_app([str(a) for a in task.assigned_agents or []], str(connection.id))
     if missing or not task.assigned_agents:
         who = ', '.join(missing) or 'no agent'
-        return (f'Paused: {who} may not use {_app_label(trigger.kind)} any more, so its contents '
+        return (f'Paused: {who} may not use {_app_label(trigger.kind, connection)} any more, so its contents '
                 "can't go to the task's runs. Add the app to the agent, then turn the trigger back on.")
     return None
 

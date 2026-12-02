@@ -1,6 +1,6 @@
-"""Guided setup for the OAuth apps behind Google, GitHub and Slack connections.
+"""Guided setup for the OAuth apps behind Google, GitHub, Slack and Microsoft connections.
 
-Those three don't let Cognitrix register itself, so an admin creates an OAuth
+Those four don't let Cognitrix register itself, so an admin creates an OAuth
 app with each provider once. This module is what Settings > Connected apps >
 Set up shows: the steps for each provider with everything to paste already
 filled in (redirect address, scopes, a Slack app manifest), a place to save
@@ -46,11 +46,14 @@ _BAD_CLIENT = {
     'google': {'invalid_client', 'unauthorized_client', 'deleted_client'},
     'github': {'incorrect_client_credentials', 'not_found'},
     'slack': {'invalid_client_id', 'bad_client_secret', 'invalid_client'},
+    # AADSTS700016 (no such app) and AADSTS7000215 (wrong secret).
+    'microsoft': {'unauthorized_client', 'invalid_client'},
 }
 _GOOD_CLIENT = {
     'google': {'invalid_grant'},
     'github': {'bad_verification_code'},
     'slack': {'invalid_code', 'code_already_used'},
+    'microsoft': {'invalid_grant'},
 }
 _BAD_REDIRECT = {'redirect_uri_mismatch', 'bad_redirect_uri'}
 
@@ -144,6 +147,35 @@ def _steps(provider: str, redirect_uri: str, base: str) -> list[dict[str, Any]]:
                   'Press "Generate a new client secret" on the app\'s page, paste both below, then press Check. '
                   'People can also connect GitHub with a personal access token, which needs none of this.'),
         ]
+    if provider == 'microsoft':
+        return [
+            _step('Open Microsoft Entra',
+                  'Sign in to the Entra admin center with an account that has an Entra tenant (a free Azure '
+                  'account or a Microsoft 365 work account has one). A plain Outlook.com account on its own '
+                  "lands in a directory where apps can't be registered.",
+                  link=('Open App registrations',
+                        'https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade')),
+            _step('Register the app',
+                  'Choose New registration. Any name works. Under Supported account types pick "Accounts in any '
+                  'organizational directory and personal Microsoft accounts" so both Outlook.com and work '
+                  'accounts can connect. Under Redirect URI pick "Web" and paste the address below.'
+                  + (' If the portal refuses an http://127.0.0.1 address, save the app without it, then add it '
+                     'under Manifest › replyUrlsWithType.' if '//127.0.0.1' in redirect_uri else ''),
+                  copy=('Redirect URI', redirect_uri)),
+            _step('Add the permissions',
+                  'Under API permissions › Add a permission › Microsoft Graph › Delegated permissions, add '
+                  'these. None needs admin consent, so people approve them when they connect.',
+                  copy=('Delegated permissions', '\n'.join(
+                      s for s in all_scopes('microsoft') if s not in ('openid', 'email', 'offline_access'))
+                      + '\noffline_access')),
+            _step('Create a client secret',
+                  'Under Certificates & secrets › New client secret, pick an expiry (at most 24 months) and copy '
+                  'its Value, not its Secret ID. When it expires, make a new one and save it here again.'),
+            _step('Save the client ID and secret',
+                  'The client ID is the "Application (client) ID" on the app\'s Overview page. Paste both below, '
+                  'then press Check. If a work tenant blocks people from approving apps themselves, a tenant '
+                  'admin can approve it once under Enterprise applications › Permissions.'),
+        ]
     return [
         _step('Create a Slack app from this manifest',
               'On api.slack.com/apps choose Create New App › From a manifest, pick your workspace and paste '
@@ -165,8 +197,9 @@ def _redirect_problem(provider: str, redirect_uri: str) -> str | None:
         return None
     if provider == 'slack':
         return 'Slack only accepts https redirect addresses. Put this server behind https and set its public address in Settings, Advanced.'
-    if provider == 'google' and not local:
-        return 'Google only accepts http for localhost. Put this server behind https and set its public address in Settings, Advanced.'
+    if provider in ('google', 'microsoft') and not local:
+        label = catalog.PROVIDER_LABEL[provider]
+        return f'{label} only accepts http for localhost. Put this server behind https and set its public address in Settings, Advanced.'
     return None
 
 
@@ -263,9 +296,20 @@ async def check_connection(row: Any) -> dict[str, Any]:
                     'and approved by a workspace admin.')
         checks.append(_check(f"{name}'s server answers", False, hint))
         return {'ok': False, 'checks': checks, 'tools': 0}
+    if native.is_native_app(row):
+        from cognitrix.mcp import outlook
+
+        try:
+            who = await outlook.check(await oauth.access_token(row))
+            checks.append(_check(f'{name} answers', True, who))
+        except native.NativeToolError as exc:
+            checks.append(_check(f'{name} answers', False, str(exc)))
+        except (oauth.ReconnectNeeded, httpx.HTTPError):
+            checks.append(_check(f'{name} answers', False, f'Press Connect next to {name} to sign in again.'))
     tools = await apps.list_tools(client, config)
-    checks.append(_check(f"{name}'s server answers", bool(tools),
-                         f'{len(tools)} tools' if tools else 'It connected but offers no tools.'))
+    if not native.is_native_app(row):
+        checks.append(_check(f"{name}'s server answers", bool(tools),
+                             f'{len(tools)} tools' if tools else 'It connected but offers no tools.'))
     for chosen in catalog.chosen_options(app, row):
         granted = native.option_granted(row, chosen)
         checks.append(_check(chosen.label, granted,

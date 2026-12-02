@@ -5,7 +5,9 @@ Two kinds of tools aren't MCP, and callers shouldn't have to care:
 
 - built-in tools added by an option on a connected app, such as "Send email"
   on Gmail (``cognitrix/mcp/native.py``), listed after the server's own;
-- every tool of an app connected through Composio (``cognitrix/mcp/composio.py``).
+- every tool of an app connected through Composio (``cognitrix/mcp/composio.py``);
+- every tool of a "native" app with no MCP server at all, such as Outlook
+  (``CatalogApp.native``, ``cognitrix/mcp/outlook.py``).
 
 Some of a server's own tools belong to an option (``AppOption.tools``), such
 as Google Calendar's create and update tools behind "Create and change
@@ -93,6 +95,13 @@ async def list_tools(client: Any, config: Any, *, strict: bool = False) -> list[
             if strict:
                 raise ToolsUnavailable(config.name)
             return []
+    if native.is_native_app(config):
+        row = await _row(config)
+        if row is None:
+            if strict:
+                raise ToolsUnavailable(config.name)
+            return []
+        return [t.info() for t in native.tools_for(row)]
     found = await client.list_tools(config.key)
     if found is None and strict:
         raise ToolsUnavailable(config.name)
@@ -115,6 +124,18 @@ async def call_tool(client: Any, config: Any, tool_name: str, arguments: dict[st
             return f"'{config.name}' was removed."
         return await composio.call_tool(row, tool_name, arguments)
     app = _app(config)
+    if native.is_native_app(config):
+        row = await _row(config)
+        if row is None:
+            return f"'{config.name}' was removed."
+        tool = native.find(row, tool_name)
+        if tool is not None:
+            return await native.call(row, tool, arguments)
+        option = native.option_for_tool(app, tool_name)
+        if option is not None:
+            return (f'Error: {tool_name} needs "{option.label}" on this {app.name} connection. Ask the person to '
+                    f'turn it on in Settings > Connected apps and reconnect {app.name}.')
+        return f'Error: {app.name} has no tool named {tool_name}.'
     if _has_options(config) and tool_name in _locked(app, await _row(config)):
         option = catalog_option(app, tool_name)
         return (f'Error: {tool_name} needs "{option.label}" on this {app.name} connection. Ask the person to '
@@ -146,6 +167,10 @@ async def annotations(client: Any, config: Any, tool_name: str) -> dict[str, Any
         except composio.ComposioError:
             tools = []
         return next((t.get('annotations') for t in tools if t.get('name') == tool_name), None)
+    if native.is_native_app(config):
+        row = await _row(config)
+        tool = native.find(row, tool_name) if row is not None else None
+        return dict(tool.annotations) if tool is not None else None
     known = (client.tool_annotations.get(config.key) or {}).get(tool_name)
     if known is not None or not _has_options(config):
         return known

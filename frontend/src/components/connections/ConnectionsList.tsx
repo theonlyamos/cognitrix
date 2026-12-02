@@ -41,7 +41,7 @@ import { Group, Segmented, StatusPill, SubHeading, buttonClass, primaryButtonCla
 import { cn } from '@/lib/utils';
 import { tr, trn } from '@/lib/i18n';
 
-const PROVIDER_NAMES: Record<Provider, string> = { google: 'Google', github: 'GitHub', slack: 'Slack' };
+const PROVIDER_NAMES: Record<Provider, string> = { google: 'Google', github: 'GitHub', slack: 'Slack', microsoft: 'Microsoft' };
 
 type Filter = 'all' | 'apps' | 'servers';
 
