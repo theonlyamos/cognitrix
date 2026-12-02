@@ -63,6 +63,12 @@ FISH_KEY_URL = 'https://fish.audio/app/api-keys'
 FISH_VOICE_ID = re.compile(r'^[A-Za-z0-9_-]{8,64}$')
 FISH_RATE = 24000
 FISH_VOICES_TTL = 600
+# Fish's speech models, recommended first: s3-pro for everyday speech, drama-3
+# (Oct 2026) for expressive reading with [directions] in the text, older ones
+# for people who pin them. Fish quietly falls back to s2.1-pro for a name it
+# doesn't know, so a retired name is swapped here (s1 retires Dec 31 2026).
+FISH_SPEECH_MODELS = ('s3-pro', 'drama-3', 's2.1-pro', 's2-pro')
+FISH_RETIRED_SPEECH = {'s1': 's3-pro'}
 
 
 @dataclass(frozen=True)
@@ -96,7 +102,7 @@ SPEECH_PROVIDERS: dict[str, SpeechProvider] = {
             ('Kore', 'Puck', 'Charon', 'Fenrir', 'Aoede', 'Leda', 'Orus', 'Zephyr'),
         ),
         # Voices come from the person's Fish account (fish_voices); '' is Fish's own default.
-        SpeechProvider('fish', 'Fish Audio', 'COGNITRIX_FISH_SPEECH_MODEL', 's2.1-pro', ()),
+        SpeechProvider('fish', 'Fish Audio', 'COGNITRIX_FISH_SPEECH_MODEL', 's3-pro', ()),
     )
 }
 
@@ -276,6 +282,7 @@ async def fish_stream(text: str, *, voice: str = '', model: str = '', api_key: s
     """Fish Audio reads ``text`` aloud: 24 kHz 16-bit mono PCM, piece by
     piece as it is made. Raises SpeechError."""
     model = model or SPEECH_PROVIDERS['fish'].model
+    model = FISH_RETIRED_SPEECH.get(model, model)
     carry = b''
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(120, connect=15)) as client:
@@ -575,6 +582,6 @@ async def speak(text: str, *, provider: str, voice: str = '', api_key: str) -> t
         raise _friendly(provider, None) from exc
 
 
-__all__ = ['MAX_SPEECH_CHARS', 'SPEECH_PROVIDERS', 'SpeechError', 'SpeechProvider', 'fish_clone', 'fish_forget',
+__all__ = ['FISH_SPEECH_MODELS', 'MAX_SPEECH_CHARS', 'SPEECH_PROVIDERS', 'SpeechError', 'SpeechProvider', 'fish_clone', 'fish_forget',
            'fish_model', 'fish_stream', 'fish_voices',
            'pcm_to_wav', 'speak', 'voice_allowed']

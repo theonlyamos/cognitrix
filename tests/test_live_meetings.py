@@ -1053,7 +1053,7 @@ class SteerLLM:
         return SimpleNamespace(error=None, llm_response='Friday.')
 
 
-async def _in_call(call, llm=None, **fields):
+async def _in_call(call, llm=None, voice=('groq', 'whisper', 'key'), **fields):
     """An agent already in a call, as the engine holds it."""
     live = call.live
     row = call.notes.MeetingNote(user_id='u1', kind='live', platform='meet', bot_name='Ada', status='live',
@@ -1066,7 +1066,7 @@ async def _in_call(call, llm=None, **fields):
     call.driver.state = 'live'
     agent = SimpleNamespace(id='a1', name='Ada', llm=llm or call.llm, knowledge=[])
     settings = await call.extras.settings_for('u1')
-    return live._Call(item, row, desk, agent, 'Sam', ('groq', 'whisper', 'key'), settings, [])
+    return live._Call(item, row, desk, agent, 'Sam', voice, settings, [])
 
 
 def _b64(text='x'):
@@ -1080,6 +1080,50 @@ def _saying(call, monkeypatch, *texts):
         return next(said)
 
     monkeypatch.setattr(call.notes, 'transcribe', transcribe)
+
+
+async def test_fish_live_model_hears_the_call_through_one_session_and_falls_back_to_files(call, monkeypatch):
+    from cognitrix.providers import fish_live
+    from cognitrix.providers.transcription import WavInfo, _wav_bytes
+
+    heard, files = [], []
+
+    class Session:
+        def __init__(self, *args, **kwargs):
+            self.kwargs, self.failures, self.closed = kwargs, 0, False
+
+        async def transcribe(self, pcm):
+            heard.append(pcm)
+            if len(heard) > 1:
+                self.failures += 1
+                raise fish_live.FishLiveError('the session ended')
+            return 'Live words.'
+
+        async def close(self):
+            self.closed = True
+
+    async def as_file(audio, **kwargs):
+        files.append(kwargs['model'])
+        return 'File words.'
+
+    monkeypatch.setattr(fish_live, 'FishLive', Session)
+    monkeypatch.setattr(call.notes, 'transcribe', as_file)
+    monkeypatch.setattr(call.live, 'LIVE_STT_FAILURES', 2)
+    c = await _in_call(call, voice=('fish', 'transcribe-stream-2', 'fk'), language='en')
+    session = c.live_stt
+    assert session.kwargs['language'] == 'en' and 'Ada' in session.kwargs['terms']
+    wav = _wav_bytes(b'\1\0' * 1600, WavInfo(16000, 1, 16, 44, 3200))
+    clip = base64.b64encode(wav).decode()
+    await c._one(clip, '0:01')
+    assert heard == [b'\1\0' * 1600] and c.lines[-1] == '[0:01] Live words.' and not files
+    await c._one(clip, '0:03')  # the session broke: this piece goes as a file
+    assert c.lines[-1] == '[0:03] File words.' and files == ['transcribe-stream-2']
+    await c._one(clip, '0:05')  # a second failure in a row: live is off for the call
+    assert c.live_stt is None and session.closed and len(heard) == 3
+    await c._one(clip, '0:07')
+    assert len(heard) == 3 and c.lines[-1] == '[0:07] File words.'
+    # Other providers never open a live session.
+    assert (await _in_call(call)).live_stt is None
 
 
 async def test_speech_that_fails_to_transcribe_is_retried_then_marked_as_a_gap(call, monkeypatch):

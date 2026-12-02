@@ -277,7 +277,11 @@ async def test_fish_audio_reads_aloud_as_a_stream_of_pcm(monkeypatch):
     assert b''.join(pieces) == b'\1\0\2\0'
     assert seen['body']['format'] == 'pcm' and seen['body']['sample_rate'] == 24000
     assert seen['body']['reference_id'] == 'a' * 32 and seen['headers']['authorization'] == 'Bearer fk'
-    assert seen['headers']['model'] == 's2.1-pro'
+    assert seen['headers']['model'] == 's3-pro'
+    await speech.fish_stream('Friday.', model='s1', api_key='fk').__anext__()
+    assert seen['headers']['model'] == 's3-pro'  # s1 retires; Fish would quietly read it with s2.1-pro
+    await speech.fish_stream('[softly] Friday.', model='drama-3', api_key='fk').__anext__()
+    assert seen['headers']['model'] == 'drama-3' and seen['body']['text'] == '[softly] Friday.'
     audio, mime = await speech.speak('Friday.', provider='fish', voice='not a voice!', api_key='fk')
     assert mime == 'audio/wav' and audio.startswith(b'RIFF') and 'reference_id' not in seen['body']
 
@@ -338,15 +342,19 @@ async def test_fish_audio_transcribes_and_tells_speakers_apart(monkeypatch):
     wav = transcription._wav_bytes(b'\0\0' * 16000, transcription.WavInfo(16000, 1, 16, 44, 32000))
     text = await transcription.transcribe(wav, mime='audio/wav', provider='fish', model='', api_key='fk')
     assert text == 'Hello there. [laughter] [Acme] Hi.'  # only Fish's speaker marks go
-    assert seen[0][0] == 'transcribe-1-pro' and b'name="ignore_timestamps"\r\n\r\ntrue' in seen[0][1]
+    assert seen[0][0] == 'transcribe-2-pro' and b'name="ignore_timestamps"\r\n\r\ntrue' in seen[0][1]
     lines = await transcription.transcribe_speakers(wav, mime='audio/wav', provider='fish', model='transcribe-1',
-                                                    api_key='fk')
+                                                    api_key='fk', hints=['Acme', 'Ama Owusu', 'acme'])
     assert lines == 'Speaker 1: Hello there. How are you?\nSpeaker 2: Hi.'
-    assert seen[1][0] == 'transcribe-1-pro'  # telling speakers apart needs Pro, whatever model was picked
+    assert seen[1][0] == 'transcribe-2-pro'  # transcribe-1 retires; Fish would bill a bad name as it
     assert b'name="diarize"\r\n\r\ntrue' in seen[1][1]
-    # Plain transcription on the basic model never sends Pro-only fields.
-    await transcription.transcribe(wav, mime='audio/wav', provider='fish', model='transcribe-1', api_key='fk')
-    assert seen[2][0] == 'transcribe-1' and b'name="diarize"' not in seen[2][1]
+    # Names that may come up go to Fish as key terms, one field each.
+    assert seen[1][1].count(b'name="keyterms"') == 2 and b'Ama Owusu' in seen[1][1]
+    # The older Pro model still tells speakers apart, but takes no key terms.
+    await transcription.transcribe_speakers(wav, mime='audio/wav', provider='fish', model='transcribe-1-pro',
+                                            api_key='fk', hints=['Acme'])
+    assert seen[2][0] == 'transcribe-1-pro' and b'name="diarize"\r\n\r\ntrue' in seen[2][1]
+    assert b'name="keyterms"' not in seen[2][1]
 
 
 async def test_fish_audio_reads_answers_but_never_talks_live(monkeypatch, voice_db):
