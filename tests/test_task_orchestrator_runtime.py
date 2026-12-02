@@ -1106,17 +1106,27 @@ async def test_a_retry_of_a_step_that_acted_on_a_screen_is_told_and_judged_by_th
 
     class Executor:
         def __init__(self, _snapshot, **_kwargs):
-            self.acted_tools = []
+            self.screen_calls = []
 
         async def execute(self, prompt, *, tool_context=None, attempt=1):
             prompts.append(prompt)
             first = len(prompts) == 1
-            # Attempt one types and clicks; the retry only looks.
-            self.acted_tools = ["Set_Text", "Click_Element"] if first else []
+            # Attempt one types and clicks (one more click is refused, one changes nothing);
+            # the retry only looks.
+            self.screen_calls = [
+                {"tool": "Set Text", "effect": "acted", "returned": "Set the text."},
+                {"tool": "Click In Window", "effect": "refused", "returned": "Error: not allowed"},
+                {"tool": "Press Key In Window", "effect": "none", "returned": "Nothing has focus."},
+                {"tool": "Click Element", "effect": "acted", "returned": "Clicked."},
+            ] if first else [{"tool": "Look At Window", "effect": "read", "returned": "In stock"}]
             return StepResult(text="pressed" if first else "already in stock")
 
+    def acted(calls):
+        return [c["tool"] for c in calls if c["effect"] == "acted"]
+
     async def evaluate(*_args, **kwargs):
-        seen.append((list(kwargs.get("actions") or []), list(kwargs.get("earlier_actions") or [])))
+        seen.append((acted(kwargs.get("screen_calls") or []),
+                     [name for calls in kwargs.get("earlier_attempts") or [] for name in acted(calls)]))
         if len(seen) == 1:
             return StepEvaluation(passed=False, gate="failed", finalscore=4, suggestions=["show the change"])
         return StepEvaluation(passed=True, gate="passed", finalscore=9)
@@ -1131,6 +1141,8 @@ async def test_a_retry_of_a_step_that_acted_on_a_screen_is_told_and_judged_by_th
     assert "already acted" not in prompts[0]
     assert "already acted in the browser or on the computer" in prompts[1]
     assert "Set Text, Click Element" in prompts[1]
+    # What was refused or changed nothing is not told as done.
+    assert "Click In Window" not in prompts[1] and "Press Key In Window" not in prompts[1]
     assert "Do not repeat an action whose result is already there" in prompts[1]
     row = (await _steps(queued.id))[0]
     assert row.status == TaskRunStepStatus.DONE and row.attempts == 2

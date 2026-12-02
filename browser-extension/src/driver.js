@@ -713,7 +713,8 @@ async function clickElement(args, ctx) {
   const { tabId, site } = await open(args.window_id, ctx);
   const target = await evaluate(tabId, `__cgx.target(${Number(args.element) || 0})`);
   if (!target) throw new Refused('look_again', `There is no control ${args.element} from your last look at this tab.`);
-  if (target.isSelect) return 'That is a list to choose from: use set_text on it with the option you want.';
+  // Nothing was clicked: the answer says so in a way the server can count (see `effect` below).
+  if (target.isSelect) return { text: 'That is a list to choose from, so it was not clicked: use set_text on it with the option you want.', images: [], effect: 'none' };
   if (target.covered) {
     throw new Refused('look_again', `Control ${args.element} is covered or cut off right now, so it was not clicked. Look at the tab again, scroll it into view, or use click_in_window on what you see.`);
   }
@@ -923,7 +924,9 @@ const TOOLS = {
   'Press Key In Window': pressKey, 'Scroll Window': scrollWindow, 'Run Page Script': runPageScript,
 };
 
-/** Answer one call from the server: { ok, text, images } or { ok: false, error, message }. */
+const ACTING = new Set(['Open App', 'Click Element', 'Click In Window', 'Set Text', 'Type In Window', 'Press Key In Window', 'Run Page Script']);
+
+/** Answer one call from the server: { ok, text, images, effect } or { ok: false, error, message }. */
 export async function handleCall(message) {
   const tool = TOOLS[message.tool];
   const ctx = message.ctx && typeof message.ctx === 'object' ? message.ctx : {};
@@ -942,7 +945,11 @@ export async function handleCall(message) {
       acting -= 1;
       actedAt = Date.now();
     }
-    return typeof out === 'string' ? { ok: true, text: out, images: [] } : { ok: true, ...out };
+    // `effect` tells the server what the call did, apart from its words: 'acted' (something
+    // on the page was pressed, typed or run), 'read' (it only looked) or 'none' (it ran and
+    // changed nothing). A task step's record of what was done is built from it.
+    const effect = ACTING.has(message.tool) ? 'acted' : 'read';
+    return typeof out === 'string' ? { ok: true, text: out, images: [], effect } : { ok: true, effect, ...out };
   } catch (error) {
     if (error instanceof Refused) return { ok: false, error: error.code, message: error.code === error.message ? '' : error.message };
     return { ok: false, error: 'failed', message: 'That did not work in the browser. Look at the tab again and retry.' };

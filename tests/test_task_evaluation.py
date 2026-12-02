@@ -140,21 +140,22 @@ async def test_evaluator_ignores_unrequested_output_fields():
     assert not hasattr(result, "scratchpad")
 
 
+def _call(tool, effect, returned=""):
+    return {"tool": tool, "effect": effect, "returned": returned}
+
+
 @pytest.mark.asyncio
 async def test_a_step_that_acted_on_a_screen_is_judged_by_its_end_state():
-    from cognitrix.tasks.evaluation import is_screen_action, screen_actions
-
-    assert is_screen_action("Click_Element") and is_screen_action("Set Text") and is_screen_action("run_page_script")
-    assert not is_screen_action("Look_At_Window") and not is_screen_action("List Windows")
-    assert screen_actions(["Find_Tools", "Look_At_Window", "Set_Text", "Click_Element"]) == ["Set Text", "Click Element"]
-
     llm = RecordingLLM(['{"finalscore": 9, "suggestions": []}'])
     result = await evaluate_step(
         llm, "Type the name and press Check stock", "The name is there and the page says In stock.",
         "The page has changed to show a stock message",
-        actions=[], earlier_actions=["Set Text", "Click Element"],
-        tool_calls=[{"tool": "Look At Window", "returned": "x" * 5000}]
-        + [{"tool": "Look At Window", "returned": f"In stock: 12 jars <b> {n}"} for n in range(3)],
+        screen_calls=[_call("Look At Window", "read", "Controls...\nIn stock: 12 jars <b>")],
+        earlier_attempts=[[
+            _call("Set Text", "acted", 'Set the text of textbox "Name".'),
+            _call("Click Element", "acted", 'Clicked button "Check stock".'),
+            _call("Look At Window", "read", "Controls...\nIn stock: 12 jars"),
+        ]],
     )
     assert result.passed is True
     messages = llm.calls[0][0]
@@ -164,10 +165,48 @@ async def test_a_step_that_acted_on_a_screen_is_judged_by_its_end_state():
     # The record is data, the rule about it is the reviewer's own instruction.
     assert '"earlier_attempts":["Set Text","Click Element"]' in data
     assert "cannot be undone" not in data
-    # What the tools returned is evidence, escaped like the rest, and cut to size.
+    # What the tools returned is evidence, escaped like the rest.
     assert "recorded_tool_calls" in system and '"recorded_tool_calls":[' in data
-    assert "In stock: 12 jars \\u003cb\\u003e 2" in data
-    assert "x" * 1501 not in data and "x" * 1500 in data
+    assert "In stock: 12 jars \\u003cb\\u003e" in data
+    # The earlier attempt comes with what its actions answered and its last look.
+    assert 'Clicked button \\"Check stock\\".' in data
+    assert '"end_state":"Controls...\\nIn stock: 12 jars"' in data
+
+
+@pytest.mark.asyncio
+async def test_a_refused_click_and_one_that_changed_nothing_are_not_recorded_as_done():
+    llm = RecordingLLM(['{"finalscore": 3, "suggestions": []}'])
+    await evaluate_step(
+        llm, "Press Save", "I pressed Save.", "The page shows Saved",
+        screen_calls=[
+            _call("Click Element", "refused", "Error: There is no control 9 from your last look at this tab."),
+            _call("Click Element", "none", "That is a list to choose from, so it was not clicked."),
+            _call("Look At Window", "read", "Nothing saved yet"),
+        ],
+    )
+    data = llm.calls[0][0][1]["content"]
+    assert '"recorded_actions":{"this_attempt":[],"earlier_attempts":[]}' in data
+    assert '"effect":"refused"' in data and '"effect":"none"' in data
+
+
+@pytest.mark.asyncio
+async def test_the_end_state_and_a_late_click_survive_a_long_step():
+    """Forty field edits, then Save, on a page whose confirmation sits after a long list of
+    controls: the click is in the list of actions and the confirmation reaches the reviewer."""
+    look = "Tab 1\nScreenshot attached\n" + "\n".join(f"[{n}] textbox \"Field {n}\"" for n in range(400)) \
+        + "\nPage text:\nYour changes were saved."
+    assert look.index("Your changes were saved.") > 6000
+    calls = [_call("Set Text", "acted", f'Set the text of textbox "Field {n}".') for n in range(40)]
+    calls += [_call("Click Element", "acted", 'Clicked button "Save".'), _call("Look At Window", "read", look)]
+    llm = RecordingLLM(['{"finalscore": 9, "suggestions": []}'])
+    await evaluate_step(llm, "Fill the form and save", "Saved.", "The page says the changes were saved",
+                        screen_calls=calls)
+    data = llm.calls[0][0][1]["content"]
+    assert '"this_attempt":["Set Text x40","Click Element"]' in data
+    assert "Your changes were saved." in data
+    assert '"end_state":"yes"' in data
+    assert 'Clicked button \\"Save\\".' in data
+    assert len(data) < 16_000
 
 
 @pytest.mark.asyncio
@@ -175,10 +214,10 @@ async def test_a_step_that_only_read_a_page_gets_the_record_of_what_it_read():
     llm = RecordingLLM(['{"finalscore": 9, "suggestions": []}'])
     await evaluate_step(
         llm, "Read the stock message", 'The page says "In stock: 12 jars".', "Matches the latest window read",
-        tool_calls=[{"tool": "Look At Window", "returned": "In stock: 12 jars"}],
+        screen_calls=[_call("Look At Window", "read", "In stock: 12 jars")],
     )
     messages = llm.calls[0][0]
-    assert "earlier step" in messages[0]["content"]
+    assert "Earlier steps are already done" in messages[0]["content"]
     assert '"returned":"In stock: 12 jars"' in messages[1]["content"]
 
 
@@ -189,3 +228,72 @@ async def test_a_step_that_did_not_act_is_reviewed_as_before():
     messages = llm.calls[0][0]
     assert "recorded_actions" not in messages[0]["content"]
     assert "recorded_actions" not in messages[1]["content"]
+
+
+def test_what_a_window_tool_call_did_is_told_from_its_answer_and_from_where_it_ran():
+    from cognitrix.tasks import evidence
+
+    assert evidence.effect_of("Click_Element", 'Clicked button "Save".') == "acted"
+    assert evidence.effect_of("Click Element", "Error: There is no control 9.") == "refused"
+    assert evidence.effect_of("Click Element", "That is a list to choose from.", "none") == "none"
+    # A refusal is a refusal whatever else is said about it.
+    assert evidence.effect_of("Click Element", "Error: The person hasn't allowed that site.", "acted") == "refused"
+    assert evidence.effect_of("Look At Window", "Tab 1") == "read"
+    step = evidence.StepEvidence()
+    step.note("Read", "a file")                      # not a window tool
+    step.note("Set_Text", "Set the text.")
+    step.note("Click Element", "Error: covered")
+    step.note("Look At Window", "a" * 30_000 + "THE END")
+    assert [c["effect"] for c in step.calls] == ["acted", "refused", "read"]
+    assert step.actions == ["Set Text"]
+    assert step.calls[2]["returned"].endswith("THE END") and len(step.calls[2]["returned"]) < 13_000
+
+
+@pytest.mark.asyncio
+async def test_window_tool_calls_are_noted_where_every_tool_call_passes(monkeypatch):
+    """The step's record is filled at the tool wrapper, so a call made from inside Run Code or
+    by a coding agent CLI is noted like one the model made itself."""
+    from cognitrix.computer.paired import turn
+    from cognitrix.file_changes import record as file_record
+    from cognitrix.tasks import evidence
+    from cognitrix.tools.resilient_tool_wrapper import ResilientToolManager
+
+    answers = iter([("Error: There is no control 3 from your last look at this tab.", None),
+                    ("That is a list to choose from, so it was not clicked.", "none"),
+                    ('Clicked button "Save". Look again to see what changed.', "acted")])
+
+    async def remote(tool, params):
+        text, said = next(answers)
+        if said:
+            evidence.report(said)       # what the linked browser said the call did
+        return text
+
+    async def nothing(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(turn, "run_remote", remote)
+    monkeypatch.setattr(file_record, "before", nothing)
+    monkeypatch.setattr(file_record, "after", nothing)
+
+    class Tool:
+        name = "Click Element"
+
+    manager = ResilientToolManager()
+
+    async def validated(_tool, params):
+        return params
+
+    monkeypatch.setattr(manager, "_validate_params", validated)
+    step = evidence.StepEvidence()
+    token = evidence.enter(step)
+    try:
+        for _ in range(3):
+            result = await manager.run_tool(Tool(), {"window_id": 1, "element": 3}, max_retries=1,
+                                            attempt_recovery=False)
+            assert result.success       # the transport completed all three
+    finally:
+        evidence.leave(token)
+    assert [c["effect"] for c in step.calls] == ["refused", "none", "acted"]
+    assert step.actions == ["Click Element"]
+    # Outside a task step nothing is kept.
+    assert evidence.current() is None

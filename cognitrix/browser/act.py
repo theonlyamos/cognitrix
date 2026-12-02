@@ -201,14 +201,23 @@ def work_id(holder: Any) -> str:
 
 
 def turn_key(holder: Any = None) -> str:
-    """The key of the running turn's own state (its agent, sites, waiting steps)."""
-    key = _turn_var.get()
-    if key and key in _turns:
-        return key
+    """The key of the running turn's own state (its agent, sites, waiting steps).
+
+    The turn in the air counts only when it is this holder's own: a helper agent
+    that is called while its parent's browser turn runs has the parent's key
+    around it, and must not pick up the parent's browser, sites or waiting steps
+    with it. So the turn has to belong to the same chat or run, and a call's
+    context has to carry that very browser."""
     if holder is None:
         from cognitrix.tools.utils import current_execution_context
         holder = current_execution_context()
-    return work_id(holder)
+    own = work_id(holder)
+    key = _turn_var.get()
+    turn = _turns.get(key) if key else None
+    if turn is not None and turn.get('owner') == own:
+        if not hasattr(holder, 'browser') or str(getattr(holder, 'browser', None) or '') == turn.get('device'):
+            return key
+    return own
 
 
 def begin_turn(owner: Any, device_id: Any, agent_name: Any, sites: list[str]) -> str:
@@ -475,15 +484,26 @@ async def run_in_browser(tool_name: str, params: dict[str, Any]) -> str | None:
     name = (conn.name if conn else None) or 'The browser'
     if turn.get('stopped'):
         return _refused('stopped', '', name, tool_name)
+    from cognitrix.tasks import evidence
     try:
-        return await hub.call(
+        text, images, effect = await hub.call_effect(
             device_id, tool_name, args, power=ACT,
             ctx={'session_id': session_id, 'agent_id': ctx.agent_id, 'agent': turn.get('agent') or 'Agent',
                  'sites': _own_sites(turn), 'commit_ok': approved,
                  'commit_step': step if approved else '', 'turn': turn.get('turn') or '',
                  'coords_normalized': _coords_normalized()},
             timeout=CALL_TIMEOUT_S)
+        if images:
+            from cognitrix.tools.misc import queue_image
+            for image in images:
+                queue_image(image)
+        # The browser says what the call did: a click that only answered with advice
+        # changed nothing, and the step's record must not count it as done.
+        if effect:
+            evidence.report(effect)
+        return text
     except DeviceUnavailable as exc:
+        evidence.report(evidence.REFUSED)
         code = str(exc)
         detail = str(getattr(exc, 'detail', '') or '')
         if code == 'needs_ok':

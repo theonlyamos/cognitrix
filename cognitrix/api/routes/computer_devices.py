@@ -308,13 +308,13 @@ async def relay_call(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail='Unknown op')
     _note_run_browser(data.get('ctx'), device_id)
     try:
-        text, images = await hub.call_full(
+        text, images, effect = await hub.call_effect(
             device_id, str(data.get('tool') or ''), data.get('args') or {}, power=str(data.get('power') or ''),
             ctx=data.get('ctx') or {}, timeout=min(float(data.get('timeout') or 150), 900))
     except DeviceUnavailable as exc:
         # Only the reason the hub gives (offline, paused, no_<power>, or a sentence for the person).
         return {'error': exc.args[0] if exc.args else 'offline', 'detail': str(getattr(exc, 'detail', '') or '')}
-    return {'text': text, 'images': images}
+    return {'text': text, 'images': images, 'effect': effect}
 
 
 class ChatComputerBody(BaseModel):

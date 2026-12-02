@@ -46,7 +46,7 @@ from cognitrix.tasks.dag import (
     run_dag,
 )
 from cognitrix.tasks.done_when import check_and_fix, fix_prompt, with_done_when
-from cognitrix.tasks.evaluation import evaluate_step, screen_actions
+from cognitrix.tasks.evaluation import counted, evaluate_step
 from cognitrix.tasks.events import TaskRunEventEmitter
 from cognitrix.tasks.executor import TaskStepExecutor
 from cognitrix.tasks.metrics import TaskRunPhase, TaskRunPhaseRecorder
@@ -1218,7 +1218,7 @@ async def _execute_compiled_steps(
         last_result = StepResult()
         # What earlier attempts at this step already did on a screen or in a tab. It is
         # still in effect, so the retry and the reviewer are both told.
-        acted_before: list[str] = []
+        earlier_attempts: list[list[dict[str, str]]] = []
         for attempt_number in range(1, 3):
             await check_cancelled()
             await _budget_checkpoint(ledger, usage_writer)
@@ -1343,9 +1343,8 @@ async def _execute_compiled_steps(
                         on_retry=record_evaluation_retry,
                         expected_output=row.expected_output if durable_images else '',
                         artifacts=last_result.artifacts if durable_images else (),
-                        actions=screen_actions(getattr(executor, 'acted_tools', None) or []),
-                        earlier_actions=acted_before,
-                        tool_calls=getattr(executor, 'screen_calls', None) or (),
+                        screen_calls=list(getattr(executor, 'screen_calls', None) or ()),
+                        earlier_attempts=earlier_attempts,
                     )
                     if durable_images and evaluation.passed:
                         evaluation = evaluation.model_copy(
@@ -1396,7 +1395,12 @@ async def _execute_compiled_steps(
             )
             by_index[row.step_index] = row
             last_result = reviewed_result
-            acted_before = acted_before + screen_actions(getattr(executor, 'acted_tools', None) or [])
+            if getattr(executor, 'screen_calls', None):
+                earlier_attempts.append(list(executor.screen_calls))
+            # Only what really happened: a refused click or one that changed nothing is not "done".
+            acted_before = [
+                call['tool'] for calls in earlier_attempts for call in calls if call.get('effect') == 'acted'
+            ]
             retry_data = json.dumps(
                 {
                     'reviewer_suggestions': evaluation.suggestions[:6],
@@ -1417,7 +1421,7 @@ async def _execute_compiled_steps(
                 )
             )
             if acted_before:
-                done = ', '.join(dict.fromkeys(acted_before))
+                done = ', '.join(counted(acted_before))
                 prompt += (
                     "\n\nThe previous attempt already acted in the browser or on the computer "
                     f"(recorded by the system: {done}). That is still in effect and cannot be "
