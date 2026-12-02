@@ -46,7 +46,7 @@ from cognitrix.tasks.dag import (
     run_dag,
 )
 from cognitrix.tasks.done_when import check_and_fix, fix_prompt, with_done_when
-from cognitrix.tasks.evaluation import evaluate_step
+from cognitrix.tasks.evaluation import done_before, evaluate_step
 from cognitrix.tasks.events import TaskRunEventEmitter
 from cognitrix.tasks.executor import TaskStepExecutor
 from cognitrix.tasks.metrics import TaskRunPhase, TaskRunPhaseRecorder
@@ -151,6 +151,15 @@ def _add_swarm_tools(roster: Sequence[Agent]) -> None:
             continue
         if not any(tool.name == spawn.name for tool in agent.tools or []):
             agent.tools = [*(agent.tools or []), spawn]
+
+
+def _work_on(task: Any, computer: str) -> None:
+    """This run's copy of the task works on the run's computer (in memory only: the
+    orchestrator never saves the task as a whole)."""
+    try:
+        task.computer = computer or None
+    except Exception:
+        logger.debug('Could not set the run\'s computer on its task', exc_info=True)
 
 
 async def _add_browser_tools(task: Any, roster: Sequence[Agent]) -> None:
@@ -1216,6 +1225,9 @@ async def _execute_compiled_steps(
         base_prompt = _durable_step_prompt(task, row, completed, by_index)
         prompt = base_prompt
         last_result = StepResult()
+        # What earlier attempts at this step already did on a screen or in a tab. It is
+        # still in effect, so the retry and the reviewer are both told.
+        earlier_attempts: list[list[dict[str, str]]] = []
         for attempt_number in range(1, 3):
             await check_cancelled()
             await _budget_checkpoint(ledger, usage_writer)
@@ -1243,7 +1255,8 @@ async def _execute_compiled_steps(
             if pc:
                 # An offline PC is waited for here, outside the step's time limit.
                 from cognitrix.computer.paired.turn import wait_before_step
-                why = await wait_before_step(pc, task_id=task.id, user_id=getattr(task, 'owner_id', None))
+                why = await wait_before_step(pc, task_id=task.id, user_id=getattr(task, 'owner_id', None),
+                                             run_id=run.id)
                 if why:
                     raise StepFailure(why.removeprefix('Error: '))
 
@@ -1339,6 +1352,8 @@ async def _execute_compiled_steps(
                         on_retry=record_evaluation_retry,
                         expected_output=row.expected_output if durable_images else '',
                         artifacts=last_result.artifacts if durable_images else (),
+                        screen_calls=list(getattr(executor, 'screen_calls', None) or ()),
+                        earlier_attempts=earlier_attempts,
                     )
                     if durable_images and evaluation.passed:
                         evaluation = evaluation.model_copy(
@@ -1389,6 +1404,10 @@ async def _execute_compiled_steps(
             )
             by_index[row.step_index] = row
             last_result = reviewed_result
+            if getattr(executor, 'screen_calls', None):
+                earlier_attempts.append(list(executor.screen_calls))
+            # Only what really happened: a refused click or one that changed nothing is not "done".
+            acted_before, maybe_before = done_before(earlier_attempts)
             retry_data = json.dumps(
                 {
                     'reviewer_suggestions': evaluation.suggestions[:6],
@@ -1408,6 +1427,21 @@ async def _execute_compiled_steps(
                     6_000,
                 )
             )
+            if acted_before:
+                done = ', '.join(acted_before)
+                prompt += (
+                    "\n\nThe previous attempt already acted in the browser or on the computer "
+                    f"(recorded by the system: {done}). That is still in effect and cannot be "
+                    "undone. Look at the current state first. Do not repeat an action whose result "
+                    "is already there. Finish only what is missing, then report the end state as "
+                    "it is now, and say which parts the earlier attempt had already done."
+                )
+            if maybe_before:
+                prompt += (
+                    "\n\nThe system could not tell whether these calls of the previous attempt "
+                    f"changed anything: {', '.join(maybe_before)}. Look at the current state before "
+                    "doing any of them again."
+                )
         raise AssertionError('step retry loop exited unexpectedly')
 
     async def persist(
@@ -1531,6 +1565,7 @@ async def run(
                 acl_team_id=task.team_id,
                 acl_agent_ids=list(task.assigned_agents or []),
                 resume_from_run_id=resume_from_run_id,
+                computer=str(getattr(task, 'computer', None) or ''),
             )
         except ActiveRunExists as exc:
             raise ValueError(f"Task {task.id} already has an active run") from exc
@@ -1542,6 +1577,21 @@ async def run(
         return await TaskRun.get(queued.id)
     run_record = await TaskRun.get(queued.id) or queued
     resume = resume or bool(run_record.resume_from_run_id)
+    # Where this run works is chosen once, when the run is let in, and written on the
+    # run. Every step and a Stop pressed in the browser go by that, whatever the task
+    # is changed to while the run goes on. (A run queued before this was written down
+    # takes the task's computer as it is now, once.)
+    saved_computer = getattr(run_record, 'computer', None)
+    if saved_computer is None:
+        run_computer = str(getattr(task, 'computer', None) or '')
+        try:
+            await TaskRun.update_one({'id': run_record.id}, {'computer': run_computer})
+            run_record.computer = run_computer
+        except Exception:
+            logger.debug('Could not note the run\'s computer', exc_info=True)
+    else:
+        run_computer = str(saved_computer)
+    _work_on(task, run_computer)
 
     run_rec = run_record
     metrics = TaskRunPhaseRecorder(
@@ -1588,6 +1638,7 @@ async def run(
         fresh = await type(task).get(task.id)
         if fresh is not None:
             task = fresh
+            _work_on(task, run_computer)   # the run's computer, not what the task says by now
         if task.status == TaskStatus.CANCELLED:
             logger.info("Task %s cancelled before pickup - skipping run", task.id)
             await _set_run_status(

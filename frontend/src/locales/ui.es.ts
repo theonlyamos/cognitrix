@@ -5268,6 +5268,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.taskPage.loadingTask": "cargando tarea…",
   "ui.taskPage.minutes": "minutos",
   "ui.taskPage.moreOptions": "Más opciones",
+  "ui.taskPage.savedComputerUnavailable": "El equipo guardado para esta tarea (no disponible ahora)",
   "ui.taskPage.browserOption": "{name} (pestañas de tu navegador)",
   "ui.taskPage.nameOffline": "{name} (sin conexión)",
   "ui.taskPage.newTask": "Nueva tarea",

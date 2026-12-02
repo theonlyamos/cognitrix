@@ -3,7 +3,7 @@
 import { ApiError, ask, json, lists, send, stop } from './lib/api.js';
 import { escapeHtml, renderMarkdown, withoutThinking } from './lib/markdown.js';
 import { MAX_TEXT, readPage } from './lib/page.js';
-import { addStep, record, stepText, stopRecording } from './lib/record.js';
+import { pageOpened, record, routeOpened, SENSITIVE, stepText, stopRecording, takeStep } from './lib/record.js';
 import { capture } from './lib/shot.js';
 import { KINDS, doneText, nameOf, sendBody, targetOf, webLink, whatIsSent } from './lib/send.js';
 import { hostOf, originPattern, readable } from './lib/server.js';
@@ -40,9 +40,10 @@ async function activeTab() {
   return tab || null;
 }
 
-async function inject(tabId, func, args = []) {
+async function inject(tabId, func, args = [], atOnce = false) {
   try {
-    const [out] = await chrome.scripting.executeScript({ target: { tabId }, func, args });
+    // `atOnce`: do not wait for the page to finish loading (the default waits until it is idle).
+    const [out] = await chrome.scripting.executeScript({ target: { tabId }, func, args, ...(atOnce ? { injectImmediately: true } : {}) });
     return out?.result ?? null;
   } catch {
     return null;
@@ -651,8 +652,21 @@ function teachBanner() {
     + 'Passwords and card numbers are never recorded.', 'warn', [['Done', finishTeach, true], ['Cancel', cancelTeach]]);
 }
 
+const startRecorder = (tabId, teach) => inject(tabId, record, [SENSITIVE.source, teach.id], true);
+
+let teachStarting = false;
+
 async function startTeach() {
-  if (state.teach || state.busy) return;
+  if (state.teach || state.busy || teachStarting) return;
+  teachStarting = true;
+  try {
+    await beginTeach();
+  } finally {
+    teachStarting = false;
+  }
+}
+
+async function beginTeach() {
   const tab = state.tab;
   if (!tab?.canRead) {
     banner('To teach a task, share this tab first: click the Cognitrix button in the toolbar while you are on it.', 'warn');
@@ -662,31 +676,63 @@ async function startTeach() {
     banner(PAUSED, 'warn', [['Settings', openSettings]]);
     return;
   }
-  if (!(await inject(tab.id, record))) {
+  // The recording belongs to the link it was started under: what it gathers goes there only.
+  const saved = await load();
+  const teach = { id: `${Date.now()}-${Math.random().toString(36).slice(2)}`, tabId: tab.id,
+    link: { server: saved.server || '', deviceToken: saved.deviceToken || '' }, steps: [], doc: '', opened: null };
+  const doc = await startRecorder(tab.id, teach);
+  if (!doc) {
     banner('This page cannot be recorded.', 'warn');
     return;
   }
-  state.teach = { tabId: tab.id, steps: [{ kind: 'window_opened', app: hostOf(tab.url), window: tab.title || '' }] };
+  if (state.teach) return;
+  pageOpened(teach, doc, hostOf(tab.url), tab.title || '');
+  teach.url = tab.url || '';
+  teach.urlDoc = doc;
+  state.teach = teach;
   teachBanner();
 }
 
+/** Stop recording and forget what was recorded (Cancel, Pause, the browser unlinked or linked anew). */
 async function cancelTeach() {
-  if (state.teach) await inject(state.teach.tabId, stopRecording);
-  state.teach = null;
+  const teach = state.teach;
+  state.teach = null; // first, so nothing still on its way is added or sent
+  if ($('teach-dialog').open) $('teach-dialog').close();
   banner('');
+  if (teach) await inject(teach.tabId, stopRecording, [true]);
 }
 
 async function finishTeach() {
-  if (!state.teach) return;
-  await inject(state.teach.tabId, stopRecording);
+  const teach = state.teach;
+  if (!teach || teach.stopping) return;
+  // From here the recorder is not put into a page again: a retry queued by a page that was
+  // loading would switch it back on under the flush below.
+  teach.stopping = true;
+  await inject(teach.tabId, stopRecording, [false]);
+  await new Promise((resolve) => setTimeout(resolve, 200)); // what was typed last is told on stopping
+  if (state.teach !== teach) return;
+  teach.done = true; // nothing more is added
   banner('');
-  const steps = state.teach.steps;
+  const steps = teach.steps;
   if (!steps.some((step) => step.kind !== 'window_opened')) {
     state.teach = null;
     banner('Nothing was recorded. Press the record button and do the task in the tab.', 'warn');
     return;
   }
-  $('teach-steps').textContent = steps.map(stepText).filter(Boolean).slice(0, 40).join(' · ');
+  // Every step that will be sent is listed, so nothing goes that was not shown.
+  const list = $('teach-steps');
+  list.textContent = '';
+  const count = document.createElement('div');
+  count.textContent = `${steps.length} step${steps.length === 1 ? '' : 's'} recorded. All of them are sent to write the skill:`;
+  const lines = document.createElement('ol');
+  for (const step of steps) {
+    const text = stepText(step);
+    if (!text) continue;
+    const item = document.createElement('li');
+    item.textContent = text;
+    lines.append(item);
+  }
+  list.append(count, lines);
   $('teach-ask').classList.remove('hidden');
   $('teach-draft').classList.add('hidden');
   $('teach-error').classList.add('hidden');
@@ -709,15 +755,22 @@ $('teach-dialog').addEventListener('close', () => {
 });
 $('teach-form').addEventListener('submit', async (event) => {
   event.preventDefault();
-  if (!state.teach) return;
+  const teach = state.teach;
+  if (!teach) return;
+  // An answer only counts for the recording it was asked for, while its dialog is still open
+  // and the browser is still linked as it was: a late one must not fill in the next recording.
+  const current = () => state.teach === teach && $('teach-dialog').open
+    && (state.config?.deviceToken || '') === teach.link.deviceToken && (state.config?.server || '') === teach.link.server
+    && !state.config?.paused;
   $('teach-error').classList.add('hidden');
   $('teach-go').disabled = true;
   try {
     if ($('teach-draft').classList.contains('hidden')) {
       // First press: a model writes the skill from the steps. Nothing is saved yet.
-      const draft = await json('/browser/teach/draft', { method: 'POST', body: {
-        steps: state.teach.steps, title: $('teach-title').value.trim(), note: $('teach-note').value.trim(),
+      const draft = await json('/browser/teach/draft', { method: 'POST', link: teach.link, body: {
+        steps: teach.steps, title: $('teach-title').value.trim(), note: $('teach-note').value.trim(),
         agent_id: $('agent').value || undefined } });
+      if (!current()) return;
       $('teach-name').value = draft.name || '';
       $('teach-description').value = draft.description || '';
       $('teach-body').value = draft.body || '';
@@ -725,21 +778,24 @@ $('teach-form').addEventListener('submit', async (event) => {
       $('teach-draft').classList.remove('hidden');
       $('teach-go').textContent = 'Save skill';
     } else {
-      await json('/skills/mine', { method: 'POST', body: {
-        name: $('teach-name').value.trim(), description: $('teach-description').value.trim(), body: $('teach-body').value } });
       const name = $('teach-name').value.trim();
+      await json('/skills/mine', { method: 'POST', link: teach.link, body: {
+        name, description: $('teach-description').value.trim(), body: $('teach-body').value } });
+      if (!current()) return;
       $('teach-dialog').close();
       banner(`Saved the skill "${name}". Your agents can use it from now on; edit it under Skills in Cognitrix.`, '');
     }
   } catch (error) {
-    teachError(error);
+    if (current()) teachError(error);
   } finally {
-    $('teach-go').disabled = false;
+    if (state.teach === teach) $('teach-go').disabled = false;
   }
 });
 chrome.runtime.onMessage.addListener((message, sender) => {
-  if (message?.type !== 'teach-step' || !state.teach || sender.tab?.id !== state.teach.tabId) return;
-  addStep(state.teach.steps, message.step);
+  const teach = state.teach;
+  if (message?.type !== 'teach-step' || !teach || teach.done || sender.tab?.id !== teach.tabId) return;
+  if (state.config?.paused) return; // paused: nothing is taken in
+  takeStep(teach, message.step);
   if (!$('teach-dialog').open) teachBanner();
 });
 
@@ -762,10 +818,56 @@ $('input').onkeydown = (event) => {
 
 chrome.tabs.onActivated.addListener(() => lookAtTab());
 chrome.tabs.onUpdated.addListener(async (tabId, change, tab) => {
-  // While a task is being taught, a new page in that tab is recorded too.
-  if (state.teach && tabId === state.teach.tabId && change.status === 'complete' && !$('teach-dialog').open) {
-    if (await inject(tabId, record)) addStep(state.teach.steps, { kind: 'window_opened', app: hostOf(tab.url || ''), window: tab.title || '' });
-    else banner('This page cannot be recorded. Go back to a page you shared, or press Done.', 'warn', [['Done', finishTeach, true], ['Cancel', cancelTeach]]);
+  // While a task is being taught, a new page in that tab is recorded too. The recorder goes in
+  // as soon as the new page is there (not when it has finished loading: a page can be used
+  // long before its last picture arrives), and again a few times in case that was too early.
+  const teach = state.teach;
+  if (!teach || tabId !== teach.tabId || teach.done || teach.stopping) return;
+  if (change.status === 'loading') teach.loading = true;
+  else if (change.status === 'complete') teach.loading = false;
+  // A page that moved on by itself names itself a moment later.
+  if (change.title && !teach.loading && teach.route && teach.route === teach.opened) teach.route.window = change.title;
+  if (change.url && !teach.loading) {
+    // The address changed without the page loading anew (a single-page app moved on): the
+    // same document, so the recorder is still there, but a new page to the person.
+    if (change.url !== teach.url) {
+      routeOpened(teach, hostOf(change.url), tab.title || '');
+      teach.route = teach.opened;
+    }
+    teach.url = change.url;
+    const marker = teach.route;
+    setTimeout(async () => {
+      // Such a page sets its title a moment after its address.
+      const now = await chrome.tabs.get(tabId).catch(() => null);
+      if (state.teach === teach && !teach.done && teach.opened === marker && marker && now?.title) marker.window = now.title;
+      if (state.teach === teach && !$('teach-dialog').open) teachBanner();
+    }, 400);
+    return;
+  }
+  if (change.status === 'loading' || change.url) {
+    for (const wait of [0, 150, 400, 1000]) {
+      setTimeout(() => {
+        if (state.teach === teach && !teach.done && !teach.stopping) startRecorder(tabId, teach);
+      }, wait);
+    }
+    return;
+  }
+  if (change.status !== 'complete') return;
+  const doc = await startRecorder(tabId, teach);
+  if (doc) {
+    if (state.teach === teach && !teach.done) {
+      // The same document at another address: the page moved on by itself (some browsers
+      // report that like a load). Otherwise a page that is listed already if something was
+      // done on it while it loaded; then this only adds its title.
+      const moved = doc === teach.urlDoc && teach.url && tab.url && tab.url !== teach.url;
+      if (moved) routeOpened(teach, hostOf(tab.url), tab.title || '');
+      else pageOpened(teach, doc, hostOf(tab.url || ''), tab.title || '');
+      teach.url = tab.url || '';
+      teach.urlDoc = doc;
+      teach.route = moved ? teach.opened : null; // its title may come a moment later
+    }
+  } else if (state.teach === teach) {
+    banner('This page cannot be recorded. Go back to a page you shared, or press Done.', 'warn', [['Done', finishTeach, true], ['Cancel', cancelTeach]]);
   }
 });
 chrome.tabs.onUpdated.addListener((tabId, change) => {
@@ -777,6 +879,16 @@ chrome.storage.session.onChanged.addListener((changes) => {
 onChange(async (changes) => {
   const before = linked(state.config || {});
   state.config = await load();
+  // Paused, sharing switched off, unlinked or linked anew: a recording stops and what it
+  // held is dropped, with any draft asked for it. It was made under the old state.
+  // Only a change that is one of those: with page reading already off, a change of some other
+  // preference (the picture, say) is no reason to throw a demonstration away.
+  const relinked = 'deviceToken' in changes || 'server' in changes;
+  const ended = relinked || ('paused' in changes && state.config.paused) || ('page' in changes && state.config.page === false);
+  if (state.teach && ended) {
+    await cancelTeach();
+    if (state.config.paused && !('deviceToken' in changes || 'server' in changes)) banner(PAUSED, 'warn', [['Settings', openSettings]]);
+  }
   if ('deviceToken' in changes || 'server' in changes) {
     if (linked(state.config) !== before || 'deviceToken' in changes) {
       newChat();

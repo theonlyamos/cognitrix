@@ -420,17 +420,22 @@ async def teach_draft(body: TeachBody, ctx: AuthContext = Depends(jwt_only)) -> 
     from cognitrix.browser import teach
     from cognitrix.skills import personal
     from cognitrix.skills.drafts import DraftError, slug
-    from cognitrix.skills.teach import draft_from_steps
+    from cognitrix.skills.teach import NothingRecorded, draft_from_steps
 
     await _linked(ctx, page=False)
     agent = await _teaching_agent(ctx, body.agent_id, None)
-    note = teach.NOTE + (f'\n{body.note.strip()}' if body.note.strip() else '')
     try:
+        # The model is told it was a browser, and which tools work in one: the desktop
+        # instructions would have it write about saved sign-ins and a desktop of its own.
         name, description, text = await draft_from_steps(
-            getattr(agent, 'llm', None), teach.clean_steps(body.steps), body.title, note)
-    except DraftError:
+            getattr(agent, 'llm', None), teach.clean_steps(body.steps), body.title, body.note.strip(),
+            fallback=teach.fallback_skill, system=teach.SYSTEM_PROMPT)
+    except NothingRecorded:
         raise HTTPException(status_code=422, detail='Nothing was recorded. Press the record button, then do the '
                                                     'task in the tab.') from None
+    except DraftError as exc:
+        # What is actually wrong (a name that cannot be used, say), not "nothing was recorded".
+        raise HTTPException(status_code=422, detail=f"The skill could not be written: {exc}") from None
     me = agent_access.owner_key(ctx.user)
     if await personal.name_taken(me, name):
         name = slug(f'{name}-{secrets.token_hex(2)}')

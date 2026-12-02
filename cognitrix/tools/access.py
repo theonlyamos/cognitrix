@@ -371,14 +371,23 @@ async def _site_precheck(agent: Any, name: str, reason: str, person: str | None)
     if not host:
         return Precheck(answer=ToolOutcome.failure(
             'bad_site', f"'{name[:120]}' isn't a site. Give its name as it shows in the address, like example.com."))
-    if host in act.turn_sites(act.work_id(ctx)):
-        return Precheck(answer=ToolOutcome.success(f'You may already work on {host} in this chat. Carry on.'))
+    key = act.turn_key(ctx)
+    if host in act.turn_sites(key):
+        if not act.always_noted(key, host):
+            return Precheck(answer=ToolOutcome.success(f'You may already work on {host} in this chat. Carry on.'))
+        # Known here only because the browser always allowed it a while ago. The person may
+        # have taken it off since (this worker is not told): the saved list is asked again,
+        # so a site that was taken off gets a fresh request instead of "carry on" forever.
+        current = await act.browser_view(person, device_id)
+        if current is not None and host in (current.get('sites') or []):
+            return Precheck(answer=ToolOutcome.success(f'You may already work on {host} in this chat. Carry on.'))
+        act.forget_always(key, host)
     browser = await act.browser_view(person, device_id)
     if browser is None:
         return Precheck(answer=ToolOutcome.failure(
             'not_owner', 'Only the person whose browser this is can allow a site there. Tell them what you need.'))
     if host in (browser.get('sites') or []):
-        act.note_always(act.work_id(ctx), host)
+        act.note_always(act.turn_key(ctx), host)
         return Precheck(answer=ToolOutcome.success(f'The person always allows {host} in that browser. Carry on.'))
     label = str(browser.get('name') or 'your browser')
     target = Target(kind='site', name=host, label=host,
@@ -402,12 +411,12 @@ async def _grant_site(target: Target, how: str) -> ToolOutcome:
         kept = await act.allow_always(ctx.browser, host)
     if kept:
         # The browser's own list holds it; the chat keeps no copy, so removing it there removes it.
-        act.note_always(act.work_id(ctx), host)
+        act.note_always(act.turn_key(ctx), host)
     else:
         sink = _grant_sink.get()
         if sink is not None:
             sink('site', host)
-        act.allow_in_chat(act.work_id(ctx), host)
+        act.allow_in_chat(act.turn_key(ctx), host)
     where = 'from now on in that browser' if kept else 'in this chat'
     return ToolOutcome.success(f'The person lets you work on {host} {where}. Carry on with the task.')
 

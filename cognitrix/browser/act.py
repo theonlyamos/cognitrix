@@ -29,6 +29,7 @@ import json
 import logging
 import re
 import time
+from contextvars import ContextVar
 from typing import Any
 
 from cognitrix.computer.paired import ACT, BROWSER_TOOLS
@@ -42,14 +43,19 @@ CALL_TIMEOUT_S = 90.0
 MAX_SITES = 200
 _PENDING_TTL_S = 600.0
 
-# chat id -> what its running turn works with: {'device', 'agent', 'sites'}.
+# turn key -> what that running turn works with: {'owner', 'device', 'agent', 'sites', 'turn'}.
+# A chat has one turn at a time, keyed by the chat. A task run can have several steps at
+# once, each with a key of its own; they share the run's tabs ('owner'), nothing else.
 _turns: dict[str, dict[str, Any]] = {}
-# (chat id, call key) -> (what the step is, when it was refused, which browser): steps the
-# extension sent back for the person's OK.
-_pending: dict[tuple[str, str], tuple[str, float, str]] = {}
-# (chat id, call key) -> (what the step is, which browser): steps the person said yes to,
+# (turn key, call key) -> (what the step is, when it was refused, which browser, its own id):
+# steps the extension sent back for the person's OK. The id names that one time the step
+# was sent back, so a yes is for it and never for a look-alike call later on.
+_pending: dict[tuple[str, str], tuple[str, float, str, str]] = {}
+# (turn key, call key) -> (what the step is, which browser): steps the person said yes to,
 # until the call they were asked about runs. Used once.
 _approved: dict[tuple[str, str], tuple[str, str]] = {}
+# The key of the turn this code runs in (set by begin_turn, inherited by its tool calls).
+_turn_var: ContextVar[str] = ContextVar('browser_turn', default='')
 
 
 # --- sites ------------------------------------------------------------------------------
@@ -194,23 +200,56 @@ def work_id(holder: Any) -> str:
     return str(getattr(holder, 'session_id', None) or getattr(holder, 'id', None) or '')
 
 
-def begin_turn(session_id: Any, device_id: Any, agent_name: Any, sites: list[str]) -> None:
+def turn_key(holder: Any = None) -> str:
+    """The key of the running turn's own state (its agent, sites, waiting steps).
+
+    The turn in the air counts only when it is this holder's own: a helper agent
+    that is called while its parent's browser turn runs has the parent's key
+    around it, and must not pick up the parent's browser, sites or waiting steps
+    with it. So the turn has to belong to the same chat or run, and a call's
+    context has to carry that very browser."""
+    if holder is None:
+        from cognitrix.tools.utils import current_execution_context
+        holder = current_execution_context()
+    own = work_id(holder)
+    key = _turn_var.get()
+    turn = _turns.get(key) if key else None
+    if turn is not None and turn.get('owner') == own:
+        if not hasattr(holder, 'browser') or str(getattr(holder, 'browser', None) or '') == turn.get('device'):
+            return key
+    return own
+
+
+def begin_turn(owner: Any, device_id: Any, agent_name: Any, sites: list[str]) -> str:
+    """Start a turn that works in a browser; returns its key for ``end_turn``.
+    ``owner`` is ``work_id`` of the chat: what the tabs belong to."""
     import uuid
-    _turns[str(session_id)] = {'device': str(device_id), 'agent': str(agent_name or 'Agent')[:80],
-                               'sites': list(sites), 'turn': uuid.uuid4().hex[:16]}
+    owner = str(owner)
+    token = uuid.uuid4().hex[:16]
+    # Steps of one run can overlap, so each gets its own state.
+    key = f'{owner}#{token}' if owner.startswith('run:') else owner
+    _turns[key] = {'owner': owner, 'device': str(device_id), 'agent': str(agent_name or 'Agent')[:80],
+                   'sites': list(sites), 'turn': token, 'reset': _turn_var.set(key)}
+    return key
 
 
-async def end_turn(session_id: Any) -> None:
-    """The turn is over (done, stopped or failed): the browser lets go of its tabs."""
-    turn = _turns.pop(str(session_id), None)
+async def end_turn(key: Any) -> None:
+    """The turn is over (done, stopped or failed): the browser lets go of the tabs it used."""
+    key = str(key)
+    turn = _turns.pop(key, None)
     for store in (_pending, _approved):
-        for key in [k for k in store if k[0] == str(session_id)]:
-            store.pop(key, None)
+        for found in [k for k in store if k[0] == key]:
+            store.pop(found, None)
     if turn is None:
         return
     try:
+        _turn_var.reset(turn['reset'])
+    except (ValueError, KeyError, RuntimeError):
+        if _turn_var.get() == key:
+            _turn_var.set('')
+    try:
         from cognitrix.computer.paired.hub import hub
-        message = {'type': 'turn_end', 'session_id': str(session_id), 'turn': turn.get('turn') or ''}
+        message = {'type': 'turn_end', 'session_id': turn.get('owner') or key, 'turn': turn.get('turn') or ''}
         if not await hub.tell(turn['device'], message) and not hub.serving:
             from cognitrix.computer.paired import relay  # a task run: the web process holds the connection
             await relay.send('tell', {'device_id': turn['device'], 'message': message}, timeout=10)
@@ -218,9 +257,31 @@ async def end_turn(session_id: Any) -> None:
         logger.debug('Could not tell the browser the turn ended', exc_info=True)
 
 
-def turn_browser_id(session_id: Any) -> str:
-    """The linked browser this chat's running turn works in, or ''."""
-    return str((_turns.get(str(session_id)) or {}).get('device') or '')
+def run_browser_id(run_id: Any) -> str:
+    """The browser a task run's steps are working in right now in this process, or ''."""
+    owner = f'run:{run_id}'
+    for turn in _turns.values():
+        if turn.get('owner') == owner:
+            return str(turn.get('device') or '')
+    return ''
+
+
+def enter_turn(key: Any) -> Any:
+    """Run what follows as part of the turn with this key (a call that arrives
+    outside the turn's own context). Give the result to ``leave_turn``."""
+    return _turn_var.set(str(key))
+
+
+def leave_turn(token: Any) -> None:
+    try:
+        _turn_var.reset(token)
+    except (ValueError, RuntimeError):
+        pass
+
+
+def turn_browser_id(key: Any) -> str:
+    """The linked browser the running turn with this key works in, or ''."""
+    return str((_turns.get(str(key)) or {}).get('device') or '')
 
 
 def stop_from_browser(device_id: Any, session_id: Any, turn: Any = '') -> bool:
@@ -228,13 +289,16 @@ def stop_from_browser(device_id: Any, session_id: Any, turn: Any = '') -> bool:
     browser's (and, when the browser names the turn, that very one). The turn
     is marked stopped, so nothing more of it runs in the browser even when it
     is not a chat run that can be cancelled (a programmatic turn)."""
-    running = _turns.get(str(session_id))
-    if running is None or running.get('device') != str(device_id):
-        return False
-    if turn and running.get('turn') and str(turn) != running['turn']:
-        return False
-    running['stopped'] = True
-    return True
+    owner, found = str(session_id), False
+    for running in _turns.values():
+        if running.get('owner') != owner or running.get('device') != str(device_id):
+            continue
+        # A run is stopped as a whole; a chat only for the turn the browser names.
+        if not owner.startswith('run:') and turn and running.get('turn') and str(turn) != running['turn']:
+            continue
+        running['stopped'] = True
+        found = True
+    return found
 
 
 def turn_stopped(session_id: Any) -> bool:
@@ -283,6 +347,22 @@ async def forget_site(device_id: Any, host: str) -> bool:
     return told
 
 
+def always_noted(session_id: Any, host: str) -> bool:
+    """Is ``host`` in this turn only because the browser always allowed it when it was last asked?"""
+    turn = _turns.get(str(session_id)) or {}
+    return host in turn.get('always', ())
+
+
+def forget_always(session_id: Any, host: str) -> None:
+    """The browser no longer always allows ``host``: this turn stops saying it may use it."""
+    turn = _turns.get(str(session_id))
+    if turn is None:
+        return
+    turn.get('always', set()).discard(host)
+    if host in turn.get('sites', ()):
+        turn['sites'].remove(host)
+
+
 def note_always(session_id: Any, host: str) -> None:
     """This turn may use ``host`` because the browser always allows it (not a grant of the chat's own)."""
     turn = _turns.get(str(session_id))
@@ -313,19 +393,26 @@ def _prune() -> None:
 def waiting_step(tool_name: Any, params: dict[str, Any] | None, session_id: Any = None) -> str | None:
     """What this call would do, when the browser sent it back for the person's OK; else None."""
     if session_id is None:
-        from cognitrix.tools.utils import current_execution_context
-        session_id = work_id(current_execution_context())
+        session_id = turn_key()
     _prune()
     found = _pending.get((str(session_id), _call_key(tool_name, params)))
     return found[0] if found else None
+
+
+def waiting_id(tool_name: Any, params: dict[str, Any] | None, session_id: Any = None) -> str:
+    """The id of that one waiting step ('' when none waits): an answer recorded
+    for it is for this occurrence only."""
+    if session_id is None:
+        session_id = turn_key()
+    found = _pending.get((str(session_id), _call_key(tool_name, params)))
+    return found[3] if found else ''
 
 
 def approve_step(tool_name: Any, params: dict[str, Any] | None, session_id: Any = None) -> bool:
     """The person said yes to the waiting step this call is (the approval gate
     asked them about it). The next run of this call may do that step, once."""
     if session_id is None:
-        from cognitrix.tools.utils import current_execution_context
-        session_id = work_id(current_execution_context())
+        session_id = turn_key()
     key = (str(session_id), _call_key(tool_name, params))
     found = _pending.pop(key, None)
     if not found:
@@ -337,6 +424,15 @@ def approve_step(tool_name: Any, params: dict[str, Any] | None, session_id: Any 
 def in_browser_turn() -> bool:
     from cognitrix.tools.utils import current_execution_context
     return bool(getattr(current_execution_context(), 'browser', None))
+
+
+def _own_sites(turn: dict[str, Any]) -> list[str]:
+    """The sites sent with a call: the ones allowed for this chat or run only.
+    A site the browser always allows is left to the browser's own list, read
+    there at every call, so taking it off that list counts at once, also for a
+    task step running in another process."""
+    always = turn.get('always') or ()
+    return [host for host in turn.get('sites') or [] if host not in always]
 
 
 # --- sending a tool call to the browser -------------------------------------------------
@@ -390,9 +486,10 @@ async def run_in_browser(tool_name: str, params: dict[str, Any]) -> str | None:
     if any(isinstance(v, str) and '{{secret:' in v for v in args.values()):
         return ("Error: Saved sign-ins aren't typed into the person's own browser. They are usually signed in "
                 'there already; if the site asks to sign in, tell the person and let them do it.')
-    session_id = work_id(ctx)
-    turn = _turns.get(session_id) or {}
-    key = (session_id, _call_key(tool_name, params))
+    state = turn_key(ctx)
+    turn = _turns.get(state) or {}
+    session_id = str(turn.get('owner') or work_id(ctx))   # what the tabs belong to
+    key = (state, _call_key(tool_name, params))
     _prune()
     # Only a yes the approval gate recorded for this call counts, and only for the
     # step it was asked about, in the browser it was asked for. A call that was
@@ -403,19 +500,33 @@ async def run_in_browser(tool_name: str, params: dict[str, Any]) -> str | None:
     name = (conn.name if conn else None) or 'The browser'
     if turn.get('stopped'):
         return _refused('stopped', '', name, tool_name)
+    from cognitrix.tasks import evidence
     try:
-        return await hub.call(
+        text, images, effect = await hub.call_effect(
             device_id, tool_name, args, power=ACT,
             ctx={'session_id': session_id, 'agent_id': ctx.agent_id, 'agent': turn.get('agent') or 'Agent',
-                 'sites': list(turn.get('sites') or []), 'commit_ok': approved,
+                 'sites': _own_sites(turn), 'commit_ok': approved,
                  'commit_step': step if approved else '', 'turn': turn.get('turn') or '',
                  'coords_normalized': _coords_normalized()},
             timeout=CALL_TIMEOUT_S)
+        if images:
+            from cognitrix.tools.misc import queue_image
+            for image in images:
+                queue_image(image)
+        # The browser says what the call did: a click that only answered with advice
+        # changed nothing, and the step's record must not count it as done.
+        # An older companion does not say. Its action calls then count as unknown, not
+        # as done: an answer of advice or "no such choice" looks like any other text.
+        evidence.report(effect or (evidence.UNKNOWN if evidence.is_screen_action(tool_name) else evidence.READ))
+        return text
     except DeviceUnavailable as exc:
+        evidence.report(evidence.REFUSED)
         code = str(exc)
         detail = str(getattr(exc, 'detail', '') or '')
         if code == 'needs_ok':
-            _pending[key] = (detail[:600] or f'{tool_name} in the browser', time.time(), str(device_id))
+            import uuid
+            _pending[key] = (detail[:600] or f'{tool_name} in the browser', time.time(), str(device_id),
+                             uuid.uuid4().hex)
             return (f"Error: This step needs the person's OK first: {detail or tool_name}. Call {tool_name} again "
                     'now with exactly the same arguments: that call shows them a card to approve, so do not ask '
                     'them in words. If that is not what you meant to do, look at the window again instead.')
@@ -432,7 +543,8 @@ async def look(window_id: int) -> tuple[str, bytes | None] | str:
 
     ctx = current_execution_context()
     device_id = getattr(ctx, 'browser', None)
-    turn = _turns.get(work_id(ctx)) or {}
+    turn = _turns.get(turn_key(ctx)) or {}
+    owner = str(turn.get('owner') or work_id(ctx))
     conn = hub.get(device_id)
     name = (conn.name if conn else None) or 'The browser'
     if turn.get('stopped'):
@@ -440,8 +552,8 @@ async def look(window_id: int) -> tuple[str, bytes | None] | str:
     try:
         text, images = await hub.call_full(
             device_id, 'Look At Window', {'window_id': int(window_id)}, power=ACT,
-            ctx={'session_id': work_id(ctx), 'agent_id': ctx.agent_id,
-                 'agent': turn.get('agent') or 'Agent', 'sites': list(turn.get('sites') or []),
+            ctx={'session_id': owner, 'agent_id': ctx.agent_id,
+                 'agent': turn.get('agent') or 'Agent', 'sites': _own_sites(turn),
                  'turn': turn.get('turn') or '', 'coords_normalized': _coords_normalized()},
             timeout=CALL_TIMEOUT_S)
     except DeviceUnavailable as exc:

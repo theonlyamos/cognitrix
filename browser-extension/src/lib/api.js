@@ -80,8 +80,14 @@ export async function renew(config) {
 /** A signed-in call. Returns the Response (ok or not is the caller's to read with `json`/`stream`).
  *  The call, its retry and anything it changes belong to the link saved when
  *  it began; if the browser is linked again meanwhile, the answer is dropped. */
-export async function call(path, options = {}) {
+export async function call(path, { link: only, ...options } = {}) {
   const config = await load();
+  // `link`: what is being sent was gathered under that link and goes to no other. Checked
+  // against what is saved now, before anything leaves; the request and its retry then use
+  // exactly those saved values.
+  if (only && ((config.server || '') !== (only.server || '') || (config.deviceToken || '') !== (only.deviceToken || ''))) {
+    throw new ApiError(CHANGED, 0, 'changed');
+  }
   if (!config.server) throw new ApiError('Add your Cognitrix server in the extension settings first.', 0, 'no_server');
   let response = await raw(config.server, path, { ...options, token: config.token });
   if (response.status === 401 && config.deviceToken) {

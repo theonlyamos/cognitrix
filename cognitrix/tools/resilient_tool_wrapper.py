@@ -75,16 +75,26 @@ class ResilientToolManager:
                 # Write and Edit: keep the file's text from before and after,
                 # for the chat's changes view (review, accept, put back).
                 watch = await file_record.before(tool, validated)
-                remote = run_remote(tool, validated)
-                remote_text = await remote
-                if remote_text is not None:
-                    await file_record.after(watch, file_record.succeeded(remote_text))
-                    return ToolResult(success=True, data=remote_text, attempts=attempt)
-                operation = tool.run(**validated)
-                if accounting is not None:
-                    result = await accounting.wait_within_wall(operation)
-                else:
-                    result = await operation
+                # What a window tool really did is noted for the task step's
+                # reviewer (cognitrix/tasks/evidence.py), wherever the call came
+                # from: the model, Run Code, or a coding agent CLI.
+                from cognitrix.tasks import evidence as step_evidence
+                said, said_token = step_evidence.listen()
+                try:
+                    remote = run_remote(tool, validated)
+                    remote_text = await remote
+                    if remote_text is not None:
+                        await step_evidence.note(tool.name, remote_text, said.get('effect'))
+                        await file_record.after(watch, file_record.succeeded(remote_text))
+                        return ToolResult(success=True, data=remote_text, attempts=attempt)
+                    operation = tool.run(**validated)
+                    if accounting is not None:
+                        result = await accounting.wait_within_wall(operation)
+                    else:
+                        result = await operation
+                    await step_evidence.note(tool.name, result, said.get('effect'))
+                finally:
+                    step_evidence.heard(said, said_token)
                 await file_record.after(watch, file_record.succeeded(file_record.tool_text(result)))
 
                 return ToolResult(

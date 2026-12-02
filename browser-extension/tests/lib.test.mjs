@@ -406,3 +406,142 @@ test('teaching a task keeps the steps short and tidy', async () => {
   for (let i = 0; i < MAX_STEPS + 50; i += 1) addStep(steps, { kind: 'key', keys: 'Enter' });
   assert.equal(steps.length, MAX_STEPS);
 });
+
+test('teaching a task leaves out what is private and does not count Enter twice', async () => {
+  const { addStep, SENSITIVE, looksSecret } = await import('../src/lib/record.js');
+  for (const label of ['Card number', 'Password', 'Security code', 'IBAN', 'One-time code', 'Expiry date']) {
+    assert.equal(SENSITIVE.test(label), true, label);
+  }
+  for (const label of ['City', 'Search', 'First name', 'Message']) assert.equal(SENSITIVE.test(label), false, label);
+  assert.equal(looksSecret('4111 1111 1111 1111'), true);
+  assert.equal(looksSecret('4111-1111-1111-1111'), true);
+  assert.equal(looksSecret('my number is 4111111111111111 ok'), true);
+  assert.equal(looksSecret('Delhi'), false);
+  assert.equal(looksSecret('2026-12-02'), false);
+  assert.equal(looksSecret('12 apples'), false);
+  const steps = [];
+  addStep(steps, { kind: 'type', text: 'Delhi', target: 'the field "City"', app: 'w.example' });
+  addStep(steps, { kind: 'key', keys: 'Enter' });
+  addStep(steps, { kind: 'click', target: 'the button "Search"', app: 'w.example', implicit: true });
+  assert.deepEqual(steps.map((s) => s.kind), ['type', 'key']);
+  addStep(steps, { kind: 'click', target: 'the button "Search"', app: 'w.example' });   // a real click after Enter is kept
+  assert.equal(steps.length, 3);
+});
+
+test('a page script world gates what would run later and ends for good', async () => {
+  const { prepare } = await import('../src/lib/scriptworld.js');
+  const vm = await import('node:vm');
+  // Everything the world may wreck at its end is made inside the box, so the test's own realm is untouched.
+  const box = vm.createContext({ setTimeout, queueMicrotask });
+  vm.runInContext(`globalThis.location = { href: 'https://shop.example/a' };
+    globalThis.EventTarget = class { addEventListener() {} removeEventListener() {} };
+    globalThis.AbortController = class { abort() {} };`, box);
+  const world = vm.runInContext(`(${prepare.toString()})(5000, 10000)`, box);
+  assert.equal(world.url, 'https://shop.example/a');
+  assert.equal(world.alive(), true);
+  vm.runInContext('globalThis.out = []', box);
+  // The result goes to the debugger, which waits without `then`; here the test just lets it settle.
+  box.__cgxRunOnce(vm.runInContext('(async function () { await null; out.push("ran"); setTimeout(() => out.push("late"), 20); Promise.resolve().then(() => out.push("soon")); return 7; })', box));
+  assert.equal(world.alive(), true);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(world.alive(), false);
+  // What was queued before the script settled still ran; the timer set for after it did not.
+  assert.equal(box.out.length, 2);
+  assert.equal(`${box.out[0]},${box.out[1]}`, 'ran,soon');
+  let said = '';
+  try {
+    vm.runInContext('[].push(1)', box);
+  } catch (error) {
+    said = error.message;
+  }
+  assert.equal(said, 'This page script has ended.');
+});
+
+test('a page script world keeps listener and fetch behaviour, and takes back what the script set up', async () => {
+  const { prepare } = await import('../src/lib/scriptworld.js');
+  const vm = await import('node:vm');
+  const box = vm.createContext({});
+  vm.runInContext(`globalThis.location = { href: 'https://shop.example/a' };
+    globalThis.cleared = []; globalThis.sent = [];
+    globalThis.setInterval = () => 41; globalThis.clearInterval = (id) => { cleared.push(id); };
+    // Like the browser's: the same listener added twice is one listener.
+    globalThis.EventTarget = class {
+      constructor() { this.on = []; }
+      addEventListener(type, fn) { if (!this.on.some((l) => l[0] === type && l[1] === fn)) this.on.push([type, fn]); }
+      removeEventListener(type, fn) { this.on = this.on.filter((l) => !(l[0] === type && l[1] === fn)); }
+      fire(type) { for (const l of [...this.on]) if (l[0] === type) l[1]({ type }); }
+    };
+    globalThis.AbortSignal = class extends EventTarget { constructor() { super(); this.aborted = false; } };
+    globalThis.AbortController = class {
+      constructor() { this.signal = new AbortSignal(); }
+      abort(reason) { if (this.signal.aborted) return; this.signal.aborted = true; this.signal.reason = reason; this.signal.fire('abort'); }
+    };
+    globalThis.Request = class { constructor(url, init) { this.url = url; this.signal = (init && init.signal) || new AbortSignal(); } };
+    globalThis.fetch = (input, init) => { sent.push(init.signal); return new Promise(() => {}); };
+    globalThis.StyleObserver = class { constructor(fn) { this.fn = fn; this.watching = true; } disconnect() { this.watching = false; } };`, box);
+  const world = vm.runInContext(`(${prepare.toString()})(5000, 10000)`, box);
+  vm.runInContext(`globalThis.node = new EventTarget(); globalThis.kept = new EventTarget(); globalThis.heard = [];
+    globalThis.thing = { handleEvent() { heard.push('object'); } };
+    node.addEventListener('ping', thing); node.addEventListener('ping', thing);
+    node.fire('ping');
+    globalThis.afterTwice = heard.length;
+    node.removeEventListener('ping', thing);
+    node.fire('ping');
+    globalThis.afterRemove = heard.length;
+    kept.addEventListener('ping', () => heard.push('fn'));
+    setInterval(() => heard.push('tick'), 10);
+    globalThis.watcher = new StyleObserver(() => {});
+    globalThis.own = new AbortController();
+    fetch(new Request('https://shop.example/x', { signal: own.signal }));
+    globalThis.before = sent[0].aborted;
+    own.abort('mine');
+    globalThis.after = sent[0].aborted;
+    fetch('https://shop.example/y');`, box);
+  assert.equal(box.afterTwice, 1);   // added twice, called once
+  assert.equal(box.afterRemove, 1);  // and it could be taken off
+  assert.equal(box.before, false);
+  assert.equal(box.after, true);     // the Request's own signal still cuts the request
+  assert.equal(box.watcher instanceof box.StyleObserver, true);
+  assert.equal(box.kept.on.length, 1);
+  assert.equal(box.sent[1].aborted, false);
+  world.end();
+  assert.equal(box.kept.on.length, 0);          // listeners come off their nodes
+  assert.equal(box.cleared[0], 41);             // the interval is cleared
+  assert.equal(box.watcher.watching, false);    // observers stop
+  assert.equal(box.sent[1].aborted, true);      // a request still out is cut
+});
+
+test('a page shown while teaching is listed before what was done on it, once', async () => {
+  const { pageOpened, routeOpened, takeStep } = await import('../src/lib/record.js');
+  const teach = { id: 'r1', steps: [], doc: '', opened: null };
+  pageOpened(teach, 'd1', 'shop.example', 'Shop');
+  takeStep(teach, { kind: 'click', target: 'the link "Orders"', app: 'shop.example', window: 'Shop', doc: 'd1', rec: 'r1' });
+  // The next page is still loading (no title yet) when the person clicks on it.
+  takeStep(teach, { kind: 'click', target: 'the button "New"', app: 'shop.example', window: '', doc: 'd2', rec: 'r1' });
+  takeStep(teach, { kind: 'type', text: 'Ada', target: 'the field "Name"', app: 'shop.example', window: 'Orders', doc: 'd2', rec: 'r1' });
+  pageOpened(teach, 'd2', 'shop.example', 'Orders'); // the page finished loading
+  assert.deepEqual(teach.steps.map((step) => `${step.kind}:${step.window ?? ''}`),
+    ['window_opened:Shop', 'click:Shop', 'window_opened:Orders', 'click:', 'type:Orders']);
+  assert.equal(teach.steps.some((step) => 'doc' in step || 'rec' in step), false); // the page's name stays here
+  // A step told late by the recording before this one, in the same tab, is not taken in.
+  takeStep(teach, { kind: 'click', target: 'the button "Old"', app: 'shop.example', window: 'Orders', doc: 'd2', rec: 'r0' });
+  takeStep(teach, { kind: 'click', target: 'the button "No recording"', app: 'shop.example', window: 'Orders', doc: 'd2' });
+  assert.equal(teach.steps.length, 5);
+  // A single-page app moves on without loading: listed as a new page, once.
+  routeOpened(teach, 'shop.example', 'Order 12');
+  routeOpened(teach, 'shop.example', 'Order 12');
+  assert.equal(teach.steps.length, 6);
+  assert.equal(teach.steps[5].window, 'Order 12');
+  assert.equal(teach.opened, teach.steps[5]);
+});
+
+test('what is taught goes only to the link it was recorded under', async () => {
+  fakeBrowser({ ...NEW });
+  const sent = fakeServer(() => [200, {}]);
+  const { json } = await import('../src/lib/api.js');
+  await assert.rejects(json('/browser/teach/draft', { method: 'POST', link: { server: OLD.server, deviceToken: OLD.deviceToken }, body: { steps: [] } }),
+    (error) => error.code === 'changed');
+  assert.equal(sent.length, 0); // nothing left the browser
+  await json('/browser/teach/draft', { method: 'POST', link: { server: NEW.server, deviceToken: NEW.deviceToken }, body: { steps: [] } });
+  assert.equal(sent.length, 1);
+});

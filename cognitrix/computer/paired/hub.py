@@ -147,6 +147,14 @@ class Hub:
                         ctx: dict[str, Any] | None = None,
                         timeout: float = DEFAULT_CALL_TIMEOUT_S) -> tuple[str, list[str]]:
         """Like ``call``, returning (text, images) without showing the images."""
+        text, images, _effect = await self.call_effect(device_id, tool, args, power=power, ctx=ctx, timeout=timeout)
+        return text, images
+
+    async def call_effect(self, device_id: Any, tool: str, args: dict[str, Any], *, power: str,
+                          ctx: dict[str, Any] | None = None,
+                          timeout: float = DEFAULT_CALL_TIMEOUT_S) -> tuple[str, list[str], str]:
+        """Like ``call_full``, with what the device says the call did ('' when it
+        does not say): 'acted', 'read' or 'none' (cognitrix/tasks/evidence.py)."""
         conn = self.get(device_id)
         if conn is None and not self.serving:
             return await self._relay_call(device_id, tool, args, power=power, ctx=ctx or {}, timeout=timeout)
@@ -159,7 +167,7 @@ class Hub:
         return await _on_loop(conn.loop, self._call(conn, tool, args, ctx or {}, timeout))
 
     async def _relay_call(self, device_id: Any, tool: str, args: dict[str, Any], *, power: str,
-                          ctx: dict[str, Any], timeout: float) -> tuple[str, list[str]]:
+                          ctx: dict[str, Any], timeout: float) -> tuple[str, list[str], str]:
         from cognitrix.computer.paired import relay
         reply = await relay.send('call', {'device_id': str(device_id), 'tool': tool, 'args': args, 'power': power,
                                           'ctx': ctx, 'timeout': timeout}, timeout=timeout + 15)
@@ -170,10 +178,10 @@ class Hub:
             if reply.get('detail'):
                 refused.detail = str(reply['detail'])[:600]  # a linked browser says what the step was
             raise refused
-        return str(reply.get('text') or ''), list(reply.get('images') or [])
+        return str(reply.get('text') or ''), list(reply.get('images') or []), str(reply.get('effect') or '')[:10]
 
     async def _call(self, conn: Connection, tool: str, args: dict[str, Any], ctx: dict[str, Any],
-                    timeout: float) -> tuple[str, list[str]]:
+                    timeout: float) -> tuple[str, list[str], str]:
         call_id = f'c{next(self._ids)}'
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         conn.pending[call_id] = fut
@@ -198,13 +206,14 @@ class Hub:
                 refused = DeviceUnavailable(code[:400])
                 refused.detail = str(reply.get('message') or '')[:600]
                 raise refused
-            return f"Error: {reply.get('message') or 'The call failed on the PC.'}", []
+            return f"Error: {reply.get('message') or 'The call failed on the PC.'}", [], 'refused'
         text = str(reply.get('text') or '')
         if len(text) > MAX_RESULT_CHARS:
             text = text[:MAX_RESULT_CHARS] + '\n\n[... cut: the answer from the PC was too long ...]'
         images = [i for i in (reply.get('images') or [])[:4]
                   if isinstance(i, str) and i.startswith('data:image/') and len(i) < 8_000_000]
-        return text, images
+        effect = str(reply.get('effect') or '')
+        return text, images, effect if effect in ('acted', 'read', 'none') else ''
 
 
 async def status(device_id: Any) -> dict[str, Any] | None:

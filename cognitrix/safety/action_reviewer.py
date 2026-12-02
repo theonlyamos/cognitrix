@@ -171,6 +171,11 @@ def _needs_person(risk: RiskAssessment) -> bool:
     # Giving an agent a tool or app it doesn't have is the person's call.
     if 'access_request' in categories:
         return True
+    # A step in the person's own browser that came back for their OK (paying,
+    # deleting, a password or card field): the yes is theirs to give. The chat's
+    # own "auto-approve everything" setting is a separate, explicit choice.
+    if 'browser_commit' in categories:
+        return True
     # The full shell only runs after a person approved that exact call, so
     # a reviewer "allow" could never let it run.
     if 'shell' in categories and str(risk.details or '').startswith('Runs in the full shell'):

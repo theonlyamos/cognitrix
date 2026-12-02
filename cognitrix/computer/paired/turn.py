@@ -293,15 +293,14 @@ def offline_wait_s() -> float:
 MID_STEP_WAIT_S = 300.0
 
 
-async def wait_before_step(device_id: Any, *, task_id: Any, user_id: Any) -> str | None:
-    """Before a task step on a PC: wait for the PC if it's offline, outside the
-    step's time limit. None when it's online; otherwise why the step can't run."""
+async def wait_before_step(device_id: Any, *, task_id: Any, user_id: Any, run_id: Any = None) -> str | None:
+    """Before a task step on a PC or in a linked browser: wait for it if it's
+    offline, outside the step's time limit. None when the step can start;
+    otherwise why it can't."""
     from cognitrix.computer.paired.hub import status
 
-    live = await status(device_id)
-    if live and live.get('online'):
-        return None
     label = _names.get(str(device_id)) or 'The PC'
+    device = None
     try:
         from cognitrix.computer.paired.store import device_of
         device = await device_of(str(user_id), str(device_id)) if user_id else None
@@ -309,15 +308,39 @@ async def wait_before_step(device_id: Any, *, task_id: Any, user_id: Any) -> str
             label = device.name or label
     except Exception:
         logger.debug('Could not look up the PC', exc_info=True)
-    ctx = SimpleNamespace(task_id=task_id, user_id=user_id)
+    browser = False
     try:
         from cognitrix.computer.paired import is_browser
-        ctx.browser = device is not None and is_browser(device)
+        browser = device is not None and is_browser(device)
     except Exception:
-        ctx.browser = False
-    if await _wait_for(device_id, ctx, label):
-        return None
-    return _unavailable('offline', label)
+        browser = False
+    off = (f'Error: Linked browsers are switched off on this server, so the task cannot work in {label}. '
+           'Turn them back on in Settings, or pick another computer for the task.')
+    if browser:
+        # Asked before the wait: a browser that is offline on a server with linked
+        # browsers switched off is not worth half an hour of waiting to say so.
+        from cognitrix.browser import companion_on
+        if not companion_on():
+            return off
+    live = await status(device_id)
+    if not (live and live.get('online')):
+        ctx = SimpleNamespace(task_id=task_id, run_id=run_id, user_id=user_id, browser=browser)
+        if not await _wait_for(device_id, ctx, label):
+            return _unavailable('offline', label)
+        live = await status(device_id)
+    if browser:
+        # Online is not enough for a browser: the step would start, find no
+        # browser to work in, and carry on somewhere it was not meant to.
+        from cognitrix.browser import act, companion_on
+        from cognitrix.computer.paired import ACT
+
+        if not companion_on():  # switched off while the browser was waited for
+            return off
+        if live and live.get('paused'):
+            return act._refused('paused', '', label, 'the task')
+        if live and ACT not in (live.get('powers') or ()):
+            return act._refused(f'no_{ACT}', '', label, 'the task')
+    return None
 
 
 async def _wait_for(device_id: Any, ctx: Any, label: str, *, longest: float | None = None) -> bool:
@@ -325,7 +348,12 @@ async def _wait_for(device_id: Any, ctx: Any, label: str, *, longest: float | No
     come back. True when it did; otherwise tell the person and return False."""
     from cognitrix.computer.paired.hub import status
 
-    key = (str(ctx.task_id), str(device_id))
+    # Given up on once, a run does not wait again. Only that run: the next run
+    # of the task (a schedule) waits for itself and tells the person again.
+    key = (str(getattr(ctx, 'run_id', None) or ctx.task_id), str(device_id))
+    now = time.time()
+    for old in [k for k, at in _gave_up.items() if now - at > 86400]:
+        _gave_up.pop(old, None)
     if key in _gave_up:
         return False
     wait = offline_wait_s() if longest is None else min(offline_wait_s(), longest)

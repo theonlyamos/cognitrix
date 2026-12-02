@@ -389,3 +389,11 @@ async def test_review_does_not_join_the_chats_cli_session(monkeypatch):
         assert harness.turn.get() is chat
     finally:
         harness.turn.reset(token)
+
+
+def test_a_browser_confirmation_is_never_the_reviewers_to_answer(monkeypatch):
+    """Paying, deleting, a password or card field in the person's own browser: only they say yes."""
+    monkeypatch.setenv('COGNITRIX_REVIEWER', 'always')
+    assert ar.should_review(_risk(RiskLevel.HIGH, ['system']), 'task')
+    assert not ar.should_review(_risk(RiskLevel.HIGH, ['browser_commit']), 'task')
+    assert not ar.should_review(_risk(RiskLevel.HIGH, ['browser_commit']), 'web')

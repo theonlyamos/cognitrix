@@ -730,6 +730,12 @@ async def save_task(request: Request, task: Task, background_tasks: BackgroundTa
             from cognitrix.browser import companion_on
             if not companion_on() or ACT not in powers_of(device):
                 raise HTTPException(status_code=422, detail="That browser can't let agents work in its tabs.")
+            if ctx.api_key is not None and str(getattr(stored, 'computer', '') or '') != str(task.computer):
+                # A run started with an API key never gets the person's browser
+                # (their signed-in tabs are outside what a key may reach), so
+                # saying yes here would save a task that cannot work.
+                raise HTTPException(status_code=422, detail="A task made with an API key can't use a browser. "
+                                                            'Pick the browser for the task while signed in.')
     if task.project_id:
         from cognitrix.projects.store import project_of
         project = await project_of(task.owner_id, task.project_id)
@@ -828,6 +834,16 @@ async def save_task(request: Request, task: Task, background_tasks: BackgroundTa
         task.schedule_authority_kind = None
         task.schedule_authority_id = None
 
+    # Before anything is saved: a key can neither start a browser task now (autostart) nor
+    # leave it armed to start later under the key's name (an enabled schedule is stamped
+    # with whoever saved it last). The computer is the one the task ends up with, carried
+    # over from the stored task or its project where the request did not name one.
+    if ctx.api_key is not None and (task.autostart or task.schedule_enabled) and await _works_in_browser(task):
+        raise HTTPException(status_code=422, detail=(
+            BROWSER_NEEDS_PERSON if task.autostart else
+            "This task works in a browser on a schedule, which an API key can't arm or change. "
+            'Edit it while signed in.'))
+
     if stored is None:
         await task.save()
     elif await _update_existing_task_if_live(task) != 1:
@@ -908,6 +924,26 @@ async def _enqueue_task_start(
     if await _visible_task(task.id) is None:
         raise HTTPException(status_code=404, detail="Task not found")
 
+    if authority_kind is None:
+        from cognitrix.tools.utils import current_execution_context
+
+        current = current_execution_context()
+        if current.api_key_id:
+            authority_kind, authority_id = "api_key", current.api_key_id
+            requested_by = requested_by or current.user_id
+            actor_key = stable_actor_key('api_key', current.api_key_id)
+        elif current.user_id:
+            authority_kind, authority_id = "jwt", current.user_id
+            requested_by = requested_by or current.user_id
+            actor_key = stable_actor_key('jwt', current.user_id)
+        else:
+            authority_kind = "scheduler" if actor_key == "scheduler" else "system"
+    # Every start comes through here (the routes, a schedule, a wake-up, a webhook), so
+    # this is where a run under an API key's authority is kept from a browser task, with
+    # the authority and the computer as they are now, whoever asked and however.
+    if authority_kind == 'api_key' and await _works_in_browser(task):
+        raise HTTPException(status_code=422, detail=BROWSER_NEEDS_PERSON)
+
     # Enqueue on the Celery broker. If the broker is unreachable, surface a
     # clear 503 instead of a 500, and do NOT mark the task in-progress. Probe
     # first so a down broker returns promptly rather than blocking on retries.
@@ -923,20 +959,6 @@ async def _enqueue_task_start(
         raise HTTPException(status_code=503, detail=broker_down_detail)
 
     repo = RunRepository()
-    if authority_kind is None:
-        from cognitrix.tools.utils import current_execution_context
-
-        current = current_execution_context()
-        if current.api_key_id:
-            authority_kind, authority_id = "api_key", current.api_key_id
-            requested_by = requested_by or current.user_id
-            actor_key = stable_actor_key('api_key', current.api_key_id)
-        elif current.user_id:
-            authority_kind, authority_id = "jwt", current.user_id
-            requested_by = requested_by or current.user_id
-            actor_key = stable_actor_key('jwt', current.user_id)
-        else:
-            authority_kind = "scheduler" if actor_key == "scheduler" else "system"
     resume_from_run_id = None
     if resume:
         prior = await TaskRun.find({'task_id': task.id})
@@ -964,6 +986,9 @@ async def _enqueue_task_start(
             # Started from a --dangerously-skip-permissions run (or a task
             # run it queued): the worker answers this run's approvals too.
             auto_approve=await _unattended_start(),
+            # The computer is fixed here, with the authority it was checked against above:
+            # a later edit of the task moves the next run, not this one.
+            computer=str(getattr(task, 'computer', None) or ''),
             budget=(
                 budget.model_dump(mode='json', exclude_none=True)
                 if isinstance(budget, TaskBudget)
@@ -1068,6 +1093,29 @@ class TaskRunRequest(BaseModel):
     budget: TaskBudget | None = None
 
 
+BROWSER_NEEDS_PERSON = ("This task works in a browser, which a run started with an API key can't use. "
+                        'Start it while signed in.')
+
+
+async def _works_in_browser(task: Task) -> bool:
+    """Is the computer this task works on one of its owner's linked browsers?"""
+    if not getattr(task, 'computer', None):
+        return False
+    from cognitrix.computer.paired import is_browser
+    from cognitrix.computer.paired.store import device_of
+
+    device = await device_of(task.owner_id, task.computer)
+    return device is not None and is_browser(device)
+
+
+async def _refuse_browser_run_for_key(ctx: AuthContext, task: Task) -> None:
+    """A run started with an API key never gets the person's browser (their
+    signed-in tabs are outside what a key may reach). Say so instead of
+    running the task somewhere it was not meant to work."""
+    if ctx.api_key is not None and await _works_in_browser(task):
+        raise HTTPException(status_code=422, detail=BROWSER_NEEDS_PERSON)
+
+
 @tasks_run_api.post('/{task_id}/run', status_code=202)
 async def start_task_run(task_id: str, body: TaskRunRequest | None = None,
                          ctx: AuthContext = Depends(get_auth_context)):
@@ -1076,6 +1124,7 @@ async def start_task_run(task_id: str, body: TaskRunRequest | None = None,
     body = body or TaskRunRequest()
     task = _require_task_view(await Task.get(task_id), ctx)
     _check_task_allowlists(ctx, task)
+    await _refuse_browser_run_for_key(ctx, task)
     await _set_callback(task, body.callback_url, ctx)
     requested_by, actor_key = _run_identity(ctx)
     authority_kind, authority_id = _run_authority(ctx)
@@ -1167,6 +1216,10 @@ async def toggle_schedule(task_id: str, body: ScheduleToggle,
             if not ctx.has_scope('run'):
                 raise HTTPException(status_code=403, detail="API key missing required scope: run (schedule)")
             _check_task_allowlists(ctx, task)
+            # The schedule would run under the key, which never gets the person's browser.
+            if await _works_in_browser(task):
+                raise HTTPException(status_code=422, detail="This task works in a browser, whose schedule an API "
+                                                            "key can't switch on. Switch it on while signed in.")
         if task.schedule_at and datetime.fromisoformat(task.schedule_at) <= \
                 datetime.now(timezone.utc).replace(tzinfo=None):
             raise HTTPException(status_code=422, detail="schedule_at is in the past; set a new time")

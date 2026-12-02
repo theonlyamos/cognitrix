@@ -177,12 +177,13 @@ def _with_app_screens(prompt, session_id: Any) -> Any:
     return [{'role': 'system', 'content': block}, *prompt]
 
 
-def _browser_block(turn_browser, session) -> str:
-    """What the agent is told when the chat works in the person's linked browser."""
-    if not turn_browser:
+def _browser_block(turn_browser, browser_turn) -> str:
+    """What the agent is told when the chat works in the person's linked browser.
+    ``browser_turn`` is the key of the turn this session itself began there."""
+    if not turn_browser or not browser_turn:
         return ''
     from cognitrix.browser import act
-    return act.browser_prompt(turn_browser, act.turn_sites(act.work_id(session)))
+    return act.browser_prompt(turn_browser, act.turn_sites(browser_turn))
 
 
 def _with_folder_block(prompt, folders, sandbox: tuple | None = None) -> Any:
@@ -1024,6 +1025,7 @@ class Session(Model):
         # where it is, so the sandbox carries on as usual. A task run whose task was
         # given the browser works there too, on the sites the browser always allows.
         turn_browser = None
+        browser_turn = ''
         if self.computer and turn_device is None and interface in ('web', 'ws', 'task') \
                 and not getattr(tool_context, 'restricted', False) and not getattr(tool_context, 'sandbox', False):
             try:
@@ -1037,8 +1039,9 @@ class Session(Model):
                              if t is not None and t.name.lower() not in have]
                     if extra:
                         agent = agent.model_copy(update={'tools': [*agent.tools, *extra]})
-                    _browser_act.begin_turn(_browser_act.work_id(self), turn_browser['id'], getattr(agent, 'name', ''),
-                                            _browser_act.chat_sites(getattr(self, 'granted_access', None)))
+                    browser_turn = _browser_act.begin_turn(
+                        _browser_act.work_id(self), turn_browser['id'], getattr(agent, 'name', ''),
+                        _browser_act.chat_sites(getattr(self, 'granted_access', None)))
             except Exception:
                 logger.debug('Could not load the linked browser', exc_info=True)
                 turn_browser = None
@@ -1251,7 +1254,7 @@ class Session(Model):
         except Exception:
             logger.debug('Project note unavailable', exc_info=True)
         prompt = await agent.get_context_manager().build_prompt(agent, self)
-        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id), artifact_block), turn_note), _browser_block(turn_browser, self))
+        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
 
         # Tools set to "never" for this agent aren't offered to the model
         # (the agent loop refuses them too, see safety/permissions.py).
@@ -1370,7 +1373,7 @@ class Session(Model):
                             tools=tuple(formatted_tools),
                             call_tool=self._cli_tool_caller(
                                 agent, interface, output, tool_context, turn_folders, inherited_folders,
-                                record_history, turn_sandbox),
+                                record_history, turn_sandbox, browser_turn),
                             approve=lambda name, params: agent.manager.approve_cli_action(
                                 _harness.HARNESSES[_turn_provider].label, name, params,
                                 interface=interface, folders=tuple(inherited_folders or turn_folders or ()),
@@ -1646,7 +1649,7 @@ class Session(Model):
 
                                 prompt = await agent.get_context_manager().build_prompt(agent, self)
                                 # Keep the folder list (including any just granted) on every request.
-                                prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id), artifact_block), turn_note), _browser_block(turn_browser, self))
+                                prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
                                 continue  # Continue the loop to re-prompt the LLM with the tool result
                             else:
                                 if interface == 'cli':
@@ -1694,7 +1697,7 @@ class Session(Model):
                                        'or give your final answer.]',
                         })
                         prompt = await agent.get_context_manager().build_prompt(agent, self)
-                        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id), artifact_block), turn_note), _browser_block(turn_browser, self))
+                        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
                         continue
 
                     # Persist the final assistant text only when this response did
@@ -1743,7 +1746,7 @@ class Session(Model):
                         # answer: keep the turn going so it gets read now
                         # instead of waiting for another turn.
                         prompt = await agent.get_context_manager().build_prompt(agent, self)
-                        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id), artifact_block), turn_note), _browser_block(turn_browser, self))
+                        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
                         continue
 
                     if not called_tools:
@@ -1866,7 +1869,7 @@ class Session(Model):
             if turn_browser:
                 try:
                     from cognitrix.browser import act as _browser_act
-                    await _browser_act.end_turn(_browser_act.work_id(self))
+                    await _browser_act.end_turn(browser_turn)
                 except Exception:
                     logger.debug('Could not close the browser turn', exc_info=True)
 
@@ -1965,13 +1968,22 @@ class Session(Model):
 
     def _cli_tool_caller(self, agent: 'Agent', interface: str, output: Callable, tool_context,
                          turn_folders: list, inherited_folders: tuple, record_history: bool | None = False,
-                         turn_sandbox: bool = False):
+                         turn_sandbox: bool = False, browser_turn: str = ''):
         """Runs one of the agent's tools for a coding agent CLI (providers/harness.py).
 
         The CLI calls it over MCP while its turn runs. The call goes through
         the same permission and approval checks, and shows the same tool cards,
         as a tool call from any other model. Returns (text, worked?, images).
         """
+        # The browser turn this session itself began (given by the caller, never
+        # looked up from what happens to be running around it: a helper called
+        # during its parent's turn has no browser of its own). The CLI's calls can
+        # arrive outside the turn's own context, so they are put back into it.
+        from cognitrix.browser import act as _browser_act
+        _browser_turn = str(browser_turn or '')
+        # Likewise the task step's record of what its window tools did.
+        from cognitrix.tasks import evidence as _step_evidence
+        _evidence = _step_evidence.current()
         import uuid as _uuid
 
         async def call(name: str, arguments: dict[str, Any]) -> tuple[str, bool, list[str]]:
@@ -1997,8 +2009,7 @@ class Session(Model):
                 import dataclasses as _dc
                 bound = _dc.replace(bound, sandbox=True)
             # A chat that works in the person's browser: the CLI's window tools go there too.
-            from cognitrix.browser.act import turn_browser_id, work_id
-            _browser_id = turn_browser_id(work_id(self))
+            _browser_id = _browser_act.turn_browser_id(_browser_turn)
             if _browser_id and not getattr(bound, 'browser', None):
                 import dataclasses as _dc
                 bound = _dc.replace(bound, browser=_browser_id)
@@ -2007,6 +2018,8 @@ class Session(Model):
             )
             artifact_token = set_session(str(self.id), str(agent.id), bound.user_id)
             execution_token = set_execution_context(bound)
+            browser_token = _browser_act.enter_turn(_browser_turn) if _browser_id else None
+            evidence_token = _step_evidence.enter(_evidence)
             images_token, images = _misc.start_image_collection()
             item: dict[str, Any] = {}
             tool_call = {'name': name, 'tool_call_id': tcid, 'arguments': arguments}
@@ -2026,6 +2039,9 @@ class Session(Model):
             finally:
                 reset_grant_sink(grant_token)
                 reset_execution_context(execution_token)
+                if browser_token is not None:
+                    _browser_act.leave_turn(browser_token)
+                _step_evidence.leave(evidence_token)
                 reset_session(artifact_token)
                 _misc.end_image_collection(images_token)
                 if shows_cards:

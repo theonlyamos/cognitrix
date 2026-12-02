@@ -184,6 +184,10 @@ class TaskRun(Model):
     """Wake reason or trigger name, shown to the run's agents."""
 
     trigger_event_id: str | None = None
+    computer: str | None = None
+    """The PC or linked browser this run's steps work on, written when the run
+    starts. The task may be edited while the run goes on; a Stop pressed in
+    the browser is checked against this, in any process and after a restart."""
     """TriggerEvent whose payload this run handles (webhook runs)."""
 
     auto_approve: bool | None = None

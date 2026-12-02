@@ -8,6 +8,7 @@ from cognitrix.artifacts import bound_task_run_artifact
 from cognitrix.sessions.base import Session
 from cognitrix.tasks.accounting import capture_task_usage
 from cognitrix.tasks.approvals import task_turn_ctx
+from cognitrix.tasks import evidence as step_evidence
 from cognitrix.tasks.events import TaskRunEventEmitter
 from cognitrix.tasks.results import (
     ArtifactRef,
@@ -108,6 +109,14 @@ class TaskStepExecutor:
         # a step that was blocked from one that did its work.
         self.denied_tools: list[str] = []
         self.succeeded_tools: list[str] = []
+        # What the window tools did and answered in the latest attempt, noted where
+        # the calls are run (cognitrix/tasks/evidence.py), so the reviewer can check
+        # the answer against it and a retry knows what is already done.
+        self.evidence: step_evidence.StepEvidence | None = None
+
+    @property
+    def screen_calls(self) -> list[dict[str, Any]]:
+        return self.evidence.calls if self.evidence is not None else []
 
     def create_attempt(self) -> tuple[Any, Session]:
         agent = instantiate_runtime(self.snapshot, tool_resolver=self.tool_resolver)
@@ -135,6 +144,8 @@ class TaskStepExecutor:
         await self._checkpoint()
         self.denied_tools = []
         self.succeeded_tools = []
+        evidence = step_evidence.StepEvidence()
+        self.evidence = evidence
         agent, session = self.create_attempt()
         chunks: list[str] = []
         artifacts: list[ArtifactRef] = []
@@ -247,6 +258,7 @@ class TaskStepExecutor:
             "user_id": getattr(tool_context, "user_id", None),
             "emit": emit_approval_event,
         })
+        evidence_token = step_evidence.enter(evidence)
         async with capture_task_usage() as usage:
             try:
                 await session(
@@ -262,6 +274,7 @@ class TaskStepExecutor:
                     tool_context=tool_context,
                 )
             finally:
+                step_evidence.leave(evidence_token)
                 task_turn_ctx.reset(approval_token)
                 if self.emitter is not None:
                     await self.emitter.flush_text(

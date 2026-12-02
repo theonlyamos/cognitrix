@@ -4,7 +4,7 @@
 // the browser is linked (agents can work in tabs whenever it is open), so
 // an agent's calls can reach the tab driver.
 
-import { handleCall, handleMessage, isShared, releaseAll, setStopHandler, shareTab, forgetTabs } from './driver.js';
+import { handleCall, handleMessage, isShared, releaseAll, setStopHandler, settingsChanged, shareTab, forgetTabs } from './driver.js';
 import { keepConnected, reportOnce } from './lib/socket.js';
 import { linked, load, setIntent } from './lib/store.js';
 
@@ -75,7 +75,12 @@ async function sync() {
     connection = keepConnected({
       version, onCall: handleCall,
       onMessage: (message) => {
-        if (message.type === 'stop_ack' || message.type === 'turn_end') heardStop(message);
+        // A chat's Stop is over when the server says it heard it, or when that turn ends.
+        // A task run's Stop is for the whole run: a step ending does not answer it. It is
+        // kept, and sent again, until the server says the run is cancelled or over.
+        const run = String(message.session_id || '').startsWith('run:');
+        if (message.type === 'stop_ack' || (message.type === 'turn_end' && !run)) heardStop(message);
+        else if (message.type === 'turn_end') flushStops();
         return handleMessage(message);
       },
       onState: (on) => { if (on) flushStops(); },
@@ -119,7 +124,9 @@ async function flushStops() {
 function heardStop(message) {
   const session = String(message.session_id || '');
   const turn = String(message.turn || '');
-  changeStops((list) => list.filter((stop) => !(stop.session === session && (!turn || !stop.turn || stop.turn === turn))));
+  // A run's Stop names whichever step was in the tab; the answer is for the run.
+  const whole = session.startsWith('run:');
+  changeStops((list) => list.filter((stop) => !(stop.session === session && (whole || !turn || !stop.turn || stop.turn === turn))));
 }
 
 setStopHandler((session, turn) => {
@@ -159,9 +166,10 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     await sync();
     return;
   }
-  if (!('page' in changes || 'paused' in changes || 'askSites' in changes || 'sites' in changes)) return;
+  if (!('page' in changes || 'paused' in changes || 'askSites' in changes || 'sites' in changes || 'scriptSites' in changes)) return;
   const config = await load();
   if (config.paused || !canAct(config)) await releaseAll();
+  else await settingsChanged(); // a script on a site that just lost its permission ends now
   await sync();
   // Tell the server what changed, through the open connection or a short one.
   if (connection) await connection.state();

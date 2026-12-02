@@ -5268,6 +5268,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.taskPage.loadingTask": "chargement de la tâche…",
   "ui.taskPage.minutes": "minutes",
   "ui.taskPage.moreOptions": "Plus d'options",
+  "ui.taskPage.savedComputerUnavailable": "L’ordinateur enregistré pour cette tâche (indisponible pour le moment)",
   "ui.taskPage.browserOption": "{name} (onglets de votre navigateur)",
   "ui.taskPage.nameOffline": "{name} (hors ligne)",
   "ui.taskPage.newTask": "Nouvelle tâche",

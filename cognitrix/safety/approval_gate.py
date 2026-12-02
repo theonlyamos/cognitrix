@@ -307,15 +307,30 @@ class ApprovalGate:
             from cognitrix.tasks.approvals import prior_decision, request_task_approval, task_turn_ctx
 
             ctx = task_turn_ctx.get(None)
+            # A step in the person's browser that came back for their OK: the
+            # answer is for that one time it came back. The same control number
+            # or coordinates can be another action on a later step, so an
+            # earlier yes in this run never covers it.
+            occurrence = ''
+            if 'browser_commit' in (risk.categories or []):
+                import uuid as _uuid
+
+                from cognitrix.browser import act as _browser_act
+
+                # No waiting step on record: nothing earlier may answer for it.
+                occurrence = (_browser_act.waiting_id(tool_call.tool_name, tool_call.params)
+                              or f'none-{_uuid.uuid4().hex}')
             # A person's earlier answer for this call in this run wins; the
             # reviewer never overrides a recorded denial.
             if ctx and ctx.get('run_id'):
-                earlier = await prior_decision(ctx, tool_call.tool_name, tool_call.params)
+                earlier = await prior_decision(ctx, tool_call.tool_name, tool_call.params, occurrence)
                 if earlier is not None:
                     grant = 'chat' if earlier and 'access_request' in (risk.categories or []) else None
                     return ApprovalResult(approved=earlier, grant=grant)
 
-            reviewed = None if own_app or person_only else await self._review(tool_call, risk, interface)
+            # A browser confirmation is never the reviewer's to answer (occurrence is set).
+            reviewed = None if own_app or person_only or occurrence else await self._review(
+                tool_call, risk, interface)
             if reviewed is not None:
                 return reviewed
 
@@ -324,7 +339,7 @@ class ApprovalGate:
             if not ctx or not ctx.get('user_id') or not ctx.get('run_id'):
                 return ApprovalResult(approved=False, error="approval_required")
             approved, error = await request_task_approval(
-                ctx, tool_call.tool_name, tool_call.params, risk
+                ctx, tool_call.tool_name, tool_call.params, risk, occurrence
             )
             # A person's yes on a Request Access allows it for this run.
             grant = 'chat' if approved and 'access_request' in (risk.categories or []) else None
