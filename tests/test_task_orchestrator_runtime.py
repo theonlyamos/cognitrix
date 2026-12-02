@@ -1088,3 +1088,49 @@ async def test_brief_run_that_did_not_publish_the_brief_fails(
     stored = await TaskRun.get(queued.id)
     assert stored is not None and stored.status != TaskRunStatus.COMPLETED
     assert (await _steps(queued.id))[0].status == TaskRunStepStatus.FAILED
+
+
+@pytest.mark.asyncio
+async def test_a_retry_of_a_step_that_acted_on_a_screen_is_told_and_judged_by_the_end_state(
+    orchestration_db,
+    monkeypatch,
+):
+    """The first attempt pressed the button. The retry cannot show the page change again:
+    it is told what was already done, and the reviewer gets the system's record of it."""
+    agent = _agent()
+    task = _task(agent)
+    queued = await _queued(task.id)
+    _common_stubs(monkeypatch)
+    prompts = []
+    seen = []
+
+    class Executor:
+        def __init__(self, _snapshot, **_kwargs):
+            self.acted_tools = []
+
+        async def execute(self, prompt, *, tool_context=None, attempt=1):
+            prompts.append(prompt)
+            first = len(prompts) == 1
+            # Attempt one types and clicks; the retry only looks.
+            self.acted_tools = ["Set_Text", "Click_Element"] if first else []
+            return StepResult(text="pressed" if first else "already in stock")
+
+    async def evaluate(*_args, **kwargs):
+        seen.append((list(kwargs.get("actions") or []), list(kwargs.get("earlier_actions") or [])))
+        if len(seen) == 1:
+            return StepEvaluation(passed=False, gate="failed", finalscore=4, suggestions=["show the change"])
+        return StepEvaluation(passed=True, gate="passed", finalscore=9)
+
+    monkeypatch.setattr(orchestrator, "TaskStepExecutor", Executor)
+    monkeypatch.setattr(orchestrator, "evaluate_step", evaluate)
+
+    await orchestrator.run(task, run_record=queued)
+
+    assert seen[0] == (["Set Text", "Click Element"], [])
+    assert seen[1] == ([], ["Set Text", "Click Element"])
+    assert "already acted" not in prompts[0]
+    assert "already acted in the browser or on the computer" in prompts[1]
+    assert "Set Text, Click Element" in prompts[1]
+    assert "Do not repeat an action whose result is already there" in prompts[1]
+    row = (await _steps(queued.id))[0]
+    assert row.status == TaskRunStepStatus.DONE and row.attempts == 2

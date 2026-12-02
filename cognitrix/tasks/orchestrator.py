@@ -46,7 +46,7 @@ from cognitrix.tasks.dag import (
     run_dag,
 )
 from cognitrix.tasks.done_when import check_and_fix, fix_prompt, with_done_when
-from cognitrix.tasks.evaluation import evaluate_step
+from cognitrix.tasks.evaluation import evaluate_step, screen_actions
 from cognitrix.tasks.events import TaskRunEventEmitter
 from cognitrix.tasks.executor import TaskStepExecutor
 from cognitrix.tasks.metrics import TaskRunPhase, TaskRunPhaseRecorder
@@ -1216,6 +1216,9 @@ async def _execute_compiled_steps(
         base_prompt = _durable_step_prompt(task, row, completed, by_index)
         prompt = base_prompt
         last_result = StepResult()
+        # What earlier attempts at this step already did on a screen or in a tab. It is
+        # still in effect, so the retry and the reviewer are both told.
+        acted_before: list[str] = []
         for attempt_number in range(1, 3):
             await check_cancelled()
             await _budget_checkpoint(ledger, usage_writer)
@@ -1340,6 +1343,9 @@ async def _execute_compiled_steps(
                         on_retry=record_evaluation_retry,
                         expected_output=row.expected_output if durable_images else '',
                         artifacts=last_result.artifacts if durable_images else (),
+                        actions=screen_actions(getattr(executor, 'acted_tools', None) or []),
+                        earlier_actions=acted_before,
+                        tool_calls=getattr(executor, 'screen_calls', None) or (),
                     )
                     if durable_images and evaluation.passed:
                         evaluation = evaluation.model_copy(
@@ -1390,6 +1396,7 @@ async def _execute_compiled_steps(
             )
             by_index[row.step_index] = row
             last_result = reviewed_result
+            acted_before = acted_before + screen_actions(getattr(executor, 'acted_tools', None) or [])
             retry_data = json.dumps(
                 {
                     'reviewer_suggestions': evaluation.suggestions[:6],
@@ -1409,6 +1416,15 @@ async def _execute_compiled_steps(
                     6_000,
                 )
             )
+            if acted_before:
+                done = ', '.join(dict.fromkeys(acted_before))
+                prompt += (
+                    "\n\nThe previous attempt already acted in the browser or on the computer "
+                    f"(recorded by the system: {done}). That is still in effect and cannot be "
+                    "undone. Look at the current state first. Do not repeat an action whose result "
+                    "is already there. Finish only what is missing, then report the end state as "
+                    "it is now, and say which parts the earlier attempt had already done."
+                )
         raise AssertionError('step retry loop exited unexpectedly')
 
     async def persist(

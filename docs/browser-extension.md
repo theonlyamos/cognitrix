@@ -202,6 +202,11 @@ computer.
   run's next step in a tab.
 - A task run started with an API key cannot use a browser, and a key cannot
   put a task on one.
+- Each step's answer is reviewed before the run moves on. For a step that
+  worked in a tab, the reviewer sees the system's own record of what the step
+  did and what the page showed, and judges the state the page ended in. A
+  step that is tried again is told what its first try already did, so it does
+  not press the same thing twice.
 
 ## Teach a task
 

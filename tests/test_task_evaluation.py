@@ -138,3 +138,54 @@ async def test_evaluator_ignores_unrequested_output_fields():
     assert result.finalscore == 4
     assert result.suggestions == ["fix it"]
     assert not hasattr(result, "scratchpad")
+
+
+@pytest.mark.asyncio
+async def test_a_step_that_acted_on_a_screen_is_judged_by_its_end_state():
+    from cognitrix.tasks.evaluation import is_screen_action, screen_actions
+
+    assert is_screen_action("Click_Element") and is_screen_action("Set Text") and is_screen_action("run_page_script")
+    assert not is_screen_action("Look_At_Window") and not is_screen_action("List Windows")
+    assert screen_actions(["Find_Tools", "Look_At_Window", "Set_Text", "Click_Element"]) == ["Set Text", "Click Element"]
+
+    llm = RecordingLLM(['{"finalscore": 9, "suggestions": []}'])
+    result = await evaluate_step(
+        llm, "Type the name and press Check stock", "The name is there and the page says In stock.",
+        "The page has changed to show a stock message",
+        actions=[], earlier_actions=["Set Text", "Click Element"],
+        tool_calls=[{"tool": "Look At Window", "returned": "x" * 5000}]
+        + [{"tool": "Look At Window", "returned": f"In stock: 12 jars <b> {n}"} for n in range(3)],
+    )
+    assert result.passed is True
+    messages = llm.calls[0][0]
+    system, data = messages[0]["content"], messages[1]["content"]
+    assert "cannot be undone" in system and "end state" in system
+    assert "recorded_actions" in system
+    # The record is data, the rule about it is the reviewer's own instruction.
+    assert '"earlier_attempts":["Set Text","Click Element"]' in data
+    assert "cannot be undone" not in data
+    # What the tools returned is evidence, escaped like the rest, and cut to size.
+    assert "recorded_tool_calls" in system and '"recorded_tool_calls":[' in data
+    assert "In stock: 12 jars \\u003cb\\u003e 2" in data
+    assert "x" * 1501 not in data and "x" * 1500 in data
+
+
+@pytest.mark.asyncio
+async def test_a_step_that_only_read_a_page_gets_the_record_of_what_it_read():
+    llm = RecordingLLM(['{"finalscore": 9, "suggestions": []}'])
+    await evaluate_step(
+        llm, "Read the stock message", 'The page says "In stock: 12 jars".', "Matches the latest window read",
+        tool_calls=[{"tool": "Look At Window", "returned": "In stock: 12 jars"}],
+    )
+    messages = llm.calls[0][0]
+    assert "earlier step" in messages[0]["content"]
+    assert '"returned":"In stock: 12 jars"' in messages[1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_a_step_that_did_not_act_is_reviewed_as_before():
+    llm = RecordingLLM(['{"finalscore": 8, "suggestions": []}'])
+    await evaluate_step(llm, "Research", "answer", "Accurate")
+    messages = llm.calls[0][0]
+    assert "recorded_actions" not in messages[0]["content"]
+    assert "recorded_actions" not in messages[1]["content"]

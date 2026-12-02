@@ -8,6 +8,7 @@ from cognitrix.artifacts import bound_task_run_artifact
 from cognitrix.sessions.base import Session
 from cognitrix.tasks.accounting import capture_task_usage
 from cognitrix.tasks.approvals import task_turn_ctx
+from cognitrix.tasks.evaluation import SCREEN_RESULT_CHARS, is_screen_action, is_screen_tool
 from cognitrix.tasks.events import TaskRunEventEmitter
 from cognitrix.tasks.results import (
     ArtifactRef,
@@ -108,6 +109,12 @@ class TaskStepExecutor:
         # a step that was blocked from one that did its work.
         self.denied_tools: list[str] = []
         self.succeeded_tools: list[str] = []
+        # The ones among them that changed something on a screen or in a tab
+        # (cognitrix/tasks/evaluation.py: screen_actions).
+        self.acted_tools: list[str] = []
+        # What the window tools returned in the latest attempt (reads and actions),
+        # so the reviewer can check the answer against what was on the page.
+        self.screen_calls: list[dict[str, str]] = []
 
     def create_attempt(self) -> tuple[Any, Session]:
         agent = instantiate_runtime(self.snapshot, tool_resolver=self.tool_resolver)
@@ -135,6 +142,8 @@ class TaskStepExecutor:
         await self._checkpoint()
         self.denied_tools = []
         self.succeeded_tools = []
+        self.acted_tools = []
+        self.screen_calls = []
         agent, session = self.create_attempt()
         chunks: list[str] = []
         artifacts: list[ArtifactRef] = []
@@ -184,6 +193,14 @@ class TaskStepExecutor:
                         self.denied_tools.append(name)
                     elif status == "completed":
                         self.succeeded_tools.append(name)
+                        if is_screen_action(name):
+                            self.acted_tools.append(name)
+                        if is_screen_tool(name):
+                            returned = outcome.get("text") if isinstance(outcome, dict) else None
+                            self.screen_calls.append({
+                                "tool": name.replace("_", " "),
+                                "returned": str(returned or payload.get("result") or "")[:SCREEN_RESULT_CHARS],
+                            })
                 if self.emitter is not None:
                     await self.emitter.flush_text(
                         session_id=session.id,
