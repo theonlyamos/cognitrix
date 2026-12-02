@@ -75,7 +75,11 @@ class SpeechProvider:
 
     @property
     def model(self) -> str:
-        return app_setting(self.model_env, '').strip() or self.default_model
+        model = app_setting(self.model_env, '').strip() or self.default_model
+        if self.id == 'google':
+            from cognitrix.providers import google_models
+            return google_models.current(model)
+        return model
 
 
 SPEECH_PROVIDERS: dict[str, SpeechProvider] = {

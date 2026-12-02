@@ -521,6 +521,17 @@ turn_llm_override: contextvars.ContextVar['tuple[str, LLM] | None'] = contextvar
 CHAT_MODEL_PROVIDERS = ('openrouter', 'openai', 'chatgpt', 'anthropic', 'google', 'groq', 'cerebras', 'ollama')
 
 
+def _current_model(provider: str, model: str) -> str:
+    """``model``, or Google's replacement when Google has retired it
+    (providers/google_models.py). Saved agents keep working past a shutdown."""
+    from cognitrix.providers import google_models
+
+    provider = (provider or '').lower()
+    if provider in ('google', 'gemini', 'gemini-cli') or str(model or '').startswith('google/'):
+        return google_models.current(model)
+    return model
+
+
 def build_turn_llm(base: 'LLM', provider: str, model: str) -> 'LLM':
     """The LLM for a turn that runs on another provider/model than the agent's.
 
@@ -538,7 +549,8 @@ def build_turn_llm(base: 'LLM', provider: str, model: str) -> 'LLM':
     if not model or len(model) > 200:
         raise ValueError('Pick a model.')
     if provider == (base.provider or '').lower():
-        return base.model_copy(update={'id': str(uuid.uuid4()), 'model': model, 'context_window': 0})
+        return base.model_copy(update={'id': str(uuid.uuid4()), 'model': _current_model(provider, model),
+                                       'context_window': 0})
     return LLM(
         provider=provider,
         model=model,
@@ -710,6 +722,8 @@ class LLM(Model):
         super().__init__(**data)
         if provider and 'provider' not in data:
             self.provider = provider.lower()
+        if self.model:
+            self.model = _current_model(self.provider, self.model)
 
     def get_context_window(self) -> int:
         if self.context_window > 0:
@@ -1104,7 +1118,7 @@ class LLMManager:
             formatted_tools = tools if tools else None
 
             completion_params: dict[str, Any] = {
-                'model': llm.model,
+                'model': _current_model(llm.provider, llm.model),
                 'messages': formatted_messages,
                 'max_tokens': output_token_limit(llm) if llm.max_tokens else llm.max_tokens,
                 'temperature': llm.temperature,

@@ -435,6 +435,8 @@ async def _run(audio: bytes, *, mime: str, provider: str, model: str, api_key: s
         if provider in ('openai', 'groq'):
             text = await _openai_style(provider, audio, mime, model, api_key, language, words)
         elif provider == 'google':
+            from cognitrix.providers import google_models
+            model = google_models.current(model)  # a retired model saved under Voice input
             text = await _gemini(audio, info, model, api_key, language, words, speakers)
         elif provider == 'fish':
             text = await _fish(audio, mime, model, api_key, language, speakers)

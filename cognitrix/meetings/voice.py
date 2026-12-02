@@ -49,7 +49,7 @@ MIC_WAIT_S = 0.8  # for the call's page to show the new microphone state
 OPENAI_REALTIME_MODEL_ENV = 'COGNITRIX_OPENAI_REALTIME_MODEL'
 OPENAI_REALTIME_DEFAULT = 'gpt-realtime-2.1-mini'
 GEMINI_LIVE_MODEL_ENV = 'COGNITRIX_GEMINI_LIVE_MODEL'
-GEMINI_LIVE_DEFAULT = 'gemini-2.5-flash-native-audio-preview-09-2025'
+GEMINI_LIVE_DEFAULT = 'gemini-3.8-live'
 LIVE_PROVIDERS = ('openai', 'google')
 """Services with a live speech-to-speech model. Fish Audio has none: it reads
 answers aloud, streaming them as they are made."""
@@ -208,6 +208,9 @@ async def voices_for(user_id: str, settings: Any) -> tuple[Voice, Voice]:
         default = ''
     talker = Voice(live, keys.get(live, ''), str(getattr(settings, 'realtime_voice', '') or ''),
                    str(getattr(settings, 'realtime_model', '') or '').strip() or default)
+    if talker.provider == 'google':
+        from cognitrix.providers import google_models
+        talker.model = google_models.current(talker.model)  # a retired Live model saved earlier
     if talker.provider and talker.voice not in SPEECH_PROVIDERS[talker.provider].voices:
         talker.voice = SPEECH_PROVIDERS[talker.provider].voices[0]
     return reader, talker
