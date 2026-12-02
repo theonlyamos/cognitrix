@@ -61,8 +61,17 @@ def can_handle(llm: Any, response_format: Any = None) -> bool:
     return True
 
 
+_DOTTED = re.compile(r'^(claude-(?:opus|sonnet|haiku|fable|mythos)-\d+)\.(\d{1,2})(?!\d)')
+
+
+def api_model_id(model: str) -> str:
+    """Anthropic's id for a model typed the way it is said: "claude-haiku-5.5" -> "claude-haiku-5-5".
+    The API only knows the dashed form and answers 404 to the dotted one."""
+    return _DOTTED.sub(r'\1-\2', str(model or '').strip())
+
+
 def _version(model: str) -> tuple[int, int] | None:
-    m = _CLAUDE_VERSION.match((model or '').lower().rsplit('/', 1)[-1])
+    m = _CLAUDE_VERSION.match(api_model_id((model or '').lower().rsplit('/', 1)[-1]))
     return (int(m.group(1)), int(m.group(2) or 0)) if m else None
 
 
@@ -236,7 +245,7 @@ def build_params(
 
     system, converted = convert_messages(messages)
     params: dict[str, Any] = {
-        'model': llm.model,
+        'model': api_model_id(llm.model),
         'max_tokens': output_token_limit(llm),
         'messages': converted,
         # Follows the end of the conversation, so each step of a tool loop

@@ -15,7 +15,11 @@ const SHOWN = 8;
 
 function runText(run: ReviewRun): string {
   if (run.status === 'running') return tr('ui.settings.memoryReview.reviewing');
-  if (run.status === 'failed') return tr('ui.settings.memoryReview.couldnTFinish');
+  if (run.status === 'failed') {
+    // Say why, so a missing key or a model refusing the call is fixable from here.
+    const why = (run.error ?? '').trim();
+    return why ? `${tr('ui.settings.memoryReview.couldnTFinish')}: ${why}` : tr('ui.settings.memoryReview.couldnTFinish');
+  }
   if (run.status === 'skipped') return run.summary || tr('ui.settings.memoryReview.skipped');
   return run.summary || tr('ui.settings.memoryReview.done');
 }

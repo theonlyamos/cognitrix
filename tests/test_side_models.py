@@ -51,3 +51,48 @@ def test_usage_counts_what_side_work_saved(tmp_path, monkeypatch):
     data = asyncio.run(scenario())
     assert data['total']['side_calls'] == 2
     assert data['total']['side_saved'] == 18.0
+
+
+def _keys(monkeypatch, *providers):
+    """Only these providers have a saved key."""
+    from cognitrix.config import settings
+
+    monkeypatch.setattr(settings, 'get_api_key', lambda p: 'k' if p in providers else '')
+
+
+def _cli(provider='claude-code', model='claude-sonnet-5-5'):
+    return LLM(provider=provider, model=model)
+
+
+def test_background_llm_swaps_a_coding_cli_for_its_api_model(monkeypatch):
+    _keys(monkeypatch, 'anthropic', 'google')
+    usable, why = side.background_llm(_cli())
+    assert why == '' and (usable.provider, usable.model) == ('anthropic', 'claude-sonnet-5-5')
+    # A CLI alias isn't an API id: the provider's default model instead.
+    usable, _ = side.background_llm(_cli(model='opus'))
+    assert usable.provider == 'anthropic' and usable.model.startswith('claude-')
+    # Antigravity's slugs carry an effort the API doesn't know.
+    usable, _ = side.background_llm(_cli('antigravity-cli', 'gemini-4-carbon-high'))
+    assert usable.provider == 'google' and not usable.model.endswith('-high')
+    # Codex without an OpenAI key: the first provider that has one.
+    usable, _ = side.background_llm(_cli('codex', 'gpt-6.2-sol'))
+    assert usable.provider == 'anthropic'
+    # An API model is used as it is.
+    api = LLM(provider='anthropic', model='claude-opus-5-5', api_key='k')
+    assert side.background_llm(api) == (api, '')
+
+
+def test_background_llm_says_why_when_there_is_no_key(monkeypatch):
+    _keys(monkeypatch)
+    usable, why = side.background_llm(_cli())
+    assert usable is None
+    assert 'Claude Code' in why and 'Settings > Models and keys' in why
+
+
+def test_dotted_claude_ids_become_api_ids():
+    from cognitrix.providers.anthropic_native import api_model_id
+
+    assert api_model_id('claude-haiku-5.5') == 'claude-haiku-5-5'
+    assert api_model_id('claude-sonnet-5-5') == 'claude-sonnet-5-5'
+    assert api_model_id('claude-opus-4.10') == 'claude-opus-4-10'
+    assert api_model_id('gpt-5.4-mini') == 'gpt-5.4-mini'

@@ -42,6 +42,7 @@ from odbms import Model
 from pydantic import field_validator
 
 from cognitrix.memory import saved
+from cognitrix.providers.side import NoModel, model_error
 
 logger = logging.getLogger('cognitrix.log')
 
@@ -439,13 +440,17 @@ def parse_reply(text: str) -> dict[str, Any]:
 async def dream_llm(user_id: str) -> Any | None:
     """The person's main assistant's model, on the provider's small model when there is one."""
     from cognitrix.assistant.setup import main_assistant
-    from cognitrix.providers.side import side_llm
+    from cognitrix.providers.side import background_llm, side_llm
 
     agent = await main_assistant(str(user_id))
     llm = getattr(agent, 'llm', None) if agent is not None else None
     if llm is None:
         return None
-    small = side_llm(llm)
+    # A coding agent CLI can't answer from a background job: use an API model instead.
+    usable, why = background_llm(llm)
+    if usable is None:
+        raise NoModel(why)
+    small = side_llm(usable)
     return (llm.model_copy(deep=True) if small is llm else small), str(agent.id)
 
 
@@ -755,7 +760,13 @@ async def _run_dream(user_id: str, trigger: str = 'manual', *, run: DreamRun | N
             profile_changed = False
             agent_id = None
             if llm is None:
-                found = await dream_llm(user_id)
+                try:
+                    found = await dream_llm(user_id)
+                except NoModel as exc:
+                    # The free pass above still counts; only the model's part couldn't run.
+                    stored = await _store_proposals(user_id, dream_id, proposals)
+                    return await finish(FAILED, 'Dream mode could not finish.', {**counts, 'proposed': stored},
+                                        error=str(exc))
                 if found is None:
                     stored = await _store_proposals(user_id, dream_id, proposals)
                     return await finish(DONE, _summary(counts, stored, False) + ' (No assistant model to do more.)',
@@ -773,7 +784,7 @@ async def _run_dream(user_id: str, trigger: str = 'manual', *, run: DreamRun | N
                 except Exception:
                     pass
             if response is None or getattr(response, 'error', None):
-                raise RuntimeError("The model couldn't be reached")
+                raise RuntimeError(f"The model couldn't be reached: {model_error(response)}")
             plan = parse_reply(getattr(response, 'llm_response', '') or '')
             rows_by_id = {str(r.id): r for r in picked} | {ref(i): r for i, r in enumerate(picked)}
             counts.update(await apply_operations(user_id, dream_id, plan['operations'], rows_by_id,

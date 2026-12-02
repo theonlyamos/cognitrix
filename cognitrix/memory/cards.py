@@ -198,8 +198,12 @@ async def refresh(user_id: str, llm: Any = None) -> dict[str, int]:
     agent_id = None
     if llm is None:
         from cognitrix.memory.dream import dream_llm
+        from cognitrix.providers.side import NoModel
 
-        found = await dream_llm(user_id)
+        try:
+            found = await dream_llm(user_id)
+        except NoModel:
+            found = None
         if found is None:
             return {'cards': len(existing), 'skipped': 1}
         llm, agent_id = found
