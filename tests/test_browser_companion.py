@@ -1465,3 +1465,38 @@ async def test_a_task_that_gives_up_on_a_closed_browser_says_to_open_it(db, monk
     why = await turn.wait_before_step(device_id, task_id='t-closed', user_id='u1')
     assert why and 'offline' in why
     assert told and 'Open that browser' in told[0] and 'desktop app' not in told[0]
+
+
+async def test_a_helper_called_during_a_browser_turn_does_not_pick_up_that_browser(tab):
+    """The parent's turn is in the air while a helper runs. The helper has no browser of its own."""
+    from types import SimpleNamespace
+
+    from cognitrix.browser import act
+    from cognitrix.tools.utils import ToolExecutionContext, delegated_execution_context
+
+    parent = ToolExecutionContext(user_id='u1', session_id='chat-1', agent_id='a1', browser='dev-1')
+    key = act.begin_turn('chat-1', 'dev-1', 'Ada', ['a.example'])
+    try:
+        assert act.turn_key(parent) == key and act.turn_browser_id(act.turn_key(parent)) == 'dev-1'
+        # The helper's own context: the browser was dropped at the delegation boundary.
+        helper = delegated_execution_context(parent)
+        assert not getattr(helper, 'browser', None)
+        assert act.turn_browser_id(act.turn_key(helper)) == ''
+        assert act.turn_sites(act.turn_key(helper)) == []
+        # A helper chat (another session) while the parent's turn is still in the air.
+        assert act.turn_browser_id(act.turn_key(SimpleNamespace(id='helper-chat'))) == ''
+        assert act.waiting_id('Click Element', {'element': 1}, act.turn_key(helper)) == ''
+    finally:
+        await act.end_turn(key)
+
+
+async def test_a_coding_agent_helper_gets_no_browser_from_the_turn_around_it(tab):
+    """The CLI bridge is given the turn its own session began, and nothing when it began none."""
+    import inspect
+
+    from cognitrix.sessions.base import Session
+
+    params = inspect.signature(Session._cli_tool_caller).parameters
+    assert params['browser_turn'].default == ''
+    source = inspect.getsource(Session._cli_tool_caller)
+    assert 'turn_key(self)' not in source

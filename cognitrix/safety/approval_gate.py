@@ -328,7 +328,9 @@ class ApprovalGate:
                     grant = 'chat' if earlier and 'access_request' in (risk.categories or []) else None
                     return ApprovalResult(approved=earlier, grant=grant)
 
-            reviewed = None if own_app or person_only else await self._review(tool_call, risk, interface)
+            # A browser confirmation is never the reviewer's to answer (occurrence is set).
+            reviewed = None if own_app or person_only or occurrence else await self._review(
+                tool_call, risk, interface)
             if reviewed is not None:
                 return reviewed
 
