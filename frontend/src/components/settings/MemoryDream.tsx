@@ -94,6 +94,13 @@ function statusText(run: DreamRun): string {
   return 'Done';
 }
 
+/** The run's summary; a failed run says why it stopped, so a missing key or a refused call is fixable from here. */
+function runLine(run: DreamRun): string {
+  const why = (run.error ?? '').trim();
+  if (run.status === 'failed' && why) return `${tr('ui.settings.memoryDream.couldNotFinish')}: ${why}`;
+  return run.summary || statusText(run);
+}
+
 function actionLabel(p: DreamProposal): string {
   switch (p.action) {
     case 'merge': return tr('ui.settings.memoryDream.mergeIntoOne');
@@ -117,7 +124,7 @@ export function DreamSection({ enabled, memoryOn, onChanged }: { enabled: boolea
     setStatus(s);
     if (wasRunning.current && !s.running) {
       const last = (s.runs ?? [])[0];
-      if (last) setNotice(last.summary || statusText(last));
+      if (last) setNotice(runLine(last));
       onChanged();
     }
     wasRunning.current = s.running;
@@ -171,7 +178,7 @@ export function DreamSection({ enabled, memoryOn, onChanged }: { enabled: boolea
         <SettingRow
           label={tr('ui.settings.memoryDream.tidyNow')}
           detail={running ? tr('ui.settings.memoryDream.tidyingYourMemoryThisTakes')
-            : last ? tr('ui.settings.memoryDream.lastTidiedTimeagoSummary', { timeAgo: timeAgo(last.finished || last.started), summary: last.summary || statusText(last) }) : tr('ui.settings.memoryDream.notTidiedYet')}
+            : last ? tr('ui.settings.memoryDream.lastTidiedTimeagoSummary', { timeAgo: timeAgo(last.finished || last.started), summary: runLine(last) }) : tr('ui.settings.memoryDream.notTidiedYet')}
         >
           <button type="button" className={primaryButtonClass} disabled={busy || running || !memoryOn} onClick={() => void tidyNow()}>
             {running ? tr('ui.settings.memoryDream.tidying') : tr('ui.settings.memoryDream.tidyNow')}
@@ -208,7 +215,7 @@ export function DreamSection({ enabled, memoryOn, onChanged }: { enabled: boolea
               {runs.map((run) => (
                 <li key={run.id} className="flex flex-wrap items-start gap-x-3 gap-y-1 px-3.5 py-2.5">
                   <div className="min-w-0 flex-1 basis-[240px]">
-                    <div className="text-[13px]">{run.summary || statusText(run)}</div>
+                    <div className="text-[13px]">{runLine(run)}</div>
                     <div className="mt-0.5 text-[11.5px] text-fg-dim">
                       {run.trigger === 'night' ? tr('ui.settings.memoryDream.nightly') : tr('ui.settings.memoryDream.youAsked')} · {timeAgo(run.started)} · {statusText(run)}
                     </div>

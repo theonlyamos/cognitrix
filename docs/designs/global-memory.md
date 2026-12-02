@@ -270,6 +270,14 @@ the next night. While it runs, its `stats` hold the progress and a heartbeat,
 so a long run isn't mistaken for a stuck one. Settings > Memory has
 the nightly switch, "Review now" and the list of what was kept, each with
 Remove (Undo for an improved skill or note). The Inbox says what was learned.
+
+A main assistant on a coding agent CLI (Claude Code, Codex...) can't answer
+from a background job, so the review and the tidy use an API model in its
+place (`side.background_llm`): the same model on its own provider when there
+is a key, else the backup model, else the first provider with a key. With no
+key at all the run fails with that reason. A failed review or tidy keeps the
+first error the model gave in `error`, and Settings shows it after "Couldn't
+finish".
 ## 7. Backup to Notion (built Nov 2026)
 
 After every tidy that finishes (nightly or Tidy now), `cognitrix/memory/notion_backup.py` writes the person's memories and "About you" summary to one page, "Cognitrix memory backup", in their own Notion, through their Notion connected app (`mcp.notion.com`). The page's id is kept in the `NotionBackup` row, so later tidies replace that page instead of making new ones; without the row (a fresh install) the page is found again by its title.

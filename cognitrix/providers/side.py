@@ -76,3 +76,89 @@ def side_llm(llm: Any) -> Any:
     except Exception:
         logger.debug('Could not switch to a small model', exc_info=True)
         return llm
+
+
+class NoModel(RuntimeError):
+    """No model can do the background work; the message says why."""
+
+
+def model_error(response: Any) -> str:
+    """Why a model call gave nothing usable, short enough for the Settings page."""
+    if response is None:
+        return 'The model sent no reply.'
+    text = str(getattr(response, 'error', '') or '').strip()
+    text = text.removeprefix('Response error:').strip()
+    return text[:300] or 'The model sent no reply.'
+
+
+# A coding agent CLI's natural API provider, for agents whose model names don't say.
+_HARNESS_API = {'claude-code': 'anthropic', 'codex': 'openai', 'gemini-cli': 'google', 'antigravity-cli': 'google'}
+_FAMILIES = (('claude-', 'anthropic'), ('gpt-', 'openai'), ('gemini-', 'google'))
+
+
+def _api_guess(provider: str, model: str) -> tuple[str, str]:
+    """(API provider, model) that stands closest to a CLI agent's own model."""
+    import re
+
+    name = str(model or '').strip()
+    if '/' in name:  # OpenCode: "anthropic/claude-sonnet-5-5"
+        head, _, tail = name.partition('/')
+        if head in ('anthropic', 'openai', 'google'):
+            return head, tail
+        name = tail
+    for prefix, api in _FAMILIES:
+        if name.startswith(prefix):
+            # Antigravity adds an effort to its slugs ("gemini-4-carbon-high"); the API has no such model.
+            exact = provider != 'antigravity-cli' and re.fullmatch(r'[a-z0-9][a-z0-9.-]*', name)
+            return api, name if exact else ''
+    return _HARNESS_API.get(provider, ''), ''
+
+
+def background_llm(llm: Any) -> tuple[Any, str]:
+    """``llm`` for a job with nobody in the chat (chat review, memory tidy).
+
+    A coding agent CLI (Claude Code, Codex...) only runs inside a chat turn on
+    this computer, so a background call to it fails straight away. Such an
+    agent gets an API model instead: the same model on its own provider when
+    there is a key, else the backup model, else the first provider with a key.
+    Returns ``(llm, '')``, or ``(None, why)`` when there is nothing to use.
+    """
+    if llm is None:
+        return None, 'There is no assistant model.'
+    from cognitrix.providers.harness import HARNESSES, is_harness
+
+    provider = str(getattr(llm, 'provider', '') or '').lower()
+    if not is_harness(provider):
+        return llm, ''
+    from cognitrix import app_settings
+    from cognitrix.config import settings
+    from cognitrix.providers import backup
+    from cognitrix.providers.base import LLM
+
+    choices: list[tuple[str, str]] = [_api_guess(provider, getattr(llm, 'model', ''))]
+    named = backup.parse_choice(app_settings.get('COGNITRIX_BACKUP_MODEL', ''))
+    if named[0]:
+        choices.append(named)
+    choices.extend((p, '') for p in backup.AUTO_ORDER)
+    seen: set[tuple[str, str]] = set()
+    down = ''
+    for api, picked in choices:
+        model = picked or (settings.get_default_model(api) if api else '')
+        if not model or (api, model) in seen or not backup._usable(api):
+            continue
+        seen.add((api, model))
+        try:
+            candidate = LLM(provider=api, model=model, temperature=llm.temperature, max_tokens=llm.max_tokens)
+        except Exception:
+            logger.debug('Could not build %s:%s for background work', api, model, exc_info=True)
+            continue
+        reason = backup.known_down(candidate)
+        if reason:
+            down = down or f'{backup.provider_label(api)} {backup.REASON_TEXT.get(reason, "failed")}'
+            continue
+        return candidate, ''
+    label = HARNESSES[provider].label
+    if down:
+        return None, f'Your main assistant runs on {label}, which only works inside a chat, and {down}.'
+    return None, (f'Your main assistant runs on {label}, which only works inside a chat. '
+                  'Add a key for a model provider in Settings > Models and keys so this can run in the background.')

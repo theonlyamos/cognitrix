@@ -411,3 +411,45 @@ async def test_lessons_are_kept_for_the_agent_and_shared_in_its_team(tmp_path):
     assert "lesson from a team-mate's work" in block
     await Team.update_one({'id': team.id}, {'share_lessons': False})
     assert await saved.visible_memories('u1', SimpleNamespace(id='a2', memory={})) == []
+
+
+async def test_a_failed_review_says_why(db, notes):  # noqa: F811
+    from cognitrix.memory import review
+
+    user = await _user('Amos', 'amos@example.com')
+    await _chat(user, LONG_JOB)
+
+    class Refused(_LLM):
+        async def __call__(self, messages, stream=False):
+            msg = 'Response error: Error code: 402 - Payment required'
+            return SimpleNamespace(llm_response=msg, error=msg)
+
+    run = await review.run_review(str(user.id), 'manual', llm=Refused({}), now=_later())
+    assert run.status == review.FAILED
+    assert run.error == "The model couldn't read the chats: Error code: 402 - Payment required"
+    assert review.public_run(run)['error'] == run.error
+
+
+async def test_main_assistant_on_a_coding_cli_reviews_on_an_api_model(db, notes, monkeypatch):  # noqa: F811
+    from cognitrix.assistant import setup
+    from cognitrix.memory import review
+    from cognitrix.providers.base import LLM
+    from tests.test_side_models import _keys
+
+    user = await _user('Amos', 'amos@example.com')
+    await _chat(user, LONG_JOB)
+    agent = SimpleNamespace(id='a1', llm=LLM(provider='claude-code', model='claude-sonnet-5-5'))
+
+    async def main(_owner):
+        return agent
+
+    monkeypatch.setattr(setup, 'main_assistant', main)
+    _keys(monkeypatch, 'anthropic')
+    llm, agent_id = await review.review_llm(str(user.id))
+    assert (llm.provider, llm.model, agent_id) == ('anthropic', 'claude-sonnet-5-5', 'a1')
+
+    # No provider key at all: the run fails at once and says what to do.
+    _keys(monkeypatch)
+    run = await review.run_review(str(user.id), 'manual', now=_later())
+    assert run.status == review.FAILED
+    assert 'Claude Code' in run.error and 'Settings > Models and keys' in run.error

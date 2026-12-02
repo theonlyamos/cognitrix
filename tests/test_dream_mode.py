@@ -265,6 +265,39 @@ async def test_bad_model_reply_fails_cleanly(db):  # noqa: F811
     assert run.status == dream.FAILED
 
 
+async def test_a_failed_tidy_says_why(db, monkeypatch):  # noqa: F811
+    from cognitrix.assistant import setup
+    from cognitrix.memory import dream
+    from cognitrix.providers.base import LLM
+    from tests.test_side_models import _keys
+
+    user = await _user('Amos', 'amos@example.com')
+    await _raw(user, 'Likes tea.')
+
+    class Refused(_LLM):
+        async def __call__(self, messages, stream=False):
+            return SimpleNamespace(llm_response='', error='Response error: Error code: 402')
+
+    run = await dream.run_dream(str(user.id), 'manual', llm=Refused({}))
+    assert run.status == dream.FAILED and run.error == "The model couldn't be reached: Error code: 402"
+
+    # The main assistant runs on Claude Code and there is no provider key: say so.
+    agent = SimpleNamespace(id='a1', llm=LLM(provider='claude-code', model='claude-sonnet-5-5'))
+
+    async def main(_owner):
+        return agent
+
+    monkeypatch.setattr(setup, 'main_assistant', main)
+    _keys(monkeypatch)
+    run = await dream.run_dream(str(user.id), 'manual')
+    assert run.status == dream.FAILED and 'Claude Code' in run.error
+
+    # With a key, the tidy runs on that provider's small model.
+    _keys(monkeypatch, 'anthropic')
+    llm, _ = await dream.dream_llm(str(user.id))
+    assert llm.provider == 'anthropic' and 'haiku' in llm.model
+
+
 def test_parse_reply_accepts_fenced_json():
     from cognitrix.memory import dream
 

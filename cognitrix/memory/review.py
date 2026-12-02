@@ -47,6 +47,7 @@ from odbms import Model
 from pydantic import field_validator
 
 from cognitrix.memory import saved
+from cognitrix.providers.side import NoModel, model_error
 
 logger = logging.getLogger('cognitrix.log')
 
@@ -434,14 +435,20 @@ def parse_reply(text: str) -> dict[str, Any]:
 
 
 async def review_llm(user_id: str) -> tuple[Any, str] | None:
-    """The person's main assistant's model. Not the small one: skills are worth the better writer."""
+    """The person's main assistant's model. Not the small one: skills are worth the better writer.
+    An assistant on a coding agent CLI gets an API model (side.background_llm): the CLI can't
+    answer from a background job. Raises NoModel with the reason when there is nothing to use."""
     from cognitrix.assistant.setup import main_assistant
+    from cognitrix.providers.side import background_llm
 
     agent = await main_assistant(str(user_id))
     llm = getattr(agent, 'llm', None) if agent is not None else None
     if llm is None:
         return None
-    return llm.model_copy(deep=True), str(agent.id)
+    usable, why = background_llm(llm)
+    if usable is None:
+        raise NoModel(why)
+    return (usable.model_copy(deep=True) if usable is llm else usable), str(agent.id)
 
 
 # ---------------------------------------------------------------- applying
@@ -744,8 +751,12 @@ async def run_review(user_id: str, trigger: str = 'manual', *, run: ReviewRun | 
             if not work:
                 return await finish(DONE, _summary(counts), counts)
             agent_id = None
+            first_error = ''
             if llm is None:
-                found = await review_llm(user_id)
+                try:
+                    found = await review_llm(user_id)
+                except NoModel as exc:
+                    return await finish(FAILED, 'The chat review could not finish.', counts, error=str(exc))
                 if found is None:
                     return await finish(SKIPPED, 'No assistant model to review chats with.', counts)
                 llm, agent_id = found
@@ -776,11 +787,13 @@ async def run_review(user_id: str, trigger: str = 'manual', *, run: ReviewRun | 
                     usage.note_model(getattr(llm, 'provider', ''), getattr(llm, 'model', ''))
                     response = await llm(build_prompt(item, memories, skills, related), stream=False)
                     if response is None or getattr(response, 'error', None):
-                        raise RuntimeError("The model couldn't be reached")
+                        raise RuntimeError(model_error(response))
                     plan = parse_reply(getattr(response, 'llm_response', '') or '')
                 except Exception as exc:
                     # Not marked as reviewed: the next review tries it again.
-                    logger.info('Review could not read %s %s: %s', item.kind, item.source_id, exc)
+                    if not first_error:
+                        logger.warning('Review could not read %s %s: %s', item.kind, item.source_id, exc)
+                    first_error = first_error or str(exc) or type(exc).__name__
                     counts['failed'] = counts.get('failed', 0) + 1
                     continue
                 finally:
@@ -815,7 +828,7 @@ async def run_review(user_id: str, trigger: str = 'manual', *, run: ReviewRun | 
                 await _mark(user_id, run_id, item, 'learned' if learned else 'nothing')
             if counts.get('failed') and not counts['reviewed']:
                 return await finish(FAILED, 'The chat review could not finish.', counts,
-                                    error="The model couldn't read the chats")
+                                    error=f"The model couldn't read the chats: {first_error}")
             summary = _summary(counts)
             done = await finish(DONE, summary, counts)
             if counts['facts'] or counts['lessons'] or counts['skills_new'] or counts['skills_improved'] or counts['notes']:
