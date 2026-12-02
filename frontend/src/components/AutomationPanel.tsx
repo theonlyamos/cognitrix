@@ -50,6 +50,8 @@ export interface TaskTriggerRow {
   target?: string;
   every_minutes?: number;
   lead_minutes?: number;
+  /** A webhook an agent made: its URL waits for the owner to copy it once (reveal). */
+  secret_waiting?: boolean;
 }
 
 const WATCH_KINDS = ['page', 'feed', 'folder', 'calendar'];
@@ -323,6 +325,14 @@ export function AutomationPanel({
       await load();
     }, tr('ui.automationPanel.couldNotMakeANew'));
 
+  const reveal = (id: string) =>
+    act(`reveal:${id}`, async () => {
+      const { data } = await api.post<CreatedTrigger>(`/tasks/${taskId}/triggers/${id}/reveal`);
+      setCreated(data);
+      setCopied(false);
+      await load();
+    }, tr('ui.automationPanel.couldNotMakeANew'));
+
   const toggle = (row: TaskTriggerRow) =>
     act(`toggle:${row.id}`, async () => {
       await api.patch(`/tasks/${taskId}/triggers/${row.id}`, { enabled: !row.enabled });
@@ -461,6 +471,11 @@ export function AutomationPanel({
                 <Button size="sm" variant="ghost" onClick={() => toggle(row)} disabled={busy !== null}>
                   {row.enabled ? tr('ui.automationPanel.turnOff') : tr('ui.automationPanel.turnOn')}
                 </Button>
+                {!mail && !pull && !watching && row.secret_waiting && (
+                  <Button size="sm" variant="outline" onClick={() => reveal(row.id)} disabled={busy !== null}>
+                    {tr('ui.automationPanel.copyUrlOnce')}
+                  </Button>
+                )}
                 {!mail && !pull && !watching && (
                   <Button size="sm" variant="ghost" onClick={() => rotate(row.id)} disabled={busy !== null}>
                     {tr('ui.automationPanel.newUrl')}
@@ -471,6 +486,9 @@ export function AutomationPanel({
                 </Button>
                 {(mail || watching) && row.error && (
                   <p role="alert" className="w-full pl-3.5 text-[12px] text-danger-ink">{row.error}</p>
+                )}
+                {row.secret_waiting && (
+                  <p className="w-full pl-3.5 text-[12px] text-fg-dim">{tr('ui.automationPanel.agentMadeWebhookCopyOnce')}</p>
                 )}
                 {pull && row.error && (
                   <p className="w-full pl-3.5 text-[12px] text-fg-dim">{row.error}</p>

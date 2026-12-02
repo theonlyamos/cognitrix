@@ -543,6 +543,10 @@ async def poll_watch_triggers(now: datetime | None = None) -> int:
             if task is None or task.deleted_at:
                 await TaskTrigger.update_many({'id': trigger.id}, {'enabled': False})
                 continue
+            from cognitrix.tasks.trigger_service import still_allowed
+
+            if not await still_allowed(trigger, task):
+                continue  # paused: whoever set it up may not look any more
             claim: dict[str, Any] = {'id': trigger.id}
             if trigger.checked_at is not None:
                 claim['checked_at'] = trigger.checked_at

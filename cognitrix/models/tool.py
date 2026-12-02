@@ -54,6 +54,10 @@ class Tool(Model):
     internal_params: list[str] = Field(default_factory=list)
     """Parameters the runtime fills in (e.g. `parent`). Hidden from the model."""
 
+    param_schemas: dict[str, Any] = Field(default_factory=dict)
+    """JSON schema pieces for parameters the type hints can't describe (e.g.
+    the fields of a list of objects), merged over the generated ones."""
+
     class Config:
         arbitrary_types_allowed = True
 
@@ -111,16 +115,18 @@ class Tool(Model):
 
         # Runtime-filled parameters never reach the model. Agents saved before
         # internal_params existed carry stale copies of built-in tools, so
-        # fall back to the registered tool's list.
+        # fall back to the registered tool's list (and its parameter schemas).
         hidden = set(self.internal_params or [])
-        if not hidden and type(self).__name__ != 'MCPTool':
+        extra_schemas = dict(getattr(self, 'param_schemas', None) or {})
+        if (not hidden or not extra_schemas) and type(self).__name__ != 'MCPTool':
             try:
                 from cognitrix.tools.base import ToolManager
                 registered = ToolManager.get_by_name(self.name)
                 if registered is not None and registered is not self:
-                    hidden = set(getattr(registered, 'internal_params', None) or [])
+                    hidden = hidden or set(getattr(registered, 'internal_params', None) or [])
+                    extra_schemas = extra_schemas or dict(getattr(registered, 'param_schemas', None) or {})
             except Exception:
-                hidden = set()
+                pass
 
         properties = {}
         for name, param_type in parameters.items():
@@ -133,6 +139,8 @@ class Tool(Model):
                 if isinstance(param_type, str) and '[' in param_type:
                     item_type = python_type_to_json_type(param_type.split('[', 1)[1].rstrip(']'))
                 prop['items'] = {"type": item_type} # type: ignore
+            if isinstance(extra_schemas.get(name), dict):
+                prop.update(extra_schemas[name])
             properties[name] = prop
 
         # Only params without defaults are required (if we know them); otherwise

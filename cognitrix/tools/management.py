@@ -150,14 +150,41 @@ def _steps(steps: list[str] | None) -> dict[str, dict[str, str]]:
             for i, step in enumerate(steps or []) if step and step.strip()}
 
 
-@tool(category='system', retryable=False, max_attempts=1, approval_mode='assigned_only')
+TRIGGERS_SCHEMA = {
+    'description': 'Start runs on events too. Each item needs a kind; the other fields depend on it '
+                   '(see Add Task Trigger). A trigger that cannot be added comes back as a warning.',
+    'items': {
+        'type': 'object',
+        'properties': {
+            'kind': {'type': 'string', 'enum': ['webhook', 'gmail', 'page', 'feed', 'folder', 'calendar'],
+                     'description': 'webhook: a secret URL (shown to you, since you made the task); gmail: new '
+                                    'mail; page: a web page changes; feed: new RSS/Atom/YouTube items; folder: '
+                                    'new or changed files; calendar: an event is about to start'},
+            'name': {'type': 'string', 'description': 'A short name for the trigger'},
+            'target': {'type': 'string', 'description': 'page/feed: the address; folder: the folder'},
+            'match': {'type': 'string', 'description': 'gmail: text in sender or subject; page: CSS selector '
+                                                       'or text; folder: file pattern like *.pdf; calendar: '
+                                                       'text in the event title'},
+            'every_minutes': {'type': 'integer', 'description': 'page/feed/folder/calendar: how often to look'},
+            'lead_minutes': {'type': 'integer', 'description': 'calendar: minutes before the event starts'},
+            'send_to_hosts': {'type': 'array', 'items': {'type': 'string'},
+                              'description': 'webhook, optional: exact API hosts (e.g. api.github.com) '
+                                             'that may also get the URL as a {{secret:NAME}} placeholder'},
+        },
+        'required': ['kind'],
+    },
+}
+
+
+@tool(category='system', retryable=False, max_attempts=1, approval_mode='assigned_only',
+      param_schemas={'triggers': TRIGGERS_SCHEMA})
 async def create_task(title: str, description: str, steps: list[str] | None = None,
                       agent_refs: list[str] | None = None, team_ref: str | None = None,
                       start_now: bool = False, schedule_at: str | None = None,
                       schedule_interval_seconds: int | None = None, schedule_cron: str | None = None,
                       schedule_enabled: bool | None = None, swarm: bool = False,
                       report_to: str | None = None, report_only_on: str | None = None,
-                      done_when: str | None = None,
+                      done_when: str | None = None, triggers: list[dict] | None = None,
                       *, parent=None) -> ToolOutcome:
     """Create a task, optionally assign it, schedule it, or queue it once now. A task that starts now or
     runs on a schedule needs an agent to run it: pass agent_refs or team_ref, or leave both out to have
@@ -169,7 +196,8 @@ async def create_task(title: str, description: str, steps: list[str] | None = No
     reports to you and a scheduled one to the person. report_only_on limits reports to you:
     "always" (default), "failure", or "changed" (only when the result differs from the last one).
     done_when says what a finished result must have (e.g. "a table of 5 vendors with prices and links"):
-    each run's result is checked against it and sent back for fixing when it falls short."""
+    each run's result is checked against it and sent back for fixing when it falls short.
+    triggers (see its schema) makes events start runs too."""
     from cognitrix.tasks.base import Task
     from cognitrix.tasks.scheduler import compute_next_run, normalize_schedule_at, validate_schedule
     _require_scope('write')
@@ -186,6 +214,10 @@ async def create_task(title: str, description: str, steps: list[str] | None = No
     reason = reports.validate_report_fields(report_to, report_only_on)
     if reason:
         return ToolOutcome.failure('invalid_task', reason)
+    if triggers is not None and (not isinstance(triggers, list) or not all(
+            isinstance(spec, dict) and str(spec.get('kind') or '').strip() for spec in triggers)):
+        return ToolOutcome.failure('invalid_trigger', 'triggers must be a list of objects, each with a "kind" '
+                                                      '(webhook, gmail, page, feed, folder or calendar)')
     try:
         created_by = await reports.creator_snapshot(parent, current_execution_context())
     except ValueError as exc:
@@ -207,19 +239,20 @@ async def create_task(title: str, description: str, steps: list[str] | None = No
         enabled = bool(schedule_enabled) if schedule_enabled is not None else scheduled
         if enabled and not scheduled:
             return ToolOutcome.failure('invalid_schedule', 'An enabled schedule requires exactly one schedule type')
-        if start_now or enabled:
+        starts_runs = bool(start_now or enabled or triggers)
+        if starts_runs:
             _require_scope('run')
-        if (start_now or enabled) and not agent_ids and not team:
+        if starts_runs and not agent_ids and not team:
             # An agent that schedules work without naming who runs it means
             # itself (e.g. "check my PRs every 15 minutes").
             self_id = str(getattr(parent, 'id', '') or '')
             if self_id:
                 _authorize_agent_ids([self_id])
                 agent_ids = [self_id]
-        if (start_now or enabled) and not agent_ids:
+        if starts_runs and not agent_ids:
             return ToolOutcome.failure(
                 'task_owner_required',
-                'A task that starts now or runs on a schedule needs an agent to run it. '
+                'A task that starts now, runs on a schedule or has triggers needs an agent to run it. '
                 'Pass agent_refs (agent names or ids) or team_ref. This is about which agent runs '
                 'the task, not about the person being signed in.')
         if schedule_at:
@@ -243,6 +276,12 @@ async def create_task(title: str, description: str, steps: list[str] | None = No
             task.next_run_at = compute_next_run(task)
         await task.save()
         warnings = []
+        lines = [f"Task '{task.title}' created."]
+        if triggers:
+            from cognitrix.tools.triggers import add_triggers
+            added, trigger_warnings = await add_triggers(task, triggers, parent)
+            lines.extend(added)
+            warnings.extend(trigger_warnings)
         if start_now:
             try:
                 from cognitrix.api.routes.tasks import _enqueue_task_start
@@ -253,7 +292,7 @@ async def create_task(title: str, description: str, steps: list[str] | None = No
             where = 'into this chat' if created_by and created_by.get('kind') == 'chat' else \
                 'as a new run of the task you are running'
             warnings.append(f'When it ends, its result comes back to you {where}.')
-        return ToolOutcome.success(f"Task '{task.title}' created.", warnings=warnings,
+        return ToolOutcome.success('\n'.join(lines), warnings=warnings,
                                    entities=[EntityRef(type='task', id=str(task.id), name=task.title)])
     except ValueError as exc:
         return ToolOutcome.failure('invalid_task_reference', str(exc))

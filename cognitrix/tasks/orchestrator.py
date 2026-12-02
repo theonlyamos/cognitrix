@@ -220,6 +220,23 @@ def _prepare_proactive_run(task: Any, run_rec: Any, roster: Sequence[Agent]) -> 
                     agent.tools = [*agent.tools, tool]
 
 
+def _add_trigger_tools(roster: Sequence[Agent]) -> None:
+    """Every run, not only automation runs: an agent can make the task it is
+    running start on events (Add Task Trigger and friends). In-memory only;
+    a trigger tool set to "never" on the agent is left out."""
+    from cognitrix.safety.permissions import is_denied
+    from cognitrix.tools.base import ToolManager
+    from cognitrix.tools.triggers import TRIGGER_TOOL_CATEGORY
+
+    for agent in roster:
+        if not getattr(agent.llm, 'supports_tool_use', False):
+            continue
+        names = {t.name for t in agent.tools or []}
+        agent.tools = [*(agent.tools or []), *(
+            t for t in ToolManager.get_tools_by_category(TRIGGER_TOOL_CATEGORY)
+            if t.name not in names and not is_denied(agent, t.name))]
+
+
 def _add_automation_tools(roster: Sequence[Agent], offers: bool = False) -> None:
     """Give every tool-capable agent in this run the automation tools.
 
@@ -341,9 +358,9 @@ async def _planner_plan(task: 'Task', roster: list[Agent], leader: Agent) -> lis
     # Automation tools are always available to every step; the planner
     # doesn't need to plan around them.
     tools = list({t.name: t for a in roster for t in (a.tools or [])
-                  if t.category != 'automation'}.values())
+                  if t.category not in ('automation', 'triggers')}.values())
     always = sorted({t.name for a in roster for t in (a.tools or [])
-                     if t.category == 'automation'})
+                     if t.category in ('automation', 'triggers')})
     plan = await StructuredPlanner(leader.llm).create_plan(
         _with_automation_brief(with_done_when(task.description, task)), roster, tools,
         always_available=always)
@@ -1676,6 +1693,7 @@ async def run(
             brief = f'{context}\n\n{brief}' if brief else context
             _prepare_proactive_run(task, run_rec, roster)
         _automation_brief.set(brief)
+        _add_trigger_tools(roster)
         if brief:
             # Only automation runs (scheduled, woken, webhook, or with notes
             # or triggers) get the automation tools automatically.

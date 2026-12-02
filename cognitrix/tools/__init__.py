@@ -75,6 +75,12 @@ from cognitrix.tools.sandbox_work import (
 )
 from cognitrix.tools.swarm import spawn_workers, swarm, swarm_team
 from cognitrix.tools.theme import set_theme
+from cognitrix.tools.triggers import (
+    add_task_trigger,
+    delete_task_trigger,
+    list_task_triggers,
+    update_task_trigger,
+)
 from cognitrix.tools.agent_mail import send_email
 from cognitrix.tools.misc import (
     Edit,
@@ -130,6 +136,7 @@ __all__ = [
     'open_file',
     'create_agent', 'call_agent', 'create_new_team', 'create_task', 'assign_task', 'update_task', 'delete_task',
     'list_tasks', 'get_task', 'start_task', 'cancel_task_run', 'generate_image', 'list_agents',
+    'add_task_trigger', 'list_task_triggers', 'update_task_trigger', 'delete_task_trigger',
     'bash', 'bash_output', 'kill_shell', 'coding_agent',
     'ToolCallResult', 'list_mcp_tools', 'run_mcp_tool',
     'load_skill', 'propose_skill', 'ask_user',

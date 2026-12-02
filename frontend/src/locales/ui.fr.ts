@@ -1269,6 +1269,8 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.automationPanel.copied": "Copié",
   "ui.automationPanel.copy": "Copier",
   "ui.automationPanel.copyThisUrlNowIt": "Copiez cette URL maintenant. Elle ne sera plus affichée.",
+  "ui.automationPanel.copyUrlOnce": "Copier l'URL (une fois)",
+  "ui.automationPanel.agentMadeWebhookCopyOnce": "Un agent a créé ce webhook : copiez son URL une seule fois, sous 24 heures.",
   "ui.automationPanel.couldNotCancelTheCheck": "La vérification n'a pas pu être annulée.",
   "ui.automationPanel.couldNotCreateTheWebhook": "Le webhook n'a pas pu être créé.",
   "ui.automationPanel.couldNotDeleteTheTrigger": "Le déclencheur n'a pas pu être supprimé.",

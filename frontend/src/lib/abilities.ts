@@ -56,10 +56,16 @@ export const ABILITIES: Ability[] = [
     get help() { return tr('ui.abilities.teamworkHelp'); },
     tools: [
       'Call Agent', 'List Agents', 'Assign Task', 'Create Task', 'Start Task', 'Get Task', 'List Tasks', 'Update Task',
+      'Add Task Trigger', 'List Task Triggers', 'Update Task Trigger', 'Delete Task Trigger',
       'Start Chat', 'Message Chat', 'Check Chat', 'Spawn Workers', 'Swarm',
     ],
   },
 ];
+
+/** Having any of these means the agent can manage tasks... */
+export const TASK_TOOLS = ['Create Task', 'Update Task', 'Assign Task', 'Delete Task', 'List Tasks', 'Get Task', 'Start Task', 'Cancel Task Run'];
+/** ...so it gets these too, unless one is set to "never" (cognitrix/tools/triggers.py). */
+export const TRIGGER_TOOLS = ['Add Task Trigger', 'List Task Triggers', 'Update Task Trigger', 'Delete Task Trigger'];
 
 /** Every agent gets these: asking you something and telling you when it is done. */
 export const ALWAYS_TOOLS = ['Ask User', 'Notify Me', 'Follow Up Later'];

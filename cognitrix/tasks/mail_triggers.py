@@ -258,6 +258,10 @@ async def poll_mail_triggers(now: datetime | None = None) -> int:
             # Its task is gone: stop reading the owner's mail for it.
             await TaskTrigger.update_one({'id': trigger.id}, {'enabled': False})
             continue
+        from cognitrix.tasks.trigger_service import still_allowed
+
+        if not await still_allowed(trigger, task):
+            continue  # paused: whoever set it up may not read this mail any more
         # Claim the check, so two processes never read the same mail twice.
         # (A trigger that was never checked has no value to compare against.)
         claim: dict[str, Any] = {'id': trigger.id}

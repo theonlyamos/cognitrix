@@ -779,6 +779,15 @@ class Session(Model):
             except Exception:
                 pass
 
+        # Task triggers (Add, List, Update, Delete Task Trigger): every agent
+        # that can manage tasks gets them, in any chat, chat app, email or CLI turn.
+        try:
+            from cognitrix.tools.triggers import with_trigger_tools
+
+            agent = with_trigger_tools(agent)
+        except Exception:
+            logger.debug('Trigger tools unavailable', exc_info=True)
+
         # Memory (save, update, forget what the agent remembers about the
         # person) and Search Chats / Read Chat (look through past chats) are
         # added per turn for signed-in chats while their switches are on, and

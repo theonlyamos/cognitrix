@@ -392,6 +392,8 @@ _NOTIFICATION_MIGRATION_COLUMNS = (
 _TRIGGER_MIGRATION_COLUMNS = (
     ('source_id', 'TEXT'), ('cursor', 'TEXT'), ('checked_at', 'TEXT'),
     ('match', 'TEXT'), ('error', 'TEXT'), ('every_minutes', 'INTEGER'),
+    ('created_by_agent', 'TEXT'), ('pending_secret', 'TEXT'), ('pending_secret_until', 'TEXT'),
+    ('credential_name', 'TEXT'),
 )
 
 _USAGE_MIGRATION_COLUMNS = (
