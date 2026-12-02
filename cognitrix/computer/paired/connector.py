@@ -31,6 +31,7 @@ from cognitrix.computer.paired import (
     COMMANDS,
     FILES,
     HARNESS_MEMORY,
+    MAX_RESULT_CHARS,
     PROTOCOL,
     SCREEN,
     clean_folders,
@@ -564,7 +565,17 @@ async def _run_harness_call(call_id: Any, args: dict[str, Any], fail) -> dict[st
         return fail('failed', str(exc))
     _log({'at': time.time(), 'tool': HARNESS_MEMORY, 'ok': True, 'preview': bool(args.get('preview')),
           'files': sum(len(h['files']) for h in out['harnesses'])})
-    return {'type': 'result', 'id': call_id, 'ok': True, 'text': json.dumps(out), 'effect': 'read'}
+    # Whole JSON under the hub's limit (it cuts longer answers): leave out the
+    # biggest file until it fits. Escapes can make the JSON longer than the text.
+    text = json.dumps(out, ensure_ascii=False)
+    while len(text) > MAX_RESULT_CHARS - 1000:
+        read = [f for h in out['harnesses'] for f in h['files'] if f.get('text')]
+        if not read:
+            break
+        biggest = max(read, key=lambda f: len(json.dumps(f['text'], ensure_ascii=False)))
+        biggest['text'], biggest['chars'] = '', 0
+        text = json.dumps(out, ensure_ascii=False)
+    return {'type': 'result', 'id': call_id, 'ok': True, 'text': text, 'effect': 'read'}
 
 
 def _norm_path(path: str) -> str:

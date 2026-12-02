@@ -230,3 +230,23 @@ async def test_paired_pcs_are_read_and_unreachable_ones_named(db, monkeypatch):
     assert result['proposed'] == 1 and result['sources'][0]['where'] == 'Work PC'
     errors = {c['where']: c.get('error') for c in result['computers']}
     assert errors == {'Work PC': None, 'Laptop': 'offline', 'Old PC': 'update Cognitrix on that PC to read from it'}
+
+
+async def test_a_pc_answer_stays_whole_json_under_the_hub_limit(tmp_path, monkeypatch):
+    from cognitrix.computer import paired
+    from cognitrix.computer.paired import HARNESS_MEMORY
+    from cognitrix.computer.paired import connector as conn
+
+    _write(tmp_path / '.claude' / 'CLAUDE.md', '记' * 11_000)
+    _write(tmp_path / '.codex' / 'AGENTS.md', '"\\' * 5_000)
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
+    for var in ('CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'COPILOT_HOME', 'XDG_CONFIG_HOME'):
+        monkeypatch.delenv(var, raising=False)
+    reply = await conn.run_call({'powers': ['files']}, {'id': 'a', 'tool': HARNESS_MEMORY, 'args': {}})
+    assert '记' in reply['text']  # not escaped to \\uXXXX
+    monkeypatch.setattr(conn, 'MAX_RESULT_CHARS', 20_000)
+    reply = await conn.run_call({'powers': ['files']}, {'id': 'b', 'tool': HARNESS_MEMORY, 'args': {}})
+    assert len(reply['text']) <= 20_000
+    data = json.loads(reply['text'])
+    assert data['harnesses'][0]['files'][0]['text'].startswith('记')
+    assert paired.MAX_RESULT_CHARS == 200_000
