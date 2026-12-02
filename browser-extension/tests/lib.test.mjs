@@ -456,3 +456,57 @@ test('a page script world gates what would run later and ends for good', async (
   }
   assert.equal(said, 'This page script has ended.');
 });
+
+test('a page script world keeps listener and fetch behaviour, and takes back what the script set up', async () => {
+  const { prepare } = await import('../src/lib/scriptworld.js');
+  const vm = await import('node:vm');
+  const box = vm.createContext({});
+  vm.runInContext(`globalThis.location = { href: 'https://shop.example/a' };
+    globalThis.cleared = []; globalThis.sent = [];
+    globalThis.setInterval = () => 41; globalThis.clearInterval = (id) => { cleared.push(id); };
+    // Like the browser's: the same listener added twice is one listener.
+    globalThis.EventTarget = class {
+      constructor() { this.on = []; }
+      addEventListener(type, fn) { if (!this.on.some((l) => l[0] === type && l[1] === fn)) this.on.push([type, fn]); }
+      removeEventListener(type, fn) { this.on = this.on.filter((l) => !(l[0] === type && l[1] === fn)); }
+      fire(type) { for (const l of [...this.on]) if (l[0] === type) l[1]({ type }); }
+    };
+    globalThis.AbortSignal = class extends EventTarget { constructor() { super(); this.aborted = false; } };
+    globalThis.AbortController = class {
+      constructor() { this.signal = new AbortSignal(); }
+      abort(reason) { if (this.signal.aborted) return; this.signal.aborted = true; this.signal.reason = reason; this.signal.fire('abort'); }
+    };
+    globalThis.Request = class { constructor(url, init) { this.url = url; this.signal = (init && init.signal) || new AbortSignal(); } };
+    globalThis.fetch = (input, init) => { sent.push(init.signal); return new Promise(() => {}); };
+    globalThis.StyleObserver = class { constructor(fn) { this.fn = fn; this.watching = true; } disconnect() { this.watching = false; } };`, box);
+  const world = vm.runInContext(`(${prepare.toString()})(5000, 10000)`, box);
+  vm.runInContext(`globalThis.node = new EventTarget(); globalThis.kept = new EventTarget(); globalThis.heard = [];
+    globalThis.thing = { handleEvent() { heard.push('object'); } };
+    node.addEventListener('ping', thing); node.addEventListener('ping', thing);
+    node.fire('ping');
+    globalThis.afterTwice = heard.length;
+    node.removeEventListener('ping', thing);
+    node.fire('ping');
+    globalThis.afterRemove = heard.length;
+    kept.addEventListener('ping', () => heard.push('fn'));
+    setInterval(() => heard.push('tick'), 10);
+    globalThis.watcher = new StyleObserver(() => {});
+    globalThis.own = new AbortController();
+    fetch(new Request('https://shop.example/x', { signal: own.signal }));
+    globalThis.before = sent[0].aborted;
+    own.abort('mine');
+    globalThis.after = sent[0].aborted;
+    fetch('https://shop.example/y');`, box);
+  assert.equal(box.afterTwice, 1);   // added twice, called once
+  assert.equal(box.afterRemove, 1);  // and it could be taken off
+  assert.equal(box.before, false);
+  assert.equal(box.after, true);     // the Request's own signal still cuts the request
+  assert.equal(box.watcher instanceof box.StyleObserver, true);
+  assert.equal(box.kept.on.length, 1);
+  assert.equal(box.sent[1].aborted, false);
+  world.end();
+  assert.equal(box.kept.on.length, 0);          // listeners come off their nodes
+  assert.equal(box.cleared[0], 41);             // the interval is cleared
+  assert.equal(box.watcher.watching, false);    // observers stop
+  assert.equal(box.sent[1].aborted, true);      // a request still out is cut
+});

@@ -4,7 +4,7 @@
 // the browser is linked (agents can work in tabs whenever it is open), so
 // an agent's calls can reach the tab driver.
 
-import { handleCall, handleMessage, isShared, releaseAll, setStopHandler, shareTab, forgetTabs } from './driver.js';
+import { handleCall, handleMessage, isShared, releaseAll, setStopHandler, settingsChanged, shareTab, forgetTabs } from './driver.js';
 import { keepConnected, reportOnce } from './lib/socket.js';
 import { linked, load, setIntent } from './lib/store.js';
 
@@ -166,9 +166,10 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     await sync();
     return;
   }
-  if (!('page' in changes || 'paused' in changes || 'askSites' in changes || 'sites' in changes)) return;
+  if (!('page' in changes || 'paused' in changes || 'askSites' in changes || 'sites' in changes || 'scriptSites' in changes)) return;
   const config = await load();
   if (config.paused || !canAct(config)) await releaseAll();
+  else await settingsChanged(); // a script on a site that just lost its permission ends now
   await sync();
   // Tell the server what changed, through the open connection or a short one.
   if (connection) await connection.state();

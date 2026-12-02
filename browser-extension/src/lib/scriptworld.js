@@ -47,26 +47,52 @@ export function prepare(ms, stale) {
   };
   Promise.prototype.constructor = Gated;
 
+  // What the script set up is kept, so the end can take it all back out of the page:
+  // a timer left ticking or a listener left on a node would otherwise stay for the
+  // page's whole life, even though its gate never lets it run.
+  const timers = [];      // [clear, id]
+  const listeners = [];   // [target, type, wrapped, options]
+  const observers = [];   // [observer, disconnect]
+
   // Timers and the like: the callback only runs while alive. Text to run later is refused.
+  const CLEAR = { setTimeout: 'clearTimeout', setInterval: 'clearInterval', requestAnimationFrame: 'cancelAnimationFrame', requestIdleCallback: 'cancelIdleCallback' };
   for (const name of ['setTimeout', 'setInterval', 'requestAnimationFrame', 'requestIdleCallback', 'queueMicrotask']) {
     const real = g[name];
     if (typeof real !== 'function') continue;
+    const clear = g[CLEAR[name]];
     g[name] = function (fn, ...rest) {
       if (typeof fn !== 'function') throw new TypeError(`${name} needs a function in a page script.`);
-      return apply(real, g, [gate(fn), ...rest]);
+      const id = apply(real, g, [gate(fn), ...rest]);
+      if (typeof clear === 'function') timers[timers.length] = [clear, id];
+      return id;
     };
   }
 
   // Listeners and observers.
   const add = EventTarget.prototype.addEventListener;
   const remove = EventTarget.prototype.removeEventListener;
-  const listener = (fn) => (fn && typeof fn === 'object' && typeof fn.handleEvent === 'function'
-    ? gate(fn.handleEvent.bind(fn)) : gate(fn));
+  // A listener that is an object ({ handleEvent }) gets one wrapper for its whole life, as a
+  // function does: added twice it is still one listener, and it can be taken off again.
+  // handleEvent is read when the event comes, as the browser itself reads it.
+  const listener = (fn) => {
+    if (!fn || typeof fn !== 'object') return gate(fn);
+    let out = gated.get(fn);
+    if (!out) {
+      out = function (event) {
+        if (!alive() || typeof fn.handleEvent !== 'function') return undefined;
+        return apply(fn.handleEvent, fn, [event]);
+      };
+      gated.set(fn, out);
+    }
+    return out;
+  };
   EventTarget.prototype.addEventListener = function (type, fn, options) {
-    return apply(add, this, [type, listener(fn), options]);
+    const wrapped = listener(fn);
+    if (wrapped) listeners[listeners.length] = [this, type, wrapped, options];
+    return apply(add, this, [type, wrapped, options]);
   };
   EventTarget.prototype.removeEventListener = function (type, fn, options) {
-    return apply(remove, this, [type, gated.get(fn) || fn, options]);
+    return apply(remove, this, [type, (fn && gated.get(fn)) || fn, options]);
   };
   for (const name of Object.getOwnPropertyNames(g)) {
     let made;
@@ -77,7 +103,12 @@ export function prepare(ms, stale) {
     }
     if (typeof made !== 'function' || !made.prototype) continue;
     if (/Observer$/.test(name)) {
-      g[name] = new Proxy(made, { construct: (target, args) => Reflect.construct(target, [gate(args[0]), ...args.slice(1)]) });
+      const disconnect = made.prototype.disconnect;
+      g[name] = new Proxy(made, { construct: (target, args, newTarget) => {
+        const observer = Reflect.construct(target, [gate(args[0]), ...args.slice(1)], newTarget === g[name] ? target : newTarget);
+        if (typeof disconnect === 'function') observers[observers.length] = [observer, disconnect];
+        return observer;
+      } });
       continue;
     }
     // onclick, onload and the rest: the handler is gated like any listener.
@@ -97,12 +128,20 @@ export function prepare(ms, stale) {
   // Requests are cut off at the end as well.
   const realFetch = g.fetch;
   if (typeof realFetch === 'function') {
+    const RealRequest = g.Request;
     g.fetch = function (input, init) {
       const control = new AbortController();
-      const outer = init && init.signal;
+      // The caller's own signal still cuts the request: the one in `init`, or else the one a
+      // Request brings with it (a signal given here would otherwise take its place).
+      let outer = init && init.signal;
+      if (!outer && typeof RealRequest === 'function' && input instanceof RealRequest) outer = input.signal;
       if (outer) {
-        if (outer.aborted) control.abort();
-        else apply(add, outer, ['abort', () => control.abort()]);
+        if (outer.aborted) control.abort(outer.reason);
+        else {
+          const pass = () => control.abort(outer.reason);
+          listeners[listeners.length] = [outer, 'abort', pass, undefined];
+          apply(add, outer, ['abort', pass]);
+        }
       }
       requests.add(control);
       return apply(realFetch, g, [input, { ...(init || {}), signal: control.signal }]);
@@ -187,7 +226,13 @@ export function prepare(ms, stale) {
         continue;
       }
       if (typeof value === 'function') guardAll(value.prototype);
-      else if (value && typeof value === 'object') guardAll(protoOf(value));
+      else if (value && typeof value === 'object') {
+        // A plain list or map that happens to be a global is the language's, not the page's.
+        const proto = protoOf(value);
+        const made = proto && describe(proto, 'constructor');
+        const kind = made && typeof made.value === 'function' ? made.value.name : '';
+        if (!LANGUAGE.test(kind)) guardAll(proto);
+      }
     }
   }
   const wreck = (target) => {
@@ -220,6 +265,31 @@ export function prepare(ms, stale) {
     } catch {
       // nothing to cut
     }
+    // Timers stop ticking, listeners come off their nodes, observers stop watching.
+    for (let i = 0; i < timers.length; i += 1) {
+      try {
+        apply(timers[i][0], g, [timers[i][1]]);
+      } catch {
+        // already run
+      }
+    }
+    for (let i = 0; i < listeners.length; i += 1) {
+      try {
+        apply(remove, listeners[i][0], [listeners[i][1], listeners[i][2], listeners[i][3]]);
+      } catch {
+        // the node is gone
+      }
+    }
+    for (let i = 0; i < observers.length; i += 1) {
+      try {
+        apply(observers[i][1], observers[i][0], []);
+      } catch {
+        // never started
+      }
+    }
+    timers.length = 0;
+    listeners.length = 0;
+    observers.length = 0;
     // This world's own copies of click, submit, value and the rest stop working.
     // The page's own scripts have theirs and are not touched. The gated `then`
     // stays: with it nothing waiting ever resumes.
