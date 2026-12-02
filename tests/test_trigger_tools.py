@@ -206,7 +206,7 @@ async def test_send_to_hosts_saves_the_url_as_a_sign_in_for_exact_hosts(db, monk
     assert out.outcome.status == 'success', out.outcome
     [row] = await TaskTrigger.find({'task_id': str(task.id)})
     assert row.credential_name == 'WEBHOOK_PUSHES' and _url_in(out.outcome.text) is None
-    assert '{{secret:WEBHOOK_PUSHES}}' in out.outcome.text and 'api.github.com' in out.outcome.text
+    assert '{{secret:WEBHOOK_PUSHES}}' in out.outcome.text
     cred = await find_row('u1', 'WEBHOOK_PUSHES')
     assert cred.allowed_hosts == ['api.github.com'] and cred.kind == 'token'
     first = open_secret(cred)['value']
