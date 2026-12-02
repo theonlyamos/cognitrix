@@ -986,6 +986,9 @@ async def _enqueue_task_start(
             # Started from a --dangerously-skip-permissions run (or a task
             # run it queued): the worker answers this run's approvals too.
             auto_approve=await _unattended_start(),
+            # The computer is fixed here, with the authority it was checked against above:
+            # a later edit of the task moves the next run, not this one.
+            computer=str(getattr(task, 'computer', None) or ''),
             budget=(
                 budget.model_dump(mode='json', exclude_none=True)
                 if isinstance(budget, TaskBudget)

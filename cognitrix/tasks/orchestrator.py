@@ -153,6 +153,15 @@ def _add_swarm_tools(roster: Sequence[Agent]) -> None:
             agent.tools = [*(agent.tools or []), spawn]
 
 
+def _work_on(task: Any, computer: str) -> None:
+    """This run's copy of the task works on the run's computer (in memory only: the
+    orchestrator never saves the task as a whole)."""
+    try:
+        task.computer = computer or None
+    except Exception:
+        logger.debug('Could not set the run\'s computer on its task', exc_info=True)
+
+
 async def _add_browser_tools(task: Any, roster: Sequence[Agent]) -> None:
     """A task given one of the owner's linked browsers gets the window tools
     that work in its tabs (in memory only), so the plan may name them."""
@@ -1556,6 +1565,7 @@ async def run(
                 acl_team_id=task.team_id,
                 acl_agent_ids=list(task.assigned_agents or []),
                 resume_from_run_id=resume_from_run_id,
+                computer=str(getattr(task, 'computer', None) or ''),
             )
         except ActiveRunExists as exc:
             raise ValueError(f"Task {task.id} already has an active run") from exc
@@ -1567,15 +1577,21 @@ async def run(
         return await TaskRun.get(queued.id)
     run_record = await TaskRun.get(queued.id) or queued
     resume = resume or bool(run_record.resume_from_run_id)
-    # Where this run works is written on the run itself: the task can be edited
-    # while it goes on, and a Stop pressed in the browser is checked against this.
-    run_computer = str(getattr(task, 'computer', None) or '')
-    if run_computer and getattr(run_record, 'computer', None) != run_computer:
+    # Where this run works is chosen once, when the run is let in, and written on the
+    # run. Every step and a Stop pressed in the browser go by that, whatever the task
+    # is changed to while the run goes on. (A run queued before this was written down
+    # takes the task's computer as it is now, once.)
+    saved_computer = getattr(run_record, 'computer', None)
+    if saved_computer is None:
+        run_computer = str(getattr(task, 'computer', None) or '')
         try:
             await TaskRun.update_one({'id': run_record.id}, {'computer': run_computer})
             run_record.computer = run_computer
         except Exception:
             logger.debug('Could not note the run\'s computer', exc_info=True)
+    else:
+        run_computer = str(saved_computer)
+    _work_on(task, run_computer)
 
     run_rec = run_record
     metrics = TaskRunPhaseRecorder(
@@ -1622,6 +1638,7 @@ async def run(
         fresh = await type(task).get(task.id)
         if fresh is not None:
             task = fresh
+            _work_on(task, run_computer)   # the run's computer, not what the task says by now
         if task.status == TaskStatus.CANCELLED:
             logger.info("Task %s cancelled before pickup - skipping run", task.id)
             await _set_run_status(

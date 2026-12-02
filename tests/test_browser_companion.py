@@ -1257,6 +1257,22 @@ async def test_a_site_the_browser_always_allows_needs_no_card(tab):
     out = await access.precheck(SimpleNamespace(name='Ada', owner_id='u1', id='a1'),
                                 {'kind': 'site', 'name': 'wiki.example', 'reason': 'x'})
     assert out.card is None and 'always allows' in str(out.answer)
+    # Asked again by the same worker, the saved list is read again, not remembered.
+    again = await access.precheck(SimpleNamespace(name='Ada', owner_id='u1', id='a1'),
+                                  {'kind': 'site', 'name': 'wiki.example', 'reason': 'x'})
+    assert again.card is None and 'already' in str(again.answer)
+    # The person takes the site off (this worker is not told): the next ask is a fresh request.
+    await PairedDevice.update_one({'id': device.id}, {'sites_json': json.dumps([])})
+    tab.conn.sites = []
+    fresh = await access.precheck(SimpleNamespace(name='Ada', owner_id='u1', id='a1'),
+                                  {'kind': 'site', 'name': 'wiki.example', 'reason': 'x'})
+    assert fresh.card is not None and fresh.target.name == 'wiki.example'
+    from cognitrix.browser import act
+    assert 'wiki.example' not in act.turn_sites('chat-1')
+    # A site the chat itself was given is not asked about again.
+    kept = await access.precheck(SimpleNamespace(name='Ada', owner_id='u1', id='a1'),
+                                 {'kind': 'site', 'name': 'shop.example', 'reason': 'x'})
+    assert kept.card is None and 'already' in str(kept.answer)
 
 
 async def test_only_the_browsers_owner_can_be_asked_for_a_site(tab):
@@ -1608,3 +1624,50 @@ async def test_stop_still_cancels_the_run_after_the_server_restarted_and_the_tas
     run.computer = 'another-browser'
     routes._note_run_browser({'session_id': 'run:r1'}, device_id)
     assert await routes._stop_task_run(device, 'r1') is False
+
+
+async def test_a_run_works_where_it_was_let_in_whatever_the_task_is_changed_to(db, monkeypatch):
+    """The computer is chosen once, at admission, written on the run, and used for the
+    run's copy of the task and for Stop: an edit while the run goes on moves the next run."""
+    from cognitrix.api.routes import computer_devices as routes
+    from cognitrix.api.routes import tasks as task_routes
+    from cognitrix.tasks import orchestrator
+    from cognitrix.tasks.base import Task
+    from cognitrix.tasks.repository import RunRepository
+    from cognitrix.tasks.run import TaskRun, TaskRunStatus
+
+    first = (await _link(powers=['page', 'act']))['device_id']
+    second = (await _link(_ctx(sid='sid-2'), powers=['page', 'act']))['device_id']
+    assert first != second
+    task = Task(title='Restock', description='x', owner_id='u1', computer=first)
+    await task.save()
+    monkeypatch.setattr(task_routes, 'ensure_local_worker', lambda: True)
+    monkeypatch.setattr(task_routes, 'broker_available', lambda: True)
+    queued = await task_routes._enqueue_task_start(task, authority_kind='jwt', authority_id='u1', requested_by='u1')
+    assert (await TaskRun.get(queued.id)).computer == first
+    # The task is moved to the other browser before the worker picks the run up.
+    await Task.update_one({'id': task.id}, {'computer': second})
+    fresh = await Task.get(task.id)
+    orchestrator._work_on(fresh, str((await TaskRun.get(queued.id)).computer))
+    assert fresh.computer == first and (await Task.get(task.id)).computer == second   # in memory only
+
+    async def cancel(_task, found):
+        return SimpleNamespace(status=TaskRunStatus.CANCELLING)
+
+    monkeypatch.setattr(task_routes, 'cancel_active_run', cancel)
+    routes._note_run_browser({'session_id': f'run:{queued.id}'}, second)   # whatever memory says
+    assert await routes._stop_task_run(await store.device_of('u1', first), queued.id) is True
+    assert await routes._stop_task_run(await store.device_of('u1', second), queued.id) is False
+
+    # A run let in for a task without a browser stays without one (an API key's run, say),
+    # even when a signed-in edit gives the task a browser right after.
+    await RunRepository().request_cancel(queued.id, reason='test')
+    plain = Task(title='Plain', description='x', owner_id='u1')
+    await plain.save()
+    run = await task_routes._enqueue_task_start(plain, authority_kind='api_key', authority_id='k1', requested_by='u1')
+    await Task.update_one({'id': plain.id}, {'computer': first})
+    assert (await TaskRun.get(run.id)).computer == ''
+    moved = await Task.get(plain.id)
+    orchestrator._work_on(moved, '')
+    assert moved.computer is None
+    assert await routes._stop_task_run(await store.device_of('u1', first), run.id) is False

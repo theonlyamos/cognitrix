@@ -669,8 +669,13 @@ async def _stop_task_run(device: Any, run_id: str) -> bool:
         # The browser saved on the run when it started comes first: it is the same in
         # every process and after a restart. What this process saw the run's calls go
         # to is next; the task's own setting only counts for a run that has not started.
-        seen = str(getattr(run, 'computer', None) or '') or _run_browsers.get(run_id) or act.run_browser_id(run_id)
-        if (seen or str(getattr(task, 'computer', '') or '')) != str(device.id):
+        saved = getattr(run, 'computer', None)
+        if saved is not None:
+            where = str(saved)   # chosen when the run was let in; '' is a run that uses no browser
+        else:
+            where = (_run_browsers.get(run_id) or act.run_browser_id(run_id)
+                     or str(getattr(task, 'computer', '') or ''))
+        if not where or where != str(device.id):
             return False
         over = (TaskRunStatus.COMPLETED, TaskRunStatus.FAILED, TaskRunStatus.CANCELLED, TaskRunStatus.CANCELLING)
         if run.status in over:
