@@ -177,12 +177,12 @@ def _with_app_screens(prompt, session_id: Any) -> Any:
     return [{'role': 'system', 'content': block}, *prompt]
 
 
-def _browser_block(turn_browser, session_id) -> str:
+def _browser_block(turn_browser, session) -> str:
     """What the agent is told when the chat works in the person's linked browser."""
     if not turn_browser:
         return ''
     from cognitrix.browser import act
-    return act.browser_prompt(turn_browser, act.turn_sites(session_id))
+    return act.browser_prompt(turn_browser, act.turn_sites(act.work_id(session)))
 
 
 def _with_folder_block(prompt, folders, sandbox: tuple | None = None) -> Any:
@@ -1021,9 +1021,10 @@ class Session(Model):
                 logger.debug('Could not load the paired PC', exc_info=True)
         # The person's linked browser picked for this chat: the window tools
         # work in its tabs (cognitrix/browser/act.py). Everything else stays
-        # where it is, so the sandbox carries on as usual. Attended chats only.
+        # where it is, so the sandbox carries on as usual. A task run whose task was
+        # given the browser works there too, on the sites the browser always allows.
         turn_browser = None
-        if self.computer and turn_device is None and interface in ('web', 'ws') \
+        if self.computer and turn_device is None and interface in ('web', 'ws', 'task') \
                 and not getattr(tool_context, 'restricted', False) and not getattr(tool_context, 'sandbox', False):
             try:
                 from cognitrix.browser import act as _browser_act
@@ -1036,7 +1037,7 @@ class Session(Model):
                              if t is not None and t.name.lower() not in have]
                     if extra:
                         agent = agent.model_copy(update={'tools': [*agent.tools, *extra]})
-                    _browser_act.begin_turn(self.id, turn_browser['id'], getattr(agent, 'name', ''),
+                    _browser_act.begin_turn(_browser_act.work_id(self), turn_browser['id'], getattr(agent, 'name', ''),
                                             _browser_act.chat_sites(getattr(self, 'granted_access', None)))
             except Exception:
                 logger.debug('Could not load the linked browser', exc_info=True)
@@ -1250,7 +1251,7 @@ class Session(Model):
         except Exception:
             logger.debug('Project note unavailable', exc_info=True)
         prompt = await agent.get_context_manager().build_prompt(agent, self)
-        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id), artifact_block), turn_note), _browser_block(turn_browser, self.id))
+        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id), artifact_block), turn_note), _browser_block(turn_browser, self))
 
         # Tools set to "never" for this agent aren't offered to the model
         # (the agent loop refuses them too, see safety/permissions.py).
@@ -1645,7 +1646,7 @@ class Session(Model):
 
                                 prompt = await agent.get_context_manager().build_prompt(agent, self)
                                 # Keep the folder list (including any just granted) on every request.
-                                prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id), artifact_block), turn_note), _browser_block(turn_browser, self.id))
+                                prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id), artifact_block), turn_note), _browser_block(turn_browser, self))
                                 continue  # Continue the loop to re-prompt the LLM with the tool result
                             else:
                                 if interface == 'cli':
@@ -1693,7 +1694,7 @@ class Session(Model):
                                        'or give your final answer.]',
                         })
                         prompt = await agent.get_context_manager().build_prompt(agent, self)
-                        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id), artifact_block), turn_note), _browser_block(turn_browser, self.id))
+                        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id), artifact_block), turn_note), _browser_block(turn_browser, self))
                         continue
 
                     # Persist the final assistant text only when this response did
@@ -1742,7 +1743,7 @@ class Session(Model):
                         # answer: keep the turn going so it gets read now
                         # instead of waiting for another turn.
                         prompt = await agent.get_context_manager().build_prompt(agent, self)
-                        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id), artifact_block), turn_note), _browser_block(turn_browser, self.id))
+                        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id), artifact_block), turn_note), _browser_block(turn_browser, self))
                         continue
 
                     if not called_tools:
@@ -1865,7 +1866,7 @@ class Session(Model):
             if turn_browser:
                 try:
                     from cognitrix.browser import act as _browser_act
-                    await _browser_act.end_turn(self.id)
+                    await _browser_act.end_turn(_browser_act.work_id(self))
                 except Exception:
                     logger.debug('Could not close the browser turn', exc_info=True)
 
@@ -1996,8 +1997,8 @@ class Session(Model):
                 import dataclasses as _dc
                 bound = _dc.replace(bound, sandbox=True)
             # A chat that works in the person's browser: the CLI's window tools go there too.
-            from cognitrix.browser.act import turn_browser_id
-            _browser_id = turn_browser_id(self.id)
+            from cognitrix.browser.act import turn_browser_id, work_id
+            _browser_id = turn_browser_id(work_id(self))
             if _browser_id and not getattr(bound, 'browser', None):
                 import dataclasses as _dc
                 bound = _dc.replace(bound, browser=_browser_id)

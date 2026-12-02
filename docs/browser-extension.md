@@ -151,12 +151,52 @@ What keeps it in bounds:
   lets go of a tab a minute after the agent's last step, and when the turn
   ends.
 - Saved sign-ins are never typed into your own browser: you are signed in
-  there already. Page scripts are not run there either.
+  there already.
 - **Pause** or unlinking stops it at once.
+
+### Page scripts
+
+A page script lets an agent read or change a page in one go instead of click
+by click. It is off on every site until you list the site under **Sites where
+agents may run page scripts** in the extension's settings. The reason it is
+per site: a script can press anything on that site as you, and the checks
+above (ask before paying, deleting, typing a password or card number) cannot
+see inside a script. On a site that is not listed the agent is told to use
+the window tools instead. The site still has to be one the agent is allowed
+on.
+
+## Tasks and schedules in your browser
+
+A task can work in one of your browsers. On the task's page, pick the browser
+under **Computer** (it shows as "name (your browser tabs)"). Only a browser
+that lets agents work in tabs can be picked. Runs then open their own tabs in
+that browser, signed in as you. Commands and files stay on the agent's usual
+computer.
+
+- Picking the browser for the task is the permission: there is no extra
+  switch. A run may use the sites the browser always allows. For any other
+  site the run asks, and the card waits in your Inbox.
+- Every step of a run sees the tabs the earlier steps opened.
+- Steps that pay, order or delete, and typing a password or card number,
+  still ask first.
+- If the browser is closed when a run starts, the run waits for it up to 30
+  minutes, then tells you.
+- **Stop** in a tab cancels the run.
+
+## Teach a task
+
+Show a task once and keep it as a skill. Click the record button at the top
+of the side panel, do the task in the tab, then press **Done**. The panel
+lists what it saw (clicks, typing, Enter, pages you moved to). Give the task
+a name, add anything that changes each time, and an agent drafts a skill you
+can edit before saving. It is saved as one of your own skills.
+
+Passwords and card numbers are never recorded, only that one was typed. Nothing leaves the browser until you send the steps for a draft.
 
 Not built yet: taking over from the agent mid-step and handing back, a live
 view of the tab inside the chat, a log of the agent's steps in the extension,
-and scheduled tasks that use your browser.
+a way for other automation tools to drive the browser through the extension,
+and a listing in the Edge Add-ons store.
 
 ## What is shared, and when
 
@@ -193,8 +233,13 @@ and scheduled tasks that use your browser.
   streams `start`, `chunk`, `waiting`, `stopped`, `error` and `done`. Page pictures are files under the server's
   work folder (`browser-shots/`), the newest 400 per person, removed with the account. A linked browser is a paired device with client `browser`
   and the powers `page` and `act`. It can be a chat's computer (then only the
-  window tools go to it, `cognitrix/browser/act.py`), never a project's or a
-  task's, and it never gets files or commands.
+  window tools go to it, `cognitrix/browser/act.py`) or a task's, never a
+  project's, and it never gets files or commands. A task run's tabs and
+  waiting steps are keyed by the run (`act.work_id`), since each step is its
+  own short-lived chat; the task worker reaches the browser through the web
+  process (relay ops `status`, `call`, `tell`). `/browser/teach/draft` turns
+  recorded steps (`src/lib/record.js`, cleaned by `cognitrix/browser/teach.py`)
+  into a draft skill.
 - Acting: the server sends window tool calls over the device socket with the
   chat's allowed sites; `src/driver.js` runs them through `chrome.debugger`
   and is the one that checks the site and spots steps that need an OK. It

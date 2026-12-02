@@ -293,7 +293,15 @@ async def _create(client: Any, params: dict[str, Any]):
             if retry_output_tokens is not None:
                 params = {**params, 'max_tokens': retry_output_tokens}
         try:
-            return await client.messages.create(**params)
+            try:
+                return await client.messages.create(**params)
+            except ValueError as e:
+                # The SDK refuses a plain call whose max_tokens could take over
+                # ten minutes. Stream it and hand back the whole message instead.
+                if params.get('stream') or 'Streaming is required' not in str(e):
+                    raise
+                async with client.messages.stream(**params) as events:
+                    return await events.get_final_message()
         except (anthropic.RateLimitError, anthropic.APITimeoutError,
                 anthropic.APIConnectionError, anthropic.InternalServerError) as e:
             if accounting is not None:

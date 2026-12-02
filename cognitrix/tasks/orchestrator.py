@@ -97,6 +97,7 @@ _automation_brief: ContextVar[str] = ContextVar('task_automation_brief', default
 # Set for the run of a swarm task (Task.swarm): tells step agents they may
 # split a step across parallel workers.
 _swarm_note: ContextVar[str] = ContextVar('task_swarm_note', default='')
+_browser_note: ContextVar[str] = ContextVar('task_browser_note', default='')
 
 SWARM_TASK_NOTE = (
     'This is a swarm task. When a step splits into independent parts, or repeats the same work over a '
@@ -134,7 +135,7 @@ async def task_memory_note(task: Any) -> str:
 
 
 def _with_automation_brief(text: str) -> str:
-    brief = '\n\n'.join(part for part in (_automation_brief.get(), _swarm_note.get(), _memory_note.get()) if part)
+    brief = '\n\n'.join(part for part in (_automation_brief.get(), _swarm_note.get(), _browser_note.get(), _memory_note.get()) if part)
     return f"{text}\n\n{brief}" if brief else text
 
 
@@ -150,6 +151,30 @@ def _add_swarm_tools(roster: Sequence[Agent]) -> None:
             continue
         if not any(tool.name == spawn.name for tool in agent.tools or []):
             agent.tools = [*(agent.tools or []), spawn]
+
+
+async def _add_browser_tools(task: Any, roster: Sequence[Agent]) -> None:
+    """A task given one of the owner's linked browsers gets the window tools
+    that work in its tabs (in memory only), so the plan may name them."""
+    computer = getattr(task, 'computer', None)
+    if not computer:
+        return
+    from cognitrix.browser import act
+    from cognitrix.tools.base import ToolManager
+
+    browser = await act.browser_view(getattr(task, 'owner_id', None), computer)
+    if not browser:
+        return
+    _browser_note.set(
+        f"This task works in {browser.get('name') or 'the browser'}, the person's own browser, not on a computer "
+        'of your own. The window tools (List Windows, Open App with a web address, Look At Window, Click Element, '
+        'Set Text and the rest) work in its tabs.')
+    extra = [tool for tool in (ToolManager.get_by_name(name) for name in act.tool_keys()) if tool is not None]
+    for agent in roster:
+        if not getattr(agent.llm, 'supports_tool_use', False):
+            continue
+        have = {tool.name for tool in agent.tools or []}
+        agent.tools = [*(agent.tools or []), *(tool for tool in extra if tool.name not in have)]
 
 
 CHECKIN_FAST_KINDS = ('schedule', 'wake', 'email', 'webhook')
@@ -1609,6 +1634,11 @@ async def run(
         except Exception:
             logger.exception("Task %s: could not read saved memories", task.id)
             _memory_note.set('')
+        _browser_note.set('')
+        try:
+            await _add_browser_tools(task, roster)
+        except Exception:
+            logger.exception("Task %s: could not load the linked browser", task.id)
         _swarm_note.set('')
         if getattr(task, 'swarm', False) and not getattr(task, 'standing_agent_id', None):
             _add_swarm_tools(roster)

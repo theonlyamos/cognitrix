@@ -297,6 +297,13 @@ async def relay_call(request: Request) -> dict[str, Any]:
     device_id = str(data.get('device_id') or '')
     if data.get('op') == 'status':
         return await status(device_id) or {'online': False}
+    if data.get('op') == 'tell':
+        # A task run's turn in a linked browser ended: the browser lets go of its tabs.
+        message = data.get('message') if isinstance(data.get('message'), dict) else {}
+        if message.get('type') != 'turn_end':
+            raise HTTPException(status_code=400, detail='Unknown message')
+        return {'told': await hub.tell(device_id, {'type': 'turn_end', 'session_id': str(message.get('session_id') or '')[:80],
+                                                   'turn': str(message.get('turn') or '')[:40]})}
     if data.get('op') != 'call':
         raise HTTPException(status_code=400, detail='Unknown op')
     try:
@@ -305,7 +312,7 @@ async def relay_call(request: Request) -> dict[str, Any]:
             ctx=data.get('ctx') or {}, timeout=min(float(data.get('timeout') or 150), 900))
     except DeviceUnavailable as exc:
         # Only the reason the hub gives (offline, paused, no_<power>, or a sentence for the person).
-        return {'error': exc.args[0] if exc.args else 'offline'}
+        return {'error': exc.args[0] if exc.args else 'offline', 'detail': str(getattr(exc, 'detail', '') or '')}
     return {'text': text, 'images': images}
 
 
@@ -625,6 +632,23 @@ async def prove_same_server(body: ProveBody) -> dict[str, str]:
         raise _pairing_error(exc) from None
 
 
+async def _stop_task_run(device: Any, run_id: str) -> None:
+    """Cancel the task run a browser's Stop names, when it is its owner's own
+    task and that task works in this browser."""
+    try:
+        from cognitrix.api.routes.tasks import _active_run, cancel_active_run
+        from cognitrix.tasks.base import Task
+
+        found = await Task.find({'owner_id': str(device.user_id), 'computer': str(device.id)})
+        for task in found or []:
+            run = await _active_run(task.id)
+            if run is not None and str(run.id) == run_id:
+                await cancel_active_run(task, run)
+                return
+    except Exception:
+        logger.debug('Could not stop the task run from the browser', exc_info=True)
+
+
 @devices_api.websocket('/connect')
 async def connect(websocket: WebSocket) -> None:
     """A paired PC's connection. Its first message proves which PC it is."""
@@ -719,7 +743,11 @@ async def connect(websocket: WebSocket) -> None:
                 from cognitrix.sessions import runs as chat_runs
                 stop_sid = str(message.get('session_id') or '')[:80]
                 stop_turn = str(message.get('turn') or '')[:40]
-                if stop_from_browser(device.id, stop_sid, stop_turn):
+                if stop_sid.startswith('run:'):
+                    # A task run working in this browser: Stop cancels the run.
+                    stop_from_browser(device.id, stop_sid, stop_turn)
+                    await _stop_task_run(device, stop_sid[4:])
+                elif stop_from_browser(device.id, stop_sid, stop_turn):
                     chat_runs.stop_run(str(device.user_id), stop_sid)
                 # Heard: the browser keeps a Stop until it is told so (or the turn ends).
                 try:

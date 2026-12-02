@@ -21,6 +21,20 @@ def _llm(reply):
     return call
 
 
+def _llm_about(reply, word):
+    """Like ``_llm``, with each card's ids set to the listed memories that hold
+    ``word``. The list is newest first to the second, so a fixed 'm1', 'm2'
+    names different memories when the clock ticks between two saves."""
+    import re
+
+    async def call(messages, stream=False):
+        text = '\n'.join(str(m.get('content', '')) for m in messages)
+        ids = re.findall(rf'^(m\d+) \|[^\n]*{re.escape(word)}', text, flags=re.M)
+        cards_ = [{**card, 'ids': ids} for card in reply['cards']]
+        return SimpleNamespace(llm_response=json.dumps({**reply, 'cards': cards_}), error=None)
+    return call
+
+
 AGENT = SimpleNamespace(id='a1', memory={})
 
 
@@ -93,7 +107,7 @@ async def test_a_card_is_not_used_once_a_memory_behind_it_changes(tmp_path, monk
     await saved.add('u1', 'Kofi prefers calls after 2 PM.', source='user', kind='person')
     await saved.add('u1', 'Likes tea.', source='user')
     reply = {'cards': [{'kind': 'person', 'name': 'Kofi Mensah', 'ids': ['m1', 'm2'], 'summary': 'Runs finance.'}]}
-    await cards.refresh('u1', _llm(reply))
+    await cards.refresh('u1', _llm_about(reply, 'Kofi'))
     assert 'Runs finance' in await cards.prompt_block('u1', AGENT, 'email Kofi Mensah')
 
     # Moved to one agent by the tidy-up (which leaves cards for its own rewrite): the card
@@ -104,7 +118,7 @@ async def test_a_card_is_not_used_once_a_memory_behind_it_changes(tmp_path, monk
 
     # The same change by the person drops the written card at once.
     await saved.update(await Memory.get(first.id), scope='global')
-    await cards.refresh('u1', _llm(reply))
+    await cards.refresh('u1', _llm_about(reply, 'Kofi'))
     assert 'Runs finance' in await cards.prompt_block('u1', AGENT, 'email Kofi Mensah')
     await saved.update(await Memory.get(first.id), content='Kofi Mensah left Acme.', by='user')
     assert await cards.cards_for('u1') == []

@@ -1,8 +1,9 @@
 // The side panel: ask an agent about the page you are on, and send pages on.
 
-import { ApiError, ask, lists, send, stop } from './lib/api.js';
+import { ApiError, ask, json, lists, send, stop } from './lib/api.js';
 import { escapeHtml, renderMarkdown, withoutThinking } from './lib/markdown.js';
 import { MAX_TEXT, readPage } from './lib/page.js';
+import { addStep, record, stepText, stopRecording } from './lib/record.js';
 import { capture } from './lib/shot.js';
 import { KINDS, doneText, nameOf, sendBody, targetOf, webLink, whatIsSent } from './lib/send.js';
 import { hostOf, originPattern, readable } from './lib/server.js';
@@ -640,6 +641,108 @@ $('send-cancel').onclick = dropSend;
 $('send-dialog').addEventListener('close', () => {
   state.sendPage = null; // nothing read from a page is kept once the dialog is gone
 });
+// ---------------------------------------------------------------------------
+// Teach a task: the person shows it once in the tab; a skill is written from it
+// ---------------------------------------------------------------------------
+
+function teachBanner() {
+  const n = state.teach.steps.filter((step) => step.kind !== 'window_opened').length;
+  banner(`Recording what you do in this tab${n ? ` (${n} step${n === 1 ? '' : 's'} so far)` : ''}. Do the task once, then press Done. `
+    + 'Passwords and card numbers are never recorded.', 'warn', [['Done', finishTeach, true], ['Cancel', cancelTeach]]);
+}
+
+async function startTeach() {
+  if (state.teach || state.busy) return;
+  const tab = state.tab;
+  if (!tab?.canRead) {
+    banner('To teach a task, share this tab first: click the Cognitrix button in the toolbar while you are on it.', 'warn');
+    return;
+  }
+  if (state.config?.paused) {
+    banner(PAUSED, 'warn', [['Settings', openSettings]]);
+    return;
+  }
+  if (!(await inject(tab.id, record))) {
+    banner('This page cannot be recorded.', 'warn');
+    return;
+  }
+  state.teach = { tabId: tab.id, steps: [{ kind: 'window_opened', app: hostOf(tab.url), window: tab.title || '' }] };
+  teachBanner();
+}
+
+async function cancelTeach() {
+  if (state.teach) await inject(state.teach.tabId, stopRecording);
+  state.teach = null;
+  banner('');
+}
+
+async function finishTeach() {
+  if (!state.teach) return;
+  await inject(state.teach.tabId, stopRecording);
+  banner('');
+  const steps = state.teach.steps;
+  if (!steps.some((step) => step.kind !== 'window_opened')) {
+    state.teach = null;
+    banner('Nothing was recorded. Press the record button and do the task in the tab.', 'warn');
+    return;
+  }
+  $('teach-steps').textContent = steps.map(stepText).filter(Boolean).slice(0, 40).join(' · ');
+  $('teach-ask').classList.remove('hidden');
+  $('teach-draft').classList.add('hidden');
+  $('teach-error').classList.add('hidden');
+  $('teach-title').value = '';
+  $('teach-note').value = '';
+  $('teach-go').textContent = 'Write the skill';
+  $('teach-go').disabled = false;
+  $('teach-dialog').showModal();
+}
+
+function teachError(error) {
+  $('teach-error').textContent = explain(error);
+  $('teach-error').classList.remove('hidden');
+}
+
+$('teach').onclick = startTeach;
+$('teach-cancel').onclick = () => $('teach-dialog').close();
+$('teach-dialog').addEventListener('close', () => {
+  state.teach = null; // what was recorded is not kept once the dialog is gone
+});
+$('teach-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (!state.teach) return;
+  $('teach-error').classList.add('hidden');
+  $('teach-go').disabled = true;
+  try {
+    if ($('teach-draft').classList.contains('hidden')) {
+      // First press: a model writes the skill from the steps. Nothing is saved yet.
+      const draft = await json('/browser/teach/draft', { method: 'POST', body: {
+        steps: state.teach.steps, title: $('teach-title').value.trim(), note: $('teach-note').value.trim(),
+        agent_id: $('agent').value || undefined } });
+      $('teach-name').value = draft.name || '';
+      $('teach-description').value = draft.description || '';
+      $('teach-body').value = draft.body || '';
+      $('teach-ask').classList.add('hidden');
+      $('teach-draft').classList.remove('hidden');
+      $('teach-go').textContent = 'Save skill';
+    } else {
+      await json('/skills/mine', { method: 'POST', body: {
+        name: $('teach-name').value.trim(), description: $('teach-description').value.trim(), body: $('teach-body').value } });
+      const name = $('teach-name').value.trim();
+      $('teach-dialog').close();
+      banner(`Saved the skill "${name}". Your agents can use it from now on; edit it under Skills in Cognitrix.`, '');
+    }
+  } catch (error) {
+    teachError(error);
+  } finally {
+    $('teach-go').disabled = false;
+  }
+});
+chrome.runtime.onMessage.addListener((message, sender) => {
+  if (message?.type !== 'teach-step' || !state.teach || sender.tab?.id !== state.teach.tabId) return;
+  addStep(state.teach.steps, message.step);
+  if (!$('teach-dialog').open) teachBanner();
+});
+
 $('settings').onclick = openSettings;
 $('new').onclick = newChat;
 $('sendto').onclick = () => openSend(null);
@@ -658,6 +761,13 @@ $('input').onkeydown = (event) => {
 };
 
 chrome.tabs.onActivated.addListener(() => lookAtTab());
+chrome.tabs.onUpdated.addListener(async (tabId, change, tab) => {
+  // While a task is being taught, a new page in that tab is recorded too.
+  if (state.teach && tabId === state.teach.tabId && change.status === 'complete' && !$('teach-dialog').open) {
+    if (await inject(tabId, record)) addStep(state.teach.steps, { kind: 'window_opened', app: hostOf(tab.url || ''), window: tab.title || '' });
+    else banner('This page cannot be recorded. Go back to a page you shared, or press Done.', 'warn', [['Done', finishTeach, true], ['Cancel', cancelTeach]]);
+  }
+});
 chrome.tabs.onUpdated.addListener((tabId, change) => {
   if (state.tab && tabId === state.tab.id && (change.status === 'complete' || change.title || change.url)) lookAtTab();
 });

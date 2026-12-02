@@ -170,6 +170,41 @@ async def test_non_streaming_reply():
 
 
 @pytest.mark.asyncio
+async def test_a_plain_call_the_sdk_says_must_stream_is_streamed_whole():
+    """A large max_tokens makes the SDK refuse a plain call before sending it."""
+    message = NS(
+        content=[NS(type='text', text='Drafted')], stop_reason='end_turn',
+        usage=NS(input_tokens=3, cache_read_input_tokens=0, cache_creation_input_tokens=0, output_tokens=7),
+    )
+    client = _Client(error=ValueError('Streaming is required for operations that may take longer than 10 minutes.'))
+    streamed = []
+
+    class Whole:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def get_final_message(self):
+            return message
+
+    def stream(**params):
+        streamed.append(params)
+        return Whole()
+
+    client.messages.stream = stream
+    reply = await native.respond(client, {'model': 'm', 'messages': [], 'max_tokens': 32000})
+    assert reply.llm_response == 'Drafted' and streamed[0]['max_tokens'] == 32000
+
+    # Any other ValueError is not swallowed into a second request.
+    other = _Client(error=ValueError('bad request shape'))
+    other.messages.stream = stream
+    await native.respond(other, {'model': 'm', 'messages': []})
+    assert len(streamed) == 1
+
+
+@pytest.mark.asyncio
 async def test_a_rejected_native_request_falls_back_to_the_compatible_endpoint():
     import anthropic
     import httpx2

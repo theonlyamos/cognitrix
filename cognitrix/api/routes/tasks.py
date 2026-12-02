@@ -719,12 +719,17 @@ async def save_task(request: Request, task: Task, background_tasks: BackgroundTa
         task.owner_id = _user_key(ctx)
     await _check_task_references(ctx, task)
     if task.computer:
-        # Only one of the owner's own paired PCs.
-        from cognitrix.computer.paired import is_browser
-        from cognitrix.computer.paired.store import device_of
+        # Only one of the owner's own paired PCs, or one of their linked browsers that lets agents
+        # work in tabs. Picking a browser is the person saying this task may use it unattended.
+        from cognitrix.computer.paired import ACT, is_browser
+        from cognitrix.computer.paired.store import device_of, powers_of
         device = await device_of(task.owner_id, task.computer)
-        if device is None or is_browser(device):
+        if device is None:
             raise HTTPException(status_code=422, detail='That PC is not one of yours.')
+        if is_browser(device):
+            from cognitrix.browser import companion_on
+            if not companion_on() or ACT not in powers_of(device):
+                raise HTTPException(status_code=422, detail="That browser can't let agents work in its tabs.")
     if task.project_id:
         from cognitrix.projects.store import project_of
         project = await project_of(task.owner_id, task.project_id)

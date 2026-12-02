@@ -389,3 +389,20 @@ test('Space or Enter on a focused button asks like a click on it would', () => {
   assert.equal(activates(parseKeys('ctrl+a')), false);
   assert.equal(activates(parseKeys('tab')), false);
 });
+
+test('teaching a task keeps the steps short and tidy', async () => {
+  const { addStep, stepText, MAX_STEPS } = await import('../src/lib/record.js');
+  const steps = [];
+  addStep(steps, { kind: 'window_opened', app: 'shop.example', window: 'Shop' });
+  addStep(steps, { kind: 'window_opened', app: 'shop.example', window: 'Shop' });   // the same page again
+  addStep(steps, { kind: 'type', text: 'Ad', target: 'the field "Name"', app: 'shop.example' });
+  addStep(steps, { kind: 'type', text: 'Ada', target: 'the field "Name"', app: 'shop.example' }); // typed on in the same field
+  addStep(steps, { kind: 'click', target: 'the button "Save"', app: 'shop.example' });
+  addStep(steps, null);
+  addStep(steps, { nothing: true });
+  assert.deepEqual(steps.map((s) => s.kind), ['window_opened', 'type', 'click']);
+  assert.equal(steps[1].text, 'Ada');
+  assert.deepEqual(steps.map(stepText), ['Page: Shop', 'Type "Ada" into the field "Name"', 'Click the button "Save"']);
+  for (let i = 0; i < MAX_STEPS + 50; i += 1) addStep(steps, { kind: 'key', keys: 'Enter' });
+  assert.equal(steps.length, MAX_STEPS);
+});

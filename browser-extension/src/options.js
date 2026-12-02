@@ -67,6 +67,24 @@ async function draw() {
     none.textContent = 'None yet.';
     list.append(none);
   }
+  const scripts = $('script-sites');
+  scripts.replaceChildren();
+  for (const site of cleanSites(config.scriptSites)) {
+    const row = document.createElement('li');
+    const name = document.createElement('span');
+    name.textContent = site;
+    const remove = document.createElement('button');
+    remove.textContent = 'Remove';
+    remove.onclick = async () => save({ scriptSites: cleanSites((await load()).scriptSites).filter((item) => item !== site) });
+    row.append(name, remove);
+    scripts.append(row);
+  }
+  if (!scripts.children.length) {
+    const none = document.createElement('li');
+    none.className = 'muted small';
+    none.textContent = 'None: page scripts are off.';
+    scripts.append(none);
+  }
 }
 
 /** The typed server, allowed to be reached. Asked from a click so the browser can prompt. */
@@ -186,6 +204,21 @@ $('site-add').onclick = async () => {
 };
 $('site-new').onkeydown = (event) => {
   if (event.key === 'Enter') $('site-add').click();
+};
+$('script-site-add').onclick = async () => {
+  const site = cleanSite($('script-site-new').value);
+  const config = await load();
+  const never = site ? neverAllowed(`https://${site}/`, config.server) : 'Type a site like example.com.';
+  if (never) {
+    note('script-sites-note', never, 'bad');
+    return;
+  }
+  note('script-sites-note', '');
+  $('script-site-new').value = '';
+  await save({ scriptSites: cleanSites([...(config.scriptSites || []), site]) });
+};
+$('script-site-new').onkeydown = (event) => {
+  if (event.key === 'Enter') $('script-site-add').click();
 };
 $('anysite').onchange = async () => {
   if ($('anysite').checked) {

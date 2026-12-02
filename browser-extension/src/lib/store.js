@@ -13,6 +13,7 @@ export const DEFAULTS = {
   paused: false,
   askSites: true,    // "Ask before a new site": agents only work on sites allowed here or in the chat
   sites: [],         // with askSites: the sites agents are always allowed on in this browser
+  scriptSites: [],   // sites where agents may also run page scripts (off everywhere until added)
   agentId: '',
   projectId: '',
 };
@@ -32,7 +33,7 @@ export async function save(patch) {
 export async function forgetLink(only) {
   if (only && !(await sameLink(only))) return false;
   // The always-allowed sites go with the link: a new link starts with none.
-  await chrome.storage.local.set({ token: '', deviceToken: '', deviceId: '', account: '', sites: [] });
+  await chrome.storage.local.set({ token: '', deviceToken: '', deviceId: '', account: '', sites: [], scriptSites: [] });
   return true;
 }
 

@@ -310,6 +310,11 @@ async def wait_before_step(device_id: Any, *, task_id: Any, user_id: Any) -> str
     except Exception:
         logger.debug('Could not look up the PC', exc_info=True)
     ctx = SimpleNamespace(task_id=task_id, user_id=user_id)
+    try:
+        from cognitrix.computer.paired import is_browser
+        ctx.browser = device is not None and is_browser(device)
+    except Exception:
+        ctx.browser = False
     if await _wait_for(device_id, ctx, label):
         return None
     return _unavailable('offline', label)
@@ -339,7 +344,9 @@ async def _wait_for(device_id: Any, ctx: Any, label: str, *, longest: float | No
             await create_notification(
                 str(ctx.user_id), f'{label} is offline',
                 f'A task waited {int(wait // 60) or 1} minutes for {label} to come online, then stopped using it. '
-                'Start the Cognitrix desktop app (or `cognitrix connect`) on that PC and run the task again.',
+                + ('Open that browser, with the Cognitrix extension linked, and run the task again.'
+                 if getattr(ctx, 'browser', False) else
+                 'Start the Cognitrix desktop app (or `cognitrix connect`) on that PC and run the task again.'),
                 task_id=str(ctx.task_id), urgent=True)
     except Exception:
         logger.debug('Could not tell the person the PC stayed offline', exc_info=True)

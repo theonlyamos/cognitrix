@@ -735,14 +735,162 @@ async def test_a_yes_for_one_browser_is_not_a_yes_in_another(tab):
     assert tab.calls[-1]['ctx']['commit_ok'] is False
 
 
-async def test_saved_sign_ins_and_page_scripts_never_go_to_the_persons_browser(tab):
+async def test_saved_sign_ins_never_go_to_the_persons_browser(tab):
     from cognitrix.browser import act
 
     out = await act.run_in_browser('Type In Window', {'window_id': 3, 'text': '{{secret:bank password}}'})
     assert out.startswith('Error:') and 'sign-ins' in out
-    out = await act.run_in_browser('Run Page Script', {'window_id': 3, 'script': '1'})
-    assert out.startswith('Error:')
     assert tab.calls == []
+
+
+async def test_a_page_script_runs_only_where_the_person_turned_scripts_on(tab):
+    """The browser decides (its own list of sites): the server sends the call and explains a refusal."""
+    from cognitrix.browser import act
+
+    assert 'run_page_script' in act.tool_keys()
+    tab.replies = [{'ok': False, 'error': 'scripts_off:shop.example'},
+                   {'ok': True, 'text': 'Ran in the page "Shop" (https://shop.example/). It returned ...'}]
+    out = await act.run_in_browser('Run Page Script', {'window_id': 3, 'code': 'return 1'})
+    assert out.startswith('Error: Page scripts are off for shop.example') and 'window tools' in out
+    assert 'Ran in the page' in await act.run_in_browser('Run Page Script', {'window_id': 3, 'code': 'return 1'})
+    assert [c['tool'] for c in tab.calls] == ['Run Page Script'] * 2 and tab.calls[0]['args']['code'] == 'return 1'
+
+
+def test_steps_taught_in_a_browser_keep_only_what_a_step_may_hold():
+    from cognitrix.browser import teach
+    from cognitrix.computer.sandbox.recorder import steps_as_text
+
+    steps = teach.clean_steps([
+        {'kind': 'window_opened', 'app': 'shop.example', 'window': 'Shop', 'html': '<b>x</b>'},
+        {'kind': 'click', 'target': 'the button "Invoices"', 'app': 'shop.example', 'window': 'Shop', 'at': [1, 2]},
+        {'kind': 'type', 'text': '{password}', 'target': 'the field "Password"', 'app': 'shop.example'},
+        {'kind': 'key', 'keys': 'Enter'}, {'kind': 'key', 'keys': 'ctrl+w'}, {'kind': 'eval', 'code': 'x'}, 'nope',
+        {'kind': 'type', 'text': 'a' * 900, 'target': 'x'},
+    ])
+    assert [s['kind'] for s in steps] == ['window_opened', 'click', 'type', 'key', 'type']
+    assert 'html' not in steps[0] and 'at' not in steps[1] and len(steps[4]['text']) == 300
+    text = steps_as_text(steps)
+    assert 'Click the button "Invoices" in shop.example' in text and "Type '{password}'" in text
+    assert teach.clean_steps(None) == [] and len(teach.clean_steps([{'kind': 'key', 'keys': 'Enter'}] * 900)) == 400
+
+
+async def test_a_taught_task_becomes_a_draft_skill_for_a_linked_browser_only(db, monkeypatch):
+    from cognitrix.api.routes import browser as routes
+    from cognitrix.api.routes import computer_sandbox
+
+    async def no_agent(ctx, agent_id, desktop):
+        return None
+
+    monkeypatch.setattr(computer_sandbox, '_teaching_agent', no_agent)
+    body = routes.TeachBody(title='Download the invoice', steps=[
+        {'kind': 'window_opened', 'app': 'shop.example', 'window': 'Shop'},
+        {'kind': 'click', 'target': 'the link "Invoices"', 'app': 'shop.example', 'window': 'Shop'}])
+    with pytest.raises(HTTPException) as unlinked:
+        await routes.teach_draft(body, _ctx())
+    assert unlinked.value.status_code in (403, 409)
+    await _link(powers=['act'])           # page sharing is not needed: nothing is read from the page
+    out = await routes.teach_draft(body, _ctx())
+    assert out['name'] == 'download-the-invoice' and 'the link "Invoices"' in out['body']
+    assert "person's own web browser" in out['body']
+    with pytest.raises(HTTPException) as empty:
+        await routes.teach_draft(routes.TeachBody(steps=[{'kind': 'window_opened', 'app': 'a'}]), _ctx())
+    assert empty.value.status_code == 422
+
+
+async def test_a_task_can_be_given_a_browser_that_lets_agents_work_in_tabs(db):
+    """Only the owner's own, and only one that can act. A PC check stays as it was."""
+    from cognitrix.computer.paired import ACT, is_browser
+
+    act_id = (await _link(powers=['page', 'act']))['device_id']
+    device = await store.device_of('u1', act_id)
+    assert is_browser(device) and ACT in store.powers_of(device)
+    assert await store.device_of('u2', act_id) is None
+
+
+async def test_a_turn_ending_in_the_task_worker_reaches_the_browser_through_the_web_process(db, monkeypatch):
+    from cognitrix.browser import act
+    from cognitrix.computer.paired import relay
+
+    sent = []
+
+    async def send(op, payload, timeout=30.0):
+        sent.append((op, payload))
+        return {'told': True}
+
+    monkeypatch.setattr(relay, 'send', send)
+    monkeypatch.setattr(hub, 'serving', False)
+    act.begin_turn('run-chat', 'dev-9', 'Ada', [])
+    turn = act._turns['run-chat']['turn']
+    await act.end_turn('run-chat')
+    assert sent == [('tell', {'device_id': 'dev-9', 'message': {'type': 'turn_end', 'session_id': 'run-chat', 'turn': turn}})]
+
+
+def test_every_step_of_a_task_run_keeps_the_same_tabs():
+    """Each step is its own short-lived chat, so tabs belong to the run."""
+    from cognitrix.browser import act
+    from cognitrix.tools.utils import ToolExecutionContext
+
+    assert act.work_id(ToolExecutionContext(session_id='chat-1')) == 'chat-1'
+    assert act.work_id(ToolExecutionContext(task_id='t1', run_id='r1')) == 'run:r1'
+    step_one = SimpleNamespace(id='a', task_id='t1', run_id='r1')
+    step_two = SimpleNamespace(id='b', task_id='t1', run_id='r1')
+    assert act.work_id(step_one) == act.work_id(step_two) == 'run:r1'
+    assert act.work_id(SimpleNamespace(id='chat-2', task_id=None, run_id=None)) == 'chat-2'
+    assert act.work_id(ToolExecutionContext()) == ''
+
+
+async def test_a_task_on_a_browser_gets_the_window_tools_and_is_told_where_it_works(db):
+    from cognitrix.browser import act
+    from cognitrix.tasks import orchestrator
+    from cognitrix.tools.base import ToolManager
+
+    device_id = (await _link(powers=['page', 'act']))['device_id']
+    agent = SimpleNamespace(llm=SimpleNamespace(supports_tool_use=True), tools=[ToolManager.get_by_name('open_app')])
+    plain = SimpleNamespace(llm=SimpleNamespace(supports_tool_use=False), tools=[])
+    orchestrator._browser_note.set('')
+    await orchestrator._add_browser_tools(SimpleNamespace(owner_id='u1', computer=device_id), [agent, plain])
+    names = [tool.name for tool in agent.tools]
+    assert {'Look At Window', 'Run Page Script', 'Request Access'} <= set(names)
+    assert len(names) == len(set(names)) == len(act.tool_keys())
+    assert plain.tools == []
+    assert "the person's own browser" in orchestrator._browser_note.get()
+
+    # Somebody else's browser, a PC id, or no computer: nothing is added.
+    for task in (SimpleNamespace(owner_id='u2', computer=device_id), SimpleNamespace(owner_id='u1', computer='pc-1'),
+                 SimpleNamespace(owner_id='u1', computer=None)):
+        other = SimpleNamespace(llm=SimpleNamespace(supports_tool_use=True), tools=[])
+        orchestrator._browser_note.set('')
+        await orchestrator._add_browser_tools(task, [other])
+        assert other.tools == [] and orchestrator._browser_note.get() == ''
+
+
+async def test_stop_in_a_tab_cancels_the_task_run_working_there(db, monkeypatch):
+    from cognitrix.api.routes import computer_devices as routes
+    from cognitrix.api.routes import tasks as task_routes
+    from cognitrix.tasks.base import Task
+
+    device_id = (await _link(powers=['page', 'act']))['device_id']
+    device = await store.device_of('u1', device_id)
+    mine = Task(title='Mine', description='x', owner_id='u1', computer=device_id)
+    await mine.save()
+    elsewhere = Task(title='Other', description='x', owner_id='u1')
+    await elsewhere.save()
+    runs = {str(mine.id): SimpleNamespace(id='r1'), str(elsewhere.id): SimpleNamespace(id='r2')}
+    cancelled = []
+
+    async def active(task_id):
+        return runs.get(str(task_id))
+
+    async def cancel(task, run):
+        cancelled.append((str(task.id), run.id))
+
+    monkeypatch.setattr(task_routes, '_active_run', active)
+    monkeypatch.setattr(task_routes, 'cancel_active_run', cancel)
+    await routes._stop_task_run(device, 'r2')   # a run that does not work in this browser
+    await routes._stop_task_run(device, 'nope')
+    assert cancelled == []
+    await routes._stop_task_run(device, 'r1')
+    assert cancelled == [(str(mine.id), 'r1')]
 
 
 async def test_an_offline_paused_or_switched_off_browser_says_so(tab):
@@ -1072,3 +1220,22 @@ async def test_working_in_a_tab_needs_no_page_sharing(db, turns):
         await _ask(routes.AskBody(agent_id='a1', message='What is this?', page=routes.Page(**PAGE)))
     assert no_page.value.status_code == 403
     assert await routes._linked(_ctx(), page=False) is not None
+
+
+async def test_a_task_that_gives_up_on_a_closed_browser_says_to_open_it(db, monkeypatch):
+    from cognitrix.computer.paired import turn
+    from cognitrix.tasks import automation
+
+    told = []
+
+    async def fake_notify(user_id, title, message, **kw):
+        told.append(message)
+
+    monkeypatch.setattr(automation, 'create_notification', fake_notify)
+    monkeypatch.setenv('COGNITRIX_PAIRED_TASK_WAIT_S', '0.3')
+    monkeypatch.setattr(hub, 'serving', True)
+    turn._gave_up.clear()
+    device_id = (await _link(powers=['page', 'act']))['device_id']
+    why = await turn.wait_before_step(device_id, task_id='t-closed', user_id='u1')
+    assert why and 'offline' in why
+    assert told and 'Open that browser' in told[0] and 'desktop app' not in told[0]
