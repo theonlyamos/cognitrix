@@ -801,15 +801,19 @@ def _contact_fields(args: dict[str, Any]) -> dict[str, Any]:
         fields['emailAddresses'] = [{'address': str(e).strip()} for e in args['emails'] or [] if str(e).strip()]
     if 'business_phones' in args:
         fields['businessPhones'] = [str(p) for p in args['business_phones'] or []]
-    if fields.get('givenName') or fields.get('surname'):
-        fields.setdefault('displayName', ' '.join(x for x in (fields.get('givenName'), fields.get('surname')) if x))
     return fields
+
+
+def _display_name(given: Any, surname: Any) -> str:
+    return ' '.join(str(x) for x in (given, surname) if x)
 
 
 async def _create_contact(token: str, args: dict[str, Any]) -> str:
     fields = _contact_fields(args)
     if not (fields.get('givenName') or fields.get('surname') or fields.get('emailAddresses')):
         raise NativeToolError('Give at least a name or an email address.')
+    if fields.get('givenName') or fields.get('surname'):
+        fields['displayName'] = _display_name(fields.get('givenName'), fields.get('surname'))
     data = await graph('POST', '/me/contacts', token, app='Outlook Contacts', body=fields)
     return _dump({'created': True, **_contact(data)})
 
@@ -819,6 +823,12 @@ async def _update_contact(token: str, args: dict[str, Any]) -> str:
     fields = _contact_fields(args)
     if not fields:
         raise NativeToolError('Say what to change.')
+    if 'givenName' in fields or 'surname' in fields:
+        # Keep the part of the name that isn't changing in the display name.
+        current = await graph('GET', f'/me/contacts/{contact_id}', token, app='Outlook Contacts',
+                              params={'$select': 'givenName,surname'})
+        fields['displayName'] = _display_name(fields.get('givenName', current.get('givenName')),
+                                              fields.get('surname', current.get('surname')))
     data = await graph('PATCH', f'/me/contacts/{contact_id}', token, app='Outlook Contacts', body=fields)
     return _dump({'updated': True, **_contact(data)})
 
@@ -920,6 +930,23 @@ def _matches(mail: dict[str, str], match: str) -> bool:
     return not match or match in mail['from'].lower() or match in mail['subject'].lower()
 
 
+def _moment(value: Any) -> datetime | None:
+    """A Graph time (any number of fractional digits) as an aware UTC datetime."""
+    text = str(value or '').strip().replace('Z', '+00:00')
+    if not text:
+        return None
+    head, _, rest = text.partition('.')
+    if rest:
+        digits = ''.join(c for c in rest if c.isdigit())
+        zone = rest[len(digits):]
+        text = f'{head}.{(digits + "000000")[:6]}{zone}'
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
 async def new_mail(token: str, cursor: str | None, match: str = '',
                    now: datetime | None = None) -> tuple[str, list[dict[str, str]], int]:
     """What arrived in the Outlook inbox since ``cursor`` (Gmail's ``new_mail`` shape).
@@ -932,6 +959,9 @@ async def new_mail(token: str, cursor: str | None, match: str = '',
     if not cursor or not cursor.startswith(CURSOR_PREFIX):
         return CURSOR_PREFIX + now.strftime('%Y-%m-%dT%H:%M:%SZ'), [], 0
     since = cursor[len(CURSOR_PREFIX):]
+    since_at = _moment(since)
+    if since_at is None:
+        return CURSOR_PREFIX + now.strftime('%Y-%m-%dT%H:%M:%SZ'), [], 0
     try:
         data = await graph('GET', '/me/mailFolders/inbox/messages', token, params={
             '$filter': f'receivedDateTime gt {since}',
@@ -944,18 +974,23 @@ async def new_mail(token: str, cursor: str | None, match: str = '',
 
         raise MailCheckError(str(exc)) from None
     messages = data.get('value') or []
-    latest = since
+    # The cursor keeps Graph's own receive time, every digit of it, and mail
+    # at or before it is dropped here too: a message is never read twice.
+    latest, latest_at = since, since_at
     mails: list[dict[str, str]] = []
     for message in messages:
-        received = _stamp(message.get('receivedDateTime'))
-        if received > latest:
-            latest = received
+        raw = str(message.get('receivedDateTime') or '')
+        received_at = _moment(raw)
+        if received_at is None or received_at <= since_at:
+            continue
+        if received_at > latest_at:
+            latest, latest_at = raw, received_at
         mail = {
             'id': str(message.get('id') or ''),
             'thread_id': str(message.get('conversationId') or ''),
             'from': _address(message.get('from'))[:300],
             'subject': str(message.get('subject') or '')[:300],
-            'date': received,
+            'date': _stamp(raw),
             'message_id': str(message.get('internetMessageId') or '')[:300],
             'snippet': str(message.get('bodyPreview') or '')[:300],
         }

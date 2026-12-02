@@ -15,7 +15,10 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import pytest
 
-from tests.test_connected_apps import Web, _ctx, _people, _request, db, form  # noqa: F401
+from tests import test_connected_apps as _apps
+from tests.test_connected_apps import Web, _ctx, _people, _request, form
+
+db = _apps.db  # the same database fixture
 
 GRAPH = 'https://graph.microsoft.com/v1.0'
 TOKEN_URL = 'https://login.microsoftonline.com/common/oauth2/v2.0/token'
@@ -298,3 +301,37 @@ def test_event_times(value, expected):
     from cognitrix.mcp import outlook
 
     assert outlook._when(value, 'Europe/London', 'start') == expected
+
+
+async def test_new_mail_cursor_keeps_fractional_seconds(monkeypatch):
+    from cognitrix.mcp import outlook
+
+    web = Web(monkeypatch)
+    asked = []
+    late = {'id': 'm1', 'subject': 'Late', 'receivedDateTime': '2026-12-02T10:05:00.1234567Z',
+            'from': {'emailAddress': {'address': 'a@example.com'}}}
+
+    def inbox(request):
+        asked.append(request.url.params['$filter'])
+        return httpx.Response(200, json={'value': [late]})
+
+    web.on('GET', f'{GRAPH}/me/mailFolders/inbox/messages', inbox)
+    cursor, mails, _ = await outlook.new_mail('tok', 'outlook:2026-12-02T10:00:00Z')
+    assert [m['id'] for m in mails] == ['m1']
+    assert cursor == 'outlook:2026-12-02T10:05:00.1234567Z'
+    # Even if Graph hands the same message back, it is not read twice.
+    again, mails, _ = await outlook.new_mail('tok', cursor)
+    assert mails == [] and again == cursor
+    assert asked[-1] == 'receivedDateTime gt 2026-12-02T10:05:00.1234567Z'
+
+
+async def test_changing_one_part_of_a_contact_name_keeps_the_other(monkeypatch):
+    from cognitrix.mcp import outlook
+
+    web = Web(monkeypatch)
+    web.on('GET', f'{GRAPH}/me/contacts/c1',
+           lambda r: httpx.Response(200, json={'givenName': 'Alice', 'surname': 'Smith'}))
+    web.on('PATCH', f'{GRAPH}/me/contacts/c1', lambda r: httpx.Response(200, json={'id': 'c1', **json.loads(r.content)}))
+    await outlook._update_contact('tok', {'contact_id': 'c1', 'surname': 'Jones'})
+    sent = json.loads(web.calls[-1][2].content)
+    assert sent == {'surname': 'Jones', 'displayName': 'Alice Jones'}
