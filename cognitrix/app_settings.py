@@ -117,7 +117,10 @@ def _registry() -> list[Setting]:
     add(Setting('COGNITRIX_GEMINI_SPEECH_MODEL', 'models', g, 'Gemini voice model',
                 placeholder='gemini-3.8-flash-tts'))
     add(Setting('COGNITRIX_FISH_SPEECH_MODEL', 'models', g, 'Fish Audio voice model',
-                placeholder='s2.1-pro'))
+                'S3 Pro for everyday speech; Drama 3 is more expressive and costs more.',
+                kind='select', default='', options=(('', 'Automatic (S3 Pro)'), ('s3-pro', 'S3 Pro'),
+                                                   ('drama-3', 'Drama 3'), ('s2.1-pro', 'S2.1 Pro'),
+                                                   ('s2-pro', 'S2 Pro'))))
     add(Setting('COGNITRIX_MEMORY_EMBEDDINGS', 'models', g, 'Search memories by meaning',
                 'Downloads a small model (about 80 MB) the first time.', kind=ON_OFF, default='1'))
     add(Setting('COGNITRIX_PRICE_LOOKUP', 'models', g, 'Look up model prices',

@@ -57,6 +57,11 @@ MAX_HINT_CHARS = 600
 
 def hint_text(hints: list[str] | None) -> str:
     """The hints as one short line, or ''."""
+    return ', '.join(hint_list(hints))
+
+
+def hint_list(hints: list[str] | None) -> list[str]:
+    """The hints, tidied, without repeats and within the limits."""
     seen: list[str] = []
     total = 0
     for hint in hints or []:
@@ -67,7 +72,7 @@ def hint_text(hints: list[str] | None) -> str:
             break
         seen.append(word)
         total += len(word) + 2
-    return ', '.join(seen)
+    return seen
 
 
 @dataclass(frozen=True)
@@ -109,7 +114,9 @@ VOICE_PROVIDERS: dict[str, VoiceProvider] = {
         ),
         VoiceProvider(
             'fish', 'Fish Audio',
-            ('transcribe-1-pro', 'transcribe-1'),
+            # transcribe-2-pro (Dec 2 2026) is cheaper and more accurate than 1-pro;
+            # transcribe-1 retires Dec 31 2026 (see FISH_RETIRED).
+            ('transcribe-2-pro', 'transcribe-1-pro'),
             'FISH_API_KEY', 'https://fish.audio/app/api-keys',
         ),
     )
@@ -360,17 +367,28 @@ def _fish_speakers(data: dict) -> str:
 # Fish marks speaker turns in the plain text; nothing else is taken out, so
 # words someone said in brackets stay.
 FISH_MARKS = re.compile(r'<\|speaker:\d+\|>')
-FISH_PRO = 'transcribe-1-pro'
-"""The Fish model that tells speakers apart (and takes the Pro-only fields)."""
+FISH_PRO = 'transcribe-2-pro'
+"""Fish's best file model; it tells speakers apart and takes key terms."""
+FISH_PRO_MODELS = ('transcribe-2-pro', 'transcribe-1-pro')
+"""Fish models that tell speakers apart (and take the Pro-only fields)."""
+FISH_RETIRED = {'transcribe-1': FISH_PRO}
+"""Retired Fish models and what Fish serves in their place. Fish bills a
+wrong or missing ``model`` header as transcribe-1 without saying so, so the
+name sent is always one Fish knows."""
+FISH_MAX_KEYTERMS = 128
 
 
 async def _fish(audio: bytes, mime: str, model: str, api_key: str, language: str | None,
-                speakers: bool = False) -> str:
-    if speakers:
-        model = FISH_PRO  # the only Fish model that tells speakers apart
-    form = {'ignore_timestamps': 'false' if speakers else 'true'}
-    if model == FISH_PRO:
+                speakers: bool = False, hints: list[str] | None = None) -> str:
+    model = FISH_RETIRED.get(model, model)
+    if speakers and model not in FISH_PRO_MODELS:
+        model = FISH_PRO  # only the Pro models tell speakers apart
+    form: dict = {'ignore_timestamps': 'false' if speakers else 'true'}
+    if model in FISH_PRO_MODELS:
         form.update(diarize='true' if speakers else 'false', tag_audio_events='false')
+        terms = hint_list(hints)[:FISH_MAX_KEYTERMS] if model == FISH_PRO else []
+        if terms:
+            form['keyterms'] = terms  # one form field per term
     if language:
         form['language'] = language
     async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=15)) as client:
@@ -439,7 +457,7 @@ async def _run(audio: bytes, *, mime: str, provider: str, model: str, api_key: s
             model = google_models.current(model)  # a retired model saved under Voice input
             text = await _gemini(audio, info, model, api_key, language, words, speakers)
         elif provider == 'fish':
-            text = await _fish(audio, mime, model, api_key, language, speakers)
+            text = await _fish(audio, mime, model, api_key, language, speakers, hints)
         else:
             text = await _deepgram(audio, mime, model, api_key, language, words, speakers)
     except TranscriptionError:
