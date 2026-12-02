@@ -118,10 +118,27 @@ async def load() -> dict[str, dict[str, float]]:
         return _cache['prices']
 
 
+# Bedrock inference profiles: `global.` routes anywhere at the list price; a
+# geographic profile (`us.`, `eu.`, ...) keeps requests in that area and costs
+# 10% more.
+_BEDROCK_PROFILE = re.compile(r'^(global|us|us-gov|eu|apac|jp|au|ca)\.')
+BEDROCK_GEO_MARKUP = 1.10
+
+
+def _bedrock_name(model: str) -> str:
+    """`us.amazon.ergo-1.0` -> `amazon/ergo-1.0`, the name the price list uses."""
+    name = _BEDROCK_PROFILE.sub('', model).split(':')[0]
+    vendor, _, rest = name.partition('.')
+    return f'{vendor}/{rest}' if rest else ''
+
+
 def _candidates(provider: str, model: str) -> list[str]:
     provider, model = (provider or '').lower(), (model or '').lower()
     if not model:
         return []
+    if provider == 'bedrock':
+        name = _bedrock_name(model)
+        return [name] if name else []
     if provider == 'openrouter' or '/' in model:
         return [model, model.split(':')[0]]
     prefix = _PREFIX.get(provider)
@@ -173,7 +190,12 @@ def _newest_family(prices: dict[str, dict[str, float]], family: str) -> dict[str
 
 
 def _price_of(prices: dict[str, dict[str, float]], provider: str, model: str) -> dict[str, float] | None:
-    return next((prices[name] for name in _candidates(provider, model) if name in prices), None)
+    entry = next((prices[name] for name in _candidates(provider, model) if name in prices), None)
+    if entry is not None and (provider or '').lower() == 'bedrock':
+        profile = _BEDROCK_PROFILE.match((model or '').lower())
+        if profile and profile.group(1) != 'global':
+            entry = {k: v * BEDROCK_GEO_MARKUP for k, v in entry.items()}
+    return entry
 
 
 def _dollars(entry: dict[str, float], counts: dict[str, int]) -> float:

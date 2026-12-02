@@ -195,3 +195,15 @@ def test_key_test_falls_back_to_a_chat_call(monkeypatch):
         'model': 'global.amazon.ergo-1.0'})
     result = providers._probe('bedrock')
     assert result['ok'] and calls and calls[0]['model'] == 'global.amazon.ergo-1.0'
+
+
+def test_bedrock_profiles_are_priced():
+    from cognitrix.usage import pricing
+
+    prices = {'amazon/ergo-1.0': {'prompt': 1e-6, 'completion': 3e-6}}
+    counts = {'prompt_tokens': 1_000_000, 'completion_tokens': 1_000_000}
+    assert pricing.cost(prices, 'bedrock', 'global.amazon.ergo-1.0', counts) == pytest.approx(4.0)
+    assert pricing.cost(prices, 'bedrock', 'us.amazon.ergo-1.0', counts) == pytest.approx(4.4)
+    assert pricing.cost(prices, 'bedrock', 'amazon.ergo-1.0', counts) == pytest.approx(4.0)
+    assert pricing.cost(prices, 'openrouter', 'amazon/ergo-1.0', counts) == pytest.approx(4.0)
+    assert pricing.cost(prices, 'bedrock', 'global.amazon.unknown-9', counts) is None
