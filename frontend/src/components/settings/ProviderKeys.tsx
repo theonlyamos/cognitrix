@@ -10,7 +10,7 @@ import { Group, SettingRow, StatusPill, buttonClass, primaryButtonClass, quietBu
 import { tr } from '@/lib/i18n';
 
 const SHORT: Record<string, string> = {
-  openrouter: 'OR', openai: 'AI', anthropic: 'A\\', google: 'G', groq: 'GQ', cerebras: 'CB', ollama: 'OL',
+  openrouter: 'OR', openai: 'AI', anthropic: 'A\\', google: 'G', bedrock: 'AWS', groq: 'GQ', cerebras: 'CB', ollama: 'OL',
 };
 
 type Result = { ok: boolean; message: string };

@@ -394,10 +394,10 @@ async def _cli(key: str, program: str) -> Result:
 
 # -------------------------------------------------------------- what applies
 
-MODEL_PROVIDERS = ('openai', 'anthropic', 'google', 'openrouter', 'groq', 'cerebras', 'together', 'cohere')
+MODEL_PROVIDERS = ('openai', 'anthropic', 'google', 'openrouter', 'bedrock', 'groq', 'cerebras', 'together', 'cohere')
 LABELS = {
     'openai': 'OpenAI', 'anthropic': 'Anthropic', 'google': 'Google Gemini', 'openrouter': 'OpenRouter',
-    'groq': 'Groq', 'cerebras': 'Cerebras', 'together': 'Together', 'cohere': 'Cohere', 'deepgram': 'Deepgram',
+    'bedrock': 'Amazon Bedrock', 'groq': 'Groq', 'cerebras': 'Cerebras', 'together': 'Together', 'cohere': 'Cohere', 'deepgram': 'Deepgram',
     'fish': 'Fish Audio', 'telegram': 'Telegram', 'slack': 'Slack', 'discord': 'Discord',
     'teams': 'Microsoft Teams', 'whatsapp': 'WhatsApp', 'sms': 'Text messages (Twilio)',
 }

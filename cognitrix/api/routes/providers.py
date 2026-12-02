@@ -19,7 +19,7 @@ providers_api = APIRouter(
 
 # Same list as the frontend's PROVIDERS and onboarding's SETUP_PROVIDERS, less
 # 'chatgpt', which signs in instead of taking a key (the /chatgpt/plan routes).
-KEY_PROVIDERS = ('openrouter', 'openai', 'anthropic', 'google', 'groq', 'cerebras', 'ollama')
+KEY_PROVIDERS = ('openrouter', 'openai', 'anthropic', 'google', 'bedrock', 'groq', 'cerebras', 'ollama')
 KEYLESS = frozenset({'ollama'})
 TEST_TIMEOUT = 12
 
@@ -141,12 +141,39 @@ def _probe(provider: str) -> dict[str, Any]:
         count = len(list(getattr(models, 'data', []) or []))
     except Exception as exc:  # noqa: BLE001 - any failure is reported to the user
         status = getattr(exc, 'status_code', None)
+        if provider == 'bedrock' and status not in (401, 403):
+            return _probe_bedrock(client, config['model'])
         if status in (401, 403):
             return {'ok': False, 'message': 'The provider rejected this key.'}
         if provider in KEYLESS:
             return {'ok': False, 'message': f"Couldn't reach Ollama at {config['base_url']}. Is it running?"}
         return {'ok': False, 'message': f"Couldn't reach {provider}: {type(exc).__name__}."}
     return {'ok': True, 'message': f'Works. {count} models available.' if count else 'Works.'}
+
+
+def _probe_bedrock(client: Any, model: str) -> dict[str, Any]:
+    """Bedrock's OpenAI-compatible endpoint may not list models: send the
+    smallest request instead. Any answer other than 401/403 means AWS took
+    the key (a 400 only says the request itself wasn't liked)."""
+    try:
+        client.chat.completions.create(
+            model=model, messages=[{'role': 'user', 'content': 'Say OK.'}],
+            max_completion_tokens=1024, reasoning_effort='low',
+        )
+    except Exception as exc:  # noqa: BLE001 - any failure is reported to the user
+        status = getattr(exc, 'status_code', None)
+        if status in (401, 403):
+            return {'ok': False, 'message': 'Amazon Bedrock rejected this key, or the key has no access to '
+                    f'{model} in this region.'}
+        if status == 400:
+            return {'ok': True, 'message': 'Key accepted.'}
+        if status == 404:
+            return {'ok': False, 'message': f'Amazon Bedrock has no {model} in this region. '
+                    'Check the Amazon Bedrock address in Settings.'}
+        if status == 429:
+            return {'ok': True, 'message': 'Key accepted, but Bedrock is rate limiting it right now.'}
+        return {'ok': False, 'message': f"Couldn't reach Amazon Bedrock: {type(exc).__name__}."}
+    return {'ok': True, 'message': f'Works. {model} answered.'}
 
 
 @providers_api.post('/keys/{provider}/test')

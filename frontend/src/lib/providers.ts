@@ -2,7 +2,7 @@
 // setup. Keep PROVIDERS in step with SETUP_PROVIDERS in
 // cognitrix/api/routes/onboarding.py, and BASE_URLS with the backend's
 // _DEFAULT_BASE_URLS in cognitrix/providers/base.py.
-export const PROVIDERS = ['openrouter', 'openai', 'chatgpt', 'anthropic', 'google', 'groq', 'cerebras', 'ollama'];
+export const PROVIDERS = ['openrouter', 'openai', 'chatgpt', 'anthropic', 'google', 'bedrock', 'groq', 'cerebras', 'ollama'];
 
 /** Coding agent CLIs an agent can run on, signed in on this computer with the
  *  person's own plan or key (cognitrix/providers/harness.py HARNESSES). */
@@ -58,6 +58,7 @@ export const PROVIDER_LABELS: Record<string, string> = {
   chatgpt: 'ChatGPT plan',
   anthropic: 'Anthropic',
   google: 'Google Gemini',
+  bedrock: 'Amazon Bedrock',
   groq: 'Groq',
   cerebras: 'Cerebras',
   ollama: 'Ollama (local)',
@@ -80,7 +81,7 @@ export const MODELS: Record<string, string[]> = {
     'anthropic/claude-opus-5.5', 'anthropic/claude-fable-5.2', 'google/gemini-4-neon',
     'google/gemini-4-hydrogen', 'google/gemini-4-carbon', 'openai/gpt-6.2-astra', 'x-ai/grok-4.7',
     'openai/gpt-6.1-terra', 'qwen/qwen4-max', 'deepseek/deepseek-v4.1-flash', 'moonshotai/kimi-k3.1-pro',
-    'openai/gpt-oss-120b',
+    'amazon/ergo-1.0', 'openai/gpt-oss-120b',
   ],
   openai: [
     'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-astra', 'gpt-6-luna', 'gpt-6-sol',
@@ -96,6 +97,9 @@ export const MODELS: Record<string, string[]> = {
     'gemini-3.6-flash', 'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-4-argon',
     'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-pro-preview',
   ],
+  // Amazon Ergo through Bedrock's inference profiles: global routes to any
+  // region, us. keeps requests in the US (10% dearer).
+  bedrock: ['global.amazon.ergo-1.0', 'us.amazon.ergo-1.0'],
   groq: ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-20b'],
   cerebras: ['gpt-oss-120b', 'qwen-3.8-27b'],
   ollama: ['llama3.2', 'gpt-oss:20b', 'qwen3', 'mistral'],
@@ -117,6 +121,7 @@ export const KEY_URLS: Record<string, string> = {
   openai: 'https://platform.openai.com/api-keys',
   anthropic: 'https://console.anthropic.com/settings/keys',
   google: 'https://aistudio.google.com/apikey',
+  bedrock: 'https://console.aws.amazon.com/bedrock/home#/api-keys',
   groq: 'https://console.groq.com/keys',
   cerebras: 'https://cloud.cerebras.ai/',
 };
@@ -128,6 +133,7 @@ export const BASE_URLS: Record<string, string> = {
   chatgpt: 'https://api.openai.com/v1',
   anthropic: 'https://api.anthropic.com/v1',
   google: 'https://generativelanguage.googleapis.com/v1beta/openai/v1',
+  bedrock: 'https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1',
   groq: 'https://api.groq.com/openai/v1',
   cerebras: 'https://api.cerebras.ai/v1',
   ollama: 'http://localhost:11434/v1',

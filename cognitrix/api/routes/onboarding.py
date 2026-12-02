@@ -43,7 +43,7 @@ MAX_NAME_LENGTH = 60
 # Providers offered in the setup dialog, in the order we suggest them when
 # more than one has a key. Keep in step with PROVIDERS in
 # frontend/src/lib/providers.ts.
-SETUP_PROVIDERS = ('anthropic', 'openai', 'chatgpt', 'google', 'openrouter', 'groq', 'cerebras', 'ollama')
+SETUP_PROVIDERS = ('anthropic', 'openai', 'chatgpt', 'google', 'openrouter', 'bedrock', 'groq', 'cerebras', 'ollama')
 # Providers that run on a signed-in plan (Settings › Models and keys) instead of a key.
 PLAN_PROVIDERS = frozenset({'chatgpt'})
 # Providers that run without an API key.

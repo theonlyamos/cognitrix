@@ -64,9 +64,38 @@ def output_token_limit(llm: Any) -> int:
         configured = 0
     if configured and configured != DEFAULT_MAX_TOKENS:
         return configured
-    if _LARGE_OUTPUT_MODEL.search(str(getattr(llm, 'model', '') or '')):
+    model = str(getattr(llm, 'model', '') or '')
+    if _LARGE_OUTPUT_MODEL.search(model) or is_ergo_model(model):
         return LARGE_MAX_TOKENS
     return DEFAULT_MAX_TOKENS
+
+# Amazon Ergo (Dec 2026): `amazon.ergo-1.0` on Bedrock, called through the
+# `global.` / `us.` inference profiles, and `amazon/ergo-1.0` on OpenRouter.
+_ERGO_MODEL = re.compile(r'(^|[./])ergo-\d', re.I)
+
+
+def is_ergo_model(model: str) -> bool:
+    """Amazon Ergo, by whichever provider serves it.
+
+    It always reasons (a reasoning_effort of 'none' is refused with a 400),
+    reads text only, takes 1M tokens in and writes up to 128K out.
+    """
+    return bool(_ERGO_MODEL.search(model or ''))
+
+
+# Models that read text only: images and screenshots go in as a note instead.
+def text_only_model(model: str) -> bool:
+    return is_ergo_model(model)
+
+
+def sees_images(llm: Any) -> bool:
+    """True when images can be sent to this LLM."""
+    return bool(getattr(llm, 'is_multimodal', True)) and not text_only_model(str(getattr(llm, 'model', '') or ''))
+
+
+# Bedrock's OpenAI-compatible endpoint. The region is part of the address:
+# change it under Settings, Models and keys, Amazon Bedrock address.
+BEDROCK_DEFAULT_BASE_URL = 'https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1'
 
 # Well-known base URLs when env does not provide them
 _DEFAULT_BASE_URLS: dict[str, str] = {
@@ -77,6 +106,8 @@ _DEFAULT_BASE_URLS: dict[str, str] = {
     'cerebras': 'https://api.cerebras.ai/v1',
     'google': 'https://generativelanguage.googleapis.com/v1beta/openai/v1',
     'anthropic': 'https://api.anthropic.com/v1/',
+    # Amazon Bedrock, signed in with a Bedrock API key (sent as a bearer token).
+    'bedrock': BEDROCK_DEFAULT_BASE_URL,
     # A ChatGPT Plus/Pro plan (chatgpt_plan.py). Always this URL, never overridden.
     'chatgpt': 'https://api.openai.com/v1',
 }
@@ -91,6 +122,7 @@ _PROVIDER_CONTEXT_WINDOWS: dict[str, int] = {
     'chatgpt': 128_000,
     'groq': 128_000,
     'openrouter': 128_000,
+    'bedrock': 128_000,
     'ollama': 32_000,
 }
 
@@ -335,8 +367,11 @@ def _model_context_window(provider: str, model: str) -> int:
 
     0 when the model is not recognised, so the provider default applies.
     Claude Opus/Sonnet 4.6 and later, and every 5.x model, read 1M tokens;
-    older ones (Haiku 4.5, Sonnet 4.5, claude-3) stay at 200k.
+    older ones (Haiku 4.5, Sonnet 4.5, claude-3) stay at 200k. Amazon Ergo
+    reads 1M wherever it is served.
     """
+    if is_ergo_model(model):
+        return 1_000_000
     if provider != 'anthropic':
         return 0
     name = (model or '').lower().rsplit('/', 1)[-1]
@@ -370,7 +405,15 @@ def _apply_provider_param_rules(llm: 'LLM', params: dict[str, Any]) -> dict[str,
     GPT-5.x / o-series models reject `max_tokens` outright. They also only
     accept the default temperature, so it is left out for them. Newer Claude
     models reject `temperature` too, and Anthropic rejects `json_object`.
+    Amazon Ergo can't stop reasoning, so 'none'/'minimal' become its lightest
+    level, 'low'. Bedrock's endpoint takes `max_completion_tokens`.
     """
+    if is_ergo_model(llm.model) and params.get('reasoning_effort') in ('none', 'minimal'):
+        params['reasoning_effort'] = 'low'
+    if llm.provider == 'bedrock':
+        if 'max_tokens' in params:
+            params['max_completion_tokens'] = params.pop('max_tokens')
+        return params
     if llm.provider == 'anthropic':
         if _anthropic_rejects_temperature(llm.model):
             params.pop('temperature', None)
@@ -518,7 +561,9 @@ turn_llm_override: contextvars.ContextVar['tuple[str, LLM] | None'] = contextvar
 # Model providers a chat can switch to for one turn. The coding agent CLIs
 # (harness.HARNESSES) can be picked too; the session then runs the turn on the
 # CLI. An agent that itself runs on a CLI can't switch per chat.
-CHAT_MODEL_PROVIDERS = ('openrouter', 'openai', 'chatgpt', 'anthropic', 'google', 'groq', 'cerebras', 'ollama')
+CHAT_MODEL_PROVIDERS = (
+    'openrouter', 'openai', 'chatgpt', 'anthropic', 'google', 'bedrock', 'groq', 'cerebras', 'ollama',
+)
 
 
 def build_turn_llm(base: 'LLM', provider: str, model: str) -> 'LLM':
@@ -584,7 +629,8 @@ async def _create_with_retry(client: AsyncOpenAI, params: dict[str, Any]):
 
     accounting = current_task_accounting()
     model = str(params.get('model') or '')
-    if params.get('tools') and model in _NO_REASONING_WITH_TOOLS and not _reasoning_effort_pinned(params):
+    if (params.get('tools') and model in _NO_REASONING_WITH_TOOLS and not _reasoning_effort_pinned(params)
+            and not is_ergo_model(model)):
         params = {**params, 'reasoning_effort': 'none'}
     attempt = 0
     invalid_tool_retries = 0
@@ -620,6 +666,8 @@ async def _create_with_retry(client: AsyncOpenAI, params: dict[str, Any]):
                 not (params.get('tools') and _rejects_tools_with_reasoning(e))
                 or params.get('reasoning_effort') == 'none'
                 or _reasoning_effort_pinned(params)
+                # Ergo refuses 'none' too; turning reasoning off can't help it.
+                or is_ergo_model(model)
             ):
                 raise
             logger.info("%s refuses tools while reasoning; retrying with reasoning_effort='none'", model)
@@ -888,7 +936,7 @@ class LLMManager:
         keep_shots = set(shot_ids[-3:])
         for idx, fm in enumerate(messages):
             if fm.get('type') == 'screenshot':
-                if idx in keep_shots and llm.is_multimodal:
+                if idx in keep_shots and sees_images(llm):
                     formatted_messages.append({'role': 'user', 'content': [
                         {'type': 'text', 'text': 'Screenshot from take_screenshot:'},
                         {'type': 'image_url', 'image_url': {'url': fm.get('content')}},
@@ -936,7 +984,7 @@ class LLMManager:
                 if role == 'tool' and tool_call_id:
                     msg['tool_call_id'] = tool_call_id
                 formatted_messages.append(msg)
-            elif msg_type == 'image' and llm.is_multimodal:
+            elif msg_type == 'image' and sees_images(llm):
                 # content may be a PIL image (screenshot tool), a data: URI, or a
                 # path to a user-uploaded image on disk.
                 url = LLMManager._image_url_from_content(content)
@@ -1053,7 +1101,8 @@ class LLMManager:
 
             # Groq and Ollama: direct. Others: Helicone.
             use_helicone = (
-                llm.provider not in ('groq', 'ollama')
+                # Bedrock keys are AWS bearer tokens Helicone can't forward.
+                llm.provider not in ('groq', 'ollama', 'bedrock')
                 and settings.has_api_key('helicone')
                 and (settings.helicone_base_url or 'https://gateway.helicone.ai/v1')
             )

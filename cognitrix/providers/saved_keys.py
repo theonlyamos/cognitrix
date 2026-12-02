@@ -27,7 +27,8 @@ from cognitrix.common.secret_box import seal, unseal_or_empty
 
 logger = logging.getLogger('cognitrix.log')
 
-MAX_KEY_LENGTH = 512
+# Bedrock's short-term API keys are long signed tokens (well over 512 characters).
+MAX_KEY_LENGTH = 4096
 MAX_RETIRED = 20
 RETIRED = '_retired'
 
