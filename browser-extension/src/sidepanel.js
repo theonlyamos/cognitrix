@@ -3,7 +3,7 @@
 import { ApiError, ask, json, lists, send, stop } from './lib/api.js';
 import { escapeHtml, renderMarkdown, withoutThinking } from './lib/markdown.js';
 import { MAX_TEXT, readPage } from './lib/page.js';
-import { addStep, record, SENSITIVE, stepText, stopRecording } from './lib/record.js';
+import { pageOpened, record, SENSITIVE, stepText, stopRecording, takeStep } from './lib/record.js';
 import { capture } from './lib/shot.js';
 import { KINDS, doneText, nameOf, sendBody, targetOf, webLink, whatIsSent } from './lib/send.js';
 import { hostOf, originPattern, readable } from './lib/server.js';
@@ -652,7 +652,7 @@ function teachBanner() {
     + 'Passwords and card numbers are never recorded.', 'warn', [['Done', finishTeach, true], ['Cancel', cancelTeach]]);
 }
 
-const startRecorder = (tabId) => inject(tabId, record, [SENSITIVE.source], true);
+const startRecorder = (tabId, teach) => inject(tabId, record, [SENSITIVE.source, teach.id], true);
 
 async function startTeach() {
   if (state.teach || state.busy) return;
@@ -665,12 +665,18 @@ async function startTeach() {
     banner(PAUSED, 'warn', [['Settings', openSettings]]);
     return;
   }
-  if (!(await startRecorder(tab.id))) {
+  // The recording belongs to the link it was started under: what it gathers goes there only.
+  const saved = await load();
+  const teach = { id: `${Date.now()}-${Math.random().toString(36).slice(2)}`, tabId: tab.id,
+    link: { server: saved.server || '', deviceToken: saved.deviceToken || '' }, steps: [], doc: '', opened: null };
+  const doc = await startRecorder(tab.id, teach);
+  if (!doc) {
     banner('This page cannot be recorded.', 'warn');
     return;
   }
-  state.teach = { tabId: tab.id, link: state.config?.deviceToken || '',
-    steps: [{ kind: 'window_opened', app: hostOf(tab.url), window: tab.title || '' }] };
+  if (state.teach) return;
+  pageOpened(teach, doc, hostOf(tab.url), tab.title || '');
+  state.teach = teach;
   teachBanner();
 }
 
@@ -737,14 +743,15 @@ $('teach-form').addEventListener('submit', async (event) => {
   if (!teach) return;
   // An answer only counts for the recording it was asked for, while its dialog is still open
   // and the browser is still linked as it was: a late one must not fill in the next recording.
-  const current = () => state.teach === teach && $('teach-dialog').open && (state.config?.deviceToken || '') === teach.link
+  const current = () => state.teach === teach && $('teach-dialog').open
+    && (state.config?.deviceToken || '') === teach.link.deviceToken && (state.config?.server || '') === teach.link.server
     && !state.config?.paused;
   $('teach-error').classList.add('hidden');
   $('teach-go').disabled = true;
   try {
     if ($('teach-draft').classList.contains('hidden')) {
       // First press: a model writes the skill from the steps. Nothing is saved yet.
-      const draft = await json('/browser/teach/draft', { method: 'POST', body: {
+      const draft = await json('/browser/teach/draft', { method: 'POST', link: teach.link, body: {
         steps: teach.steps, title: $('teach-title').value.trim(), note: $('teach-note').value.trim(),
         agent_id: $('agent').value || undefined } });
       if (!current()) return;
@@ -756,7 +763,7 @@ $('teach-form').addEventListener('submit', async (event) => {
       $('teach-go').textContent = 'Save skill';
     } else {
       const name = $('teach-name').value.trim();
-      await json('/skills/mine', { method: 'POST', body: {
+      await json('/skills/mine', { method: 'POST', link: teach.link, body: {
         name, description: $('teach-description').value.trim(), body: $('teach-body').value } });
       if (!current()) return;
       $('teach-dialog').close();
@@ -772,7 +779,7 @@ chrome.runtime.onMessage.addListener((message, sender) => {
   const teach = state.teach;
   if (message?.type !== 'teach-step' || !teach || teach.done || sender.tab?.id !== teach.tabId) return;
   if (state.config?.paused) return; // paused: nothing is taken in
-  addStep(teach.steps, message.step);
+  takeStep(teach, message.step);
   if (!$('teach-dialog').open) teachBanner();
 });
 
@@ -803,14 +810,16 @@ chrome.tabs.onUpdated.addListener(async (tabId, change, tab) => {
   if (change.status === 'loading' || change.url) {
     for (const wait of [0, 150, 400, 1000]) {
       setTimeout(() => {
-        if (state.teach === teach && !teach.done) startRecorder(tabId);
+        if (state.teach === teach && !teach.done) startRecorder(tabId, teach);
       }, wait);
     }
     return;
   }
   if (change.status !== 'complete') return;
-  if (await startRecorder(tabId)) {
-    if (state.teach === teach && !teach.done) addStep(teach.steps, { kind: 'window_opened', app: hostOf(tab.url || ''), window: tab.title || '' });
+  const doc = await startRecorder(tabId, teach);
+  if (doc) {
+    // Listed already if something was done on it while it loaded; then this only adds its title.
+    if (state.teach === teach && !teach.done) pageOpened(teach, doc, hostOf(tab.url || ''), tab.title || '');
   } else if (state.teach === teach) {
     banner('This page cannot be recorded. Go back to a page you shared, or press Done.', 'warn', [['Done', finishTeach, true], ['Cancel', cancelTeach]]);
   }

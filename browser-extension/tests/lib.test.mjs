@@ -510,3 +510,28 @@ test('a page script world keeps listener and fetch behaviour, and takes back wha
   assert.equal(box.watcher.watching, false);    // observers stop
   assert.equal(box.sent[1].aborted, true);      // a request still out is cut
 });
+
+test('a page shown while teaching is listed before what was done on it, once', async () => {
+  const { pageOpened, takeStep } = await import('../src/lib/record.js');
+  const teach = { steps: [], doc: '', opened: null };
+  pageOpened(teach, 'd1', 'shop.example', 'Shop');
+  takeStep(teach, { kind: 'click', target: 'the link "Orders"', app: 'shop.example', window: 'Shop', doc: 'd1' });
+  // The next page is still loading (no title yet) when the person clicks on it.
+  takeStep(teach, { kind: 'click', target: 'the button "New"', app: 'shop.example', window: '', doc: 'd2' });
+  takeStep(teach, { kind: 'type', text: 'Ada', target: 'the field "Name"', app: 'shop.example', window: 'Orders', doc: 'd2' });
+  pageOpened(teach, 'd2', 'shop.example', 'Orders'); // the page finished loading
+  assert.deepEqual(teach.steps.map((step) => `${step.kind}:${step.window ?? ''}`),
+    ['window_opened:Shop', 'click:Shop', 'window_opened:Orders', 'click:', 'type:Orders']);
+  assert.equal(teach.steps.some((step) => 'doc' in step), false); // the page's name stays here
+});
+
+test('what is taught goes only to the link it was recorded under', async () => {
+  fakeBrowser({ ...NEW });
+  const sent = fakeServer(() => [200, {}]);
+  const { json } = await import('../src/lib/api.js');
+  await assert.rejects(json('/browser/teach/draft', { method: 'POST', link: { server: OLD.server, deviceToken: OLD.deviceToken }, body: { steps: [] } }),
+    (error) => error.code === 'changed');
+  assert.equal(sent.length, 0); // nothing left the browser
+  await json('/browser/teach/draft', { method: 'POST', link: { server: NEW.server, deviceToken: NEW.deviceToken }, body: { steps: [] } });
+  assert.equal(sent.length, 1);
+});

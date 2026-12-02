@@ -23,6 +23,30 @@ export function addStep(steps, step) {
   return steps;
 }
 
+/** A page of the demonstration (`doc` names the document, as its recorder does). It is listed
+ *  once, before anything done on it. Told again for the same document, it only gets the
+ *  title it did not have yet. */
+export function pageOpened(teach, doc, app, title) {
+  if (doc && doc === teach.doc && teach.opened) {
+    if (!teach.opened.window && title) teach.opened.window = title;
+    return;
+  }
+  const before = teach.steps.length;
+  addStep(teach.steps, { kind: 'window_opened', app: app || '', window: title || '' });
+  const last = teach.steps[teach.steps.length - 1];
+  teach.doc = doc || '';
+  teach.opened = last && last.kind === 'window_opened' && (teach.steps.length > before || last.app === (app || '')) ? last : null;
+}
+
+/** Take in a step a page's recorder told. A step from a page not listed yet lists the page
+ *  first: a click on a page still loading must not come before the page it was made on. */
+export function takeStep(teach, told) {
+  if (!told || typeof told !== 'object') return;
+  const { doc = '', ...step } = told;
+  if (doc && doc !== teach.doc) pageOpened(teach, doc, step.app, step.window);
+  addStep(teach.steps, step);
+}
+
 /** One line a person can read, for the list in the panel. */
 export function stepText(step) {
   if (step.kind === 'click') return `Click ${step.target || 'the page'}`;
@@ -46,12 +70,17 @@ export function looksSecret(value) {
 /** Runs in the page: tell the extension what the person does. Nothing is sent anywhere
  *  until they press Done; a password or card number is never recorded, only that one was typed.
  *  `sensitive` is SENSITIVE's source, passed in because this function is injected as text. */
-export function record(sensitive) {
-  // A recording starts with nothing held over from an earlier one in the same page.
-  if (typeof window.__cgxTeachReset === 'function') window.__cgxTeachReset();
+export function record(sensitive, recording) {
+  // A recording starts with nothing held over from an earlier one in the same page. Only
+  // a new recording does: this is run again on a page while it loads, and what the person
+  // has typed there meanwhile belongs to the recording and stays.
+  if (window.__cgxTeachId !== recording && typeof window.__cgxTeachReset === 'function') window.__cgxTeachReset();
+  window.__cgxTeachId = recording;
   window.__cgxTeachOn = true;
-  if (window.__cgxTeach) return true;
+  if (window.__cgxTeach) return window.__cgxTeachDoc;
   window.__cgxTeach = true;
+  // Names this document, so the panel can tell a step made here from one made on the page before.
+  window.__cgxTeachDoc = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
   const SENSITIVE_RE = new RegExp(sensitive, 'i');
   const SELECTOR = 'a[href], button, input, select, textarea, summary, [role="button"], [role="link"], [role="checkbox"], '
     + '[role="radio"], [role="tab"], [role="menuitem"], [role="option"], [role="switch"], [role="textbox"], [role="combobox"]';
@@ -105,7 +134,7 @@ export function record(sensitive) {
   const tell = (step) => {
     if (!window.__cgxTeachOn) return;
     try {
-      chrome.runtime.sendMessage({ type: 'teach-step', step: { ...step, app: location.host, window: clip(document.title, 80) } });
+      chrome.runtime.sendMessage({ type: 'teach-step', step: { ...step, app: location.host, window: clip(document.title, 80), doc: window.__cgxTeachDoc } });
     } catch {
       // the extension went away
     }
@@ -165,7 +194,12 @@ export function record(sensitive) {
   document.addEventListener('change', (event) => {
     const el = event.target;
     if (!event.isTrusted || !(el instanceof Element)) return;
-    if (el.tagName.toLowerCase() === 'select') tell({ kind: 'type', text: clip(el.selectedOptions[0]?.innerText, 200), target: describe(el) });
+    if (el.tagName.toLowerCase() === 'select') {
+      // A choice is content like typing is: a list that asks for something private (which
+      // card, which account) or shows a long number is recorded as chosen, not as what.
+      const chosen = clip(el.selectedOptions[0]?.innerText, 200);
+      tell({ kind: 'type', text: secret(el, chosen) || secret(el, el.value) ? '{password}' : chosen, target: describe(el) });
+    }
     else if (isField(el)) {
       if (outside.has(el)) {
         outside.delete(el);
@@ -192,7 +226,7 @@ export function record(sensitive) {
     dirty.clear();
     told = new WeakMap();
   };
-  return true;
+  return window.__cgxTeachDoc;
 }
 
 /** Runs in the page: stop telling (what was typed and not yet told is told first, unless dropped). */
