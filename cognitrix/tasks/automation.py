@@ -428,8 +428,8 @@ async def fire_due_wakes(now: datetime | None = None) -> int:
                 )
                 fired += 1
             except Exception as exc:
-                if _status_code(exc) == 404:
-                    continue
+                if _status_code(exc) in (404, 422):
+                    continue  # gone, or a start that can never work as armed: not re-armed
                 # Busy (the run that armed it may still be going) or the queue
                 # is down: re-arm unless the agent armed a newer wake-up.
                 restore = {field: getattr(task, field) for field in WAKE_FIELDS}
@@ -513,6 +513,9 @@ async def dispatch_trigger_events(now: datetime | None = None) -> int:
                 if _status_code(exc) == 404:
                     await TriggerEvent.update_one(
                         {'id': event.id}, {'status': DROPPED, 'error': 'task not found'})
+                elif _status_code(exc) == 422:
+                    await TriggerEvent.update_one(
+                        {'id': event.id}, {'status': DROPPED, 'error': str(getattr(exc, 'detail', exc))[:300]})
                 else:
                     await TriggerEvent.update_one({'id': event.id}, {'status': PENDING})
                     logger.debug('Webhook event %s deferred (%s)', event.id, exc)

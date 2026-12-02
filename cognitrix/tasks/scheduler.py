@@ -161,7 +161,11 @@ async def tick(now: datetime | None = None) -> int:
                 fired += 1
             except Exception as exc:
                 status = getattr(exc, 'status_code', None)
-                if status == 409 and not task.schedule_at:
+                if status == 422:
+                    # Not a start that can ever work as armed (a browser task under an
+                    # API key's authority): this occurrence is dropped, not retried.
+                    logger.warning('Scheduler dropped a run of task %s: %s', task.id, getattr(exc, 'detail', exc))
+                elif status == 409 and not task.schedule_at:
                     # Recurring overlap: drop this occurrence, schedule already
                     # advanced to the next one.
                     logger.debug('Scheduler skipped task %s: run already active', task.id)

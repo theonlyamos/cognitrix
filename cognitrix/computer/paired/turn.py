@@ -314,6 +314,14 @@ async def wait_before_step(device_id: Any, *, task_id: Any, user_id: Any, run_id
         browser = device is not None and is_browser(device)
     except Exception:
         browser = False
+    off = (f'Error: Linked browsers are switched off on this server, so the task cannot work in {label}. '
+           'Turn them back on in Settings, or pick another computer for the task.')
+    if browser:
+        # Asked before the wait: a browser that is offline on a server with linked
+        # browsers switched off is not worth half an hour of waiting to say so.
+        from cognitrix.browser import companion_on
+        if not companion_on():
+            return off
     live = await status(device_id)
     if not (live and live.get('online')):
         ctx = SimpleNamespace(task_id=task_id, run_id=run_id, user_id=user_id, browser=browser)
@@ -326,9 +334,8 @@ async def wait_before_step(device_id: Any, *, task_id: Any, user_id: Any, run_id
         from cognitrix.browser import act, companion_on
         from cognitrix.computer.paired import ACT
 
-        if not companion_on():
-            return (f'Error: Linked browsers are switched off on this server, so the task cannot work in {label}. '
-                    'Turn them back on in Settings, or pick another computer for the task.')
+        if not companion_on():  # switched off while the browser was waited for
+            return off
         if live and live.get('paused'):
             return act._refused('paused', '', label, 'the task')
         if live and ACT not in (live.get('powers') or ()):

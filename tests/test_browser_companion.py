@@ -791,7 +791,7 @@ async def test_a_taught_task_becomes_a_draft_skill_for_a_linked_browser_only(db,
     await _link(powers=['act'])           # page sharing is not needed: nothing is read from the page
     out = await routes.teach_draft(body, _ctx())
     assert out['name'] == 'download-the-invoice' and 'the link "Invoices"' in out['body']
-    assert "person's own web browser" in out['body']
+    assert "a tab of the person's browser" in out['body'] and 'Notes from the person' not in out['body']
     with pytest.raises(HTTPException) as empty:
         await routes.teach_draft(routes.TeachBody(steps=[{'kind': 'window_opened', 'app': 'a'}]), _ctx())
     assert empty.value.status_code == 422
@@ -1063,6 +1063,12 @@ async def test_each_run_waits_for_a_closed_browser_and_a_disabled_one_is_said_be
     live['powers'] = ['page', 'act']
     app_settings.override('COGNITRIX_BROWSER_COMPANION', '0')
     assert 'switched off' in await turn.wait_before_step(device_id, task_id='t', user_id='u1', run_id='run-3')
+    # Offline as well: it is said at once, without waiting for a browser that could not be used.
+    live['online'] = False
+    monkeypatch.setenv('COGNITRIX_PAIRED_TASK_WAIT_S', '5')
+    started = asyncio.get_running_loop().time()
+    assert 'switched off' in await turn.wait_before_step(device_id, task_id='t', user_id='u1', run_id='run-4')
+    assert asyncio.get_running_loop().time() - started < 0.5 and len(told) == 2
 
 
 async def test_a_long_demonstration_still_gets_a_browser_skill_and_real_errors_are_kept(db, monkeypatch):
@@ -1137,6 +1143,54 @@ async def test_a_task_started_or_made_with_an_api_key_cannot_use_a_browser(db):
         await task_routes._refuse_browser_run_for_key(key, task)
     assert refused.value.status_code == 422 and 'API key' in refused.value.detail
     await task_routes._refuse_browser_run_for_key(key, Task(title='T', description='x', owner_id='u1'))
+
+
+async def test_no_way_of_starting_or_arming_a_browser_task_works_under_an_api_key(db, monkeypatch):
+    from cognitrix.api.routes import tasks as task_routes
+    from cognitrix.tasks.base import Task
+
+    device_id = (await _link(powers=['page', 'act']))['device_id']
+    task = Task(title='Restock', description='x', owner_id='u1', computer=device_id, schedule_interval=3600)
+    await task.save()
+
+    def no_queue():
+        raise AssertionError('nothing may be queued')
+
+    monkeypatch.setattr(task_routes, 'ensure_local_worker', no_queue)
+    monkeypatch.setattr(task_routes, 'broker_available', no_queue)
+    key = _ctx()
+    key.api_key = SimpleNamespace(id='k1', scopes=['read', 'write', 'run'], allowed_teams=None, allowed_agents=None)
+    monkeypatch.setattr(type(key), 'has_scope', lambda self, scope: True, raising=False)
+
+    # The shared start path: whoever calls it (the old start route, a schedule armed by a
+    # key, a webhook), a run under a key's authority is refused before anything is queued.
+    with pytest.raises(HTTPException) as refused:
+        await task_routes._enqueue_task_start(task, authority_kind='api_key', authority_id='k1', actor_key='scheduler')
+    assert refused.value.status_code == 422 and 'API key' in refused.value.detail
+    with pytest.raises(HTTPException) as refused:
+        await task_routes.update_task_status(None, task.id, ctx=key)
+    assert refused.value.status_code == 422
+
+    # Switching the schedule on with a key would arm it under the key.
+    with pytest.raises(HTTPException) as refused:
+        await task_routes.toggle_schedule(task.id, task_routes.ScheduleToggle(enabled=True), key)
+    assert refused.value.status_code == 422 and 'signed in' in refused.value.detail
+    assert not (await Task.get(task.id)).schedule_enabled
+
+    # An edit that also starts the task is refused whole: the new title is not saved first.
+    edit = Task(id=task.id, title='Renamed', description='x', autostart=True)
+    with pytest.raises(HTTPException) as refused:
+        await task_routes.save_task(None, edit, None, key)
+    assert refused.value.status_code == 422
+    assert (await Task.get(task.id)).title == 'Restock'
+
+    # Signed in, the schedule goes on; after that a key cannot re-stamp it with an edit.
+    await task_routes.toggle_schedule(task.id, task_routes.ScheduleToggle(enabled=True), _ctx())
+    with pytest.raises(HTTPException) as refused:
+        await task_routes.save_task(None, Task(id=task.id, title='Renamed', description='x'), None, key)
+    assert refused.value.status_code == 422
+    stored = await Task.get(task.id)
+    assert stored.title == 'Restock' and stored.schedule_authority_kind == 'jwt'
 
 
 async def test_an_offline_paused_or_switched_off_browser_says_so(tab):
