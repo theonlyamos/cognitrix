@@ -40,9 +40,10 @@ async function activeTab() {
   return tab || null;
 }
 
-async function inject(tabId, func, args = []) {
+async function inject(tabId, func, args = [], atOnce = false) {
   try {
-    const [out] = await chrome.scripting.executeScript({ target: { tabId }, func, args });
+    // `atOnce`: do not wait for the page to finish loading (the default waits until it is idle).
+    const [out] = await chrome.scripting.executeScript({ target: { tabId }, func, args, ...(atOnce ? { injectImmediately: true } : {}) });
     return out?.result ?? null;
   } catch {
     return null;
@@ -651,7 +652,7 @@ function teachBanner() {
     + 'Passwords and card numbers are never recorded.', 'warn', [['Done', finishTeach, true], ['Cancel', cancelTeach]]);
 }
 
-const startRecorder = (tabId) => inject(tabId, record, [SENSITIVE.source]);
+const startRecorder = (tabId) => inject(tabId, record, [SENSITIVE.source], true);
 
 async function startTeach() {
   if (state.teach || state.busy) return;

@@ -1024,8 +1024,8 @@ async def test_a_site_the_browser_always_allows_is_left_to_the_browser(tab):
 
 async def test_each_run_waits_for_a_closed_browser_and_a_disabled_one_is_said_before_the_step(db, monkeypatch):
     from cognitrix import app_settings
-    from cognitrix.computer.paired import turn
     from cognitrix.computer.paired import hub as hub_module
+    from cognitrix.computer.paired import turn
     from cognitrix.tasks import automation
 
     told = []

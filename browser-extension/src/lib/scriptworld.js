@@ -142,6 +142,54 @@ export function prepare(ms, stale) {
   const dead = () => {
     throw new Fail('This page script has ended.');
   };
+  // The page's own interfaces only answer while the script is alive. A callback is
+  // already held back by its gate; this is for a script that is still running when its
+  // time is up or Stop was pressed (a loop that never lets go): its next touch of the
+  // page fails. The language's own objects (Array, Map, JSON) cannot touch a page and
+  // are left as they are.
+  const LANGUAGE = /^(Object|Function|Array|Number|Boolean|String|Symbol|BigInt|Math|JSON|Reflect|Proxy|Map|Set|WeakMap|WeakSet|WeakRef|FinalizationRegistry|Date|RegExp|Promise|Iterator|AsyncIterator|ArrayBuffer|SharedArrayBuffer|DataView|Atomics|Intl|WebAssembly|globalThis|escape|unescape|eval|isFinite|isNaN|parseFloat|parseInt|decodeURI|decodeURIComponent|encodeURI|encodeURIComponent|\w*Error|\w+Array)$/;
+  const guarded = new WeakSet();
+  const guard = (fn) => {
+    const out = function (...args) {
+      if (!alive()) throw new Fail('This page script has ended.');
+      return apply(fn, this, args);
+    };
+    apply(mark, guarded, [out]);
+    return out;
+  };
+  const guardAll = (target) => {
+    if (!target || (typeof target !== 'object' && typeof target !== 'function') || apply(has, seen, [target]) || apply(has, guarded, [target])) return;
+    apply(mark, guarded, [target]);
+    const keys = keysOf(target);
+    for (let i = 0; i < keys.length; i += 1) {
+      if (keys[i] === 'constructor') continue;
+      try {
+        const found = describe(target, keys[i]);
+        if (!found || !found.configurable) continue;
+        if (typeof found.value === 'function') {
+          if (!apply(has, guarded, [found.value])) define(target, keys[i], { ...found, value: guard(found.value) });
+        } else if (found.get || found.set) {
+          define(target, keys[i], { ...found, get: found.get && guard(found.get), set: found.set && guard(found.set) });
+        }
+      } catch {
+        // leave it
+      }
+    }
+  };
+  {
+    const all = names(g);
+    for (let i = 0; i < all.length; i += 1) {
+      if (LANGUAGE.test(all[i])) continue;
+      let value;
+      try {
+        value = g[all[i]];
+      } catch {
+        continue;
+      }
+      if (typeof value === 'function') guardAll(value.prototype);
+      else if (value && typeof value === 'object') guardAll(protoOf(value));
+    }
+  }
   const wreck = (target) => {
     if (!target || (typeof target !== 'object' && typeof target !== 'function') || apply(has, seen, [target])) return;
     apply(mark, seen, [target]);
@@ -220,6 +268,12 @@ export function prepare(ms, stale) {
       throw error;
     }]);
   };
+  // The driver starts the script through this name, which is gone the moment it is read:
+  // by the time any of the script's own code runs there is nothing to find.
+  define(g, '__cgxRunOnce', { configurable: true, enumerable: false, get() {
+    delete g.__cgxRunOnce;
+    return run;
+  } });
   // The driver holds these; the script cannot reach them (they are not on the global).
-  return { url: String(g.location.href), end, run, beat: () => { beat = now(); }, alive };
+  return { url: String(g.location.href), end, beat: () => { beat = now(); }, alive };
 }

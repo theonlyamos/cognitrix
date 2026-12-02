@@ -832,7 +832,7 @@ function scriptCall(tabId, handle, what) {
 async function endScripts(tabId, tab) {
   for (const handle of [...tab.scripts]) {
     tab.scripts.delete(handle);
-    await scriptCall(tabId, handle, 'end').catch(() => {});
+    await Promise.race([scriptCall(tabId, handle, 'end').catch(() => {}), pause(1500)]);
   }
 }
 
@@ -878,15 +878,22 @@ async function runPageScript(args, ctx) {
     acted();
     // The code is a function of its own inside the call, run by the world's `run`, which ends
     // the world as it settles. It sees no name of the driver's: not the handle, not `end`.
-    const run = send(tabId, 'Runtime.callFunctionOn', {
-      objectId: handle, functionDeclaration: `function () { return this.run(async function () {\n${code}\n}); }`,
-      returnByValue: true, awaitPromise: true, userGesture: false,
+    const run = send(tabId, 'Runtime.evaluate', {
+      expression: `__cgxRunOnce(async function () {\n${code}\n})`, contextId,
+      returnByValue: true, awaitPromise: true, userGesture: false, timeout: seconds * 1000,
     });
+    const began = Date.now();
     const out = await Promise.race([run, pause(seconds * 1000 + 300).then(() => 'late')]).catch(() => null);
     if (!attached.has(tabId)) throw new Refused('stopped');
-    if (out === 'late') {
-      // Still at it (a loop that never ends), or waiting: cut what runs now, and the world ends below.
-      await send(tabId, 'Runtime.terminateExecution').catch(() => {});
+    if (out === 'late' || (!out && Date.now() - began >= seconds * 1000 - 50)) {
+      // Waiting on something: the world ends below and nothing of it runs later. If it is
+      // spinning in a loop instead, the page's interfaces already refuse it (its time is up),
+      // but a browser extension has no way to cut the loop itself, so the tab stays busy.
+      const answers = await Promise.race([send(tabId, 'Runtime.evaluate', { expression: '1', returnByValue: true }).then(() => true, () => false), pause(1500).then(() => false)]);
+      if (!answers) {
+        throw new Refused('failed', `The code did not finish within ${seconds} seconds and is stuck in a loop. It can no longer `
+          + 'touch the page, but the tab will not respond until it is reloaded or closed. Tell the person, and use another tab.');
+      }
       throw new Refused('failed', `The code did not finish within ${seconds} seconds and was ended. Whatever it was `
         + 'waiting on will not run. Look at the tab to see what it did before that.');
     }
@@ -906,7 +913,7 @@ async function runPageScript(args, ctx) {
   } finally {
     // Whatever happened, the script is over with its call: nothing it left waiting runs.
     tab.scripts.delete(handle);
-    await scriptCall(tabId, handle, 'end').catch(() => {});
+    await Promise.race([scriptCall(tabId, handle, 'end').catch(() => {}), pause(1500)]);
   }
 }
 

@@ -163,7 +163,19 @@ per site: a script can press anything on that site as you, and the checks
 above (ask before paying, deleting, typing a password or card number) cannot
 see inside a script. On a site that is not listed the agent is told to use
 the window tools instead. The site still has to be one the agent is allowed
-on.
+on. Which site a script runs on is judged by the page the script is in, not by
+the address the tab had a moment before.
+
+A script lives only as long as its call. When it returns, runs out of time, or
+you press Stop or Pause, anything it left waiting (a timer, a request, a
+listener) does not run. It also runs apart from the page's own scripts and
+from the extension's own helpers, so it cannot change how later steps are
+checked.
+
+One thing Chrome does not let an extension do is cut off JavaScript that is
+running. A script stuck in a loop that never ends can no longer touch the page
+once its time is up, but the tab may stay busy until you reload or close it.
+The agent is told to say so.
 
 ## Tasks and schedules in your browser
 
@@ -180,8 +192,16 @@ computer.
 - Steps that pay, order or delete, and typing a password or card number,
   still ask first.
 - If the browser is closed when a run starts, the run waits for it up to 30
-  minutes, then tells you.
-- **Stop** in a tab cancels the run.
+  minutes, then tells you. Every run waits for itself. A browser that is
+  paused or no longer lets agents work in tabs is reported at once instead.
+- Steps that run side by side share the run's tabs, and each keeps its own
+  permissions and questions. A yes to one ask-first step covers that one step.
+- **Stop** in a tab cancels the run, all of its steps. It only counts from the
+  browser the run is working in.
+- Removing a site from the browser's always-allowed list takes effect on the
+  run's next step in a tab.
+- A task run started with an API key cannot use a browser, and a key cannot
+  put a task on one.
 
 ## Teach a task
 
@@ -191,7 +211,14 @@ lists what it saw (clicks, typing, Enter, pages you moved to). Give the task
 a name, add anything that changes each time, and an agent drafts a skill you
 can edit before saving. It is saved as one of your own skills.
 
-Passwords and card numbers are never recorded, only that one was typed. Nothing leaves the browser until you send the steps for a draft.
+Passwords and card numbers are never recorded, only that one was typed. A
+field counts as private by what the page calls it and by the label you see
+beside it, and any long run of digits is left out whatever the field is
+called. Nothing leaves the browser until you send the steps for a draft, and
+the panel lists every step that would be sent.
+
+Pausing the extension, unlinking it or linking it to another account ends a
+recording and throws its steps away.
 
 Not built yet: taking over from the agent mid-step and handing back, a live
 view of the tab inside the chat, a log of the agent's steps in the extension,

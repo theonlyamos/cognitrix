@@ -406,3 +406,53 @@ test('teaching a task keeps the steps short and tidy', async () => {
   for (let i = 0; i < MAX_STEPS + 50; i += 1) addStep(steps, { kind: 'key', keys: 'Enter' });
   assert.equal(steps.length, MAX_STEPS);
 });
+
+test('teaching a task leaves out what is private and does not count Enter twice', async () => {
+  const { addStep, SENSITIVE, looksSecret } = await import('../src/lib/record.js');
+  for (const label of ['Card number', 'Password', 'Security code', 'IBAN', 'One-time code', 'Expiry date']) {
+    assert.equal(SENSITIVE.test(label), true, label);
+  }
+  for (const label of ['City', 'Search', 'First name', 'Message']) assert.equal(SENSITIVE.test(label), false, label);
+  assert.equal(looksSecret('4111 1111 1111 1111'), true);
+  assert.equal(looksSecret('4111-1111-1111-1111'), true);
+  assert.equal(looksSecret('my number is 4111111111111111 ok'), true);
+  assert.equal(looksSecret('Delhi'), false);
+  assert.equal(looksSecret('2026-12-02'), false);
+  assert.equal(looksSecret('12 apples'), false);
+  const steps = [];
+  addStep(steps, { kind: 'type', text: 'Delhi', target: 'the field "City"', app: 'w.example' });
+  addStep(steps, { kind: 'key', keys: 'Enter' });
+  addStep(steps, { kind: 'click', target: 'the button "Search"', app: 'w.example', implicit: true });
+  assert.deepEqual(steps.map((s) => s.kind), ['type', 'key']);
+  addStep(steps, { kind: 'click', target: 'the button "Search"', app: 'w.example' });   // a real click after Enter is kept
+  assert.equal(steps.length, 3);
+});
+
+test('a page script world gates what would run later and ends for good', async () => {
+  const { prepare } = await import('../src/lib/scriptworld.js');
+  const vm = await import('node:vm');
+  // Everything the world may wreck at its end is made inside the box, so the test's own realm is untouched.
+  const box = vm.createContext({ setTimeout, queueMicrotask });
+  vm.runInContext(`globalThis.location = { href: 'https://shop.example/a' };
+    globalThis.EventTarget = class { addEventListener() {} removeEventListener() {} };
+    globalThis.AbortController = class { abort() {} };`, box);
+  const world = vm.runInContext(`(${prepare.toString()})(5000, 10000)`, box);
+  assert.equal(world.url, 'https://shop.example/a');
+  assert.equal(world.alive(), true);
+  vm.runInContext('globalThis.out = []', box);
+  // The result goes to the debugger, which waits without `then`; here the test just lets it settle.
+  box.__cgxRunOnce(vm.runInContext('(async function () { await null; out.push("ran"); setTimeout(() => out.push("late"), 20); Promise.resolve().then(() => out.push("soon")); return 7; })', box));
+  assert.equal(world.alive(), true);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(world.alive(), false);
+  // What was queued before the script settled still ran; the timer set for after it did not.
+  assert.equal(box.out.length, 2);
+  assert.equal(`${box.out[0]},${box.out[1]}`, 'ran,soon');
+  let said = '';
+  try {
+    vm.runInContext('[].push(1)', box);
+  } catch (error) {
+    said = error.message;
+  }
+  assert.equal(said, 'This page script has ended.');
+});

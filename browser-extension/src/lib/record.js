@@ -111,9 +111,14 @@ export function record(sensitive) {
   // Fields the person typed in whose content has not been told yet. It is told when they
   // leave the field, press Enter, or click something: always before the step that follows.
   const dirty = new Set();
+  const told = new WeakMap();
   const flush = (el) => {
     if (!dirty.delete(el)) return;
     const value = editable(el) ? el.innerText : el.value;
+    // The same content twice is one step: Enter tells it, and the browser's own
+    // "changed" notice that follows the Enter is about the same text.
+    if (told.get(el) === value) return;
+    told.set(el, value);
     tell({ kind: 'type', text: secret(el, value) ? '{password}' : clip(value, 200), target: describe(el) });
   };
   const flushAll = () => {
