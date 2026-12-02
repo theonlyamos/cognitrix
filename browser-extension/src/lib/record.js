@@ -104,10 +104,19 @@ export function record(sensitive, recording) {
     const ids = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean);
     return ids.map((id) => document.getElementById(id)?.innerText || '').join(' ');
   };
+  /** What a label says, without what its control holds: a list's label would otherwise
+   *  read out every choice in the list, the chosen one included. */
+  const labelText = (label) => {
+    if (!label) return '';
+    if (!label.querySelector('select, textarea')) return label.innerText;
+    const copy = label.cloneNode(true);
+    for (const held of copy.querySelectorAll('select, textarea')) held.remove();
+    return copy.textContent;
+  };
   const nameOf = (el) => {
     const tag = el.tagName.toLowerCase();
     const field = tag === 'input' || tag === 'textarea' || tag === 'select' || editable(el);
-    return clip(el.getAttribute('aria-label') || labelled(el) || (el.labels && el.labels[0] && el.labels[0].innerText)
+    return clip(el.getAttribute('aria-label') || labelled(el) || (el.labels && labelText(el.labels[0]))
       || (tag === 'input' && ['submit', 'button', 'reset'].includes(el.type) ? el.value : '')
       || (field ? '' : el.innerText)
       || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || el.getAttribute('name') || '', 60);
@@ -121,10 +130,10 @@ export function record(sensitive, recording) {
    *  reads beside it. One sensitive word anywhere and its content is left out. */
   const secret = (el, value) => {
     if ((el.getAttribute('type') || '').toLowerCase() === 'password') return true;
-    const labels = el.labels ? Array.from(el.labels).map((label) => label.innerText).join(' ') : '';
+    const labels = el.labels ? Array.from(el.labels).map(labelText).join(' ') : '';
     const hint = [el.getAttribute('autocomplete'), el.getAttribute('name'), el.id, el.getAttribute('aria-label'), labelled(el),
       labels, el.getAttribute('placeholder'), el.getAttribute('title'),
-      el.closest('label')?.innerText].filter(Boolean).join(' ');
+      labelText(el.closest('label'))].filter(Boolean).join(' ');
     if (SENSITIVE_RE.test(hint)) return true;
     // Nothing names it, so go by what was typed: a long number is not copied on a guess.
     const digits = String(value || '').replace(/[\s-]/g, '');
