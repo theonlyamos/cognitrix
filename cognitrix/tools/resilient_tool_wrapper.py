@@ -84,7 +84,7 @@ class ResilientToolManager:
                     remote = run_remote(tool, validated)
                     remote_text = await remote
                     if remote_text is not None:
-                        step_evidence.note(tool.name, remote_text, said.get('effect'))
+                        await step_evidence.note(tool.name, remote_text, said.get('effect'))
                         await file_record.after(watch, file_record.succeeded(remote_text))
                         return ToolResult(success=True, data=remote_text, attempts=attempt)
                     operation = tool.run(**validated)
@@ -92,7 +92,7 @@ class ResilientToolManager:
                         result = await accounting.wait_within_wall(operation)
                     else:
                         result = await operation
-                    step_evidence.note(tool.name, file_record.tool_text(result), said.get('effect'))
+                    await step_evidence.note(tool.name, result, said.get('effect'))
                 finally:
                     step_evidence.heard(said, said_token)
                 await file_record.after(watch, file_record.succeeded(file_record.tool_text(result)))

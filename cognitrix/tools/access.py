@@ -371,8 +371,17 @@ async def _site_precheck(agent: Any, name: str, reason: str, person: str | None)
     if not host:
         return Precheck(answer=ToolOutcome.failure(
             'bad_site', f"'{name[:120]}' isn't a site. Give its name as it shows in the address, like example.com."))
-    if host in act.turn_sites(act.turn_key(ctx)):
-        return Precheck(answer=ToolOutcome.success(f'You may already work on {host} in this chat. Carry on.'))
+    key = act.turn_key(ctx)
+    if host in act.turn_sites(key):
+        if not act.always_noted(key, host):
+            return Precheck(answer=ToolOutcome.success(f'You may already work on {host} in this chat. Carry on.'))
+        # Known here only because the browser always allowed it a while ago. The person may
+        # have taken it off since (this worker is not told): the saved list is asked again,
+        # so a site that was taken off gets a fresh request instead of "carry on" forever.
+        current = await act.browser_view(person, device_id)
+        if current is not None and host in (current.get('sites') or []):
+            return Precheck(answer=ToolOutcome.success(f'You may already work on {host} in this chat. Carry on.'))
+        act.forget_always(key, host)
     browser = await act.browser_view(person, device_id)
     if browser is None:
         return Precheck(answer=ToolOutcome.failure(

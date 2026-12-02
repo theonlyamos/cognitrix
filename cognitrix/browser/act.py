@@ -347,6 +347,22 @@ async def forget_site(device_id: Any, host: str) -> bool:
     return told
 
 
+def always_noted(session_id: Any, host: str) -> bool:
+    """Is ``host`` in this turn only because the browser always allowed it when it was last asked?"""
+    turn = _turns.get(str(session_id)) or {}
+    return host in turn.get('always', ())
+
+
+def forget_always(session_id: Any, host: str) -> None:
+    """The browser no longer always allows ``host``: this turn stops saying it may use it."""
+    turn = _turns.get(str(session_id))
+    if turn is None:
+        return
+    turn.get('always', set()).discard(host)
+    if host in turn.get('sites', ()):
+        turn['sites'].remove(host)
+
+
 def note_always(session_id: Any, host: str) -> None:
     """This turn may use ``host`` because the browser always allows it (not a grant of the chat's own)."""
     turn = _turns.get(str(session_id))
@@ -499,8 +515,9 @@ async def run_in_browser(tool_name: str, params: dict[str, Any]) -> str | None:
                 queue_image(image)
         # The browser says what the call did: a click that only answered with advice
         # changed nothing, and the step's record must not count it as done.
-        if effect:
-            evidence.report(effect)
+        # An older companion does not say. Its action calls then count as unknown, not
+        # as done: an answer of advice or "no such choice" looks like any other text.
+        evidence.report(effect or (evidence.UNKNOWN if evidence.is_screen_action(tool_name) else evidence.READ))
         return text
     except DeviceUnavailable as exc:
         evidence.report(evidence.REFUSED)

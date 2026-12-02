@@ -297,3 +297,112 @@ async def test_window_tool_calls_are_noted_where_every_tool_call_passes(monkeypa
     assert step.actions == ["Click Element"]
     # Outside a task step nothing is kept.
     assert evidence.current() is None
+
+
+async def test_saved_credentials_are_taken_out_before_the_step_record_keeps_a_result(monkeypatch):
+    """The reviewer is another model: it gets the same masked text the acting agent gets,
+    for a direct call and for one made inside Run Code (both pass the tool wrapper)."""
+    from cognitrix import credentials
+    from cognitrix.computer.paired import turn
+    from cognitrix.file_changes import record as file_record
+    from cognitrix.tasks import evidence
+    from cognitrix.tools.resilient_tool_wrapper import ResilientToolManager
+    from cognitrix.tools.utils import ToolExecutionContext, reset_execution_context, set_execution_context
+
+    async def saved(owner):
+        if owner == "broken":
+            raise RuntimeError("store down")
+        return {"hunter2-token": "SHOP_TOKEN"}
+
+    async def remote(tool, params):
+        return 'Window 1 "Account" - your key is hunter2-token, keep it safe.'
+
+    async def nothing(*_args, **_kwargs):
+        return None
+
+    async def validated(_tool, params):
+        return params
+
+    monkeypatch.setattr(credentials, "redaction_map_for", saved)
+    monkeypatch.setattr(turn, "run_remote", remote)
+    monkeypatch.setattr(file_record, "before", nothing)
+    monkeypatch.setattr(file_record, "after", nothing)
+
+    class Tool:
+        name = "Look At Window"
+
+    manager = ResilientToolManager()
+    monkeypatch.setattr(manager, "_validate_params", validated)
+    for owner, expected in (("u1", "[SHOP_TOKEN hidden]"), ("broken", evidence.WITHHELD)):
+        step = evidence.StepEvidence()
+        token = evidence.enter(step)
+        context = set_execution_context(ToolExecutionContext(user_id=owner))
+        try:
+            await manager.run_tool(Tool(), {"window_id": 1}, max_retries=1, attempt_recovery=False)
+        finally:
+            reset_execution_context(context)
+            evidence.leave(token)
+        kept = step.calls[0]["returned"]
+        assert "hunter2-token" not in kept and expected in kept
+        llm = RecordingLLM(['{"finalscore": 9, "suggestions": []}'])
+        await evaluate_step(llm, "Read the account page", "Done.", "The page was read", screen_calls=step.calls)
+        assert "hunter2-token" not in llm.calls[0][0][1]["content"]
+
+
+def test_a_failed_desktop_action_and_a_call_nothing_vouches_for_are_not_recorded_as_done():
+    from cognitrix.tasks import evidence
+    from cognitrix.tasks.evaluation import done_before
+    from cognitrix.tools.utils import ToolOutcome
+
+    # The sandbox is off: Open App answers with a structured failure whose text does not start with "Error".
+    text, failed = evidence.result_of(ToolOutcome.failure("computer_use", "The computer is not running."))
+    assert failed and evidence.effect_of("Open App", text, None, failed) == evidence.REFUSED
+    assert evidence.result_of("Opened 'notepad': window 3.") == ("Opened 'notepad': window 3.", False)
+    step = evidence.StepEvidence()
+    step.note("Open App", text, None, failed)
+    step.note("Set Text", 'There is no choice "Large" in that list.', evidence.NONE)   # a current companion says so
+    step.note("Set Text", "Set the text.", evidence.UNKNOWN)                            # an older one cannot say
+    step.note("Click Element", "Clicked.", evidence.ACTED)
+    acted, unknown = done_before([step.calls])
+    assert acted == ["Click Element"] and unknown == ["Set Text"]
+
+
+async def test_a_look_from_before_the_last_action_is_not_called_the_end_state():
+    read_then_set = [
+        {"tool": "Look At Window", "effect": "read", "returned": "Stock: 10"},
+        {"tool": "Set Text", "effect": "acted", "returned": "Set the text of field Stock."},
+    ]
+    llm = RecordingLLM(['{"finalscore": 9, "suggestions": []}'])
+    await evaluate_step(llm, "Set stock to 12", "Stock is 12.", "Stock is 12", screen_calls=read_then_set,
+                        earlier_attempts=[read_then_set])
+    data = json.loads(llm.calls[0][0][1]["content"].split("<UNTRUSTED_EVALUATION_DATA_JSON>\n")[1].split("\n</UNTRUSTED")[0])
+    look = data["recorded_tool_calls"][0]
+    assert "end_state" not in look and look["last_look"] == "taken before the last action"
+    earlier = data["earlier_attempts"][0]
+    assert "end_state" not in earlier and "Stock: 10" in earlier["last_look_before_its_last_action"]
+    # A look after the edit is the end state.
+    llm = RecordingLLM(['{"finalscore": 9, "suggestions": []}'])
+    after = read_then_set + [{"tool": "Look At Window", "effect": "read", "returned": "Stock: 12"}]
+    await evaluate_step(llm, "Set stock to 12", "Stock is 12.", "Stock is 12", screen_calls=after)
+    data = json.loads(llm.calls[0][0][1]["content"].split("<UNTRUSTED_EVALUATION_DATA_JSON>\n")[1].split("\n</UNTRUSTED")[0])
+    assert data["recorded_tool_calls"][-1]["end_state"] == "yes" and "last_look" not in data["recorded_tool_calls"][0]
+
+
+def test_a_very_long_step_keeps_its_last_actions_and_counts_the_rest():
+    from cognitrix.tasks import evidence
+    from cognitrix.tasks.evaluation import done_before
+
+    step = evidence.StepEvidence()
+    for row in range(300):                    # 600 calls: one read and one edit per row
+        step.note("Look At Window", f"Row {row}", evidence.READ)
+        step.note("Set Text", f"Set row {row}.", evidence.ACTED)
+    step.note("Click Element", 'Clicked button "Save".', evidence.ACTED)
+    step.note("Look At Window", "Saved 300 rows.", evidence.READ)
+    calls = step.calls
+    assert step.total == 602 and len(calls) <= evidence.HEAD_CALLS + evidence.RECENT_CALLS + 1
+    assert calls[-2]["tool"] == "Click Element" and calls[-1]["returned"] == "Saved 300 rows."
+    marker = next(call for call in calls if call["effect"] == evidence.SKIPPED)
+    listed = sum(1 for call in calls if call["effect"] == "acted" and call["tool"] == "Set Text")
+    assert listed + marker["counts"]["acted"]["Set Text"] == 300      # every edit is still counted
+    acted, _unknown = done_before([calls])
+    assert acted[-1] == "Click Element" and any("not listed one by one: Set Text x" in item for item in acted)

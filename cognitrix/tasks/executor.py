@@ -112,7 +112,11 @@ class TaskStepExecutor:
         # What the window tools did and answered in the latest attempt, noted where
         # the calls are run (cognitrix/tasks/evidence.py), so the reviewer can check
         # the answer against it and a retry knows what is already done.
-        self.screen_calls: list[dict[str, str]] = []
+        self.evidence: step_evidence.StepEvidence | None = None
+
+    @property
+    def screen_calls(self) -> list[dict[str, Any]]:
+        return self.evidence.calls if self.evidence is not None else []
 
     def create_attempt(self) -> tuple[Any, Session]:
         agent = instantiate_runtime(self.snapshot, tool_resolver=self.tool_resolver)
@@ -141,7 +145,7 @@ class TaskStepExecutor:
         self.denied_tools = []
         self.succeeded_tools = []
         evidence = step_evidence.StepEvidence()
-        self.screen_calls = evidence.calls
+        self.evidence = evidence
         agent, session = self.create_attempt()
         chunks: list[str] = []
         artifacts: list[ArtifactRef] = []

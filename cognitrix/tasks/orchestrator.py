@@ -46,7 +46,7 @@ from cognitrix.tasks.dag import (
     run_dag,
 )
 from cognitrix.tasks.done_when import check_and_fix, fix_prompt, with_done_when
-from cognitrix.tasks.evaluation import counted, evaluate_step
+from cognitrix.tasks.evaluation import done_before, evaluate_step
 from cognitrix.tasks.events import TaskRunEventEmitter
 from cognitrix.tasks.executor import TaskStepExecutor
 from cognitrix.tasks.metrics import TaskRunPhase, TaskRunPhaseRecorder
@@ -1398,9 +1398,7 @@ async def _execute_compiled_steps(
             if getattr(executor, 'screen_calls', None):
                 earlier_attempts.append(list(executor.screen_calls))
             # Only what really happened: a refused click or one that changed nothing is not "done".
-            acted_before = [
-                call['tool'] for calls in earlier_attempts for call in calls if call.get('effect') == 'acted'
-            ]
+            acted_before, maybe_before = done_before(earlier_attempts)
             retry_data = json.dumps(
                 {
                     'reviewer_suggestions': evaluation.suggestions[:6],
@@ -1421,13 +1419,19 @@ async def _execute_compiled_steps(
                 )
             )
             if acted_before:
-                done = ', '.join(counted(acted_before))
+                done = ', '.join(acted_before)
                 prompt += (
                     "\n\nThe previous attempt already acted in the browser or on the computer "
                     f"(recorded by the system: {done}). That is still in effect and cannot be "
                     "undone. Look at the current state first. Do not repeat an action whose result "
                     "is already there. Finish only what is missing, then report the end state as "
                     "it is now, and say which parts the earlier attempt had already done."
+                )
+            if maybe_before:
+                prompt += (
+                    "\n\nThe system could not tell whether these calls of the previous attempt "
+                    f"changed anything: {', '.join(maybe_before)}. Look at the current state before "
+                    "doing any of them again."
                 )
         raise AssertionError('step retry loop exited unexpectedly')
 
