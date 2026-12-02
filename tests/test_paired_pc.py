@@ -458,7 +458,7 @@ async def test_the_task_worker_reaches_a_pc_through_the_web_process(server, tmp_
     try:
         monkeypatch.setenv('COGNITRIX_INTERNAL_URL', server.url)
         # What a worker does: no connection here, so it relays.
-        text, _ = await hub._relay_call(view['device_id'], 'Read', {'file_path': 'notes.txt'}, power='files',
+        text, _images, _effect = await hub._relay_call(view['device_id'], 'Read', {'file_path': 'notes.txt'}, power='files',
                                         ctx={}, timeout=20)
         assert 'first line' in text
         assert (await relay.send('status', {'device_id': view['device_id']}))['online'] is True
