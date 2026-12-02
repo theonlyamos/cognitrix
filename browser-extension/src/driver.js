@@ -343,15 +343,19 @@ async function evaluate(tabId, expression) {
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** After an action: give the page a moment, and say so if it tried to leave for a site that isn't allowed. */
+/** After an action: give the page a moment. If the page then tried to leave for a site that
+ *  isn't allowed, that was stopped, and the words to add to the action's answer are returned.
+ *  The action itself went through (a form may have been sent before its redirect), so this is
+ *  not a refusal of the call: told as one, a retry would press the same thing again. */
 async function settle(tabId, ms = 350) {
   await pause(ms);
   const tab = attached.get(tabId);
-  if (tab?.blocked) {
-    const site = tab.blocked;
-    tab.blocked = '';
-    throw new Refused(`site_not_allowed:${site}`);
-  }
+  if (!tab?.blocked) return '';
+  const site = tab.blocked;
+  tab.blocked = '';
+  return ` That went through. The page then tried to open ${site}, which agents may not use in this browser, so `
+    + 'the tab stayed where it was. Do not do it again: look at the tab to see what it did, and ask for '
+    + `${site} with Request Access if the task needs that page.`;
 }
 
 // ---------------------------------------------------------------------------
@@ -735,8 +739,8 @@ async function clickElement(args, ctx) {
   }
   needsOk(clickNeedsOk(target.what, site), ctx);
   await click(tabId, target.x, target.y);
-  await settle(tabId);
-  return `Clicked ${target.what.role} ${JSON.stringify(target.what.name || '')}. Look again to see what changed.`;
+  const left = await settle(tabId);
+  return `Clicked ${target.what.role} ${JSON.stringify(target.what.name || '')}. Look again to see what changed.${left}`;
 }
 
 async function clickInWindow(args, ctx) {
@@ -745,8 +749,8 @@ async function clickInWindow(args, ctx) {
   const what = await locate(tabId, tab, point, site, ctx);
   needsOk(clickNeedsOk(what, site), ctx);
   await click(tabId, point.x, point.y, { button: args.button === 'right' ? 'right' : 'left', count: args.double ? 2 : 1 });
-  await settle(tabId);
-  return `Clicked at (${args.x},${args.y})${what?.name ? ` on ${what.role} ${JSON.stringify(what.name)}` : ''}. Look again to see what changed.`;
+  const left = await settle(tabId);
+  return `Clicked at (${args.x},${args.y})${what?.name ? ` on ${what.role} ${JSON.stringify(what.name)}` : ''}. Look again to see what changed.${left}`;
 }
 
 async function typeText(tabId, text) {
@@ -768,13 +772,17 @@ async function setText(args, ctx) {
   const text = String(args.text ?? '');
   if (field.isSelect) {
     const chosen = await evaluate(tabId, `__cgx.choose(${n}, ${JSON.stringify(text)})`);
-    return chosen ? `Chose ${JSON.stringify(text)}.` : `That list has no option ${JSON.stringify(text)}. Look at the tab for its options.`;
+    if (!chosen) {
+      // Nothing was chosen: said as such, so the step's record does not count it as done.
+      return { text: `That list has no option ${JSON.stringify(text)}, so nothing was chosen. Look at the tab for its options.`, images: [], effect: 'none' };
+    }
+    return `Chose ${JSON.stringify(text)}.${await settle(tabId, 150)}`;
   }
   needsOk(typeNeedsOk(field.what, site), ctx);
   if (text) await typeText(tabId, text);
   else if (!field.empty) await key(tabId, parseKeys('backspace'));
-  await settle(tabId, 150);
-  return `Set the text of ${field.what.role} ${JSON.stringify(field.what.name || '')}.`;
+  const left = await settle(tabId, 150);
+  return `Set the text of ${field.what.role} ${JSON.stringify(field.what.name || '')}.${left}`;
 }
 
 async function typeInWindow(args, ctx) {
@@ -798,8 +806,8 @@ async function typeInWindow(args, ctx) {
   needsOk([typeNeedsOk(what, site), submit ? keyNeedsOk(what, site) : ''].filter(Boolean).join(', then '), ctx);
   await typeText(tabId, text);
   if (submit) await key(tabId, parseKeys('enter'));
-  await settle(tabId, submit ? 350 : 150);
-  return `Typed ${text.length} characters${what?.name ? ` into ${what.role} ${JSON.stringify(what.name)}` : ''}${submit ? ' and pressed Enter' : ''}.`;
+  const left = await settle(tabId, submit ? 350 : 150);
+  return `Typed ${text.length} characters${what?.name ? ` into ${what.role} ${JSON.stringify(what.name)}` : ''}${submit ? ' and pressed Enter' : ''}.${left}`;
 }
 
 async function pressKey(args, ctx) {
@@ -814,8 +822,8 @@ async function pressKey(args, ctx) {
   const focused = await locate(tabId, tab, null, site, ctx);
   if (activates(parsed)) needsOk(keyNeedsOk(focused, site, parsed.key === 'Enter' && !(parsed.modifiers & 8)), ctx);
   await key(tabId, parsed);
-  await settle(tabId);
-  return `Pressed ${args.keys}.`;
+  const left = await settle(tabId);
+  return `Pressed ${args.keys}.${left}`;
 }
 
 async function scrollWindow(args, ctx) {
@@ -830,13 +838,21 @@ async function scrollWindow(args, ctx) {
   const direction = String(args.direction || 'down').toLowerCase();
   const delta = { up: [0, -amount], down: [0, amount], left: [-amount, 0], right: [amount, 0] }[direction] || [0, amount];
   await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x: at.x, y: at.y, deltaX: delta[0], deltaY: delta[1] });
-  await settle(tabId, 250);
-  return `Scrolled ${direction}. Look again to see the page.`;
+  const left = await settle(tabId, 250);
+  return `Scrolled ${direction}. Look again to see the page.${left}`;
 }
 
 const SCRIPT_CHARS = 20_000;
 const SCRIPT_STALE_MS = 10_000;   // a script whose driver went quiet this long is over
+// A script's world is named so that no other can be given it: the browser hands back the
+// existing world for a name it has seen in the document, and that one is already torn down.
+// The count alone would start again whenever the browser restarts this worker.
+const WORKER = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 let scriptWorlds = 0;
+// The browser keeps every world of a document until the page is left, ended or not. So one
+// page takes only this many scripts; the count is kept in the page's driver world, where a
+// restart of this worker finds it again.
+const SCRIPT_WORLDS_MAX = 200;
 
 /** Call end() or beat() on a script world's handle (only the driver holds it). */
 function scriptCall(tabId, handle, what) {
@@ -885,12 +901,17 @@ async function runPageScript(args, ctx) {
   // itself, so the answer is about the page the code will run in and no other: a tab that
   // moved on since the check above gets judged by where it is now, and one that moves on
   // after this takes the world with it (the calls below then fail).
+  const made = Number(await evaluate(tabId, '(globalThis.__cgxScripts = (globalThis.__cgxScripts || 0) + 1)')) || 0;
+  if (made > SCRIPT_WORLDS_MAX) {
+    throw new Refused('failed', `This page has run ${SCRIPT_WORLDS_MAX} page scripts since it was loaded, which is as many as one `
+      + 'page keeps. Open its address again with open_app to get a fresh page, or use the window tools here.');
+  }
   scriptWorlds += 1;
   let handle = '';
   let contextId = 0;
   let url = '';
   try {
-    const made = await send(tabId, 'Page.createIsolatedWorld', { frameId: tab.frameId, worldName: `${WORLD}_script_${scriptWorlds}` });
+    const made = await send(tabId, 'Page.createIsolatedWorld', { frameId: tab.frameId, worldName: `${WORLD}_script_${WORKER}_${scriptWorlds}` });
     contextId = made.executionContextId;
     const ready = await send(tabId, 'Runtime.evaluate', {
       expression: `(${prepare.toString()})(${seconds * 1000}, ${SCRIPT_STALE_MS})`, contextId, returnByValue: false,
@@ -947,9 +968,9 @@ async function runPageScript(args, ctx) {
       const why = String(out.exceptionDetails.exception?.description || out.exceptionDetails.text || 'it threw an error').slice(0, 400);
       throw new Refused('failed', `The code failed: ${why}`);
     }
-    await settle(tabId, 200);
+    const left = await settle(tabId, 200);
     const info = (await targets()).get(tabId) || {};
-    const head = `Ran in the page ${JSON.stringify(info.title || '')} (${info.url || site}).`;
+    const head = `Ran in the page ${JSON.stringify(info.title || '')} (${info.url || site}).${left}`;
     const value = out.result?.value;
     if (value === undefined || value === null) return `${head} It returned nothing: end the code with return to get a value back.`;
     let text = typeof value === 'string' ? value : JSON.stringify(value);

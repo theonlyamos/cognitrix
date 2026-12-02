@@ -3,7 +3,7 @@
 import { ApiError, ask, json, lists, send, stop } from './lib/api.js';
 import { escapeHtml, renderMarkdown, withoutThinking } from './lib/markdown.js';
 import { MAX_TEXT, readPage } from './lib/page.js';
-import { pageOpened, record, SENSITIVE, stepText, stopRecording, takeStep } from './lib/record.js';
+import { pageOpened, record, routeOpened, SENSITIVE, stepText, stopRecording, takeStep } from './lib/record.js';
 import { capture } from './lib/shot.js';
 import { KINDS, doneText, nameOf, sendBody, targetOf, webLink, whatIsSent } from './lib/send.js';
 import { hostOf, originPattern, readable } from './lib/server.js';
@@ -702,7 +702,10 @@ async function cancelTeach() {
 
 async function finishTeach() {
   const teach = state.teach;
-  if (!teach) return;
+  if (!teach || teach.stopping) return;
+  // From here the recorder is not put into a page again: a retry queued by a page that was
+  // loading would switch it back on under the flush below.
+  teach.stopping = true;
   await inject(teach.tabId, stopRecording, [false]);
   await new Promise((resolve) => setTimeout(resolve, 200)); // what was typed last is told on stopping
   if (state.teach !== teach) return;
@@ -817,11 +820,26 @@ chrome.tabs.onUpdated.addListener(async (tabId, change, tab) => {
   // as soon as the new page is there (not when it has finished loading: a page can be used
   // long before its last picture arrives), and again a few times in case that was too early.
   const teach = state.teach;
-  if (!teach || tabId !== teach.tabId || teach.done) return;
+  if (!teach || tabId !== teach.tabId || teach.done || teach.stopping) return;
+  if (change.status === 'loading') teach.loading = true;
+  else if (change.status === 'complete') teach.loading = false;
+  if (change.url && !teach.loading) {
+    // The address changed without the page loading anew (a single-page app moved on): the
+    // same document, so the recorder is still there, but a new page to the person.
+    routeOpened(teach, hostOf(change.url), tab.title || '');
+    const marker = teach.opened;
+    setTimeout(async () => {
+      // Such a page sets its title a moment after its address.
+      const now = await chrome.tabs.get(tabId).catch(() => null);
+      if (state.teach === teach && !teach.done && teach.opened === marker && marker && now?.title) marker.window = now.title;
+      if (state.teach === teach && !$('teach-dialog').open) teachBanner();
+    }, 400);
+    return;
+  }
   if (change.status === 'loading' || change.url) {
     for (const wait of [0, 150, 400, 1000]) {
       setTimeout(() => {
-        if (state.teach === teach && !teach.done) startRecorder(tabId, teach);
+        if (state.teach === teach && !teach.done && !teach.stopping) startRecorder(tabId, teach);
       }, wait);
     }
     return;
@@ -846,7 +864,11 @@ onChange(async (changes) => {
   state.config = await load();
   // Paused, sharing switched off, unlinked or linked anew: a recording stops and what it
   // held is dropped, with any draft asked for it. It was made under the old state.
-  if (state.teach && ('deviceToken' in changes || 'server' in changes || state.config.paused || state.config.page === false)) {
+  // Only a change that is one of those: with page reading already off, a change of some other
+  // preference (the picture, say) is no reason to throw a demonstration away.
+  const relinked = 'deviceToken' in changes || 'server' in changes;
+  const ended = relinked || ('paused' in changes && state.config.paused) || ('page' in changes && state.config.page === false);
+  if (state.teach && ended) {
     await cancelTeach();
     if (state.config.paused && !('deviceToken' in changes || 'server' in changes)) banner(PAUSED, 'warn', [['Settings', openSettings]]);
   }

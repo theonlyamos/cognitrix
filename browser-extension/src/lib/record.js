@@ -42,9 +42,20 @@ export function pageOpened(teach, doc, app, title) {
  *  first: a click on a page still loading must not come before the page it was made on. */
 export function takeStep(teach, told) {
   if (!told || typeof told !== 'object') return;
-  const { doc = '', ...step } = told;
+  const { doc = '', rec = '', ...step } = told;
+  // Only steps of this recording: one told late by the recording before it, in the same
+  // tab, is not this one's.
+  if (rec !== teach.id) return;
   if (doc && doc !== teach.doc) pageOpened(teach, doc, step.app, step.window);
   addStep(teach.steps, step);
+}
+
+/** The page changed its address without loading anew (a single-page app's own navigation):
+ *  the same document, but a new page to the person, so it is listed. */
+export function routeOpened(teach, app, title) {
+  addStep(teach.steps, { kind: 'window_opened', app: app || '', window: title || '' });
+  const last = teach.steps[teach.steps.length - 1];
+  if (last && last.kind === 'window_opened') teach.opened = last;
 }
 
 /** One line a person can read, for the list in the panel. */
@@ -100,10 +111,6 @@ export function record(sensitive, recording) {
     }
     return tag === 'button' || tag === 'summary' ? 'button' : 'item';
   };
-  const labelled = (el) => {
-    const ids = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean);
-    return ids.map((id) => document.getElementById(id)?.innerText || '').join(' ');
-  };
   /** What a label says, without what its control holds: a list's label would otherwise
    *  read out every choice in the list, the chosen one included. */
   const labelText = (label) => {
@@ -112,6 +119,16 @@ export function record(sensitive, recording) {
     const copy = label.cloneNode(true);
     for (const held of copy.querySelectorAll('select, textarea')) held.remove();
     return copy.textContent;
+  };
+  /** The text of the elements aria-labelledby names. One of them may wrap the control, or
+   *  be the control: what the control holds is left out there too. */
+  const labelled = (el) => {
+    const ids = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean);
+    return ids.map((id) => {
+      const named = document.getElementById(id);
+      if (!named || named === el || named.matches('select, textarea, input')) return '';
+      return labelText(named) || '';
+    }).join(' ');
   };
   const nameOf = (el) => {
     const tag = el.tagName.toLowerCase();
@@ -124,7 +141,11 @@ export function record(sensitive, recording) {
   const isField = (el) => {
     if (!(el instanceof Element)) return false;
     const tag = el.tagName.toLowerCase();
-    return tag === 'textarea' || (tag === 'input' && roleOf(el) === 'field') || editable(el);
+    // An input the person types in is a field whatever role the page gives it (a search box
+    // with a list of suggestions is role="combobox", and what is typed there still counts).
+    const typed = tag === 'input' && !['checkbox', 'radio', 'submit', 'button', 'reset', 'image', 'file', 'range', 'color', 'hidden']
+      .includes((el.type || 'text').toLowerCase());
+    return tag === 'textarea' || typed || editable(el);
   };
   /** Everything that says what a field is for: what the page calls it and what a person
    *  reads beside it. One sensitive word anywhere and its content is left out. */
@@ -143,7 +164,8 @@ export function record(sensitive, recording) {
   const tell = (step) => {
     if (!window.__cgxTeachOn) return;
     try {
-      chrome.runtime.sendMessage({ type: 'teach-step', step: { ...step, app: location.host, window: clip(document.title, 80), doc: window.__cgxTeachDoc } });
+      chrome.runtime.sendMessage({ type: 'teach-step', step: { ...step, app: location.host, window: clip(document.title, 80),
+        doc: window.__cgxTeachDoc, rec: window.__cgxTeachId } });
     } catch {
       // the extension went away
     }
@@ -174,6 +196,7 @@ export function record(sensitive, recording) {
     return host && editable(host) ? host : null;
   };
   let enterAt = 0;
+  let pressed = { el: null, at: 0 }; // a control just activated with Enter
   document.addEventListener('input', (event) => {
     if (!event.isTrusted) return;
     const el = fieldOf(event.target);
@@ -197,6 +220,12 @@ export function record(sensitive, recording) {
     if (tag === 'select' || isField(el)) return; // what goes in is recorded
     flushAll();
     // Enter in a form presses its button by itself (no pointer, right after the key).
+    // Enter on a link or button was told as a click on it when the key went down; the click
+    // the browser then makes of it is the same step.
+    if (event.detail === 0 && pressed.el === el && Date.now() - pressed.at < 600) {
+      pressed = { el: null, at: 0 };
+      return;
+    }
     const implicit = event.detail === 0 && Date.now() - enterAt < 400;
     tell({ kind: 'click', target: describe(el), ...(implicit ? { implicit: true } : {}) });
   }, true);
@@ -222,7 +251,15 @@ export function record(sensitive, recording) {
     if (!event.isTrusted || event.isComposing) return;
     const field = fieldOf(event.target);
     const multiline = field && (field.tagName.toLowerCase() === 'textarea' || editable(field));
-    if (event.key === 'Enter' && !multiline) {
+    const control = !field && event.target instanceof Element ? event.target.closest(SELECTOR) : null;
+    if (event.key === 'Enter' && control && control.tagName.toLowerCase() !== 'select') {
+      // Enter on a focused link or button presses it. Told as that, with its name: "Press
+      // Enter" alone would not say what was opened.
+      if (event.repeat) return;
+      flushAll();
+      pressed = { el: control, at: Date.now() };
+      tell({ kind: 'click', target: describe(control) });
+    } else if (event.key === 'Enter' && !multiline) {
       if (field) flush(field); // what was typed comes before the Enter that sends it
       enterAt = Date.now();
       tell({ kind: 'key', keys: 'Enter' });

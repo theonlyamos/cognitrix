@@ -512,17 +512,27 @@ test('a page script world keeps listener and fetch behaviour, and takes back wha
 });
 
 test('a page shown while teaching is listed before what was done on it, once', async () => {
-  const { pageOpened, takeStep } = await import('../src/lib/record.js');
-  const teach = { steps: [], doc: '', opened: null };
+  const { pageOpened, routeOpened, takeStep } = await import('../src/lib/record.js');
+  const teach = { id: 'r1', steps: [], doc: '', opened: null };
   pageOpened(teach, 'd1', 'shop.example', 'Shop');
-  takeStep(teach, { kind: 'click', target: 'the link "Orders"', app: 'shop.example', window: 'Shop', doc: 'd1' });
+  takeStep(teach, { kind: 'click', target: 'the link "Orders"', app: 'shop.example', window: 'Shop', doc: 'd1', rec: 'r1' });
   // The next page is still loading (no title yet) when the person clicks on it.
-  takeStep(teach, { kind: 'click', target: 'the button "New"', app: 'shop.example', window: '', doc: 'd2' });
-  takeStep(teach, { kind: 'type', text: 'Ada', target: 'the field "Name"', app: 'shop.example', window: 'Orders', doc: 'd2' });
+  takeStep(teach, { kind: 'click', target: 'the button "New"', app: 'shop.example', window: '', doc: 'd2', rec: 'r1' });
+  takeStep(teach, { kind: 'type', text: 'Ada', target: 'the field "Name"', app: 'shop.example', window: 'Orders', doc: 'd2', rec: 'r1' });
   pageOpened(teach, 'd2', 'shop.example', 'Orders'); // the page finished loading
   assert.deepEqual(teach.steps.map((step) => `${step.kind}:${step.window ?? ''}`),
     ['window_opened:Shop', 'click:Shop', 'window_opened:Orders', 'click:', 'type:Orders']);
-  assert.equal(teach.steps.some((step) => 'doc' in step), false); // the page's name stays here
+  assert.equal(teach.steps.some((step) => 'doc' in step || 'rec' in step), false); // the page's name stays here
+  // A step told late by the recording before this one, in the same tab, is not taken in.
+  takeStep(teach, { kind: 'click', target: 'the button "Old"', app: 'shop.example', window: 'Orders', doc: 'd2', rec: 'r0' });
+  takeStep(teach, { kind: 'click', target: 'the button "No recording"', app: 'shop.example', window: 'Orders', doc: 'd2' });
+  assert.equal(teach.steps.length, 5);
+  // A single-page app moves on without loading: listed as a new page, once.
+  routeOpened(teach, 'shop.example', 'Order 12');
+  routeOpened(teach, 'shop.example', 'Order 12');
+  assert.equal(teach.steps.length, 6);
+  assert.equal(teach.steps[5].window, 'Order 12');
+  assert.equal(teach.opened, teach.steps[5]);
 });
 
 test('what is taught goes only to the link it was recorded under', async () => {
