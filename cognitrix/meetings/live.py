@@ -16,7 +16,8 @@ What happens (``run``):
    (``announce``, on by default).
 3. It listens. The desktop's own speaker is recorded in the container
    (``cognitrix/computer/sandbox/audio.py``), cut into pieces at pauses, and
-   each piece is transcribed with the person's speech-to-text provider. Each
+   each piece is transcribed with the person's speech-to-text provider (with
+   Fish's live model, through one realtime session for the whole call). Each
    line goes into the meeting's transcript as it comes in.
 4. When someone says the agent's name, its model reads the recent transcript
    and answers, if there is a question for it: in the meeting chat, or out
@@ -1181,6 +1182,7 @@ TRANSCRIBE_TRIES = 3
 DELIVERY_TRIES = 3  # an owner's answer or something to raise, before telling them it didn't go out
 QUIET_SOUND_S = 60  # the recorder must also have heard nothing this long before a quiet leave
 TRANSCRIBE_BACKOFF_S = (1.0, 3.0)
+LIVE_STT_FAILURES = 3  # live transcription failures in a row before a call stops trying it
 MAX_REJOINS = 3
 LOST_CHECKS = 3  # screen checks in a row that can't read the call: it is gone
 RAISE_QUIET_S = 2.5  # quiet in the call before the agent brings something up
@@ -1303,6 +1305,12 @@ class _Call:
         self.follow_s = 20.0
         self.follow_until = 0.0
         self.last_clip = b''  # the sound of the last piece that named the agent (live voice hears it)
+        # Fish's live model keeps one session open for the call (providers/fish_live.py).
+        self.live_stt: Any = None
+        if self.provider == 'fish' and self.model == 'transcribe-stream-2' and self.api_key:
+            from cognitrix.providers.fish_live import FishLive
+
+            self.live_stt = FishLive(self.api_key, language=row.language or None, terms=self.hints)
 
     # ---------------------------------------------------------- the transcript
 
@@ -1382,6 +1390,8 @@ class _Call:
                 await self.worker
             except (asyncio.CancelledError, Exception):
                 pass
+        if self.live_stt is not None:
+            await self.live_stt.close()
 
     async def stop_slides(self) -> None:
         """End a slide that is still being read, and wait until it has: it
@@ -1422,8 +1432,32 @@ class _Call:
             finally:
                 self.queue.task_done()
 
+    async def _transcribe_live(self, clip: bytes) -> str | None:
+        """The text from the call's live session, or None to send the piece
+        as a file instead. After a few failures in a row the call stops
+        trying live (a key out of credit, a refused session)."""
+        from cognitrix.providers.fish_live import FishLiveError
+        from cognitrix.providers.transcription import parse_wav
+
+        info = parse_wav(clip)
+        if info is None or info.sample_rate != 16000 or info.channels != 1 or info.bits != 16:
+            return None
+        try:
+            return await self.live_stt.transcribe(clip[info.data_offset:info.data_offset + info.data_size])
+        except FishLiveError as exc:
+            logger.warning('Meeting %s: live transcription failed, sending the piece as a file: %s', self.id, exc)
+            if self.live_stt.failures >= LIVE_STT_FAILURES:
+                logger.warning('Meeting %s: live transcription is off for the rest of the call', self.id)
+                live, self.live_stt = self.live_stt, None
+                await live.close()
+            return None
+
     async def _transcribe(self, clip: bytes) -> str | None:
         """The text, or None when it still failed after a few tries."""
+        if self.live_stt is not None:
+            text = await self._transcribe_live(clip)
+            if text is not None:
+                return text
         for attempt in range(TRANSCRIBE_TRIES):
             try:
                 kwargs = {'hints': self.hints} if self.hints else {}

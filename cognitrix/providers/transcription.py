@@ -115,8 +115,10 @@ VOICE_PROVIDERS: dict[str, VoiceProvider] = {
         VoiceProvider(
             'fish', 'Fish Audio',
             # transcribe-2-pro (Dec 2 2026) is cheaper and more accurate than 1-pro;
-            # transcribe-1 retires Dec 31 2026 (see FISH_RETIRED).
-            ('transcribe-2-pro', 'transcribe-1-pro'),
+            # transcribe-1 retires Dec 31 2026 (see FISH_RETIRED). transcribe-stream-2
+            # is live: calls keep one session open (providers/fish_live.py), and
+            # anything else is sent to transcribe-2-pro.
+            ('transcribe-2-pro', 'transcribe-stream-2', 'transcribe-1-pro'),
             'FISH_API_KEY', 'https://fish.audio/app/api-keys',
         ),
     )
@@ -371,8 +373,9 @@ FISH_PRO = 'transcribe-2-pro'
 """Fish's best file model; it tells speakers apart and takes key terms."""
 FISH_PRO_MODELS = ('transcribe-2-pro', 'transcribe-1-pro')
 """Fish models that tell speakers apart (and take the Pro-only fields)."""
-FISH_RETIRED = {'transcribe-1': FISH_PRO}
-"""Retired Fish models and what Fish serves in their place. Fish bills a
+FISH_RETIRED = {'transcribe-1': FISH_PRO, 'transcribe-stream-2': FISH_PRO}
+"""Retired Fish models and what Fish serves in their place (and the live
+model, which only takes a stream, for a recording sent whole). Fish bills a
 wrong or missing ``model`` header as transcribe-1 without saying so, so the
 name sent is always one Fish knows."""
 FISH_MAX_KEYTERMS = 128
