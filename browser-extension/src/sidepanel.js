@@ -687,6 +687,8 @@ async function beginTeach() {
   }
   if (state.teach) return;
   pageOpened(teach, doc, hostOf(tab.url), tab.title || '');
+  teach.url = tab.url || '';
+  teach.urlDoc = doc;
   state.teach = teach;
   teachBanner();
 }
@@ -823,11 +825,17 @@ chrome.tabs.onUpdated.addListener(async (tabId, change, tab) => {
   if (!teach || tabId !== teach.tabId || teach.done || teach.stopping) return;
   if (change.status === 'loading') teach.loading = true;
   else if (change.status === 'complete') teach.loading = false;
+  // A page that moved on by itself names itself a moment later.
+  if (change.title && !teach.loading && teach.route && teach.route === teach.opened) teach.route.window = change.title;
   if (change.url && !teach.loading) {
     // The address changed without the page loading anew (a single-page app moved on): the
     // same document, so the recorder is still there, but a new page to the person.
-    routeOpened(teach, hostOf(change.url), tab.title || '');
-    const marker = teach.opened;
+    if (change.url !== teach.url) {
+      routeOpened(teach, hostOf(change.url), tab.title || '');
+      teach.route = teach.opened;
+    }
+    teach.url = change.url;
+    const marker = teach.route;
     setTimeout(async () => {
       // Such a page sets its title a moment after its address.
       const now = await chrome.tabs.get(tabId).catch(() => null);
@@ -847,8 +855,17 @@ chrome.tabs.onUpdated.addListener(async (tabId, change, tab) => {
   if (change.status !== 'complete') return;
   const doc = await startRecorder(tabId, teach);
   if (doc) {
-    // Listed already if something was done on it while it loaded; then this only adds its title.
-    if (state.teach === teach && !teach.done) pageOpened(teach, doc, hostOf(tab.url || ''), tab.title || '');
+    if (state.teach === teach && !teach.done) {
+      // The same document at another address: the page moved on by itself (some browsers
+      // report that like a load). Otherwise a page that is listed already if something was
+      // done on it while it loaded; then this only adds its title.
+      const moved = doc === teach.urlDoc && teach.url && tab.url && tab.url !== teach.url;
+      if (moved) routeOpened(teach, hostOf(tab.url), tab.title || '');
+      else pageOpened(teach, doc, hostOf(tab.url || ''), tab.title || '');
+      teach.url = tab.url || '';
+      teach.urlDoc = doc;
+      teach.route = moved ? teach.opened : null; // its title may come a moment later
+    }
   } else if (state.teach === teach) {
     banner('This page cannot be recorded. Go back to a page you shared, or press Done.', 'warn', [['Done', finishTeach, true], ['Cancel', cancelTeach]]);
   }

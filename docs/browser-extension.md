@@ -172,7 +172,9 @@ listener) does not run, and its timers, listeners and observers are taken
 back out of the page. Taking the site off the page scripts list, or off the
 sites agents may use, ends a script that is running there as well, and Pause
 is checked again at the moment a script would start. When two steps of a task
-work in the same tab, a step ending ends its own script only. It also runs apart from the page's own scripts and
+work in the same tab, a step ending ends its own script only. The browser keeps
+every script's world until the page is left, so one loaded page takes up to 200
+scripts; after that the agent is told to open the address again. It also runs apart from the page's own scripts and
 from the extension's own helpers, so it cannot change how later steps are
 checked.
 
@@ -203,7 +205,9 @@ computer.
 - **Stop** in a tab cancels the run, all of its steps. It only counts from the
   browser the run is working in. The run remembers which browser that is, so
   Stop still works after the server restarts, and the extension keeps sending
-  it until the server says the run is cancelled or over.
+  it until the server says the run is cancelled or over. A run works in the
+  browser the task named when the run was started, for all of its steps and
+  for Stop; changing the task's computer while it runs moves the next run.
 - A step's "do this?" card for paying, ordering or deleting in a tab is yours
   to answer. The automatic action reviewer never answers it for you; only
   **Auto-approve everything**, which you switch on yourself, does.
@@ -215,9 +219,14 @@ computer.
 - Each step's answer is reviewed before the run moves on. For a step that
   worked in a tab, the reviewer sees the system's own record of what the step
   did and what the page showed, and judges the state the page ended in. Only
-  what really happened counts: a call the browser refused, or one that only
-  explained what to do, is listed as such and not as an action. The last look
-  at the page is always kept, however long the step was. A step that is tried
+  what really happened counts: a call that was refused or failed, or one that
+  only explained what to do, is listed as such and not as an action, and a
+  call nothing can vouch for is listed as unknown. A click that went through
+  before the page was stopped from leaving for a site that is not allowed is
+  an action, with the stopped redirect said beside it. The last look at the
+  page is always kept, however long the step was, and it counts as the end
+  state only when it was taken after the last action. Your saved passwords
+  and keys are masked in this record exactly as they are for the agent. A step that is tried
   again is told what its first try already did, so it does not press the same
   thing twice. Actions made through Run Code are in that record too.
 
@@ -233,13 +242,16 @@ Passwords and card numbers are never recorded, only that one was typed. A
 field counts as private by what the page calls it and by the label you see
 beside it, and any long run of digits is left out whatever the field is
 called. A choice in a dropdown is treated the same way, and a dropdown's name
-never includes its choices. Nothing leaves the browser until you send the
+never includes its choices. Typing in a search box with suggestions, pressing
+Enter on a link or button, and a page that moves on without loading are
+recorded too. Nothing leaves the browser until you send the
 steps for a draft, and the panel lists every step that would be sent. The
 steps go only to the account the browser was linked to when you recorded
 them.
 
-Pausing the extension, unlinking it or linking it to another account ends a
-recording and throws its steps away.
+Pausing the extension, switching page reading off, unlinking it or linking it
+to another account ends a recording and throws its steps away. Changing any
+other setting does not.
 
 Not built yet: taking over from the agent mid-step and handing back, a live
 view of the tab inside the chat, a log of the agent's steps in the extension,
