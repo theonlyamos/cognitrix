@@ -81,7 +81,8 @@ export const MODELS: Record<string, string[]> = {
     'anthropic/claude-opus-5.5', 'anthropic/claude-fable-5.2', 'google/gemini-4-neon',
     'google/gemini-4-hydrogen', 'google/gemini-4-carbon', 'openai/gpt-6.2-astra', 'x-ai/grok-4.7',
     'openai/gpt-6.1-terra', 'qwen/qwen4-max', 'deepseek/deepseek-v4.1-flash', 'moonshotai/kimi-k3.1-pro',
-    'amazon/ergo-1.0', 'openai/gpt-oss-120b',
+    'amazon/ergo-1.0', 'nvidia/nemotron-3.5-super-vl', 'nvidia/nemotron-3.5-lightning',
+    'nvidia/nemotron-3-ultra-550b-a55b', 'openai/gpt-oss-120b',
   ],
   openai: [
     'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-astra', 'gpt-6-luna', 'gpt-6-sol',

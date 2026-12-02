@@ -65,7 +65,7 @@ def output_token_limit(llm: Any) -> int:
     if configured and configured != DEFAULT_MAX_TOKENS:
         return configured
     model = str(getattr(llm, 'model', '') or '')
-    if _LARGE_OUTPUT_MODEL.search(model) or is_ergo_model(model):
+    if _LARGE_OUTPUT_MODEL.search(model) or is_ergo_model(model) or _nemotron_name(model) in _NEMOTRON_CONTEXT:
         return LARGE_MAX_TOKENS
     return DEFAULT_MAX_TOKENS
 
@@ -83,9 +83,24 @@ def is_ergo_model(model: str) -> bool:
     return bool(_ERGO_MODEL.search(model or ''))
 
 
+# NVIDIA Nemotron on OpenRouter (Dec 2026). 3.5 Super VL and 3.5 Lightning
+# read 1M tokens, 3 Ultra reads 262K. Only Super VL takes images.
+_NEMOTRON_CONTEXT: dict[str, int] = {
+    'nemotron-3.5-super-vl': 1_000_000,
+    'nemotron-3.5-lightning': 1_000_000,
+    'nemotron-3-ultra-550b-a55b': 262_144,
+}
+_NEMOTRON_TEXT_ONLY = ('nemotron-3.5-lightning', 'nemotron-3-ultra-550b-a55b')
+
+
+def _nemotron_name(model: str) -> str:
+    """`nvidia/nemotron-3.5-lightning:free` -> `nemotron-3.5-lightning`."""
+    return (model or '').lower().rsplit('/', 1)[-1].split(':', 1)[0]
+
+
 # Models that read text only: images and screenshots go in as a note instead.
 def text_only_model(model: str) -> bool:
-    return is_ergo_model(model)
+    return is_ergo_model(model) or _nemotron_name(model) in _NEMOTRON_TEXT_ONLY
 
 
 def sees_images(llm: Any) -> bool:
@@ -368,10 +383,12 @@ def _model_context_window(provider: str, model: str) -> int:
     0 when the model is not recognised, so the provider default applies.
     Claude Opus/Sonnet 4.6 and later, and every 5.x model, read 1M tokens;
     older ones (Haiku 4.5, Sonnet 4.5, claude-3) stay at 200k. Amazon Ergo
-    reads 1M wherever it is served.
+    reads 1M wherever it is served; NVIDIA Nemotron per _NEMOTRON_CONTEXT.
     """
     if is_ergo_model(model):
         return 1_000_000
+    if _nemotron_name(model) in _NEMOTRON_CONTEXT:
+        return _NEMOTRON_CONTEXT[_nemotron_name(model)]
     if provider != 'anthropic':
         return 0
     name = (model or '').lower().rsplit('/', 1)[-1]
