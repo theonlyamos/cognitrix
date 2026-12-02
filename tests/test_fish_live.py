@@ -82,9 +82,20 @@ async def test_pieces_go_through_one_live_session(monkeypatch):
 
 
 async def test_a_refused_or_silent_session_raises_so_the_piece_goes_as_a_file(monkeypatch):
-    _serve(monkeypatch, FakeSession(refuse='invalid_config'))
+    refused = FakeSession(refuse='invalid_config')
+    _serve(monkeypatch, refused)
+    live = fish_live.FishLive('fk')
     with pytest.raises(fish_live.FishLiveError, match='invalid_config'):
-        await fish_live.FishLive('fk').transcribe(b'\0\0')
+        await live.transcribe(b'\0\0')
+    assert live.failures == 1 and refused.closed  # a session that won't open counts as a failure
+
+    async def unreachable(api_key):
+        raise OSError('no route')
+
+    monkeypatch.setattr(fish_live, '_connect', unreachable)
+    with pytest.raises(fish_live.FishLiveError):
+        await live.transcribe(b'\0\0')
+    assert live.failures == 2
 
     monkeypatch.setattr(fish_live, 'COMMIT_TIMEOUT_S', 0.05)
     silent, fresh = FakeSession(silent=True), FakeSession(texts=['Back again.'])
@@ -113,3 +124,18 @@ def test_the_live_model_is_a_fish_choice_and_files_use_transcribe_2_pro():
     assert 'transcribe-stream-2' in transcription.VOICE_PROVIDERS['fish'].models
     assert transcription.VOICE_PROVIDERS['fish'].default_model == 'transcribe-2-pro'
     assert transcription.FISH_RETIRED['transcribe-stream-2'] == 'transcribe-2-pro'
+
+
+async def test_stopping_while_a_session_opens_closes_its_socket(monkeypatch):
+    class Slow(FakeSession):
+        async def send(self, frame):
+            self.sent.append(msgpack.unpackb(frame))  # never answers the config
+
+    slow = Slow()
+    _serve(monkeypatch, slow)
+    task = asyncio.create_task(fish_live.FishLive('fk').transcribe(b'\0\0'))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert slow.closed

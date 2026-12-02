@@ -130,9 +130,11 @@ class FishLive:
         except FishLiveError:
             await ws.close()
             raise
-        except Exception as exc:
+        except BaseException as exc:  # cancelled too: a socket left open keeps billing
             await ws.close()
-            raise FishLiveError(f'the session did not start ({exc})') from exc
+            if isinstance(exc, Exception):
+                raise FishLiveError(f'the session did not start ({exc})') from exc
+            raise
         self.ws, self.opened = ws, time.monotonic()
         self.commits = asyncio.Queue()
         self.reader = asyncio.create_task(self._read(ws, self.commits))
@@ -162,13 +164,16 @@ class FishLive:
     async def transcribe(self, pcm: bytes) -> str:
         """The text of one piece (16 kHz 16-bit mono PCM). Raises FishLiveError."""
         async with self.lock:
-            if not self._alive():
-                await self._open()
-            while not self.commits.empty():  # a commit nobody waited for (a timed-out piece)
-                stale = self.commits.get_nowait()
-                if stale is None:
+            try:
+                if not self._alive():
                     await self._open()
-                    break
+                while not self.commits.empty():  # a commit nobody waited for (a timed-out piece)
+                    if self.commits.get_nowait() is None:
+                        await self._open()
+                        break
+            except FishLiveError:
+                self.failures += 1  # an endpoint that won't open counts toward giving up too
+                raise
             try:
                 for start in range(0, len(pcm), CHUNK_BYTES):
                     await self.ws.send(_pack({'type': 'audio', 'data': bytes(pcm[start:start + CHUNK_BYTES])}))
