@@ -101,7 +101,7 @@ export function MemorySettings() {
   const foundLabels = [...new Set((agentSources?.computers ?? []).flatMap((c) => (c.found ?? []).map((h) => h.label)))];
   const foundWhere = (agentSources?.computers ?? []).filter((c) => c.found?.length)
     .map((c) => `${c.where}: ${(c.found ?? []).map((h) => `${h.label} (${h.files.join(', ')})`).join('; ')}`).join('\n');
-  const canReadAgents = !!agentSources && (agentSources.local || agentSources.computers.length > 0);
+  const canReadAgents = !!agentSources && (agentSources.local || (agentSources.computers?.length ?? 0) > 0);
   const chips = [
     { id: 'all', label: tr('ui.settings.memory.all') },
     { id: 'global', label: tr('ui.settings.memory.global') },
