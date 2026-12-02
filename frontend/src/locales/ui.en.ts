@@ -3874,7 +3874,7 @@ const uiEn = {
   "ui.settings.artworkPicker.strength": "Strength",
   "ui.settings.artworkPicker.svg": "SVG",
   "ui.settings.artworkPicker.svgViewbox00400": "<svg viewBox=\"0 0 400 160\">\n  <circle cx=\"320\" cy=\"50\" r=\"24\" fill=\"accent\"/>\n</svg>",
-  "ui.settings.artworkPicker.svgWithShapesOnlyWrite": "SVG with shapes only. Write colours as theme words (",
+  "ui.settings.artworkPicker.svgWithShapesOnlyWrite": "SVG with shapes only (SMIL animation like <animate> is fine). Write colours as theme words (",
   "ui.settings.artworkPicker.thisIsNotAnSvg": "This is not an SVG drawing.",
   "ui.settings.artworkPicker.useDrawing": "Use drawing",
   "ui.settings.artworkPicker.useTheThemeSOwn": "Use the theme’s own",

@@ -150,14 +150,17 @@ def _clean_font(value: Any, where: str) -> str | None:
 
 # ---------------------------------------------------------------- artwork
 # Same rules as frontend src/lib/theme/artwork.ts `cleanArtworkSvg`: plain
-# shapes, gradients, masks and blur; colours are hex or theme words. The app
+# shapes, gradients, masks, blur and SMIL animation of those; colours are hex or theme words. The app
 # shows drawings as <img>, so even a miss here can't run anything.
 
 _SVG_NS = 'http://www.w3.org/2000/svg'
 _ART_ELEMENTS = {
     'svg', 'g', 'path', 'circle', 'ellipse', 'rect', 'line', 'polyline', 'polygon',
     'defs', 'linearGradient', 'radialGradient', 'stop', 'mask', 'clipPath', 'filter', 'feGaussianBlur',
+    'animate', 'animateTransform', 'animateMotion', 'set',
 }
+# SMIL animation elements: they animate their parent only (no href) and have no children.
+_ART_ANIMATIONS = {'animate', 'animateTransform', 'animateMotion', 'set'}
 _ART_ALIASES = {'text': 'fg', 'background': 'bg', 'foreground': 'fg'}
 _ART_COLOR_WORDS = {
     'bg', 'panel', 'panel-2', 'fg', 'fg-dim', 'accent', 'accent-ink', 'on-accent',
@@ -182,6 +185,7 @@ _A_ENUMS = {
 _A_NUMERIC = {
     'cx', 'cy', 'r', 'rx', 'ry', 'x', 'y', 'x1', 'y1', 'x2', 'y2', 'width', 'height', 'fx', 'fy', 'offset',
     'opacity', 'fill-opacity', 'stroke-opacity', 'stop-opacity', 'stroke-width', 'stdDeviation', 'stroke-miterlimit',
+    'stroke-dashoffset',
 }
 _A_COLOR = {'fill', 'stroke', 'stop-color'}
 
@@ -231,6 +235,109 @@ def _esc(v: str) -> str:
     return v.replace('&', '&amp;').replace('<', '&lt;').replace('"', '&quot;')
 
 
+# ---------------------------------------------------------------- artwork animation
+# Same rules as artwork.ts `cleanAnimationAttribute`: an animation changes only
+# its parent, only an attribute a drawing may set anyway, and every value it
+# moves through is cleaned with that attribute's own rules.
+
+_A_ANIMATABLE = _A_NUMERIC | _A_COLOR | {'d', 'points', 'stroke-dasharray'}
+_A_CLOCK = r'(?:\d+(?:\.\d+)?(?:h|min|s|ms)?|(?:\d+:)?\d{1,2}:\d{2}(?:\.\d+)?)'
+_A_CLOCK_RE = re.compile(rf'^[+-]?{_A_CLOCK}$')
+_A_SYNC = re.compile(rf'^[A-Za-z][\w-]{{0,40}}\.(?:begin|end)(?:\s*[+-]\s*{_A_CLOCK})?$')
+_A_LIST = re.compile(r'^[-\d.eE,;\s]+$')
+_A_ANIM_ENUMS = {
+    'fill': {'freeze', 'remove'},
+    'calcMode': {'discrete', 'linear', 'paced', 'spline'},
+    'additive': {'replace', 'sum'},
+    'accumulate': {'none', 'sum'},
+    'restart': {'always', 'whenNotActive', 'never'},
+    'attributeType': {'CSS', 'XML', 'auto'},
+    'type': {'translate', 'scale', 'rotate', 'skewX', 'skewY'},
+}
+
+
+def _timing(v: str) -> bool:
+    return v == 'indefinite' or bool(_A_CLOCK_RE.match(v))
+
+
+def _each_part(v: str, clean) -> str | None:
+    parts = [p.strip() for p in v.split(';')]
+    if parts and parts[-1] == '':
+        parts.pop()
+    if not parts:
+        return None
+    out = []
+    for p in parts:
+        c = clean(p)
+        if c is None:
+            return None
+        out.append(c)
+    return ';'.join(out)
+
+
+def artwork_animation_target(element: str, raw: str | None) -> str | None:
+    """The attribute an animation changes, or None to drop it ('' for animateMotion)."""
+    v = (raw or '').strip()
+    if element == 'animateMotion':
+        return ''
+    if element == 'animateTransform':
+        return 'transform' if not v else v if v in ('transform', 'gradientTransform') else None
+    return v if v in _A_ANIMATABLE else None
+
+
+def clean_artwork_animation_attribute(element: str, name: str, raw: str, target: str) -> str | None:
+    v = (raw or '').strip()
+    if not v or len(v) > 4000:
+        return None
+    if name == 'attributeName':
+        return None if element == 'animateMotion' else target
+    if name == 'id':
+        return v if _A_ID.match(v) else None
+    if name in ('dur', 'repeatDur'):
+        return v if _timing(v) else None
+    if name in ('min', 'max'):
+        return v if _A_CLOCK_RE.match(v) else None
+    if name in ('begin', 'end'):
+        return _each_part(v, lambda p: re.sub(r'\s+', '', p) if _timing(p) or _A_SYNC.match(p) else None)
+    if name == 'repeatCount':
+        return v if v == 'indefinite' or _A_NUMBER.match(v) else None
+    if name in ('keyTimes', 'keySplines', 'keyPoints'):
+        return _squash(v) if _A_LIST.match(v) else None
+    if name == 'type':
+        return v if element == 'animateTransform' and v in _A_ANIM_ENUMS['type'] else None
+    if name in _A_ANIM_ENUMS:
+        return v if v in _A_ANIM_ENUMS[name] else None
+    if element == 'animateMotion':
+        if name == 'path':
+            return _squash(v) if _A_PATH.match(v) else None
+        if name == 'rotate':
+            return v if v in ('auto', 'auto-reverse') or _A_NUMBER.match(v) else None
+    if name in ('from', 'to', 'by', 'values'):
+        if element == 'set' and name != 'to':
+            return None
+        if element in ('animateTransform', 'animateMotion'):
+            return _each_part(v, lambda p: _squash(p) if _A_NUMBERS.match(p) else None)
+        if name == 'values':
+            return _each_part(v, lambda p: clean_artwork_attribute(target, p))
+        return clean_artwork_attribute(target, v)
+    return None
+
+
+def _clean_animation(el: ET.Element, name: str) -> str:
+    target = artwork_animation_target(name, el.attrib.get('attributeName'))
+    if target is None:
+        return ''
+    attrs: list[tuple[str, str]] = []
+    for key, value in el.attrib.items():
+        a_ns, a_name = _local(key)
+        if a_ns is not None:
+            continue
+        clean = clean_artwork_animation_attribute(name, a_name, value, target)
+        if clean is not None:
+            attrs.append((a_name, clean))
+    return f'<{name}' + ''.join(f' {k}="{_esc(v)}"' for k, v in attrs) + '/>'
+
+
 def _clean_element(el: ET.Element, budget: list[int]) -> str:
     if not isinstance(el.tag, str):
         return ''
@@ -240,6 +347,8 @@ def _clean_element(el: ET.Element, budget: list[int]) -> str:
     budget[0] -= 1
     if budget[0] < 0:
         raise ThemeError('This drawing has too many shapes.')
+    if name in _ART_ANIMATIONS:
+        return _clean_animation(el, name)
     attrs: list[tuple[str, str]] = []
     seen: set[str] = set()
 

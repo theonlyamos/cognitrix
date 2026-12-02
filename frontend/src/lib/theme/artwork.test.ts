@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  ARTWORK_IDS, ArtworkError, artworkAspect, artworkColors, artworkImage, backdropFit, builtInArtwork, cleanArtworkSvg, parseArtwork,
+  ARTWORK_IDS, ArtworkError, artworkAspect, artworkColors, artworkImage, artworkIsAnimated, backdropFit, builtInArtwork, cleanArtworkSvg, parseArtwork,
 } from './artwork';
 import { PRESETS, parseThemeFile, themeTokens } from './themes';
 import { artworkFor } from './store';
@@ -19,10 +19,59 @@ const CLEAN = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 160">'
   + '<rect x="1" y="1" width="2" height="2"/>'
   + '<path d="M0 0 L10 10 Z" fill="#abc" mask="url(#m)"/></svg>';
 
+// Same input and output as tests/test_themes.py test_artwork_keeps_safe_animation.
+const ANIMATED_DIRTY = '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 400 160">'
+  + '<circle cx="10" cy="10" r="2" fill="text">'
+  + '<animate attributeName="opacity" values="0.2; 0.9;0.2" dur="6s" begin="0s;b.end+1s" repeatCount="indefinite"/>'
+  + '<animate attributeName="fill" values="accent;violet" dur="8s" fill="freeze"/>'
+  + '<animate attributeName="href" to="javascript:x" dur="1s"/>'
+  + '<set attributeName="fill" to="url(https://evil)" begin="click"/>'
+  + '<animate attributeName="r" from="1" to="javascript:x" dur="1s" onbegin="x()"/>'
+  + '<animate xlink:href="#other" attributeName="cx" to="20" dur="2s"><script>x</script></animate>'
+  + '</circle>'
+  + '<g><animateTransform attributeName="transform" type="rotate" values="0 200 80;360 200 80" dur="30s"'
+  + ' repeatCount="indefinite"/><animateTransform type="matrix" to="url(x)" dur="2s"/></g>'
+  + '<path d="M0 0L9 9"><animateMotion id="b" path="M0 0 L 10 10" dur="12s" rotate="auto" keyPoints="0;1"'
+  + ' keyTimes="0;1" calcMode="linear"/></path>'
+  + '</svg>';
+const ANIMATED_CLEAN = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 160">'
+  + '<circle cx="10" cy="10" r="2" fill="fg">'
+  + '<animate attributeName="opacity" values="0.2;0.9;0.2" dur="6s" begin="0s;b.end+1s" repeatCount="indefinite"/>'
+  + '<animate attributeName="fill" values="accent;violet" dur="8s" fill="freeze"/>'
+  + '<set attributeName="fill"/>'
+  + '<animate attributeName="r" from="1" dur="1s"/>'
+  + '<animate attributeName="cx" to="20" dur="2s"/>'
+  + '</circle>'
+  + '<g><animateTransform attributeName="transform" type="rotate" values="0 200 80;360 200 80" dur="30s"'
+  + ' repeatCount="indefinite"/><animateTransform dur="2s"/></g>'
+  + '<path d="M0 0L9 9"><animateMotion id="b" path="M0 0 L 10 10" dur="12s" rotate="auto" keyPoints="0;1"'
+  + ' keyTimes="0;1" calcMode="linear"/></path>'
+  + '</svg>';
+
 describe('artwork', () => {
   it('cleans SVG down to plain shapes, the same way the server does', () => {
     expect(cleanArtworkSvg(DIRTY)).toBe(CLEAN);
     expect(cleanArtworkSvg(CLEAN)).toBe(CLEAN);
+  });
+
+  it('keeps gentle SMIL animation and drops anything unsafe in it, the same way the server does', () => {
+    const clean = cleanArtworkSvg(ANIMATED_DIRTY);
+    expect(clean).toBe(ANIMATED_CLEAN);
+    expect(cleanArtworkSvg(clean)).toBe(clean);
+    for (const bad of ['href', 'javascript', 'evil', 'script', 'onbegin', 'click', 'matrix']) expect(clean).not.toContain(bad);
+  });
+
+  it('paints colours an animation moves through, and stands still for less motion', () => {
+    const nord = PRESETS.find((t) => t.id === 'nord')!;
+    const tokens = themeTokens(nord, 'dark');
+    const colors = artworkColors(tokens, tokens.panel);
+    const moving = decodeURIComponent(artworkImage(ANIMATED_CLEAN, colors, false).split(',')[1]);
+    expect(moving).toContain(`values="${tokens.accent};${tokens.violet}"`);
+    expect(moving).toContain('fill="freeze"');
+    expect(artworkIsAnimated(ANIMATED_CLEAN)).toBe(true);
+    const still = decodeURIComponent(artworkImage(ANIMATED_CLEAN, colors, true).split(',')[1]);
+    expect(still).not.toMatch(/<animate|<set/);
+    expect(still).toContain(`<circle cx="10" cy="10" r="2" fill="${tokens.fg}"></circle>`);
   });
 
   it.each([

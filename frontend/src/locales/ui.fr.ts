@@ -3875,7 +3875,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.settings.artworkPicker.strength": "Intensité",
   "ui.settings.artworkPicker.svg": "SVG",
   "ui.settings.artworkPicker.svgViewbox00400": "<svg viewBox=\"0 0 400 160\">\n  <circle cx=\"320\" cy=\"50\" r=\"24\" fill=\"accent\"/>\n</svg>",
-  "ui.settings.artworkPicker.svgWithShapesOnlyWrite": "SVG avec formes uniquement. Écrivez les couleurs avec les mots du thème (",
+  "ui.settings.artworkPicker.svgWithShapesOnlyWrite": "SVG avec formes uniquement (les animations SMIL comme <animate> sont acceptées). Écrivez les couleurs avec les mots du thème (",
   "ui.settings.artworkPicker.thisIsNotAnSvg": "Ce n’est pas un dessin SVG.",
   "ui.settings.artworkPicker.useDrawing": "Utiliser le dessin",
   "ui.settings.artworkPicker.useTheThemeSOwn": "Utiliser celle du thème",

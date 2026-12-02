@@ -40,7 +40,10 @@ const COLOR_WORDS: ReadonlySet<string> = new Set([
 const ELEMENTS: ReadonlySet<string> = new Set([
   'svg', 'g', 'path', 'circle', 'ellipse', 'rect', 'line', 'polyline', 'polygon',
   'defs', 'linearGradient', 'radialGradient', 'stop', 'mask', 'clipPath', 'filter', 'feGaussianBlur',
+  ...['animate', 'animateTransform', 'animateMotion', 'set'],
 ]);
+/** SMIL animation elements. They animate their parent only (no href), and have no children. */
+const ANIMATIONS: ReadonlySet<string> = new Set(['animate', 'animateTransform', 'animateMotion', 'set']);
 const NUMBER = /^-?(\d+\.?\d*|\.\d+)(e-?\d+)?%?$/i;
 const NUMBERS = /^[-\d.eE,\s]+$/;
 const PATH = /^[MmLlHhVvCcSsQqTtAaZz\d.eE,\s+-]+$/;
@@ -65,6 +68,7 @@ const ENUMS: Record<string, ReadonlySet<string>> = {
 const NUMERIC_ATTRS: ReadonlySet<string> = new Set([
   'cx', 'cy', 'r', 'rx', 'ry', 'x', 'y', 'x1', 'y1', 'x2', 'y2', 'width', 'height', 'fx', 'fy', 'offset',
   'opacity', 'fill-opacity', 'stroke-opacity', 'stop-opacity', 'stroke-width', 'stdDeviation', 'stroke-miterlimit',
+  'stroke-dashoffset',
 ]);
 const COLOR_ATTRS: ReadonlySet<string> = new Set(['fill', 'stroke', 'stop-color']);
 
@@ -98,10 +102,98 @@ function styleDeclarations(style: string | null): [string, string][] {
     .map(([k, v]) => [k.trim(), v.trim()] as [string, string]);
 }
 
+
+// ---------------------------------------------------------------- animation
+// <animate>, <animateTransform>, <animateMotion> and <set> may move a drawing.
+// Each one changes only its parent shape, only an attribute a drawing may set
+// anyway, and every value it moves through is cleaned with that attribute's
+// own rules, so an animation can't reach anything a still drawing couldn't.
+
+/** Attributes <animate> and <set> may change: the ones that have plain values. */
+const ANIMATABLE: ReadonlySet<string> = new Set([
+  ...NUMERIC_ATTRS, ...COLOR_ATTRS, 'd', 'points', 'stroke-dasharray',
+]);
+const CLOCK = '(?:\\d+(?:\\.\\d+)?(?:h|min|s|ms)?|(?:\\d+:)?\\d{1,2}:\\d{2}(?:\\.\\d+)?)';
+const CLOCK_RE = new RegExp(`^[+-]?${CLOCK}$`);
+const SYNC = new RegExp(`^[A-Za-z][\\w-]{0,40}\\.(?:begin|end)(?:\\s*[+-]\\s*${CLOCK})?$`);
+const LIST = /^[-\d.eE,;\s]+$/;
+const ANIM_ENUMS: Record<string, ReadonlySet<string>> = {
+  fill: new Set(['freeze', 'remove']),
+  calcMode: new Set(['discrete', 'linear', 'paced', 'spline']),
+  additive: new Set(['replace', 'sum']),
+  accumulate: new Set(['none', 'sum']),
+  restart: new Set(['always', 'whenNotActive', 'never']),
+  attributeType: new Set(['CSS', 'XML', 'auto']),
+  type: new Set(['translate', 'scale', 'rotate', 'skewX', 'skewY']),
+};
+
+const timing = (v: string) => v === 'indefinite' || CLOCK_RE.test(v);
+/** Each `;`-separated part passes `ok`, or null. */
+function eachPart(v: string, clean: (part: string) => string | null): string | null {
+  const parts = v.split(';').map((p) => p.trim());
+  if (parts[parts.length - 1] === '') parts.pop();
+  if (!parts.length) return null;
+  const out: string[] = [];
+  for (const p of parts) { const c = clean(p); if (c === null) return null; out.push(c); }
+  return out.join(';');
+}
+
+/**
+ * The attribute an animation changes, cleaned, or null to drop the animation.
+ * <animateMotion> changes position and has none.
+ */
+export function animationTarget(element: string, raw: string | null): string | null {
+  const v = (raw ?? '').trim();
+  if (element === 'animateMotion') return '';
+  if (element === 'animateTransform') return !v ? 'transform' : v === 'transform' || v === 'gradientTransform' ? v : null;
+  return ANIMATABLE.has(v) ? v : null;
+}
+
+/** A cleaned attribute of an animation element that changes `target`, or null to drop it. */
+export function cleanAnimationAttribute(element: string, name: string, raw: string, target: string): string | null {
+  const v = raw.trim();
+  if (!v || v.length > 4000) return null;
+  if (name === 'attributeName') return element === 'animateMotion' ? null : target;
+  if (name === 'id') return ID.test(v) ? v : null;
+  if (name === 'dur' || name === 'repeatDur') return timing(v) ? v : null;
+  if (name === 'min' || name === 'max') return CLOCK_RE.test(v) ? v : null;
+  if (name === 'begin' || name === 'end') return eachPart(v, (p) => (timing(p) || SYNC.test(p) ? p.replace(/\s+/g, '') : null));
+  if (name === 'repeatCount') return v === 'indefinite' || NUMBER.test(v) ? v : null;
+  if (name === 'keyTimes' || name === 'keySplines' || name === 'keyPoints') return LIST.test(v) ? v.replace(/\s+/g, ' ') : null;
+  if (name === 'type') return element === 'animateTransform' && ANIM_ENUMS.type.has(v) ? v : null;
+  if (ANIM_ENUMS[name]) return ANIM_ENUMS[name].has(v) ? v : null;
+  if (element === 'animateMotion') {
+    if (name === 'path') return PATH.test(v) ? v.replace(/\s+/g, ' ') : null;
+    if (name === 'rotate') return v === 'auto' || v === 'auto-reverse' || NUMBER.test(v) ? v : null;
+  }
+  if (name === 'from' || name === 'to' || name === 'by' || name === 'values') {
+    if (element === 'set' && name !== 'to') return null;
+    if (element === 'animateTransform' || element === 'animateMotion') {
+      return eachPart(v, (p) => (NUMBERS.test(p) ? p.replace(/\s+/g, ' ') : null));
+    }
+    return name === 'values' ? eachPart(v, (p) => cleanAttribute(target, p)) : cleanAttribute(target, v);
+  }
+  return null;
+}
+
+function cleanAnimation(el: Element): string {
+  const name = el.localName;
+  const target = animationTarget(name, el.getAttribute('attributeName'));
+  if (target === null) return '';
+  const attrs: [string, string][] = [];
+  for (const a of Array.from(el.attributes)) {
+    if (a.namespaceURI) continue;
+    const clean = cleanAnimationAttribute(name, a.localName, a.value, target);
+    if (clean !== null) attrs.push([a.localName, clean]);
+  }
+  return `<${name}${attrs.map(([k, v]) => ` ${k}="${escapeAttr(v)}"`).join('')}/>`;
+}
+
 function cleanElement(el: Element, budget: { left: number }): string {
   const name = el.localName;
   if ((el.namespaceURI && el.namespaceURI !== SVG_NS) || !ELEMENTS.has(name) || name === 'svg') return '';
   if (--budget.left < 0) throw new ArtworkError('This drawing has too many shapes.');
+  if (ANIMATIONS.has(name)) return cleanAnimation(el);
   const attrs: [string, string][] = [];
   const seen = new Set<string>();
   const add = (attr: string, value: string) => {
@@ -117,8 +209,8 @@ function cleanElement(el: Element, budget: { left: number }): string {
 }
 
 /**
- * Clean SVG down to plain shapes, gradients, masks and blur: no scripts,
- * links, images, text, styles or outside references. Colours must be hex or
+ * Clean SVG down to plain shapes, gradients, masks, blur and SMIL animation of
+ * those: no scripts, links, images, text, styles or outside references. Colours must be hex or
  * a theme word (accent, fg, text, surface...). Throws ArtworkError.
  */
 export function cleanArtworkSvg(source: string): string {
@@ -177,10 +269,36 @@ export function artworkColors(tokens: TokenValues, surface: string): Record<stri
   return out;
 }
 
-/** A data: URL for an <img>, with theme words swapped for colours. */
-export function artworkImage(svg: string, colors: Record<string, string>): string {
-  const painted = svg.replace(/(fill|stroke|stop-color)="([a-z][a-z0-9-]*)"/g,
-    (all, attr: string, word: string) => (colors[word] ? `${attr}="${colors[word]}"` : all));
+const ANIMATION_TAGS = /<(?:animate|animateTransform|animateMotion|set)\b[^>]*\/>/g;
+
+/** Whether the person asked their computer for less motion. */
+export function prefersReducedMotion(): boolean {
+  try {
+    return typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a (cleaned) drawing moves. */
+export function artworkIsAnimated(svg: string): boolean {
+  ANIMATION_TAGS.lastIndex = 0;
+  return ANIMATION_TAGS.test(svg);
+}
+
+/**
+ * A data: URL for an <img>, with theme words swapped for colours. Animations
+ * are left out when `still` (by default, when the computer asks for less
+ * motion), so the drawing shows its shapes at rest.
+ */
+export function artworkImage(svg: string, colors: Record<string, string>, still = prefersReducedMotion()): string {
+  const word = (w: string) => colors[w] ?? w;
+  const painted = (still ? svg.replace(ANIMATION_TAGS, '') : svg)
+    .replace(/(fill|stroke|stop-color)="([a-z][a-z0-9-]*)"/g,
+      (all, attr: string, w: string) => (colors[w] ? `${attr}="${colors[w]}"` : all))
+    // Colours an animation moves through, e.g. <animate attributeName="fill" values="accent;violet"/>.
+    .replace(/ (from|to|by|values)="([^"]*)"/g,
+      (_all, attr: string, v: string) => ` ${attr}="${v.split(';').map((p) => (/^[a-z][a-z0-9-]*$/.test(p) ? word(p) : p)).join(';')}"`);
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(painted)}`;
 }
 
