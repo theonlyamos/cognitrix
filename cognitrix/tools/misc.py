@@ -182,10 +182,24 @@ class ManagedUploadAccessError(ValueError):
 
 
 
-def _sandbox():
+READ_ONLY_REFUSAL = ("Error: In this job you may only look at files. You can't change them or run commands; "
+                     'say what should change in your result instead.')
+
+
+def _sandbox(*, changes: bool = False):
     """This turn's sandbox (Run in sandbox), None to work on this machine, or
-    an error text when the chat asks for the sandbox but it can't be used."""
+    an error text when the chat asks for the sandbox but it can't be used.
+    ``changes``: the call would change files or run commands there, which a
+    look-only turn (a swarm worker without edit) may not do."""
     from cognitrix.common import sandbox_work as sw
+    if changes:
+        from cognitrix.tools.utils import current_execution_context
+        if getattr(current_execution_context(), 'read_only', False):
+            try:
+                if sw.for_turn() is not None:
+                    return READ_ONLY_REFUSAL
+            except sw.SandboxWorkError as e:
+                return f'Error: {e.message}'
     try:
         return sw.for_turn()
     except sw.SandboxWorkError as e:
@@ -720,7 +734,7 @@ def Write(file_path: str, content: str, append: bool = False):
         - Write new file: Write("path/to/file.txt", "Hello world")
         - Append to file: Write("log.txt", "new entry\n", append=True)
     """
-    if (sandbox := _sandbox()) is not None:
+    if (sandbox := _sandbox(changes=True)) is not None:
         if isinstance(sandbox, str):
             return sandbox
         from cognitrix.tools import sandbox_work as _sbw
@@ -766,7 +780,7 @@ def Edit(file_path: str, old_string: str, new_string: str, replace_all: bool = F
         - Replace first occurrence: Edit("file.py", "old_text", "new_text")
         - Replace all occurrences: Edit("file.py", "old_text", "new_text", replace_all=True)
     """
-    if (sandbox := _sandbox()) is not None:
+    if (sandbox := _sandbox(changes=True)) is not None:
         if isinstance(sandbox, str):
             return sandbox
         from cognitrix.tools import sandbox_work as _sbw
@@ -2236,7 +2250,7 @@ def bash(
 
     # Run in sandbox: the command runs in the agent's sandboxed computer,
     # which can't reach this machine, so it needs no approval or allowlist.
-    if (sandbox := _sandbox()) is not None:
+    if (sandbox := _sandbox(changes=True)) is not None:
         if isinstance(sandbox, str):
             return sandbox
         from cognitrix.tools import sandbox_work as _sbw
@@ -2503,7 +2517,7 @@ def coding_agent(
 
     # Run in sandbox: the CLI runs in the agent's sandboxed computer with the
     # person's API key for it, so like Bash there it doesn't ask.
-    if (sandbox := _sandbox()) is not None:
+    if (sandbox := _sandbox(changes=True)) is not None:
         if isinstance(sandbox, str):
             return sandbox
         from cognitrix.tools import sandbox_work as _sbw

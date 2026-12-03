@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { cn } from '@/lib/utils';
-import { ENDED, progressLabel, tokensLabel, type PlanChange, type Swarm, type SwarmWorker } from '@/lib/swarms';
+import { ENDED, progressLabel, tokensLabel, usePlanEdits, type PlanChange, type Swarm, type SwarmWorker } from '@/lib/swarms';
 import { tr, trn } from '@/lib/i18n';
 
 interface Props {
@@ -15,6 +15,8 @@ interface Props {
   onOpenBoard?: (swarmId: string) => void;
   /** Starts a planned swarm (Project team), with the person's changes. */
   onStartPlan?: (swarmId: string, changes: PlanChange[]) => void | Promise<void>;
+  /** Drops a plan that has not started (never stops a running swarm). */
+  onDropPlan?: (swarmId: string) => void | Promise<void>;
 }
 
 const MARK: Record<string, string> = { queued: '○', running: '✱', reviewing: '✱', done: '✓', failed: '×', stopped: '■' };
@@ -32,14 +34,14 @@ function detail(w: SwarmWorker): string {
 }
 
 /** A swarm as the person sees it: how far along it is, and one row per worker. */
-export function SwarmCard({ swarm, compact = false, onStop, onStopWorker, onMerge, onOpenChat, onOpenBoard, onStartPlan }: Props) {
+export function SwarmCard({ swarm, compact = false, onStop, onStopWorker, onMerge, onOpenChat, onOpenBoard, onStartPlan, onDropPlan }: Props) {
   if (swarm.status === 'planned') {
-    return <PlanCard swarm={swarm} compact={compact} onDrop={onStop} onStart={onStartPlan} />;
+    return <PlanCard swarm={swarm} compact={compact} onDrop={onDropPlan ?? onStop} onStart={onStartPlan} />;
   }
   return <RunCard swarm={swarm} compact={compact} onStop={onStop} onStopWorker={onStopWorker} onMerge={onMerge} onOpenChat={onOpenChat} onOpenBoard={onOpenBoard} />;
 }
 
-function RunCard({ swarm, compact = false, onStop, onStopWorker, onMerge, onOpenChat, onOpenBoard }: Omit<Props, 'onStartPlan'>) {
+function RunCard({ swarm, compact = false, onStop, onStopWorker, onMerge, onOpenChat, onOpenBoard }: Omit<Props, 'onStartPlan' | 'onDropPlan'>) {
   const running = swarm.status === 'running';
   const [open, setOpen] = useState(running || compact);
   const [busy, setBusy] = useState('');
@@ -158,8 +160,6 @@ function RunCard({ swarm, compact = false, onStop, onStopWorker, onMerge, onOpen
   );
 }
 
-type Edit = { role?: string; brief?: string; remove?: boolean };
-
 /** A Project team plan: who does each part. The person can give a part to
  *  another project agent, change its job or leave it out, then Start. */
 function PlanCard({ swarm, compact, onDrop, onStart }: {
@@ -168,21 +168,25 @@ function PlanCard({ swarm, compact, onDrop, onStart }: {
   onDrop: (swarmId: string) => void | Promise<void>;
   onStart?: (swarmId: string, changes: PlanChange[]) => void | Promise<void>;
 }) {
-  const [edits, setEdits] = useState<Record<string, Edit>>({});
+  // Shared with every other card of this plan (chat and sidebar).
+  const { edits, change, clear } = usePlanEdits(swarm.id);
   const [editing, setEditing] = useState('');
   const [busy, setBusy] = useState('');
   const [note, setNote] = useState('');
   const team = swarm.team ?? [];
-  const lead = team.find((c) => c.lead);
+  const inTeam = new Set(team.map((c) => c.id));
   const kept = swarm.workers.filter((w) => !edits[w.name]?.remove);
+  const agentOf = (w: SwarmWorker) => edits[w.name]?.agent_id ?? w.agent_id;
+  // A part whose agent left the project needs someone else before Start.
+  const orphaned = team.length > 0 ? kept.filter((w) => !inTeam.has(agentOf(w))) : [];
 
-  const change = (name: string, edit: Edit) => setEdits((prev) => ({ ...prev, [name]: { ...prev[name], ...edit } }));
   const changes = (): PlanChange[] => Object.entries(edits).map(([name, e]) => ({ name, ...e }));
   const act = async (key: string, fn: () => void | Promise<unknown>) => {
     setBusy(key);
     setNote('');
     try {
       await fn();
+      clear();
     } catch (e) {
       const detail = (e as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
       setNote(typeof detail === 'string' ? detail : tr('ui.swarmCard.thatDidnTWorkTry'));
@@ -209,7 +213,8 @@ function PlanCard({ swarm, compact, onDrop, onStart }: {
         {swarm.workers.map((w) => {
           const e = edits[w.name] ?? {};
           const removed = !!e.remove;
-          const role = e.role ?? w.role;
+          const agentId = agentOf(w);
+          const known = inTeam.has(agentId);
           const brief = e.brief ?? w.brief;
           const deps = w.depends_on.filter((d) => !edits[d]?.remove);
           return (
@@ -219,18 +224,22 @@ function PlanCard({ swarm, compact, onDrop, onStart }: {
                 {team.length > 1 && !removed ? (
                   <select
                     aria-label={tr('ui.swarmCard.whoDoesName', { name: w.name })}
-                    value={role === lead?.name ? '' : role}
-                    onChange={(ev) => change(w.name, { role: ev.target.value })}
-                    className="min-h-11 rounded-md border border-line bg-panel px-1.5 text-[12px] md:min-h-7"
+                    aria-invalid={!known}
+                    value={agentId}
+                    onChange={(ev) => change(w.name, { agent_id: ev.target.value })}
+                    className={cn('min-h-11 rounded-md border bg-panel px-1.5 text-[12px] md:min-h-7', known ? 'border-line' : 'border-danger-ink')}
                   >
+                    {!known && (
+                      <option value={agentId} disabled>{tr('ui.swarmCard.notInProject', { name: w.agent_name || w.role || w.name })}</option>
+                    )}
                     {team.map((c) => (
-                      <option key={c.id} value={c.lead ? '' : c.name}>
+                      <option key={c.id} value={c.id}>
                         {c.lead ? tr('ui.swarmCard.nameLead', { name: c.name }) : c.name}
                       </option>
                     ))}
                   </select>
                 ) : (
-                  <span className="font-mono text-[10.5px] text-fg-dim">{role || w.agent_name}</span>
+                  <span className="font-mono text-[10.5px] text-fg-dim">{w.role || w.agent_name}</span>
                 )}
                 {deps.length > 0 && <span className="font-mono text-[10.5px] text-fg-dim">{tr('ui.swarmCard.afterDeps', { deps: deps.join(', ') })}</span>}
                 {w.may_edit && <span className="font-mono text-[10.5px] text-fg-dim">{tr('ui.swarmCard.changesFiles')}</span>}
@@ -264,7 +273,7 @@ function PlanCard({ swarm, compact, onDrop, onStart }: {
         {onStart && (
           <button
             type="button"
-            disabled={!!busy || kept.length === 0}
+            disabled={!!busy || kept.length === 0 || orphaned.length > 0}
             onClick={() => void act('start', () => onStart(swarm.id, changes()))}
             className="inline-flex min-h-11 items-center rounded-md bg-accent px-3 text-[12.5px] font-medium text-accent-foreground hover:opacity-90 disabled:opacity-50 md:min-h-8"
           >
@@ -275,6 +284,9 @@ function PlanCard({ swarm, compact, onDrop, onStart }: {
           {tr('ui.swarmCard.dropPlan')}
         </button>
       </div>
+      {orphaned.length > 0 && (
+        <p className="mt-2 text-[12px] text-danger-ink">{tr('ui.swarmCard.pickSomeoneElse', { names: orphaned.map((w) => w.name).join(', ') })}</p>
+      )}
       {note && <p role="status" className="mt-2 text-[12px] text-danger-ink">{note}</p>}
     </section>
   );

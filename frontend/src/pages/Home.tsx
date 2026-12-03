@@ -993,24 +993,28 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const [teamOn, setTeamOn] = useState(false);
   const teamRef = useRef(teamOn);
   teamRef.current = teamOn;
+  // Every read and write of the switch gets a number; only the newest one may
+  // set it, so a slow first read never undoes a toggle made after it.
+  const teamSeq = useRef(0);
   useEffect(() => {
+    const seq = ++teamSeq.current;
     if (!activeSessionId) { setTeamOn(false); return; }
     // A new chat adopting its id keeps the switch it was sent with.
     if (busyRef.current) return;
-    let cancelled = false;
     setTeamOn(false);
-    getChatTeam(activeSessionId).then((v) => { if (!cancelled) setTeamOn(v.on); }).catch(() => {});
-    return () => { cancelled = true; };
+    getChatTeam(activeSessionId).then((v) => { if (teamSeq.current === seq) setTeamOn(v.on); }).catch(() => {});
   }, [activeSessionId]);
   const toggleTeam = useCallback(async () => {
     const next = !teamRef.current;
     const sid = activeRef.current;
+    const seq = ++teamSeq.current;
     setTeamOn(next);
     if (!sid) return;
     try {
-      setTeamOn((await setChatTeam(sid, next)).on);
+      const saved = (await setChatTeam(sid, next)).on;
+      if (teamSeq.current === seq) setTeamOn(saved);
     } catch {
-      setTeamOn(!next);
+      if (teamSeq.current === seq) setTeamOn(!next);
     }
   }, []);
 
@@ -3092,6 +3096,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             </div>
           ));
 
+  const chillPlans = chatSwarms.swarms.filter((s) => s.status === 'planned');
   if (chill) {
     return (
       <>
@@ -3107,7 +3112,22 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         thinking={busy && chillOnLatest && question === null ? (planning || chillDoing || (waiting || !chillAnswer ? tr('ui.home.thinking') : null)) : null}
         helper={chillOnLatest ? chillHelper : null}
         listening={liveVoice ? { phase: live.phase, heard: live.heard } : null}
-        cards={(errorCard || questionCard || approvals.length > 0) ? <div className="chill-cards">{errorCard}{questionCard}{approvalCards}</div> : null}
+        cards={(errorCard || questionCard || approvals.length > 0 || chillPlans.length > 0) ? (
+          <div className="chill-cards">
+            {errorCard}{questionCard}{approvalCards}
+            {/* A plan waits for Start: chill mode shows it like any other ask. */}
+            {chillPlans.map((swarm) => (
+              <SwarmCard
+                key={swarm.id}
+                swarm={swarm}
+                onStop={chatSwarms.stop}
+                onStopWorker={chatSwarms.stopWorker}
+                onStartPlan={chatSwarms.startPlan}
+                onDropPlan={chatSwarms.dropPlan}
+              />
+            ))}
+          </div>
+        ) : null}
         extras={(
           <>
             {chillCards.length > 0 && (
@@ -3287,6 +3307,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                     onOpenChat={openWorkerChat}
                     onOpenBoard={(id) => navigate(`/board?board=swarm:${encodeURIComponent(id)}`)}
                     onStartPlan={chatSwarms.startPlan}
+                    onDropPlan={chatSwarms.dropPlan}
                   />
                 </div>
               ))}
@@ -3416,6 +3437,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             onStopWorker={chatSwarms.stopWorker}
             onMergeWorker={chatSwarms.merge}
             onStartPlan={chatSwarms.startPlan}
+            onDropPlan={chatSwarms.dropPlan}
             onOpenChat={openWorkerChat}
             busy={busy}
             folders={shownFolders}

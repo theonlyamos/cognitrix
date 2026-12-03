@@ -83,6 +83,32 @@ ends. Two agents that would wait for each other are told straight away.
 that never lets go. Team members answering an @all message together share
 the chat's folders the same way.
 
+A whole-file Write is refused when another agent of the group changed the
+file after this one last read it (versions per file, `_VERSIONS`/`_SEEN`):
+it reads again and writes on top. Claims are keyed by the real file where
+the tools work (`file_key`: the sandbox path, a PC, or this machine with
+relative paths resolved), and the wait happens before the per-path tool
+lock in `agents/base.py`, so a waiter never blocks the holder.
+
+### Where workers work
+`SwarmRun.target` keeps where the lead chat worked when the swarm began
+(its project, its paired PC but never a linked browser, and its sandbox
+choice), and every worker turn, first or later, works there. Worktrees are
+only made when workers work on this server's folders. A dependent editor's
+worktree merges in the branches of the work it waited for; a look-only
+worker waiting on unmerged branches gets a read-only copy with them in.
+Look-only workers carry `read_only` in their tool context, so the shared
+sandbox refuses their Write, Edit, Bash, Coding Agent and copy tools.
+
+### Plans
+A plan is saved as `drafting` and only becomes `planned` once every part is
+saved. Start checks the whole request first (Swarms still on, limits of
+now, every kept part's agent still in the project, picked by id), and the
+same request can be sent again after a failure. Drop (`POST
+/swarms/{id}/drop`) only drops a plan that has not started. `plan=true` is
+refused inside task runs, and a Team chat whose project has fewer than two
+agents gets no swarm tools and no account-wide fallback.
+
 ### Cleaning up
 When a swarm is over (`_retire` -> `tidy_swarm`) its workers' copies go:
 whatever a worker left is committed, the folder is removed, and the branch is

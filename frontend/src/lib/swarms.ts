@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { api } from '@/lib/api';
 
 export type WorkerStatus = 'queued' | 'running' | 'reviewing' | 'done' | 'failed' | 'stopped';
@@ -46,12 +46,41 @@ export interface Swarm {
   workers: SwarmWorker[];
 }
 
-/** A change to a planned part, sent with Start. role '' gives it to the lead. */
+/** A change to a planned part, sent with Start: the agent (by id, since two
+ *  agents can share a name), its job, or leaving it out. */
 export interface PlanChange {
   name: string;
-  role?: string;
+  agent_id?: string;
   brief?: string;
   remove?: boolean;
+}
+
+export type PlanEdit = Omit<PlanChange, 'name'>;
+type PlanEdits = Record<string, PlanEdit>;
+
+// One set of changes per plan, shared by every card that shows it (the chat
+// and the sidebar), so both always start the same version of the plan.
+const planEdits = new Map<string, PlanEdits>();
+const planListeners = new Set<() => void>();
+const NO_EDITS: PlanEdits = {};
+const emitPlanEdits = () => planListeners.forEach((fn) => fn());
+const subscribePlanEdits = (fn: () => void) => {
+  planListeners.add(fn);
+  return () => { planListeners.delete(fn); };
+};
+
+export function usePlanEdits(swarmId: string) {
+  const edits = useSyncExternalStore(subscribePlanEdits, () => planEdits.get(swarmId) ?? NO_EDITS);
+  const change = useCallback((name: string, e: PlanEdit) => {
+    const current = planEdits.get(swarmId) ?? NO_EDITS;
+    planEdits.set(swarmId, { ...current, [name]: { ...current[name], ...e } });
+    emitPlanEdits();
+  }, [swarmId]);
+  const clear = useCallback(() => {
+    planEdits.delete(swarmId);
+    emitPlanEdits();
+  }, [swarmId]);
+  return { edits, change, clear };
 }
 
 export interface SwarmLimits {
@@ -132,9 +161,21 @@ export function useChatSwarms(sessionId: string | null, busy: boolean) {
   }, [load]);
 
   const startPlan = useCallback(async (swarmId: string, changes: PlanChange[]) => {
-    await api.post(`/swarms/${swarmId}/start`, { changes });
-    await load();
+    try {
+      await api.post(`/swarms/${swarmId}/start`, { changes });
+    } finally {
+      await load();
+    }
   }, [load]);
 
-  return { swarms, reload: load, stop, stopWorker, merge, startPlan };
+  // Only a plan that has not started: never stops work started from another tab.
+  const dropPlan = useCallback(async (swarmId: string) => {
+    try {
+      await api.post(`/swarms/${swarmId}/drop`);
+    } finally {
+      await load();
+    }
+  }, [load]);
+
+  return { swarms, reload: load, stop, stopWorker, merge, startPlan, dropPlan };
 }

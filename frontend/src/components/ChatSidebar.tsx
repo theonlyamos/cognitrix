@@ -126,6 +126,7 @@ export interface ChatSidebarProps {
   onStopWorker?: (swarmId: string, name: string) => void | Promise<void>;
   onMergeWorker?: (swarmId: string, name: string) => Promise<string>;
   onStartPlan?: (swarmId: string, changes: PlanChange[]) => Promise<void>;
+  onDropPlan?: (swarmId: string) => Promise<void>;
   onOpenChat?: (chatId: string) => void;
   busy: boolean;
   folders: WorkFolder[];
@@ -257,6 +258,7 @@ export function ChatSidebar(props: ChatSidebarProps) {
                   onStopWorker={(id, name) => props.onStopWorker?.(id, name)}
                   onMerge={props.onMergeWorker}
                   onStartPlan={props.onStartPlan}
+                  onDropPlan={props.onDropPlan}
                   onOpenChat={props.onOpenChat}
                   onOpenBoard={(id) => navigate(`/board?board=swarm:${encodeURIComponent(id)}`)}
                 />

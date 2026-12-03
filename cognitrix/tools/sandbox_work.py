@@ -189,7 +189,12 @@ def sb_coding_agent(ws: sw.SandboxWork, which: str, run_mode: str, model: str | 
 # Sandbox-only tools
 # ---------------------------------------------------------------------------
 
-def _need_sandbox() -> sw.SandboxWork | ToolOutcome:
+def _need_sandbox(*, changes: bool = False) -> sw.SandboxWork | ToolOutcome:
+    if changes:
+        from cognitrix.tools.utils import current_execution_context
+        if getattr(current_execution_context(), 'read_only', False):
+            return ToolOutcome.failure('read_only', "In this job you may only look at files. You can't change "
+                                                    'them or run commands.')
     try:
         ws = sw.for_turn()
     except sw.SandboxWorkError as e:
@@ -253,7 +258,7 @@ def copy_into_sandbox(folder: str | None = None, name: str | None = None, replac
     from cognitrix.common.safe_exec import PathEscapesRoot
     from cognitrix.computer.sandbox.workspace import WorkspaceError, project_name
 
-    ws = _need_sandbox()
+    ws = _need_sandbox(changes=True)
     if isinstance(ws, ToolOutcome):
         return ws
     try:
@@ -359,7 +364,7 @@ def copy_back_from_sandbox(project: str, files: list[str] | None = None, overwri
     from cognitrix.common import folders as folder_paths
     from cognitrix.common.safe_exec import PathEscapesRoot
 
-    ws = _need_sandbox()
+    ws = _need_sandbox(changes=True)
     if isinstance(ws, ToolOutcome):
         return ws
     if not approved:
@@ -445,7 +450,7 @@ def run_tests(command: str, working_dir: str | None = None, timeout: int = 600,
     Returns:
         str: The summary, the failures and the end of the output.
     """
-    ws = _need_sandbox()
+    ws = _need_sandbox(changes=True)
     if isinstance(ws, ToolOutcome):
         return ws
     try:

@@ -852,3 +852,69 @@ async def test_the_swarm_board_reaches_workers_new_briefs_and_the_report(db, wor
     assert 'message board (Board tool)' in three[2]
     reports = [t[2] for t in _lead_turns(world, lead)]
     assert any('Still open on the swarm board' in r and 'Is Globex monthly' in r for r in reports)
+
+
+async def test_a_dependent_editor_starts_with_the_code_it_waited_for(db, world, monkeypatch):
+    import re
+    from pathlib import Path
+
+    from cognitrix.swarms import service
+    from cognitrix.tools.swarm import spawn_workers
+
+    repo = db / 'proj'
+    repo.mkdir()
+    _git(repo, 'init', '-q')
+    (repo / 'README.md').write_text('hello\n')
+    _git(repo, 'add', '-A')
+    _git(repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'first')
+    monkeypatch.setenv('COGNITRIX_ALLOWED_FOLDERS', str(repo))
+    await _lead(folders=[{'path': str(repo), 'access': 'write', 'primary': True}])
+    seen = {}
+
+    def work(session, text):
+        match = re.search(r'your own copy of the project at (\S+) \(git branch', text)
+        if not match:
+            return
+        root = Path(match.group(1))
+        if 'use the module' in text:
+            seen['b'] = (root / 'mod.py').exists()
+            (root / 'use.py').write_text('from mod import X\n')
+        else:
+            (root / 'mod.py').write_text('X = 1\n')
+
+    world.on_turn = work
+    sid = _swarm_id(await _call(spawn_workers, workers=[
+        {'name': 'a', 'brief': 'make the module', 'may_edit': True},
+        {'name': 'b', 'brief': 'use the module', 'may_edit': True, 'depends_on': ['a']}]))
+    await _settle()
+    await _settle()
+    b = await service.find_worker(sid, 'b')
+    assert seen == {'b': True}
+    # Its own changes are counted from where it started: only use.py.
+    assert b.worktree['changed'] == ['use.py']
+
+
+async def test_workers_stay_where_the_swarm_began(db, world, monkeypatch):
+    from cognitrix.sessions.base import Session
+    from cognitrix.swarms import service
+    from cognitrix.tools.swarm import spawn_workers
+
+    async def is_pc(user_key, device_id):
+        return device_id == 'pc-a'  # 'br-1' is a linked browser
+
+    monkeypatch.setattr(service, '_is_pc', is_pc)
+    lead = await _lead(computer='br-1', run_in_sandbox=False)
+    sid = _swarm_id(await _call(spawn_workers, workers=[{'name': 'w', 'brief': 'edit it', 'may_edit': True}]))
+    await _settle()
+    w = await service.find_worker(sid, 'w')
+    chat = await Session.get(w.chat_id)
+    # A linked browser is not handed on, and "this machine" stays this machine.
+    assert not chat.computer and chat.run_in_sandbox is False
+
+    lead2 = await _lead(computer='pc-a')
+    sid2 = _swarm_id(await _call(spawn_workers, workers=[{'name': 'r', 'brief': 'read it'}]))
+    await _settle()
+    await Session.update_one({'id': str(lead2.id)}, {'computer': 'pc-b'})
+    swarm = await service.get_swarm('u1', sid2)
+    assert swarm.target['computer'] == 'pc-a'
+    assert lead.id != lead2.id

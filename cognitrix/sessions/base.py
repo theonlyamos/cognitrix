@@ -158,6 +158,21 @@ def _with_folder_prompt(prompt, folders, sandbox: tuple | None = None, session_i
     return [{'role': 'system', 'content': SWARM_MODE_NOTE}, *prompt]
 
 
+async def _team_ready() -> bool:
+    """This turn's project can still run as a team."""
+    from cognitrix.projects.context import get as turn_project
+    from cognitrix.projects.team import can_lead, team_agents
+
+    project = turn_project()
+    if project is None:
+        return False
+    try:
+        return can_lead(project, await team_agents(project, project.user_id))
+    except Exception:
+        logger.debug('Could not read the project team', exc_info=True)
+        return False
+
+
 async def _team_note(agent: Any) -> str:
     """Project team: the lead is told who its team is and how to run a feature."""
     from cognitrix.projects.context import get as turn_project
@@ -951,8 +966,10 @@ class Session(Model):
                 category = None
                 if (self.started_by or {}).get('swarm_id'):
                     category = SWARM_WORKER_TOOL_CATEGORY
-                elif getattr(agent, 'can_create_sub_agents', True) is not False or getattr(self, 'project_team', None):
-                    # Project team was turned on for this chat by the person.
+                elif getattr(agent, 'can_create_sub_agents', True) is not False or (
+                        getattr(self, 'project_team', None) and await _team_ready()):
+                    # Project team was turned on for this chat by the person,
+                    # and its project still has a team (two agents or more).
                     from cognitrix.swarms.service import get_settings as swarm_settings
 
                     if (await swarm_settings(str(owner))).enabled:
@@ -1338,8 +1355,11 @@ class Session(Model):
         turn_loaded: set[str] | None = set(self.loaded_tools or []) if on_demand else None
         loaded_token = _code_mode.loaded_this_turn.set(turn_loaded)
         if on_demand:
-            turn_note = _code_mode.find_tools_note(agent)
-            prompt = _with_note(prompt, turn_note)
+            find_note = _code_mode.find_tools_note(agent)
+            prompt = _with_note(prompt, find_note)
+            # Kept with the project and team notes: the prompt is rebuilt from
+            # turn_note after every tool round, and neither may drop out.
+            turn_note = '\n\n'.join(filter(None, (turn_note, find_note)))
         if any(str(getattr(t, 'name', '')).lower() == 'request access' for t in agent.tools):
             from cognitrix.tools.access import PROMPT_NOTE as _ACCESS_NOTE
             prompt = _with_note(prompt, _ACCESS_NOTE)

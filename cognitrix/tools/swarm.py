@@ -106,7 +106,10 @@ async def _team_roles(current: Any, user_key: str, lead: Any, specs: list[Any]) 
     project = await project_of(user_key, current.project_id)
     agents = await team_agents(project, user_key) if project is not None else []
     if not can_lead(project, agents):
-        return ''
+        # Never fall back to any agent of the account: a team chat only hands
+        # work to its project's agents.
+        raise SwarmError('no_team', 'This chat works as a project team, but its project has fewer than two agents '
+                                    'now. Do the work yourself, or ask the person to add agents to the project.')
     lead_id = str(getattr(lead, 'id', '') or '')
     for spec in specs:
         name, problem = role_for(agents, lead, spec.role)
@@ -187,6 +190,11 @@ async def spawn_workers(
             raise SwarmError('no_lead', 'A swarm needs the agent that leads it.')
 
         if inline:
+            if plan:
+                # A plan waits for the person's Start on a card, and a task run has no card.
+                raise SwarmError('plan_not_here', 'A plan waits for the person to press Start on a card, and this '
+                                                  'task run cannot show one. Nothing was started. Start the workers '
+                                                  'without plan, or do the work yourself.')
             user_key = str(ctx.user_id or '')
             swarm = await service.start_swarm(
                 user_key, parent, specs, title=title, mode=mode, review=bool(review), inline=True, ctx=ctx,

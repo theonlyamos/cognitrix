@@ -96,6 +96,11 @@ async def test_start_with_changes_runs_the_workers_in_the_project(db, team, monk
         return original_run(user_key, agent, session, text, **kw)
 
     monkeypatch.setattr(agent_chats, 'run_in_background', spy)
+
+    async def is_pc(user_key, device_id):
+        return device_id == 'pc-1'
+
+    monkeypatch.setattr(service, '_is_pc', is_pc)
     project = await _project()
     lead = await _team_lead(project, computer='pc-1')
     sid = _swarm_id(await _call(spawn_workers, title='Apple Pay', plan=True, workers=[
@@ -124,6 +129,7 @@ async def test_start_with_changes_runs_the_workers_in_the_project(db, team, monk
     assert not contexts[editor.chat_id].device_read_only
     assert not (await Session.get(reader.chat_id)).computer
     assert contexts[reader.chat_id].device == 'pc-1' and contexts[reader.chat_id].device_read_only
+    assert contexts[reader.chat_id].read_only and not contexts[editor.chat_id].read_only
     report = [t[2] for t in team.turns if t[0] == str(lead.id)]
     assert len(report) == 1 and '2 of 2 done' in report[0]
     with pytest.raises(service.SwarmError):
@@ -397,3 +403,205 @@ async def test_a_swarm_holder_is_told_in_its_running_turn(db, team):  # noqa: F8
     finally:
         file_turns.current.reset(token)
     await _settle()
+
+
+def _tool_agent(name):
+    from cognitrix.agents.base import AgentManager
+    from cognitrix.models.agent import Agent
+    from cognitrix.providers.base import LLM
+    from cognitrix.tools.base import ToolManager
+
+    tools = [ToolManager.get_by_name(n) for n in ('Read', 'Write', 'Edit')]
+    agent = Agent(name=name, llm=LLM(provider='openai', api_key='k-1234567890', model='m'), tools=tools,
+                  system_prompt='s')
+    manager = AgentManager(agent)
+
+    async def approve(**_kwargs):
+        return type('A', (), {'approved': True, 'cached': True, 'error': None})()
+
+    manager.approval_gate.check_approval = approve
+    return manager
+
+
+async def _tool(manager, name, **arguments):
+    out = await manager.call_tools([{'name': name, 'tool_call_id': 'c1', 'arguments': arguments}], interface='cli')
+    return str(out)
+
+
+async def test_a_whole_file_write_from_an_old_read_is_refused(tmp_path, monkeypatch):
+    """Two editors read a list and each add a line with a whole-file Write:
+    the second is told to read again instead of wiping the first's line."""
+    import asyncio
+
+    from cognitrix.common import file_turns
+    from cognitrix.config import settings
+
+    monkeypatch.setattr(settings, 'tools_root', str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / 'list.md'
+    target.write_text('milk\n')
+    coder, tester = _tool_agent('Coder'), _tool_agent('Tester')
+    group = 'team:chat-stale'
+    both_read, coder_wrote = asyncio.Event(), asyncio.Event()
+
+    async def first():
+        async with file_turns.editing(group, 'Coder'):
+            await _tool(coder, 'Read', file_path=str(target))
+            await both_read.wait()
+            await _tool(coder, 'Write', file_path=str(target), content='milk\neggs\n')
+            coder_wrote.set()
+            await asyncio.sleep(0.1)
+
+    async def second():
+        async with file_turns.editing(group, 'Tester'):
+            # The same file by a relative path: one file, one claim.
+            await _tool(tester, 'Read', file_path='list.md')
+            both_read.set()
+            await coder_wrote.wait()
+            refused = await _tool(tester, 'Write', file_path='list.md', content='milk\nbread\n')
+            assert 'changed list.md after you last read it' in refused
+            assert target.read_text() == 'milk\neggs\n'
+            await _tool(tester, 'Read', file_path='list.md')
+            await _tool(tester, 'Write', file_path='list.md', content='milk\neggs\nbread\n')
+
+    await asyncio.wait_for(asyncio.gather(first(), second()), 10)
+    assert target.read_text() == 'milk\neggs\nbread\n'
+
+
+async def test_a_waiting_editor_does_not_block_the_file_holder(tmp_path, monkeypatch):
+    """B waits for A's file outside the per-path lock, so A can keep writing."""
+    import asyncio
+    import time
+
+    from cognitrix.common import file_turns
+    from cognitrix.config import settings
+
+    monkeypatch.setattr(settings, 'tools_root', str(tmp_path))
+    target = tmp_path / 'log.txt'
+    a, b = _tool_agent('A'), _tool_agent('B')
+    group = 'team:chat-lock'
+    a_has_it, b_waits = asyncio.Event(), asyncio.Event()
+
+    async def holder():
+        async with file_turns.editing(group, 'A'):
+            await _tool(a, 'Write', file_path=str(target), content='one\n', append=True)
+            a_has_it.set()
+            await b_waits.wait()
+            await asyncio.sleep(0.2)  # B is waiting now
+            start = time.monotonic()
+            await _tool(a, 'Write', file_path=str(target), content='two\n', append=True)
+            assert time.monotonic() - start < 2
+            await file_turns.done_with([str(target)])
+
+    async def waiter():
+        await a_has_it.wait()
+        async with file_turns.editing(group, 'B'):
+            b_waits.set()
+            await _tool(b, 'Write', file_path=str(target), content='three\n', append=True)
+
+    await asyncio.wait_for(asyncio.gather(holder(), waiter()), 10)
+    assert target.read_text() == 'one\ntwo\nthree\n'
+
+
+async def test_a_plan_shows_only_when_whole_and_start_can_be_retried(db, team, monkeypatch):  # noqa: F811
+    from cognitrix.swarms import service
+    from cognitrix.swarms.models import SwarmRun
+    from cognitrix.tools.swarm import spawn_workers
+
+    project = await _project()
+    lead = await _team_lead(project)
+    seen_while_saving = []
+    original = service._add_rows
+
+    async def add_rows(swarm, *a, **kw):
+        out = await original(swarm, *a, **kw)
+        seen_while_saving.append(await service.swarms_for_chat('u1', str(lead.id)))
+        return out
+
+    monkeypatch.setattr(service, '_add_rows', add_rows)
+    sid = _swarm_id(await _call(spawn_workers, plan=True, workers=[
+        {'name': 'api', 'brief': 'add it', 'role': 'Coder'}, {'name': 'docs', 'brief': 'write it', 'role': 'Researcher'}]))
+    assert seen_while_saving == [[]]
+    assert [s.id for s in await service.swarms_for_chat('u1', str(lead.id))] == [sid]
+
+    # Start fails after leaving a part out; the same request goes through again.
+    real_update = SwarmRun.update_one
+    calls = {'n': 0}
+
+    async def flaky(query, changes, *a, **kw):
+        if changes.get('status') == 'running' and not calls['n']:
+            calls['n'] += 1
+            raise RuntimeError('database went away')
+        return await real_update(query, changes, *a, **kw)
+
+    monkeypatch.setattr(SwarmRun, 'update_one', flaky)
+    request = [{'name': 'docs', 'remove': True}]
+    with pytest.raises(RuntimeError):
+        await service.begin_plan('u1', sid, request)
+    assert (await service.get_swarm('u1', sid)).status == 'planned'
+    await service.begin_plan('u1', sid, request)
+    await _settle()
+    assert [w.name for w in await service.workers_of(sid)] == ['api']
+
+
+async def test_start_checks_the_team_and_settings_of_now(db, team):  # noqa: F811
+    from cognitrix.projects.models import Project
+    from cognitrix.swarms import service
+    from cognitrix.tools.swarm import spawn_workers
+
+    project = await _project()
+    await _team_lead(project)
+    sid = _swarm_id(await _call(spawn_workers, plan=True, workers=[
+        {'name': 'api', 'brief': 'add it', 'role': 'Coder'}, {'name': 'docs', 'brief': 'write it', 'role': 'Researcher'}]))
+    # Coder leaves the project while the plan waits: its part needs someone else.
+    await Project.update_one({'id': project.id}, {'agents': [BOSS.id, RESEARCHER.id]})
+    with pytest.raises(service.SwarmError) as left:
+        await service.begin_plan('u1', sid)
+    assert left.value.code == 'not_in_team'
+    # Swarms turned off while it waits: it does not start.
+    await service.save_settings('u1', {'enabled': False})
+    with pytest.raises(service.SwarmError) as off:
+        await service.begin_plan('u1', sid, [{'name': 'api', 'agent_id': RESEARCHER.id}])
+    assert off.value.code == 'swarms_off'
+    await service.save_settings('u1', {'enabled': True})
+    await service.begin_plan('u1', sid, [{'name': 'api', 'agent_id': RESEARCHER.id}])
+    await _settle()
+    assert {w.agent_id for w in await service.workers_of(sid)} == {RESEARCHER.id}
+    # Drop only works on a plan: it never stops a started swarm.
+    with pytest.raises(service.SwarmError) as started:
+        await service.drop_plan('u1', sid)
+    assert started.value.code == 'not_planned'
+
+
+async def test_no_plans_in_task_runs_and_no_team_without_a_team(db, team):  # noqa: F811
+    from cognitrix.projects.models import Project
+    from cognitrix.tools.swarm import spawn_workers
+    from cognitrix.tools.utils import ToolExecutionContext, set_execution_context
+
+    project = await _project()
+    await _team_lead(project)
+    await Project.update_one({'id': project.id}, {'agents': [BOSS.id]})
+    shrunk = await _call(spawn_workers, workers=[{'brief': 'x', 'role': 'Outsider'}])
+    assert shrunk.status != 'success' and 'fewer than two agents' in shrunk.text
+
+    set_execution_context(ToolExecutionContext(user_id='u1', agent_id=BOSS.id, task_id='t1', run_id='r1'))
+    out = await _call(spawn_workers, plan=True, workers=[{'brief': 'a'}, {'brief': 'b'}])
+    assert out.status != 'success' and 'Nothing was started' in out.text
+    assert team.turns == []
+
+
+def test_a_look_only_worker_cannot_change_the_shared_sandbox(monkeypatch):
+    from cognitrix.common import sandbox_work as sw
+    from cognitrix.tools import misc
+    from cognitrix.tools.utils import ToolExecutionContext, reset_execution_context, set_execution_context
+
+    monkeypatch.setattr(sw, 'for_turn', lambda: object())
+    token = set_execution_context(ToolExecutionContext(user_id='u1', sandbox=True, read_only=True))
+    try:
+        assert misc._sandbox(changes=True) == misc.READ_ONLY_REFUSAL
+        assert misc._sandbox() is not None and misc._sandbox() != misc.READ_ONLY_REFUSAL
+        reset_execution_context(token)
+        token = set_execution_context(ToolExecutionContext(user_id='u1', sandbox=True))
+        assert misc._sandbox(changes=True) != misc.READ_ONLY_REFUSAL
+    finally:
+        reset_execution_context(token)

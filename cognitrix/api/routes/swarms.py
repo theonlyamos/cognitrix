@@ -6,6 +6,7 @@ PUT  /api/swarms/settings            change my limits
 GET  /api/swarms/{id}                one swarm with its workers
 GET  /api/swarms/{id}/workers/{name}/result   a worker's full result
 POST /api/swarms/{id}/start          start a planned swarm, after the person's changes
+POST /api/swarms/{id}/drop           drop a plan (refused once it has started)
 POST /api/swarms/{id}/stop           stop the swarm (drops a plan)
 POST /api/swarms/{id}/workers/{name}/stop     stop one worker
 POST /api/swarms/{id}/workers/{name}/merge    merge a worker's separate copy
@@ -28,6 +29,7 @@ swarms_api = APIRouter(prefix='/swarms')
 
 class PlanChange(BaseModel):
     name: str
+    agent_id: str | None = None
     role: str | None = None
     brief: str | None = None
     remove: bool = False
@@ -109,6 +111,17 @@ async def start_plan(swarm_id: str, body: StartPlan | None = None, ctx: AuthCont
     try:
         swarm = await service.begin_plan(
             _owner(ctx), swarm_id, [c.model_dump() for c in (body.changes if body else [])][:60])
+    except service.SwarmError as exc:
+        raise _fail(exc) from None
+    return await service.public_swarm(swarm)
+
+
+@swarms_api.post('/{swarm_id}/drop')
+async def drop_plan(swarm_id: str, ctx: AuthContext = Depends(jwt_only)):
+    """Only a plan that has not started: a Drop pressed in a tab that missed
+    the Start never stops work already running."""
+    try:
+        swarm = await service.drop_plan(_owner(ctx), swarm_id)
     except service.SwarmError as exc:
         raise _fail(exc) from None
     return await service.public_swarm(swarm)

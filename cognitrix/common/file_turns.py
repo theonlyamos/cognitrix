@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import os
+import posixpath
 import time
 import weakref
 from collections.abc import Callable
@@ -41,6 +42,13 @@ _KINDS: dict[str, Callable[[str, str], bool]] = {}
 _WAITING: dict[str, dict[str, str]] = {}
 # (group, holder) -> notes for the holder's next tool result
 _NOTES: dict[tuple[str, str], list[str]] = {}
+# group -> {file key: (version, agent that changed it last)}
+_VERSIONS: dict[str, dict[str, tuple[int, str]]] = {}
+# group -> {(agent, file key): the version it last read or wrote}
+_SEEN: dict[str, dict[tuple[str, str], int]] = {}
+# The tools that change a file, and the one that reads it.
+CHANGE_TOOLS = frozenset({'Write', 'Edit'})
+READ_TOOL = 'Read'
 # kind -> tell(group id, holder, text): True when it reached the holder now
 _TELLERS: dict[str, Callable[[str, str, str], bool]] = {}
 _CHANGED: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Condition] = weakref.WeakKeyDictionary()
@@ -92,6 +100,8 @@ def forget(group: str) -> None:
     _CLAIMS.pop(group, None)
     _ACTIVE.pop(group, None)
     _WAITING.pop(group, None)
+    _VERSIONS.pop(group, None)
+    _SEEN.pop(group, None)
     for key in [k for k in _NOTES if k[0] == group]:
         _NOTES.pop(key, None)
 
@@ -106,6 +116,54 @@ def _working(group: str, name: str) -> bool:
 
 def _key(path: str) -> str:
     return os.path.normcase(os.path.normpath(os.path.expanduser(path.replace('\\', '/'))))
+
+
+def file_key(path: str) -> str:
+    """One key per real file, where this turn's file tools work: the sandbox
+    (a chat folder's path points at its copy there), a paired PC, or this
+    machine. Relative paths count from where those tools start them, so
+    ``notes.md`` and the same file's full path are one file."""
+    raw = str(path or '').strip()
+    if not raw:
+        return ''
+    try:
+        from cognitrix.tools.utils import current_execution_context
+        ctx = current_execution_context()
+    except Exception:
+        ctx = None
+    try:
+        from cognitrix.common import sandbox_work as sw
+        ws = sw.for_turn()
+    except Exception:
+        ws = None
+    if ws is not None:
+        return 'sandbox:' + _sandbox_path(ws, raw)
+    try:
+        from cognitrix.common.folders import lexical_path
+        full = str(lexical_path(raw))
+    except Exception:
+        full = os.path.abspath(os.path.expanduser(raw))
+    device = str(getattr(ctx, 'device', None) or '')
+    return (f'pc:{device}:' if device else '') + os.path.normcase(os.path.normpath(full))
+
+
+def _sandbox_path(ws, raw: str) -> str:
+    from cognitrix.common import sandbox_work as sw
+    text = raw.replace('\\', '/')
+    if not text.startswith(sw.SANDBOX_WORK_ROOT + '/'):
+        try:
+            for folder in sorted(sw.chat_folders() or [], key=lambda f: len(str(f.path)), reverse=True):
+                rel = sw._host_inside(raw, folder)
+                if rel is not None:
+                    name = ws.project_for(folder, copy=False)
+                    if name:
+                        text = f'{ws.root}/{name}' + ('' if rel in ('', '.') else f'/{rel}')
+                    break
+        except Exception:
+            pass
+    if not text.startswith('/'):
+        text = f'{ws.root}/{text}'
+    return posixpath.normpath(text)
 
 
 @asynccontextmanager
@@ -135,7 +193,7 @@ async def editing(group: str, name: str):
 def _release(group: str, name: str, paths: list[str] | None) -> list[str]:
     """Free files ``name`` holds (all of them when ``paths`` is None)."""
     claims = _CLAIMS.get(group) or {}
-    wanted = None if paths is None else {_key(p) for p in paths}
+    wanted = None if paths is None else {file_key(p) or _key(p) for p in paths}
     freed = [k for k, v in claims.items() if v == name and (wanted is None or k in wanted)]
     for key in freed:
         claims.pop(key, None)
@@ -197,15 +255,17 @@ def with_notes(data):
     return data
 
 
-async def claim_file(path: str, *, wait: float | None = None) -> str:
+async def claim_file(path: str, *, wait: float | None = None, whole: bool = False) -> str:
     """Take ``path`` for this turn's agent before it changes it. Waits while
     another working agent of the group has it, and goes on as soon as that
-    agent hands it over or stops; returns why not ('' = go)."""
+    agent hands it over or stops; returns why not ('' = go). ``whole``: the
+    change replaces the whole file, which is refused when another agent of
+    the group changed it after this one last read it."""
     me = current.get()
     if me is None or not path:
         return ''
     group, name = me
-    key = _key(path)
+    key = file_key(path) or _key(path)
     claims = _CLAIMS.setdefault(group, {})
     deadline = time.monotonic() + (wait_seconds() if wait is None else wait)
     told = False
@@ -215,7 +275,7 @@ async def claim_file(path: str, *, wait: float | None = None) -> str:
             holder = claims.get(key)
             if holder is None or holder == name or not _working(group, holder):
                 claims[key] = name
-                return ''
+                return _stale(group, name, key, path) if whole else ''
             # The holder waits for a file this agent has: neither would ever go on.
             theirs = waiting.get(holder)
             if theirs and claims.get(theirs) == name:
@@ -239,3 +299,47 @@ async def claim_file(path: str, *, wait: float | None = None) -> str:
     finally:
         if waiting.get(name) == key:
             waiting.pop(name, None)
+
+
+def _stale(group: str, name: str, key: str, path: str) -> str:
+    version, by = (_VERSIONS.get(group) or {}).get(key, (0, ''))
+    if not version or by == name or (_SEEN.get(group) or {}).get((name, key), 0) >= version:
+        return ''
+    return (f'"{by}" changed {path} after you last read it, so writing the whole file now would undo its '
+            f'change. Read {path} again, then make your change on top of what is there (Edit is best). '
+            'The file stays yours until you are done.')
+
+
+async def before_change(tool_name: str, params: dict) -> str:
+    """Before a Write or Edit of this turn's agent: wait for the file (see
+    :func:`claim_file`). Returns why it can't go ahead ('' = go)."""
+    if tool_name not in CHANGE_TOOLS or current.get() is None:
+        return ''
+    path = str((params or {}).get('file_path') or '')
+    whole = tool_name == 'Write' and not (params or {}).get('append')
+    return await claim_file(path, whole=whole)
+
+
+def after_call(tool_name: str, params: dict, ok: bool) -> None:
+    """A Read or a change of this turn's agent went through: note which
+    version of the file it has seen (whole-file writes check it)."""
+    me = current.get()
+    if me is None or not ok or (tool_name not in CHANGE_TOOLS and tool_name != READ_TOOL):
+        return
+    key = file_key(str((params or {}).get('file_path') or ''))
+    if not key:
+        return
+    group, name = me
+    versions = _VERSIONS.setdefault(group, {})
+    seen = _SEEN.setdefault(group, {})
+    version, _ = versions.get(key, (0, ''))
+    if tool_name == READ_TOOL:
+        seen[(name, key)] = version
+        return
+    whole = tool_name == 'Write' and not (params or {}).get('append')
+    was_current = seen.get((name, key), 0) >= version
+    versions[key] = (version + 1, name)
+    # An Edit lands on what is there; only an agent that was up to date (or
+    # just wrote the whole file) is still up to date after it.
+    if whole or was_current:
+        seen[(name, key)] = version + 1

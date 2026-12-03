@@ -80,11 +80,13 @@ def _ignore_locally(root: Path) -> None:
         pass
 
 
-def create(repo: str, swarm_id: str, worker: str, *, inside: bool = False) -> dict[str, Any]:
+def create(repo: str, swarm_id: str, worker: str, *, inside: bool = False,
+           bring: list[str] | None = None) -> dict[str, Any]:
     """Make a worktree for ``worker``: next to the repository, or with
     ``inside`` in a folder of the repository that git is told to ignore (for
-    servers that only allow folders under the project). Returns
-    {'repo', 'path', 'branch', 'base'}."""
+    servers that only allow folders under the project). ``bring``: branches
+    of workers it waited for, merged in first so it sees their code. Returns
+    {'repo', 'path', 'branch', 'base', 'brought', 'not_brought'}."""
     root = Path(repo)
     short = _safe(swarm_id)[:8]
     branch = f'{BRANCH_PREFIX}/{short}/{_safe(worker)}'
@@ -97,7 +99,21 @@ def create(repo: str, swarm_id: str, worker: str, *, inside: bool = False) -> di
         _ignore_locally(root)
     path.parent.mkdir(parents=True, exist_ok=True)
     _git(root, 'worktree', 'add', '-b', branch, str(path), 'HEAD')
-    return {'repo': str(root), 'path': str(path), 'branch': branch, 'base': base}
+    brought: list[str] = []
+    missed: list[str] = []
+    for other in bring or []:
+        done = _git(path, '-c', 'user.name=Cognitrix swarm', '-c', 'user.email=swarm@cognitrix.local',
+                    'merge', '--no-ff', '--no-edit', other, check=False)
+        if done.returncode == 0:
+            brought.append(other)
+        else:
+            _git(path, 'merge', '--abort', check=False)
+            missed.append(other)
+    if brought:
+        # Its own changes are counted from here, not the predecessors' too.
+        base = _git(path, 'rev-parse', 'HEAD').stdout.strip()
+    return {'repo': str(root), 'path': str(path), 'branch': branch, 'base': base,
+            'brought': brought, 'not_brought': missed}
 
 
 def commit(tree: dict[str, Any], message: str) -> dict[str, Any]:
