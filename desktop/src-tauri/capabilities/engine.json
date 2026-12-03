@@ -46,6 +46,7 @@
     "allow-test-notification",
     "allow-check-for-update",
     "allow-install-update",
+    "allow-update-progress",
     "allow-take-pending-link"
   ]
 }
