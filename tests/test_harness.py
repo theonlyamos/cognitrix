@@ -521,6 +521,30 @@ def test_refused_on_a_shared_server(workdir, fake_claude, tmp_path):
     assert not fake_claude.exists()
 
 
+def test_a_look_only_turn_on_this_computer_runs_read_only(workdir, fake_claude, tmp_path, monkeypatch):
+    """A swarm reviewer is denied shell access, but on the person's own
+    computer Claude Code still runs for it, in read-only mode."""
+    from cognitrix.tools.utils import ToolExecutionContext, reset_execution_context, set_execution_context
+
+    token = set_execution_context(ToolExecutionContext(user_id='u1', read_only=True,
+                                                       host_process_mode=HostProcessMode.DENY))
+    try:
+        monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
+        _, last = asyncio.run(_run(_llm(harness_mode='full'), [{'role': 'user', 'content': 'Hi'}],
+                                   Folder(str(tmp_path), WRITE, 'w', True), mode=HostProcessMode.DENY))
+        assert not last.error
+        call = json.loads(fake_claude.read_text().splitlines()[0])
+        assert call['argv'][call['argv'].index('--permission-mode') + 1] == 'plan'
+        # A shared server still refuses it.
+        fake_claude.unlink()
+        monkeypatch.delenv('COGNITRIX_DESKTOP')
+        _, last = asyncio.run(_run(_llm(), [{'role': 'user', 'content': 'Hi'}],
+                                   Folder(str(tmp_path), WRITE, 'w', True), mode=HostProcessMode.DENY))
+        assert 'not on a shared server' in last.error and not fake_claude.exists()
+    finally:
+        reset_execution_context(token)
+
+
 def test_missing_cli_says_how_to_install(workdir, tmp_path, monkeypatch):
     monkeypatch.setenv('COGNITRIX_CLAUDE_CODE_PATH', str(tmp_path / 'nope'))
     _, last = asyncio.run(_run(_llm(), [{'role': 'user', 'content': 'Hi'}], Folder(str(tmp_path), WRITE, 'w', True)))

@@ -1190,3 +1190,24 @@ async def test_inline_workers_that_only_look_cannot_change_the_sandbox(db, world
         {'name': 'look', 'brief': 'look at it'}, {'name': 'edit', 'brief': 'change it', 'may_edit': True}])
     assert out.status == 'success', out.text
     assert seen == {'look': True, 'edit': False}
+
+
+async def test_a_failed_model_call_is_a_failed_worker_not_a_done_one(db, world):
+    """A turn that closed with "[No answer: this request failed ...]" (a
+    coding CLI that may not run here, a provider error) is an error."""
+    from cognitrix.swarms import service
+    from cognitrix.tools.swarm import spawn_workers
+
+    def fail(session, text):
+        if 'cannot run' in text:
+            session.__dict__['_last_turn_error'] = 'Claude Code runs on this computer, not on a shared server.'
+
+    world.on_turn = fail
+    await _lead()
+    sid = _swarm_id(await _call(spawn_workers, workers=[
+        {'name': 'bad', 'brief': 'cannot run'}, {'name': 'good', 'brief': 'runs fine'}]))
+    await _settle()
+    await _settle()
+    bad, good = await service.find_worker(sid, 'bad'), await service.find_worker(sid, 'good')
+    assert bad.status == 'failed' and 'shared server' in bad.error
+    assert good.status == 'done'

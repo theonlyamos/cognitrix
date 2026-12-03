@@ -1155,21 +1155,32 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         from cognitrix.tools.utils import current_execution_context
 
         info = turn.get()
-        host_mode = info.host_process_mode if info is not None else current_execution_context().host_process_mode
+        ctx_now = current_execution_context()
+        host_mode = info.host_process_mode if info is not None else ctx_now.host_process_mode
+        look_only = False
         try:
             require_host_process_authority(host_mode)
         except HostProcessAccessError:
-            yield fail(
-                f'{harness.label} runs on this computer, so it works in the desktop app and the command line, '
-                'not on a shared server. Pick a model provider for this agent instead.'
-            )
-            return
+            from cognitrix.tools.utils import HostProcessMode, signed_in_host_process_mode
+
+            # A look-only turn (a swarm reviewer) is denied shell access, but on
+            # the person's own computer the CLI may still run, read only.
+            look_only = bool(getattr(ctx_now, 'read_only', False)) \
+                and signed_in_host_process_mode() != HostProcessMode.DENY
+            if not look_only:
+                yield fail(
+                    f'{harness.label} runs on this computer, so it works in the desktop app and the command line, '
+                    'not on a shared server. Pick a model provider for this agent instead.'
+                )
+                return
         program = find_program(key)
         if not program:
             yield fail(f'{harness.label} is not installed here. Install it with: {harness.install_hint}.')
             return
 
         mode = normalize_mode(getattr(llm, 'harness_mode', '') or DEFAULT_MODE)
+        if look_only or getattr(ctx_now, 'read_only', False):
+            mode = 'read_only'  # never changes files or runs commands in a look-only turn
         chat_folders = tuple(info.folders) if info is not None and info.folders else folder_paths.active_folders()
         primary = next((f for f in chat_folders if getattr(f, 'primary', False)), chat_folders[0] if chat_folders else None)
         cwd = str(primary.root) if primary is not None else str(folder_paths.primary_folder())
