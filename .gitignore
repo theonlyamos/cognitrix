@@ -181,3 +181,6 @@ desktop/src-tauri/engine/
 desktop/src-tauri/target/
 desktop/src-tauri/gen/
 desktop/node_modules/
+
+# Screenshots taken while building features (shown in PRs, not shipped)
+docs/screenshots/
