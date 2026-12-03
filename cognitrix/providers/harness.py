@@ -19,10 +19,11 @@ CLI instead of a model API:
 * The first turn starts a CLI session with the chat so far; later turns
   resume that session and send only the new message. The mapping lives in
   ``<data folder>/harness_sessions.json``.
-* The agent's instructions go into the CLI's own system prompt on every turn
-  where the CLI takes one headlessly (``SYSTEM_PROMPT_HARNESSES``), so an
-  edited prompt reaches a chat that's already going. The other CLIs get them
-  in the first message of their session.
+* The agent's instructions go into the CLI's own system prompt where it
+  adds to its own headlessly (``SYSTEM_PROMPT_HARNESSES``); the other CLIs
+  get them in the first message of their session. The CLIs keep the prompt a
+  session started with when it resumes, so an edited prompt starts a new CLI
+  session that gets the chat so far (``prompt_digest`` in the mapping).
 * Text streams into the chat; what the CLI does (commands, edits) shows as
   the reply's reasoning, so the answer stays clean.
 
@@ -36,6 +37,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import hashlib
 import json
 import logging
 import os
@@ -72,13 +74,16 @@ PLACEHOLDER_KEY = 'signed-in-cli'
 """Stands in for an API key in agent configs: the CLI signs itself in."""
 WHOLE_MESSAGES = frozenset({'codex', 'opencode'})
 """CLIs that send whole messages, not deltas: the last one is the answer."""
-SYSTEM_PROMPT_HARNESSES = frozenset({'claude-code', 'codex', 'opencode'})
-"""CLIs that add the agent's instructions to their own system prompt on every
-run, resumed ones too: Claude Code (--append-system-prompt-file), Codex
-(developer_instructions) and OpenCode (an ``instructions`` file in its config).
-Gemini CLI can only replace its whole prompt, and Copilot CLI and Antigravity
-have no such option, so those get the instructions in the first message."""
-PROMPT_FILE_PREFIX = '.cli-prompt-'
+SYSTEM_PROMPT_HARNESSES = frozenset({'claude-code', 'opencode'})
+"""CLIs that add the agent's instructions to their own system prompt, from a
+file: Claude Code (--append-system-prompt-file) and OpenCode (an
+``instructions`` file in its config). Codex's developer_instructions would
+replace the person's own, and has to go on the command line; Gemini CLI can
+only replace its whole prompt; Copilot CLI and Antigravity have no option.
+Those get the instructions in the first message of the session."""
+PROMPT_DIR = 'cli-prompts'
+PROMPT_FILE_DAYS = 7
+"""Prompt files unused this long are removed."""
 FAST_HARNESSES = frozenset({'claude-code', 'codex'})
 """CLIs with a fast mode Cognitrix can turn on for a run. Claude Code takes
 ``{"fastMode": true}`` in ``--settings`` (Opus and Fable models, billed as
@@ -275,17 +280,62 @@ def system_prompt(instructions: str) -> str:
             f'conversation.\n\n{instructions.strip()}\n')
 
 
-def takes_system_prompt(key: str, program: str, rpc: bool) -> bool:
-    """Whether this run gets the instructions in the CLI's system prompt.
+def takes_system_prompt(key: str) -> bool:
+    """Whether this CLI gets the instructions in its system prompt."""
+    return key in SYSTEM_PROMPT_HARNESSES
 
-    Codex's one-shot mode takes them as a -c option, which can't carry
-    multi-line text through the .cmd wrapper npm installs on Windows; there
-    they stay in the first message. Its protocol mode sends them as JSON."""
-    if key not in SYSTEM_PROMPT_HARNESSES:
-        return False
-    if key == 'codex' and not rpc:
-        return not str(program).lower().endswith(('.cmd', '.bat'))
-    return True
+
+def prompt_digest(instructions: str) -> str:
+    """Names the agent's instructions a CLI session started with: when it
+    changes, the chat starts a new CLI session (the CLIs keep the prompt a
+    session started with when they resume it)."""
+    return hashlib.sha256(instructions.strip().encode('utf-8')).hexdigest()[:16]
+
+
+def prompt_file_for(text: str) -> str:
+    """A file holding ``text`` for the CLI to read, readable by this user only.
+
+    Named by its content, so turns with the same instructions give the CLI the
+    same path (OpenCode puts the path in the prompt, and a stable prefix keeps
+    the provider's prompt cache). Kept for other turns, touched on each use;
+    files unused for PROMPT_FILE_DAYS are removed."""
+    folder = _store_file().parent / PROMPT_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(folder, 0o700)
+    except OSError:
+        pass
+    path = folder / f'{hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]}.md'
+    try:
+        current = path.read_text(encoding='utf-8')
+    except OSError:
+        current = None
+    if current != text:
+        # mkstemp makes the file owner-only from the start; the rename is atomic.
+        fd, tmp = tempfile.mkstemp(dir=folder, prefix='.prompt.', suffix='.tmp')
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+                fh.write(text)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    else:
+        try:
+            os.utime(path)
+        except OSError:
+            pass
+    cutoff = time.time() - PROMPT_FILE_DAYS * 86400
+    for old in folder.glob('*.md'):
+        try:
+            if old != path and old.stat().st_mtime < cutoff:
+                old.unlink()
+        except OSError:
+            pass
+    return str(path)
 
 
 def first_message(instructions: str, earlier: list[dict[str, Any]], new_message: str) -> str:
@@ -342,13 +392,14 @@ def remembered(chat_id: str | None, key: str, model: str, cwd: str) -> dict[str,
     return entry
 
 
-def remember(chat_id: str | None, key: str, model: str, cwd: str, session: str, users: int) -> None:
+def remember(chat_id: str | None, key: str, model: str, cwd: str, session: str, users: int,
+             prompt: str = '') -> None:
     if not chat_id or not session:
         return
     with _store_lock:
         data = _load_store()
         data[chat_id] = {'harness': key, 'model': model, 'cwd': cwd, 'session': session,
-                         'users': users, 'at': time.time()}
+                         'users': users, 'prompt': prompt, 'at': time.time()}
         # Keep the file small: the most recent 500 chats.
         if len(data) > 500:
             for old in sorted(data, key=lambda k: data[k].get('at', 0))[:len(data) - 500]:
@@ -370,7 +421,7 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
                   tools_url: str | None = None, settings_file: str | None = None,
                   extra_dirs: list[str] | tuple[str, ...] = (),
                   fast: bool = False, fast_settings_file: str | None = None,
-                  instructions: str = '', prompt_file: str | None = None,
+                  prompt_file: str | None = None,
                   ) -> tuple[list[str], dict[str, str]]:
     """(argv, extra environment). The message itself always goes on stdin.
 
@@ -380,9 +431,8 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
     here: JSON in an argument doesn't survive the .cmd wrappers on Windows.
     ``extra_dirs`` are folders besides ``cwd`` the CLI may use (the apps
     folder): each CLI gets its own "add a directory" option.
-    ``instructions`` (Codex) and ``prompt_file`` (Claude Code, OpenCode: the
-    same text, written to a file) add the agent's instructions to the CLI's
-    system prompt; see SYSTEM_PROMPT_HARNESSES.
+    ``prompt_file`` (Claude Code, OpenCode) adds the agent's instructions to
+    the CLI's system prompt; see SYSTEM_PROMPT_HARNESSES.
     """
     from cognitrix.providers.harness_bridge import APPROVE_TOOL, SERVER_NAME
 
@@ -411,7 +461,6 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
         # '=' form: --add-dir takes several values and would swallow what follows.
         argv += [f'--add-dir={d}' for d in extra_dirs]
         if prompt_file:
-            # Read on every run, --resume too, so an edited prompt applies at once.
             argv += ['--append-system-prompt-file', prompt_file]
         if model:
             argv += ['--model', model]
@@ -440,10 +489,6 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
         if fast:
             # No quotes (see below): Codex reads a bare word as a string.
             argv += ['-c', 'service_tier=fast']
-        if instructions:
-            # A TOML string (JSON's escapes are valid TOML). Only where no .cmd
-            # wrapper sits in between (takes_system_prompt).
-            argv += ['-c', 'developer_instructions=' + json.dumps(instructions, ensure_ascii=False)]
         if tools_url:
             # Cognitrix does its own asking for these tools, so Codex needn't.
             # No quotes (they don't survive .cmd wrappers): Codex reads a value
@@ -934,7 +979,12 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         chat_id = info.session_id if info is not None else None
         instructions, earlier, new_message, users = split_prompt(messages)
         known = remembered(chat_id, key, model, cwd)
-        if known and known.get('users') == users - 1 and known.get('session'):
+        digest = prompt_digest(instructions)
+        # An edited prompt starts a new CLI session with the chat so far: the
+        # CLIs keep the prompt a session started with when they resume it.
+        # (Sessions saved before the digest was kept count as unchanged.)
+        if (known and known.get('users') == users - 1 and known.get('session')
+                and known.get('prompt', digest) == digest):
             resume, text = known['session'], new_message
         else:
             resume, text = None, first_message(instructions, earlier, new_message)
@@ -969,18 +1019,14 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             folder = _store_file().parent
             folder.mkdir(parents=True, exist_ok=True)
             settings_file = str(folder / f'{AGY_TOOLS_DIR_PREFIX}{uuid.uuid4().hex}')
-        # The instructions go in the CLI's system prompt where it takes one,
-        # on every turn; otherwise in the first message of its session.
-        added = system_prompt(instructions) if takes_system_prompt(key, program, rpc) else ''
+        # The instructions go in the CLI's system prompt where it adds to its
+        # own (the same file on every turn); otherwise in the first message.
+        added = system_prompt(instructions) if takes_system_prompt(key) else ''
         if added:
             instructions = ''
             if not resume:
                 text = first_message('', earlier, new_message)
-            if key in ('claude-code', 'opencode'):
-                folder = _store_file().parent
-                folder.mkdir(parents=True, exist_ok=True)
-                prompt_file = str(folder / f'{PROMPT_FILE_PREFIX}{uuid.uuid4().hex}.md')
-                Path(prompt_file).write_text(added, encoding='utf-8')
+            prompt_file = prompt_file_for(added)
         full_text = first_message(instructions, earlier, new_message)
         if bridge is not None and lent:
             full_text = tools_note(harness.label, bridge.tool_names()) + full_text
@@ -1003,7 +1049,6 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                                             tools_url=tools_url,
                                             settings_file=settings_file, extra_dirs=extra_dirs,
                                             fast=fast, fast_settings_file=fast_file,
-                                            instructions=added if key == 'codex' else '',
                                             prompt_file=prompt_file)
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue()
@@ -1022,8 +1067,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                 try:
                     running = loop.create_task(driver.run(
                         peer, cwd=cwd, extra_dirs=list(extra_dirs), model=model, effort=effort,
-                        resume=resume, text=text, full_text=full_text, mcp_servers=session_servers,
-                        instructions=added if key == 'codex' else ''))
+                        resume=resume, text=text, full_text=full_text, mcp_servers=session_servers))
                     try:
                         # A CLI that dies mid-turn ends the turn instead of leaving it waiting.
                         await asyncio.wait({running, reading}, return_when=asyncio.FIRST_COMPLETED)
@@ -1123,7 +1167,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                 msg += f' Sign in to {harness.label} on this computer first ({harness.install_hint.split(", then ")[-1]}).'
             yield fail(msg)
             return
-        remember(chat_id, key, model, cwd, session, users)
+        remember(chat_id, key, model, cwd, session, users, digest)
         response.llm_response = (response.llm_response or '').rstrip()
         response.finish_reason = 'stop'
         if usage:
@@ -1157,11 +1201,6 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                     shutil.rmtree(settings_file, ignore_errors=True)
                 else:
                     os.unlink(settings_file)
-            except OSError:
-                pass
-        if prompt_file:
-            try:
-                os.unlink(prompt_file)
             except OSError:
                 pass
 

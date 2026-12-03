@@ -5,6 +5,8 @@ import os
 import stat
 import sys
 import textwrap
+import time
+from pathlib import Path
 
 import pytest
 
@@ -295,11 +297,14 @@ def test_turn_streams_then_resumes_the_cli_session(workdir, fake_claude, tmp_pat
     assert calls[1]['stdin'] == 'And 3+3?'
     assert calls[1]['argv'][calls[1]['argv'].index('--resume') + 1] == 'sess-1'
     assert 'Be brief.' in calls[1]['system']
-    # The prompt file is gone after each turn.
-    assert not list(h._store_file().parent.glob(h.PROMPT_FILE_PREFIX + '*'))
+    # The same file both turns (a stable prompt prefix), readable by this user only.
+    path = calls[0]['argv'][calls[0]['argv'].index('--append-system-prompt-file') + 1]
+    assert calls[1]['argv'][calls[1]['argv'].index('--append-system-prompt-file') + 1] == path
+    if os.name != 'nt':
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
 
 
-def test_an_edited_prompt_reaches_a_resumed_cli_session(workdir, fake_claude, tmp_path):
+def test_an_edited_prompt_starts_a_new_cli_session_with_the_chat(workdir, fake_claude, tmp_path):
     folder = Folder(str(tmp_path), WRITE, 'work', True)
     first = [{'role': 'system', 'content': 'Be brief.'}, {'role': 'user', 'content': 'Hi'}]
     asyncio.run(_run(_llm(), first, folder))
@@ -307,17 +312,34 @@ def test_an_edited_prompt_reaches_a_resumed_cli_session(workdir, fake_claude, tm
               {'role': 'assistant', 'content': 'Four.'}, {'role': 'user', 'content': 'Again'}]
     asyncio.run(_run(_llm(), second, folder))
     calls = [json.loads(line) for line in fake_claude.read_text().splitlines()]
-    assert '--resume' in calls[1]['argv']
+    # Claude Code keeps the prompt a session started with when resuming it,
+    # so the edit starts a new session that gets the chat so far.
+    assert '--resume' not in calls[1]['argv']
     assert 'Answer in French.' in calls[1]['system'] and 'Be brief.' not in calls[1]['system']
+    assert '<conversation>' in calls[1]['stdin'] and 'Again' in calls[1]['stdin']
+    # The next turn with the same prompt resumes the new session.
+    third = second + [{'role': 'assistant', 'content': 'Four.'}, {'role': 'user', 'content': 'Once more'}]
+    asyncio.run(_run(_llm(), third, folder))
+    calls = [json.loads(line) for line in fake_claude.read_text().splitlines()]
+    assert '--resume' in calls[2]['argv'] and calls[2]['stdin'] == 'Once more'
+
+
+def test_a_session_saved_before_the_digest_still_resumes(workdir, fake_claude, tmp_path):
+    folder = Folder(str(tmp_path), WRITE, 'work', True)
+    h.remember('chat-1', 'claude-code', 'sonnet', str(tmp_path), 'old', 1)
+    data = h._load_store()
+    data['chat-1'].pop('prompt')
+    h._store_file().write_text(json.dumps(data))
+    messages = [{'role': 'system', 'content': 'Be brief.'}, {'role': 'user', 'content': 'Hi'},
+                {'role': 'assistant', 'content': 'Hello'}, {'role': 'user', 'content': 'Again'}]
+    asyncio.run(_run(_llm(), messages, folder))
+    call = json.loads(fake_claude.read_text().splitlines()[0])
+    assert call['argv'][call['argv'].index('--resume') + 1] == 'old'
 
 
 def test_system_prompt_options_per_cli():
     argv, _ = _cmd('claude-code', prompt_file='/d/p.md')
     assert argv[argv.index('--append-system-prompt-file') + 1] == '/d/p.md'
-    argv, _ = _cmd('codex', instructions='Line one\nSay "hi"')
-    assert 'developer_instructions="Line one\\nSay \\"hi\\""' in argv
-    argv, _ = _cmd('codex', resume='t-1', instructions='Be brief.')
-    assert 'developer_instructions="Be brief."' in argv and argv[-2:] == ['t-1', '-']
     _, env = _cmd('opencode', prompt_file='/d/p.md')
     assert json.loads(env['OPENCODE_CONFIG_CONTENT'])['instructions'] == ['/d/p.md']
     _, env, _ = h.rpc_command('opencode', 'prog', model='', effort='', cwd='/w', tools_url=None,
@@ -325,18 +347,23 @@ def test_system_prompt_options_per_cli():
     assert json.loads(env['OPENCODE_CONFIG_CONTENT'])['instructions'] == ['/d/p.md']
     # Without them, nothing is added.
     assert '--append-system-prompt-file' not in _cmd('claude-code')[0]
-    assert not any('developer_instructions' in a for a in _cmd('codex')[0])
 
 
 def test_which_runs_take_a_system_prompt():
-    assert h.takes_system_prompt('claude-code', 'claude.cmd', False)
-    assert h.takes_system_prompt('opencode', 'opencode', True)
-    assert h.takes_system_prompt('codex', '/usr/bin/codex', False)
-    # Multi-line -c text can't pass a .cmd wrapper; protocol mode sends JSON.
-    assert not h.takes_system_prompt('codex', r'C:\npm\codex.cmd', False)
-    assert h.takes_system_prompt('codex', r'C:\npm\codex.cmd', True)
-    for key in ('gemini-cli', 'copilot-cli', 'antigravity-cli'):
-        assert not h.takes_system_prompt(key, key, False)
+    assert h.takes_system_prompt('claude-code') and h.takes_system_prompt('opencode')
+    # Codex's developer_instructions would replace the person's own.
+    for key in ('codex', 'gemini-cli', 'copilot-cli', 'antigravity-cli'):
+        assert not h.takes_system_prompt(key)
+
+
+def test_prompt_files_are_shared_by_content_and_old_ones_pruned(workdir):
+    a = h.prompt_file_for('one')
+    assert h.prompt_file_for('one') == a and h.prompt_file_for('two') != a
+    old = Path(h.prompt_file_for('old'))
+    stale = time.time() - (h.PROMPT_FILE_DAYS + 1) * 86400
+    os.utime(old, (stale, stale))
+    h.prompt_file_for('one')
+    assert not old.exists() and Path(a).exists()
 
 
 def test_edited_history_starts_a_fresh_cli_session(workdir, fake_claude, tmp_path):

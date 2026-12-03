@@ -212,21 +212,23 @@ async def test_codex_asks_through_cards(workdir, tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_codex_gets_the_instructions_as_developer_instructions(workdir, tmp_path, monkeypatch):
+async def test_codex_starts_a_new_thread_when_the_prompt_changes(workdir, tmp_path, monkeypatch):
     launcher, log = _launcher(tmp_path, 'codex', FAKE_CODEX, str(tmp_path / 'a.py'))
     monkeypatch.setenv('COGNITRIX_CODEX_PATH', str(launcher))
 
     await _turn(tmp_path, 'codex', {}, system='Be brief.')
-    start = next(line for line in log.read_text().splitlines() if '"thread/start"' in line)
-    assert '"developerInstructions": "You are running as an agent inside Cognitrix.' in start
-    assert 'Be brief.' in start
-    turn = next(line for line in log.read_text().splitlines() if '"turn/start"' in line)
-    assert 'Be brief.' not in turn
+    lines = log.read_text().splitlines()
+    start = next(line for line in lines if '"thread/start"' in line)
+    # Codex keeps the person's own developer instructions; ours go in the message.
+    assert 'developerInstructions' not in start
+    assert 'Be brief.' in next(line for line in lines if '"turn/start"' in line)
 
-    # An edited prompt goes with the resumed thread too.
+    # Codex keeps a thread's first instructions on resume, so an edit starts a new thread.
     await _turn(tmp_path, 'codex', {}, messages=('hello', 'again'), system='Answer in French.')
-    resumed = next(line for line in log.read_text().splitlines() if '"thread/resume"' in line)
-    assert 'Answer in French.' in resumed
+    lines = log.read_text().splitlines()
+    assert not any('"thread/resume"' in line for line in lines)
+    assert sum('"thread/start"' in line for line in lines) == 2
+    assert 'Answer in French.' in [line for line in lines if '"turn/start"' in line][-1]
 
 
 def test_permission_mapping():

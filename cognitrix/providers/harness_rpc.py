@@ -327,8 +327,7 @@ class AcpTurn:
             self.emit([self.Event(activity=f'› {_short(title)} (failed)\n')])
 
     async def run(self, peer: Peer, *, cwd: str, extra_dirs: list[str], model: str, effort: str = '',
-                  resume: str | None, text: str, full_text: str, mcp_servers: list[dict[str, Any]],
-                  instructions: str = '') -> None:
+                  resume: str | None, text: str, full_text: str, mcp_servers: list[dict[str, Any]]) -> None:
         """initialize, open or resume the session, send the message, wait for the turn's end."""
         self.peer = peer
         try:
@@ -520,8 +519,7 @@ class CodexTurn:
                 self._done.set_result(turn.get('status'))
 
     async def run(self, peer: Peer, *, cwd: str, extra_dirs: list[str], model: str, effort: str = '',
-                  resume: str | None, text: str, full_text: str, mcp_servers: list[dict[str, Any]],
-                  instructions: str = '') -> None:
+                  resume: str | None, text: str, full_text: str, mcp_servers: list[dict[str, Any]]) -> None:
         self.peer = peer
         self._done = asyncio.get_running_loop().create_future()
         try:
@@ -529,9 +527,7 @@ class CodexTurn:
                 'clientInfo': {'name': 'cognitrix', 'title': 'Cognitrix', 'version': '1'}}, timeout=120)
             peer.notify('initialized', {})
             thread_opts = {'cwd': cwd, 'sandbox': 'workspace-write', **_CODEX_ASKING,
-                           **({'model': model} if model else {}),
-                           # The agent's instructions, on resume too, so an edit applies.
-                           **({'developerInstructions': instructions} if instructions else {})}
+                           **({'model': model} if model else {})}
             if resume:
                 try:
                     opened = await peer.request('thread/resume', {'threadId': resume, **thread_opts}, timeout=120)
