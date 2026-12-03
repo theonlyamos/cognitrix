@@ -12,7 +12,9 @@ from pydantic import Field, field_validator
 
 from cognitrix.app_settings import get as app_setting
 
-SWARM_STATUSES = ('running', 'done', 'stopped')
+SWARM_STATUSES = ('drafting', 'planned', 'starting', 'running', 'done', 'stopped')
+"""planned: workers are written down but wait for the person's Start
+(Project team, cognitrix/projects/team.py)."""
 WORKER_STATUSES = ('queued', 'running', 'reviewing', 'done', 'failed', 'stopped')
 ENDED = frozenset({'done', 'failed', 'stopped'})
 
@@ -113,6 +115,12 @@ class SwarmRun(Model):
     sandbox: bool = False
     folders: list = Field(default_factory=list)
     """The lead chat's working folders when it started ({path, access, name, primary})."""
+    project_id: str = ''
+    """Set when a Project team leads it: workers must be the project's agents."""
+    target: dict = Field(default_factory=dict)
+    """Where the lead chat worked when the swarm began, so every worker turn
+    (first runs and later ones) works there too: {'project_id', 'computer'
+    (a paired PC, never a browser), 'sandbox'}."""
     task_id: str = ''
     run_id: str = ''
     step_index: int = -1
@@ -130,7 +138,7 @@ class SwarmRun(Model):
     def _numbers(cls, value, info):
         return _int(value, -1 if info.field_name == 'step_index' else 0)
 
-    @field_validator('wake', 'limits', 'judge', mode='before')
+    @field_validator('wake', 'limits', 'judge', 'target', mode='before')
     @classmethod
     def _dicts(cls, value):
         return value if isinstance(value, dict) else {}
@@ -140,7 +148,7 @@ class SwarmRun(Model):
     def _lists(cls, value):
         return value if isinstance(value, list) else []
 
-    @field_validator('session_id', 'agent_id', 'agent_name', 'title', 'stop_reason', 'folder',
+    @field_validator('session_id', 'agent_id', 'agent_name', 'title', 'stop_reason', 'folder', 'project_id',
                      'task_id', 'run_id', 'started_at', 'finished_at', mode='before')
     @classmethod
     def _texts(cls, value):

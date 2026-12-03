@@ -72,6 +72,12 @@ class ResilientToolManager:
                 # (cognitrix/computer/paired), else here.
                 from cognitrix.computer.paired.turn import run_remote
                 from cognitrix.file_changes import record as file_record
+                # Agents that edit one folder together (swarm workers, a team
+                # answering @all) take a file in turns, not the whole folder.
+                from cognitrix.common import file_turns
+                busy = await file_turns.before_change(tool.name, validated)
+                if busy:
+                    return ToolResult(success=False, error=busy, attempts=attempt)
                 # Write and Edit: keep the file's text from before and after,
                 # for the chat's changes view (review, accept, put back).
                 watch = await file_record.before(tool, validated)
@@ -86,7 +92,8 @@ class ResilientToolManager:
                     if remote_text is not None:
                         await step_evidence.note(tool.name, remote_text, said.get('effect'))
                         await file_record.after(watch, file_record.succeeded(remote_text))
-                        return ToolResult(success=True, data=remote_text, attempts=attempt)
+                        file_turns.after_call(tool.name, validated, file_record.succeeded(remote_text))
+                        return ToolResult(success=True, data=file_turns.with_notes(remote_text), attempts=attempt)
                     operation = tool.run(**validated)
                     if accounting is not None:
                         result = await accounting.wait_within_wall(operation)
@@ -96,10 +103,12 @@ class ResilientToolManager:
                 finally:
                     step_evidence.heard(said, said_token)
                 await file_record.after(watch, file_record.succeeded(file_record.tool_text(result)))
+                file_turns.after_call(tool.name, validated, file_record.succeeded(file_record.tool_text(result)))
 
                 return ToolResult(
                     success=True,
-                    data=result,
+                    # Someone waits for a file this agent holds (common/file_turns.py).
+                    data=file_turns.with_notes(result),
                     attempts=attempt
                 )
 

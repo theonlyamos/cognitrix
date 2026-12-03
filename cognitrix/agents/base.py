@@ -997,6 +997,15 @@ class AgentManager:
                 server_lock = server_locks.get(getattr(tool, '_mcp_server', None))
                 lock_held = False
                 server_held = False
+                # Another agent of a swarm or team may be changing this file:
+                # wait for it before taking the path lock, or the holder could
+                # not finish with the file (common/file_turns.py).
+                from cognitrix.common import file_turns
+                busy = await file_turns.before_change(tool.name, params)
+                if busy:
+                    results_by_index[i] = _tool_result_entry(
+                        tc_id, ToolOutcome.failure('file_busy', f'Error: {busy}', retryable=False))
+                    return
                 try:
                     if server_lock is not None:
                         await server_lock.acquire()

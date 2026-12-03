@@ -112,6 +112,21 @@ export async function moveChatToProject(sessionId: string, projectId: string | n
   await api.put(`/projects/chats/${sessionId}`, { project_id: projectId });
 }
 
+/** Project team: the chat's agent leads the project's agents (two or more). */
+export interface ChatTeam {
+  on: boolean;
+  available: boolean;
+  team: { id: string; name: string }[];
+}
+
+export async function getChatTeam(sessionId: string): Promise<ChatTeam> {
+  return (await api.get<ChatTeam>(`/projects/chats/${encodeURIComponent(sessionId)}/team`)).data;
+}
+
+export async function setChatTeam(sessionId: string, on: boolean): Promise<ChatTeam> {
+  return (await api.put<ChatTeam>(`/projects/chats/${encodeURIComponent(sessionId)}/team`, { on })).data;
+}
+
 export async function projectChanges(id: string): Promise<ProjectChanges> {
   const { data } = await api.get<ProjectChanges>(`/projects/${id}/changes`);
   return data;

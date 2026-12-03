@@ -203,6 +203,40 @@ def _with_folder_prompt(prompt, folders, sandbox: tuple | None = None, session_i
     return [{'role': 'system', 'content': SWARM_MODE_NOTE}, *prompt]
 
 
+async def _team_ready() -> bool:
+    """This turn's project can still run as a team."""
+    from cognitrix.projects.context import get as turn_project
+    from cognitrix.projects.team import can_lead, team_agents
+
+    project = turn_project()
+    if project is None:
+        return False
+    try:
+        return can_lead(project, await team_agents(project, project.user_id))
+    except Exception:
+        logger.debug('Could not read the project team', exc_info=True)
+        return False
+
+
+async def _team_note(agent: Any) -> str:
+    """Project team: the lead is told who its team is and how to run a feature."""
+    from cognitrix.projects.context import get as turn_project
+    from cognitrix.projects.team import can_lead, team_agents, team_note
+
+    project = turn_project()
+    if project is None:
+        return ''
+    agents = await team_agents(project, project.user_id)
+    if not can_lead(project, agents):
+        return ''
+    from cognitrix.swarms.service import get_settings as swarm_settings
+
+    if not (await swarm_settings(project.user_id)).enabled:
+        return ('## Project team\nProject team is on, but swarms are turned off in Settings > Swarms, so you '
+                'cannot hand work to the other project agents. Do the work yourself and tell the person once.')
+    return team_note(project, agents, agent)
+
+
 def _with_app_screens(prompt, session_id: Any) -> Any:
     """Add what connected-app screens beside the chat reported (MCP Apps
     ``ui/update-model-context``) to the system message."""
@@ -339,6 +373,11 @@ class Session(Model):
     project_id: str | None = None
     """The project this chat belongs to (cognitrix/projects): its
     instructions, folders, knowledge, memories and computer apply."""
+
+    project_team: bool | None = None
+    """Project team: this chat's agent leads the project's agents. It plans
+    a feature, hands the parts to the other project agents as swarm workers
+    and merges what they did (cognitrix/projects/team.py)."""
 
     user_id: str | None = None
     """Durable owner of an ordinary web/API chat (None for local/internal sessions)"""
@@ -985,7 +1024,10 @@ class Session(Model):
                 category = None
                 if (self.started_by or {}).get('swarm_id'):
                     category = SWARM_WORKER_TOOL_CATEGORY
-                elif getattr(agent, 'can_create_sub_agents', True) is not False:
+                elif getattr(agent, 'can_create_sub_agents', True) is not False or (
+                        getattr(self, 'project_team', None) and await _team_ready()):
+                    # Project team was turned on for this chat by the person,
+                    # and its project still has a team (two agents or more).
                     from cognitrix.swarms.service import get_settings as swarm_settings
 
                     if (await swarm_settings(str(owner))).enabled:
@@ -998,6 +1040,23 @@ class Session(Model):
                         agent = agent.model_copy(update={'tools': [*agent.tools, *extra]})
             except Exception:
                 logger.debug('Swarm tools unavailable', exc_info=True)
+
+        # Agents editing one folder together (cognitrix/common/file_turns.py)
+        # hand a file over with Done With Files as soon as they are finished.
+        try:
+            from cognitrix.common import file_turns
+
+            if file_turns.current.get() is not None:
+                from cognitrix.tools.base import ToolManager
+                from cognitrix.tools.swarm import FILE_TURNS_TOOL_CATEGORY
+
+                names = {str(getattr(t, 'name', '')).lower() for t in agent.tools}
+                extra = [t for t in ToolManager.get_tools_by_category(FILE_TURNS_TOOL_CATEGORY)
+                         if t.name.lower() not in names]
+                if extra:
+                    agent = agent.model_copy(update={'tools': [*agent.tools, *extra]})
+        except Exception:
+            logger.debug('Done With Files tool unavailable', exc_info=True)
 
         # The message board (cognitrix/board): the Board tool, and a short
         # note of what's on the board for this agent at the start of the turn.
@@ -1320,6 +1379,11 @@ class Session(Model):
             turn_note = prompt_note()
         except Exception:
             logger.debug('Project note unavailable', exc_info=True)
+        if getattr(self, 'project_team', None) and not getattr(self, 'started_by', None):
+            try:
+                turn_note = '\n\n'.join(filter(None, (turn_note, await _team_note(agent))))
+            except Exception:
+                logger.debug('Project team note unavailable', exc_info=True)
         prompt = await agent.get_context_manager().build_prompt(agent, self)
         prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
 
@@ -1349,8 +1413,11 @@ class Session(Model):
         turn_loaded: set[str] | None = set(self.loaded_tools or []) if on_demand else None
         loaded_token = _code_mode.loaded_this_turn.set(turn_loaded)
         if on_demand:
-            turn_note = _code_mode.find_tools_note(agent)
-            prompt = _with_note(prompt, turn_note)
+            find_note = _code_mode.find_tools_note(agent)
+            prompt = _with_note(prompt, find_note)
+            # Kept with the project and team notes: the prompt is rebuilt from
+            # turn_note after every tool round, and neither may drop out.
+            turn_note = '\n\n'.join(filter(None, (turn_note, find_note)))
         if any(str(getattr(t, 'name', '')).lower() == 'request access' for t in agent.tools):
             from cognitrix.tools.access import PROMPT_NOTE as _ACCESS_NOTE
             prompt = _with_note(prompt, _ACCESS_NOTE)

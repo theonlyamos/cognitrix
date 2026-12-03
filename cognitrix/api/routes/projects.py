@@ -12,6 +12,8 @@ Browser sessions only.
     DELETE /projects/{id}                    remove it (?delete_chats=true also deletes its chats)
     PUT    /projects/chats/{session_id}      move a chat {project_id | null}
     PUT    /projects/tasks/{task_id}         move a task {project_id | null}
+    GET    /projects/chats/{session_id}/team Project team for a chat: {on, available, team}
+    PUT    /projects/chats/{session_id}/team turn it on or off {on}
     GET    /projects/{id}/memories           the project's own memories
     POST   /projects/{id}/memories           add one {content}
     GET    /projects/{id}/changes            file changes across the project's chats
@@ -177,6 +179,46 @@ async def move_chat(session_id: str, body: MoveBody, ctx: AuthContext = Depends(
         raise _error(exc) from None
     await refresh(session_id)
     return {'id': session_id, 'project_id': getattr(session, 'project_id', None)}
+
+
+class TeamBody(BaseModel):
+    on: bool
+
+
+async def _team_view(session: Any, owner: str) -> dict[str, Any]:
+    from cognitrix.projects.team import can_lead, team_agents
+
+    project = await store.project_of(owner, session.project_id) if session.project_id else None
+    agents = await team_agents(project, owner) if project is not None else []
+    available = can_lead(project, agents)
+    return {
+        'on': bool(getattr(session, 'project_team', None)) and available,
+        'available': available,
+        'team': [{'id': str(a.id), 'name': str(a.name or '')} for a in agents],
+    }
+
+
+@projects_api.get('/chats/{session_id}/team')
+async def chat_team(session_id: str, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    from cognitrix.api.routes.sessions import _load_authorized_session
+
+    _, session = await _load_authorized_session(session_id, ctx)
+    return await _team_view(session, _owner(ctx))
+
+
+@projects_api.put('/chats/{session_id}/team')
+async def set_chat_team(session_id: str, body: TeamBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    """Project team: the chat's agent leads the project's agents from its next message."""
+    from cognitrix.api.routes.sessions import _load_authorized_session
+    from cognitrix.sessions.base import Session
+
+    _, session = await _load_authorized_session(session_id, ctx)
+    view = await _team_view(session, _owner(ctx))
+    if body.on and not view['available']:
+        raise HTTPException(status_code=400, detail='Project team needs a chat in a project with two or more agents.')
+    await Session.update_one({'id': str(session.id)}, {'project_team': bool(body.on)})
+    session.project_team = bool(body.on)
+    return await _team_view(session, _owner(ctx))
 
 
 @projects_api.put('/tasks/{task_id}')

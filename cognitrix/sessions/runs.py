@@ -36,6 +36,9 @@ _MERGEABLE_KEYS = frozenset({'type', 'content', 'action', 'complete', 'session_i
 # handed to the model after the current tool round ("steering"). Bounded so a
 # runaway sender can't grow it without limit.
 MAX_INBOX = 20
+# Steered messages that are dropped, not sent as a new turn, if the turn ends
+# before reading them (common/file_turns.py: a teammate waits for a file).
+ADVISORY_SOURCES = frozenset({'file_turns'})
 MAX_INBOX_CHARS = 20_000
 
 # Sentinel yielded by ChatRun.follow when nothing arrived for a while, so the
@@ -189,6 +192,10 @@ class ChatRun:
         if not self.running:
             return
         terminal = dict(terminal)
+        # Notes that only mattered while this turn ran (someone waits for a
+        # file it holds: the end of the turn frees the file anyway) never
+        # start another turn.
+        self.inbox = [m for m in self.inbox if m.source not in ADVISORY_SOURCES]
         if self.inbox:
             self.unsent = [m.as_dict() for m in self.inbox]
             self.inbox = []

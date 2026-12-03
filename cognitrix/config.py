@@ -529,6 +529,12 @@ _SESSION_MIGRATION_COLUMNS = (
     ('granted_access', 'TEXT'),
     ('project_id', 'TEXT'),
     ('auto_title', 'TEXT'),
+    ('project_team', 'BOOLEAN'),
+)
+
+_SWARM_RUN_MIGRATION_COLUMNS = (
+    ('project_id', 'TEXT'),
+    ('target', 'TEXT'),
 )
 
 _CHAT_INDEX_MIGRATION_COLUMNS = (
@@ -785,6 +791,7 @@ async def _migrate_relational_task_schema(database) -> None:
         ('paireddevices', _PAIRED_DEVICE_MIGRATION_COLUMNS),
         ('credentials', _CREDENTIAL_MIGRATION_COLUMNS),
         ('chatindexes', _CHAT_INDEX_MIGRATION_COLUMNS),
+        ('swarmruns', _SWARM_RUN_MIGRATION_COLUMNS),
         ('meetingnotes', _MEETING_RELATIONAL_COLUMNS),
         ('meetingsetting', _MEETING_SETTINGS_MIGRATION_COLUMNS),
     ):

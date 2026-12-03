@@ -400,6 +400,8 @@ def _registry() -> list[Setting]:
         ('COGNITRIX_SWARM_WORKER_TIMEOUT', 'Swarm worker time limit (seconds)', '900', False),
         ('COGNITRIX_SWARM_STALL_SECONDS', 'Swarm worker counts as stuck after (seconds)', '300', False),
         ('COGNITRIX_SWARM_WAIT_SECONDS', 'Wait for swarm results (seconds)', '45', False),
+        ('COGNITRIX_SWARM_FILE_WAIT_SECONDS', 'Longest wait for a file another agent is changing (seconds)', '900', False),
+        ('COGNITRIX_SWARM_KEEP_UNMERGED_DAYS', 'Keep unmerged swarm branches for (days, 0 keeps them)', '30', False),
         ('COGNITRIX_AUTOMATION_MAX_RUNS_PER_DAY', 'Automation runs per day', '48', False),
         ('COGNITRIX_MEDIA_PROCESSING_CONCURRENCY', 'Media files processed at once', '', True),
         ('COGNITRIX_PRODUCED_FILE_MAX_MB', 'Largest output file kept (MB)', '500', False),

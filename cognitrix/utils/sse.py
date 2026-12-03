@@ -694,6 +694,14 @@ class SSEManager:
                 # the owner on every turn, cognitrix/computer/paired/turn.py).
                 if session is not None and not requested_sid and action.get('computer'):
                     session.computer = str(action['computer'])
+                # Project team on or off (cognitrix/projects/team.py): only in a project.
+                if session is not None and isinstance(action.get('project_team'), bool) \
+                        and getattr(session, 'project_id', None) \
+                        and bool(session.project_team) != action['project_team']:
+                    session.project_team = action['project_team']
+                    if requested_sid:
+                        await Session.update_one({'id': str(session.id)},
+                                                 {'project_team': action['project_team']})
             except Exception:
                 logger.exception('Failed to resolve chat session')
                 await emit({

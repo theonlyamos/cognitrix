@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from cognitrix.app_settings import get as app_setting
+from cognitrix.common import file_turns
 from cognitrix.swarms import worktrees
 from cognitrix.swarms.models import (
     ENDED,
@@ -172,6 +173,8 @@ class WorkerSpec:
     model: str = ''
     may_edit: bool = False
     depends_on: list[str] = field(default_factory=list)
+    agent: Any = None
+    """The saved agent to run as, when the caller already found it (Project team)."""
 
 
 def slug(text: str, fallback: str = 'worker') -> str:
@@ -282,6 +285,8 @@ class _Live:
     # Chat runs (or inline tasks) of running workers, by worker name.
     runs: dict[str, Any] = field(default_factory=dict)
     tasks: dict[str, asyncio.Task] = field(default_factory=dict)
+    # Worker chats by worker name, to find the turn running there now.
+    chats: dict[str, str] = field(default_factory=dict)
     spent: dict[str, int] = field(default_factory=dict)
     activity: dict[str, tuple[int, float]] = field(default_factory=dict)
     pairs: dict[tuple[str, str], int] = field(default_factory=dict)
@@ -305,6 +310,51 @@ class _Live:
 _LIVE: dict[str, _Live] = {}
 # Strong references to background work (a bare create_task can be collected).
 _BACKGROUND: set[asyncio.Task] = set()
+
+# Editors without a copy of their own share the folder and take only a file
+# in turns (cognitrix/common/file_turns.py). A worker is working while its
+# turn runs.
+def _worker_working(swarm_id: str, name: str) -> bool:
+    live = _LIVE.get(swarm_id)
+    return live is not None and (name in live.runs or name in live.tasks)
+
+
+def _run_of(live: _Live | None, name: str) -> Any:
+    """The worker's chat run working now. A message that came too late for a
+    turn starts another one in the same chat (agent_chats), which the handle
+    kept here does not know about: the chat's own current run is asked."""
+    if live is None:
+        return None
+    run = live.runs.get(name)
+    if run is not None and not getattr(run, 'running', False) and live.chats.get(name):
+        from cognitrix.sessions import runs as chat_runs
+
+        current = chat_runs.get_run(live.user_key, live.chats[name])
+        if current is not None and getattr(current, 'running', False):
+            live.runs[name] = run = current
+    return run
+
+
+def _tell_worker(swarm_id: str, name: str, text: str) -> bool:
+    """A teammate waits for a file this worker holds: it reads so between steps."""
+    live = _LIVE.get(swarm_id)
+    run = _run_of(live, name)
+    if run is None or not getattr(run, 'running', False):
+        return False
+    # Only for this turn: a note it never reads starts no new turn (runs.ADVISORY_SOURCES).
+    return run.steer(text, source='file_turns') is not None
+
+
+file_turns.register('swarm', _worker_working, _tell_worker)
+
+
+def _editor(swarm_id: str, worker: SwarmWorker, *, shares: bool) -> tuple[str, str] | None:
+    return (f'swarm:{swarm_id}', worker.name) if shares and worker.may_edit else None
+
+
+async def claim_file(path: str, *, wait: float | None = None) -> str:
+    """See :func:`cognitrix.common.file_turns.claim_file`."""
+    return await file_turns.claim_file(path, wait=wait)
 
 
 def _spawn(coro) -> asyncio.Task:
@@ -348,13 +398,14 @@ async def get_swarm(user_key: str, swarm_id: str) -> SwarmRun | None:
 
 
 async def swarms_for_chat(user_key: str, session_id: str) -> list[SwarmRun]:
-    rows = await SwarmRun.find({'user_id': str(user_key), 'session_id': str(session_id)}) or []
+    rows = [s for s in await SwarmRun.find({'user_id': str(user_key), 'session_id': str(session_id)}) or []
+            if s.status != 'drafting']  # a plan shows once all its parts are saved
     return sorted(rows, key=lambda s: s.started_at or '', reverse=True)
 
 
 async def latest_for_chat(user_key: str, session_id: str) -> SwarmRun | None:
     rows = await swarms_for_chat(user_key, session_id)
-    return next((s for s in rows if s.status == 'running'), rows[0] if rows else None)
+    return next((s for s in rows if s.status in ('running', 'planned')), rows[0] if rows else None)
 
 
 # ---------------------------------------------------------------------------
@@ -378,7 +429,11 @@ async def start_swarm(
     task_id: str = '',
     run_id: str = '',
     step_index: int = -1,
+    planned: bool = False,
+    project_id: str = '',
 ) -> SwarmRun:
+    """Start a swarm, or with ``planned`` only write its workers down: they
+    wait for the person's Start on the Swarm card (:func:`begin_plan`)."""
     from cognitrix.usage import caps
 
     capped = await caps.blocked_message(str(user_key))
@@ -398,6 +453,8 @@ async def start_swarm(
         review=bool(review), wake=_clean_wake(wake), folders=list(folders or []), sandbox=bool(sandbox),
         limits={k: limits[k] for k in ('concurrency', 'per_person', 'max_workers', 'token_budget')},
         task_id=str(task_id or ''), run_id=str(run_id or ''), step_index=step_index, started_at=now_iso(),
+        project_id=str(project_id or ''), status='drafting' if planned and not inline else 'running',
+        target=await _lead_target(str(user_key), str(session_id or ''), sandbox=bool(sandbox)),
     )
     await swarm.save()
     folder = swarms_root() / str(swarm.id)
@@ -407,6 +464,18 @@ async def start_swarm(
         logger.exception('Could not make the swarm folder %s', folder)
     await SwarmRun.update_one({'id': swarm.id}, {'folder': str(folder)})
     swarm.folder = str(folder)
+    if swarm.status == 'drafting':
+        try:
+            await _add_rows(swarm, lead, specs, added_by='')
+        except BaseException:
+            await SwarmWorker.delete_many({'swarm_id': str(swarm.id)})
+            await SwarmRun.delete_many({'id': swarm.id})
+            shutil.rmtree(folder, ignore_errors=True)
+            raise
+        # Only now, with every part saved, can the plan be seen and started.
+        await SwarmRun.update_one({'id': swarm.id}, {'status': 'planned'})
+        swarm.status = 'planned'
+        return swarm
     live = _LIVE[str(swarm.id)] = _Live(swarm_id=str(swarm.id), user_key=str(user_key), inline=inline,
                                          lead=lead, ctx=ctx)
     try:
@@ -423,6 +492,230 @@ async def start_swarm(
     live.watchdog._swarm_watchdog = True  # type: ignore[attr-defined]
     await _advance(str(swarm.id))
     return swarm
+
+
+async def begin_plan(user_key: str, swarm_id: str, changes: list[dict[str, Any]] | None = None) -> SwarmRun:
+    """The person pressed Start on a planned swarm, after any changes:
+    ``[{'name', 'agent_id'?, 'role'?, 'brief'?, 'remove'?}]``. Every part
+    that stays must be done by an agent of the swarm's project (or the lead).
+
+    Everything is checked before anything is written, and the same request
+    can be sent again after a failure: a part already left out stays out."""
+    swarm = await get_swarm(user_key, swarm_id)
+    if swarm is None:
+        raise SwarmError('swarm_not_found', 'No such swarm.')
+    async with _plan_lock(str(swarm_id)):
+        swarm = await SwarmRun.get(str(swarm_id)) or swarm
+        if swarm.status != 'planned':
+            raise SwarmError('not_planned', 'This plan has already been started or dropped.')
+        settings = await get_settings(user_key)
+        if not settings.enabled:
+            raise SwarmError('swarms_off', 'Swarms are turned off in Settings, Swarms. Turn them on to start this plan.')
+        from cognitrix.usage import caps
+
+        capped = await caps.blocked_message(str(user_key))
+        if capped:
+            raise SwarmError('spending_cap', capped)
+        lead = await _lead_agent(swarm)
+        if lead is None:
+            raise SwarmError('agent_not_found', 'The agent that made this plan no longer exists.')
+        workers = await workers_of(str(swarm_id))
+        by_name = {w.name: w for w in workers}
+        team = await _plan_team(swarm)
+        if swarm.project_id and not team:
+            raise SwarmError('no_team', 'This project no longer has agents to give the parts to.')
+        removed: set[str] = set()
+        edits: dict[str, dict[str, Any]] = {}
+        for change in changes or []:
+            if not isinstance(change, dict):
+                continue
+            worker = by_name.get(str(change.get('name') or ''))
+            if worker is None:
+                continue  # left out by an earlier try of this same request
+            if change.get('remove'):
+                removed.add(worker.name)
+                continue
+            edit: dict[str, Any] = {}
+            if 'brief' in change and change['brief'] is not None:
+                brief = str(change['brief']).strip()
+                if not brief:
+                    raise SwarmError('brief_required', f'"{worker.name}" needs a job description.')
+                if len(brief) > BRIEF_MAX_CHARS:
+                    raise SwarmError('brief_too_long', f'A job description holds at most {BRIEF_MAX_CHARS} characters.')
+                if brief != worker.brief:
+                    edit['brief'] = brief
+            wanted_id = str(change.get('agent_id') or '')
+            if wanted_id or ('role' in change and change['role'] is not None):
+                agent, role = (await _plan_agent_by_id(swarm, team, lead, wanted_id) if wanted_id
+                               else await _plan_agent(swarm, team, lead, str(change['role'])))
+                if str(agent.id) != worker.agent_id or role != worker.role:
+                    edit.update({'role': role, 'agent_id': str(agent.id), 'agent_name': str(agent.name or ''),
+                                 'model': {} if str(agent.id) != worker.agent_id else worker.model})
+            if edit:
+                edits[worker.name] = edit
+        kept = [w for w in workers if w.name not in removed]
+        if not kept:
+            raise SwarmError('empty_plan', 'Keep at least one part, or drop the plan instead.')
+        settings_limits = effective_limits(settings)
+        if len(kept) > settings_limits['max_workers']:
+            raise SwarmError('too_many_workers', f'A swarm holds at most {settings_limits["max_workers"]} workers now; '
+                                                 f'this plan has {len(kept)}. Leave some parts out.')
+        if swarm.project_id:
+            # Who the project has now, not when the plan was written.
+            allowed = {str(a.id) for a in team} | {str(swarm.agent_id)}
+            for worker in kept:
+                agent_id = str((edits.get(worker.name) or {}).get('agent_id') or worker.agent_id)
+                if agent_id not in allowed:
+                    who = (edits.get(worker.name) or {}).get('agent_name') or worker.agent_name or 'Its agent'
+                    raise SwarmError('not_in_team', f'{who} is no longer in this project. Pick someone else for '
+                                                    f'"{worker.name}", or leave it out.')
+        # Claimed in the database first: of two Starts (two tabs, two server
+        # processes), only one gets past this line.
+        if not await SwarmRun.update_one({'id': swarm.id, 'status': 'planned'}, {'status': 'starting'}):
+            raise SwarmError('not_planned', 'This plan has already been started or dropped.')
+        try:
+            kept_names = {w.name for w in kept}
+            for worker in workers:
+                if worker.name in removed:
+                    await SwarmWorker.delete_many({'id': worker.id})
+                    continue
+                edit = dict(edits.get(worker.name) or {})
+                # Parts left out now or by an earlier try of this request.
+                deps = [d for d in worker.depends_on if d in kept_names]
+                if deps != list(worker.depends_on):
+                    edit['depends_on'] = deps
+                if edit:
+                    await SwarmWorker.update_one({'id': worker.id}, edit)
+            # The limits in Settings now, not when the plan was written.
+            limits = {k: settings_limits[k] for k in ('concurrency', 'per_person', 'max_workers', 'token_budget')}
+            await SwarmRun.update_one({'id': swarm.id}, {'status': 'running', 'started_at': now_iso(), 'limits': limits})
+        except BaseException:
+            # Back to a plan: the same Start can be sent again.
+            await SwarmRun.update_one({'id': swarm.id, 'status': 'starting'}, {'status': 'planned'})
+            raise
+        swarm.status = 'running'
+        live = _LIVE[str(swarm.id)] = _Live(swarm_id=str(swarm.id), user_key=str(swarm.user_id), lead=lead)
+        live.watchdog = _spawn(_watch(str(swarm.id)))
+        live.watchdog._swarm_watchdog = True  # type: ignore[attr-defined]
+    await _advance(str(swarm.id))
+    return await SwarmRun.get(str(swarm.id)) or swarm
+
+
+_PLAN_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _plan_lock(swarm_id: str) -> asyncio.Lock:
+    return _PLAN_LOCKS.setdefault(swarm_id, asyncio.Lock())
+
+
+async def _plan_team(swarm: SwarmRun) -> list[Any]:
+    """The agents a planned swarm's parts may be given to: its project's agents."""
+    if not swarm.project_id:
+        return []
+    from cognitrix.projects.store import project_of
+    from cognitrix.projects.team import team_agents
+
+    project = await project_of(swarm.user_id, swarm.project_id)
+    return await team_agents(project, swarm.user_id) if project is not None else []
+
+
+async def _plan_agent(swarm: SwarmRun, team: list[Any], lead: Any, role: str) -> tuple[Any, str]:
+    """The agent and role a part is moved to."""
+    from cognitrix.agents.access import find_visible_agent
+    from cognitrix.projects.team import role_for
+
+    wanted = role.strip()
+    if not wanted or wanted.lower() in ('self', 'me', 'copy') or wanted == str(getattr(lead, 'name', '')):
+        return lead, ''
+    if team:
+        name, problem = role_for(team, lead, wanted)
+        if problem:
+            raise SwarmError('not_in_team', problem)
+        agent = next(a for a in team if str(a.name) == name)
+        return agent, name
+    agent = await find_visible_agent(swarm.user_id, name=wanted)
+    if agent is None:
+        raise SwarmError('agent_not_found', f'There is no agent called "{wanted}".')
+    return agent, str(agent.name)
+
+
+async def _plan_agent_by_id(swarm: SwarmRun, team: list[Any], lead: Any, agent_id: str) -> tuple[Any, str]:
+    """The agent a part is moved to, by id (two agents can share a name)."""
+    if agent_id == str(getattr(lead, 'id', '')):
+        return lead, ''
+    agent = next((a for a in team if str(a.id) == agent_id), None)
+    if agent is not None:
+        return agent, str(agent.name)
+    if team or swarm.project_id:
+        raise SwarmError('not_in_team', 'That agent is not in this project.')
+    from cognitrix.agents.access import find_visible_agent
+
+    agent = await find_visible_agent(swarm.user_id, agent_id=agent_id)
+    if agent is None:
+        raise SwarmError('agent_not_found', 'That agent no longer exists.')
+    return agent, str(agent.name)
+
+
+async def _lead_target(user_key: str, session_id: str, *, sandbox: bool) -> dict[str, Any]:
+    """Where the lead chat works now, kept for every worker turn: its project,
+    its paired PC (never a linked browser) and whether code runs in the
+    sandbox (the lead turn's own choice, so an explicit "this machine" stays)."""
+    out: dict[str, Any] = {'sandbox': bool(sandbox)}
+    if not session_id:
+        return out
+    from cognitrix.sessions.base import Session
+
+    session = await Session.get(session_id)
+    if session is None:
+        return out
+    out['project_id'] = str(getattr(session, 'project_id', None) or '')
+    computer = str(getattr(session, 'computer', None) or '')
+    if computer and await _is_pc(user_key, computer):
+        out['computer'] = computer
+    return out
+
+
+async def _is_pc(user_key: str, device_id: str) -> bool:
+    try:
+        from cognitrix.computer.paired import is_browser
+        from cognitrix.computer.paired.store import device_of
+
+        device = await device_of(user_key, device_id)
+    except Exception:
+        logger.debug('Could not look up device %s', device_id, exc_info=True)
+        return False
+    return device is not None and not is_browser(device)
+
+
+async def _target(swarm: SwarmRun) -> dict[str, Any]:
+    """The swarm's kept target; worked out now for swarms from before it was kept."""
+    if swarm.target:
+        return swarm.target
+    target = await _lead_target(swarm.user_id, swarm.session_id, sandbox=bool(swarm.sandbox))
+    await SwarmRun.update_one({'id': swarm.id}, {'target': target})
+    swarm.target = target
+    return target
+
+
+async def drop_plan(user_key: str, swarm_id: str) -> SwarmRun:
+    """The person dropped a plan: nothing runs."""
+    swarm = await get_swarm(user_key, swarm_id)
+    if swarm is None:
+        raise SwarmError('swarm_not_found', 'No such swarm.')
+    async with _plan_lock(str(swarm_id)):
+        swarm = await SwarmRun.get(str(swarm_id)) or swarm
+        workers = await workers_of(str(swarm_id))
+        # Claimed in the database first, so a Start elsewhere can't run it
+        # after this; parts left waiting by a stop halfway are ended at start-up.
+        if not await SwarmRun.update_one({'id': swarm.id, 'status': 'planned'}, {
+                'status': 'stopped', 'stop_reason': 'You dropped this plan.', 'finished_at': now_iso(),
+                'reported': [w.name for w in workers]}):
+            raise SwarmError('not_planned', 'This plan has already been started or dropped.')
+        for worker in workers:
+            await _end_worker(worker, 'stopped', error='The plan was dropped.')
+        if swarm.folder:
+            shutil.rmtree(swarm.folder, ignore_errors=True)
+    return await SwarmRun.get(str(swarm_id)) or swarm
 
 
 def _clean_wake(wake: dict[str, Any] | None) -> dict[str, Any]:
@@ -446,6 +739,8 @@ async def _add_rows(swarm: SwarmRun, lead: Any, specs: list[WorkerSpec], *, adde
     limit = int((swarm.limits or {}).get('max_workers') or ceiling_workers())
     if len(existing) + len(specs) > limit:
         raise SwarmError('too_many_workers', f'This swarm is limited to {limit} workers.')
+    if swarm.project_id and not (live and live.inline):
+        await _team_only(swarm, lead, specs)
     names = {w.name for w in existing}
     order = max((w.position for w in existing), default=0)
     planned: list[tuple[WorkerSpec, str, Any, dict[str, str], str]] = []
@@ -456,9 +751,10 @@ async def _add_rows(swarm: SwarmRun, lead: Any, specs: list[WorkerSpec], *, adde
             n += 1
             name = f'{base[:NAME_MAX - 4]}-{n}'
         names.add(name)
-        agent = lead
+        agent = spec.agent if spec.agent is not None else lead
         role = spec.role
-        if role and role.lower() not in ('self', 'copy', 'me') and not (live and live.inline):
+        if spec.agent is None and role and role.lower() not in ('self', 'copy', 'me') \
+                and not (live and live.inline):
             found = (await find_visible_agent(swarm.user_id, name=role)
                      or await find_visible_agent(swarm.user_id, name=role.title()))
             if found is not None:
@@ -512,6 +808,35 @@ async def _add_rows(swarm: SwarmRun, lead: Any, specs: list[WorkerSpec], *, adde
         await row.save()
         rows.append(row)
     return rows
+
+
+async def _team_only(swarm: SwarmRun, lead: Any, specs: list[WorkerSpec]) -> None:
+    """A Project team's workers are the project's agents, however they are
+    added (the lead's plan or a worker's Add Work)."""
+    from cognitrix.projects.team import role_for
+
+    team = await _plan_team(swarm)
+    if not team:
+        # The project has no agents left: never someone from outside it.
+        for spec in specs:
+            role = str(spec.role or '').strip().lower()
+            if spec.agent is not None or role not in ('', 'self', 'me', 'copy'):
+                raise SwarmError('not_in_team', 'This project has no agents to give work to now; only copies of the '
+                                                'lead (role "self") can be added.')
+            spec.agent, spec.role = None, 'self'
+        return
+    lead_id = str(getattr(lead, 'id', '') or '')
+    for spec in specs:
+        if spec.agent is not None and any(str(a.id) == str(spec.agent.id) for a in team):
+            continue
+        name, problem = role_for(team, lead, spec.role)
+        if problem:
+            raise SwarmError('not_in_team', problem)
+        agent = next((a for a in team if str(a.name) == name), None)
+        if agent is None or str(agent.id) == lead_id:
+            spec.agent, spec.role = None, 'self'
+        else:
+            spec.agent, spec.role = agent, name
 
 
 async def add_workers(user_key: str, swarm_id: str, specs: list[WorkerSpec], *, added_by: str = '') -> list[SwarmWorker]:
@@ -603,9 +928,120 @@ async def _advance(swarm_id: str) -> None:
 
 
 def _retire(swarm_id: str) -> None:
+    file_turns.forget(f'swarm:{swarm_id}')
     live = _LIVE.pop(swarm_id, None)
     if live is not None and live.watchdog is not None:
         live.watchdog.cancel()
+    _spawn(tidy_swarm(swarm_id))
+
+
+def keep_unmerged_days() -> float:
+    """How long a branch with changes nobody merged is kept after its swarm
+    ended (0 keeps it until it is merged or discarded)."""
+    try:
+        return max(0.0, float(app_setting('COGNITRIX_SWARM_KEEP_UNMERGED_DAYS', '') or 30))
+    except ValueError:
+        return 30.0
+
+
+async def tidy_swarm(swarm_id: str) -> int:
+    """A swarm is over: take away its workers' copies. Branches with changes
+    nobody merged stay (Merge still works) until they are merged, discarded
+    or older than :func:`keep_unmerged_days`. Returns copies tidied."""
+    count = 0
+    # A worker asked for more takes the same lock before it uses its copy, so
+    # a copy is never taken away from a worker that is working again.
+    async with _tidy_lock(str(swarm_id)):
+        for listed in await workers_of(str(swarm_id)):
+            worker = await SwarmWorker.get(str(listed.id))
+            live = _LIVE.get(str(swarm_id))
+            if worker is None or worker.status not in ENDED or (live is not None and (
+                    worker.name in live.runs or worker.name in live.tasks)):
+                continue
+            tree = dict(worker.worktree or {})
+            if not tree or tree.get('removed'):
+                continue
+            try:
+                tidied = await asyncio.to_thread(worktrees.tidy, tree)
+            except Exception as exc:
+                logger.info('Could not tidy the copy of worker %s: %s', worker.name, exc)
+                continue
+            if tidied.get('tidy_error'):
+                logger.info('Kept the copy of worker %s: %s', worker.name, tidied['tidy_error'])
+            await SwarmWorker.update_one({'id': worker.id}, {'worktree': tidied})
+            count += 1
+    return count
+
+
+# A plan still being written down or started after this long was left so
+# by a process that stopped.
+ABANDONED_SECONDS = 600
+
+
+def _older_than(stamp: Any, seconds: float) -> bool:
+    if isinstance(stamp, datetime):
+        when = stamp
+    else:
+        try:
+            when = datetime.fromisoformat(str(stamp).replace('Z', '+00:00'))
+        except ValueError:
+            return True
+    # Rows keep updated_at in local time without a zone; our own stamps are UTC.
+    now = datetime.now(UTC) if when.tzinfo is not None else datetime.now()
+    return (now - when).total_seconds() > seconds
+
+
+_TIDY_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _tidy_lock(swarm_id: str) -> asyncio.Lock:
+    return _TIDY_LOCKS.setdefault(swarm_id, asyncio.Lock())
+
+
+async def sweep() -> dict[str, int]:
+    """At start: tidy copies of swarms that ended while the app was down, and
+    delete unmerged branches kept longer than :func:`keep_unmerged_days`."""
+    out = {'tidied': 0, 'branches': 0}
+    days = keep_unmerged_days()
+    for swarm in await SwarmRun.find({}) or []:
+        if swarm.status in ('running', 'planned') or str(swarm.id) in _LIVE:
+            continue
+        last_touch = getattr(swarm, 'updated_at', None) or swarm.started_at
+        if swarm.status in ('drafting', 'starting') and not _older_than(last_touch, ABANDONED_SECONDS):
+            continue  # maybe still being written or started by another process
+        if swarm.status == 'starting':
+            # The app stopped halfway through a Start: a plan again (Start can be sent again).
+            await SwarmRun.update_one({'id': swarm.id, 'status': 'starting'}, {'status': 'planned'})
+            continue
+        if swarm.status == 'drafting':
+            # The app stopped while a plan was being written down: half a plan.
+            await SwarmWorker.delete_many({'swarm_id': str(swarm.id)})
+            await SwarmRun.delete_many({'id': swarm.id})
+            if swarm.folder:
+                shutil.rmtree(swarm.folder, ignore_errors=True)
+            continue
+        try:
+            for worker in await workers_of(str(swarm.id)):
+                if worker.status not in ENDED:
+                    # Its swarm ended but the app stopped before this worker did.
+                    await _end_worker(worker, 'stopped', error='The app stopped before it finished.')
+            out['tidied'] += await tidy_swarm(str(swarm.id))
+            if not days:
+                continue
+            for worker in await workers_of(str(swarm.id)):
+                tree = dict(worker.worktree or {})
+                kept_since = float(tree.get('removed_at') or 0)
+                if tree.get('kept_branch') and kept_since and time.time() - kept_since > days * 86400:
+                    # Git is asked first: new commits on it start its clock again,
+                    # and a branch git would not delete stays as it is.
+                    dropped = await asyncio.to_thread(worktrees.drop_branch, tree)
+                    if dropped is None:
+                        continue
+                    await SwarmWorker.update_one({'id': worker.id}, {'worktree': dropped})
+                    out['branches'] += bool(dropped.get('dropped'))
+        except Exception:
+            logger.exception('Could not tidy swarm %s', swarm.id)
+    return out
 
 
 def _blocked_by(worker: SwarmWorker, by_name: dict[str, SwarmWorker]) -> tuple[bool, str]:
@@ -648,12 +1084,6 @@ async def _start_ready(live: _Live, swarm: SwarmRun, workers: list[SwarmWorker])
         active = len(live.runs) + len(live.tasks)
         if active >= per_swarm or running_workers(swarm.user_id) >= per_person:
             break
-        if worker.may_edit and not worker.worktree:
-            # Editors without a copy of their own take turns.
-            busy = any(e.name in live.runs or e.name in live.tasks for e in editors
-                       if e.name != worker.name and not e.worktree)
-            if busy:
-                continue
         try:
             await _start_worker(live, swarm, worker, by_name, shares_folder=len(editors) > 1)
         except Exception as exc:
@@ -745,7 +1175,12 @@ async def _start_worker(live: _Live, swarm: SwarmRun, worker: SwarmWorker,
     if agent is None:
         raise SwarmError('agent_not_found', 'The agent for this worker no longer exists')
     lead_session = await Session.get(swarm.session_id) if swarm.session_id else None
-    folders, tree, edit_note = await _worker_folders(swarm, worker, shares_folder=shares_folder)
+    target = await _target(swarm)
+    # Readers look at the lead's PC; editors work on it. Kept from when the
+    # swarm began, so a later switch of the lead chat moves no worker.
+    pc = str(target.get('computer') or '')
+    folders, tree, edit_note = await _worker_folders(
+        swarm, worker, by_name, shares_folder=shares_folder, on_server=not pc and not swarm.sandbox)
     started_by = {
         'agent_id': swarm.agent_id, 'agent_name': swarm.agent_name,
         'session_id': swarm.session_id or None,
@@ -755,8 +1190,18 @@ async def _start_worker(live: _Live, swarm: SwarmRun, worker: SwarmWorker,
     }
     session = await agent_chats.create_chat(swarm.user_id, agent, started_by, folders=folders)
     changes: dict[str, Any] = {'title': f'{swarm.title}: {worker.name}'[:120]}
-    if swarm.sandbox:
-        changes['run_in_sandbox'] = True
+    # Code runs where the lead's turn ran: an explicit "this machine" stays
+    # so, instead of falling back to a project's shared sandbox.
+    changes['run_in_sandbox'] = bool(swarm.sandbox)
+    project_id = swarm.project_id or str(target.get('project_id') or '')
+    if project_id:
+        # Workers of a chat in a project work in that project (the one the
+        # swarm began in): its instructions, knowledge, board channel, shared
+        # sandbox or paired PC.
+        changes['project_id'] = project_id
+    if pc and worker.may_edit:
+        # An editing worker works on the lead's paired PC like the lead does.
+        changes['computer'] = pc
     try:
         from cognitrix.common.folders import scratch_folder
 
@@ -775,7 +1220,8 @@ async def _start_worker(live: _Live, swarm: SwarmRun, worker: SwarmWorker,
     worker.chat_id = str(session.id)
     worker.worktree = tree or worker.worktree
     text = worker_brief(swarm, worker, by_name, edit_note=edit_note, decisions=decisions, board=True)
-    _run_chat_turn(live, swarm, worker, agent, session, text)
+    # A worker that may not edit only looks at the lead's PC, read only.
+    _run_chat_turn(live, swarm, worker, agent, session, text, device='' if worker.may_edit else pc)
 
 
 async def _board_decisions(swarm: SwarmRun) -> list[str]:
@@ -788,7 +1234,8 @@ async def _board_decisions(swarm: SwarmRun) -> list[str]:
         return []
 
 
-def _run_chat_turn(live: _Live, swarm: SwarmRun, worker: SwarmWorker, agent: Any, session: Any, text: str) -> None:
+def _run_chat_turn(live: _Live, swarm: SwarmRun, worker: SwarmWorker, agent: Any, session: Any, text: str,
+                   *, device: str = '') -> None:
     from cognitrix.sessions import agent_chats
     from cognitrix.tools.utils import HostProcessMode, ToolExecutionContext, signed_in_host_process_mode
 
@@ -807,6 +1254,8 @@ def _run_chat_turn(live: _Live, swarm: SwarmRun, worker: SwarmWorker, agent: Any
         from cognitrix.providers.base import build_turn_llm, turn_llm_override
 
         usage.set_sink(count)
+        # An editor without a copy of its own shares the folder: file by file turns.
+        file_turns.current.set(_editor(swarm_id, worker, shares=not worker.worktree))
         # Set either way: this turn may have been started from another worker's context.
         turn_llm_override.set(
             (agent.llm.id, build_turn_llm(agent.llm, model['provider'], model['model']))
@@ -819,49 +1268,88 @@ def _run_chat_turn(live: _Live, swarm: SwarmRun, worker: SwarmWorker, agent: Any
     ctx = ToolExecutionContext(
         session_id=str(session.id), user_id=swarm.user_id, agent_id=str(agent.id),
         host_process_mode=signed_in_host_process_mode() if worker.may_edit else HostProcessMode.DENY,
+        device=device or None, device_read_only=bool(device),
+        read_only=not worker.may_edit,
     )
     live.spent.setdefault(name, worker.tokens)
     run = agent_chats.run_in_background(
         swarm.user_id, agent, session, text, on_done=done, setup=setup, tool_context=ctx, swarm_id=swarm_id)
     live.runs[name] = run
+    live.chats[name] = str(session.id)
     live.activity[name] = (0, time.monotonic())
 
 
-async def _worker_folders(swarm: SwarmRun, worker: SwarmWorker, *, shares_folder: bool
+async def _make_tree(swarm: SwarmRun, worker: SwarmWorker, folders: list[dict[str, Any]], bring: list[str],
+                     *, access: str) -> dict[str, Any]:
+    """A worktree of the primary folder's repository for ``worker``, with the
+    branches it waited for merged in; {} when there is no repository."""
+    from cognitrix.common.folders import FolderError, validate_folder
+
+    if not folders:
+        return {}
+    target = next((f for f in folders if f.get('primary')), folders[0])
+    repo = await asyncio.to_thread(worktrees.repo_root, str(target.get('path') or ''))
+    if not repo:
+        return {}
+    # Next to the project first; inside it (ignored by git) when this server
+    # only allows folders under the project.
+    for inside in (False, True):
+        made: dict[str, Any] = {}
+        try:
+            made = await asyncio.to_thread(worktrees.create, repo, str(swarm.id), worker.name, inside=inside,
+                                           bring=bring)
+            validate_folder(made['path'], access)
+            return {**made, 'folder': str(target.get('path') or '')}
+        except Exception as exc:
+            if made:
+                await asyncio.to_thread(worktrees.remove, made)
+            if not isinstance(exc, FolderError):
+                logger.info('No separate copy for worker %s: %s', worker.name, exc)
+                return {}
+    return {}
+
+
+async def _worker_folders(swarm: SwarmRun, worker: SwarmWorker, by_name: dict[str, SwarmWorker] | None = None, *,
+                          shares_folder: bool, on_server: bool = True
                           ) -> tuple[list[dict[str, Any]] | None, dict[str, Any], str]:
     """The worker chat's folders, a worktree when it gets one, and the line
-    of its brief that says what it may change."""
+    of its brief that says what it may change. Worktrees are only made when
+    the worker works on this server's folders (not a paired PC or the
+    sandbox, where a copy here would hold none of its changes)."""
     from cognitrix.common.folders import READ, WRITE
 
     folders = [dict(f) for f in (swarm.folders or []) if isinstance(f, dict)]
+    # Branches of the workers this one waited for that changed files.
+    # All the work it waited for, also through a part in between that changed
+    # nothing itself (a reviewer between a builder and the next builder).
+    ancestors: list[str] = []
+    todo = list(worker.depends_on)
+    while todo:
+        dep = todo.pop(0)
+        if dep in ancestors or dep == worker.name or dep not in (by_name or {}):
+            continue
+        ancestors.append(dep)
+        todo.extend(by_name[dep].depends_on)
+    bring = [str(d.worktree.get('branch')) for d in (by_name[n] for n in ancestors)
+             if (d.worktree or {}).get('changed') and not d.worktree.get('merged')
+             and not d.worktree.get('dropped') and d.worktree.get('branch')]
+    tree: dict[str, Any] = dict(worker.worktree or {})
     if not worker.may_edit:
-        return [{**f, 'access': READ} for f in folders] or None, {}, ''
+        if on_server and bring and not tree:
+            # A checker of work that is not merged yet looks at a copy with it in.
+            tree = await _make_tree(swarm, worker, folders, bring, access=READ)
+        if not tree:
+            return [{**f, 'access': READ} for f in folders] or None, {}, ''
+        out = [{**f, 'path': tree['path'], 'access': READ} if str(f.get('path')) == tree.get('folder')
+               else {**f, 'access': READ} for f in folders]
+        return out, tree, (f'- You may read files but not change them. The project at {tree["path"]} holds the '
+                           f'changes of {", ".join(worker.depends_on)} that are not merged yet.')
     writable = [f for f in folders if str(f.get('access')) == WRITE]
     if not writable:
         return folders or None, {}, ('- You may change files, but this chat has no folder it can write to '
                                      'apart from your scratch folder.')
-    tree: dict[str, Any] = dict(worker.worktree or {})
-    if shares_folder and not swarm.sandbox and not tree:
-        target = next((f for f in writable if f.get('primary')), writable[0])
-        repo = await asyncio.to_thread(worktrees.repo_root, str(target.get('path') or ''))
-        if repo:
-            from cognitrix.common.folders import FolderError, validate_folder
-
-            # Next to the project first; inside it (ignored by git) when this
-            # server only allows folders under the project.
-            for inside in (False, True):
-                made: dict[str, Any] = {}
-                try:
-                    made = await asyncio.to_thread(worktrees.create, repo, str(swarm.id), worker.name, inside=inside)
-                    validate_folder(made['path'], WRITE)
-                    tree = {**made, 'folder': str(target.get('path') or '')}
-                    break
-                except Exception as exc:
-                    if made:
-                        await asyncio.to_thread(worktrees.remove, made)
-                    if not isinstance(exc, FolderError):
-                        logger.info('No separate copy for worker %s: %s', worker.name, exc)
-                        break
+    if (shares_folder or bring) and on_server and not tree:
+        tree = await _make_tree(swarm, worker, writable, bring, access=WRITE)
     if tree:
         out = []
         for f in folders:
@@ -873,7 +1361,18 @@ async def _worker_folders(swarm: SwarmRun, worker: SwarmWorker, *, shares_folder
                 f'(git branch {tree["branch"]}), so other workers cannot clash with you. It starts from the '
                 'last commit: changes that were not committed are not in it. Your changes are committed '
                 'for you when you finish, and the lead merges them.')
+        if tree.get('brought'):
+            note += f' It already holds the changes of {", ".join(worker.depends_on)}, the work you waited for.'
+        if tree.get('not_brought'):
+            note += (' The changes of some work you waited for clash with each other and are not in it; '
+                     'read them in that work\'s result.')
         return out, tree, note
+    if shares_folder:
+        return folders, {}, ('- You may change files in the working folders for this job. Other workers change files '
+                             'in the same folders at the same time, each for its own part, so change only the files '
+                             'your job needs and use the file tools (not the shell) to change them. A file you change is '
+                             'yours until you finish; if another worker has one you need, you wait until they hand it '
+                             'over. When you have finished with a file, call Done With Files so nobody waits on you.')
     return folders, {}, '- You may change files in the working folders for this job. Change only what the job needs.'
 
 
@@ -908,6 +1407,8 @@ async def _worker_turn_ended(swarm_id: str, name: str, status: str, reply: str) 
     run = live.runs.pop(name, None)
     live.tasks.pop(name, None)
     live.activity.pop(name, None)
+    # Its files are free: a teammate waiting for one goes on now.
+    await file_turns.finished(f'swarm:{swarm_id}', name)
     swarm = await SwarmRun.get(swarm_id)
     worker = await SwarmWorker.find_one({'swarm_id': swarm_id, 'name': name})
     if swarm is None or worker is None:
@@ -947,6 +1448,9 @@ async def _worker_turn_ended(swarm_id: str, name: str, status: str, reply: str) 
             try:
                 changes['worktree'] = await asyncio.to_thread(
                     worktrees.commit, worker.worktree, f'Swarm worker {worker.name}: {swarm.title}')
+                if not changes['worktree'].get('changed'):
+                    # It changed nothing: its copy and branch go now.
+                    changes['worktree'] = await asyncio.to_thread(worktrees.tidy, changes['worktree'])
             except Exception as exc:
                 logger.info('Could not commit worker %s changes: %s', worker.name, exc)
         await SwarmWorker.update_one({'id': worker.id}, changes)
@@ -994,7 +1498,7 @@ async def _retry_later(swarm_id: str, name: str, delay: float) -> None:
         await _advance(swarm_id)
 
 
-async def _continue_chat(live: _Live, swarm: SwarmRun, worker: SwarmWorker, text: str) -> bool:
+async def _continue_chat(live: _Live, swarm: SwarmRun, worker: SwarmWorker, text: str) -> bool:  # noqa: C901
     """Another turn in the worker's own chat."""
     from cognitrix.agents.access import find_visible_agent
     from cognitrix.sessions.base import Session
@@ -1003,7 +1507,22 @@ async def _continue_chat(live: _Live, swarm: SwarmRun, worker: SwarmWorker, text
     session = await Session.get(worker.chat_id) if worker.chat_id else None
     if agent is None or session is None:
         return False
-    _run_chat_turn(live, swarm, worker, agent, session, text)
+    async with _tidy_lock(str(swarm.id)):
+        fresh = await SwarmWorker.get(str(worker.id))
+        tree = dict((fresh or worker).worktree or {})
+        if tree.get('removed'):
+            # Its copy was tidied away (or merged, discarded, expired): bring
+            # one back, from its branch or afresh from the project.
+            try:
+                tree = await asyncio.to_thread(worktrees.reopen, tree)
+            except Exception as exc:
+                logger.info('Could not reopen the copy of worker %s: %s', worker.name, exc)
+                return False
+            await SwarmWorker.update_one({'id': worker.id}, {'worktree': tree})
+        worker.worktree = tree
+    # Where it worked before, not where the lead chat is now.
+    pc = '' if worker.may_edit else str((await _target(swarm)).get('computer') or '')
+    _run_chat_turn(live, swarm, worker, agent, session, text, device=pc)
     return True
 
 
@@ -1092,9 +1611,11 @@ async def _run_inline(live: _Live, swarm: SwarmRun, worker: SwarmWorker, text: s
         if not worker.may_edit:
             from cognitrix.common.folders import read_only
 
-            ctx = dataclasses.replace(ctx, host_process_mode=HostProcessMode.DENY,
+            # Look only, the sandbox included (its tools check read_only).
+            ctx = dataclasses.replace(ctx, host_process_mode=HostProcessMode.DENY, read_only=True,
                                       folders=read_only(ctx.folders) if ctx.folders else ())
         usage.set_sink(count)  # this task has its own copy of the context
+        file_turns.current.set(_editor(str(swarm.id), worker, shares=True))
         from cognitrix.providers.base import build_turn_llm, turn_llm_override
 
         model = dict(worker.model or {})
@@ -1496,7 +2017,7 @@ async def stop_worker(user_key: str, swarm_id: str, name: str) -> SwarmWorker:
         await _end_worker(worker, 'stopped', error='Stopped before it started.')
         await _advance(str(swarm_id))
     elif worker.status in ('running', 'reviewing'):
-        handle = (live.runs.get(worker.name) if live else None)
+        handle = _run_of(live, worker.name)
         task = live.tasks.get(worker.name) if live else None
         stopped = False
         if handle is not None and getattr(handle, 'stop', None):
@@ -1507,6 +2028,7 @@ async def stop_worker(user_key: str, swarm_id: str, name: str) -> SwarmWorker:
             # Nothing is running it in this process (after a restart).
             if live is not None:
                 live.runs.pop(worker.name, None)
+            await file_turns.finished(f'swarm:{swarm_id}', worker.name)
             await _end_worker(worker, 'stopped', error='Stopped.')
             await _advance(str(swarm_id))
     return worker
@@ -1516,6 +2038,8 @@ async def stop_swarm(user_key: str, swarm_id: str, *, reason: str = 'Stopped.') 
     swarm = await get_swarm(user_key, swarm_id)
     if swarm is None:
         raise SwarmError('swarm_not_found', 'No such swarm.')
+    if swarm.status == 'planned':
+        return await drop_plan(user_key, swarm_id)
     if swarm.status == 'running':
         workers = await workers_of(str(swarm_id))
         # Told now, so the lead is not woken by a report of its own stop.
@@ -1717,18 +2241,23 @@ async def merge_worker(user_key: str, swarm_id: str, name: str) -> tuple[bool, s
     worker = await find_worker(swarm_id, name) if swarm is not None else None
     if swarm is None or worker is None:
         raise SwarmError('worker_not_found', f'No worker called "{name}" in that swarm.')
-    tree = dict(worker.worktree or {})
-    if not tree:
-        raise SwarmError('nothing_to_merge', f'"{worker.name}" worked in the shared folders; there is nothing to merge.')
-    if tree.get('merged'):
-        return True, 'Already merged.'
-    if worker.status not in ENDED:
-        raise SwarmError('worker_busy', f'"{worker.name}" is still working. Merge when it has finished.')
-    ok, message = await asyncio.to_thread(worktrees.merge, tree)
-    if ok:
-        await asyncio.to_thread(worktrees.remove, tree)
-        tree['merged'] = True
-        await SwarmWorker.update_one({'id': worker.id}, {'worktree': tree})
+    # Same lock as cleanup and a worker asked for more: its copy is never
+    # merged away under a turn that is using it.
+    async with _tidy_lock(str(swarm_id)):
+        worker = await SwarmWorker.get(str(worker.id)) or worker
+        tree = dict(worker.worktree or {})
+        if not tree:
+            raise SwarmError('nothing_to_merge', f'"{worker.name}" worked in the shared folders; there is nothing to merge.')
+        if tree.get('merged'):
+            return True, 'Already merged.'
+        if worker.status not in ENDED:
+            raise SwarmError('worker_busy', f'"{worker.name}" is still working. Merge when it has finished.')
+        ok, message = await asyncio.to_thread(worktrees.merge, tree)
+        if ok:
+            await asyncio.to_thread(worktrees.remove, tree)
+            # The branch is gone with the copy: a later turn starts afresh.
+            tree.update({'merged': True, 'removed': True, 'kept_branch': False, 'tip': ''})
+            await SwarmWorker.update_one({'id': worker.id}, {'worktree': tree})
     return ok, message
 
 
@@ -1738,11 +2267,15 @@ async def discard_copies(user_key: str, swarm_id: str) -> int:
     if swarm is None:
         raise SwarmError('swarm_not_found', 'No such swarm.')
     count = 0
-    for worker in await workers_of(str(swarm_id)):
-        tree = dict(worker.worktree or {})
-        if tree and not tree.get('merged') and worker.status in ENDED:
+    async with _tidy_lock(str(swarm_id)):
+        for listed in await workers_of(str(swarm_id)):
+            worker = await SwarmWorker.get(str(listed.id))
+            tree = dict((worker.worktree if worker else None) or {})
+            if worker is None or not tree or tree.get('merged') or tree.get('dropped') or worker.status not in ENDED:
+                continue
             await asyncio.to_thread(worktrees.remove, tree)
-            await SwarmWorker.update_one({'id': worker.id}, {'worktree': {}})
+            await SwarmWorker.update_one({'id': worker.id}, {'worktree': {
+                **tree, 'removed': True, 'kept_branch': False, 'dropped': True, 'changed': [], 'tip': ''}})
             count += 1
     return count
 
@@ -1751,14 +2284,15 @@ async def discard_copies(user_key: str, swarm_id: str) -> int:
 # For pages and tools
 # ---------------------------------------------------------------------------
 
-def public_worker(worker: SwarmWorker, live: _Live | None = None) -> dict[str, Any]:
+def public_worker(worker: SwarmWorker, live: _Live | None = None, *, full_brief: bool = False) -> dict[str, Any]:
     tree = worker.worktree or {}
     run = live.runs.get(worker.name) if live else None
     return {
         'id': str(worker.id), 'name': worker.name, 'role': worker.role,
         'agent_id': worker.agent_id, 'agent_name': worker.agent_name,
         'model': (worker.model or {}).get('model') or '',
-        'brief': worker.brief[:600], 'depends_on': list(worker.depends_on or []),
+        # A plan's card edits the job, so it gets all of it, not a preview.
+        'brief': worker.brief if full_brief else worker.brief[:600], 'depends_on': list(worker.depends_on or []),
         'may_edit': worker.may_edit, 'status': worker.status, 'stalled': bool(worker.stalled),
         'chat_id': worker.chat_id, 'summary': worker.summary, 'error': worker.error,
         'tokens': live.spent.get(worker.name, worker.tokens) if live else worker.tokens,
@@ -1788,8 +2322,26 @@ async def public_swarm(swarm: SwarmRun) -> dict[str, Any]:
         'limits': dict(swarm.limits or {}), 'judge': dict(swarm.judge or {}),
         'ledger': ledger(swarm, workers), 'task_id': swarm.task_id, 'run_id': swarm.run_id,
         'started_at': swarm.started_at, 'finished_at': swarm.finished_at,
-        'workers': [public_worker(w, live) for w in workers],
+        'workers': [public_worker(w, live, full_brief=swarm.status == 'planned') for w in workers],
+        'project_id': swarm.project_id,
+        'team': await _team_choices(swarm) if swarm.status == 'planned' else [],
     }
+
+
+async def _team_choices(swarm: SwarmRun) -> list[dict[str, str]]:
+    """Who a planned part can be given to, for the card's picker. Only a
+    Project team's plan has a roster; other plans keep their agents."""
+    if not swarm.project_id:
+        return []
+    try:
+        team = await _plan_team(swarm)
+    except Exception:
+        logger.debug('Could not read the team of swarm %s', swarm.id, exc_info=True)
+        team = []
+    out = [{'id': str(a.id), 'name': str(a.name or ''), 'lead': str(a.id) == swarm.agent_id} for a in team]
+    if swarm.agent_id and not any(c['lead'] for c in out):
+        out.insert(0, {'id': swarm.agent_id, 'name': swarm.agent_name, 'lead': True})
+    return out
 
 
 def board_text(swarm: SwarmRun, workers: list[SwarmWorker], *, me: str = '') -> str:
@@ -1857,4 +2409,6 @@ async def recover() -> int:
         live.watchdog._swarm_watchdog = True  # type: ignore[attr-defined]
         await _advance(swarm_id)
         count += 1
+    # Copies left by swarms that ended while the app was down go too.
+    _spawn(sweep())
     return count
