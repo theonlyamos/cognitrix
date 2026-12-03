@@ -401,6 +401,13 @@ def _model_context_window(provider: str, model: str) -> int:
     return 0
 
 
+# Anthropic's tuned compaction level for its 1M-context models: Claude Code
+# compacts these near 400k tokens by default instead of near the full 1M,
+# because later requests stay smaller and long chats cost less
+# (code.claude.com/docs/en/model-config, "Compaction near 400K on a 1M model").
+ANTHROPIC_1M_COMPACT_WINDOW = 400_000
+
+
 def _anthropic_rejects_temperature(model: str) -> bool:
     """Claude Opus 4.7 and every later model reject `temperature` with a 400.
 
@@ -794,6 +801,18 @@ class LLM(Model):
         if self.context_window > 0:
             return self.context_window
         return _model_context_window(self.provider, self.model) or _PROVIDER_CONTEXT_WINDOWS.get(self.provider, 128_000)
+
+    def get_compact_window(self) -> int:
+        """How full the chat may get before its history is compacted.
+
+        The model's context window, except for Anthropic models with a 1M
+        window, which compact at ANTHROPIC_1M_COMPACT_WINDOW (400k) as
+        Anthropic recommends. A smaller window set by hand still wins.
+        """
+        window = self.get_context_window()
+        if self.provider == 'anthropic' and _model_context_window(self.provider, self.model) >= 1_000_000:
+            return min(window, ANTHROPIC_1M_COMPACT_WINDOW)
+        return window
 
     def format_query(self, messages: list[dict[str, Any]]) -> list:
         return LLMManager.format_query(self, messages)

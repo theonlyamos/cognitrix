@@ -58,6 +58,24 @@ MAX_CUTOFF_CONTINUES = 3
 TURN_COMPACT_THRESHOLD = 0.6
 TURN_KEEP_ROUNDS = 4
 
+
+def _compact_trigger(llm: Any, fraction: float) -> float:
+    """Estimated tokens past which history (or the running turn) is compacted.
+
+    Normally ``fraction`` of the usable window (context window less the
+    output reserve). When the model has a smaller compaction window than its
+    context window (Anthropic's 1M models compact at 400k), the chat is
+    compacted once it fills that window, less the same output reserve, so
+    it never waits for the larger fraction of 1M.
+    """
+    reserve = llm.max_tokens + 2000
+    budget = max(2000, llm.get_context_window() - reserve)
+    trigger = budget * fraction
+    compact_window = llm.get_compact_window()
+    if compact_window < llm.get_context_window():
+        trigger = min(trigger, max(2000, compact_window - reserve))
+    return trigger
+
 _PROGRESS_SUMMARY_PROMPT = (
     'You compact the working memory of an AI agent that is in the middle of a '
     'long task. Write a progress summary the agent can continue from without '
@@ -497,8 +515,7 @@ class Session(Model):
         from cognitrix.utils.tokens import estimate_tokens
 
         llm = agent.llm
-        budget = max(2000, llm.get_context_window() - llm.max_tokens - 2000)
-        if estimate_tokens(self.chat) <= budget * COMPACT_THRESHOLD:
+        if estimate_tokens(self.chat) <= _compact_trigger(llm, COMPACT_THRESHOLD):
             return
 
         turns = partition_turns(self.chat)
@@ -560,7 +577,6 @@ class Session(Model):
         from cognitrix.utils.tokens import estimate_tokens
 
         llm = agent.llm
-        budget = max(2000, llm.get_context_window() - llm.max_tokens - 2000)
         live = [(i, m) for i, m in enumerate(self.chat) if not m.get('folded')]
         start = None
         for k in range(len(live) - 1, -1, -1):
@@ -571,7 +587,7 @@ class Session(Model):
         if start is None:
             return False
         turn = live[start:]
-        if estimate_tokens([m for _, m in turn]) <= budget * TURN_COMPACT_THRESHOLD:
+        if estimate_tokens([m for _, m in turn]) <= _compact_trigger(llm, TURN_COMPACT_THRESHOLD):
             return False
 
         earlier_summaries: list[tuple[int, dict[str, Any]]] = []
@@ -591,6 +607,7 @@ class Session(Model):
         # folded rounds are bigger than that, they are summarized in pieces,
         # each piece carrying the summary so far forward, so nothing in the
         # middle is skipped.
+        budget = max(2000, llm.get_context_window() - llm.max_tokens - 2000)
         cap = int(min(budget * 0.7, 120_000) * 4)
 
         def clip(text: str, limit: int) -> str:

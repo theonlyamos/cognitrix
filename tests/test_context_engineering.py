@@ -492,3 +492,47 @@ async def test_progress_summary_survives_into_the_next_turn(monkeypatch):
     assert any("value of file 3 is 42" in str(m.get("content")) for m in shaped)
     ids = [m["tool_call_id"] for m in shaped if m["role"] == "tool"]
     assert ids == [str(i) for i in range(14, 18)]
+
+
+def test_compact_trigger_400k_for_1m_claude():
+    from cognitrix.sessions.base import COMPACT_THRESHOLD, TURN_COMPACT_THRESHOLD, _compact_trigger
+
+    claude = LLM(provider="anthropic", base_url="https://api.anthropic.com/v1/", api_key="k",
+                 model="claude-opus-5-5", max_tokens=32_000)
+    # 400k less the output reserve, for both history and the running turn.
+    assert _compact_trigger(claude, COMPACT_THRESHOLD) == 400_000 - 34_000
+    assert _compact_trigger(claude, TURN_COMPACT_THRESHOLD) == 400_000 - 34_000
+    # Other models keep the fraction of their window.
+    gemini = LLM(provider="google", base_url="http://x", api_key="k", model="m", max_tokens=32_000)
+    assert _compact_trigger(gemini, COMPACT_THRESHOLD) == (1_000_000 - 34_000) * COMPACT_THRESHOLD
+    small = _llm(context_window=40_000, max_tokens=4000)
+    assert _compact_trigger(small, TURN_COMPACT_THRESHOLD) == (40_000 - 6000) * TURN_COMPACT_THRESHOLD
+
+
+@pytest.mark.asyncio
+async def test_1m_claude_history_compacts_past_400k(monkeypatch):
+    from cognitrix.sessions.base import Session
+
+    _patch_llm(monkeypatch)
+
+    async def fake_save(self):
+        return None
+
+    monkeypatch.setattr(Session, "save", fake_save)
+    llm = LLM(provider="anthropic", base_url="https://api.anthropic.com/v1/", api_key="k",
+              model="claude-sonnet-5-5", max_tokens=8000)
+    agent = Agent(name="A", llm=llm, system_prompt="sys")
+
+    # ~300k tokens: below 400k, no compaction (the old 70%-of-1M rule agreed).
+    under = Session(agent_id="u")
+    for i in range(10):
+        under.chat += [_user(f"q{i} " + "x" * 60_000), _assistant(f"a{i} " + "y" * 60_000)]
+    await under._maybe_compact(agent)
+    assert under.chat[0].get("type") != "summary"
+
+    # ~450k tokens: past 400k, compacted (the old rule waited until ~690k).
+    over = Session(agent_id="o")
+    for i in range(10):
+        over.chat += [_user(f"q{i} " + "x" * 90_000), _assistant(f"a{i} " + "y" * 90_000)]
+    await over._maybe_compact(agent)
+    assert over.chat[0]["type"] == "summary"
