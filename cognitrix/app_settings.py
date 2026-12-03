@@ -127,6 +127,12 @@ def _registry() -> list[Setting]:
                 placeholder='gpt-realtime-2.1-mini'))
     add(Setting('COGNITRIX_GEMINI_SPEECH_MODEL', 'models', g, 'Gemini voice model',
                 placeholder='gemini-3.8-flash-tts'))
+    add(Setting('COGNITRIX_GEMINI_LIVE_MODEL', 'models', g, 'Gemini Live model (talking live in calls)',
+                'Used when a meeting talks live through Gemini and its own settings name no model. '
+                'Gemini 4 Live answers about three times faster.',
+                kind='select', default='', options=(('', 'Automatic (Gemini 3.8 Live)'),
+                                                   ('gemini-4-live', 'Gemini 4 Live'),
+                                                   ('gemini-3.8-live', 'Gemini 3.8 Live'))))
     add(Setting('COGNITRIX_FISH_SPEECH_MODEL', 'models', g, 'Fish Audio voice model',
                 'S3 Pro for everyday speech; Drama 3 is more expressive and costs more.',
                 kind='select', default='', options=(('', 'Automatic (S3 Pro)'), ('s3-pro', 'S3 Pro'),

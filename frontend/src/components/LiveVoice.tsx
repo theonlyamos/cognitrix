@@ -2,7 +2,9 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Waveform } from '@/components/VoiceInput';
 import type { LivePhase, LiveVoice, LiveVoiceOptions } from '@/hooks/useLiveVoice';
-import { getLiveVoicePrefs, setLiveVoicePrefs } from '@/lib/liveVoice';
+import { getLiveVoicePrefs, setLiveVoicePrefs, type LiveVoiceEngine } from '@/lib/liveVoice';
+import { LIVE_VOICE_MODELS } from '@/lib/speech';
+import { Select } from '@/lib/components/ui/select';
 import { useSpeechState } from '@/lib/speech';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
@@ -50,7 +52,16 @@ export function LiveVoiceButton({ onClick, disabled, className }: { onClick: () 
  * conversation itself runs in useLiveVoice, held by the page, so moving the
  * chat box (a new chat's first message) doesn't restart the microphone.
  */
-export function LiveVoicePanel({ live, ...props }: Pick<LiveVoiceOptions, 'approvals' | 'question' | 'onExit'> & { live: LiveVoice }) {
+const LIVE_LABELS: Record<string, string> = { openai: 'OpenAI Realtime', google: 'Gemini Live' };
+
+/** Either engine: the live model (with which one it is) or transcribe and read aloud. */
+export type AnyLiveVoice = LiveVoice & {
+  engine?: { provider: string; model: string } | null;
+  /** Why the live model wasn't used this time. */
+  fallback?: string | null;
+};
+
+export function LiveVoicePanel({ live, ...props }: Pick<LiveVoiceOptions, 'approvals' | 'question' | 'onExit'> & { live: AnyLiveVoice }) {
   const speech = useSpeechState();
   const [showOptions, setShowOptions] = useState(false);
   const [prefs, setPrefs] = useState(getLiveVoicePrefs);
@@ -97,6 +108,11 @@ export function LiveVoicePanel({ live, ...props }: Pick<LiveVoiceOptions, 'appro
             </div>
           ) : live.heard ? (
             <div className="truncate text-[11.5px] text-fg-dim" title={live.heard}>{tr('ui.liveVoice.youSaidHeard', { heard: live.heard })}</div>
+          ) : live.engine ? (
+            <div className="truncate text-[11.5px] text-fg-dim">
+              {tr('ui.liveVoice.talkingLiveWith', { service: LIVE_LABELS[live.engine.provider] ?? live.engine.provider })}
+              {live.engine.model ? ` · ${live.engine.model}` : ''}
+            </div>
           ) : (
             <div className="truncate text-[11.5px] text-fg-dim">{tr('ui.liveVoice.speakNaturallyAShortPause')}</div>
           )}
@@ -152,6 +168,49 @@ export function LiveVoicePanel({ live, ...props }: Pick<LiveVoiceOptions, 'appro
       </div>
       {showOptions && (
         <div className="mt-2 flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-line pt-2 text-[12px] text-fg-dim">
+          <span className="flex items-center gap-2">
+            {tr('ui.liveVoice.howItTalks')}
+            {([['realtime', tr('ui.liveVoice.engineRealtime')], ['classic', tr('ui.liveVoice.engineClassic')]] as [LiveVoiceEngine, string][]).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                aria-pressed={prefs.engine === id}
+                onClick={() => setPrefs(setLiveVoicePrefs({ engine: id }))}
+                className={cn('rounded border px-2 py-0.5', prefs.engine === id ? 'border-accent text-fg' : 'border-line hover:text-fg')}
+              >
+                {label}
+              </button>
+            ))}
+          </span>
+          {prefs.engine === 'realtime' && (
+            <>
+              <label className="flex items-center gap-2">
+                {tr('ui.liveVoice.liveService')}
+                <Select
+                  value={prefs.liveProvider}
+                  onChange={(e) => setPrefs(setLiveVoicePrefs({ liveProvider: e.target.value, liveModel: '' }))}
+                  className="h-8 w-auto py-0 text-[12px] md:h-8"
+                >
+                  <option value="">{tr('ui.liveVoice.automatic')}</option>
+                  <option value="openai">{LIVE_LABELS.openai}</option>
+                  <option value="google">{LIVE_LABELS.google}</option>
+                </Select>
+              </label>
+              {prefs.liveProvider === 'google' && (
+                <label className="flex items-center gap-2">
+                  {tr('ui.meetings.speaking.liveVoiceModel')}
+                  <Select
+                    value={prefs.liveModel}
+                    onChange={(e) => setPrefs(setLiveVoicePrefs({ liveModel: e.target.value }))}
+                    className="h-8 w-auto py-0 text-[12px] md:h-8"
+                  >
+                    <option value="">{tr('ui.liveVoice.defaultModel')}</option>
+                    {(LIVE_VOICE_MODELS.google ?? []).map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+                  </Select>
+                </label>
+              )}
+            </>
+          )}
           <label className="flex items-center gap-2">
             <input
               type="checkbox"
@@ -160,21 +219,28 @@ export function LiveVoicePanel({ live, ...props }: Pick<LiveVoiceOptions, 'appro
             />
             {tr('ui.liveVoice.talkingCutsInWhileIt')}
           </label>
-          <span className="flex items-center gap-2">
-            {tr('ui.liveVoice.pauseBeforeSending')}
-            {PAUSES.map((p) => (
-              <button
-                key={p.ms}
-                type="button"
-                aria-pressed={prefs.pauseMs === p.ms}
-                onClick={() => setPrefs(setLiveVoicePrefs({ pauseMs: p.ms }))}
-                className={cn('rounded border px-2 py-0.5', prefs.pauseMs === p.ms ? 'border-accent text-fg' : 'border-line hover:text-fg')}
-              >
-                {p.label}
-              </button>
-            ))}
-          </span>
-          <span className="text-[11px]">{tr('ui.liveVoice.pauseChangesApplyNextTime')}{' '}<Link to="/settings/voice" className="text-accent-ink hover:underline">{tr('ui.liveVoice.settingsVoice')}</Link>.</span>
+          {prefs.engine === 'classic' && (
+            <span className="flex items-center gap-2">
+              {tr('ui.liveVoice.pauseBeforeSending')}
+              {PAUSES.map((p) => (
+                <button
+                  key={p.ms}
+                  type="button"
+                  aria-pressed={prefs.pauseMs === p.ms}
+                  onClick={() => setPrefs(setLiveVoicePrefs({ pauseMs: p.ms }))}
+                  className={cn('rounded border px-2 py-0.5', prefs.pauseMs === p.ms ? 'border-accent text-fg' : 'border-line hover:text-fg')}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </span>
+          )}
+          <span className="text-[11px]">{tr('ui.liveVoice.changesApplyNextTime')}{' '}<Link to="/settings/voice" className="text-accent-ink hover:underline">{tr('ui.liveVoice.settingsVoice')}</Link>.</span>
+        </div>
+      )}
+      {live.fallback && (
+        <div role="status" className="mt-1.5 font-mono text-[10.5px] text-fg-dim">
+          {tr('ui.liveVoice.liveModelFellBack', { reason: live.fallback })}
         </div>
       )}
       {live.needsSetup && (

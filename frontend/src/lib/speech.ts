@@ -37,6 +37,15 @@ export function onSpeechOptionsChanged(listener: () => void) {
 /** Services with a live speech-to-speech model ("Talk live"). */
 export const LIVE_VOICE_SERVICES = ['openai', 'google'];
 
+/** Live models offered by name for each live service; any other model id can
+ *  still be typed in. The first is not the default: an empty choice is. */
+export const LIVE_VOICE_MODELS: Record<string, { id: string; label: string }[]> = {
+  google: [
+    { id: 'gemini-4-live', label: 'Gemini 4 Live' },
+    { id: 'gemini-3.8-live', label: 'Gemini 3.8 Live' },
+  ],
+};
+
 export const liveServices = (providers: SpeechProviderOption[] | null) =>
   providers && providers.filter((p) => LIVE_VOICE_SERVICES.includes(p.id));
 

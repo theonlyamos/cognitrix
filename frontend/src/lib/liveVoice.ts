@@ -29,9 +29,23 @@ export interface LiveVoicePrefs {
   interrupt: boolean;
   /** How long a pause ends what you are saying, in milliseconds. */
   pauseMs: number;
+  /** 'realtime': a live speech-to-speech model (OpenAI Realtime, Gemini Live)
+   *  talks and hands work to the agent. 'classic': what you say is
+   *  transcribed and sent, and the reply is read aloud. */
+  engine: LiveVoiceEngine;
+  /** Live service: '' picks one with a key. */
+  liveProvider: string;
+  /** Live model: '' is the service's default. */
+  liveModel: string;
 }
 
-export const LIVE_VOICE_DEFAULTS: LiveVoicePrefs = { interrupt: true, pauseMs: 1100 };
+export type LiveVoiceEngine = 'realtime' | 'classic';
+
+export const LIVE_VOICE_DEFAULTS: LiveVoicePrefs = {
+  interrupt: true, pauseMs: 1100, engine: 'realtime', liveProvider: '', liveModel: '',
+};
+
+const text = (value: unknown, max = 80) => (typeof value === 'string' && value.length <= max ? value : '');
 const PREFS_KEY = 'liveVoicePrefs';
 
 export function getLiveVoicePrefs(): LiveVoicePrefs {
@@ -42,6 +56,9 @@ export function getLiveVoicePrefs(): LiveVoicePrefs {
       pauseMs: typeof data.pauseMs === 'number' && data.pauseMs >= 500 && data.pauseMs <= 4000
         ? data.pauseMs
         : LIVE_VOICE_DEFAULTS.pauseMs,
+      engine: data.engine === 'classic' ? 'classic' : 'realtime',
+      liveProvider: ['openai', 'google'].includes(data.liveProvider) ? data.liveProvider : '',
+      liveModel: text(data.liveModel),
     };
   } catch {
     return LIVE_VOICE_DEFAULTS;

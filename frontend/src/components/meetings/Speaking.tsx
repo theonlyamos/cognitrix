@@ -129,11 +129,42 @@ export function NoVoiceKey({ providers }: { providers: SpeechProviderOption[] | 
   );
 }
 
-export function ModelInput({ value, onChange, placeholder }: { value: string; onChange: (v: string) => void; placeholder: string }) {
+const OTHER_MODEL = '__other';
+
+export function ModelInput({ value, onChange, placeholder, models }: {
+  value: string; onChange: (v: string) => void; placeholder: string; models?: { id: string; label: string }[];
+}) {
+  const known = !value || !!models?.some((m) => m.id === value);
+  const [typing, setTyping] = useState(!known);
+  useEffect(() => { if (!known) setTyping(true); }, [known]);
+  if (!models?.length) {
+    return (
+      <label className="flex flex-col gap-1 text-[12px] text-fg-dim">
+        {tr('ui.meetings.speaking.liveVoiceModel')}
+        <Input value={value} onChange={(e) => onChange(e.target.value)} maxLength={80} placeholder={placeholder} className="h-9" />
+      </label>
+    );
+  }
   return (
-    <label className="flex flex-col gap-1 text-[12px] text-fg-dim">
-      {tr('ui.meetings.speaking.liveVoiceModel')}
-      <Input value={value} onChange={(e) => onChange(e.target.value)} maxLength={80} placeholder={placeholder} className="h-9" />
-    </label>
+    <div className="flex flex-col gap-1.5">
+      <label className="flex flex-col gap-1 text-[12px] text-fg-dim">
+        {tr('ui.meetings.speaking.liveVoiceModel')}
+        <Select value={typing ? OTHER_MODEL : value} className="h-9"
+          onChange={(e) => {
+            const v = e.target.value;
+            if (v === OTHER_MODEL) { setTyping(true); return; }
+            setTyping(false);
+            onChange(v);
+          }}>
+          <option value="">{placeholder}</option>
+          {models.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+          <option value={OTHER_MODEL}>{tr('ui.meetings.speaking.anotherModel')}</option>
+        </Select>
+      </label>
+      {typing && (
+        <Input value={value} onChange={(e) => onChange(e.target.value)} maxLength={80} autoFocus
+          aria-label={tr('ui.meetings.speaking.liveVoiceModel')} placeholder={placeholder} className="h-9" />
+      )}
+    </div>
   );
 }

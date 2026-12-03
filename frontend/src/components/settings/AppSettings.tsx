@@ -38,6 +38,8 @@ function Control({ s, draft, setDraft, disabled }: {
       return (
         <select aria-label={s.label} value={shown} disabled={disabled} onChange={(e) => setDraft(e.target.value)} className={cn(fieldClass, 'w-auto max-w-full')}>
           {s.options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+          {/* A value set outside this menu (a restored or hand-edited settings file) is shown as it is. */}
+          {shown && !s.options.some((o) => o.value === shown) && <option value={shown}>{shown}</option>}
         </select>
       );
     }
