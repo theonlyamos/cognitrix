@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -154,3 +155,55 @@ def remove(tree: dict[str, Any], *, delete_branch: bool = True) -> None:
             parent.rmdir()
     except (WorktreeError, OSError):
         pass
+
+
+def tidy(tree: dict[str, Any]) -> dict[str, Any]:
+    """Free what a finished worker's copy takes once its swarm is over.
+
+    Whatever it left is committed first. The folder always goes; the branch
+    stays only while it holds changes nobody merged yet (merging works from
+    the branch alone), and goes when there is nothing on it."""
+    if not tree or tree.get('removed') or not tree.get('repo'):
+        return tree
+    if tree.get('merged'):
+        remove(tree)
+        return {**tree, 'removed': True, 'kept_branch': False}
+    try:
+        if Path(tree.get('path') or '').is_dir():
+            tree = commit(tree, 'Swarm worker changes')
+    except (WorktreeError, OSError):
+        pass
+    keep = bool(tree.get('changed'))
+    remove(tree, delete_branch=not keep)
+    return {**tree, 'removed': True, 'kept_branch': keep, 'removed_at': time.time()}
+
+
+def drop_branch(tree: dict[str, Any]) -> dict[str, Any]:
+    """Delete the branch a tidied copy kept (it was never merged)."""
+    repo, branch = tree.get('repo') or '', tree.get('branch') or ''
+    if repo and branch and Path(repo).is_dir():
+        try:
+            _git(repo, 'branch', '-D', branch, check=False)
+        except WorktreeError:
+            pass
+    return {**tree, 'kept_branch': False, 'changed': [], 'dropped': True}
+
+
+def reopen(tree: dict[str, Any]) -> dict[str, Any]:
+    """Bring back the folder of a tidied copy when its worker is asked for
+    more: from its kept branch, or afresh from the project's last commit."""
+    if not tree or not tree.get('removed'):
+        return tree
+    repo, path, branch = tree.get('repo') or '', tree.get('path') or '', tree.get('branch') or ''
+    if not repo or not path or not branch:
+        return tree
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    _git(repo, 'worktree', 'prune', check=False)
+    fresh = {k: v for k, v in tree.items() if k not in ('removed', 'removed_at', 'kept_branch', 'dropped')}
+    if tree.get('kept_branch'):
+        _git(repo, 'worktree', 'add', path, branch)
+        return fresh
+    base = _git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    _git(repo, 'branch', '-D', branch, check=False)
+    _git(repo, 'worktree', 'add', '-b', branch, path, 'HEAD')
+    return {**fresh, 'base': base, 'changed': [], 'merged': False}

@@ -74,9 +74,26 @@ the folder has uncommitted changes and backs out on a conflict. Without a
 separate copy (no git, the sandbox, a paired PC), editors work in the same
 folders at the same time and only a file is taken in turns: a Write or Edit by
 one waits while another working editor is changing that file
-(`cognitrix/common/file_turns.py`, up to `COGNITRIX_SWARM_FILE_WAIT_SECONDS`,
-300), then the worker is told who has it. Team members answering an @all
-message together share the chat's folders the same way.
+(`cognitrix/common/file_turns.py`). The holder is told at once (steered into
+a swarm worker's running turn, otherwise a note on its next tool result) and
+hands the file over with Done With Files as soon as it is finished with it;
+the waiter goes on that moment. A holder's files are also free when its turn
+ends. Two agents that would wait for each other are told straight away.
+`COGNITRIX_SWARM_FILE_WAIT_SECONDS` (900) is only a guard against a holder
+that never lets go. Team members answering an @all message together share
+the chat's folders the same way.
+
+### Cleaning up
+When a swarm is over (`_retire` -> `tidy_swarm`) its workers' copies go:
+whatever a worker left is committed, the folder is removed, and the branch is
+deleted unless it holds changes nobody merged yet (Merge still works from the
+branch; Discard deletes it). A worker that changed nothing loses its copy as
+soon as it finishes. A worker asked for more after that gets its copy back
+(`worktrees.reopen`). At start-up `sweep` tidies swarms that ended while the
+app was down and deletes kept branches older than
+`COGNITRIX_SWARM_KEEP_UNMERGED_DAYS` (30; 0 keeps them). File holds of a
+swarm are forgotten when it ends, and those of a team chat when its last
+member's turn ends. A dropped plan leaves no folder.
 
 ## Limits
 Per person, in Settings > Swarms (`SwarmSettings`): on/off, workers at once

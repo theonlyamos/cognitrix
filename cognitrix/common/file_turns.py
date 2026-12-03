@@ -125,8 +125,9 @@ async def editing(group: str, name: str):
                 _ACTIVE.pop(group, None)
         _NOTES.pop((group, name), None)
         released = _release(group, name, None)
-        if group not in _ACTIVE and not _CLAIMS.get(group):
-            _CLAIMS.pop(group, None)
+        if group not in _ACTIVE and group.partition(':')[0] not in _KINDS:
+            # The last of the group is done: nothing of it is kept.
+            forget(group)
         if released:
             await _wake()
 

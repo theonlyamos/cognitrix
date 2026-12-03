@@ -588,6 +588,8 @@ async def drop_plan(user_key: str, swarm_id: str) -> SwarmRun:
         await SwarmRun.update_one({'id': swarm.id}, {
             'status': 'stopped', 'stop_reason': 'You dropped this plan.', 'finished_at': now_iso(),
             'reported': [w.name for w in workers]})
+        if swarm.folder:
+            shutil.rmtree(swarm.folder, ignore_errors=True)
     return await SwarmRun.get(str(swarm_id)) or swarm
 
 
@@ -798,6 +800,62 @@ def _retire(swarm_id: str) -> None:
     live = _LIVE.pop(swarm_id, None)
     if live is not None and live.watchdog is not None:
         live.watchdog.cancel()
+    _spawn(tidy_swarm(swarm_id))
+
+
+def keep_unmerged_days() -> float:
+    """How long a branch with changes nobody merged is kept after its swarm
+    ended (0 keeps it until it is merged or discarded)."""
+    try:
+        return max(0.0, float(app_setting('COGNITRIX_SWARM_KEEP_UNMERGED_DAYS', '') or 30))
+    except ValueError:
+        return 30.0
+
+
+async def tidy_swarm(swarm_id: str) -> int:
+    """A swarm is over: take away its workers' copies. Branches with changes
+    nobody merged stay (Merge still works) until they are merged, discarded
+    or older than :func:`keep_unmerged_days`. Returns copies tidied."""
+    if str(swarm_id) in _LIVE:
+        return 0
+    count = 0
+    for worker in await workers_of(str(swarm_id)):
+        tree = dict(worker.worktree or {})
+        if not tree or tree.get('removed') or worker.status not in ENDED:
+            continue
+        try:
+            tidied = await asyncio.to_thread(worktrees.tidy, tree)
+        except Exception as exc:
+            logger.info('Could not tidy the copy of worker %s: %s', worker.name, exc)
+            continue
+        await SwarmWorker.update_one({'id': worker.id}, {'worktree': tidied})
+        worker.worktree = tidied
+        count += 1
+    return count
+
+
+async def sweep() -> dict[str, int]:
+    """At start: tidy copies of swarms that ended while the app was down, and
+    delete unmerged branches kept longer than :func:`keep_unmerged_days`."""
+    out = {'tidied': 0, 'branches': 0}
+    days = keep_unmerged_days()
+    for swarm in await SwarmRun.find({}) or []:
+        if swarm.status in ('running', 'planned') or str(swarm.id) in _LIVE:
+            continue
+        try:
+            out['tidied'] += await tidy_swarm(str(swarm.id))
+            if not days:
+                continue
+            for worker in await workers_of(str(swarm.id)):
+                tree = dict(worker.worktree or {})
+                kept_since = float(tree.get('removed_at') or 0)
+                if tree.get('kept_branch') and kept_since and time.time() - kept_since > days * 86400:
+                    dropped = await asyncio.to_thread(worktrees.drop_branch, tree)
+                    await SwarmWorker.update_one({'id': worker.id}, {'worktree': dropped})
+                    out['branches'] += 1
+        except Exception:
+            logger.exception('Could not tidy swarm %s', swarm.id)
+    return out
 
 
 def _blocked_by(worker: SwarmWorker, by_name: dict[str, SwarmWorker]) -> tuple[bool, str]:
@@ -1154,6 +1212,9 @@ async def _worker_turn_ended(swarm_id: str, name: str, status: str, reply: str) 
             try:
                 changes['worktree'] = await asyncio.to_thread(
                     worktrees.commit, worker.worktree, f'Swarm worker {worker.name}: {swarm.title}')
+                if not changes['worktree'].get('changed'):
+                    # It changed nothing: its copy and branch go now.
+                    changes['worktree'] = await asyncio.to_thread(worktrees.tidy, changes['worktree'])
             except Exception as exc:
                 logger.info('Could not commit worker %s changes: %s', worker.name, exc)
         await SwarmWorker.update_one({'id': worker.id}, changes)
@@ -1210,6 +1271,16 @@ async def _continue_chat(live: _Live, swarm: SwarmRun, worker: SwarmWorker, text
     session = await Session.get(worker.chat_id) if worker.chat_id else None
     if agent is None or session is None:
         return False
+    tree = dict(worker.worktree or {})
+    if tree.get('removed') and not tree.get('dropped'):
+        # Its copy was tidied away when the swarm ended: bring it back.
+        try:
+            tree = await asyncio.to_thread(worktrees.reopen, tree)
+        except Exception as exc:
+            logger.info('Could not reopen the copy of worker %s: %s', worker.name, exc)
+            return False
+        await SwarmWorker.update_one({'id': worker.id}, {'worktree': tree})
+        worker.worktree = tree
     pc = ''
     if not worker.may_edit and swarm.session_id:
         lead_session = await Session.get(swarm.session_id)
@@ -1955,7 +2026,7 @@ async def discard_copies(user_key: str, swarm_id: str) -> int:
     count = 0
     for worker in await workers_of(str(swarm_id)):
         tree = dict(worker.worktree or {})
-        if tree and not tree.get('merged') and worker.status in ENDED:
+        if tree and not tree.get('merged') and not tree.get('dropped') and worker.status in ENDED:
             await asyncio.to_thread(worktrees.remove, tree)
             await SwarmWorker.update_one({'id': worker.id}, {'worktree': {}})
             count += 1
@@ -2087,4 +2158,6 @@ async def recover() -> int:
         live.watchdog._swarm_watchdog = True  # type: ignore[attr-defined]
         await _advance(swarm_id)
         count += 1
+    # Copies left by swarms that ended while the app was down go too.
+    _spawn(sweep())
     return count

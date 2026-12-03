@@ -580,6 +580,58 @@ async def test_editing_workers_get_their_own_copy_and_the_lead_merges(db, world,
     assert (repo / 'b.txt').exists()
 
 
+async def test_an_ended_swarm_cleans_up_its_copies(db, world, monkeypatch):
+    import re
+    import subprocess
+    import time
+    from pathlib import Path
+
+    from cognitrix.swarms import service
+    from cognitrix.tools.swarm import spawn_workers
+
+    repo = db / 'proj'
+    repo.mkdir()
+    _git(repo, 'init', '-q')
+    (repo / 'README.md').write_text('hello\n')
+    _git(repo, 'add', '-A')
+    _git(repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'first')
+    monkeypatch.setenv('COGNITRIX_ALLOWED_FOLDERS', str(repo))
+    await _lead(folders=[{'path': str(repo), 'access': 'write', 'primary': True}])
+
+    def write(session, text):
+        match = re.search(r'your own copy of the project at (\S+) \(git branch', text)
+        if match and 'part a' in text:
+            open(f'{match.group(1)}/a.txt', 'w').write('made by a worker\n')
+
+    world.on_turn = write
+    sid = _swarm_id(await _call(spawn_workers, workers=[
+        {'name': 'a', 'brief': 'part a', 'edit': True}, {'name': 'idle', 'brief': 'part idle', 'edit': True}]))
+    await _settle()
+    await _settle()
+
+    def branches():
+        out = subprocess.run(['git', '-C', str(repo), 'branch', '--list'], capture_output=True, text=True).stdout
+        return [b.strip(' *') for b in out.splitlines()]
+
+    a, idle = await service.find_worker(sid, 'a'), await service.find_worker(sid, 'idle')
+    # No folders are left behind; only the branch with unmerged changes stays.
+    assert a.worktree['removed'] and a.worktree['kept_branch'] and not Path(a.worktree['path']).exists()
+    assert idle.worktree['removed'] and not idle.worktree['kept_branch'] and not Path(idle.worktree['path']).exists()
+    assert a.worktree['branch'] in branches() and idle.worktree['branch'] not in branches()
+    assert not (repo / '.cognitrix-swarm').exists()
+
+    # Asked for more, a worker gets its copy back from the kept branch.
+    await service.send_message('u1', sid, 'a', 'one more thing')
+    await _settle()
+    a = await service.find_worker(sid, 'a')
+    assert a.worktree['changed'] == ['a.txt'] and a.worktree['removed']
+
+    # Old unmerged branches are dropped at start-up.
+    await service.SwarmWorker.update_one({'id': a.id}, {'worktree': {**a.worktree, 'removed_at': time.time() - 40 * 86400}})
+    assert (await service.sweep())['branches'] == 1
+    assert a.worktree['branch'] not in branches()
+
+
 async def test_one_editor_works_in_place_and_readers_cannot_write(db, world):
     from cognitrix.sessions.base import Session
     from cognitrix.swarms import service
