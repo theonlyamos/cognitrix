@@ -25,6 +25,10 @@ export interface SwarmWorker {
   merged: boolean;
   added_by: string;
   last_step: string;
+  /** Its agent's coding CLI could not run here: why, and it used `model` instead. */
+  instead_of?: string;
+  /** A planned part: what will happen because its agent's coding CLI can't run here. */
+  cli_note?: string;
 }
 
 export interface Swarm {
@@ -37,7 +41,8 @@ export interface Swarm {
   status: 'planned' | 'running' | 'done' | 'stopped';
   stop_reason: string;
   /** Who a planned part can be given to (the project's agents; the lead first). */
-  team?: { id: string; name: string; lead: boolean }[];
+  /** cli_note / cli_note_look: what a part given to this agent will run on when its coding CLI can't run here. */
+  team?: { id: string; name: string; lead: boolean; cli_note?: string; cli_note_look?: string }[];
   project_id?: string;
   judge: { winner?: string; verdict?: string };
   ledger: { total: number; done: number; failed: number; stopped: number; running: number; queued: number; tokens: number; token_budget: number };

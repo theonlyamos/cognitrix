@@ -23,8 +23,8 @@ def _no_gateway(monkeypatch):
     """No Helicone key unless a test turns it on (the machine running tests may have one)."""
     from cognitrix.config import settings
 
-    # On the class: patching the instance leaves the real method stuck on it
-    # afterwards, hiding later tests' class-level patches (test_health).
+    # Patched on the class: undoing a patch on the instance would leave the
+    # real method on the instance, hiding later class patches (test_health).
     real = type(settings).has_api_key
     monkeypatch.setattr(type(settings), 'has_api_key',
                         lambda self, name: False if name == 'helicone' else real(self, name))

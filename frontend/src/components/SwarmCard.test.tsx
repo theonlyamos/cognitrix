@@ -145,4 +145,29 @@ describe('SwarmCard', () => {
     expect(onDropPlan).toHaveBeenCalledWith('s9');
     expect(onStop).not.toHaveBeenCalled();
   });
+
+  it('says when a coding CLI cannot run here, for whoever is picked, and on the finished part', async () => {
+    const user = userEvent.setup();
+    const note = 'Claude Code runs only in the desktop app, not on this server, so this part will use claude-sonnet-5-5 instead.';
+    const plan = swarm({
+      id: 's10', status: 'planned', title: 'Audit', project_id: 'p1',
+      team: [{ id: 'a1', name: 'Lead', lead: true }, { id: 'a2', name: 'Coder', lead: false, cli_note: note, cli_note_look: note }],
+      workers: [
+        worker('cli', { status: 'queued', agent_id: 'a2', chat_id: '', cli_note: note }),
+        worker('docs', { status: 'queued', agent_id: 'a1', chat_id: '' }),
+      ],
+    });
+    const { unmount } = render(<SwarmCard swarm={plan} onStop={vi.fn()} onStopWorker={vi.fn()} onStartPlan={vi.fn()} />);
+    expect(screen.getAllByText(note)).toHaveLength(1);
+    // The second part given to the same agent warns too.
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Who does docs' }), 'a2');
+    expect(screen.getAllByText(note)).toHaveLength(2);
+    unmount();
+    const ran = swarm({ workers: [worker('cli', { status: 'done', model: 'claude-sonnet-5-5',
+      instead_of: 'Claude Code runs only in the desktop app, not on this server' })] });
+    render(<SwarmCard swarm={{ ...ran, workers: [...ran.workers, worker('raw', { status: 'done', review: 'failed' })] }}
+      onStop={vi.fn()} onStopWorker={vi.fn()} />);
+    expect(screen.getByText('Worked on claude-sonnet-5-5: Claude Code runs only in the desktop app, not on this server.')).toBeInTheDocument();
+    expect(screen.getByText('Not checked: the review could not run.')).toBeInTheDocument();
+  });
 });

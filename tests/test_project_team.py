@@ -76,8 +76,8 @@ async def test_only_project_agents_can_be_workers(db, team):  # noqa: F811
     outcome = await _call(spawn_workers, plan=True, workers=[{'brief': 'x', 'role': 'Outsider'}])
     assert outcome.status != 'success'
     assert 'not an agent of this project' in outcome.text and 'Coder' in outcome.text
-    # Outside a team chat any agent or made-up role still works.
-    await _lead(project_id=str(project.id))
+    # With Team turned off (it is on by default) any agent or made-up role still works.
+    await _lead(project_id=str(project.id), project_team=False)
     outcome = await _call(spawn_workers, plan=True, workers=[{'brief': 'x', 'role': 'Outsider'}])
     assert outcome.status == 'success'
 
@@ -217,8 +217,13 @@ async def test_team_switch_route(db, team):  # noqa: F811
     original_owner = routes._owner
     routes._owner = lambda _ctx: 'u1'
     try:
+        # On by default in a project chat with a team; turning it off sticks.
         view = await routes.chat_team(str(lead.id), ctx)
-        assert view['available'] and not view['on'] and len(view['team']) == 3
+        assert view['available'] and view['on'] and len(view['team']) == 3
+        view = await routes.set_chat_team(str(lead.id), routes.TeamBody(on=False), ctx)
+        assert not view['on'] and (await Session.get(str(lead.id))).project_team is False
+        view = await routes.chat_team(str(lead.id), ctx)
+        assert not view['on']
         view = await routes.set_chat_team(str(lead.id), routes.TeamBody(on=True), ctx)
         assert view['on'] and (await Session.get(str(lead.id))).project_team
         with pytest.raises(HTTPException):
@@ -832,3 +837,91 @@ async def test_a_plan_card_gets_the_whole_brief_and_a_roster_only_for_a_team(db,
     await SwarmRun.update_one({'id': swarm.id}, {'project_id': ''})
     public = await service.public_swarm(await service.get_swarm('u1', sid))
     assert public['team'] == []
+
+
+def test_project_team_is_on_by_default_only_in_a_persons_project_chat():
+    from types import SimpleNamespace as S
+
+    from cognitrix.projects.team import team_on
+
+    assert team_on(S(project_id='p1', project_team=None))
+    assert not team_on(S(project_id='p1', project_team=False))
+    assert not team_on(S(project_id=None, project_team=None))
+    for field in ('started_by', 'task_id', 'run_id', 'team_id', 'group_chat', 'incognito'):
+        assert not team_on(S(project_id='p1', project_team=None, **{field: {'swarm_id': 's'} if field == 'started_by' else 'x'}))
+    assert team_on(S(project_id='p1', project_team=True, started_by={'agent_id': 'a'}))
+
+
+async def test_a_project_without_a_team_still_gets_ordinary_swarms(db, team):  # noqa: F811
+    from cognitrix.tools.swarm import spawn_workers
+
+    project = await _project(agents=(BOSS,))
+    await _lead(project_id=str(project.id))  # Team left at its default
+    outcome = await _call(spawn_workers, workers=[{'brief': 'x', 'role': 'Outsider'}])
+    assert outcome.status == 'success', outcome.text
+    await _settle()
+
+
+def test_team_off_on_a_new_chat_is_kept():
+    """Review: a new project chat's explicit "off" was compared as bool(None)."""
+    from types import SimpleNamespace as S
+
+    from cognitrix.projects.team import team_on
+    from cognitrix.utils.sse import apply_team_choice
+
+    fresh = S(project_id='p1', project_team=None)
+    assert apply_team_choice(fresh, False) and fresh.project_team is False and not team_on(fresh)
+    assert not apply_team_choice(fresh, False)
+    assert apply_team_choice(fresh, True) and fresh.project_team is True
+    # Not a choice, or not a project chat: nothing changes.
+    untouched = S(project_id='p1', project_team=None)
+    assert not apply_team_choice(untouched, None) and untouched.project_team is None
+    assert not apply_team_choice(S(project_id=None, project_team=None), False)
+
+
+async def test_an_explicit_team_that_lost_its_agents_says_so(db, team):  # noqa: F811
+    from cognitrix.projects.models import Project
+    from cognitrix.tools.swarm import spawn_workers
+
+    project = await _project()
+    await _lead(project_id=str(project.id), project_team=True)
+    await Project.update_one({'id': project.id}, {'agents': [BOSS.id]})
+    out = await _call(spawn_workers, workers=[{'brief': 'x'}])
+    assert out.status != 'success' and 'fewer than two agents' in out.text
+    # The same project chat that never chose gets an ordinary swarm.
+    await _lead(project_id=str(project.id))
+    assert (await _call(spawn_workers, workers=[{'brief': 'x'}])).status == 'success'
+    await _settle()
+
+
+async def test_a_project_default_swarm_still_asks_above_the_limit(db, team):  # noqa: F811
+    from cognitrix.tools.swarm import spawn_workers, swarm_requested
+
+    await _lead()
+    token = swarm_requested.set('default')
+    try:
+        out = await _call(spawn_workers, items=[str(i) for i in range(6)], brief='do {item}')
+    finally:
+        swarm_requested.reset(token)
+    assert out.status == 'error' and out.error.code == 'needs_confirmation'
+
+
+def test_the_plan_roster_warns_for_each_agent(monkeypatch):
+    from cognitrix.providers import harness, side
+    from cognitrix.providers.base import LLM
+    from cognitrix.swarms import service
+
+    monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
+    api = LLM(provider='anthropic', model='claude-sonnet-5-5', api_key='k-1234567890')
+    monkeypatch.setattr(side, 'background_llm', lambda llm: (api, ''))
+    agent = _agent('a-cx', 'Cx')
+    agent.llm = LLM(provider='codex', model='gpt-6.2-sol')
+    assert 'so this part will use claude-sonnet-5-5 instead' in service._stand_in_note(agent)
+    # On the person's own computer Codex runs for an editor, but not for a part
+    # that may only look (its read-only sandbox still runs commands).
+    monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
+    monkeypatch.setattr(harness, 'find_program', lambda key: '/bin/true')
+    assert service._stand_in_note(agent) == ''
+    assert 'can still run commands' in service._stand_in_note(agent, look_only=True)
+    agent.llm = LLM(provider='claude-code', model='claude-sonnet-5-5')
+    assert service._stand_in_note(agent, look_only=True) == ''

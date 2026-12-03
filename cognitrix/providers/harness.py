@@ -118,6 +118,9 @@ class TurnInfo:
     show_tool: Any = None
     """async (card update) -> None: shows a call the CLI made itself as a tool card
     (harness_tools.call's shape, with a chat-wide id). None: no cards here."""
+    read_only: bool = False
+    """The turn may only look (a swarm worker that may not edit): the CLI runs
+    read only and without commands, or not at all (``NO_COMMAND_HARNESSES``)."""
     works_elsewhere: str = ''
     """Where this chat's files and commands run when it isn't this computer
     ("the agent's sandbox computer", a paired PC's name). The CLI runs here, so
@@ -176,6 +179,32 @@ HARNESSES: dict[str, Harness] = {
 
 def is_harness(provider: str | None) -> bool:
     return (provider or '').strip().lower() in HARNESSES
+
+
+NO_COMMAND_HARNESSES = frozenset({'claude-code', 'copilot-cli', 'opencode'})
+"""CLIs whose read-only run also runs no commands (Claude Code with Bash
+disallowed, Copilot without shell permission, OpenCode with bash denied).
+Codex's read-only sandbox still runs commands, and Gemini's and Antigravity's
+plan modes aren't known to stop them: a look-only turn gets an API model."""
+
+
+def cannot_run_here(provider: str | None, *, look_only: bool = False) -> str:
+    """Why a chat turn of an agent on this CLI can't run on this engine for
+    work nobody started from a chat here (a swarm or team worker): '' when it
+    can. CLIs only run on the person's own computer (the desktop app)."""
+    key = (provider or '').strip().lower()
+    if key not in HARNESSES:
+        return ''
+    from cognitrix.tools.utils import HostProcessMode, signed_in_host_process_mode
+
+    label = HARNESSES[key].label
+    if look_only and key not in NO_COMMAND_HARNESSES:
+        return f'{label} can still run commands when it only reads, and this part may only look'
+    if signed_in_host_process_mode() == HostProcessMode.DENY:
+        return f'{label} runs only in the desktop app, not on this server'
+    if not find_program(key):
+        return f'{label} is not installed on this computer'
+    return ''
 
 
 def normalize_mode(value: Any) -> str:
@@ -564,7 +593,7 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
                   tools_url: str | None = None, settings_file: str | None = None,
                   extra_dirs: list[str] | tuple[str, ...] = (),
                   fast: bool = False, fast_settings_file: str | None = None,
-                  prompt_file: str | None = None, ask_reads: bool = False,
+                  prompt_file: str | None = None, no_commands: bool = False, ask_reads: bool = False,
                   ) -> tuple[list[str], dict[str, str]]:
     """(argv, extra environment). The message itself always goes on stdin.
 
@@ -598,8 +627,11 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
             permission = 'default'
         argv = [program, '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
                 '--permission-mode', permission]
-        if mode == 'read_only' and tools_url:
-            argv += ['--disallowedTools', 'Edit', 'Write', 'NotebookEdit']
+        blocked = ['Edit', 'Write', 'NotebookEdit'] if mode == 'read_only' and tools_url else []
+        if no_commands:
+            blocked += ['Bash']  # read-only commands too: this turn may only look
+        if blocked:
+            argv += ['--disallowedTools', *blocked]
         if tools_url:
             Path(settings_file).write_text(json.dumps(
                 {'mcpServers': {SERVER_NAME: {'type': 'http', 'url': tools_url}}}), encoding='utf-8')
@@ -1187,21 +1219,37 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         from cognitrix.tools.utils import current_execution_context
 
         info = turn.get()
-        host_mode = info.host_process_mode if info is not None else current_execution_context().host_process_mode
+        ctx_now = current_execution_context()
+        host_mode = info.host_process_mode if info is not None else ctx_now.host_process_mode
+        # The turn's own restriction comes with the turn (a background turn's
+        # context is not this one's).
+        look_only = bool(info.read_only if info is not None else getattr(ctx_now, 'read_only', False))
+        if look_only and key not in NO_COMMAND_HARNESSES:
+            yield fail(f'{harness.label} can still run commands when it only reads, and this turn may only look. '
+                       'Give this part to an agent on a model provider instead.')
+            return
         try:
             require_host_process_authority(host_mode)
         except HostProcessAccessError:
-            yield fail(
-                f'{harness.label} runs on this computer, so it works in the desktop app and the command line, '
-                'not on a shared server. Pick a model provider for this agent instead.'
-            )
-            return
+            from cognitrix.tools.utils import HostProcessMode, signed_in_host_process_mode
+
+            # A look-only turn (a swarm reviewer) is denied shell access, but on
+            # the person's own computer the CLI may still run, read only and
+            # without commands.
+            if not (look_only and signed_in_host_process_mode() != HostProcessMode.DENY):
+                yield fail(
+                    f'{harness.label} runs on this computer, so it works in the desktop app and the command line, '
+                    'not on a shared server. Pick a model provider for this agent instead.'
+                )
+                return
         program = find_program(key)
         if not program:
             yield fail(f'{harness.label} is not installed here. Install it with: {harness.install_hint}.')
             return
 
         mode = normalize_mode(getattr(llm, 'harness_mode', '') or DEFAULT_MODE)
+        if look_only:
+            mode = 'read_only'  # never changes files or runs commands in a look-only turn
         chat_folders = tuple(info.folders) if info is not None and info.folders else folder_paths.active_folders()
         primary = next((f for f in chat_folders if getattr(f, 'primary', False)), chat_folders[0] if chat_folders else None)
         cwd = str(primary.root) if primary is not None else str(folder_paths.primary_folder())
@@ -1355,7 +1403,8 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                                             tools_url=tools_url,
                                             settings_file=settings_file, extra_dirs=extra_dirs,
                                             fast=fast, fast_settings_file=fast_file,
-                                            prompt_file=prompt_file, ask_reads=asks_reads)
+                                            prompt_file=prompt_file, no_commands=look_only,
+                                            ask_reads=asks_reads)
         queue: asyncio.Queue = asyncio.Queue()
         proc = _spawn(argv, None if rpc else stdin_message(key, text), cwd, env_extra, loop, queue)
         if rpc:

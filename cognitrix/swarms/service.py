@@ -1234,13 +1234,70 @@ async def _board_decisions(swarm: SwarmRun) -> list[str]:
         return []
 
 
+def _stand_in(agent: Any, *, look_only: bool = False) -> tuple[Any, str, str]:
+    """``(agent, why, failure)`` for a worker turn. An agent on a coding CLI
+    that can't run here (a web server, CLI not installed) works on an API
+    model instead (the same one the chat review and memory tidy use): the
+    agent returned is a copy on that model and ``why`` says why. ``failure``
+    is set (and the agent None) when there is no API model either."""
+    from cognitrix.providers.harness import cannot_run_here
+    from cognitrix.providers.side import background_llm
+
+    llm = getattr(agent, 'llm', None)
+    why = cannot_run_here(getattr(llm, 'provider', ''), look_only=look_only)
+    if not why:
+        return agent, '', ''
+    candidate, _missing = background_llm(llm)
+    if candidate is None:
+        return None, why, (f'{why}, and there is no API model to use instead. Add a key in Settings, Models and '
+                           'keys, or give this part to another agent.')
+    return agent.model_copy(update={'llm': candidate}), why, ''
+
+
+def _stand_in_note(agent: Any, *, look_only: bool = False) -> str:
+    """What a plan card says about a part whose agent's CLI can't run here."""
+    stand_in, why, failure = _stand_in(agent, look_only=look_only)
+    if not why:
+        return ''
+    if stand_in is None:
+        return failure
+    return f'{why}, so this part will use {stand_in.llm.model} instead.'
+
+
+def _note_stand_in(worker: SwarmWorker, stand_in: Any, why: str) -> dict[str, Any] | None:
+    """Keep what the card shows about this turn's model: the stand-in and why,
+    or nothing once the agent's own model runs again (a follow-up after the
+    agent was changed). Returns the new ``worker.model`` to save, or None."""
+    old = dict(worker.model or {})
+    if stand_in is not None:
+        new = {'provider': str(stand_in.llm.provider), 'model': str(stand_in.llm.model), 'instead_of': why}
+    elif old.get('instead_of'):
+        new = {}
+    else:
+        return None
+    if new == old:
+        return None
+    worker.model = new
+    return new
+
+
 def _run_chat_turn(live: _Live, swarm: SwarmRun, worker: SwarmWorker, agent: Any, session: Any, text: str,
                    *, device: str = '') -> None:
     from cognitrix.sessions import agent_chats
     from cognitrix.tools.utils import HostProcessMode, ToolExecutionContext, signed_in_host_process_mode
 
     swarm_id, name = str(swarm.id), worker.name
-    model = dict(worker.model or {})
+    stand_in, why, failure = _stand_in(agent, look_only=not worker.may_edit)
+    if stand_in is None:
+        live.runs[name] = _Failure(failure)
+        _spawn(_worker_turn_ended(swarm_id, name, 'error', ''))
+        return
+    noted = _note_stand_in(worker, stand_in if why else None, why)
+    if noted is not None:
+        _spawn(SwarmWorker.update_one({'id': worker.id}, {'model': noted}))
+    agent = stand_in
+    # A stand-in model is the agent's model for the turn already.
+    model = {} if (worker.model or {}).get('instead_of') else dict(worker.model or {})
 
     def count(usage: dict) -> None:
         try:
@@ -1607,6 +1664,14 @@ async def _run_inline(live: _Live, swarm: SwarmRun, worker: SwarmWorker, text: s
             extra = '\n\n## Your role in this job\n' + ' '.join(x for x in (worker.role, worker.persona) if x)
             update['system_prompt'] = (getattr(lead, 'system_prompt', '') or '') + extra
         agent = lead.model_copy(update=update)
+        # A lead on a coding CLI that can't run here: the same stand-in model as chat workers.
+        stand_in, why, failure = _stand_in(agent, look_only=not worker.may_edit)
+        if stand_in is None:
+            raise SwarmError('cli_unavailable', failure)
+        noted = _note_stand_in(worker, stand_in if why else None, why)
+        if noted is not None:
+            await SwarmWorker.update_one({'id': worker.id}, {'model': noted})
+        agent = stand_in
         ctx = live.ctx or current_execution_context()
         if not worker.may_edit:
             from cognitrix.common.folders import read_only
@@ -1618,7 +1683,7 @@ async def _run_inline(live: _Live, swarm: SwarmRun, worker: SwarmWorker, text: s
         file_turns.current.set(_editor(str(swarm.id), worker, shares=True))
         from cognitrix.providers.base import build_turn_llm, turn_llm_override
 
-        model = dict(worker.model or {})
+        model = {} if (worker.model or {}).get('instead_of') else dict(worker.model or {})
         # Set either way: this task may have been started from another worker's context.
         turn_llm_override.set(
             (lead.llm.id, build_turn_llm(lead.llm, model['provider'], model['model']))
@@ -1655,35 +1720,49 @@ class _Failure:
 # Quality gate and best-of-N
 # ---------------------------------------------------------------------------
 
-async def _ask(llm: Any, system: str, prompt: str) -> str:
-    """One plain model call, no tools, no chat."""
+async def _ask(llm: Any, system: str, prompt: str, failed: list[str] | None = None) -> str:
+    """One plain model call, no tools, no chat. '' when it failed (why goes in ``failed``)."""
     messages = [
         {'role': 'system', 'type': 'text', 'content': system},
         {'role': 'User', 'type': 'text', 'content': prompt},
     ]
     try:
         response = await asyncio.wait_for(llm(messages, stream=False), timeout=180)
-    except Exception:
+    except Exception as exc:
         logger.exception('Swarm helper model call failed')
+        if failed is not None:
+            failed.append(str(exc)[:300] or type(exc).__name__)
         return ''
     if response is None or getattr(response, 'error', None):
+        if failed is not None:
+            failed.append(str(getattr(response, 'error', None) or 'no answer')[:300])
         return ''
     return _strip_think(getattr(response, 'llm_response', '') or '')
 
 
-async def _judge_llm(swarm: SwarmRun) -> Any:
+async def _judge_llm(swarm: SwarmRun, why: list[str] | None = None) -> Any:
     """The model that reviews and judges: the person's Reviewer agent when
-    they have one, else the lead's own."""
+    they have one, else the lead's own. A coding CLI only runs inside a chat
+    turn, so one gets an API model instead (``side.background_llm``); None
+    (and why in ``why``) when there is nothing to use."""
+    from cognitrix.providers.side import background_llm
+
     live = _LIVE.get(str(swarm.id))
     if live is not None and live.inline:
-        return getattr(live.lead, 'llm', None)
-    from cognitrix.agents.access import find_visible_agent
+        llm = getattr(live.lead, 'llm', None)
+    else:
+        from cognitrix.agents.access import find_visible_agent
 
-    reviewer = await find_visible_agent(swarm.user_id, name='Reviewer')
-    if reviewer is not None and getattr(reviewer, 'llm', None) is not None:
-        return reviewer.llm
-    lead = (live.lead if live is not None else None) or await _lead_agent(swarm)
-    return getattr(lead, 'llm', None)
+        reviewer = await find_visible_agent(swarm.user_id, name='Reviewer')
+        if reviewer is not None and getattr(reviewer, 'llm', None) is not None:
+            llm = reviewer.llm
+        else:
+            lead = (live.lead if live is not None else None) or await _lead_agent(swarm)
+            llm = getattr(lead, 'llm', None)
+    usable, missing = background_llm(llm)
+    if usable is None and why is not None:
+        why.append(missing)
+    return usable
 
 
 async def _with_owner(swarm: SwarmRun, coro_fn):
@@ -1698,10 +1777,13 @@ async def _with_owner(swarm: SwarmRun, coro_fn):
 
 
 async def _review(swarm: SwarmRun, worker: SwarmWorker, reply: str) -> tuple[str, str]:
-    """('pass' | 'revise', notes). A reviewer that cannot be reached passes."""
-    llm = await _judge_llm(swarm)
+    """('pass' | 'revise' | 'failed', notes). A review that could not run is
+    'failed' with the reason: the work goes on, and the lead is told."""
+    why: list[str] = []
+    llm = await _judge_llm(swarm, why)
     if llm is None:
-        return 'pass', ''
+        return 'failed', f'The review could not run: {why[0] if why else "there is no model for it"}.'
+    failed: list[str] = []
     prompt = (
         f'A worker was given this job:\n\n{worker.brief[:4000]}\n\n'
         f'This is its result:\n\n{reply[:16000]}\n\n'
@@ -1710,8 +1792,11 @@ async def _review(swarm: SwarmRun, worker: SwarmWorker, reply: str) -> tuple[str
         'REVISE on the first line, then a short list of exactly what must be fixed. Do not ask for polish.'
     )
     text = await _with_owner(swarm, lambda: _ask(
-        llm, 'You are a strict but fair reviewer of work done by another agent. Reply exactly as instructed.', prompt))
-    first = text.strip().splitlines()[0].strip().upper() if text.strip() else 'PASS'
+        llm, 'You are a strict but fair reviewer of work done by another agent. Reply exactly as instructed.', prompt,
+        failed))
+    if not text.strip():
+        return 'failed', f'The review could not run: {failed[0] if failed else "the reviewer gave no answer"}.'
+    first = text.strip().splitlines()[0].strip().upper()
     if first.startswith('REVISE'):
         return 'revise', text.strip().split('\n', 1)[1].strip() if '\n' in text.strip() else 'Check the result against the brief.'
     return 'pass', ''
@@ -1816,6 +1901,8 @@ def report_text(swarm: SwarmRun, workers: list[SwarmWorker], fresh: list[SwarmWo
             extra = []
             if (w.review or {}).get('verdict') == 'revise':
                 extra.append('the reviewer still had doubts: ' + str(w.review.get('notes') or '')[:300])
+            elif (w.review or {}).get('verdict') == 'failed':
+                extra.append('it was not reviewed (' + str(w.review.get('notes') or '')[:300] + '); check it yourself')
             tree = w.worktree or {}
             if tree.get('changed') and not tree.get('merged'):
                 extra.append(f'changed {len(tree["changed"])} file(s) in its own copy (branch {tree["branch"]}); '
@@ -2291,6 +2378,8 @@ def public_worker(worker: SwarmWorker, live: _Live | None = None, *, full_brief:
         'id': str(worker.id), 'name': worker.name, 'role': worker.role,
         'agent_id': worker.agent_id, 'agent_name': worker.agent_name,
         'model': (worker.model or {}).get('model') or '',
+        # Its agent's coding CLI could not run here: it worked on this model instead.
+        'instead_of': (worker.model or {}).get('instead_of') or '',
         # A plan's card edits the job, so it gets all of it, not a preview.
         'brief': worker.brief if full_brief else worker.brief[:600], 'depends_on': list(worker.depends_on or []),
         'may_edit': worker.may_edit, 'status': worker.status, 'stalled': bool(worker.stalled),
@@ -2322,10 +2411,24 @@ async def public_swarm(swarm: SwarmRun) -> dict[str, Any]:
         'limits': dict(swarm.limits or {}), 'judge': dict(swarm.judge or {}),
         'ledger': ledger(swarm, workers), 'task_id': swarm.task_id, 'run_id': swarm.run_id,
         'started_at': swarm.started_at, 'finished_at': swarm.finished_at,
-        'workers': [public_worker(w, live, full_brief=swarm.status == 'planned') for w in workers],
+        'workers': [{**public_worker(w, live, full_brief=swarm.status == 'planned'),
+                     **({'cli_note': await _plan_note(swarm, w)} if swarm.status == 'planned' else {})}
+                    for w in workers],
         'project_id': swarm.project_id,
         'team': await _team_choices(swarm) if swarm.status == 'planned' else [],
     }
+
+
+async def _plan_note(swarm: SwarmRun, worker: SwarmWorker) -> str:
+    """A planned part whose agent's coding CLI can't run here says so on the card."""
+    try:
+        from cognitrix.agents.access import find_visible_agent
+
+        agent = await find_visible_agent(swarm.user_id, agent_id=worker.agent_id or swarm.agent_id)
+        return _stand_in_note(agent, look_only=not worker.may_edit) if agent is not None else ''
+    except Exception:
+        logger.debug('Could not check the agent of %s', worker.name, exc_info=True)
+        return ''
 
 
 async def _team_choices(swarm: SwarmRun) -> list[dict[str, str]]:
@@ -2338,9 +2441,17 @@ async def _team_choices(swarm: SwarmRun) -> list[dict[str, str]]:
     except Exception:
         logger.debug('Could not read the team of swarm %s', swarm.id, exc_info=True)
         team = []
-    out = [{'id': str(a.id), 'name': str(a.name or ''), 'lead': str(a.id) == swarm.agent_id} for a in team]
+    def choice(agent: Any, lead: bool) -> dict[str, str]:
+        # What the card warns about when a part goes to this agent (it changes
+        # files, or it only looks), so a reassigned part shows it too.
+        return {'id': str(agent.id), 'name': str(agent.name or ''), 'lead': lead,
+                'cli_note': _stand_in_note(agent), 'cli_note_look': _stand_in_note(agent, look_only=True)}
+
+    out = [choice(a, str(a.id) == swarm.agent_id) for a in team]
     if swarm.agent_id and not any(c['lead'] for c in out):
-        out.insert(0, {'id': swarm.agent_id, 'name': swarm.agent_name, 'lead': True})
+        lead = await _lead_agent(swarm)
+        out.insert(0, choice(lead, True) if lead is not None
+                   else {'id': swarm.agent_id, 'name': swarm.agent_name, 'lead': True})
     return out
 
 

@@ -1,6 +1,7 @@
 """Project team: one chat's agent leads the other agents of its project.
 
-The person turns Project team on in a project chat (``Session.project_team``).
+Project team is on by default in a person's project chat; the person can
+turn it off (``Session.project_team``: None = the default, see :func:`team_on`).
 The chat's agent then leads: it plans the feature as a swarm whose workers
 are the project's agents (``tools/swarm.py``), the person checks the plan on
 the Swarm card and presses Start, the parts run at the same time on their own
@@ -33,6 +34,18 @@ async def team_agents(project: Any, user_key: str) -> list[Any]:
         if agent is not None:
             out.append(agent)
     return out
+
+
+def team_on(session: Any) -> bool:
+    """Project team is wanted in this chat: the person's choice, else on in a
+    person's own project chat (never in chats agents, tasks or teams run, or
+    incognito). Whether the project has a team is checked separately."""
+    choice = getattr(session, 'project_team', None)
+    if choice is not None:
+        return bool(choice)
+    return bool(getattr(session, 'project_id', None)) and not any(
+        getattr(session, field, None) for field in ('started_by', 'task_id', 'run_id', 'team_id',
+                                                    'group_chat', 'incognito'))
 
 
 def can_lead(project: Any, agents: list[Any]) -> bool:
