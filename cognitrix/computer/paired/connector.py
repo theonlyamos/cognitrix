@@ -30,6 +30,8 @@ from cognitrix.computer.paired import (
     APPS,
     COMMANDS,
     FILES,
+    HARNESS_MEMORY,
+    MAX_RESULT_CHARS,
     PROTOCOL,
     SCREEN,
     clean_folders,
@@ -476,7 +478,7 @@ async def run_call(cfg: dict[str, Any], message: dict[str, Any]) -> dict[str, An
 
     from cognitrix.produced_files.sources import PC_FILE_BYTES, PC_NEW_FILES
     special = (undo.CHANGES, undo.UNDO, PC_NEW_FILES, PC_FILE_BYTES)
-    power = APPS if name == SCREEN else FILES if name in special else tool_power(name)
+    power = APPS if name == SCREEN else FILES if name in special or name == HARNESS_MEMORY else tool_power(name)
     if power is None:
         return fail('not_allowed', f"{name} doesn't run on a paired PC.")
     if cfg.get('paused'):
@@ -485,6 +487,8 @@ async def run_call(cfg: dict[str, Any], message: dict[str, Any]) -> dict[str, An
         return fail(f'no_{power}', f'{power} is switched off on this PC.')
     if power == APPS:
         return await _run_app_call(call_id, name, args, ctx, fail)
+    if name == HARNESS_MEMORY:
+        return await _run_harness_call(call_id, args, fail)
     if power == COMMANDS and _folders_for(cfg) and not _folders_for(cfg, for_commands=True):
         return fail('read_only', 'Every folder on this PC is shared read only, and a command could change files, so '
                     'commands are refused. Ask the person to share a folder as read & write to run commands.')
@@ -549,6 +553,29 @@ async def _run_files_call(call_id: Any, name: str, args: dict[str, Any], fail) -
     except Exception as exc:
         return fail('failed', str(exc))
     return {'type': 'result', 'id': call_id, 'ok': True, 'text': json.dumps(out)}
+
+
+async def _run_harness_call(call_id: Any, args: dict[str, Any], fail) -> dict[str, Any]:
+    """What the coding agent CLIs here keep about the person, for an import
+    they started in Settings › Memory. Only the CLIs' own fixed files."""
+    from cognitrix.memory import harness_sources
+    try:
+        out = await asyncio.to_thread(harness_sources.scan, with_text=not args.get('preview'))
+    except Exception as exc:
+        return fail('failed', str(exc))
+    _log({'at': time.time(), 'tool': HARNESS_MEMORY, 'ok': True, 'preview': bool(args.get('preview')),
+          'files': sum(len(h['files']) for h in out['harnesses'])})
+    # Whole JSON under the hub's limit (it cuts longer answers): leave out the
+    # biggest file until it fits. Escapes can make the JSON longer than the text.
+    text = json.dumps(out, ensure_ascii=False)
+    while len(text) > MAX_RESULT_CHARS - 1000:
+        read = [f for h in out['harnesses'] for f in h['files'] if f.get('text')]
+        if not read:
+            break
+        biggest = max(read, key=lambda f: len(json.dumps(f['text'], ensure_ascii=False)))
+        biggest['text'], biggest['chars'] = '', 0
+        text = json.dumps(out, ensure_ascii=False)
+    return {'type': 'result', 'id': call_id, 'ok': True, 'text': text, 'effect': 'read'}
 
 
 def _norm_path(path: str) -> str:

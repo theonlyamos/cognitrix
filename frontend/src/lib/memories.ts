@@ -118,6 +118,32 @@ export async function importMemories(text: string): Promise<ImportResult> {
   return (await api.post<ImportResult>('/memories/import', { text })).data;
 }
 
+export interface CodingAgentComputer {
+  where: string;
+  error?: string;
+  found?: { harness: string; label: string; files: string[] }[];
+}
+
+export interface CodingAgentSources {
+  computers: CodingAgentComputer[];
+  local: boolean;
+}
+
+export interface CodingAgentImport extends ImportResult {
+  sources: { where: string; harness: string; label: string; files: number; proposed: number }[];
+  computers: CodingAgentComputer[];
+}
+
+/** Which coding agent CLIs (Claude Code, Codex, ...) keep memory files on your computers. */
+export async function codingAgentSources(): Promise<CodingAgentSources> {
+  return (await api.get<CodingAgentSources>('/memories/import/coding-agents')).data;
+}
+
+/** Read every coding agent CLI's memory and instruction files into memories waiting for your OK. */
+export async function importCodingAgents(): Promise<CodingAgentImport> {
+  return (await api.post<CodingAgentImport>('/memories/import/coding-agents', {})).data;
+}
+
 /** Read the old automatic memory into memories waiting for your OK. */
 export async function convertLegacyMemory(): Promise<ImportResult> {
   return (await api.post<ImportResult>('/memories/legacy/convert')).data;

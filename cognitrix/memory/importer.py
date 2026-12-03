@@ -163,11 +163,20 @@ def _chunks(text: str, size: int = CHUNK_CHARS) -> list[str]:
     return parts
 
 
-async def extract_facts(llm: Any, text: str) -> list[str]:
+HARNESS_NOTE = """
+
+This material comes from the instruction and memory files that coding agent CLIs (Claude Code, Codex,
+Gemini CLI and others) keep for the person. Many lines are orders to the assistant ("Always run the
+tests", "Use pnpm"): keep the ones that say how the person likes to work as notes about them ("Wants
+tests run before every commit."). Leave out details that only matter inside one codebase (file paths,
+function names, build steps), unless they say what the person works on."""
+
+
+async def extract_facts(llm: Any, text: str, *, note: str = '') -> list[str]:
     facts: list[str] = []
     for part in _chunks(text):
         response = await llm([
-            {'role': 'system', 'type': 'text', 'content': EXTRACT_PROMPT},
+            {'role': 'system', 'type': 'text', 'content': EXTRACT_PROMPT + note},
             {'role': 'user', 'type': 'text', 'content': f'<material>\n{part}\n</material>'},
         ], stream=False)
         if response is None or getattr(response, 'error', None):
@@ -225,6 +234,49 @@ async def import_text(user_id: str, text: str, *, valid_agents: set[str] | None 
             logger.exception('Memory import: model pass failed, splitting lines instead')
     result = await _propose(user_id, [{'content': line} for line in split_lines(text)], valid_agents=set())
     return {**result, 'read_by': 'lines'}
+
+
+# ---------------------------------------------------------------- coding agent CLIs
+
+def _harness_material(harness: dict[str, Any]) -> str:
+    parts = []
+    for item in harness.get('files') or []:
+        text = str(item.get('text') or '').strip() if isinstance(item, dict) else ''
+        if text:
+            parts.append(f"## {harness.get('label') or harness.get('harness')}: {item.get('path')}\n\n{text}")
+    return '\n\n'.join(parts)[:MAX_IMPORT_CHARS]
+
+
+async def import_from_harnesses(user_id: str, scans: list[dict[str, Any]]) -> dict[str, Any]:
+    """Propose memories from what the coding agent CLIs keep on each computer.
+
+    ``scans`` is ``[{'where': 'This computer', 'harnesses': [...]}]`` with each
+    computer's ``harness_sources.scan``. Each CLI on each computer is read on
+    its own, so the result can say what came from where."""
+    llm = await _llm(user_id)
+    total = {'proposed': 0, 'duplicates': 0, 'skipped': [], 'left_out': 0}
+    sources = []
+    read_by = 'model' if llm is not None else 'lines'
+    for computer in scans:
+        for harness in computer.get('harnesses') or []:
+            material = _harness_material(harness) if isinstance(harness, dict) else ''
+            if not material:
+                continue
+            items: list[dict[str, Any]]
+            if llm is not None:
+                facts = await extract_facts(llm, material, note=HARNESS_NOTE)
+                items = [{'content': f} for f in facts]
+            else:
+                items = [{'content': line} for line in split_lines(material)]
+            result = await _propose(user_id, items, valid_agents=set())
+            for key in ('proposed', 'duplicates', 'left_out'):
+                total[key] += result[key]
+            total['skipped'].extend(result['skipped'])
+            sources.append({'where': computer.get('where') or '', 'harness': harness.get('harness'),
+                            'label': harness.get('label') or harness.get('harness'),
+                            'files': len([f for f in harness.get('files') or [] if f.get('text')]),
+                            'proposed': result['proposed']})
+    return {**total, 'read_by': read_by, 'sources': sources}
 
 
 # ---------------------------------------------------------------- old automatic memory

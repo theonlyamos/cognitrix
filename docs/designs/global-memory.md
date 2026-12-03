@@ -196,6 +196,7 @@ Recommended: stop writing raw messages, and stop injecting "Relevant Past Contex
 - `GET /memories?scope=&agent_id=&q=` · `POST /memories` · `PATCH /memories/{id}` · `DELETE /memories/{id}` · `DELETE /memories` (all, needs confirm body)
 - `GET/PUT /memories/settings`
 - `POST /memories/import` (returns proposed items) and `POST /memories/import/confirm`
+- `GET/POST /memories/import/coding-agents`: one click reads what Claude Code, Codex, Gemini CLI, Copilot CLI, OpenCode and Antigravity CLI keep in their home folders (instruction files and memory folders; see `cognitrix/memory/harness_sources.py`) on the desktop app's own computer and on each paired PC with its files switch on. Facts wait for the person's OK like any import.
 - `GET /memories/export`
 - `POST /sessions` accepts `incognito: true`
 - SSE event `memory_changed` so the chat chip and Settings list update live.

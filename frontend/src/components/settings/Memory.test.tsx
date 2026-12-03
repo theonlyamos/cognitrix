@@ -17,6 +17,8 @@ const lib = vi.hoisted(() => ({
   approveMemory: vi.fn(),
   settlePendingMemories: vi.fn(),
   importMemories: vi.fn(),
+  codingAgentSources: vi.fn(),
+  importCodingAgents: vi.fn(),
   convertLegacyMemory: vi.fn(),
   exportMemories: vi.fn(),
   dreamStatus: vi.fn(),
@@ -65,6 +67,7 @@ beforeEach(() => {
   Object.values(lib).forEach((fn) => fn.mockReset());
   lib.listMemories.mockResolvedValue(list([short, pnpm]));
   lib.legacyMemoryCount.mockResolvedValue(0);
+  lib.codingAgentSources.mockResolvedValue({ computers: [], local: false });
   lib.dreamStatus.mockResolvedValue({ enabled: true, running: false, runs: [], proposals: [], hour: 3 });
   lib.reviewStatus.mockResolvedValue({ enabled: true, running: false, runs: [], learned: [], hour: 3 });
   lib.getMemoryProfile.mockResolvedValue({ text: '', locked: false, updated: null, by_dream: false });
@@ -165,6 +168,40 @@ describe('memory phase 3', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Import' }));
     await waitFor(() => expect(lib.importMemories).toHaveBeenCalledWith('- Likes tea\n- Lives in Accra'));
     expect(await screen.findByText(/2 memories from your import waiting for your OK/)).toBeInTheDocument();
+  });
+});
+
+describe('import from coding agents', () => {
+  it('is hidden when no computer can be read', async () => {
+    renderSettings();
+    await screen.findByRole('button', { name: 'Import…' });
+    expect(screen.queryByRole('button', { name: 'Import from coding agents' })).not.toBeInTheDocument();
+  });
+
+  it('shows what it found and imports from every computer in one click', async () => {
+    lib.codingAgentSources.mockResolvedValue({
+      local: true,
+      computers: [
+        { where: 'This computer', found: [{ harness: 'claude-code', label: 'Claude Code', files: ['~/.claude/CLAUDE.md'] }] },
+        { where: 'Work PC', found: [{ harness: 'codex', label: 'Codex', files: ['~/.codex/AGENTS.md'] }] },
+      ],
+    });
+    lib.importCodingAgents.mockResolvedValue({
+      proposed: 3, duplicates: 0, skipped: [],
+      sources: [
+        { where: 'This computer', harness: 'claude-code', label: 'Claude Code', files: 1, proposed: 2 },
+        { where: 'Work PC', harness: 'codex', label: 'Codex', files: 1, proposed: 1 },
+      ],
+      computers: [
+        { where: 'This computer', found: [{ harness: 'claude-code', label: 'Claude Code', files: ['~/.claude/CLAUDE.md'] }] },
+        { where: 'Laptop', error: 'offline' },
+      ],
+    });
+    renderSettings();
+    expect(await screen.findByText('(Claude Code, Codex)')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Import from coding agents' }));
+    await waitFor(() => expect(lib.importCodingAgents).toHaveBeenCalled());
+    expect(await screen.findByText(/3 memories from Claude Code, Codex waiting for your OK.*Couldn't read Laptop: offline\./)).toBeInTheDocument();
   });
 });
 

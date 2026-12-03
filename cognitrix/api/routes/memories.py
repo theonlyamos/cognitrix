@@ -13,7 +13,7 @@ from pydantic import BaseModel
 
 from cognitrix.agents import access as agent_access
 from cognitrix.common.security import AuthContext, jwt_only
-from cognitrix.memory import cards, dream, importer, notion_backup, review, saved
+from cognitrix.memory import cards, dream, harness_import, importer, notion_backup, review, saved
 
 memories_api = APIRouter(prefix='/memories')
 
@@ -200,6 +200,23 @@ async def import_memories(body: ImportBody, ctx: AuthContext = Depends(jwt_only)
     owner = _owner(ctx)
     try:
         return await importer.import_text(owner, body.text, valid_agents=set(await _agent_names(owner)))
+    except importer.ImportFailed as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+@memories_api.get('/import/coding-agents')
+async def coding_agent_sources(ctx: AuthContext = Depends(jwt_only)):
+    """Which coding agent CLIs keep memory or instruction files on your
+    computers (the desktop app's own, and your paired PCs). No file text."""
+    return await harness_import.preview(_owner(ctx))
+
+
+@memories_api.post('/import/coding-agents')
+async def import_coding_agents(ctx: AuthContext = Depends(jwt_only)):
+    """Read every coding agent CLI's memory and instruction files on your
+    computers into memories that wait for your OK."""
+    try:
+        return await harness_import.run(_owner(ctx))
     except importer.ImportFailed as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
