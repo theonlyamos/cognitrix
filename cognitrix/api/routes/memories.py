@@ -207,16 +207,31 @@ async def import_memories(body: ImportBody, ctx: AuthContext = Depends(jwt_only)
 @memories_api.get('/import/coding-agents')
 async def coding_agent_sources(ctx: AuthContext = Depends(jwt_only)):
     """Which coding agent CLIs keep memory or instruction files on your
-    computers (the desktop app's own, and your paired PCs). No file text."""
+    computers (the desktop app's own, and your paired PCs), and which model
+    would read them. Reads no file text and sends nothing anywhere."""
     return await harness_import.preview(_owner(ctx))
 
 
+class CodingAgentPick(BaseModel):
+    computer: str
+    paths: list[str]
+
+
+class CodingAgentImportBody(BaseModel):
+    files: list[CodingAgentPick]
+    mode: Literal['model', 'local'] = 'local'
+    reader: str = ''
+    """The model the preview named ('provider/model'); required for mode 'model'."""
+
+
 @memories_api.post('/import/coding-agents')
-async def import_coding_agents(ctx: AuthContext = Depends(jwt_only)):
-    """Read every coding agent CLI's memory and instruction files on your
-    computers into memories that wait for your OK."""
+async def import_coding_agents(body: CodingAgentImportBody, ctx: AuthContext = Depends(jwt_only)):
+    """Read the coding agent files you picked into memories that wait for your
+    OK. Mode 'model' sends them to the model the preview showed; 'local' reads
+    them line by line here and sends nothing."""
     try:
-        return await harness_import.run(_owner(ctx))
+        return await harness_import.run(_owner(ctx), [f.model_dump() for f in body.files],
+                                        use_model=body.mode == 'model', reader_key=body.reader)
     except importer.ImportFailed as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 

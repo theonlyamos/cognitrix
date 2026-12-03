@@ -118,30 +118,63 @@ export async function importMemories(text: string): Promise<ImportResult> {
   return (await api.post<ImportResult>('/memories/import', { text })).data;
 }
 
+export interface CodingAgentFile {
+  path: string;
+  /** Size on disk, from file metadata (nothing is opened to list it). */
+  bytes: number;
+  /** Another CLI on the same computer reads the same file; it is sent once. */
+  shared?: boolean;
+}
+
 export interface CodingAgentComputer {
+  /** 'local' for the desktop app's own computer, else the paired PC's id. */
+  id: string;
   where: string;
+  /** A paired PC (its text goes to this Cognitrix server). */
+  pc?: boolean;
   error?: string;
-  found?: { harness: string; label: string; files: string[] }[];
+  found?: { harness: string; label: string; files: CodingAgentFile[] }[];
+}
+
+/** The model that would read the files, and who runs it. */
+export interface CodingAgentReader {
+  key: string;
+  provider: string;
+  provider_label: string;
+  model: string;
+  /** Every address the text goes to, in order (a gateway, then the model's endpoint). */
+  route: { name: string; host: string; on_device: boolean }[];
+  on_device: boolean;
 }
 
 export interface CodingAgentSources {
   computers: CodingAgentComputer[];
   local: boolean;
+  /** The Cognitrix server is this computer (the desktop app). */
+  server_on_device?: boolean;
+  /** How much is read: per file, per CLI, per computer (characters). */
+  limits?: { file: number; harness: number; total: number };
+  reader: CodingAgentReader | null;
 }
 
 export interface CodingAgentImport extends ImportResult {
   sources: { where: string; harness: string; label: string; files: number; proposed: number }[];
   computers: CodingAgentComputer[];
+  reader: CodingAgentReader | null;
 }
 
-/** Which coding agent CLIs (Claude Code, Codex, ...) keep memory files on your computers. */
+/** Which coding agent CLIs keep memory files on your computers, and which model would read them. Sends nothing. */
 export async function codingAgentSources(): Promise<CodingAgentSources> {
   return (await api.get<CodingAgentSources>('/memories/import/coding-agents')).data;
 }
 
-/** Read every coding agent CLI's memory and instruction files into memories waiting for your OK. */
-export async function importCodingAgents(): Promise<CodingAgentImport> {
-  return (await api.post<CodingAgentImport>('/memories/import/coding-agents', {})).data;
+/** Read the picked files into memories waiting for your OK: with the named model, or line by line ('local', nothing sent). */
+export async function importCodingAgents(body: {
+  files: { computer: string; paths: string[] }[];
+  mode: 'model' | 'local';
+  reader?: string;
+}): Promise<CodingAgentImport> {
+  return (await api.post<CodingAgentImport>('/memories/import/coding-agents', body)).data;
 }
 
 /** Read the old automatic memory into memories waiting for your OK. */

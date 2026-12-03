@@ -54,7 +54,11 @@ SCREEN = '__screen__'
 # Not a tool either: the person's own Settings › Memory reading what the coding
 # agent CLIs on the PC keep about them (cognitrix/memory/harness_sources.py).
 # Needs the files power; reads only those fixed places, never other files.
-HARNESS_MEMORY = '__harness_memory__'
+# 'list' gives names and sizes from file metadata; 'read' opens only the paths
+# the person ticked. A new name (the first one, '__harness_memory__', read every
+# file and ignored a selection), so a PC still on that build refuses instead
+# of sending files nobody picked.
+HARNESS_MEMORY = '__coding_agent_files__'
 
 # The tools that run on a paired PC, and the power each one needs.
 PC_TOOLS: dict[str, str] = {
