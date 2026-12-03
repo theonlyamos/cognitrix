@@ -96,6 +96,22 @@ def test_context_window_follows_the_model():
     assert _llm('claude-haiku-4-5', context_window=50_000).get_context_window() == 50_000
 
 
+def test_1m_claude_models_compact_at_400k():
+    # Anthropic's tuned compaction level for its 1M models is 400k.
+    for model in ('claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2', 'claude-sonnet-4-6'):
+        assert _llm(model).get_compact_window() == 400_000, model
+    # 200k models, and windows set smaller by hand, compact at their window.
+    assert _llm('claude-haiku-4-5').get_compact_window() == 200_000
+    assert _llm('claude-opus-5-5', context_window=150_000).get_compact_window() == 150_000
+    # Other providers are unchanged, 1M Gemini included.
+    gemini = LLM(provider='google', model='gemini-4-neon', api_key='k', base_url='http://x')
+    assert gemini.get_compact_window() == 1_000_000
+    # Dotted spellings are the same models.
+    assert _llm('claude-sonnet-4.6').get_compact_window() == 400_000
+    assert _llm('claude-sonnet-4.6').get_context_window() == 1_000_000
+    assert _llm('claude-haiku-5.5').get_compact_window() == 400_000
+
+
 class _Events:
     def __init__(self, events):
         self.events = events
