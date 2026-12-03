@@ -15,8 +15,9 @@ from cognitrix.providers.gemini_image import (
     GeminiImageError,
     ProviderImage,
 )
+from cognitrix.providers.image_models import OPENAI_IMAGE_MODEL
 
-DEFAULT_MODEL = 'gpt-image-2.6-flare'
+DEFAULT_MODEL = OPENAI_IMAGE_MODEL
 BASE_URL = 'https://api.openai.com/v1'
 _EXTENSIONS = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp'}
 

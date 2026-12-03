@@ -11,15 +11,10 @@ import httpx
 
 from cognitrix.media.processing import run_media_cpu
 from cognitrix.media.types import ResolvedImage
+from cognitrix.providers.image_models import GEMINI_IMAGE_MODEL, GEMINI_IMAGE_MODELS
 
-MODEL = 'gemini-nano-banana-2.1'
-# Google's image models still being served (aistudio.google.com/docs/deprecations,
-# checked Dec 3 2026). Shown as suggestions in Settings; any other name can be typed.
-MODELS: tuple[tuple[str, str], ...] = (
-    ('gemini-nano-banana-2.1', 'Nano Banana 2.1'),
-    ('gemini-3-pro-image', 'Nano Banana Pro'),
-    ('gemini-3.1-flash-lite-image', 'Nano Banana 2 Lite'),
-)
+MODEL = GEMINI_IMAGE_MODEL
+MODELS = GEMINI_IMAGE_MODELS
 URL = 'https://generativelanguage.googleapis.com/v1beta/interactions'
 MAX_PROVIDER_RESPONSE_BYTES = 15 * 1024 * 1024
 PROVIDER_STREAM_CHUNK_BYTES = 64 * 1024

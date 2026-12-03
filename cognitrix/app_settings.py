@@ -66,9 +66,13 @@ _ADDRESS_PROVIDERS = (
 
 
 def _registry() -> list[Setting]:
-    from cognitrix.providers.gemini_image import MODEL as GEMINI_IMAGE_MODEL
-    from cognitrix.providers.gemini_image import MODELS as GEMINI_IMAGE_MODELS
-    from cognitrix.providers.openai_image import DEFAULT_MODEL as OPENAI_IMAGE_MODEL
+    # Only the plain constants: importing the providers here would read
+    # settings while the settings lock is held.
+    from cognitrix.providers.image_models import (
+        GEMINI_IMAGE_MODEL,
+        GEMINI_IMAGE_MODELS,
+        OPENAI_IMAGE_MODEL,
+    )
 
     s: list[Setting] = []
     add = s.append
