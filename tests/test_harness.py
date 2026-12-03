@@ -206,9 +206,10 @@ def test_parse_gemini_copilot_opencode():
                 {'type': 'assistant.usage', 'data': {'model': 'claude-sonnet-5-5', 'inputTokens': 9, 'outputTokens': 2}},
                 {'type': 'session.error', 'data': {'message': 'Not logged in'}})
     assert c[0].text == 'Hel' and c[1].tool['name'] == 'Read file' and c[1].tool['params'] == {'path': 'a.py'}
-    assert c[2].tool['status'] == 'done' and c[2].tool['result'] == 'print(1)'
-    assert c[3].usage_step and c[3].context == 9 and c[3].model == 'claude-sonnet-5-5'
-    assert c[4].error == 'Not logged in'
+    assert c[2].tool['raw_name'] == 'report_intent'
+    assert c[3].tool['status'] == 'done' and c[3].tool['result'] == 'print(1)'
+    assert c[4].usage_step and c[4].context == 9 and c[4].model == 'claude-sonnet-5-5'
+    assert c[5].error == 'Not logged in'
 
     o = _events('opencode',
                 {'type': 'text', 'sessionID': 'ses', 'part': {'text': 'Answer'}},
@@ -293,6 +294,7 @@ FAKE_CLAUDE = textwrap.dedent('''\
         out({'type': 'stream_event', 'event': {'type': 'message_start', 'message': {'usage': {
             'input_tokens': 4, 'cache_read_input_tokens': 40000}}}})
         think('Look first.')
+        call('t0', 'report_intent', {'intent': 'Looking'}, 'ok')
         call('t1', 'Bash', {'command': 'ls'}, 'a.py')
         think('Remember it.')
         call('t2', 'mcp__cognitrix__Memory', {'q': 'x'}, 'saved')

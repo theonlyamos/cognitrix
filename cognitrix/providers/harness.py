@@ -875,13 +875,10 @@ def parse_line(key: str, line: str) -> list[Event]:
         if t == 'assistant.reasoning_delta':
             return [Event(activity=str(data.get('deltaContent') or ''))]
         if t == 'tool.execution_start':
-            name = str(data.get('toolName') or 'tool')
-            if name in harness_tools.HIDDEN:
-                return []
-            return [_started(data.get('toolCallId'), name, data.get('arguments'))]
+            # Bookkeeping calls (report_intent) come through too: the stream
+            # leaves them out by id, so their completions stay out as well.
+            return [_started(data.get('toolCallId'), str(data.get('toolName') or 'tool'), data.get('arguments'))]
         if t == 'tool.execution_complete':
-            if str(data.get('toolName') or '') in harness_tools.HIDDEN:
-                return []
             err = data.get('error')
             failed = data.get('success') is False or bool(err)
             result = (err.get('message') if isinstance(err, dict) else err) if failed and err else data.get('result')
@@ -1310,11 +1307,11 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                     final_text = event.final_text
                 if event.tool is not None:
                     call = event.tool
-                    if (call['id'] and call['id'] in lent_ids) or harness_tools.is_lent(
-                            call['raw_name'], call['server'], lent_names):
+                    if (call['id'] and call['id'] in lent_ids) or call['raw_name'] in harness_tools.HIDDEN \
+                            or harness_tools.is_lent(call['raw_name'], call['server'], lent_names):
                         if call['id']:
                             lent_ids.add(call['id'])
-                        continue  # the lent tool's own card shows it
+                        continue  # a lent tool's own card shows it; bookkeeping shows none
                     cards = cards_for(call)
                     if show_tool is None:
                         # One line per call, as it starts.
