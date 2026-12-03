@@ -77,7 +77,7 @@ function ImportDialog({ onImported, onClose }: { onImported: (theme: ThemeFile) 
           {error && <p role="alert" className="mt-1.5 text-[12.5px] text-danger-ink">{error}</p>}
         </div>
         <footer className="flex items-center gap-2 border-t border-line px-4 py-3">
-          <label className={cn(buttonClass, 'cursor-pointer')}>
+          <label className={cn(buttonClass, 'relative cursor-pointer')}>
             {tr('ui.settings.themes.chooseFile')}
             <input type="file" accept=".json,.jsonc,.txt,application/json,text/plain" className="sr-only"
               onChange={async (e) => {
