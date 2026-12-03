@@ -43,6 +43,73 @@ async def system_info(_ctx: AuthContext = Depends(get_auth_context)) -> dict[str
     }
 
 
+# --- Coding agent CLIs: versions and updates (providers/harness_updates.py) ---------
+
+def _local_clis_only() -> None:
+    from fastapi import HTTPException
+
+    from cognitrix.tools.utils import HostProcessMode, signed_in_host_process_mode
+
+    if signed_in_host_process_mode() == HostProcessMode.DENY:
+        raise HTTPException(status_code=403, detail='Coding agent CLIs run only in the desktop app, not on this server.')
+
+
+@system_api.get('/system/coding-clis')
+async def coding_clis(refresh: bool = False, _ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+    """Each coding agent CLI on this computer: installed and latest version,
+    how it was installed, and the last update run. ``refresh`` checks again
+    instead of using the last check (kept 10 minutes; latest versions an hour)."""
+    from starlette.concurrency import run_in_threadpool
+
+    from cognitrix.providers import harness_updates
+
+    _local_clis_only()
+    return await run_in_threadpool(harness_updates.status, fresh=refresh)
+
+
+@system_api.get('/system/coding-clis/sandbox')
+async def coding_clis_sandbox(ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+    """The CLIs inside the person's sandbox computer, when it is running. They
+    come with its image (POST /computer/sandbox/update brings a newer one)."""
+    from starlette.concurrency import run_in_threadpool
+
+    from cognitrix.providers import harness_updates
+
+    owner = str(getattr(ctx.user, 'id', None) or getattr(ctx.user, 'email', 'anon'))
+    try:
+        return await run_in_threadpool(harness_updates.sandbox_versions, owner)
+    except Exception as exc:
+        import logging
+
+        logging.getLogger('cognitrix.log').warning("Couldn't read the sandbox computer's CLI versions: %s", exc)
+        return {'enabled': True, 'running': False, 'clis': [], 'error': "Couldn't reach the agents' computer."}
+
+
+class CliUpdateBody(BaseModel):
+    force: bool = False
+    """Update even while the CLI is working in a chat."""
+
+
+@system_api.post('/system/coding-clis/{key}/update')
+async def update_coding_cli(key: str, body: CliUpdateBody | None = None,
+                            _ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+    """Update one CLI with the installer that put it on this computer. Only
+    ever started by the person (Settings › Models and keys)."""
+    from dataclasses import asdict
+
+    from fastapi import HTTPException
+
+    from cognitrix.providers import harness_updates
+
+    _local_clis_only()
+    try:
+        job = harness_updates.start_update(key, force=bool(body and body.force))
+    except harness_updates.UpdateRefused as exc:
+        raise HTTPException(status_code=409 if exc.busy else 400,
+                            detail={'message': exc.message, 'busy': exc.busy}) from None
+    return {'job': asdict(job)}
+
+
 def _pending_questions(user_key: str) -> list[dict[str, Any]]:
     from cognitrix.questions import broker
 

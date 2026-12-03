@@ -15,6 +15,11 @@ on:
       - '.github/workflows/sandbox-image.yml'
   release:
     types: [published]
+  # Weekly, for new coding agent CLI releases: the CLI layer is rebuilt only
+  # when one of them changed (see the clis step), so a quiet week pushes the
+  # same image again.
+  schedule:
+    - cron: '17 6 * * 1'
   workflow_dispatch:
     inputs:
       no_cache:
@@ -46,6 +51,20 @@ jobs:
           echo "tags=$tags" >> "$GITHUB_OUTPUT"
           echo "cache=$image:buildcache" >> "$GITHUB_OUTPUT"
           echo "version=$(sed -n 's/^version = \"\(.*\)\"/\1/p' pyproject.toml | head -1)" >> "$GITHUB_OUTPUT"
+      # Exact versions of the coding agent CLIs baked into the image, so their
+      # layer rebuilds when (and only when) one of them has a new release.
+      - id: clis
+        run: |
+          set -euo pipefail
+          pins=""
+          for pkg in @anthropic-ai/claude-code @openai/codex @google/gemini-cli; do
+            pins="$pins $pkg@$(npm view "$pkg" version)"
+          done
+          agy=$(curl -fsSL https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json \
+            | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+          echo "pins=${pins# }" >> "$GITHUB_OUTPUT"
+          echo "agy=${agy:-latest}" >> "$GITHUB_OUTPUT"
+          echo "Coding agent CLIs:${pins} agy@${agy:-latest}"
       # Layers whose inputs didn't change come from the build cache, so they
       # keep the same digest and people's computers don't download them again
       # (the image is ~3.6 GB; a version bump changes only the last few small
@@ -62,6 +81,8 @@ jobs:
           tags: ${{ steps.tags.outputs.tags }}
           build-args: |
             COGNITRIX_VERSION=${{ steps.tags.outputs.version }}
+            CODING_CLIS=${{ steps.clis.outputs.pins }}
+            AGY_VERSION=${{ steps.clis.outputs.agy }}
           cache-from: type=registry,ref=${{ steps.tags.outputs.cache }}
           cache-to: type=registry,ref=${{ steps.tags.outputs.cache }},mode=max,image-manifest=true,oci-mediatypes=true
           no-cache: ${{ github.event_name == 'workflow_dispatch' && inputs.no_cache }}

@@ -1,0 +1,79 @@
+import axios from 'axios';
+import { api, errorMessage } from '@/lib/api';
+
+/** One coding agent CLI on this computer (GET /system/coding-clis,
+ *  cognitrix/providers/harness_updates.py). */
+export interface CliJob {
+  key: string;
+  status: 'queued' | 'running' | 'updated' | 'unchanged' | 'failed';
+  started_at: number | null;
+  finished_at: number | null;
+  from_version: string | null;
+  to_version: string | null;
+  output: string;
+  message: string;
+}
+
+export interface CodingCli {
+  key: string;
+  label: string;
+  installed: boolean;
+  path: string | null;
+  version: string | null;
+  latest: string | null;
+  /** Who installed it: npm, pnpm, bun, yarn, volta, brew, native, agy, or a
+   *  manual-only one (nix, winget, choco, scoop, mise, unknown). */
+  method: string | null;
+  can_update: boolean;
+  /** The update command to run by hand when Cognitrix can't. */
+  manual: string;
+  update_available: boolean;
+  /** Chats it is working in right now. */
+  busy: number;
+  job: CliJob | null;
+}
+
+export interface CodingClis {
+  clis: CodingCli[];
+  /** Unix seconds. */
+  checked_at: number;
+}
+
+export interface SandboxClis {
+  enabled: boolean;
+  running: boolean;
+  /** A newer sandbox computer image is ready (it brings newer CLIs). */
+  image_update?: boolean;
+  clis: { key: string; label: string; version: string | null; latest: string | null; update_available: boolean }[];
+  error?: string;
+}
+
+export const updating = (cli: CodingCli) => cli.job?.status === 'queued' || cli.job?.status === 'running';
+
+export async function loadCodingClis(refresh = false): Promise<CodingClis> {
+  return (await api.get<CodingClis>('/system/coding-clis', { params: refresh ? { refresh: true } : {} })).data;
+}
+
+export async function loadSandboxClis(): Promise<SandboxClis> {
+  return (await api.get<SandboxClis>('/system/coding-clis/sandbox')).data;
+}
+
+export type UpdateStart = { ok: true; job: CliJob } | { ok: false; busy: boolean; message: string };
+
+/** Ask the engine to update one CLI. A CLI working in a chat is refused
+ *  (busy) unless ``force``. */
+export async function updateCodingCli(key: string, force = false): Promise<UpdateStart> {
+  try {
+    const { data } = await api.post<{ job: CliJob }>(`/system/coding-clis/${encodeURIComponent(key)}/update`, { force });
+    return { ok: true, job: data.job };
+  } catch (err) {
+    if (axios.isAxiosError(err) && err.response?.status === 409) {
+      const detail = (err.response.data as { detail?: { message?: string } })?.detail;
+      return { ok: false, busy: true, message: detail?.message || errorMessage(err) };
+    }
+    const detail = axios.isAxiosError(err) ? (err.response?.data as { detail?: unknown })?.detail : null;
+    const message = detail && typeof detail === 'object' && 'message' in detail
+      ? String((detail as { message: unknown }).message) : errorMessage(err);
+    return { ok: false, busy: false, message };
+  }
+}

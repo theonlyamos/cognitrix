@@ -1,0 +1,79 @@
+import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { CodingAgents } from './CodingAgents';
+
+const { get, post } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
+vi.mock('@/lib/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/api')>()),
+  api: { get, post },
+}));
+
+const base = { path: '/x', busy: 0, job: null, manual: '', can_update: true, update_available: false };
+const clis = [
+  { ...base, key: 'claude-code', label: 'Claude Code', installed: true, version: '2.1.300', latest: '2.1.335', method: 'native', update_available: true, manual: 'claude update' },
+  { ...base, key: 'codex', label: 'Codex', installed: true, version: '0.173.0', latest: '0.173.0', method: 'npm' },
+  { ...base, key: 'gemini-cli', label: 'Gemini CLI', installed: true, version: '0.70.0', latest: '0.72.0', method: 'winget', can_update: false, update_available: true, manual: 'winget upgrade gemini-cli' },
+  { ...base, key: 'copilot-cli', label: 'GitHub Copilot CLI', installed: false, version: null, latest: '1.0.120', method: null, path: null, can_update: false },
+];
+
+function serve(sandbox: object = { enabled: false, running: false, clis: [] }) {
+  get.mockImplementation((url: string) => Promise.resolve({
+    data: url === '/system/coding-clis' ? { clis, checked_at: Date.now() / 1000 }
+      : url === '/system/coding-clis/sandbox' ? sandbox
+        : { version: '0.7.0', desktop: true, harnesses: ['claude-code', 'codex', 'gemini-cli'] },
+  }));
+}
+
+beforeEach(() => {
+  get.mockReset();
+  post.mockReset();
+  serve();
+});
+
+describe('coding agent CLI updates', () => {
+  it('shows installed and latest versions, and updates one on request', async () => {
+    post.mockResolvedValue({ data: { job: { key: 'claude-code', status: 'running', output: '', message: '' } } });
+    render(<CodingAgents />);
+    expect(await screen.findByText(/v2\.1\.300/)).toBeInTheDocument();
+    expect(screen.getByText('2.1.335 is out')).toBeInTheDocument();
+    expect(screen.getByText('UP TO DATE')).toBeInTheDocument();
+    // A WinGet install can't be updated from here: the command to run instead.
+    expect(screen.getByText('UPDATE AVAILABLE')).toBeInTheDocument();
+    expect(screen.getByText('winget upgrade gemini-cli')).toBeInTheDocument();
+    expect(screen.getByText('NOT INSTALLED')).toBeInTheDocument();
+    expect(post).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Update Claude Code to 2.1.335' }));
+    await waitFor(() => expect(post).toHaveBeenCalledWith('/system/coding-clis/claude-code/update', { force: false }));
+    expect(await screen.findByText('UPDATING…')).toBeInTheDocument();
+  });
+
+  it('asks before updating a CLI that is working in a chat', async () => {
+    const busy = { response: { status: 409, data: { detail: { message: 'Claude Code is working in 1 chat right now.', busy: true } } }, isAxiosError: true };
+    post.mockRejectedValueOnce(busy).mockResolvedValueOnce({ data: { job: { key: 'claude-code', status: 'queued', output: '', message: '' } } });
+    render(<CodingAgents />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Update Claude Code to 2.1.335' }));
+    expect(await screen.findByText(/working in 1 chat/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Update anyway' }));
+    await waitFor(() => expect(post).toHaveBeenLastCalledWith('/system/coding-clis/claude-code/update', { force: true }));
+  });
+
+  it("shows the sandbox computer's CLIs and offers its newer image", async () => {
+    serve({ enabled: true, running: true, image_update: true, clis: [
+      { key: 'claude-code', label: 'Claude Code', version: '2.1.200', latest: '2.1.335', update_available: true },
+    ] });
+    post.mockResolvedValue({ data: {} });
+    render(<CodingAgents />);
+    expect(await screen.findByText("In the agents' sandbox computer")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Update the sandbox computer' }));
+    await waitFor(() => expect(post).toHaveBeenCalledWith('/computer/sandbox/update'));
+  });
+
+  it('falls back to the installed list where CLIs can not run (a shared server)', async () => {
+    get.mockImplementation((url: string) => (url.startsWith('/system/coding-clis')
+      ? Promise.reject(new Error('403'))
+      : Promise.resolve({ data: { version: '0.7.0', desktop: false, harnesses: [] } })));
+    render(<CodingAgents />);
+    expect(await screen.findByText('Check again')).toBeInTheDocument();
+    expect(screen.queryByText('Check for updates')).not.toBeInTheDocument();
+  });
+});
