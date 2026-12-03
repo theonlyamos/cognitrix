@@ -30,6 +30,7 @@ const COMMANDS: &[&str] = &[
     "test_notification",
     "check_for_update",
     "install_update",
+    "update_progress",
     "take_pending_link",
 ];
 

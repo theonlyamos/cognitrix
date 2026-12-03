@@ -7,16 +7,53 @@
 //! On Linux only the AppImage can replace itself; .deb and .rpm installs are
 //! updated by downloading the new package.
 
-use std::{thread, time::Duration};
+use std::{
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
+};
 
 use serde::Serialize;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::UpdaterExt;
 
 use crate::engine;
 
 const FIRST_CHECK_AFTER: Duration = Duration::from_secs(90);
 const CHECK_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
+/// How often the download's progress is sent to the window at most.
+const PROGRESS_EVERY: Duration = Duration::from_millis(150);
+
+/// Where an update being installed has got to, sent to the window as the
+/// `update-progress` event and kept so a page opened mid-download can show it.
+#[derive(Clone, Serialize)]
+pub struct UpdateProgress {
+    /// "downloading", then "installing" once the file is checked.
+    phase: &'static str,
+    version: String,
+    /// Bytes downloaded so far.
+    downloaded: u64,
+    /// The download's size, when the server says it.
+    total: Option<u64>,
+}
+
+static PROGRESS: Mutex<Option<UpdateProgress>> = Mutex::new(None);
+
+fn set_progress(app: &AppHandle, progress: Option<UpdateProgress>) {
+    if let Ok(mut slot) = PROGRESS.lock() {
+        *slot = progress.clone();
+    }
+    let _ = app.emit("update-progress", progress);
+}
+
+/// Clears the progress when the install ends any way other than a restart.
+struct ProgressGuard(AppHandle);
+
+impl Drop for ProgressGuard {
+    fn drop(&mut self) {
+        set_progress(&self.0, None);
+    }
+}
 
 #[derive(Serialize)]
 pub struct UpdateInfo {
@@ -67,19 +104,64 @@ pub async fn check_for_update(app: AppHandle) -> Result<UpdateInfo, String> {
     })
 }
 
+/// The update being downloaded or installed right now, if any.
+#[tauri::command]
+pub fn update_progress() -> Option<UpdateProgress> {
+    PROGRESS.lock().ok().and_then(|slot| slot.clone())
+}
+
 /// Download the newest version, stop the engine, install and restart.
+/// Progress goes to the window as `update-progress` events.
 #[tauri::command]
 pub async fn install_update(app: AppHandle) -> Result<(), String> {
     if !enabled(&app) {
         return Err("This build can't update itself. Download the new version instead.".into());
     }
+    {
+        let mut slot = PROGRESS.lock().map_err(|_| "The updater couldn't start.".to_string())?;
+        if slot.is_some() {
+            return Err("The update is already downloading.".into());
+        }
+        // Claim the slot before the check so a second click can't start a second download.
+        *slot = Some(UpdateProgress { phase: "downloading", version: String::new(), downloaded: 0, total: None });
+    }
+    let _guard = ProgressGuard(app.clone());
     let Some(update) = newer(&app).await? else {
         return Err("Cognitrix is already up to date.".into());
     };
+    let version = update.version.clone();
+    set_progress(
+        &app,
+        Some(UpdateProgress { phase: "downloading", version: version.clone(), downloaded: 0, total: None }),
+    );
+    let mut downloaded: u64 = 0;
+    let mut last_sent = Instant::now();
     let bytes = update
-        .download(|_, _| {}, || {})
+        .download(
+            |chunk, total| {
+                downloaded += chunk as u64;
+                let done = total.is_some_and(|t| downloaded >= t);
+                if done || last_sent.elapsed() >= PROGRESS_EVERY {
+                    last_sent = Instant::now();
+                    set_progress(
+                        &app,
+                        Some(UpdateProgress { phase: "downloading", version: version.clone(), downloaded, total }),
+                    );
+                }
+            },
+            || {},
+        )
         .await
         .map_err(|e| format!("The download failed: {e}"))?;
+    set_progress(
+        &app,
+        Some(UpdateProgress {
+            phase: "installing",
+            version: version.clone(),
+            downloaded: bytes.len() as u64,
+            total: Some(bytes.len() as u64),
+        }),
+    );
     // The installer replaces the engine's files, so nothing may be using them.
     engine::stop(&app);
     if let Err(e) = update.install(bytes) {

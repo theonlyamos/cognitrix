@@ -4,7 +4,8 @@ import { api, errorMessage } from '@/lib/api';
 import type { AppList } from '@/lib/hostedApps';
 import { useUser } from '@/context/AppContext';
 import { useOptionalNotifications } from '@/context/NotificationsContext';
-import { desktop, isDesktop, type DesktopSettings, type UpdateInfo } from '@/lib/desktop';
+import { describeUpdateProgress } from '@/lib/updateProgress';
+import { desktop, isDesktop, onDesktopEvent, type DesktopSettings, type UpdateInfo, type UpdateProgress } from '@/lib/desktop';
 import { Toggle, NotificationPrefsCard } from '@/pages/Notifications';
 import { useT, type MessageKey, tr } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
@@ -342,12 +343,35 @@ const RELEASES_URL = 'https://github.com/theonlyamos/cognitrix/releases/latest';
 const reason = (err: unknown, fallback: string) =>
   (typeof err === 'string' ? err : err instanceof Error ? err.message : fallback);
 
+function UpdateProgressBar({ progress }: { progress: UpdateProgress }) {
+  const { text, percent } = describeUpdateProgress(progress);
+  return (
+    <div className="px-3.5 pb-3">
+      <div
+        role="progressbar"
+        aria-label={tr('ui.settings.updates.progressLabel')}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={percent ?? undefined}
+        aria-valuetext={text}
+        className="h-1.5 overflow-hidden rounded-full bg-line"
+      >
+        {percent === null
+          ? <div className="h-full w-1/3 animate-pulse rounded-full bg-accent" />
+          : <div className="h-full rounded-full bg-accent transition-[width] duration-150" style={{ width: `${percent}%` }} />}
+      </div>
+      <p className="mt-1.5 font-mono text-[12px] text-fg-dim" aria-live="polite">{text}</p>
+    </div>
+  );
+}
+
 /** Settings › Desktop app: the installed version and the button that updates it. */
 function UpdateRow() {
   const [info, setInfo] = useState<UpdateInfo | null>(null);
   const [state, setState] = useState<'idle' | 'checking' | 'installing'>('checking');
   const [error, setError] = useState<string | null>(null);
   const [checked, setChecked] = useState(false);
+  const [progress, setProgress] = useState<UpdateProgress | null>(null);
 
   const check = async (byHand: boolean) => {
     setState('checking');
@@ -358,20 +382,37 @@ function UpdateRow() {
     } catch (err) {
       setError(reason(err, tr('ui.settings.couldnTCheckForUpdates')));
     } finally {
-      setState('idle');
+      setState((s) => (s === 'installing' ? s : 'idle'));
     }
   };
 
-  useEffect(() => { void check(false); }, []);
+  useEffect(() => {
+    let live = true;
+    let stop = () => {};
+    void onDesktopEvent<UpdateProgress | null>('update-progress', (p) => {
+      if (!live) return;
+      setProgress(p);
+      // null = the install ended without a restart (failed or refused): let it be tried again.
+      setState((s) => (p ? 'installing' : s === 'installing' ? 'idle' : s));
+    }).then((off) => { if (live) stop = off; else off(); });
+    // An update started before this page opened keeps going: pick up where it is.
+    void desktop.updateProgress().then((p) => {
+      if (live && p) { setProgress(p); setState('installing'); }
+    });
+    void check(false);
+    return () => { live = false; stop(); };
+  }, []);
 
   const install = async () => {
     setState('installing');
     setError(null);
+    setProgress(null);
     try {
       await desktop.installUpdate();
     } catch (err) {
       setError(reason(err, tr('ui.settings.theUpdateCouldnTBe')));
       setState('idle');
+      setProgress(null);
     }
   };
 
@@ -383,23 +424,29 @@ function UpdateRow() {
         ? tr('ui.settings.updates.versionReady', { version: info.available })
         : checked ? tr('ui.settings.updates.newest') : tr('ui.settings.updates.checksTwiceADay');
 
+  const installing = state === 'installing';
+  const busyLabel = progress?.phase === 'installing' ? tr('ui.settings.installing') : tr('ui.settings.downloading');
+
   return (
     <>
       <SettingRow label={tr('ui.settings.versionCurrent', { current: info?.current ?? '…' })} detail={detail}>
         {info && !info.enabled && (
           <button type="button" onClick={() => void desktop.openExternal(RELEASES_URL)} className={buttonClass}>{tr('ui.settings.openReleases')}</button>
         )}
-        {info?.enabled && !info.available && (
+        {info?.enabled && !info.available && !installing && (
           <button type="button" onClick={() => void check(true)} disabled={state !== 'idle'} className={buttonClass}>
             {state === 'checking' ? tr('ui.settings.checking') : tr('ui.settings.checkForUpdates')}
           </button>
         )}
-        {info?.enabled && info.available && (
+        {((info?.enabled && info.available) || installing) && (
           <button type="button" onClick={() => void install()} disabled={state !== 'idle'} className={buttonClass}>
-            {state === 'installing' ? tr('ui.settings.installing') : tr('ui.settings.installAndRestart')}
+            {installing ? busyLabel : tr('ui.settings.installAndRestart')}
           </button>
         )}
       </SettingRow>
+      {installing && (
+        <UpdateProgressBar progress={progress ?? { phase: 'downloading', version: info?.available ?? '', downloaded: 0, total: null }} />
+      )}
       {error && <p role="alert" className="px-3.5 py-2 text-[12.5px] text-danger-ink">{error}</p>}
     </>
   );
