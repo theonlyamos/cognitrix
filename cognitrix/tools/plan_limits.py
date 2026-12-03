@@ -69,9 +69,10 @@ def describe(snapshot: dict[str, Any], cli: str = '', model: str = '') -> str:
         if hit:
             back = _when(hit.get('resets_at'))
             lines.append('  OUT OF USAGE' + (f' until {back}' if back else '') + (f": {hit['message']}" if hit.get('message') else ''))
-        if model or (cli and c['key'] == cli):
+        if model and cli and c['key'] == cli:
+            # Only for a named model: with none, which model the CLI would use isn't known here.
             state = harness_limits.blocking(c['key'], model)
-            name = model or 'its default model'
+            name = model
             if state['blocked']:
                 back = _when(state['back_at'])
                 lines.append(f'  A turn on {name} is blocked' + (f' until {back}.' if back else ' (no reset time known).'))

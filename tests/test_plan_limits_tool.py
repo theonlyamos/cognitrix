@@ -40,6 +40,8 @@ def test_describes_each_window_and_a_model_week():
     fable = describe(hl.snapshot(), 'claude-code', 'claude-fable-5-2')
     assert 'A turn on claude-fable-5-2 is blocked until' in fable and 'Codex' not in fable
     assert 'A turn on sonnet can run now.' in describe(hl.snapshot(), 'claude-code', 'sonnet')
+    # No model named: no claim about which model is blocked.
+    assert 'A turn on' not in describe(hl.snapshot(), 'claude-code')
 
 
 async def test_the_tool_reads_and_refuses_on_a_shared_server(monkeypatch):
