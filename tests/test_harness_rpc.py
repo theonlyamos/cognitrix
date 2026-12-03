@@ -139,7 +139,8 @@ def _launcher(tmp_path, key: str, source: str, *extra: str):
     return launcher, log
 
 
-async def _turn(tmp_path, key: str, answers: dict[str, bool], messages=('hello',), session_id='chat-1'):
+async def _turn(tmp_path, key: str, answers: dict[str, bool], messages=('hello',), session_id='chat-1',
+                system: str = ''):
     from cognitrix.providers.base import LLM
 
     asked: list[tuple[str, dict]] = []
@@ -158,7 +159,9 @@ async def _turn(tmp_path, key: str, answers: dict[str, bool], messages=('hello',
                                   'type': 'object', 'properties': {}}}},),
                           call_tool=call_tool, approve=approve))
     last = None
-    async for item in h.stream(llm, [{'role': 'user', 'content': m} for m in messages]):
+    sent = [{'role': 'system', 'content': system}] if system else []
+    sent += [{'role': 'user', 'content': m} for m in messages]
+    async for item in h.stream(llm, sent):
         last = item
     return last, asked
 
@@ -206,6 +209,26 @@ async def test_codex_asks_through_cards(workdir, tmp_path, monkeypatch):
 
     last, _ = await _turn(tmp_path, 'codex', {}, messages=('hello', 'again'))
     assert any('"thread/resume"' in line for line in log.read_text().splitlines())
+
+
+@pytest.mark.asyncio
+async def test_codex_starts_a_new_thread_when_the_prompt_changes(workdir, tmp_path, monkeypatch):
+    launcher, log = _launcher(tmp_path, 'codex', FAKE_CODEX, str(tmp_path / 'a.py'))
+    monkeypatch.setenv('COGNITRIX_CODEX_PATH', str(launcher))
+
+    await _turn(tmp_path, 'codex', {}, system='Be brief.')
+    lines = log.read_text().splitlines()
+    start = next(line for line in lines if '"thread/start"' in line)
+    # Codex keeps the person's own developer instructions; ours go in the message.
+    assert 'developerInstructions' not in start
+    assert 'Be brief.' in next(line for line in lines if '"turn/start"' in line)
+
+    # Codex keeps a thread's first instructions on resume, so an edit starts a new thread.
+    await _turn(tmp_path, 'codex', {}, messages=('hello', 'again'), system='Answer in French.')
+    lines = log.read_text().splitlines()
+    assert not any('"thread/resume"' in line for line in lines)
+    assert sum('"thread/start"' in line for line in lines) == 2
+    assert 'Answer in French.' in [line for line in lines if '"turn/start"' in line][-1]
 
 
 def test_permission_mapping():
