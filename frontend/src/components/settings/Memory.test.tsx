@@ -178,30 +178,53 @@ describe('import from coding agents', () => {
     expect(screen.queryByRole('button', { name: 'Import from coding agents' })).not.toBeInTheDocument();
   });
 
-  it('shows what it found and imports from every computer in one click', async () => {
-    lib.codingAgentSources.mockResolvedValue({
-      local: true,
-      computers: [
-        { where: 'This computer', found: [{ harness: 'claude-code', label: 'Claude Code', files: ['~/.claude/CLAUDE.md'] }] },
-        { where: 'Work PC', found: [{ harness: 'codex', label: 'Codex', files: ['~/.codex/AGENTS.md'] }] },
-      ],
-    });
-    lib.importCodingAgents.mockResolvedValue({
-      proposed: 3, duplicates: 0, skipped: [],
-      sources: [
-        { where: 'This computer', harness: 'claude-code', label: 'Claude Code', files: 1, proposed: 2 },
-        { where: 'Work PC', harness: 'codex', label: 'Codex', files: 1, proposed: 1 },
-      ],
-      computers: [
-        { where: 'This computer', found: [{ harness: 'claude-code', label: 'Claude Code', files: ['~/.claude/CLAUDE.md'] }] },
-        { where: 'Laptop', error: 'offline' },
-      ],
-    });
+  const sources = {
+    local: true,
+    reader: { key: 'anthropic/claude-haiku-5-5', provider: 'anthropic', provider_label: 'Anthropic', model: 'claude-haiku-5-5', on_device: false },
+    computers: [
+      { id: 'local', where: 'This computer', found: [{ harness: 'claude-code', label: 'Claude Code', files: [
+        { path: '~/.claude/CLAUDE.md', chars: 120 }, { path: '~/.claude/rules/private.md', chars: 40 }] }] },
+      { id: 'pc1', where: 'Work PC', found: [{ harness: 'codex', label: 'Codex', files: [{ path: '~/.codex/AGENTS.md', chars: 80 }] }] },
+      { id: 'pc2', where: 'Laptop', error: 'offline' },
+    ],
+  };
+  const result = {
+    proposed: 3, duplicates: 0, skipped: [], reader: sources.reader,
+    sources: [
+      { where: 'This computer', harness: 'claude-code', label: 'Claude Code', files: 1, proposed: 2 },
+      { where: 'Work PC', harness: 'codex', label: 'Codex', files: 1, proposed: 1 },
+    ],
+    computers: [{ id: 'pc2', where: 'Laptop', error: 'offline' }],
+  };
+
+  it('shows the files and who reads them before sending anything, and sends only what stays ticked', async () => {
+    lib.codingAgentSources.mockResolvedValue(sources);
+    lib.importCodingAgents.mockResolvedValue(result);
     renderSettings();
     expect(await screen.findByText('(Claude Code, Codex)')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Import from coding agents' }));
-    await waitFor(() => expect(lib.importCodingAgents).toHaveBeenCalled());
+    expect(await screen.findByText('~/.claude/rules/private.md')).toBeInTheDocument();
+    expect(screen.getByText(/sent to Anthropic/)).toBeInTheDocument();
+    expect(screen.getByText(/Laptop: offline/)).toBeInTheDocument();
+    expect(lib.importCodingAgents).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('checkbox', { name: /private\.md/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Send 2 files to Anthropic' }));
+    await waitFor(() => expect(lib.importCodingAgents).toHaveBeenCalledWith({
+      files: [{ computer: 'local', paths: ['~/.claude/CLAUDE.md'] }, { computer: 'pc1', paths: ['~/.codex/AGENTS.md'] }],
+      mode: 'model', reader: 'anthropic/claude-haiku-5-5',
+    }));
     expect(await screen.findByText(/3 memories from Claude Code, Codex waiting for your OK.*Couldn't read Laptop: offline\./)).toBeInTheDocument();
+  });
+
+  it('can read on this device only, sending nothing to a model', async () => {
+    lib.codingAgentSources.mockResolvedValue(sources);
+    lib.importCodingAgents.mockResolvedValue(result);
+    renderSettings();
+    fireEvent.click(await screen.findByRole('button', { name: 'Import from coding agents' }));
+    fireEvent.click(await screen.findByRole('radio', { name: /On this device only/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Import 3 files' }));
+    await waitFor(() => expect(lib.importCodingAgents).toHaveBeenCalledWith(expect.objectContaining({ mode: 'local' })));
+    expect(lib.importCodingAgents.mock.calls[0][0]).not.toHaveProperty('reader');
   });
 });
 

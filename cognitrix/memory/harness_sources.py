@@ -151,15 +151,20 @@ def _shown(path: Path, home: Path) -> str:
         return str(path)
 
 
-def scan(home: Path | None = None, env: dict[str, str] | None = None, *, with_text: bool = True) -> dict[str, Any]:
+def scan(home: Path | None = None, env: dict[str, str] | None = None, *, with_text: bool = True,
+         only: Any = None) -> dict[str, Any]:
     """What each CLI keeps on this computer.
 
     ``{'harnesses': [{'harness', 'label', 'installed', 'files': [{'path',
     'chars', 'text'?}]}], 'chars': n}``. A file two CLIs share (Gemini CLI and
     Antigravity CLI both read ~/.gemini/GEMINI.md) is read once, under the
     first; the second lists it with ``'shared': True`` and no text.
+
+    ``only``: the paths (as listed, ``~/...``) the person picked; any other
+    file is left out, never read.
     """
     home = Path(home) if home is not None else Path.home()
+    picked = None if only is None else {str(p) for p in only if isinstance(p, str)}
     seen: set[str] = set()
     total = 0
     out = []
@@ -169,6 +174,8 @@ def scan(home: Path | None = None, env: dict[str, str] | None = None, *, with_te
         for path in candidates[:MAX_FILES * 2]:
             if len(files) >= MAX_FILES:
                 break
+            if picked is not None and _shown(path, home) not in picked:
+                continue
             try:
                 ident = os.path.normcase(str(path.resolve()))
             except OSError:

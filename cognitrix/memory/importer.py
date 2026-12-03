@@ -247,13 +247,13 @@ def _harness_material(harness: dict[str, Any]) -> str:
     return '\n\n'.join(parts)[:MAX_IMPORT_CHARS]
 
 
-async def import_from_harnesses(user_id: str, scans: list[dict[str, Any]]) -> dict[str, Any]:
+async def import_from_harnesses(user_id: str, scans: list[dict[str, Any]], *, llm: Any = None) -> dict[str, Any]:
     """Propose memories from what the coding agent CLIs keep on each computer.
 
     ``scans`` is ``[{'where': 'This computer', 'harnesses': [...]}]`` with each
     computer's ``harness_sources.scan``. Each CLI on each computer is read on
-    its own, so the result can say what came from where."""
-    llm = await _llm(user_id)
+    its own, so the result can say what came from where. ``llm`` is the model
+    the person saw and agreed to; None reads line by line, sending nothing."""
     total = {'proposed': 0, 'duplicates': 0, 'skipped': [], 'left_out': 0}
     sources = []
     read_by = 'model' if llm is not None else 'lines'

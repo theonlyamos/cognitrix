@@ -14,6 +14,7 @@ import { tr } from '@/lib/i18n';
 import { MemoryCards } from '@/components/settings/MemoryCards';
 import { AboutYouCard, DreamSection, MemoryHistory, NotionBackupSection } from '@/components/settings/MemoryDream';
 import { ReviewSection } from '@/components/settings/MemoryReview';
+import { CodingAgentReview, type CodingAgentPick } from '@/components/settings/CodingAgentReview';
 
 interface AgentLite { id: string; name: string }
 
@@ -37,6 +38,7 @@ export function MemorySettings() {
   const [confirmAll, setConfirmAll] = useState(false);
   const [importing, setImporting] = useState(false);
   const [agentSources, setAgentSources] = useState<CodingAgentSources | null>(null);
+  const [reviewing, setReviewing] = useState<CodingAgentSources | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
 
@@ -90,17 +92,18 @@ export function MemorySettings() {
     if (!r.proposed && !r.duplicates) parts.splice(0, 1, tr('ui.settings.memory.nothingWorthKeepingWasFound', { what }));
     setNotice(parts.join(' '));
   };
-  const importFromCodingAgents = () => void run(async () => {
-    const result = await importCodingAgents();
+  const openCodingAgentReview = () => void run(async () => {
+    setReviewing(await codingAgentSources());
+  }, tr('ui.settings.memory.couldNotLookForCodingAgents'));
+  const importFromCodingAgents = (pick: CodingAgentPick) => void run(async () => {
+    const result = await importCodingAgents(pick);
+    setReviewing(null);
     const labels = [...new Set(result.sources.map((x) => x.label))];
     proposedNotice(result, labels.join(', ') || tr('ui.settings.memory.yourCodingAgents'));
     const missed = unreachable(result.computers);
     if (missed) setNotice((n) => `${n ?? ''} ${missed}`.trim());
-    setAgentSources((old) => ({ local: old?.local ?? false, computers: result.computers }));
   }, tr('ui.settings.memory.couldNotImportThoseMemories'));
   const foundLabels = [...new Set((agentSources?.computers ?? []).flatMap((c) => (c.found ?? []).map((h) => h.label)))];
-  const foundWhere = (agentSources?.computers ?? []).filter((c) => c.found?.length)
-    .map((c) => `${c.where}: ${(c.found ?? []).map((h) => `${h.label} (${h.files.join(', ')})`).join('; ')}`).join('\n');
   const canReadAgents = !!agentSources && (agentSources.local || (agentSources.computers?.length ?? 0) > 0);
   const chips = [
     { id: 'all', label: tr('ui.settings.memory.all') },
@@ -213,6 +216,10 @@ export function MemorySettings() {
             }, tr('ui.settings.memory.couldNotImportThoseMemories'))} />
         )}
 
+        {reviewing && (
+          <CodingAgentReview sources={reviewing} busy={busy} onCancel={() => setReviewing(null)} onImport={importFromCodingAgents} />
+        )}
+
         {saved.length === 0 ? (
           <p className="rounded-[10px] border border-line bg-panel px-3.5 py-4 text-[13px] leading-relaxed text-fg-dim">
             {tr('ui.settings.memory.nothingSavedYetTellAn_b1ac')}
@@ -255,9 +262,8 @@ export function MemorySettings() {
         {canReadAgents && (
           <span className="inline-flex items-center gap-1.5">
             <button type="button" disabled={busy} className="text-fg-dim hover:text-fg hover:underline disabled:opacity-60"
-              title={foundWhere || undefined}
-              onClick={() => { setError(null); setNotice(null); importFromCodingAgents(); }}>
-              {busy ? tr('ui.settings.memory.reading') : tr('ui.settings.memory.importFromCodingAgents')}
+              onClick={() => { setError(null); setNotice(null); openCodingAgentReview(); }}>
+              {tr('ui.settings.memory.importFromCodingAgents')}
             </button>
             <span className="text-[11.5px] text-fg-dim">
               {foundLabels.length ? `(${foundLabels.join(', ')})` : tr('ui.settings.memory.noneFoundYet')}

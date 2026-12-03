@@ -560,7 +560,9 @@ async def _run_harness_call(call_id: Any, args: dict[str, Any], fail) -> dict[st
     they started in Settings › Memory. Only the CLIs' own fixed files."""
     from cognitrix.memory import harness_sources
     try:
-        out = await asyncio.to_thread(harness_sources.scan, with_text=not args.get('preview'))
+        only = args.get('only')
+        only = [str(p) for p in only[:500]] if isinstance(only, list) else None
+        out = await asyncio.to_thread(harness_sources.scan, with_text=not args.get('preview'), only=only)
     except Exception as exc:
         return fail('failed', str(exc))
     _log({'at': time.time(), 'tool': HARNESS_MEMORY, 'ok': True, 'preview': bool(args.get('preview')),

@@ -118,30 +118,54 @@ export async function importMemories(text: string): Promise<ImportResult> {
   return (await api.post<ImportResult>('/memories/import', { text })).data;
 }
 
+export interface CodingAgentFile {
+  path: string;
+  chars: number;
+  /** Another CLI on the same computer reads the same file; it is sent once. */
+  shared?: boolean;
+}
+
 export interface CodingAgentComputer {
+  /** 'local' for the desktop app's own computer, else the paired PC's id. */
+  id: string;
   where: string;
   error?: string;
-  found?: { harness: string; label: string; files: string[] }[];
+  found?: { harness: string; label: string; files: CodingAgentFile[] }[];
+}
+
+/** The model that would read the files, and who runs it. */
+export interface CodingAgentReader {
+  key: string;
+  provider: string;
+  provider_label: string;
+  model: string;
+  on_device: boolean;
 }
 
 export interface CodingAgentSources {
   computers: CodingAgentComputer[];
   local: boolean;
+  reader: CodingAgentReader | null;
 }
 
 export interface CodingAgentImport extends ImportResult {
   sources: { where: string; harness: string; label: string; files: number; proposed: number }[];
   computers: CodingAgentComputer[];
+  reader: CodingAgentReader | null;
 }
 
-/** Which coding agent CLIs (Claude Code, Codex, ...) keep memory files on your computers. */
+/** Which coding agent CLIs keep memory files on your computers, and which model would read them. Sends nothing. */
 export async function codingAgentSources(): Promise<CodingAgentSources> {
   return (await api.get<CodingAgentSources>('/memories/import/coding-agents')).data;
 }
 
-/** Read every coding agent CLI's memory and instruction files into memories waiting for your OK. */
-export async function importCodingAgents(): Promise<CodingAgentImport> {
-  return (await api.post<CodingAgentImport>('/memories/import/coding-agents', {})).data;
+/** Read the picked files into memories waiting for your OK: with the named model, or line by line ('local', nothing sent). */
+export async function importCodingAgents(body: {
+  files: { computer: string; paths: string[] }[];
+  mode: 'model' | 'local';
+  reader?: string;
+}): Promise<CodingAgentImport> {
+  return (await api.post<CodingAgentImport>('/memories/import/coding-agents', body)).data;
 }
 
 /** Read the old automatic memory into memories waiting for your OK. */

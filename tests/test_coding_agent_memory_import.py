@@ -117,12 +117,18 @@ async def test_a_paired_pc_reads_them_only_with_its_files_power(tmp_path, monkey
 
 
 class _FakeLLM:
+    provider = 'anthropic'
+    model = 'claude-haiku-5-5'
+    base_url = ''
+
     def __init__(self):
         self.seen: list[str] = []
+        self.material: list[str] = []
 
     async def __call__(self, messages, stream=False):
         material = messages[-1]['content']
         self.seen.append(messages[0]['content'])
+        self.material.append(material)
         facts = [line[2:].strip() for line in material.splitlines() if line.startswith('- ')]
         return SimpleNamespace(error=None, llm_response=json.dumps(facts))
 
@@ -167,20 +173,71 @@ async def test_import_on_the_desktop_proposes_facts_per_cli(db, tmp_path, monkey
     user = await _user()
     preview = await harness_import.preview(str(user.id))
     assert preview['local'] is True
-    labels = [h['label'] for h in preview['computers'][0]['found']]
+    assert preview['reader'] == {'key': 'anthropic/claude-haiku-5-5', 'provider': 'anthropic',
+                                 'provider_label': 'Anthropic', 'model': 'claude-haiku-5-5', 'on_device': False}
+    assert llm.seen == []  # looking sends nothing
+    local = preview['computers'][0]
+    assert local['id'] == 'local'
+    labels = [h['label'] for h in local['found']]
     assert labels == ['Claude Code', 'Codex', 'Gemini CLI', 'GitHub Copilot CLI', 'OpenCode', 'Antigravity CLI']
+    assert 'text' not in json.dumps(local)
+    paths = [f['path'] for h in local['found'] for f in h['files'] if not f.get('shared')]
 
-    result = await harness_import.run(str(user.id))
-    assert result['proposed'] >= 10
+    # A model change after the preview: refused, nothing sent.
+    with pytest.raises(importer.ImportFailed, match='model changed'):
+        await harness_import.run(str(user.id), [{'computer': 'local', 'paths': paths}], use_model=True,
+                                 reader_key='openai/gpt-6.2-sol')
+    assert llm.seen == []
+
+    # Untick the private rules file: never read, never sent.
+    kept = [p for p in paths if p != '~/.claude/rules/style.md']
+    result = await harness_import.run(str(user.id), [{'computer': 'local', 'paths': kept}], use_model=True,
+                                      reader_key=preview['reader']['key'])
+    assert 'British spelling' not in ''.join(llm.material)
+    assert result['proposed'] >= 9 and result['reader']['provider'] == 'anthropic'
     by_label = {s['label']: s['proposed'] for s in result['sources']}
-    assert by_label['Claude Code'] == 4 and by_label['Codex'] == 2
+    assert by_label['Claude Code'] == 3 and by_label['Codex'] == 2
     assert 'coding agent CLIs' in llm.seen[0]  # the model is told what it's reading
     rows = await saved.list_memories(str(user.id))
     assert rows and all(r.pending and r.source == 'import' for r in rows)
     assert 'Prefers short answers.' in {r.content for r in rows}
+    assert 'Uses British spelling.' not in {r.content for r in rows}
 
-    again = await harness_import.run(str(user.id))
-    assert again['proposed'] == 0 and again['duplicates'] >= 10
+    again = await harness_import.run(str(user.id), [{'computer': 'local', 'paths': kept}], use_model=True,
+                                     reader_key=preview['reader']['key'])
+    assert again['proposed'] == 0 and again['duplicates'] >= 9
+
+
+async def test_on_device_reading_sends_nothing_to_a_model(db, tmp_path, monkeypatch):
+    from cognitrix.memory import saved
+
+    home = _fake_home(tmp_path / 'home')
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: home))
+    for var in ('CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'COPILOT_HOME', 'XDG_CONFIG_HOME'):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
+    llm = _FakeLLM()
+
+    async def fake_llm(user_id):
+        return llm
+    monkeypatch.setattr(importer, '_llm', fake_llm)
+    user = await _user()
+    result = await harness_import.run(str(user.id), [{'computer': 'local', 'paths': ['~/.codex/AGENTS.md']}],
+                                      use_model=False)
+    assert llm.seen == [] and result['read_by'] == 'lines' and result['reader'] is None
+    assert {r.content for r in await saved.list_memories(str(user.id))} == {'Uses pnpm, not npm.'}
+    with pytest.raises(importer.ImportFailed, match='Pick at least one'):
+        await harness_import.run(str(user.id), [], use_model=False)
+
+
+def test_who_reads_says_when_the_model_runs_on_this_computer():
+    view = harness_import.reader_view
+    assert view(SimpleNamespace(provider='ollama', model='llama4', base_url=''))['on_device'] is True
+    assert view(SimpleNamespace(provider='openai', model='m', base_url='http://127.0.0.1:1234/v1'))['on_device'] is True
+    assert view(SimpleNamespace(provider='ollama', model='m', base_url='https://ollama.example.com'))['on_device'] is False
+    cc = view(SimpleNamespace(provider='claude-code', model='claude-sonnet-5-5', base_url=''))
+    assert cc['provider_label'] == 'Claude Code' and cc['on_device'] is False
+    assert view(None) is None
 
 
 async def test_a_hosted_server_never_reads_its_own_home(db, tmp_path, monkeypatch):
@@ -188,9 +245,13 @@ async def test_a_hosted_server_never_reads_its_own_home(db, tmp_path, monkeypatc
     monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
     monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
     user = await _user()
-    assert (await harness_import.preview(str(user.id))) == {'computers': [], 'local': False}
-    with pytest.raises(importer.ImportFailed, match='Pair your PC'):
-        await harness_import.run(str(user.id))
+    async def no_llm(user_id):
+        return None
+    monkeypatch.setattr(importer, '_llm', no_llm)
+    assert (await harness_import.preview(str(user.id))) == {'computers': [], 'local': False, 'reader': None}
+    with pytest.raises(importer.ImportFailed, match="can't read files on your computer"):
+        await harness_import.run(str(user.id), [{'computer': 'local', 'paths': ['~/.claude/CLAUDE.md']}],
+                                 use_model=False)
 
 
 async def test_paired_pcs_are_read_and_unreachable_ones_named(db, monkeypatch):
@@ -210,13 +271,18 @@ async def test_paired_pcs_are_read_and_unreachable_ones_named(db, monkeypatch):
 
     async def call(device_id, tool, args, *, power, timeout=0, ctx=None):
         calls.append((device_id, tool, power))
+        assert device_id != 'br'  # never the browser
         if device_id == 'pc2':
             raise DeviceUnavailable('offline')
         if device_id == 'pc3':
             return "Error: __harness_memory__ doesn't run on a paired PC."
+        assert args['only'] == ['~/.codex/AGENTS.md']
+        # Even if a (older) PC sent more than was picked, only the picked file is used.
         return json.dumps({'harnesses': [{'harness': 'codex', 'label': 'Codex', 'installed': True,
                                           'files': [{'path': '~/.codex/AGENTS.md', 'chars': 20,
-                                                     'text': '- Uses pnpm, not npm.'}]}], 'chars': 20})
+                                                     'text': '- Uses pnpm, not npm.'},
+                                                    {'path': '~/.codex/memories/x.md', 'chars': 20,
+                                                     'text': '- Secret plan.'}]}], 'chars': 40})
     monkeypatch.setattr(hub, 'call', call)
 
     async def no_llm(user_id):
@@ -224,10 +290,13 @@ async def test_paired_pcs_are_read_and_unreachable_ones_named(db, monkeypatch):
     monkeypatch.setattr(importer, '_llm', no_llm)
 
     user = await _user()
-    result = await harness_import.run(str(user.id))
-    assert {c[0] for c in calls} == {'pc1', 'pc2', 'pc3'}  # never the browser
+    pick = [{'computer': d, 'paths': ['~/.codex/AGENTS.md']} for d in ('pc1', 'pc2', 'pc3')]
+    result = await harness_import.run(str(user.id), pick, use_model=False)
+    assert {c[0] for c in calls} == {'pc1', 'pc2', 'pc3'}
     assert all(c[2] == 'files' for c in calls)
     assert result['proposed'] == 1 and result['sources'][0]['where'] == 'Work PC'
+    with pytest.raises(importer.ImportFailed, match='no longer paired'):
+        await harness_import.run(str(user.id), [{'computer': 'br', 'paths': ['~/.codex/AGENTS.md']}], use_model=False)
     errors = {c['where']: c.get('error') for c in result['computers']}
     assert errors == {'Work PC': None, 'Laptop': 'offline', 'Old PC': 'update Cognitrix on that PC to read from it'}
 
@@ -250,3 +319,18 @@ async def test_a_pc_answer_stays_whole_json_under_the_hub_limit(tmp_path, monkey
     data = json.loads(reply['text'])
     assert data['harnesses'][0]['files'][0]['text'].startswith('记')
     assert paired.MAX_RESULT_CHARS == 200_000
+
+
+async def test_a_pc_reads_only_the_picked_files(tmp_path, monkeypatch):
+    from cognitrix.computer.paired import HARNESS_MEMORY
+    from cognitrix.computer.paired.connector import run_call
+
+    _fake_home(tmp_path)
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
+    for var in ('CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'COPILOT_HOME', 'XDG_CONFIG_HOME'):
+        monkeypatch.delenv(var, raising=False)
+    reply = await run_call({'powers': ['files']}, {'id': 'a', 'tool': HARNESS_MEMORY,
+                                                   'args': {'only': ['~/.codex/AGENTS.md']}})
+    data = json.loads(reply['text'])
+    read = [f['path'] for h in data['harnesses'] for f in h['files']]
+    assert read == ['~/.codex/AGENTS.md'] and data['chars'] == len('- Uses pnpm, not npm.')
