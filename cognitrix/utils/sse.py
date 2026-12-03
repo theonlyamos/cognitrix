@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import time
+from typing import Any
 
 from fastapi import Request
 from sse_starlette.sse import EventSourceResponse
@@ -126,6 +127,19 @@ async def _settle_background_task(task: asyncio.Task) -> BaseException | None:
         return error
     return None
 
+
+
+def apply_team_choice(session: Any, choice: Any) -> bool:
+    """Project team switched on or off for a project chat's message
+    (cognitrix/projects/team.py). Compared with the saved value as it is:
+    None (the default) is not "off", so an explicit off on a new chat is
+    kept too. True when the chat changed and should be saved."""
+    if session is None or not isinstance(choice, bool) or not getattr(session, 'project_id', None):
+        return False
+    if getattr(session, 'project_team', None) is choice:
+        return False
+    session.project_team = choice
+    return True
 
 class SSEManagerCapacityError(RuntimeError):
     """Raised when no idle SSE manager can be reclaimed safely."""
@@ -695,13 +709,8 @@ class SSEManager:
                 if session is not None and not requested_sid and action.get('computer'):
                     session.computer = str(action['computer'])
                 # Project team on or off (cognitrix/projects/team.py): only in a project.
-                if session is not None and isinstance(action.get('project_team'), bool) \
-                        and getattr(session, 'project_id', None) \
-                        and bool(session.project_team) != action['project_team']:
-                    session.project_team = action['project_team']
-                    if requested_sid:
-                        await Session.update_one({'id': str(session.id)},
-                                                 {'project_team': action['project_team']})
+                if apply_team_choice(session, action.get('project_team')) and requested_sid:
+                    await Session.update_one({'id': str(session.id)}, {'project_team': session.project_team})
             except Exception:
                 logger.exception('Failed to resolve chat session')
                 await emit({
@@ -820,7 +829,7 @@ class SSEManager:
                 # the job across workers and may start them without asking.
                 from cognitrix.tools.swarm import swarm_requested
 
-                swarm_token = swarm_requested.set(True)
+                swarm_token = swarm_requested.set(True if action.get('swarm') is True else 'default')
             if execution_mode == 'task':
                 await emit({
                     'type': 'status',

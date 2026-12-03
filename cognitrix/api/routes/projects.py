@@ -186,13 +186,13 @@ class TeamBody(BaseModel):
 
 
 async def _team_view(session: Any, owner: str) -> dict[str, Any]:
-    from cognitrix.projects.team import can_lead, team_agents
+    from cognitrix.projects.team import can_lead, team_agents, team_on
 
     project = await store.project_of(owner, session.project_id) if session.project_id else None
     agents = await team_agents(project, owner) if project is not None else []
     available = can_lead(project, agents)
     return {
-        'on': bool(getattr(session, 'project_team', None)) and available,
+        'on': team_on(session) and available,
         'available': available,
         'team': [{'id': str(a.id), 'name': str(a.name or '')} for a in agents],
     }

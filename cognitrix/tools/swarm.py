@@ -20,7 +20,10 @@ SWARM_TOOL_CATEGORIES = frozenset({SWARM_TOOL_CATEGORY, SWARM_WORKER_TOOL_CATEGO
 
 # Set for a turn the person sent with the Swarm switch on: the lead may start
 # any number of workers (inside the limits) without asking first.
-swarm_requested: contextvars.ContextVar[bool] = contextvars.ContextVar('swarm_requested', default=False)
+# True when the person turned Swarm on for the message (it may start more
+# workers than "Start without asking" allows); 'default' when a project chat
+# has it on by default (it plans in parts, the usual limit holds).
+swarm_requested: contextvars.ContextVar[bool | str] = contextvars.ContextVar('swarm_requested', default=False)
 
 SWARM_MODE_NOTE = (
     'Swarm is on for this message: split the job across workers with Spawn Workers '
@@ -98,14 +101,17 @@ async def _team_roles(current: Any, user_key: str, lead: Any, specs: list[Any]) 
     """In a Project team chat, every worker is one of the project's agents.
 
     Sets each spec's agent and returns the project id ('' outside a team)."""
-    if not getattr(current, 'project_team', None) or not getattr(current, 'project_id', None):
+    from cognitrix.projects.team import can_lead, role_for, team_agents, team_on
+
+    if not team_on(current) or not getattr(current, 'project_id', None):
         return ''
     from cognitrix.projects.store import project_of
-    from cognitrix.projects.team import can_lead, role_for, team_agents
 
     project = await project_of(user_key, current.project_id)
     agents = await team_agents(project, user_key) if project is not None else []
     if not can_lead(project, agents):
+        if getattr(current, 'project_team', None) is None:
+            return ''  # only on by default where there is a team: an ordinary swarm
         # Never fall back to any agent of the account: a team chat only hands
         # work to its project's agents.
         raise SwarmError('no_team', 'This chat works as a project team, but its project has fewer than two agents '
@@ -216,7 +222,7 @@ async def spawn_workers(
                              f'A swarm holds at most {limits["max_workers"]} workers; you asked for {len(specs)}. '
                              'Group the work into fewer parts.')
         name = (title or '').strip()[:80] or 'Swarm'
-        if not plan and len(specs) > limits['auto_start'] and not swarm_requested.get():
+        if not plan and len(specs) > limits['auto_start'] and swarm_requested.get() is not True:
             await _confirm(len(specs), limits, name)
         from cognitrix.tools.chats import _shared_folders
 

@@ -23,8 +23,11 @@ def _no_gateway(monkeypatch):
     """No Helicone key unless a test turns it on (the machine running tests may have one)."""
     from cognitrix.config import settings
 
-    real = settings.has_api_key
-    monkeypatch.setattr(settings, 'has_api_key', lambda name: False if name == 'helicone' else real(name))
+    # Patched on the class: undoing a patch on the instance would leave the
+    # real method on the instance, hiding later class patches (test_health).
+    real = type(settings).has_api_key
+    monkeypatch.setattr(type(settings), 'has_api_key',
+                        lambda self, name: False if name == 'helicone' else real(self, name))
 
 
 def _write(path: Path, text: str) -> Path:
@@ -292,7 +295,7 @@ def test_who_reads_names_every_address_on_the_way(monkeypatch):
     local_api = SimpleNamespace(provider='openai', model='m', base_url='http://127.0.0.1:1234/v1')
     direct = view(local_api)
     assert direct['on_device'] is True
-    monkeypatch.setattr(settings, 'has_api_key', lambda name: name == 'helicone')
+    monkeypatch.setattr(type(settings), 'has_api_key', lambda self, name: name == 'helicone')
     gated = view(local_api)
     assert gated['on_device'] is False
     assert [r['name'] for r in gated['route']] == ['Helicone gateway', 'This computer']

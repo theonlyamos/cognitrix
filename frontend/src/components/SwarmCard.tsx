@@ -133,6 +133,14 @@ function RunCard({ swarm, compact = false, onStop, onStopWorker, onMerge, onOpen
                     {winner && <span className="rounded-[3px] bg-accent px-1 font-mono text-[9.5px] text-accent-foreground">{tr('ui.swarmCard.picked')}</span>}
                   </div>
                   <div className={cn('text-[12px] leading-snug text-fg-dim [overflow-wrap:anywhere]', compact ? 'line-clamp-2' : 'line-clamp-3')}>{detail(w)}</div>
+                  {w.review === 'failed' && (
+                    <div className="text-[11.5px] leading-snug text-warn-ink">{tr('ui.swarmCard.notReviewed')}</div>
+                  )}
+                  {w.instead_of && (
+                    <div className="text-[11.5px] leading-snug text-warn-ink [overflow-wrap:anywhere]">
+                      {tr('ui.swarmCard.instead', { model: w.model, why: w.instead_of })}
+                    </div>
+                  )}
                   <div className="mt-1 flex flex-wrap gap-1.5 empty:hidden">
                     {w.chat_id && onOpenChat && (
                       <button type="button" onClick={() => onOpenChat(w.chat_id)} className={button}>{tr('ui.swarmCard.openItsChat')}</button>
@@ -216,6 +224,9 @@ function PlanCard({ swarm, compact, onDrop, onStart }: {
           const removed = !!e.remove;
           const agentId = agentOf(w);
           const known = inTeam.has(agentId);
+          // The warning for whoever does the part now, not who the plan named.
+          const picked = team.find((c) => c.id === agentId);
+          const cliNote = picked ? (w.may_edit ? picked.cli_note : picked.cli_note_look) : agentId === w.agent_id ? w.cli_note : '';
           const brief = e.brief ?? w.brief;
           const deps = w.depends_on.filter((d) => !edits[d]?.remove);
           return (
@@ -255,6 +266,9 @@ function PlanCard({ swarm, compact, onDrop, onStart }: {
                   </button>
                 </span>
               </div>
+              {cliNote && !removed && (
+                <p className="text-[11.5px] leading-snug text-warn-ink [overflow-wrap:anywhere]">{cliNote}</p>
+              )}
               {editing === w.name && !removed ? (
                 <textarea
                   aria-label={tr('ui.swarmCard.jobForName', { name: w.name })}

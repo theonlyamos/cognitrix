@@ -203,6 +203,12 @@ def _with_folder_prompt(prompt, folders, sandbox: tuple | None = None, session_i
     return [{'role': 'system', 'content': SWARM_MODE_NOTE}, *prompt]
 
 
+def _team_on(session: Any) -> bool:
+    from cognitrix.projects.team import team_on
+
+    return team_on(session)
+
+
 async def _team_ready() -> bool:
     """This turn's project can still run as a team."""
     from cognitrix.projects.context import get as turn_project
@@ -1025,8 +1031,8 @@ class Session(Model):
                 if (self.started_by or {}).get('swarm_id'):
                     category = SWARM_WORKER_TOOL_CATEGORY
                 elif getattr(agent, 'can_create_sub_agents', True) is not False or (
-                        getattr(self, 'project_team', None) and await _team_ready()):
-                    # Project team was turned on for this chat by the person,
+                        _team_on(self) and await _team_ready()):
+                    # Project team is on for this chat (by default, or by the person),
                     # and its project still has a team (two agents or more).
                     from cognitrix.swarms.service import get_settings as swarm_settings
 
@@ -1379,7 +1385,7 @@ class Session(Model):
             turn_note = prompt_note()
         except Exception:
             logger.debug('Project note unavailable', exc_info=True)
-        if getattr(self, 'project_team', None) and not getattr(self, 'started_by', None):
+        if _team_on(self) and not getattr(self, 'started_by', None):
             try:
                 turn_note = '\n\n'.join(filter(None, (turn_note, await _team_note(agent))))
             except Exception:
@@ -1504,6 +1510,7 @@ class Session(Model):
                             session_id=f'{self.id}:{agent.id}' if persist_history or record_history else None,
                             folders=tuple(inherited_folders or turn_folders or ()),
                             host_process_mode=_ctx.host_process_mode,
+                            read_only=bool(getattr(_ctx, 'read_only', False)),
                             tools=tuple(formatted_tools),
                             call_tool=self._cli_tool_caller(
                                 agent, interface, output, tool_context, turn_folders, inherited_folders,

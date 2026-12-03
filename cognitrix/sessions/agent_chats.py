@@ -209,6 +209,11 @@ async def _turn(
                     )),
             timeout=timeout,
         )
+        failed = getattr(session, 'last_turn_error', None)
+        if failed:
+            # The model call failed (the turn closed with "[No answer ...]"):
+            # an error, never a finished turn with that text as its reply.
+            terminal = {'type': 'error', 'content': str(failed), 'session_id': sid}
     except asyncio.CancelledError:
         terminal = {'type': 'turn_stopped', 'content': '', 'session_id': sid}
     except TimeoutError:

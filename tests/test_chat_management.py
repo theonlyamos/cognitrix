@@ -198,9 +198,11 @@ async def test_branch_copies_the_chat_up_to_the_end_of_an_answer(tmp_path):
     session = await _owned_session('user-1', 'agent-1', title='Trip', chat=chat)
     sid, ctx = str(session.id), _ctx('user-1')
 
+    await Session.update_one({'id': sid}, {'project_id': 'p1', 'project_team': False})
     made = await routes.branch_session(sid, routes.SessionBranch(turn=0, expected='First question'), ctx)
     assert made['title'] == 'Trip (branch)' and made['branched_from'] == sid and made['id'] != sid
     branch = await Session.get(made['id'])
+    assert branch.project_team is False, 'Team off stays off in the branch'
     assert [m['content'] for m in branch.chat] == ['First question', 'First answer', 'tool result']
     assert len((await Session.get(sid)).chat) == 5, 'the first chat is untouched'
     # The copy is the person's own chat like any other.
