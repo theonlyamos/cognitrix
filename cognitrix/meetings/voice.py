@@ -50,6 +50,11 @@ OPENAI_REALTIME_MODEL_ENV = 'COGNITRIX_OPENAI_REALTIME_MODEL'
 OPENAI_REALTIME_DEFAULT = 'gpt-realtime-2.1-mini'
 GEMINI_LIVE_MODEL_ENV = 'COGNITRIX_GEMINI_LIVE_MODEL'
 GEMINI_LIVE_DEFAULT = 'gemini-3.8-live'
+GEMINI_LIVE_MODELS = ('gemini-4-live', 'gemini-3.8-live')
+"""Gemini Live models offered by name. Gemini 4 Live (Dec 2 2026) is Google's
+named replacement for 3.8 Live and takes the same setup: with no
+``thinkingLevel`` it runs in its fast mode, where blocking tool calls such as
+``stay_quiet`` still work."""
 LIVE_PROVIDERS = ('openai', 'google')
 """Services with a live speech-to-speech model. Fish Audio has none: it reads
 answers aloud, streaming them as they are made."""

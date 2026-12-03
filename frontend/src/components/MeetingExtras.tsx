@@ -12,7 +12,7 @@ import {
 } from '@/components/meetings/Speaking';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
-import { liveServices } from '@/lib/speech';
+import { LIVE_VOICE_MODELS, liveServices } from '@/lib/speech';
 
 export type { ShareLevel } from '@/components/meetings/types';
 
@@ -310,10 +310,11 @@ export function MeetingSettingsSheet({ open, onClose, calendar, agents, uploadAg
             ) : (
               <>
                 <div className="grid gap-3 sm:grid-cols-2">
-                  <ServicePicker label={tr('ui.meetingExtras.liveVoiceFrom')} providers={liveServices(services)} value={form.realtime_provider ?? ''} onChange={(v) => { set('realtime_provider', v); set('realtime_voice', ''); }} />
+                  <ServicePicker label={tr('ui.meetingExtras.liveVoiceFrom')} providers={liveServices(services)} value={form.realtime_provider ?? ''} onChange={(v) => { set('realtime_provider', v); set('realtime_voice', ''); set('realtime_model', ''); }} />
                   <VoicePicker label={tr('ui.meetingExtras.voice')} service={pickService(liveServices(services), form.realtime_provider ?? '')} value={form.realtime_voice ?? ''} onChange={(v) => set('realtime_voice', v)} />
                 </div>
                 <ModelInput value={form.realtime_model ?? ''} onChange={(v) => set('realtime_model', v)}
+                  models={LIVE_VOICE_MODELS[pickService(liveServices(services), form.realtime_provider ?? '')?.id ?? '']}
                   placeholder={pickService(liveServices(services), form.realtime_provider ?? '')?.id === 'google' ? tr('ui.meetingExtras.theDefaultGeminiLiveModel') : tr('ui.meetingExtras.theDefaultOpenaiRealtimeModel')} />
                 <p className="text-[11.5px] text-fg-dim">{tr('ui.meetingExtras.wordsItIsToldTo')}</p>
               </>

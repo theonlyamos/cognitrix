@@ -3225,6 +3225,7 @@ const uiEn = {
   "ui.meetings.speaking.labelNoKey": "{label} (no key)",
   "ui.meetings.speaking.leaveItToMeNever": "Leave it to me (never pressed)",
   "ui.meetings.speaking.liveVoiceModel": "Live voice model",
+  "ui.meetings.speaking.anotherModel": "Another model…",
   "ui.meetings.speaking.mutedOnOnlyWhileIt": "Muted, on only while it speaks",
   "ui.meetings.speaking.noVoiceKeyYet": "No voice key yet",
   "ui.meetings.speaking.onFromWhenItJoins": "On from when it joins",

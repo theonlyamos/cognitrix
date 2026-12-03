@@ -3226,6 +3226,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.meetings.speaking.labelNoKey": "{label} (aucune clé)",
   "ui.meetings.speaking.leaveItToMeNever": "Je m'en charge (jamais activé)",
   "ui.meetings.speaking.liveVoiceModel": "Modèle vocal en direct",
+  "ui.meetings.speaking.anotherModel": "Un autre modèle…",
   "ui.meetings.speaking.mutedOnOnlyWhileIt": "Coupé, activé uniquement quand il parle",
   "ui.meetings.speaking.noVoiceKeyYet": "Aucune clé vocale pour l'instant",
   "ui.meetings.speaking.onFromWhenItJoins": "Activé dès son arrivée",

@@ -132,6 +132,36 @@ async def test_voices_follow_the_settings_and_fall_back_to_a_service_with_a_key(
     assert not reader and not talker
 
 
+async def test_gemini_4_live_can_be_picked_per_call_or_as_the_default(monkeypatch):
+    from cognitrix import app_settings
+    from cognitrix.api.routes import audio
+    from cognitrix.meetings import voice
+    from cognitrix.providers import google_models
+
+    assert voice.GEMINI_LIVE_MODELS[0] == 'gemini-4-live'
+    assert not any(google_models.is_retired(m) for m in voice.GEMINI_LIVE_MODELS)
+    setup = voice.gemini_setup(model='gemini-4-live', instructions='hi', voice='Kore', tools=[])['setup']
+    assert setup['model'] == 'models/gemini-4-live'
+    assert 'thinkingConfig' not in setup['generationConfig']  # fast mode: blocking stay_quiet calls still work
+
+    async def load(_user):
+        return None
+
+    monkeypatch.setattr(audio, '_load', load)
+    monkeypatch.setattr(audio, '_speech_key', lambda row, p: 'g-key' if p == 'google' else '')
+    picked = SimpleNamespace(speech_provider='', speech_voice='', realtime_provider='google',
+                             realtime_voice='', realtime_model='gemini-4-live')
+    _, talker = await voice.voices_for('u1', picked)
+    assert talker.model == 'gemini-4-live'
+
+    monkeypatch.setattr(app_settings, 'get', lambda name, default='': 'gemini-4-live'
+                        if name == voice.GEMINI_LIVE_MODEL_ENV else default)
+    _, talker = await voice.voices_for('u1', SimpleNamespace(**{**vars(picked), 'realtime_model': ''}))
+    assert talker.model == 'gemini-4-live'
+    setting = app_settings.registry()[voice.GEMINI_LIVE_MODEL_ENV]
+    assert {v for v, _ in setting.options} >= {'', *voice.GEMINI_LIVE_MODELS}
+
+
 def test_meeting_settings_keep_the_speaking_choices():
     from cognitrix.meetings.extras import MeetingSettings
 
