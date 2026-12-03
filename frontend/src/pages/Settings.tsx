@@ -392,7 +392,8 @@ function UpdateRow() {
     void onDesktopEvent<UpdateProgress | null>('update-progress', (p) => {
       if (!live) return;
       setProgress(p);
-      if (p) setState('installing');
+      // null = the install ended without a restart (failed or refused): let it be tried again.
+      setState((s) => (p ? 'installing' : s === 'installing' ? 'idle' : s));
     }).then((off) => { if (live) stop = off; else off(); });
     // An update started before this page opened keeps going: pick up where it is.
     void desktop.updateProgress().then((p) => {
