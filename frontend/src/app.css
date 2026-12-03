@@ -140,6 +140,15 @@ html.dark {
     overflow: hidden;
   }
 
+  /* The app scrolls inside its own panes. Make #root the containing block for
+     anything positioned without a positioned parent (an sr-only input, say), and
+     clip it so focus or scrollIntoView can never scroll the whole page up and
+     leave a blank band at the bottom. */
+  html.app-scroll-locked #root {
+    position: relative;
+    overflow: clip;
+  }
+
   html { scroll-behavior: smooth; }
 
   body {

@@ -14,7 +14,7 @@ const EVENTS = Object.keys(EVENT_LABELS) as NotificationEvent[];
 
 function Toggle({ checked, onChange, label, disabled }: { checked: boolean; onChange: (v: boolean) => void; label: string; disabled?: boolean }) {
   return (
-    <label className="inline-flex cursor-pointer items-center justify-center">
+    <label className="relative inline-flex cursor-pointer items-center justify-center">
       <input
         type="checkbox"
         className="peer sr-only"

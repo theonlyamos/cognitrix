@@ -351,7 +351,7 @@ export function Choice<T extends string>({ name, value, onChange, options, disab
   return (
     <div className="flex flex-wrap gap-0.5 rounded-lg border border-line bg-panel p-0.5">
       {options.map(({ id, label }) => (
-        <label key={id} className={cn('flex min-h-9 flex-1 cursor-pointer items-center justify-center whitespace-nowrap rounded-md px-3 text-center text-[12.5px] md:min-h-7',
+        <label key={id} className={cn('relative flex min-h-9 flex-1 cursor-pointer items-center justify-center whitespace-nowrap rounded-md px-3 text-center text-[12.5px] md:min-h-7',
           value === id ? 'bg-panel-2 font-medium text-fg' : 'text-fg-dim hover:text-fg', disabled?.includes(id) && 'pointer-events-none opacity-50')}>
           <input type="radio" name={name} value={id} checked={value === id} disabled={disabled?.includes(id)}
             onChange={() => onChange(id)} className="sr-only" />
