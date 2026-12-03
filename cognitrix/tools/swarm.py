@@ -107,6 +107,8 @@ async def _team_roles(current: Any, user_key: str, lead: Any, specs: list[Any]) 
     project = await project_of(user_key, current.project_id)
     agents = await team_agents(project, user_key) if project is not None else []
     if not can_lead(project, agents):
+        if getattr(current, 'project_team', None) is None:
+            return ''  # only on by default where there is a team: an ordinary swarm
         # Never fall back to any agent of the account: a team chat only hands
         # work to its project's agents.
         raise SwarmError('no_team', 'This chat works as a project team, but its project has fewer than two agents '

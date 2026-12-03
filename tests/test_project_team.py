@@ -850,3 +850,13 @@ def test_project_team_is_on_by_default_only_in_a_persons_project_chat():
     for field in ('started_by', 'task_id', 'run_id', 'team_id', 'group_chat', 'incognito'):
         assert not team_on(S(project_id='p1', project_team=None, **{field: {'swarm_id': 's'} if field == 'started_by' else 'x'}))
     assert team_on(S(project_id='p1', project_team=True, started_by={'agent_id': 'a'}))
+
+
+async def test_a_project_without_a_team_still_gets_ordinary_swarms(db, team):  # noqa: F811
+    from cognitrix.tools.swarm import spawn_workers
+
+    project = await _project(agents=(BOSS,))
+    await _lead(project_id=str(project.id))  # Team left at its default
+    outcome = await _call(spawn_workers, workers=[{'brief': 'x', 'role': 'Outsider'}])
+    assert outcome.status == 'success', outcome.text
+    await _settle()

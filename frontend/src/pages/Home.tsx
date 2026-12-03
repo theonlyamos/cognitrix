@@ -315,7 +315,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // Swarm: the agent splits the next messages' jobs across parallel workers.
   // The person's choice, per project ('' = chats outside a project); without
   // one, project chats have it on and other chats off (see swarmOn below).
-  const [swarmChoice, setSwarmChoice] = useState<{ key: string; on: boolean } | null>(null);
+  const [swarmChoice, setSwarmChoice] = useState<Record<string, boolean>>({});
   const swarmRef = useRef(false);
   // Reasoning level for this chat; '' keeps the agent's own setting.
   const [reasoning, setReasoning] = useState(() => {
@@ -1001,10 +1001,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // The chat's agent leads the project's agents: it plans a feature, the
   // person starts the plan from its card, and the parts run at the same time.
   const swarmKey = chatProjectId ?? '';
-  const swarmOn = swarmChoice && swarmChoice.key === swarmKey ? swarmChoice.on : !!chatProject;
+  const swarmOn = swarmChoice[swarmKey] ?? !!chatProject;
   swarmRef.current = swarmOn;
   const toggleSwarm = useCallback(() => {
-    setSwarmChoice({ key: swarmKey, on: !swarmRef.current });
+    const next = !swarmRef.current;
+    setSwarmChoice((all) => ({ ...all, [swarmKey]: next }));
   }, [swarmKey]);
   const teamAvailable = !!chatProject && (chatProject.agents?.length ?? 0) >= 2 && !incognito;
   const teamAvailableRef = useRef(teamAvailable);
