@@ -361,7 +361,7 @@ async def test_two_agents_waiting_for_each_other_are_told_at_once():
             assert await file_turns.claim_file('/w/2.py') == ''
             await a_waits.wait()
             answer = await file_turns.claim_file('/w/1.py', wait=30)
-            assert 'is waiting for' in answer and 'which you hold' in answer
+            assert '"A" wait for each other' in answer and 'a file you hold' in answer
             await file_turns.done_with(['/w/2.py'])
 
     await asyncio.wait_for(asyncio.gather(a(), b()), 10)
@@ -605,3 +605,46 @@ def test_a_look_only_worker_cannot_change_the_shared_sandbox(monkeypatch):
         assert misc._sandbox(changes=True) != misc.READ_ONLY_REFUSAL
     finally:
         reset_execution_context(token)
+
+
+async def test_three_agents_waiting_in_a_circle_and_two_agents_with_one_name():
+    import asyncio
+
+    from cognitrix.common import file_turns
+
+    group = 'team:chat-circle'
+    ready = asyncio.Event()
+    holds = {'a1': '/c/1.py', 'a2': '/c/2.py', 'a3': '/c/3.py'}
+    got = []
+
+    async def agent(me, wants, start):
+        async with file_turns.editing(group, me, 'Editor'):
+            assert await file_turns.claim_file(holds[me]) == ''
+            if len(file_turns._CLAIMS.get(group, {})) == 3:
+                ready.set()
+            await ready.wait()
+            await asyncio.sleep(start)
+            answer = await file_turns.claim_file(wants, wait=30)
+            got.append((me, answer))
+            await file_turns.done_with()
+
+    # Same name, different agents: separate owners.
+    await asyncio.wait_for(asyncio.gather(
+        agent('a1', '/c/2.py', 0), agent('a2', '/c/3.py', 0.05), agent('a3', '/c/1.py', 0.1)), 10)
+    told = [answer for _, answer in got if answer]
+    assert len(told) == 1 and 'wait for each other' in told[0] and '"Editor"' in told[0]
+
+
+def test_notes_reach_a_local_tool_result():
+    from cognitrix.common import file_turns
+    from cognitrix.tools.utils import ToolCallResult, ToolOutcome
+
+    token = file_turns.current.set(('team:chat-note', 'a1'))
+    try:
+        file_turns._NOTES[('team:chat-note', 'a1')] = ['"Tester" is waiting to change x.py']
+        result = ToolCallResult(tool_name='read', content='hello', outcome=ToolOutcome.success('hello'))
+        noted = file_turns.with_notes(result)
+        assert 'Tester' in noted.content and 'Tester' in noted.outcome.text
+        assert not file_turns._NOTES.get(('team:chat-note', 'a1'))
+    finally:
+        file_turns.current.reset(token)

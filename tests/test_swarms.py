@@ -918,3 +918,147 @@ async def test_workers_stay_where_the_swarm_began(db, world, monkeypatch):
     swarm = await service.get_swarm('u1', sid2)
     assert swarm.target['computer'] == 'pc-a'
     assert lead.id != lead2.id
+
+
+def _repo(root):
+    root.mkdir()
+    _git(root, 'init', '-q')
+    (root / 'README.md').write_text('hello\n')
+    _git(root, 'add', '-A')
+    _git(root, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'first')
+    return root
+
+
+def test_tidy_keeps_work_it_could_not_save_and_asks_git_what_to_keep(tmp_path):
+    import time
+    from pathlib import Path
+
+    from cognitrix.swarms import worktrees
+
+    repo = _repo(tmp_path / 'proj')
+    tree = worktrees.create(str(repo), 'swarm-1', 'w')
+    (Path(tree['path']) / 'new.txt').write_text('work\n')
+    hook = repo / '.git' / 'hooks' / 'pre-commit'
+    hook.write_text('#!/bin/sh\nexit 1\n')
+    hook.chmod(0o755)
+    kept = worktrees.tidy(tree)
+    # The commit was refused: nothing is taken away.
+    assert kept.get('tidy_error') and not kept.get('removed')
+    assert (Path(tree['path']) / 'new.txt').exists() and worktrees.tip(str(repo), tree['branch'])
+
+    hook.unlink()
+    # What was written down says nothing changed; git says otherwise.
+    tidied = worktrees.tidy({**kept, 'changed': []})
+    assert tidied['removed'] and tidied['kept_branch'] and tidied['tip']
+    assert not Path(tree['path']).exists()
+
+    # Someone added a commit to the kept branch: expiry starts its clock again.
+    _git(repo, 'branch', 'tmp', tidied['branch'])
+    _git(repo, 'checkout', '-q', 'tmp')
+    (repo / 'more.txt').write_text('by hand\n')
+    _git(repo, 'add', '-A')
+    _git(repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'by hand')
+    _git(repo, 'branch', '-f', tidied['branch'], 'tmp')
+    old = {**tidied, 'removed_at': time.time() - 90 * 86400}
+    again = worktrees.drop_branch(old)
+    assert again is not None and not again.get('dropped') and again['tip'] != tidied['tip']
+    # A branch git will not delete (checked out) is left alone and not marked.
+    _git(repo, 'checkout', '-q', tidied['branch'])
+    assert worktrees.drop_branch(again) is None
+    _git(repo, 'checkout', '-q', 'tmp')
+    assert worktrees.drop_branch(again)['dropped']
+    assert not worktrees.tip(str(repo), tidied['branch'])
+
+
+async def test_merged_or_discarded_workers_can_be_asked_for_more(db, world, monkeypatch):
+    import re
+
+    from cognitrix.swarms import service
+    from cognitrix.tools.swarm import spawn_workers
+    from cognitrix.tools.swarm import swarm as swarm_tool
+
+    repo = _repo(db / 'proj')
+    monkeypatch.setenv('COGNITRIX_ALLOWED_FOLDERS', str(repo))
+    await _lead(folders=[{'path': str(repo), 'access': 'write', 'primary': True}])
+    count = {'n': 0}
+
+    def write(session, text):
+        match = re.search(r'your own copy of the project at (\S+) \(git branch', text)
+        if match:
+            count['n'] += 1
+            name = 'a' if 'part a' in text else 'b'
+            open(f'{match.group(1)}/{name}{count["n"]}.txt', 'w').write('x\n')
+
+    world.on_turn = write
+    sid = _swarm_id(await _call(spawn_workers, workers=[
+        {'name': 'a', 'brief': 'part a', 'edit': True}, {'name': 'b', 'brief': 'part b', 'edit': True}]))
+    await _settle()
+    await _settle()
+    assert (await _call(swarm_tool, action='merge', worker='a')).status == 'success'
+    a = await service.find_worker(sid, 'a')
+    assert a.worktree['merged'] and not a.worktree['kept_branch']
+    await service.discard_copies('u1', sid)
+    for name in ('a', 'b'):
+        await service.send_message('u1', sid, name, 'one more thing')
+        await _settle()
+        await _settle()
+        worker = await service.find_worker(sid, name)
+        assert worker.status == 'done', worker.error
+
+
+async def test_cleanup_waits_for_a_worker_asked_for_more(db, world, monkeypatch):
+    import asyncio
+    import re
+    import threading
+    from pathlib import Path
+
+    from cognitrix.swarms import service, worktrees
+    from cognitrix.tools.swarm import spawn_workers
+
+    repo = _repo(db / 'proj')
+    monkeypatch.setenv('COGNITRIX_ALLOWED_FOLDERS', str(repo))
+    await _lead(folders=[{'path': str(repo), 'access': 'write', 'primary': True}])
+    paths = []
+
+    later = []
+
+    def write(session, text):
+        match = re.search(r'your own copy of the project at (\S+) \(git branch', text)
+        if match:
+            paths.append(match.group(1))
+            open(f'{match.group(1)}/x{len(paths)}.txt', 'w').write('x\n')
+        elif 'one more thing' in text:
+            # The follow-up turn: is its copy there to work in?
+            # It only starts once the cleanup let go, then finds its copy again.
+            mine = next(p for p in paths if p.endswith('-a'))
+            later.append((gate.is_set(), Path(mine).is_dir()))
+
+    world.on_turn = write
+    real_tidy, gate, started = worktrees.tidy, threading.Event(), threading.Event()
+    holding = {'on': True}
+
+    def slow_tidy(tree):
+        if holding['on']:
+            started.set()
+            gate.wait(5)
+        return real_tidy(tree)
+
+    monkeypatch.setattr(worktrees, 'tidy', slow_tidy)
+    sid = _swarm_id(await _call(spawn_workers, workers=[
+        {'name': 'a', 'brief': 'part a', 'edit': True}, {'name': 'b', 'brief': 'part b', 'edit': True}]))
+    # The swarm ends and its cleanup starts, then stalls inside git.
+    for _ in range(100):
+        if started.is_set():
+            break
+        await asyncio.sleep(0.05)
+    assert started.is_set()
+    asked = asyncio.ensure_future(service.send_message('u1', sid, 'a', 'one more thing'))
+    await asyncio.sleep(0.2)
+    holding['on'] = False
+    gate.set()
+    await asked
+    await _settle()
+    await _settle()
+    a = await service.find_worker(sid, 'a')
+    # Its follow-up had a copy to work in, made again after the cleanup.
+    assert a.status == 'done' and later == [(True, True)]

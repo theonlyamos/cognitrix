@@ -399,7 +399,7 @@ async def run_group_turn(
             # the whole folder (cognitrix/common/file_turns.py).
             from cognitrix.common.file_turns import editing
 
-            async with editing(f'team:{session.id}', _agent.name):
+            async with editing(f'team:{session.id}', str(agent_id), str(_agent.name or agent_id)):
                 await run_agent(group_agent, scratch, trigger, hold)
 
         jobs = [asyncio.ensure_future(one(a)) for a in together]

@@ -110,6 +110,19 @@ refused inside task runs, and a Team chat whose project has fewer than two
 agents gets no swarm tools and no account-wide fallback.
 
 ### Cleaning up
+Cleanup asks git, not what was written down: a copy whose leftover
+changes cannot be committed (a hook, a full disk) is kept as it is; a branch
+is kept while it has commits past its start, with its tip recorded. Expiry
+only deletes a branch still at that tip (new commits start its clock again)
+and only records the deletion when git did it. Cleanup and a worker asked
+for more take the same lock (`_tidy_lock`), so a working worker's copy is
+never removed; merged, discarded or expired copies are made again from the
+project for a follow-up. File handoff notes are advisory
+(`runs.ADVISORY_SOURCES`): one the turn never read starts no new turn, and
+Stop reaches the turn running in the worker's chat now. Team members are
+keyed by agent id for file claims (names only in messages), and waits in a
+circle of any length are told at once.
+
 When a swarm is over (`_retire` -> `tidy_swarm`) its workers' copies go:
 whatever a worker left is committed, the folder is removed, and the branch is
 deleted unless it holds changes nobody merged yet (Merge still works from the

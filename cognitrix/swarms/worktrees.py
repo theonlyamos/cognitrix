@@ -173,41 +173,81 @@ def remove(tree: dict[str, Any], *, delete_branch: bool = True) -> None:
         pass
 
 
+def tip(repo: str, branch: str) -> str:
+    """The commit a branch points at now, or '' when there is no such branch."""
+    if not repo or not branch or not Path(repo).is_dir():
+        return ''
+    try:
+        done = _git(repo, 'rev-parse', '--verify', '--quiet', f'refs/heads/{branch}', check=False)
+    except WorktreeError:
+        return ''
+    return done.stdout.strip() if done.returncode == 0 else ''
+
+
+def _has_own_commits(repo: str, branch: str, base: str) -> bool:
+    """The branch holds commits its start does not (asked of git, not of what
+    was written down about it)."""
+    if not base:
+        return bool(tip(repo, branch))
+    done = _git(repo, 'rev-list', '--count', f'{base}..refs/heads/{branch}', check=False)
+    try:
+        return done.returncode != 0 or int(done.stdout.strip() or 0) > 0
+    except ValueError:
+        return True
+
+
 def tidy(tree: dict[str, Any]) -> dict[str, Any]:
     """Free what a finished worker's copy takes once its swarm is over.
 
-    Whatever it left is committed first. The folder always goes; the branch
-    stays only while it holds changes nobody merged yet (merging works from
-    the branch alone), and goes when there is nothing on it."""
+    Whatever it left is committed first; if that fails (a hook, a full disk)
+    nothing is removed. The folder goes; the branch stays while git says it
+    holds commits of its own (merging works from the branch alone), and goes
+    when there is nothing on it. ``tip`` records the commit it was kept at."""
     if not tree or tree.get('removed') or not tree.get('repo'):
         return tree
+    repo, branch, path = tree.get('repo') or '', tree.get('branch') or '', tree.get('path') or ''
     if tree.get('merged'):
         remove(tree)
         return {**tree, 'removed': True, 'kept_branch': False}
-    try:
-        if Path(tree.get('path') or '').is_dir():
-            tree = commit(tree, 'Swarm worker changes')
-    except (WorktreeError, OSError):
-        pass
-    keep = bool(tree.get('changed'))
-    remove(tree, delete_branch=not keep)
-    return {**tree, 'removed': True, 'kept_branch': keep, 'removed_at': time.time()}
-
-
-def drop_branch(tree: dict[str, Any]) -> dict[str, Any]:
-    """Delete the branch a tidied copy kept (it was never merged)."""
-    repo, branch = tree.get('repo') or '', tree.get('branch') or ''
-    if repo and branch and Path(repo).is_dir():
+    if path and Path(path).is_dir():
         try:
-            _git(repo, 'branch', '-D', branch, check=False)
-        except WorktreeError:
-            pass
-    return {**tree, 'kept_branch': False, 'changed': [], 'dropped': True}
+            tree = commit(tree, 'Swarm worker changes')
+            if _git(path, 'status', '--porcelain').stdout.strip():
+                raise WorktreeError('changes are still not saved')
+        except (WorktreeError, OSError) as exc:
+            # Never take away the only copy of work that could not be saved.
+            return {**tree, 'tidy_error': str(exc)[:300]}
+    keep = bool(tip(repo, branch)) and _has_own_commits(repo, branch, tree.get('base') or '')
+    remove(tree, delete_branch=not keep)
+    return {**tree, 'removed': True, 'kept_branch': keep, 'tip': tip(repo, branch) if keep else '',
+            'removed_at': time.time(), 'tidy_error': ''}
+
+
+def drop_branch(tree: dict[str, Any]) -> dict[str, Any] | None:
+    """Delete the branch a tidied copy kept (never merged), once it is old.
+
+    When someone added commits to it since it was kept, it is not deleted:
+    its clock starts again (the tree returned has the new tip). None when git
+    would not delete it (checked out somewhere): nothing changes."""
+    repo, branch = tree.get('repo') or '', tree.get('branch') or ''
+    now = tip(repo, branch)
+    if not now:
+        return {**tree, 'kept_branch': False, 'dropped': True, 'tip': ''}
+    if tree.get('tip') and now != tree.get('tip'):
+        return {**tree, 'tip': now, 'removed_at': time.time()}
+    try:
+        done = _git(repo, 'branch', '-D', branch, check=False)
+    except WorktreeError:
+        return None
+    if done.returncode != 0 or tip(repo, branch):
+        return None
+    return {**tree, 'kept_branch': False, 'changed': [], 'dropped': True, 'tip': ''}
 
 
 def reopen(tree: dict[str, Any]) -> dict[str, Any]:
     """Bring back the folder of a tidied copy when its worker is asked for
-    more: from its kept branch, or afresh from the project's last commit."""
+    more: from its branch while git still has it unmerged, else afresh from
+    the project's last commit (after a merge, a discard or an expiry)."""
     if not tree or not tree.get('removed'):
         return tree
     repo, path, branch = tree.get('repo') or '', tree.get('path') or '', tree.get('branch') or ''
@@ -215,8 +255,9 @@ def reopen(tree: dict[str, Any]) -> dict[str, Any]:
         return tree
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     _git(repo, 'worktree', 'prune', check=False)
-    fresh = {k: v for k, v in tree.items() if k not in ('removed', 'removed_at', 'kept_branch', 'dropped')}
-    if tree.get('kept_branch'):
+    fresh = {k: v for k, v in tree.items()
+             if k not in ('removed', 'removed_at', 'kept_branch', 'dropped', 'tip', 'tidy_error')}
+    if tip(repo, branch) and not tree.get('merged') and not tree.get('dropped'):
         _git(repo, 'worktree', 'add', path, branch)
         return fresh
     base = _git(repo, 'rev-parse', 'HEAD').stdout.strip()

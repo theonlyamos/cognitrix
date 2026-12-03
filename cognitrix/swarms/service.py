@@ -285,6 +285,8 @@ class _Live:
     # Chat runs (or inline tasks) of running workers, by worker name.
     runs: dict[str, Any] = field(default_factory=dict)
     tasks: dict[str, asyncio.Task] = field(default_factory=dict)
+    # Worker chats by worker name, to find the turn running there now.
+    chats: dict[str, str] = field(default_factory=dict)
     spent: dict[str, int] = field(default_factory=dict)
     activity: dict[str, tuple[int, float]] = field(default_factory=dict)
     pairs: dict[tuple[str, str], int] = field(default_factory=dict)
@@ -317,13 +319,30 @@ def _worker_working(swarm_id: str, name: str) -> bool:
     return live is not None and (name in live.runs or name in live.tasks)
 
 
+def _run_of(live: _Live | None, name: str) -> Any:
+    """The worker's chat run working now. A message that came too late for a
+    turn starts another one in the same chat (agent_chats), which the handle
+    kept here does not know about: the chat's own current run is asked."""
+    if live is None:
+        return None
+    run = live.runs.get(name)
+    if run is not None and not getattr(run, 'running', False) and live.chats.get(name):
+        from cognitrix.sessions import runs as chat_runs
+
+        current = chat_runs.get_run(live.user_key, live.chats[name])
+        if current is not None and getattr(current, 'running', False):
+            live.runs[name] = run = current
+    return run
+
+
 def _tell_worker(swarm_id: str, name: str, text: str) -> bool:
     """A teammate waits for a file this worker holds: it reads so between steps."""
     live = _LIVE.get(swarm_id)
-    run = live.runs.get(name) if live is not None else None
+    run = _run_of(live, name)
     if run is None or not getattr(run, 'running', False):
         return False
-    return run.steer(text, source='agent') is not None
+    # Only for this turn: a note it never reads starts no new turn (runs.ADVISORY_SOURCES).
+    return run.steer(text, source='file_turns') is not None
 
 
 file_turns.register('swarm', _worker_working, _tell_worker)
@@ -910,22 +929,36 @@ async def tidy_swarm(swarm_id: str) -> int:
     """A swarm is over: take away its workers' copies. Branches with changes
     nobody merged stay (Merge still works) until they are merged, discarded
     or older than :func:`keep_unmerged_days`. Returns copies tidied."""
-    if str(swarm_id) in _LIVE:
-        return 0
     count = 0
-    for worker in await workers_of(str(swarm_id)):
-        tree = dict(worker.worktree or {})
-        if not tree or tree.get('removed') or worker.status not in ENDED:
-            continue
-        try:
-            tidied = await asyncio.to_thread(worktrees.tidy, tree)
-        except Exception as exc:
-            logger.info('Could not tidy the copy of worker %s: %s', worker.name, exc)
-            continue
-        await SwarmWorker.update_one({'id': worker.id}, {'worktree': tidied})
-        worker.worktree = tidied
-        count += 1
+    # A worker asked for more takes the same lock before it uses its copy, so
+    # a copy is never taken away from a worker that is working again.
+    async with _tidy_lock(str(swarm_id)):
+        for listed in await workers_of(str(swarm_id)):
+            worker = await SwarmWorker.get(str(listed.id))
+            live = _LIVE.get(str(swarm_id))
+            if worker is None or worker.status not in ENDED or (live is not None and (
+                    worker.name in live.runs or worker.name in live.tasks)):
+                continue
+            tree = dict(worker.worktree or {})
+            if not tree or tree.get('removed'):
+                continue
+            try:
+                tidied = await asyncio.to_thread(worktrees.tidy, tree)
+            except Exception as exc:
+                logger.info('Could not tidy the copy of worker %s: %s', worker.name, exc)
+                continue
+            if tidied.get('tidy_error'):
+                logger.info('Kept the copy of worker %s: %s', worker.name, tidied['tidy_error'])
+            await SwarmWorker.update_one({'id': worker.id}, {'worktree': tidied})
+            count += 1
     return count
+
+
+_TIDY_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _tidy_lock(swarm_id: str) -> asyncio.Lock:
+    return _TIDY_LOCKS.setdefault(swarm_id, asyncio.Lock())
 
 
 async def sweep() -> dict[str, int]:
@@ -944,6 +977,10 @@ async def sweep() -> dict[str, int]:
                 shutil.rmtree(swarm.folder, ignore_errors=True)
             continue
         try:
+            for worker in await workers_of(str(swarm.id)):
+                if worker.status not in ENDED:
+                    # Its swarm ended but the app stopped before this worker did.
+                    await _end_worker(worker, 'stopped', error='The app stopped before it finished.')
             out['tidied'] += await tidy_swarm(str(swarm.id))
             if not days:
                 continue
@@ -951,9 +988,13 @@ async def sweep() -> dict[str, int]:
                 tree = dict(worker.worktree or {})
                 kept_since = float(tree.get('removed_at') or 0)
                 if tree.get('kept_branch') and kept_since and time.time() - kept_since > days * 86400:
+                    # Git is asked first: new commits on it start its clock again,
+                    # and a branch git would not delete stays as it is.
                     dropped = await asyncio.to_thread(worktrees.drop_branch, tree)
+                    if dropped is None:
+                        continue
                     await SwarmWorker.update_one({'id': worker.id}, {'worktree': dropped})
-                    out['branches'] += 1
+                    out['branches'] += bool(dropped.get('dropped'))
         except Exception:
             logger.exception('Could not tidy swarm %s', swarm.id)
     return out
@@ -1190,6 +1231,7 @@ def _run_chat_turn(live: _Live, swarm: SwarmRun, worker: SwarmWorker, agent: Any
     run = agent_chats.run_in_background(
         swarm.user_id, agent, session, text, on_done=done, setup=setup, tool_context=ctx, swarm_id=swarm_id)
     live.runs[name] = run
+    live.chats[name] = str(session.id)
     live.activity[name] = (0, time.monotonic())
 
 
@@ -1411,15 +1453,18 @@ async def _continue_chat(live: _Live, swarm: SwarmRun, worker: SwarmWorker, text
     session = await Session.get(worker.chat_id) if worker.chat_id else None
     if agent is None or session is None:
         return False
-    tree = dict(worker.worktree or {})
-    if tree.get('removed') and not tree.get('dropped'):
-        # Its copy was tidied away when the swarm ended: bring it back.
-        try:
-            tree = await asyncio.to_thread(worktrees.reopen, tree)
-        except Exception as exc:
-            logger.info('Could not reopen the copy of worker %s: %s', worker.name, exc)
-            return False
-        await SwarmWorker.update_one({'id': worker.id}, {'worktree': tree})
+    async with _tidy_lock(str(swarm.id)):
+        fresh = await SwarmWorker.get(str(worker.id))
+        tree = dict((fresh or worker).worktree or {})
+        if tree.get('removed'):
+            # Its copy was tidied away (or merged, discarded, expired): bring
+            # one back, from its branch or afresh from the project.
+            try:
+                tree = await asyncio.to_thread(worktrees.reopen, tree)
+            except Exception as exc:
+                logger.info('Could not reopen the copy of worker %s: %s', worker.name, exc)
+                return False
+            await SwarmWorker.update_one({'id': worker.id}, {'worktree': tree})
         worker.worktree = tree
     # Where it worked before, not where the lead chat is now.
     pc = '' if worker.may_edit else str((await _target(swarm)).get('computer') or '')
@@ -1917,7 +1962,7 @@ async def stop_worker(user_key: str, swarm_id: str, name: str) -> SwarmWorker:
         await _end_worker(worker, 'stopped', error='Stopped before it started.')
         await _advance(str(swarm_id))
     elif worker.status in ('running', 'reviewing'):
-        handle = (live.runs.get(worker.name) if live else None)
+        handle = _run_of(live, worker.name)
         task = live.tasks.get(worker.name) if live else None
         stopped = False
         if handle is not None and getattr(handle, 'stop', None):
@@ -2151,7 +2196,8 @@ async def merge_worker(user_key: str, swarm_id: str, name: str) -> tuple[bool, s
     ok, message = await asyncio.to_thread(worktrees.merge, tree)
     if ok:
         await asyncio.to_thread(worktrees.remove, tree)
-        tree['merged'] = True
+        # The branch is gone with the copy: a later turn starts afresh.
+        tree.update({'merged': True, 'removed': True, 'kept_branch': False, 'tip': ''})
         await SwarmWorker.update_one({'id': worker.id}, {'worktree': tree})
     return ok, message
 
@@ -2166,7 +2212,8 @@ async def discard_copies(user_key: str, swarm_id: str) -> int:
         tree = dict(worker.worktree or {})
         if tree and not tree.get('merged') and not tree.get('dropped') and worker.status in ENDED:
             await asyncio.to_thread(worktrees.remove, tree)
-            await SwarmWorker.update_one({'id': worker.id}, {'worktree': {}})
+            await SwarmWorker.update_one({'id': worker.id}, {'worktree': {
+                **tree, 'removed': True, 'kept_branch': False, 'dropped': True, 'changed': [], 'tip': ''}})
             count += 1
     return count
 

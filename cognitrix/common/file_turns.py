@@ -49,6 +49,9 @@ _SEEN: dict[str, dict[tuple[str, str], int]] = {}
 # The tools that change a file, and the one that reads it.
 CHANGE_TOOLS = frozenset({'Write', 'Edit'})
 READ_TOOL = 'Read'
+# (group, agent) -> the name people know it by (team agents are keyed by id:
+# two agents can share a name)
+_LABELS: dict[tuple[str, str], str] = {}
 # kind -> tell(group id, holder, text): True when it reached the holder now
 _TELLERS: dict[str, Callable[[str, str, str], bool]] = {}
 _CHANGED: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Condition] = weakref.WeakKeyDictionary()
@@ -102,8 +105,32 @@ def forget(group: str) -> None:
     _WAITING.pop(group, None)
     _VERSIONS.pop(group, None)
     _SEEN.pop(group, None)
+    for key in [k for k in _LABELS if k[0] == group]:
+        _LABELS.pop(key, None)
     for key in [k for k in _NOTES if k[0] == group]:
         _NOTES.pop(key, None)
+
+
+def _label(group: str, name: str) -> str:
+    return _LABELS.get((group, name)) or name
+
+
+def _cycle(group: str, name: str, holder: str, claims: dict[str, str], waiting: dict[str, str]) -> list[str]:
+    """The agents that wait in a circle back to ``name`` (A waits for B, who
+    waits for C, who waits for A), or [] when there is no circle."""
+    chain, seen, current_holder = [holder], {holder}, holder
+    while True:
+        wanted = waiting.get(current_holder)
+        if not wanted:
+            return []
+        nxt = claims.get(wanted)
+        if nxt == name:
+            return chain
+        if nxt is None or nxt in seen:
+            return []
+        chain.append(nxt)
+        seen.add(nxt)
+        current_holder = nxt
 
 
 def _working(group: str, name: str) -> bool:
@@ -167,9 +194,12 @@ def _sandbox_path(ws, raw: str) -> str:
 
 
 @asynccontextmanager
-async def editing(group: str, name: str):
-    """Run the body as ``name`` of ``group``: its writes take files in turns
-    with the others of the group, and its files are free again after."""
+async def editing(group: str, name: str, label: str = ''):
+    """Run the body as ``name`` of ``group`` (an id; ``label`` is what the
+    others are told it is called): its writes take files in turns with the
+    others of the group, and its files are free again after."""
+    if label:
+        _LABELS[(group, name)] = label
     token = current.set((group, name))
     _ACTIVE.setdefault(group, set()).add(name)
     try:
@@ -182,6 +212,7 @@ async def editing(group: str, name: str):
             if not active:
                 _ACTIVE.pop(group, None)
         _NOTES.pop((group, name), None)
+        _LABELS.pop((group, name), None)
         released = _release(group, name, None)
         if group not in _ACTIVE and group.partition(':')[0] not in _KINDS:
             # The last of the group is done: nothing of it is kept.
@@ -251,6 +282,16 @@ def with_notes(data):
     text = getattr(data, 'text', None)
     if isinstance(text, str) and hasattr(data, 'model_copy'):
         return data.model_copy(update={'text': f'{text}\n\n[Note] {note}'})
+    # A local tool's result: ToolCallResult(content=..., outcome=...).
+    content, outcome = getattr(data, 'content', None), getattr(data, 'outcome', None)
+    if hasattr(data, 'model_copy') and (isinstance(content, str) or outcome is not None):
+        update: dict = {}
+        if isinstance(content, str):
+            update['content'] = f'{content}\n\n[Note] {note}'
+        if outcome is not None and isinstance(getattr(outcome, 'text', None), str):
+            update['outcome'] = outcome.model_copy(update={'text': f'{outcome.text}\n\n[Note] {note}'})
+        if update:
+            return data.model_copy(update=update)
     _NOTES.setdefault(current.get(), []).append(note)  # type: ignore[arg-type]
     return data
 
@@ -276,18 +317,22 @@ async def claim_file(path: str, *, wait: float | None = None, whole: bool = Fals
             if holder is None or holder == name or not _working(group, holder):
                 claims[key] = name
                 return _stale(group, name, key, path) if whole else ''
-            # The holder waits for a file this agent has: neither would ever go on.
-            theirs = waiting.get(holder)
-            if theirs and claims.get(theirs) == name:
-                return (f'"{holder}" is changing {path} and is waiting for {theirs}, which you hold. Finish with '
-                        f'{theirs} and call Done With Files, then try {path} again.')
+            # The holder waits (maybe through others) for a file this agent
+            # has: nobody in the circle would ever go on.
+            circle = _cycle(group, name, holder, claims, waiting)
+            if circle:
+                mine = [k for k, v in claims.items() if v == name]
+                who = ' -> '.join(f'"{_label(group, a)}"' for a in circle)
+                return (f'{who} wait for each other and for a file you hold ({", ".join(mine)}). Finish with your '
+                        f'files and call Done With Files, then try {path} again.')
+            them, me_label = _label(group, holder), _label(group, name)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return (f'"{holder}" is still changing {path}. Do the rest of your job first and try again later, '
-                        f'or ask "{holder}" when it will be done.')
+                return (f'"{them}" is still changing {path}. Do the rest of your job first and try again later, '
+                        f'or ask "{them}" when it will be done.')
             if not told:
-                _tell(group, holder, f'"{name}" is waiting to change {path}, which you hold. As soon as you are '
-                                     f'finished with it, call Done With Files so "{name}" can go on.')
+                _tell(group, holder, f'"{me_label}" is waiting to change {path}, which you hold. As soon as you are '
+                                     f'finished with it, call Done With Files so "{me_label}" can go on.')
                 told = True
             waiting[name] = key
             cond = _condition()
@@ -305,7 +350,7 @@ def _stale(group: str, name: str, key: str, path: str) -> str:
     version, by = (_VERSIONS.get(group) or {}).get(key, (0, ''))
     if not version or by == name or (_SEEN.get(group) or {}).get((name, key), 0) >= version:
         return ''
-    return (f'"{by}" changed {path} after you last read it, so writing the whole file now would undo its '
+    return (f'"{_label(group, by)}" changed {path} after you last read it, so writing the whole file now would undo its '
             f'change. Read {path} again, then make your change on top of what is there (Edit is best). '
             'The file stays yours until you are done.')
 
