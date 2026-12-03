@@ -66,6 +66,10 @@ _ADDRESS_PROVIDERS = (
 
 
 def _registry() -> list[Setting]:
+    from cognitrix.providers.gemini_image import MODEL as GEMINI_IMAGE_MODEL
+    from cognitrix.providers.gemini_image import MODELS as GEMINI_IMAGE_MODELS
+    from cognitrix.providers.openai_image import DEFAULT_MODEL as OPENAI_IMAGE_MODEL
+
     s: list[Setting] = []
     add = s.append
 
@@ -111,7 +115,10 @@ def _registry() -> list[Setting]:
     add(Setting('COGNITRIX_IMAGE_PROVIDER', 'models', g, 'Image generation',
                 kind='select', default='', options=(('', 'Automatic'), ('google', 'Google Gemini'),
                                                    ('openai', 'OpenAI'))))
-    add(Setting('COGNITRIX_OPENAI_IMAGE_MODEL', 'models', g, 'OpenAI image model', placeholder='gpt-image-2'))
+    add(Setting('COGNITRIX_GEMINI_IMAGE_MODEL', 'models', g, 'Gemini image model',
+                'Pick one or type any Gemini image model name. Leave empty for the newest.',
+                placeholder=GEMINI_IMAGE_MODEL, options=GEMINI_IMAGE_MODELS))
+    add(Setting('COGNITRIX_OPENAI_IMAGE_MODEL', 'models', g, 'OpenAI image model', placeholder=OPENAI_IMAGE_MODEL))
     add(Setting('COGNITRIX_OPENAI_SPEECH_MODEL', 'models', g, 'OpenAI voice model',
                 placeholder='gpt-realtime-2.1-mini'))
     add(Setting('COGNITRIX_GEMINI_SPEECH_MODEL', 'models', g, 'Gemini voice model',

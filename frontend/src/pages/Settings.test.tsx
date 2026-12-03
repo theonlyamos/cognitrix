@@ -164,6 +164,29 @@ describe('Settings', () => {
     await waitFor(() => expect(appSettings.saveAppSettings).toHaveBeenCalledWith('advanced', { COGNITRIX_PUBLIC_URL: 'https://ai.example.com' }));
   });
 
+  it('suggests model names for a text setting with options but still takes any name', async () => {
+    appSettings.getAppSettings.mockResolvedValue({
+      can_edit: true,
+      groups: [{
+        title: 'Tools and services',
+        settings: [setting('COGNITRIX_GEMINI_IMAGE_MODEL', 'Gemini image model', {
+          placeholder: 'gemini-nano-banana-2.1',
+          options: [{ value: 'gemini-nano-banana-2.1', label: 'Nano Banana 2.1' }, { value: 'gemini-3-pro-image', label: 'Nano Banana Pro' }],
+        })],
+      }],
+    });
+    appSettings.saveAppSettings.mockResolvedValue({ can_edit: true, groups: [] });
+    renderAt('/settings/advanced');
+
+    const field = await screen.findByLabelText('Gemini image model');
+    const list = document.getElementById(field.getAttribute('list') ?? '');
+    expect([...(list?.querySelectorAll('option') ?? [])].map((o) => o.getAttribute('value')))
+      .toEqual(['gemini-nano-banana-2.1', 'gemini-3-pro-image']);
+    fireEvent.change(field, { target: { value: 'gemini-some-new-image' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(appSettings.saveAppSettings).toHaveBeenCalledWith('advanced', { COGNITRIX_GEMINI_IMAGE_MODEL: 'gemini-some-new-image' }));
+  });
+
   it('never shows a saved secret, and removes one only on save', async () => {
     appSettings.getAppSettings.mockResolvedValue({
       can_edit: true,

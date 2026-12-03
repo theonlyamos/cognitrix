@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import httpx
@@ -13,6 +13,13 @@ from cognitrix.media.processing import run_media_cpu
 from cognitrix.media.types import ResolvedImage
 
 MODEL = 'gemini-nano-banana-2.1'
+# Google's image models still being served (aistudio.google.com/docs/deprecations,
+# checked Dec 3 2026). Shown as suggestions in Settings; any other name can be typed.
+MODELS: tuple[tuple[str, str], ...] = (
+    ('gemini-nano-banana-2.1', 'Nano Banana 2.1'),
+    ('gemini-3-pro-image', 'Nano Banana Pro'),
+    ('gemini-3.1-flash-lite-image', 'Nano Banana 2 Lite'),
+)
 URL = 'https://generativelanguage.googleapis.com/v1beta/interactions'
 MAX_PROVIDER_RESPONSE_BYTES = 15 * 1024 * 1024
 PROVIDER_STREAM_CHUNK_BYTES = 64 * 1024
@@ -23,7 +30,19 @@ class ProviderImage:
     data: bytes
     reported_mime_type: str | None = None
     model: str | None = None
-    """Set when it is not the Gemini model."""
+    """The model that made the image."""
+
+
+def model_name() -> str:
+    """The Gemini image model chosen in Settings, or the default. A retired
+    model is swapped for Google's named replacement."""
+    from cognitrix.app_settings import get as app_setting
+    from cognitrix.providers.google_models import current
+
+    name = app_setting('COGNITRIX_GEMINI_IMAGE_MODEL', '').strip()
+    if name.startswith('models/'):
+        name = name[len('models/'):]
+    return current(name) if name else MODEL
 
 
 class GeminiImageError(ValueError):
@@ -149,8 +168,9 @@ class GeminiImageProvider:
                 'data': await run_media_cpu(_encode_source, source.data),
             })
 
+        model = model_name()
         payload: dict[str, Any] = {
-            'model': MODEL,
+            'model': model,
             'store': False,
             'input': input_content,
             'response_format': {
@@ -204,4 +224,4 @@ class GeminiImageProvider:
                 'invalid_provider_output',
                 'Image provider returned no image',
             )
-        return selected
+        return replace(selected, model=model)

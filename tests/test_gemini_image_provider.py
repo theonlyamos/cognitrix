@@ -370,3 +370,39 @@ async def test_missing_api_key_is_a_typed_provider_error(monkeypatch):
 
     assert exc_info.value.code == 'missing_google_api_key'
     assert str(exc_info.value) == 'GOOGLE_API_KEY is required for image generation'
+
+
+@pytest.mark.asyncio
+async def test_generate_uses_the_model_chosen_in_settings(monkeypatch):
+    from cognitrix.providers import gemini_image as provider_module
+    from cognitrix.providers.gemini_image import GeminiImageProvider
+
+    monkeypatch.setenv('GOOGLE_API_KEY', 'test-key')
+    monkeypatch.setenv('COGNITRIX_GEMINI_IMAGE_MODEL', ' models/gemini-3-pro-image ')
+    captured = _install_stream(monkeypatch, provider_module, _response_image(b'generated'))
+
+    image = await GeminiImageProvider().generate('A red square', source=None, aspect_ratio='1:1')
+
+    assert captured['payload']['model'] == 'gemini-3-pro-image'
+    assert image.model == 'gemini-3-pro-image'
+
+
+def test_model_name_defaults_and_swaps_retired_models(monkeypatch):
+    from cognitrix.providers import gemini_image
+
+    monkeypatch.delenv('COGNITRIX_GEMINI_IMAGE_MODEL', raising=False)
+    assert gemini_image.model_name() == gemini_image.MODEL
+    monkeypatch.setenv('COGNITRIX_GEMINI_IMAGE_MODEL', 'gemini-3-pro-image-preview')
+    assert gemini_image.model_name() == 'gemini-3-pro-image'
+
+
+def test_settings_offer_only_current_gemini_image_models():
+    from cognitrix import app_settings
+    from cognitrix.providers import gemini_image
+    from cognitrix.providers.google_models import RETIRED
+
+    spec = {s.name: s for s in app_settings._registry()}['COGNITRIX_GEMINI_IMAGE_MODEL']
+    assert spec.kind == 'text' and spec.placeholder == gemini_image.MODEL
+    names = [value for value, _ in spec.options]
+    assert names[0] == gemini_image.MODEL
+    assert not [n for n in names if n in RETIRED]
