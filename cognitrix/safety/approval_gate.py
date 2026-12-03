@@ -97,7 +97,8 @@ def resolve_web_approval(request_id: str, approved: bool, user_key: str | None =
     tool for that agent, or the command's prefix on that computer.
 
     `grant` (only for Request Access) is 'chat' (allow in this chat) or
-    'agent' (add it to the agent; only offered to its owner). Approving
+    'agent' (add it to the agent; only offered to its owner). For a folder
+    outside the chat it is 'chat' (add the folder) or 'once'. Approving
     without one, from a notification or a chat app, allows it in the chat.
 
     `user_key` scopes the answer to the user who owns the turn — a different
@@ -126,6 +127,9 @@ def _grant_answer(entry: dict, approved: bool, grant: str | None) -> str | None:
     access = entry.get('access')
     if not approved or not isinstance(access, dict):
         return None
+    if access.get('kind') == 'folder':
+        # A folder outside the chat: "Add to this chat" or, by default, this time only.
+        return 'chat' if grant == 'chat' and access.get('can_add') else 'once'
     if grant == 'agent' and access.get('can_add'):
         return 'agent'
     return 'chat'

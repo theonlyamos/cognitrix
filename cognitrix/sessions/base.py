@@ -1513,10 +1513,8 @@ class Session(Model):
                                 str(turn_device.get('name') or 'your paired computer')
                                 if isinstance(turn_device, dict) and turn_device
                                 else "the agent's sandbox computer" if turn_sandbox else ''),
-                            approve=lambda name, params: agent.manager.approve_cli_action(
-                                _harness.HARNESSES[_turn_provider].label, name, params,
-                                interface=interface, folders=tuple(inherited_folders or turn_folders or ()),
-                            ),
+                            approve=self._cli_approver(agent, _harness.HARNESSES[_turn_provider].label,
+                                                       interface, turn_folders, inherited_folders),
                         ))
 
                     from cognitrix.providers import backup as _backup
@@ -2416,6 +2414,21 @@ class Session(Model):
         """This chat's own scratch folder (the only scratch folder it may list)."""
         from cognitrix.common.folders import scratch_path
         return str(scratch_path(self.scratch_key()))
+
+    def _cli_approver(self, agent: 'Agent', label: str, interface: str, turn_folders: list,
+                      inherited_folders: tuple):
+        """Answers what a coding agent CLI asks about (providers/harness.py). A
+        folder outside the chat it wants to read can be added to the chat (not
+        by a helper agent, whose folders are its caller's), or allowed for the
+        rest of the turn."""
+        reads: list[str] = []
+        grant = self._folder_grant_sink(turn_folders) if not inherited_folders else None
+
+        def approve(name: str, params: dict[str, Any]):
+            return agent.manager.approve_cli_action(
+                label, name, params, interface=interface,
+                folders=tuple(inherited_folders or turn_folders or ()), on_grant=grant, turn_reads=reads)
+        return approve
 
     def _access_grant_sink(self):
         """Save what the person allowed with Request Access on this chat."""

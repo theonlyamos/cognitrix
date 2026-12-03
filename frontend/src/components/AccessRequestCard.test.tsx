@@ -44,6 +44,19 @@ describe('AccessRequestCard', () => {
     expect(onAnswer.mock.calls).toEqual([['chat'], ['agent'], [null]]);
   });
 
+  it('asks to read a folder outside the chat: once, add it to the chat, or deny', async () => {
+    const onAnswer = vi.fn();
+    const folder: AccessRequest = { kind: 'folder', name: 'C:\\Work\\python', label: 'C:\\Work\\python', reason: 'Claude Code wants to look in it with its Glob tool.', can_add: true };
+    render(<AccessRequestCard access={folder} agentName="Ada" onAnswer={onAnswer} />);
+    expect(screen.getByText('Folder request')).toBeInTheDocument();
+    expect(screen.getByText(/Ada wants to read/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Allow once' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Add to this chat (read only)' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Deny' }));
+    expect(onAnswer.mock.calls).toEqual([['once'], ['chat'], [null]]);
+    expect(screen.queryByRole('button', { name: /Add to Ada/ })).not.toBeInTheDocument();
+  });
+
   it('only offers "Add to agent" to its owner', () => {
     render(<AccessRequestCard access={{ ...tool, can_add: false }} onAnswer={vi.fn()} />);
     expect(screen.queryByRole('button', { name: /Add to/ })).not.toBeInTheDocument();
