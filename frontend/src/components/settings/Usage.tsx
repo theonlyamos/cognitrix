@@ -5,6 +5,8 @@ import { CHATGPT_USAGE_URL } from '@/lib/chatgptPlan';
 import { tr, dateLocale } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { isHarness, providerLabel } from '@/lib/providers';
+import { CliLimitsCard } from '@/components/HarnessLimits';
+import { useHarnessLimits } from '@/lib/harnessLimits';
 
 interface Totals {
   calls: number;
@@ -485,6 +487,7 @@ export function UsageSettings() {
           options={[{ value: '7', label: tr('ui.settings.usage.n7Days') }, { value: '30', label: tr('ui.settings.usage.n30Days') }, { value: '90', label: tr('ui.settings.usage.n90Days') }]}
         />
       </div>
+      <PlanLimits byModel={data?.by_model} range={range} />
       {error && <p role="alert" className="mb-3 text-[13px] text-danger-ink">{error}</p>}
       {!data && !error && <p className="text-[13px] text-fg-dim">{tr('ui.settings.usage.loading')}</p>}
       {data && total && (
@@ -595,5 +598,33 @@ export function UsageSettings() {
         </>
       )}
     </div>
+  );
+}
+
+/** Plan limits of the coding agent CLIs on this computer (usage/harness_limits.py). */
+function PlanLimits({ byModel, range }: { byModel?: { provider: string; prompt_tokens: number; completion_tokens: number }[]; range: string }) {
+  const { data, loading, refresh } = useHarnessLimits(true);
+  const clis = data?.clis ?? [];
+  if (!clis.length) return null;
+  const tokensFor = (key: string) => {
+    const n = (byModel ?? []).filter((m) => m.provider === key).reduce((sum, m) => sum + m.prompt_tokens + m.completion_tokens, 0);
+    return n ? tr('ui.harnessLimits.tokensInDays', { tokens: formatTokens(n), days: range }) : undefined;
+  };
+  return (
+    <section aria-labelledby="plan-limits" className="mb-5">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <h3 id="plan-limits" className="text-[14px] font-semibold">{tr('ui.harnessLimits.planLimits')}</h3>
+        <div className="flex items-center gap-3">
+          <span className="hidden text-[12px] text-fg-dim md:inline">{tr('ui.harnessLimits.markExplains')}</span>
+          <button type="button" onClick={() => void refresh(true)} disabled={loading}
+            className="rounded-md border border-line px-2.5 py-1 text-[12px] text-fg hover:bg-panel-2 disabled:opacity-60">
+            {loading ? tr('ui.harnessLimits.checking') : tr('ui.harnessLimits.checkNow')}
+          </button>
+        </div>
+      </div>
+      <div className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
+        {clis.map((cli) => <CliLimitsCard key={cli.key} cli={cli} tokens={tokensFor(cli.key)} />)}
+      </div>
+    </section>
   );
 }

@@ -46,6 +46,7 @@ import { useAutoApprove } from '@/lib/autoApprove';
 import { SwarmCard } from '@/components/SwarmCard';
 import { useChatSwarms } from '@/lib/swarms';
 import ChatModelPicker, { type ChatModel } from '@/components/ChatModelPicker';
+import { LimitsGauge, OutOfUsageCard } from '@/components/HarnessLimits';
 import { getChatFolders, setChatFolders, type WorkFolder } from '@/lib/folders';
 import { getSendKey, isSendKey } from '@/lib/preferences';
 import { SendKeyHint } from '@/components/SendKeyHint';
@@ -1428,7 +1429,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           break;
         case 'error':
           takeUnsent(event);
-          if (event.content) addMessage('assistant', tr('ui.home.errorContent', { content: event.content }));
+          if (event.content) addMessage('assistant', tr('ui.home.errorContent', { content: event.content }), { failed: true });
           if (event.content?.includes('no longer exists') && agentId) {
             localStorage.removeItem(sessionKey(agentId));
             setActiveSessionId(null);
@@ -1776,8 +1777,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         } else {
           setMessages(messagesRef.current.slice(0, replace.index));
         }
-        setRework(null);
-        setReworkError(null);
+        // A retry of a failed turn leaves an edit the person has open alone.
+        if (!opts.keepComposer) {
+          setRework(null);
+          setReworkError(null);
+        }
       }
       clearStopFallback();
       turnGenerationRef.current += 1;
@@ -2393,8 +2397,47 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     ? realtimeLive
     : { ...classicLive, engine: null, fallback: liveVoice && liveEngine === 'realtime' ? liveFallback : null };
 
+  // The chat's coding agent CLI ran out of usage: answer the failed turn on
+  // another model (the picked model stays for this chat). Only a turn that
+  // got no answer is retried, and it's retried as itself: the failed reply
+  // is rewound and the same message (with its uploads) goes again, whatever
+  // is in the chat box or being edited right now.
+  const turnProvider = chatModel?.provider || currentAgent?.llm?.provider || '';
+  const failedTurn = (() => {
+    const all = messages;
+    let last = all.length - 1;
+    while (last >= 0 && (all[last].role === 'tool' || all[last].steered)) last -= 1;
+    const tail = all[last];
+    if (!tail || !(isUserTurn(tail) || (tail.role === 'assistant' && tail.failed))) return null;
+    let index = last;
+    while (index >= 0 && !isUserTurn(all[index])) index -= 1;
+    if (index < 0) return null;
+    return {
+      index,
+      turn: all.slice(0, index).filter(isUserTurn).length,
+      expected: all[index].content,
+      keep: carriesUploads(all, index),
+      text: all[index].content.replace(/\n?📎 .*$/s, ''),
+    };
+  })();
+  const useInstead = (next: ChatModel) => {
+    changeChatModel(next);
+    chatModelRef.current = next;
+    if (!failedTurn || busy) return;
+    const { text, ...turn } = failedTurn;
+    void send(text, 'chat', turn, { keepComposer: true });
+  };
   const composer = (
     <div className="relative mx-auto max-w-3xl">
+      <OutOfUsageCard
+        provider={turnProvider}
+        model={chatModel?.model || currentAgent?.llm?.model}
+        agentLlm={currentAgent?.llm}
+        sessionId={activeSessionId}
+        failedTurn={failedTurn ? { turn: failedTurn.turn, text: failedTurn.text } : null}
+        busy={busy}
+        onUse={useInstead}
+      />
       {sideOpen && activeSessionId && (
         <div className="animate-rise absolute bottom-full left-0 right-0 z-20 mb-2 md:left-auto md:w-[26rem]">
           <SideQuestionsPanel
@@ -2636,7 +2679,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             phone={isPhone}
             onLiveVoice={() => setLiveVoice(true)}
             liveVoiceDisabled={!isConnected}
-            model={<ChatModelPicker agentLlm={currentAgent?.llm} value={chatModel} onChange={changeChatModel} />}
+            model={(
+              <>
+                <ChatModelPicker agentLlm={currentAgent?.llm} value={chatModel} onChange={changeChatModel} />
+                <LimitsGauge provider={turnProvider} />
+              </>
+            )}
             settings={(
               <>
                 {(pcs.length > 0 || actBrowsers.length > 0 || chatComputerId) && (

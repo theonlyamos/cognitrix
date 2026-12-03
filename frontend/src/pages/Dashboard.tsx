@@ -10,6 +10,7 @@ import {
   CircleDashed,
   Clock3,
   Coins,
+  Gauge,
   Inbox as InboxIcon,
   LayoutPanelTop,
   ListChecks,
@@ -20,6 +21,7 @@ import {
 } from 'lucide-react';
 import { ArtworkScene } from '@/components/ThemeArtwork';
 import { BriefCard } from '@/components/BriefCard';
+import { LimitsSummaryRows } from '@/components/HarnessLimits';
 import { useUser } from '@/context/AppContext';
 import { useOptionalNotifications, type InboxItem } from '@/context/NotificationsContext';
 import { useResource } from '@/hooks/useResource';
@@ -87,6 +89,7 @@ interface Totals {
   prompt_tokens: number;
   completion_tokens: number;
   cost: number;
+  api_cost?: number;
 }
 interface UsageSummary {
   prices_available: boolean;
@@ -427,6 +430,9 @@ export default function Dashboard() {
   const lastWeek = days.slice(-14, -7).reduce((s, d) => s + amount(d), 0);
   const change = weekChange(thisWeek, lastWeek);
   const fmt = (n: number) => (byCost ? formatCost(n) : formatTokens(n));
+  const weekTokens = days.slice(-7).reduce((s, d) => s + tokensOf(d), 0);
+  const weekPaid = days.slice(-7).reduce((s, d) => s + d.cost, 0);
+  const weekApi = days.slice(-7).reduce((s, d) => s + (d.api_cost ?? d.cost), 0);
 
   // Quick ask: opens a fresh chat with the picked agent, the question typed in.
   const [ask, setAsk] = useState('');
@@ -754,6 +760,21 @@ export default function Dashboard() {
             </div>
 
             <div className="flex min-w-0 flex-col gap-4">
+              {/* Usage and limits */}
+              <Card title={tr('ui.dashboard.usageAndLimits')} icon={Gauge} action={<CardLink to="/settings/usage">{tr('ui.dashboard.usage')}</CardLink>}>
+                <div className="grid grid-cols-2 gap-3 px-4 py-3">
+                  <div className="min-w-0">
+                    <div className="text-[11.5px] text-fg-dim">{tr('ui.dashboard.tokens7Days')}</div>
+                    <div className="mt-0.5 text-[20px] font-bold tabular-nums">{usage.data ? formatTokens(weekTokens) : '–'}</div>
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[11.5px] text-fg-dim">{byCost ? tr('ui.dashboard.spend7Days') : tr('ui.dashboard.atApiPrices7Days')}</div>
+                    <div className="mt-0.5 text-[20px] font-bold tabular-nums">{usage.data ? formatCost(byCost ? weekPaid : weekApi) : '–'}</div>
+                  </div>
+                </div>
+                <LimitsSummaryRows now={now} />
+              </Card>
+
               {/* Agents */}
               <Card title={tr('ui.dashboard.yourAgents')} icon={Bot} action={<CardLink to="/agents">{tr('ui.dashboard.allAgents')}</CardLink>}>
                 {agents.loading && !agents.data ? (

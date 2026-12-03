@@ -616,10 +616,16 @@ class CodexTurn:
             for ours, theirs in (('prompt_tokens', 'inputTokens'), ('completion_tokens', 'outputTokens'),
                                  ('cached_tokens', 'cachedInputTokens')):
                 self._usage[ours] = self._usage.get(ours, 0) + int(last.get(theirs) or 0)
+        elif method == 'account/rateLimits/updated':
+            from cognitrix.usage import harness_limits
+
+            rows = harness_limits.codex_windows(params.get('rateLimits') or {})
+            if rows:
+                self.emit([self.Event(limits=rows)])
         elif method == 'error':
             err = params.get('error') if isinstance(params.get('error'), dict) else {}
             if not params.get('willRetry') and err.get('message'):
-                self.emit([self.Event(error=_short(err['message'], 400))])
+                self.emit([self._error_event(err, err['message'])])
         elif method == 'turn/completed':
             turn = params.get('turn') if isinstance(params.get('turn'), dict) else {}
             if turn.get('status') != 'completed':
@@ -631,9 +637,19 @@ class CodexTurn:
                 self._open.clear()
             if turn.get('status') == 'failed':
                 err = turn.get('error') if isinstance(turn.get('error'), dict) else {}
-                self.emit([self.Event(error=_short(err.get('message') or 'Codex failed', 400))])
+                self.emit([self._error_event(err, err.get('message') or 'Codex failed')])
             if self._done is not None and not self._done.done():
                 self._done.set_result(turn.get('status'))
+
+    def _error_event(self, err: dict[str, Any], message: str) -> Any:
+        """Codex types its errors (codexErrorInfo): only usageLimitExceeded is the
+        plan running out. A rateLimitExceeded is a throttle of seconds ("try
+        again in 11.054s"), so its words must not mark the plan as out."""
+        info = err.get('codexErrorInfo')
+        kind = info if isinstance(info, str) else next(iter(info), '') if isinstance(info, dict) and info else ''
+        if kind == 'usageLimitExceeded':
+            return self.Event(error=_short(message, 400), limit_out=True)
+        return self.Event(error=_short(message, 400), not_limit=bool(kind))
 
     async def run(self, peer: Peer, *, cwd: str, extra_dirs: list[str], model: str, effort: str = '',
                   resume: str | None, text: str, full_text: str, mcp_servers: list[dict[str, Any]],

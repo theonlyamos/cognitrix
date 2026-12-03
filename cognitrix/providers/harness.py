@@ -850,6 +850,13 @@ class Event:
     """Each model's context window, when the CLI says (Claude Code)."""
     barrier: Any = None
     """A future to resolve once what was shown so far has gone out (a lent tool is about to show its card)."""
+    limits: list[dict[str, Any]] | None = None
+    """Plan limit windows the CLI reported (usage/harness_limits.window shape)."""
+    limit_out: bool = False
+    """The CLI said a plan limit ran out (``limits`` says which, when it does)."""
+    not_limit: bool = False
+    """The CLI typed its error and it isn't the plan running out (a seconds-long
+    throttle, an overloaded server...): its wording must not be read as one."""
 
 
 def _short(value: Any, limit: int = 160) -> str:
@@ -895,8 +902,21 @@ def _finished(call_id: Any, name: Any, params: Any = None, *, failed: bool = Fal
                                          result=result, **kw))
 
 
+def _limit_event(e: dict[str, Any]) -> Event:
+    from cognitrix.usage import harness_limits
+
+    rows, rejected = harness_limits.claude_event(e.get('rate_limit_info') or {})
+    return Event(limits=rows, limit_out=rejected)
+
+
 def parse_line(key: str, line: str) -> list[Event]:
     line = line.strip()
+    if key == 'claude-code' and 'rate_limit_event' in line and not line.endswith('}'):
+        # Claude Code can write a rate limit event into the middle of another
+        # line: keep the event; the broken line is lost either way.
+        from cognitrix.usage.harness_limits import _json_lines
+
+        return [_limit_event(o) for o in _json_lines(line) if o.get('type') == 'rate_limit_event']
     if not line.startswith('{'):
         return []
     try:
@@ -907,6 +927,8 @@ def parse_line(key: str, line: str) -> list[Event]:
         return []
     t = e.get('type')
     if key == 'claude-code':
+        if t == 'rate_limit_event':
+            return [_limit_event(e)]
         if t == 'system' and e.get('subtype') == 'init':
             return [Event(session=str(e.get('session_id') or ''), model=str(e.get('model') or ''))]
         if e.get('parent_tool_use_id'):
@@ -1473,6 +1495,8 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         window = 0
         calls = 0
         errors: list[str] = []
+        limit_out: Event | None = None
+        typed_other = False
         final_text = ''
         pending = ''
         # The chat's tool cards for the CLI's own calls (sessions/base.py); without
@@ -1548,6 +1572,11 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                     window = event.window
                 if event.error:
                     errors.append(event.error)
+                    typed_other = event.not_limit
+                if event.limits or event.limit_out:
+                    _note_limits(key, event)
+                    if event.limit_out:
+                        limit_out = event
                 if event.final_text:
                     final_text = event.final_text
                 if event.tool is not None:
@@ -1692,6 +1721,8 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             record()
             detail = errors[-1] if errors else (_stderr_hint(proc) or f'it exited with code {code}')
             msg = f'{harness.label} failed: {detail}'
+            if limit_out is not None or (not typed_other and _limits().limit_hit(detail)):
+                msg = _out_of_usage(key, harness.label, detail, limit_out, model)
             if any(w in detail.lower() for w in ('login', 'log in', 'sign in', 'auth', 'credential')):
                 msg += f' Sign in to {harness.label} on this computer first ({harness.install_hint.split(", then ")[-1]}).'
             yield fail(msg)
@@ -1713,6 +1744,10 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         logger.exception('Coding agent turn failed: %s', exc)
         yield fail(f'{harness.label} failed: {exc}')
     finally:
+        try:
+            _limits().refresh_soon(key)
+        except Exception:  # noqa: BLE001
+            pass
         if driver is not None:
             await driver.cancel()
         for task in helpers:
@@ -1733,6 +1768,42 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                     os.unlink(settings_file)
             except OSError:
                 pass
+
+
+def _limits():
+    from cognitrix.usage import harness_limits
+
+    return harness_limits
+
+
+def _note_limits(key: str, event: Event) -> None:
+    try:
+        if event.limits:
+            _limits().note(key, event.limits, source='stream')
+    except Exception:  # noqa: BLE001 - a reading must never break a turn
+        logger.debug('Could not keep %s limits', key, exc_info=True)
+
+
+def _out_of_usage(key: str, label: str, detail: str, event: Event | None, model: str = '') -> str:
+    """Remember that ``key``'s plan limit ran out for ``model``, and say so with
+    the time it can take a turn on that model again."""
+    lim = _limits()
+    reset = None
+    window_id = ''
+    if event is not None and event.limits:
+        full = max(event.limits, key=lambda w: float(w.get('used') or 0))
+        window_id, reset = full['id'], full.get('resets_at')
+    if not reset:
+        found = lim.reset_from_text(detail)
+        reset = lim.iso(found) if found else None
+    try:
+        lim.note_hit(key, resets_at=reset, window_id=window_id, message=detail, model=model)
+        when = lim.back_at(key, model)
+    except Exception:  # noqa: BLE001
+        logger.debug('Could not keep the %s limit hit', key, exc_info=True)
+        when = lim.parse_time(reset)
+    until = f" until {when.astimezone().strftime('%a %H:%M').replace(' 0', ' ')}" if when else ''
+    return f'{label} is out of usage{until}. {detail}'.strip()
 
 
 async def respond(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> LLMResponse:

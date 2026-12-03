@@ -632,8 +632,8 @@ def build_turn_llm(base: 'LLM', provider: str, model: str) -> 'LLM':
     model = str(model or '').strip()
     from cognitrix.providers.harness import is_harness
 
-    if is_harness(base.provider):
-        raise ValueError('This agent runs on a coding agent CLI; change its model on the agent page.')
+    # An agent on a coding agent CLI can switch too: when its plan limit runs
+    # out, the chat goes on with another plan or the same model on a key.
     if provider not in CHAT_MODEL_PROVIDERS and not is_harness(provider):
         raise ValueError(f'{provider or "That provider"} can not be picked for a chat.')
     if not model or len(model) > 200:
@@ -647,6 +647,8 @@ def build_turn_llm(base: 'LLM', provider: str, model: str) -> 'LLM':
         temperature=base.temperature,
         max_tokens=base.max_tokens,
         reasoning_effort=base.reasoning_effort,
+        # A CLI picked for the chat works with the same permission level.
+        harness_mode=base.harness_mode if is_harness(provider) else '',
         # The agent's own choice of backup (or "never switch") goes with it:
         # picking another model for one chat must not undo it.
         backup_provider=base.backup_provider,

@@ -213,3 +213,13 @@ describe('a reply picked up after a restart', () => {
     expect(messages[1].content).not.toContain('[System');
   });
 });
+
+describe('failed turns', () => {
+  it('keep their failed mark when a chat is reopened', () => {
+    const out = toChatMessages(parseChatEntries([
+      { role: 'user', type: 'text', content: 'Run it' },
+      { role: 'assistant', type: 'text', content: '[No answer: this request failed. limit]', turn_error: true },
+    ]));
+    expect(out[1]).toMatchObject({ role: 'assistant', failed: true });
+  });
+});

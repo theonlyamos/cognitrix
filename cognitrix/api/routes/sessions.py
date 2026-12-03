@@ -130,6 +130,13 @@ async def cleanup_owned_session_resources(
         agent_id=agent_id,
         generation=generation,
     )
+    try:
+        # Messages held until a usage limit resets go with the chat (clear or delete).
+        from cognitrix.usage import harness_limits
+
+        harness_limits.drop_waiting(session_id)
+    except Exception:  # noqa: BLE001 - delivery checks the chat's generation too
+        logger.debug('Could not drop held messages for %s', session_id, exc_info=True)
 
 
 def _session_title(chat) -> str:

@@ -95,6 +95,16 @@ def _no_default_sandbox(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _no_cli_limit_checks(monkeypatch):
+    """A coding agent CLI turn reads the CLI's plan limits afterwards; tests
+    that fake a CLI must not start that extra run (usage/harness_limits.py)."""
+    from cognitrix.usage import harness_limits
+
+    monkeypatch.setattr(harness_limits, 'AUTO_REFRESH', False)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _no_memory_embeddings(monkeypatch):
     """Memory search by meaning loads an 80 MB model on first use; tests that
     want it install a fake embedder with cognitrix.memory.semantic.set_embedder."""
