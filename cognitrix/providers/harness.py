@@ -301,20 +301,24 @@ def checked_approver(approve: Any, standing: str) -> Any:
     return ask
 
 
-def reads_only(approve: Any, label: str, mode: str) -> Any:
-    """``approve`` for a CLI that isn't in 'ask' mode but still asks before
-    reading outside its folders: those reads go to the person (a folder access
-    card, Agent.approve_cli_action); whatever else it asks about is refused, as
-    the mode always did."""
-    from cognitrix.agents.base import CLI_READ_TOOLS
+FORWARDED_HARNESSES = ASK_HARNESSES
+"""CLIs whose every ask reaches the person as a Cognitrix card in 'edit' and
+'read_only' runs too, not only 'ask' ones: Claude Code through the permission
+prompt tool, the others in their protocol mode (Codex app-server, ACP)."""
 
-    how = 'read only' if mode == 'read_only' else 'can change files in its folders but not run commands or ask'
+WRITE_KINDS = frozenset({'edit', 'write', 'multiedit', 'notebookedit', 'delete'})
 
+
+def mode_approver(approve: Any, label: str, mode: str) -> Any:
+    """``approve`` for a forwarded 'edit' or 'read_only' run: what the CLI asks
+    about goes to the person (Agent.approve_cli_action: a card, or no card for
+    what the chat's folders already allow). A read-only run still never
+    changes files, so its file changes are refused without a card."""
     async def ask(name: str, params: dict[str, Any]) -> tuple[bool, str]:
-        if str(name or '').casefold() in CLI_READ_TOOLS:
-            return await approve(name, params)
-        return False, (f'{label} {how} in this chat, so this is refused without asking. '
-                       "Don't try again another way; say so if it's needed.")
+        if mode == 'read_only' and str(name or '').casefold() in WRITE_KINDS:
+            return False, (f'{label} only reads in this chat, so files are not changed. '
+                           "Don't try again another way; say so if a change is needed.")
+        return await approve(name, params)
     return ask
 
 
@@ -559,7 +563,7 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
 
     ``ask_reads`` (Claude Code, 'edit' and 'read_only'): what it would ask
     about goes to the lent MCP server's approve tool too, which asks the person
-    about reading outside its folders and refuses the rest (reads_only).
+    about each of them (mode_approver).
 
     ``tools_url`` is the turn's MCP server with the agent's Cognitrix tools
     (harness_bridge.py). 'ask' mode needs it, and falls back to 'edit' without.
@@ -1256,14 +1260,15 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         lent = (lendable(list(info.tools), also=READ_TOOLS if held else frozenset())
                 if info is not None and info.call_tool is not None and key not in NO_TOOL_HARNESSES else [])
         asking = can_ask and key in PROMPT_TOOL_HARNESSES
-        # In its other modes Claude Code still asks before reading outside its
-        # folders; without someone to ask, -p refuses ("haven't granted it yet").
-        # Those reads go to the person as a folder access card; anything else
-        # it asks about is refused as before.
-        asks_reads = (key in PROMPT_TOOL_HARNESSES and mode in ('edit', 'read_only') and not asking
-                      and approver is not None)
+        # Every CLI asks about some things in its 'edit' and 'read_only' runs
+        # too (Claude Code before reading outside its folders, for one). With
+        # nobody to ask, a one-shot run refuses ("haven't granted it yet"), so
+        # those asks go to the person as Cognitrix cards, as in 'ask' runs.
+        forwarded = key in FORWARDED_HARNESSES and mode in ('edit', 'read_only') and approver is not None
+        asks_reads = forwarded and key in PROMPT_TOOL_HARNESSES
         # The other CLIs ask over their own protocol, for this turn (harness_rpc.py).
-        rpc = can_ask and key in harness_rpc.RPC_KEYS
+        rpc = (can_ask or forwarded) and key in harness_rpc.RPC_KEYS
+        turn_approver = mode_approver(approver, harness.label, mode) if forwarded else approver
         loop = asyncio.get_running_loop()
         events: asyncio.Queue = asyncio.Queue()
         if lent or asking or asks_reads:
@@ -1284,7 +1289,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             try:
                 bridge = await Bridge(
                     tools=lent, call_tool=call_lent,
-                    approve=approver if asking else reads_only(approver, harness.label, mode) if asks_reads else None,
+                    approve=approver if asking else turn_approver if asks_reads else None,
                     context=contextvars.copy_context(),
                 ).start()
             except Exception as exc:  # noqa: BLE001 - the turn still works without them
@@ -1345,7 +1350,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         proc = _spawn(argv, None if rpc else stdin_message(key, text), cwd, env_extra, loop, queue)
         if rpc:
             driver = harness_rpc.driver_for(
-                key, label=harness.label, emit=events.put_nowait, approve=approver,
+                key, label=harness.label, emit=events.put_nowait, approve=turn_approver,
                 lent=frozenset(t['name'] for t in lent), event_type=Event)
             peer = harness_rpc.Peer(proc, queue, jsonrpc=key != 'codex', on_request=driver.on_request,
                                     on_notification=driver.on_notification)
@@ -1356,7 +1361,8 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                 try:
                     running = loop.create_task(driver.run(
                         peer, cwd=cwd, extra_dirs=list(extra_dirs), model=model, effort=effort,
-                        writable_roots=writable_roots(cwd, list(extra_dirs), nested),
+                        writable_roots=([] if mode == 'read_only'
+                                        else writable_roots(cwd, list(extra_dirs), nested)),
                         resume=resume, text=text, full_text=full_text, mcp_servers=session_servers))
                     try:
                         # A CLI that dies mid-turn ends the turn instead of leaving it waiting.

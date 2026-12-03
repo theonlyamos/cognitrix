@@ -141,7 +141,7 @@ def _launcher(tmp_path, key: str, source: str, *extra: str):
 
 
 async def _turn(tmp_path, key: str, answers: dict[str, bool], messages=('hello',), session_id='chat-1',
-                system: str = '', cards: list | None = None):
+                system: str = '', cards: list | None = None, mode: str = 'ask'):
     from cognitrix.providers.base import LLM
 
     asked: list[tuple[str, dict]] = []
@@ -153,7 +153,7 @@ async def _turn(tmp_path, key: str, answers: dict[str, bool], messages=('hello',
     async def call_tool(name, args):
         return 'ok'
 
-    llm = LLM(provider=key, model='', harness_mode='ask')
+    llm = LLM(provider=key, model='', harness_mode=mode)
     h.turn.set(h.TurnInfo(session_id=session_id, folders=(Folder(str(tmp_path), WRITE, 'work', True),),
                           host_process_mode=HostProcessMode.TRUSTED_LOCAL, tools=(
                               {'type': 'function', 'function': {'name': 'Lookup', 'parameters': {
@@ -379,3 +379,38 @@ async def test_codex_writes_only_where_no_read_only_folder_sits_inside(monkeypat
                    mcp_servers=[], writable_roots=[])
     assert sent['thread/start']['sandbox'] == 'read-only'
     assert sent['turn/start']['sandboxPolicy'] == {'type': 'readOnly'}
+
+
+@pytest.mark.parametrize('key', sorted(rpc.ACP_KEYS))
+@pytest.mark.asyncio
+async def test_every_cli_asks_the_person_in_edit_runs_too(workdir, tmp_path, monkeypatch, key):
+    """What a CLI asks about in an 'edit' run reaches the person as a card, the
+    same as in an 'ask' run, instead of being refused with nobody asked."""
+    launcher, log = _launcher(tmp_path, key, FAKE_ACP)
+    monkeypatch.setenv(f"COGNITRIX_{key.upper().replace('-', '_')}_PATH", str(launcher))
+    last, asked = await _turn(tmp_path, key, {'Bash': False}, mode='edit')
+    assert last.error is None, last.error
+    assert asked == [('Bash', {'command': 'make test'}), ('Write', {'file_path': 'x/notes.md'})]
+
+
+@pytest.mark.parametrize('key', sorted(rpc.ACP_KEYS))
+@pytest.mark.asyncio
+async def test_a_read_only_run_asks_but_never_changes_files(workdir, tmp_path, monkeypatch, key):
+    launcher, log = _launcher(tmp_path, key, FAKE_ACP)
+    monkeypatch.setenv(f"COGNITRIX_{key.upper().replace('-', '_')}_PATH", str(launcher))
+    last, asked = await _turn(tmp_path, key, {}, mode='read_only')
+    assert last.error is None, last.error
+    # The command is asked about; the file change is refused without a card.
+    assert asked == [('Bash', {'command': 'make test'})]
+    assert 'edit=no' in last.llm_response
+
+
+@pytest.mark.asyncio
+async def test_codex_edit_runs_ask_through_cards(workdir, tmp_path, monkeypatch):
+    target = str(tmp_path / 'a.py')
+    launcher, log = _launcher(tmp_path, 'codex', FAKE_CODEX, target)
+    monkeypatch.setenv('COGNITRIX_CODEX_PATH', str(launcher))
+    last, asked = await _turn(tmp_path, 'codex', {'Bash': True, 'Write': False}, mode='edit')
+    assert last.error is None, last.error
+    assert asked == [('Bash', {'command': 'npm test'}), ('Write', {'file_path': target})]
+    assert 'app-server' in log.read_text().splitlines()[0]

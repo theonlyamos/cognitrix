@@ -1010,18 +1010,22 @@ def test_claude_code_asks_cognitrix_about_reads_in_edit_and_read_only_runs():
     assert '--permission-prompt-tool' not in plain
 
 
-async def test_outside_the_mode_only_reads_reach_the_person():
+async def test_every_ask_reaches_the_person_and_read_only_runs_never_write():
     asked = []
 
     async def approve(name, params):
         asked.append(name)
         return True, ''
 
-    check = h.reads_only(approve, 'Claude Code', 'edit')
-    assert await check('Glob', {'path': '/elsewhere'}) == (True, '')
-    allowed, why = await check('Bash', {'command': 'ls'})
-    assert allowed is False and 'refused without asking' in why
-    assert asked == ['Glob']
+    edit = h.mode_approver(approve, 'Claude Code', 'edit')
+    assert await edit('Glob', {'path': '/elsewhere'}) == (True, '')
+    assert await edit('Bash', {'command': 'ls'}) == (True, '')
+    assert await edit('Write', {'file_path': '/w/a'}) == (True, '')
+    reading = h.mode_approver(approve, 'Claude Code', 'read_only')
+    allowed, why = await reading('Edit', {'file_path': '/w/a'})
+    assert allowed is False and 'only reads' in why
+    assert await reading('Bash', {'command': 'ls'}) == (True, '')
+    assert asked == ['Glob', 'Bash', 'Write', 'Bash']
 
 
 async def test_reading_outside_the_chat_gets_a_folder_card(tmp_path, monkeypatch):
