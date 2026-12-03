@@ -302,22 +302,29 @@ def checked_approver(approve: Any, standing: str) -> Any:
 
 
 FORWARDED_HARNESSES = ASK_HARNESSES
-"""CLIs whose every ask reaches the person as a Cognitrix card in 'edit' and
-'read_only' runs too, not only 'ask' ones: Claude Code through the permission
-prompt tool, the others in their protocol mode (Codex app-server, ACP)."""
+"""CLIs whose every ask reaches the person as a Cognitrix card in 'edit' runs
+too, not only 'ask' ones: Claude Code through the permission prompt tool, the
+others in their protocol mode (Codex app-server, ACP)."""
+READ_ONLY_FORWARDED = PROMPT_TOOL_HARNESSES
+"""In a 'read_only' run only Claude Code forwards, and only its reads: it keeps
+its own read-only setup (no edit tools) while asking. The others keep their own
+read-only mode (plan modes, Codex's read-only sandbox), which protocol mode
+can't be trusted to keep."""
 
-WRITE_KINDS = frozenset({'edit', 'write', 'multiedit', 'notebookedit', 'delete'})
 
 
 def mode_approver(approve: Any, label: str, mode: str) -> Any:
     """``approve`` for a forwarded 'edit' or 'read_only' run: what the CLI asks
     about goes to the person (Agent.approve_cli_action: a card, or no card for
-    what the chat's folders already allow). A read-only run still never
-    changes files, so its file changes are refused without a card."""
+    what the chat's folders already allow). A read-only run changes nothing:
+    only its reads are asked about, and everything else (changes, commands,
+    anything that isn't a plain read) is refused without a card."""
+    from cognitrix.agents.base import CLI_READ_TOOLS
+
     async def ask(name: str, params: dict[str, Any]) -> tuple[bool, str]:
-        if mode == 'read_only' and str(name or '').casefold() in WRITE_KINDS:
-            return False, (f'{label} only reads in this chat, so files are not changed. '
-                           "Don't try again another way; say so if a change is needed.")
+        if mode == 'read_only' and str(name or '').casefold() not in CLI_READ_TOOLS:
+            return False, (f'{label} only reads in this chat, so nothing is changed or run. '
+                           "Don't try again another way; say so if it's needed.")
         return await approve(name, params)
     return ask
 
@@ -1260,11 +1267,14 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         lent = (lendable(list(info.tools), also=READ_TOOLS if held else frozenset())
                 if info is not None and info.call_tool is not None and key not in NO_TOOL_HARNESSES else [])
         asking = can_ask and key in PROMPT_TOOL_HARNESSES
-        # Every CLI asks about some things in its 'edit' and 'read_only' runs
-        # too (Claude Code before reading outside its folders, for one). With
-        # nobody to ask, a one-shot run refuses ("haven't granted it yet"), so
-        # those asks go to the person as Cognitrix cards, as in 'ask' runs.
-        forwarded = key in FORWARDED_HARNESSES and mode in ('edit', 'read_only') and approver is not None
+        # Every CLI asks about some things in its 'edit' runs too (Claude Code
+        # before reading outside its folders, for one). With nobody to ask, a
+        # one-shot run refuses ("haven't granted it yet"), so those asks go to
+        # the person as Cognitrix cards, as in 'ask' runs. Read-only runs keep
+        # each CLI's own read-only mode (READ_ONLY_FORWARDED).
+        forwarded = approver is not None and (
+            (mode == 'edit' and key in FORWARDED_HARNESSES)
+            or (mode == 'read_only' and key in READ_ONLY_FORWARDED))
         asks_reads = forwarded and key in PROMPT_TOOL_HARNESSES
         # The other CLIs ask over their own protocol, for this turn (harness_rpc.py).
         rpc = (can_ask or forwarded) and key in harness_rpc.RPC_KEYS
@@ -1361,8 +1371,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                 try:
                     running = loop.create_task(driver.run(
                         peer, cwd=cwd, extra_dirs=list(extra_dirs), model=model, effort=effort,
-                        writable_roots=([] if mode == 'read_only'
-                                        else writable_roots(cwd, list(extra_dirs), nested)),
+                        writable_roots=writable_roots(cwd, list(extra_dirs), nested),
                         resume=resume, text=text, full_text=full_text, mcp_servers=session_servers))
                     try:
                         # A CLI that dies mid-turn ends the turn instead of leaving it waiting.

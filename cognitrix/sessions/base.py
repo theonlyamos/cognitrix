@@ -2421,13 +2421,24 @@ class Session(Model):
         folder outside the chat it wants to read can be added to the chat (not
         by a helper agent, whose folders are its caller's), or allowed for the
         rest of the turn."""
+        from cognitrix.common import folders as folder_paths
+
         reads: list[str] = []
-        grant = self._folder_grant_sink(turn_folders) if not inherited_folders else None
+        # Not in a team chat: each teammate's turn runs in a stand-in for the
+        # saved chat, so a folder added there wouldn't stay. Allow once only.
+        grant = (self._folder_grant_sink(turn_folders)
+                 if not inherited_folders and not getattr(self, 'team_id', None) else None)
+        # Where the CLI starts (providers/harness.py), fixed for the turn: a
+        # folder added later doesn't move the running CLI.
+        start = list(inherited_folders or turn_folders or ())
+        primary = next((f for f in start if getattr(f, 'primary', False)), start[0] if start else None)
+        base = primary.root if primary is not None else folder_paths.primary_folder()
 
         def approve(name: str, params: dict[str, Any]):
             return agent.manager.approve_cli_action(
                 label, name, params, interface=interface,
-                folders=tuple(inherited_folders or turn_folders or ()), on_grant=grant, turn_reads=reads)
+                folders=tuple(inherited_folders or turn_folders or ()), on_grant=grant, turn_reads=reads,
+                base=base)
         return approve
 
     def _access_grant_sink(self):

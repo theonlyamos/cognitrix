@@ -393,16 +393,20 @@ async def test_every_cli_asks_the_person_in_edit_runs_too(workdir, tmp_path, mon
     assert asked == [('Bash', {'command': 'make test'}), ('Write', {'file_path': 'x/notes.md'})]
 
 
-@pytest.mark.parametrize('key', sorted(rpc.ACP_KEYS))
+@pytest.mark.parametrize('key', sorted(rpc.ACP_KEYS) + ['codex'])
 @pytest.mark.asyncio
-async def test_a_read_only_run_asks_but_never_changes_files(workdir, tmp_path, monkeypatch, key):
-    launcher, log = _launcher(tmp_path, key, FAKE_ACP)
+async def test_a_read_only_run_keeps_the_clis_own_read_only_mode(workdir, tmp_path, monkeypatch, key):
+    """Read-only runs stay one-shot, in the CLI's own read-only mode: protocol
+    mode wouldn't keep it, and a card could let a command change things."""
+    launcher, log = _launcher(tmp_path, key, FAKE_CODEX if key == 'codex' else FAKE_ACP, str(tmp_path / 'a.py'))
     monkeypatch.setenv(f"COGNITRIX_{key.upper().replace('-', '_')}_PATH", str(launcher))
-    last, asked = await _turn(tmp_path, key, {}, mode='read_only')
-    assert last.error is None, last.error
-    # The command is asked about; the file change is refused without a card.
-    assert asked == [('Bash', {'command': 'make test'})]
-    assert 'edit=no' in last.llm_response
+    _last, asked = await _turn(tmp_path, key, {}, mode='read_only')
+    argv = log.read_text().splitlines()[0]
+    assert asked == []
+    assert '--acp' not in argv and ' acp' not in argv and 'app-server' not in argv
+    expected = {'gemini-cli': '"plan"', 'antigravity-cli': '"plan"', 'codex': '"read-only"'}.get(key)
+    if expected:
+        assert expected in argv, argv
 
 
 @pytest.mark.asyncio
@@ -414,3 +418,45 @@ async def test_codex_edit_runs_ask_through_cards(workdir, tmp_path, monkeypatch)
     assert last.error is None, last.error
     assert asked == [('Bash', {'command': 'npm test'}), ('Write', {'file_path': target})]
     assert 'app-server' in log.read_text().splitlines()[0]
+
+
+def test_acp_reads_keep_every_target():
+    name, shown, own = rpc.acp_permission_call({'toolCall': {
+        'kind': 'read', 'title': 'ReadManyFiles', 'rawInput': {'paths': ['/a/x.py', '/b/y.py']},
+        'locations': [{'path': '/c/z.py'}]}})
+    assert (name, own) == ('Read', False) and shown == {'paths': ['/c/z.py', '/a/x.py', '/b/y.py']}
+    _name, shown, _own = rpc.acp_permission_call({'toolCall': {'kind': 'search', 'title': 'Search', 'rawInput': {}}})
+    assert shown == {'paths': []}
+
+
+@pytest.mark.parametrize('key,prompt', [('gemini-cli', 100), ('copilot-cli', 140)])
+@pytest.mark.asyncio
+async def test_acp_usage_counts_cached_tokens_once(key, prompt):
+    """Gemini's input count already holds its cached tokens; others' doesn't."""
+    got: list = []
+
+    class FakePeer:
+        closed = False
+
+        async def request(self, method, params, timeout=None):
+            if method == 'session/new':
+                return {'sessionId': 'S'}
+            if method == 'session/prompt':
+                return {'stopReason': 'end_turn',
+                        'usage': {'inputTokens': 100, 'cachedReadTokens': 40, 'outputTokens': 5}}
+            return {}
+
+    turn = rpc.AcpTurn(key=key, label=key, emit=got.extend, approve=None, event_type=h.Event)
+    await turn.run(FakePeer(), cwd='/w', extra_dirs=[], model='', resume=None, text='hi', full_text='hi',
+                   mcp_servers=[])
+    usage = next(e.usage for e in got if e.usage)
+    assert usage['prompt_tokens'] == prompt and usage['cached_tokens'] == 40
+
+
+def test_effort_survives_protocol_mode():
+    argv = rpc.acp_argv('antigravity-cli', 'agy', model='', extra_dirs=[], effort='high')
+    assert argv[argv.index('--effort') + 1] == 'high'
+    assert '--effort' not in rpc.acp_argv('antigravity-cli', 'agy', model='gemini-3.8-flash-medium',
+                                          extra_dirs=[], effort='high')
+    assert '--reasoning-effort=minimal' in rpc.acp_argv('copilot-cli', 'copilot', model='', extra_dirs=[],
+                                                        effort='minimal')

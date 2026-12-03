@@ -223,7 +223,8 @@ def acp_argv(key: str, program: str, *, model: str, extra_dirs: list[str] | tupl
         argv = [program, '--acp', '--stdio', '--no-auto-update']
         if model:
             argv += [f'--model={model}']
-        if effort in ('low', 'medium', 'high', 'xhigh', 'max'):
+        # The same efforts its one-shot command takes (harness.build_command).
+        if effort in ('none', 'minimal', 'low', 'medium', 'high', 'xhigh'):
             argv += [f'--reasoning-effort={effort}']
         return argv + [f'--add-dir={d}' for d in extra_dirs]
     if key == 'opencode':
@@ -233,6 +234,10 @@ def acp_argv(key: str, program: str, *, model: str, extra_dirs: list[str] | tupl
         argv = [program, 'acp', '--process-per-session']
         for d in extra_dirs:
             argv += ['--add-dir', d]
+        # As its one-shot command: slugs like gemini-3.8-flash-medium carry their own effort.
+        from cognitrix.providers.harness import _EFFORT_SUFFIX
+        if effort in ('low', 'medium', 'high', 'xhigh', 'max') and not _EFFORT_SUFFIX.search(model):
+            argv += ['--effort', effort]
         return argv
     raise ValueError(f'{key} has no ACP mode')
 
@@ -263,6 +268,19 @@ def acp_permission_call(params: Any, lent: frozenset[str] = frozenset()) -> tupl
     words |= {w.split('__')[-1] for w in words} | {w.split('_', 1)[-1] for w in words if w.startswith('cognitrix')}
     if lent and kind not in ('execute', *_ACP_EDIT_KINDS) and words & lent:
         return title, {}, True
+    if kind in ('read', 'search'):
+        # Every place it wants to read: the input's paths and the call's
+        # locations. 'paths' is always given, so a read whose targets can't be
+        # made out is refused rather than taken for the working folder.
+        locations = call.get('locations') if isinstance(call.get('locations'), list) else []
+        paths = [str(loc['path']) for loc in locations if isinstance(loc, dict) and loc.get('path')]
+        for key in ('file_path', 'filePath', 'path', 'absolute_path', 'dir_path', 'directory', 'paths',
+                    'file_paths'):
+            value = raw.get(key)
+            for item in value if isinstance(value, list) else [value]:
+                if isinstance(item, str) and item.strip() and item not in paths:
+                    paths.append(item)
+        return ('Read' if kind == 'read' else 'Grep'), {'paths': paths}, False
     return name or title, {k: v for k, v in raw.items() if isinstance(v, (str, int, float, bool))}, False
 
 
@@ -431,8 +449,11 @@ class AcpTurn:
         result = result or {}
         usage = result.get('usage') if isinstance(result.get('usage'), dict) else None
         if usage:
+            # Gemini CLI's inputTokens already include the cached ones (Gemini's
+            # promptTokenCount); the others report them apart.
+            cached = int(usage.get('cachedReadTokens') or 0)
             self.emit([self.Event(usage={
-                'prompt_tokens': int(usage.get('inputTokens') or 0) + int(usage.get('cachedReadTokens') or 0),
+                'prompt_tokens': int(usage.get('inputTokens') or 0) + (0 if self.key == 'gemini-cli' else cached),
                 'completion_tokens': int(usage.get('outputTokens') or 0),
                 'cached_tokens': int(usage.get('cachedReadTokens') or 0),
             })])

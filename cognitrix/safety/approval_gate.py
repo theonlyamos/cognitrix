@@ -123,6 +123,14 @@ def resolve_web_approval(request_id: str, approved: bool, user_key: str | None =
     return True
 
 
+def _plain_grant(tool_call: 'ToolCall') -> str:
+    """What a yes with no choice made allows: in this chat, except a folder
+    outside the chat, which is this time only (adding it takes the card's
+    own "Add to this chat")."""
+    access = getattr(tool_call, 'access', None)
+    return 'once' if isinstance(access, dict) and access.get('kind') == 'folder' else 'chat'
+
+
 def _grant_answer(entry: dict, approved: bool, grant: str | None) -> str | None:
     access = entry.get('access')
     if not approved or not isinstance(access, dict):
@@ -298,7 +306,7 @@ class ApprovalGate:
         if await auto_approve_all.answers_for(interface):
             if not (categories & auto_approve_all.NEVER_CATEGORIES):
                 return ApprovalResult(approved=True, standing=True,
-                                      grant='chat' if 'access_request' in categories else None)
+                                      grant=_plain_grant(tool_call) if 'access_request' in categories else None)
             if interface not in ('web', 'ws', 'websocket') and await auto_approve_all.unattended_here(interface):
                 # A --dangerously-skip-permissions run has nobody to take
                 # over: say so now rather than wait half an hour.
@@ -329,7 +337,7 @@ class ApprovalGate:
             if ctx and ctx.get('run_id'):
                 earlier = await prior_decision(ctx, tool_call.tool_name, tool_call.params, occurrence)
                 if earlier is not None:
-                    grant = 'chat' if earlier and 'access_request' in (risk.categories or []) else None
+                    grant = _plain_grant(tool_call) if earlier and 'access_request' in (risk.categories or []) else None
                     return ApprovalResult(approved=earlier, grant=grant)
 
             # A browser confirmation is never the reviewer's to answer (occurrence is set).
@@ -346,7 +354,7 @@ class ApprovalGate:
                 ctx, tool_call.tool_name, tool_call.params, risk, occurrence
             )
             # A person's yes on a Request Access allows it for this run.
-            grant = 'chat' if approved and 'access_request' in (risk.categories or []) else None
+            grant = _plain_grant(tool_call) if approved and 'access_request' in (risk.categories or []) else None
             return ApprovalResult(approved=approved, error=error, grant=grant)
 
         # Cache keys are scoped so approvals don't leak across agents/users.
@@ -443,7 +451,7 @@ class ApprovalGate:
         # it in this chat. Auto-approval never grants (see tools/access.py).
         if (result.approved and not result.auto and not result.reviewed and result.grant is None
                 and 'access_request' in (risk.categories or [])):
-            result.grant = 'chat'
+            result.grant = _plain_grant(tool_call)
 
         if result.approved and getattr(result, 'always', False) and not always_ask:
             saved_for_agent = await self._save_always(tool_call, scope, interface, person_only)
