@@ -303,6 +303,8 @@ class Job:
     to_version: str | None = None
     output: str = ''
     message: str = ''
+    force: bool = False
+    """The person chose Update anyway while the CLI was working in a chat."""
 
 
 _jobs: dict[str, Job] = {}
@@ -368,6 +370,13 @@ def _run_job(job: Job) -> None:
     program = harness.find_program(job.key)
     if not program:
         job.status, job.message = 'failed', f'{harness.HARNESSES[job.key].label} is no longer installed.'
+        return
+    # It may have started work in a chat while this update waited its turn.
+    busy = harness.running_count(program)
+    if busy and not job.force:
+        job.status = 'failed'
+        job.message = (f'{harness.HARNESSES[job.key].label} started working in a chat while this update waited, '
+                       'so it was left alone. Update again after it finishes, or anyway.')
         return
     job.from_version = installed_version(program)
     install = detect(job.key, program, job.from_version)
@@ -438,7 +447,7 @@ def start_update(key: str, *, force: bool = False) -> Job:
         current = _jobs.get(key)
         if current and current.status in ('queued', 'running'):
             return current
-        job = _jobs[key] = Job(key)
+        job = _jobs[key] = Job(key, force=force)
         _queue.append(key)
         if _worker is None:
             _worker = threading.Thread(target=_work, name='cli-updates', daemon=True)

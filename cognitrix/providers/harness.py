@@ -1200,6 +1200,8 @@ def _spawn(argv: list[str], stdin_text: str | None, cwd: str, env_extra: dict[st
         for raw in proc.stdout:
             loop.call_soon_threadsafe(queue.put_nowait, raw.decode('utf-8', 'replace'))
         proc.wait()
+        with _live_lock:
+            _live[:] = [(p, other) for p, other in _live if other is not proc]
         err_thread.join(timeout=5)
         loop.call_soon_threadsafe(queue.put_nowait, None)
 

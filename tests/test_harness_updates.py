@@ -332,3 +332,32 @@ def test_running_count_tracks_live_cli_runs(tmp_path):
         assert harness.running_count(None) == 0
     finally:
         harness._live.clear()
+
+
+def test_queued_update_rechecks_busy_before_running(monkeypatch):
+    monkeypatch.setattr(harness, 'find_program', lambda key: '/home/a/.bun/bin/gemini')
+    monkeypatch.setattr(hu, 'installed_version', lambda program: '0.70.0')
+    ran = []
+    monkeypatch.setattr(hu, '_run', lambda argv, timeout, env=None: (ran.append(argv), (0, ''))[1])
+    job = hu.Job('gemini-cli')
+    monkeypatch.setattr(harness, 'running_count', lambda program: 1)
+    hu._run_job(job)
+    assert job.status == 'failed' and 'left alone' in job.message and ran == []
+    forced = hu.Job('gemini-cli', force=True)
+    hu._run_job(forced)
+    assert forced.status == 'unchanged' and ran
+
+
+def test_finished_cli_runs_leave_the_live_registry():
+    import asyncio
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+        harness._spawn([sys.executable, '-c', 'print(1)'], '', '.', {}, loop, queue)
+        while await queue.get() is not None:
+            pass
+
+    harness._live.clear()
+    asyncio.run(go())
+    assert harness._live == []
