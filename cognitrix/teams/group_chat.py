@@ -395,7 +395,12 @@ async def run_group_turn(
                 if isinstance(payload, dict):
                     buffers[agent_id].append(payload)
 
-            await run_agent(group_agent, scratch, trigger, hold)
+            # They share the chat's folders: a file is taken in turns, not
+            # the whole folder (cognitrix/common/file_turns.py).
+            from cognitrix.common.file_turns import editing
+
+            async with editing(f'team:{session.id}', _agent.name):
+                await run_agent(group_agent, scratch, trigger, hold)
 
         jobs = [asyncio.ensure_future(one(a)) for a in together]
         try:

@@ -72,10 +72,10 @@ class ResilientToolManager:
                 # (cognitrix/computer/paired), else here.
                 from cognitrix.computer.paired.turn import run_remote
                 from cognitrix.file_changes import record as file_record
-                # Swarm workers that edit one folder together take a file in
-                # turns, not the whole folder (cognitrix/swarms/service.py).
+                # Agents that edit one folder together (swarm workers, a team
+                # answering @all) take a file in turns, not the whole folder.
                 if tool.name in file_record.WATCHED_TOOLS:
-                    from cognitrix.swarms.service import claim_file
+                    from cognitrix.common.file_turns import claim_file
                     busy = await claim_file(str(validated.get('file_path') or ''))
                     if busy:
                         return ToolResult(success=False, error=busy, attempts=attempt)

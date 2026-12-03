@@ -225,6 +225,7 @@ async def test_team_switch_route(db, team):  # noqa: F811
 async def test_editors_in_one_folder_work_at_once_and_take_a_file_in_turns(db, team):  # noqa: F811
     import asyncio
 
+    from cognitrix.common import file_turns
     from cognitrix.swarms import service
     from cognitrix.tools.swarm import spawn_workers
 
@@ -242,12 +243,12 @@ async def test_editors_in_one_folder_work_at_once_and_take_a_file_in_turns(db, t
     live = service._LIVE[sid]
 
     # The same file is taken in turns; other files are free.
-    token = service.current_editor.set((sid, 'api'))
+    token = file_turns.current.set((f'swarm:{sid}', 'api'))
     try:
         assert await service.claim_file('/w/app/pay.py') == ''
     finally:
-        service.current_editor.reset(token)
-    token = service.current_editor.set((sid, 'ui'))
+        file_turns.current.reset(token)
+    token = file_turns.current.set((f'swarm:{sid}', 'ui'))
     try:
         assert await service.claim_file('/w/app/Checkout.tsx') == ''
         busy = await service.claim_file('/w/app/pay.py', wait=0)
@@ -256,8 +257,37 @@ async def test_editors_in_one_folder_work_at_once_and_take_a_file_in_turns(db, t
         live.runs.pop('api')
         assert await service.claim_file('/w/app/pay.py', wait=0) == ''
     finally:
-        service.current_editor.reset(token)
+        file_turns.current.reset(token)
     # A turn outside a swarm is never held up.
     assert await service.claim_file('/w/app/pay.py', wait=0) == ''
     team.gate.set()
     await _settle()
+
+
+async def test_team_members_answering_together_take_a_file_in_turns():
+    import asyncio
+
+    from cognitrix.common import file_turns
+
+    group = 'team:chat-1'
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def first():
+        async with file_turns.editing(group, 'Coder'):
+            assert await file_turns.claim_file('/w/a.py') == ''
+            started.set()
+            await release.wait()
+
+    async def second():
+        await started.wait()
+        async with file_turns.editing(group, 'Tester'):
+            assert await file_turns.claim_file('/w/b.py') == ''
+            assert '"Coder" is changing /w/a.py' in await file_turns.claim_file('/w/a.py', wait=0)
+            waiting = asyncio.ensure_future(file_turns.claim_file('/w/a.py', wait=5))
+            await asyncio.sleep(0.05)
+            assert not waiting.done()
+            release.set()
+            assert await waiting == ''
+
+    await asyncio.wait_for(asyncio.gather(first(), second()), 10)
+    assert group not in file_turns._ACTIVE and group not in file_turns._CLAIMS

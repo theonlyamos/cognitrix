@@ -74,8 +74,9 @@ the folder has uncommitted changes and backs out on a conflict. Without a
 separate copy (no git, the sandbox, a paired PC), editors work in the same
 folders at the same time and only a file is taken in turns: a Write or Edit by
 one waits while another working editor is changing that file
-(`service.claim_file`, up to `COGNITRIX_SWARM_FILE_WAIT_SECONDS`, 300), then
-the worker is told who has it.
+(`cognitrix/common/file_turns.py`, up to `COGNITRIX_SWARM_FILE_WAIT_SECONDS`,
+300), then the worker is told who has it. Team members answering an @all
+message together share the chat's folders the same way.
 
 ## Limits
 Per person, in Settings > Swarms (`SwarmSettings`): on/off, workers at once
