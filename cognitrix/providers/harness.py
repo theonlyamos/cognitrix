@@ -1151,6 +1151,20 @@ def parse_line(key: str, line: str) -> list[Event]:
 
 Runner = Callable[[list[str], str, str, dict[str, str]], Any]
 
+_live: list[tuple[str, subprocess.Popen]] = []
+_live_lock = threading.Lock()
+
+
+def running_count(program: str | None) -> int:
+    """How many CLI runs of ``program`` are going now (harness_updates asks
+    before replacing the program under them)."""
+    if not program:
+        return 0
+    want = os.path.normcase(os.path.realpath(program))
+    with _live_lock:
+        _live[:] = [(p, proc) for p, proc in _live if proc.poll() is None]
+        return sum(1 for p, _ in _live if p == want)
+
 
 def _spawn(argv: list[str], stdin_text: str | None, cwd: str, env_extra: dict[str, str],
            loop: asyncio.AbstractEventLoop, queue: asyncio.Queue) -> subprocess.Popen:
@@ -1166,6 +1180,8 @@ def _spawn(argv: list[str], stdin_text: str | None, cwd: str, env_extra: dict[st
         argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         **_group_kwargs(),
     )
+    with _live_lock:
+        _live.append((os.path.normcase(os.path.realpath(argv[0])), proc))
     errors: list[str] = []
 
     def write() -> None:

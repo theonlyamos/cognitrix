@@ -1,17 +1,24 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { HARNESS_INSTALL, HARNESS_PROVIDERS, PROVIDER_LABELS } from '@/lib/providers';
 import { useSystemInfo } from '@/hooks/useSystemInfo';
-import { Group, SettingRow, StatusPill } from './ui';
+import {
+  loadCodingClis, loadSandboxClis, updateCodingCli, updating,
+  type CodingCli, type CodingClis, type SandboxClis,
+} from '@/lib/codingClis';
+import { updateSandbox } from '@/lib/sandbox';
+import { timeAgo } from '@/lib/agentDraft';
+import { errorMessage } from '@/lib/api';
+import { Group, SettingRow, StatusPill, SubHeading, primaryButtonClass } from './ui';
 import { tr } from '@/lib/i18n';
 
 /** The command to paste: what comes before ", then run" or a bracketed aside. */
 export const installCommand = (line: string) => line.split(/, then | \(/)[0].trim();
 
-function CopyCommand({ line, name }: { line: string; name: string }) {
+function CopyCommand({ line, name, full = false }: { line: string; name: string; full?: boolean }) {
   const [copied, setCopied] = useState(false);
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(installCommand(line));
+      await navigator.clipboard.writeText(full ? line : installCommand(line));
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     } catch { /* no clipboard here: the command is on screen to select */ }
@@ -27,11 +34,236 @@ function CopyCommand({ line, name }: { line: string; name: string }) {
   );
 }
 
+const METHOD_LABELS: Record<string, string> = {
+  npm: 'npm', pnpm: 'pnpm', bun: 'bun', yarn: 'Yarn', volta: 'Volta', brew: 'Homebrew', nix: 'Nix', winget: 'WinGet', choco: 'Chocolatey', scoop: 'Scoop', mise: 'mise',
+};
+
+/** Version, how it was installed, and what's out, under the CLI's name. */
+function CliDetail({ cli }: { cli: CodingCli }) {
+  const name = cli.label;
+  const via = cli.method === 'native' || cli.method === 'agy'
+    ? tr('ui.settings.codingAgents.ownInstaller') : cli.method && METHOD_LABELS[cli.method];
+  const job = cli.job;
+  return (
+    <span className="block space-y-1">
+      <span className="block">
+        {cli.version ? `v${cli.version}` : tr('ui.settings.codingAgents.versionUnknown')}
+        {via && <> · {tr('ui.settings.codingAgents.via', { method: via })}</>}
+        {cli.update_available && cli.latest && <> · <span className="text-warn-ink">{tr('ui.settings.codingAgents.isOut', { version: cli.latest })}</span></>}
+      </span>
+      {cli.update_available && !cli.can_update && cli.manual && (
+        <span className="block">
+          {tr('ui.settings.codingAgents.updateByHand')}{' '}
+          <CopyCommand line={cli.manual} name={name} full />
+        </span>
+      )}
+      {job?.status === 'updated' && (
+        <span className="block text-ok">
+          {tr('ui.settings.codingAgents.updatedFromTo', { from: job.from_version || '?', to: job.to_version || '?' })}
+        </span>
+      )}
+      {job?.status === 'unchanged' && <span className="block">{job.message}</span>}
+      {job?.status === 'failed' && (
+        <span className="block text-danger-ink">
+          {tr('ui.settings.codingAgents.updateFailed')} {job.message}
+          {cli.manual && <span className="mt-1 block text-fg-dim">{tr('ui.settings.codingAgents.updateByHand')} <CopyCommand line={cli.manual} name={name} full /></span>}
+        </span>
+      )}
+      {job && job.output && job.status !== 'queued' && job.status !== 'running' && (
+        <details className="text-fg-dim">
+          <summary className="cursor-pointer text-[12px]">{tr('ui.settings.codingAgents.output')}</summary>
+          <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-md border border-line bg-bg p-2 font-mono text-[11px]">{job.output}</pre>
+        </details>
+      )}
+    </span>
+  );
+}
+
+function SandboxSection({ sandbox, onUpdated }: { sandbox: SandboxClis; onUpdated: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  if (!sandbox.running || !sandbox.clis.length) return null;
+  const behind = sandbox.clis.filter((c) => c.update_available);
+  const restart = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      await updateSandbox();
+      onUpdated();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="space-y-2 pt-2">
+      <SubHeading>{tr('ui.settings.codingAgents.inSandbox')}</SubHeading>
+      <Group>
+        {sandbox.clis.map((c) => (
+          <SettingRow key={c.key} label={c.label}
+            detail={<>{c.version ? `v${c.version}` : tr('ui.settings.codingAgents.versionUnknown')}
+              {c.update_available && c.latest && <> · <span className="text-warn-ink">{tr('ui.settings.codingAgents.isOut', { version: c.latest })}</span></>}</>}>
+            {c.update_available
+              ? <StatusPill tone="warn">{tr('ui.settings.codingAgents.behind')}</StatusPill>
+              : <StatusPill tone="ok">{tr('ui.settings.codingAgents.upToDate')}</StatusPill>}
+          </SettingRow>
+        ))}
+        {behind.length > 0 && (
+          <SettingRow
+            label={sandbox.image_update ? tr('ui.settings.codingAgents.sandboxImageReady') : tr('ui.settings.codingAgents.sandboxNextImage')}
+            detail={error || (sandbox.image_update ? tr('ui.settings.codingAgents.sandboxRestartDetail') : tr('ui.settings.codingAgents.sandboxNextImageDetail'))}>
+            {sandbox.image_update && (
+              <button type="button" onClick={() => void restart()} disabled={busy} className={primaryButtonClass}>
+                {busy ? tr('ui.settings.codingAgents.updating') : tr('ui.settings.codingAgents.updateSandbox')}
+              </button>
+            )}
+          </SettingRow>
+        )}
+      </Group>
+    </div>
+  );
+}
+
 /** Settings › Models and keys: the coding agent CLIs an agent can run on
  *  (cognitrix/providers/harness.py HARNESSES), signed in with the person's own
- *  plan instead of a key. Whether each is installed comes from /system/info. */
+ *  plan instead of a key: which version is installed, which is out, and an
+ *  Update button that runs the installer that put each one here
+ *  (GET/POST /system/coding-clis). Only the desktop app runs CLIs; elsewhere
+ *  this falls back to /system/info's installed list. */
 export function CodingAgents() {
   const { info, reload } = useSystemInfo();
+  const [state, setState] = useState<CodingClis | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [sandbox, setSandbox] = useState<SandboxClis | null>(null);
+  const [refused, setRefused] = useState<Record<string, { busy: boolean; message: string }>>({});
+  const alive = useRef(true);
+
+  const load = useCallback(async (refresh = false) => {
+    if (refresh) setChecking(true);
+    try {
+      const data = await loadCodingClis(refresh);
+      if (alive.current) { setState(data); setUnavailable(false); }
+    } catch {
+      if (alive.current) setUnavailable(true);
+    } finally {
+      if (alive.current) setChecking(false);
+    }
+    loadSandboxClis().then((s) => alive.current && setSandbox(s)).catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    alive.current = true;
+    void load();
+    return () => { alive.current = false; };
+  }, [load]);
+
+  // While an update runs, look again every two seconds.
+  const running = state?.clis.some(updating) ?? false;
+  useEffect(() => {
+    if (!running) return;
+    const timer = window.setInterval(() => {
+      loadCodingClis().then((d) => alive.current && setState(d)).catch(() => undefined);
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [running]);
+
+  const start = async (key: string, force = false) => {
+    setRefused((r) => { const next = { ...r }; delete next[key]; return next; });
+    const got = await updateCodingCli(key, force);
+    if (!got.ok) {
+      setRefused((r) => ({ ...r, [key]: { busy: got.busy, message: got.message } }));
+      return;
+    }
+    setState((s) => s && { ...s, clis: s.clis.map((c) => (c.key === key ? { ...c, job: got.job } : c)) });
+  };
+
+  const updatable = state?.clis.filter((c) => c.update_available && c.can_update && !updating(c)) ?? [];
+  const updateAll = async () => {
+    for (const cli of updatable) await start(cli.key);
+  };
+
+  if (unavailable || (!state && info && !info.desktop)) {
+    return <InstalledOnly harnesses={info?.harnesses} loaded={!!info} reload={reload} />;
+  }
+
+  return (
+    <div className="mb-6 space-y-2">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <div className="text-[13.5px] font-medium">{tr('ui.settings.codingAgents.title')}</div>
+        <div className="flex items-baseline gap-3">
+          {updatable.length > 1 && (
+            <button type="button" onClick={() => void updateAll()} className="text-[12.5px] text-accent-ink underline-offset-2 hover:underline">
+              {tr('ui.settings.codingAgents.updateAll', { n: updatable.length })}
+            </button>
+          )}
+          <button type="button" onClick={() => { void load(true); reload(); }} disabled={checking}
+            className="text-[12.5px] text-accent-ink underline-offset-2 hover:underline disabled:opacity-60">
+            {checking ? tr('ui.settings.codingAgents.checking') : tr('ui.settings.codingAgents.checkForUpdates')}
+          </button>
+        </div>
+      </div>
+      <p className="text-[12.5px] leading-relaxed text-fg-dim">
+        {tr('ui.settings.codingAgents.detail')}
+        {state && <> {tr('ui.settings.codingAgents.checked', { when: timeAgo(new Date(state.checked_at * 1000).toISOString()) })}</>}
+      </p>
+      <Group>
+        {(state?.clis ?? HARNESS_PROVIDERS.map((id) => ({ key: id, label: PROVIDER_LABELS[id] || id } as CodingCli))).map((cli) => {
+          const label = PROVIDER_LABELS[cli.key] || cli.label;
+          const note = refused[cli.key];
+          return (
+            <SettingRow
+              key={cli.key}
+              label={label}
+              detail={!state ? undefined : cli.installed
+                ? (
+                  <>
+                    <CliDetail cli={cli} />
+                    {note && (
+                      <span className="mt-1 block text-warn-ink">
+                        {note.message}{' '}
+                        {note.busy && (
+                          <button type="button" onClick={() => void start(cli.key, true)} className="text-accent-ink underline-offset-2 hover:underline">
+                            {tr('ui.settings.codingAgents.updateAnyway')}
+                          </button>
+                        )}
+                      </span>
+                    )}
+                  </>
+                )
+                : <CopyCommand line={HARNESS_INSTALL[cli.key]} name={label} />}
+            >
+              {state && <CliStatus cli={cli} onUpdate={() => void start(cli.key)} />}
+            </SettingRow>
+          );
+        })}
+      </Group>
+      {sandbox && <SandboxSection sandbox={sandbox} onUpdated={() => void load()} />}
+    </div>
+  );
+}
+
+function CliStatus({ cli, onUpdate }: { cli: CodingCli; onUpdate: () => void }) {
+  if (!cli.installed) return <StatusPill tone="off">{tr('ui.settings.codingAgents.notInstalled')}</StatusPill>;
+  if (updating(cli)) {
+    return <StatusPill tone="accent">{cli.job?.status === 'queued' ? tr('ui.settings.codingAgents.waiting') : tr('ui.settings.codingAgents.updating')}</StatusPill>;
+  }
+  if (cli.update_available && cli.can_update) {
+    return (
+      <button type="button" onClick={onUpdate} className={primaryButtonClass}
+        aria-label={tr('ui.settings.codingAgents.updateNameTo', { name: cli.label, version: cli.latest || '' })}>
+        {tr('ui.settings.codingAgents.updateTo', { version: cli.latest || '' })}
+      </button>
+    );
+  }
+  if (cli.update_available) return <StatusPill tone="warn">{tr('ui.settings.codingAgents.updateAvailable')}</StatusPill>;
+  if (cli.latest) return <StatusPill tone="ok">{tr('ui.settings.codingAgents.upToDate')}</StatusPill>;
+  return <StatusPill tone="ok">{tr('ui.settings.codingAgents.installed')}</StatusPill>;
+}
+
+/** A shared server doesn't run CLIs: just which ones /system/info found. */
+function InstalledOnly({ harnesses, loaded, reload }: { harnesses?: string[]; loaded: boolean; reload: () => void }) {
   return (
     <div className="mb-6 space-y-2">
       <div className="flex items-baseline justify-between gap-3">
@@ -43,14 +275,14 @@ export function CodingAgents() {
       <p className="text-[12.5px] leading-relaxed text-fg-dim">{tr('ui.settings.codingAgents.detail')}</p>
       <Group>
         {HARNESS_PROVIDERS.map((id) => {
-          const installed = info?.harnesses?.includes(id);
+          const installed = harnesses?.includes(id);
           return (
             <SettingRow
               key={id}
               label={PROVIDER_LABELS[id] || id}
               detail={installed ? undefined : <CopyCommand line={HARNESS_INSTALL[id]} name={PROVIDER_LABELS[id] || id} />}
             >
-              {info && (installed
+              {loaded && (installed
                 ? <StatusPill tone="ok">{tr('ui.settings.codingAgents.installed')}</StatusPill>
                 : <StatusPill tone="off">{tr('ui.settings.codingAgents.notInstalled')}</StatusPill>)}
             </SettingRow>

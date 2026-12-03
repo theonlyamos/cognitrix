@@ -71,11 +71,18 @@ FROM base
 # stay in the home volume. Left out to keep the image small: npm's and
 # node-gyp's download caches, and Codex's voice-mode helper (the sandbox has
 # no microphone).
+# The CI build pins exact CLI versions here (.github/workflows/sandbox-image.yml
+# looks up the latest each week), so this layer is rebuilt when one of them
+# has a new release and comes from the build cache otherwise. Settings ›
+# Models and keys compares these with the latest versions.
+ARG CODING_CLIS="@anthropic-ai/claude-code @openai/codex @google/gemini-cli"
+ARG AGY_VERSION=latest
 RUN corepack enable \
-    && npm install -g --no-fund --no-audit @anthropic-ai/claude-code @openai/codex @google/gemini-cli \
+    && npm install -g --no-fund --no-audit ${CODING_CLIS} \
     && rm -rf /usr/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-*/vendor/*/codex-resources/voice \
     && codex --version \
     && curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh \
+    && echo "Antigravity CLI ${AGY_VERSION}" \
     && curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin \
     && test -x /usr/local/bin/agy \
     && npm cache clean --force \
