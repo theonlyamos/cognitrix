@@ -4988,6 +4988,7 @@ const uiEn = {
   "ui.swarmCard.merged": "merged",
   "ui.swarmCard.nameLead": "{name} (lead)",
   "ui.swarmCard.notInProject": "{name} (no longer in the project)",
+  "ui.swarmCard.notReviewed": "Not checked: the review could not run.",
   "ui.swarmCard.nothingNewForAWhile": "Nothing new for a while. It may be stuck.",
   "ui.swarmCard.openItsChat": "Open its chat",
   "ui.swarmCard.pickSomeoneElse": "Pick someone in the project for {names}, or leave it out.",

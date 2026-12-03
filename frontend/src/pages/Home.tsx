@@ -317,6 +317,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // one, project chats have it on and other chats off (see swarmOn below).
   const [swarmChoice, setSwarmChoice] = useState<Record<string, boolean>>({});
   const swarmRef = useRef(false);
+  const swarmPickedRef = useRef(false);
   // Reasoning level for this chat; '' keeps the agent's own setting.
   const [reasoning, setReasoning] = useState(() => {
     try { return localStorage.getItem('chatReasoningEffort') ?? ''; } catch { return ''; }
@@ -1003,6 +1004,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const swarmKey = chatProjectId ?? '';
   const swarmOn = swarmChoice[swarmKey] ?? !!chatProject;
   swarmRef.current = swarmOn;
+  swarmPickedRef.current = swarmChoice[swarmKey] === true;
   const toggleSwarm = useCallback(() => {
     const next = !swarmRef.current;
     setSwarmChoice((all) => ({ ...all, [swarmKey]: next }));
@@ -1015,15 +1017,20 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const teamOn = teamAvailable && (teamChoice ?? true);
   const teamRef = useRef(teamOn);
   teamRef.current = teamOn;
+  // What the person picked in this chat (null: never touched, or not known
+  // yet). Only that goes with a message: the default and a value still being
+  // read stay the server's to decide, so a saved "off" is never overwritten.
+  const teamPickedRef = useRef<boolean | null>(null);
   // Every read and write of the switch gets a number; only the newest one may
   // set it, so a slow first read never undoes a toggle made after it.
   const teamSeq = useRef(0);
   useEffect(() => {
     const seq = ++teamSeq.current;
-    if (!activeSessionId) { setTeamOn(null); return; }
+    if (!activeSessionId) { setTeamOn(null); teamPickedRef.current = null; return; }
     // A new chat adopting its id keeps the switch it was sent with.
     if (busyRef.current) return;
     setTeamOn(null);
+    teamPickedRef.current = null;
     getChatTeam(activeSessionId).then((v) => { if (teamSeq.current === seq) setTeamOn(v.on); }).catch(() => {});
   }, [activeSessionId]);
   const toggleTeam = useCallback(async () => {
@@ -1031,12 +1038,13 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     const sid = activeRef.current;
     const seq = ++teamSeq.current;
     setTeamOn(next);
+    teamPickedRef.current = next;
     if (!sid) return;
     try {
       const saved = (await setChatTeam(sid, next)).on;
-      if (teamSeq.current === seq) setTeamOn(saved);
+      if (teamSeq.current === seq) { setTeamOn(saved); teamPickedRef.current = saved; }
     } catch {
-      if (teamSeq.current === seq) setTeamOn(!next);
+      if (teamSeq.current === seq) { setTeamOn(!next); teamPickedRef.current = null; }
     }
   }, []);
 
@@ -1810,7 +1818,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           ...(editSourceImageIndex >= 0
             ? { edit_source_image_index: editSourceImageIndex }
             : {}),
-          ...(swarmRef.current && executionMode === 'chat' && !incognitoRef.current ? { swarm: true } : {}),
+          // Turned on by the person: it may start more workers than "Start
+          // without asking" allows. On by a project's default: it only plans so.
+          ...(swarmRef.current && executionMode === 'chat' && !incognitoRef.current
+            ? { swarm: swarmPickedRef.current ? true : 'default' } : {}),
           ...(reasoningRef.current ? { reasoning_effort: reasoningRef.current } : {}),
           ...(chatModelRef.current ? { model: chatModelRef.current } : {}),
           ...(fastChoiceRef.current !== null ? { fast_mode: fastChoiceRef.current } : {}),
@@ -1819,12 +1830,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           ...(!activeRef.current && draftSandboxRef.current !== null ? { run_in_sandbox: draftSandboxRef.current } : {}),
           ...(!activeRef.current && draftComputerRef.current ? { computer: draftComputerRef.current } : {}),
           ...(!activeRef.current && draftProjectRef.current ? { project_id: draftProjectRef.current } : {}),
-          // Sent either way, so a switch turned off is never taken for "on by default".
-          ...(!activeRef.current && draftProjectRef.current && teamAvailableRef.current
-            ? { project_team: teamRef.current } : {}),
-          // The switch as shown goes with every message of a chat in a team
-          // project, so a turn never runs on a setting still being saved.
-          ...(activeRef.current && teamAvailableRef.current ? { project_team: teamRef.current } : {}),
+          // Only a switch the person set goes with the message (a new chat's
+          // first one included), so a turn never runs on a setting still being
+          // saved, and an untouched default stays a default on the server.
+          ...((activeRef.current || draftProjectRef.current) && teamAvailableRef.current
+            && teamPickedRef.current !== null ? { project_team: teamPickedRef.current } : {}),
         };
         if (pending.length) {
           const form = new FormData();

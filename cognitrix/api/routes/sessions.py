@@ -615,6 +615,7 @@ async def branch_session(
         run_in_sandbox=session.run_in_sandbox,
         computer=session.computer,
         project_id=session.project_id,
+        project_team=getattr(session, 'project_team', None),
         title=f'{name[:150]} (branch)' if name else None,
     )
     await _settle_mutation(branch.save())

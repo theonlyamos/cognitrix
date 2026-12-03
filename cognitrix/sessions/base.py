@@ -1510,6 +1510,7 @@ class Session(Model):
                             session_id=f'{self.id}:{agent.id}' if persist_history or record_history else None,
                             folders=tuple(inherited_folders or turn_folders or ()),
                             host_process_mode=_ctx.host_process_mode,
+                            read_only=bool(getattr(_ctx, 'read_only', False)),
                             tools=tuple(formatted_tools),
                             call_tool=self._cli_tool_caller(
                                 agent, interface, output, tool_context, turn_folders, inherited_folders,

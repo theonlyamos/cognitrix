@@ -494,7 +494,7 @@ async def test_review_gate_sends_weak_work_back_once(db, world, monkeypatch):
     verdicts = ['REVISE\n- The prices are missing.', 'PASS']
     asked = []
 
-    async def ask(llm, system, prompt):
+    async def ask(llm, system, prompt, failed=None):
         asked.append(prompt)
         return verdicts.pop(0) if verdicts else 'PASS'
 
@@ -514,7 +514,7 @@ async def test_best_of_runs_attempts_and_a_judge_picks_one(db, world, monkeypatc
 
     lead = await _lead()
 
-    async def ask(llm, system, prompt):
+    async def ask(llm, system, prompt, failed=None):
         assert 'Attempt "attempt-1"' in prompt and 'Attempt "attempt-3"' in prompt
         return 'WINNER: attempt-2\nIt handles ties.'
 
@@ -1247,3 +1247,58 @@ async def test_a_coding_cli_that_cannot_run_here_works_on_an_api_model(db, world
     await _settle()
     x = await service.find_worker(sid2, 'x')
     assert x.status == 'failed' and 'no API model to use instead' in x.error
+
+
+async def test_a_review_that_cannot_run_is_shown_not_passed(db, world, monkeypatch):
+    from cognitrix.providers import side
+    from cognitrix.swarms import service
+    from cognitrix.tools.swarm import spawn_workers
+
+    monkeypatch.setattr(side, 'background_llm', lambda llm: (None, 'Claude Code only works inside a chat'))
+    lead = await _lead()
+    sid = _swarm_id(await _call(spawn_workers, review=True, workers=[{'name': 'pricing', 'brief': 'find prices'}]))
+    await _settle()
+    await _settle()
+    worker = await service.find_worker(sid, 'pricing')
+    assert worker.status == 'done' and worker.review['verdict'] == 'failed'
+    assert 'only works inside a chat' in worker.review['notes']
+    report = ' '.join(t[2] for t in _lead_turns(world, lead))
+    assert 'it was not reviewed' in report
+
+
+async def test_task_run_workers_and_follow_ups_use_the_right_model(db, world, monkeypatch):
+    from types import SimpleNamespace
+
+    from cognitrix.providers import side
+    from cognitrix.providers.base import LLM
+    from cognitrix.swarms import service
+    from cognitrix.tools.swarm import spawn_workers
+
+    monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
+    api = LLM(provider='anthropic', model='claude-sonnet-5-5', api_key='k-1234567890')
+    monkeypatch.setattr(side, 'background_llm', lambda llm: (api, ''))
+    monkeypatch.setattr(BOSS, 'llm', LLM(provider='claude-code', model='claude-sonnet-5-5'))
+    seen = []
+    real = world.on_turn
+    world.on_turn = None
+    from cognitrix.sessions.base import Session
+
+    fake = Session.__call__
+
+    async def spy(self, text, agent, *args, **kwargs):
+        seen.append(agent.llm.provider)
+        return await fake(self, text, agent, *args, **kwargs)
+
+    monkeypatch.setattr(Session, '__call__', spy)
+    set_execution_context(ToolExecutionContext(user_id='u1', agent_id=BOSS.id, task_id='t1', run_id='r1'))
+    out = await _call(spawn_workers, title='Step', workers=[{'name': 'a', 'brief': 'look'}])
+    assert out.status == 'success', out.text
+    assert seen == ['anthropic']
+    a = await service.find_worker(out.entities[0].id, 'a')
+    assert a.model['instead_of'] and a.model['model'] == 'claude-sonnet-5-5'
+
+    # A later turn on the agent's own model clears the stale note.
+    worker = SimpleNamespace(model=dict(a.model))
+    assert service._note_stand_in(worker, None, '') == {} and worker.model == {}
+    assert service._note_stand_in(worker, None, '') is None
+    world.on_turn = real

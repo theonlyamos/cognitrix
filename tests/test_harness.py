@@ -336,8 +336,8 @@ def _llm(**kw):
     return LLM(provider='claude-code', model='sonnet', **kw)
 
 
-async def _run(llm, messages, folder, chat='chat-1', mode=HostProcessMode.TRUSTED_LOCAL):
-    token = h.turn.set(h.TurnInfo(session_id=chat, folders=(folder,), host_process_mode=mode))
+async def _run(llm, messages, folder, chat='chat-1', mode=HostProcessMode.TRUSTED_LOCAL, read_only=False):
+    token = h.turn.set(h.TurnInfo(session_id=chat, folders=(folder,), host_process_mode=mode, read_only=read_only))
     try:
         chunks, last = [], None
         async for item in h.stream(llm, messages):
@@ -526,15 +526,18 @@ def test_a_look_only_turn_on_this_computer_runs_read_only(workdir, fake_claude, 
     computer Claude Code still runs for it, in read-only mode."""
     from cognitrix.tools.utils import ToolExecutionContext, reset_execution_context, set_execution_context
 
-    token = set_execution_context(ToolExecutionContext(user_id='u1', read_only=True,
-                                                       host_process_mode=HostProcessMode.DENY))
+    # A background turn: this context knows nothing; the turn itself says read only.
+    token = set_execution_context(ToolExecutionContext(user_id='u1'))
     try:
         monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
         _, last = asyncio.run(_run(_llm(harness_mode='full'), [{'role': 'user', 'content': 'Hi'}],
-                                   Folder(str(tmp_path), WRITE, 'w', True), mode=HostProcessMode.DENY))
+                                   Folder(str(tmp_path), WRITE, 'w', True), mode=HostProcessMode.DENY,
+                                   read_only=True))
         assert not last.error
         call = json.loads(fake_claude.read_text().splitlines()[0])
         assert call['argv'][call['argv'].index('--permission-mode') + 1] == 'plan'
+        # No commands either, not even ones that only read.
+        assert 'Bash' in call['argv'][call['argv'].index('--disallowedTools'):]
         # A shared server still refuses it.
         fake_claude.unlink()
         monkeypatch.delenv('COGNITRIX_DESKTOP')

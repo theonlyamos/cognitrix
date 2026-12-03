@@ -4989,6 +4989,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.swarmCard.merged": "fusionado",
   "ui.swarmCard.nameLead": "{name} (líder)",
   "ui.swarmCard.notInProject": "{name} (ya no está en el proyecto)",
+  "ui.swarmCard.notReviewed": "Sin revisar: la revisión no pudo hacerse.",
   "ui.swarmCard.nothingNewForAWhile": "Sin novedades desde hace un rato. Puede que esté atascado.",
   "ui.swarmCard.openItsChat": "Abrir su chat",
   "ui.swarmCard.pickSomeoneElse": "Elige a alguien del proyecto para {names} o déjalo fuera.",

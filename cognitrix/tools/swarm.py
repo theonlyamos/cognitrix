@@ -20,7 +20,10 @@ SWARM_TOOL_CATEGORIES = frozenset({SWARM_TOOL_CATEGORY, SWARM_WORKER_TOOL_CATEGO
 
 # Set for a turn the person sent with the Swarm switch on: the lead may start
 # any number of workers (inside the limits) without asking first.
-swarm_requested: contextvars.ContextVar[bool] = contextvars.ContextVar('swarm_requested', default=False)
+# True when the person turned Swarm on for the message (it may start more
+# workers than "Start without asking" allows); 'default' when a project chat
+# has it on by default (it plans in parts, the usual limit holds).
+swarm_requested: contextvars.ContextVar[bool | str] = contextvars.ContextVar('swarm_requested', default=False)
 
 SWARM_MODE_NOTE = (
     'Swarm is on for this message: split the job across workers with Spawn Workers '
@@ -219,7 +222,7 @@ async def spawn_workers(
                              f'A swarm holds at most {limits["max_workers"]} workers; you asked for {len(specs)}. '
                              'Group the work into fewer parts.')
         name = (title or '').strip()[:80] or 'Swarm'
-        if not plan and len(specs) > limits['auto_start'] and not swarm_requested.get():
+        if not plan and len(specs) > limits['auto_start'] and swarm_requested.get() is not True:
             await _confirm(len(specs), limits, name)
         from cognitrix.tools.chats import _shared_folders
 
