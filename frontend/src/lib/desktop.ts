@@ -96,8 +96,11 @@ export const desktop = {
   /** Quick ask sizes its window to its content (CSS pixels); it stays docked above the taskbar. */
   fitQuickAsk: (height: number) => invokeDesktop<void>('fit_quick_ask', { height }),
   checkForUpdate: () => invokeDesktop<UpdateInfo>('check_for_update'),
-  /** Downloads, installs and restarts the app. Rejects with the reason. */
+  /** Downloads, installs and restarts the app. Rejects with the reason.
+   *  Progress arrives as `update-progress` events (UpdateProgress | null). */
   installUpdate: () => invokeDesktop<void>('install_update'),
+  /** The update being downloaded or installed right now, if any (older shells: null). */
+  updateProgress: () => invokeDesktop<UpdateProgress | null>('update_progress').catch(() => null),
 };
 
 export interface InstalledApp {
@@ -124,6 +127,15 @@ export interface UpdateInfo {
   /** The newer version, when there is one. */
   available: string | null;
   notes: string | null;
+}
+
+export interface UpdateProgress {
+  phase: 'downloading' | 'installing';
+  version: string;
+  /** Bytes downloaded so far. */
+  downloaded: number;
+  /** The download's size, when the server says it. */
+  total: number | null;
 }
 
 export interface SystemNotice {
