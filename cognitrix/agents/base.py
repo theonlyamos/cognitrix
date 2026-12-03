@@ -329,6 +329,13 @@ CLI_READ_TOOLS = frozenset({'read', 'glob', 'grep', 'ls', 'list', 'notebookread'
 """Coding agent CLI tools that only read (Claude Code's and Gemini CLI's names)."""
 
 
+def _cli_base(folders: tuple) -> Any:
+    """The folder a coding agent CLI starts in: the chat's primary folder
+    (providers/harness.py), else the engine's own primary folder (None)."""
+    primary = next((f for f in folders if getattr(f, 'primary', False)), folders[0] if folders else None)
+    return primary.root if primary is not None else None
+
+
 def _path_within(path: Any, root: Any) -> bool:
     import os
 
@@ -627,7 +634,7 @@ class AgentManager:
             # really leads (through any links) must both be writable folders.
             inside, read_only = False, False
             try:
-                lexical = lexical_path(target)
+                lexical = lexical_path(target, _cli_base(folders))
                 resolved = Path(os.path.realpath(os.fspath(lexical)))
                 folder = folder_for(lexical, folders or None)
                 real_folder = folder_for(resolved, folders or None)
@@ -679,7 +686,8 @@ class AgentManager:
         from cognitrix.common.folders import READ, FolderError, folder_for, is_blocked, lexical_path, validate_folder
 
         try:
-            lexical = lexical_path(target) if target else Path(os.getcwd())
+            # Where the CLI runs (providers/harness.py): relative and omitted paths start there.
+            lexical = lexical_path(target or '.', _cli_base(folders))
             resolved = Path(os.path.realpath(os.fspath(lexical)))
         except Exception:  # noqa: BLE001 - an odd path is refused
             return False, f"'{target}' isn't a path that can be read here."

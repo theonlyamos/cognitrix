@@ -1049,8 +1049,11 @@ async def test_reading_outside_the_chat_gets_a_folder_card(tmp_path, monkeypatch
     ask = lambda name, params: manager.approve_cli_action(  # noqa: E731
         'Claude Code', name, params, 'web', folders, on_grant=granted.append, turn_reads=reads)
 
-    # Inside the chat's folders: no card.
+    # Inside the chat's folders: no card. Relative and missing paths start where
+    # the CLI runs (the chat's primary folder), not the engine's own folder.
     assert await ask('Read', {'file_path': str(work / 'x.py')}) == (True, '')
+    assert await ask('Read', {'file_path': 'x.py'}) == (True, '')
+    assert await ask('Glob', {'pattern': '*.py'}) == (True, '')
     assert cards == []
     # Outside: a folder card; "Allow once" covers the rest of the turn.
     answers.append(ApprovalResult(approved=True, grant='once'))
