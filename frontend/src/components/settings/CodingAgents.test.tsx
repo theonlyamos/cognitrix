@@ -89,9 +89,9 @@ describe('coding agent CLI updates', () => {
     render(<CodingAgents />);
     expect(await screen.findByText('Your plan in the sandbox')).toBeInTheDocument();
     expect(screen.getByText('claude setup-token')).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText('Claude Code sign-in token'), { target: { value: 'sk-ant-oat01-abc' } });
+    fireEvent.change(screen.getByLabelText('Claude Code sign-in token'), { target: { value: 'test-placeholder-value' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-    await waitFor(() => expect(put).toHaveBeenCalledWith('/computer/sandbox/plan-signins/claude', { token: 'sk-ant-oat01-abc' }));
+    await waitFor(() => expect(put).toHaveBeenCalledWith('/computer/sandbox/plan-signins/claude', { token: 'test-placeholder-value' }));
     expect(await screen.findByText(/token ending WXYZ/)).toBeInTheDocument();
     expect(screen.queryByLabelText('Claude Code sign-in token')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
