@@ -97,7 +97,7 @@ async def test_reasoning_level_is_sent_and_the_chat_choice_wins(monkeypatch):
         seen.append(params)
         return 'done'
 
-    monkeypatch.setattr(settings, 'has_api_key', lambda name: False)
+    monkeypatch.setattr(type(settings), 'has_api_key', lambda self, name: False)
     monkeypatch.setattr(base, 'assert_key_destination_allowed', lambda *a, **k: None)
     monkeypatch.setattr(base, '_get_or_create_client', lambda *a, **k: object())
     monkeypatch.setattr(base.LLMManager, '_handle_non_streaming_response', staticmethod(capture))

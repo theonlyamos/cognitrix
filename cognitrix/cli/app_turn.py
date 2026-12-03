@@ -213,8 +213,12 @@ class TerminalChannel:
             resolve_web_approval(request_id, False, self.owner)
             return
         answer = (await self._ask('  Allow? [y]es / [s]ession / [n]o: ') or '').strip().lower()
+        # Request Access: yes allows it in the chat, except a folder outside the
+        # chat, which yes allows this time only and [s]ession adds to the chat.
+        access = event.get('access') if isinstance(event.get('access'), dict) else None
+        once = ('once' if access.get('kind') == 'folder' else 'chat') if access else None
         if answer in ('y', 'yes'):
-            resolve_web_approval(request_id, True, self.owner, grant='chat' if event.get('access') else None)
+            resolve_web_approval(request_id, True, self.owner, grant=once)
         elif answer in ('s', 'session'):
             resolve_web_approval(request_id, True, self.owner, remember=True,
                                  remember_shell=bool(event.get('full_shell')),

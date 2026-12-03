@@ -324,6 +324,55 @@ class MessagePriority(Enum):
     HIGH = 3
     URGENT = 4
 
+CLI_READ_TOOLS = frozenset({'read', 'glob', 'grep', 'ls', 'list', 'notebookread', 'read_file', 'view',
+                            'list_directory', 'read_many_files', 'search_file_content'})
+"""Coding agent CLI tools that only read (Claude Code's and Gemini CLI's names)."""
+
+
+_READ_TARGET_KEYS = ('file_path', 'notebook_path', 'path', 'filePath', 'absolute_path', 'dir_path',
+                     'directory', 'AbsolutePath', 'DirectoryPath', 'SearchPath', 'target_file')
+
+
+def cli_read_targets(params: dict[str, Any]) -> tuple[list[str], bool]:
+    """(every path a CLI read names, whether it named any). ``paths`` and
+    ``locations`` are lists; a ``paths`` key that is there but holds nothing
+    usable means the CLI named targets that couldn't be made out."""
+    params = params if isinstance(params, dict) else {}
+    out: list[str] = []
+    named = False
+    for key in _READ_TARGET_KEYS:
+        value = params.get(key)
+        if isinstance(value, str) and value.strip():
+            out.append(value.strip())
+            named = True
+    for key in ('paths', 'locations', 'file_paths', 'files'):
+        if key not in params:
+            continue
+        named = True
+        for item in params[key] if isinstance(params[key], list) else [params[key]]:
+            path = item.get('path') if isinstance(item, dict) else item
+            if isinstance(path, str) and path.strip():
+                out.append(path.strip())
+    return out, named
+
+
+def _cli_base(folders: tuple) -> Any:
+    """The folder a coding agent CLI starts in: the chat's primary folder
+    (providers/harness.py), else the engine's own primary folder (None)."""
+    primary = next((f for f in folders if getattr(f, 'primary', False)), folders[0] if folders else None)
+    return primary.root if primary is not None else None
+
+
+def _path_within(path: Any, root: Any) -> bool:
+    import os
+
+    try:
+        p, r = os.path.normcase(os.path.abspath(path)), os.path.normcase(os.path.abspath(root))
+        return os.path.commonpath([p, r]) == r
+    except ValueError:
+        return False
+
+
 class AgentManager:
     """Handles the business logic for agents."""
 
@@ -571,8 +620,16 @@ class AgentManager:
         params: dict[str, Any],
         interface: str = 'cli',
         folders: tuple = (),
+        on_grant: Any = None,
+        turn_reads: list | None = None,
+        base: Any = None,
     ) -> tuple[bool, str]:
         """Ask about something a coding agent CLI wants to do with its own tools.
+
+        Reading outside the chat's folders gets a folder access card: allow
+        it once (for the rest of this turn, kept in ``turn_reads``) or add the
+        folder to the chat, read only (``on_grant(folder)``). ``base`` is the
+        folder the CLI was started in, where relative paths start.
 
         The CLI (providers/harness.py, 'ask' mode) only sends what its own
         rules don't already allow. File changes inside a writable working
@@ -598,12 +655,15 @@ class AgentManager:
                 f'{label} wants to run this command with its own shell',
             )
             shown = {'command': command}
+        elif kind in CLI_READ_TOOLS:
+            return await self._approve_cli_read(label, name, params, interface, folders,
+                                                on_grant, turn_reads, base)
         elif kind in ('edit', 'write', 'multiedit', 'notebookedit', 'delete') and isinstance(target, str):
             # Like folders.resolve_path: the path as written and the place it
             # really leads (through any links) must both be writable folders.
             inside, read_only = False, False
             try:
-                lexical = lexical_path(target)
+                lexical = lexical_path(target, base if base is not None else _cli_base(folders))
                 resolved = Path(os.path.realpath(os.fspath(lexical)))
                 folder = folder_for(lexical, folders or None)
                 real_folder = folder_for(resolved, folders or None)
@@ -644,6 +704,88 @@ class AgentManager:
         if approval.error == 'approval_required':
             return False, 'This needs a person to approve it, and nobody is here to ask. Do not try it again.'
         return False, "The person said no. Don't try it again another way."
+
+    async def _approve_cli_read(self, label: str, name: str, params: dict[str, Any], interface: str,
+                                folders: tuple, on_grant: Any, turn_reads: list | None,
+                                base: Any = None) -> tuple[bool, str]:
+        """A coding agent CLI wants to read: fine inside the chat's folders,
+        otherwise the person gets a folder access card for each folder outside
+        them. Every target the CLI named is checked; with none named the read
+        is of the folder the CLI runs in, and a request that names targets
+        nobody can make out (``paths`` empty) is refused, never granted."""
+        import os
+        from pathlib import Path
+
+        from cognitrix.common.folders import folder_for, is_blocked, lexical_path
+
+        targets, known = cli_read_targets(params)
+        if not known:
+            targets = ['.']  # Glob / Grep / LS with no path: where the CLI runs
+        if not targets:
+            return False, "It isn't clear which files this read is for, so it can't be allowed. Name the path."
+        start = base if base is not None else _cli_base(folders)
+        outside: list[Any] = []
+        for target in targets:
+            try:
+                lexical = lexical_path(target, start)
+                resolved = Path(os.path.realpath(os.fspath(lexical)))
+            except Exception:  # noqa: BLE001 - an odd path is refused
+                return False, f"'{target}' isn't a path that can be read here."
+            if is_blocked(resolved):
+                return False, f"'{target}' is a protected location and can't be read. Don't try again another way."
+            if all(folder_for(p, folders or None) is not None
+                   or any(_path_within(p, Path(d)) for d in (turn_reads or ())) for p in (lexical, resolved)):
+                continue
+            # The folder to ask for: the path itself when it is a folder, else the one it is in.
+            place = resolved if resolved.is_dir() else resolved.parent
+            if not any(_path_within(place, p) for p in outside):
+                outside.append(place)
+        if not outside:
+            return True, ''
+        if not getattr(self.agent, 'can_request_folders', True):
+            return False, ("This agent isn't allowed to ask for folders outside this chat, so it can't read "
+                           f"{', '.join(str(p) for p in outside)}. Say so if you need it.")
+        for place in outside:
+            allowed, why = await self._ask_cli_folder(label, name, place, interface, on_grant, turn_reads)
+            if not allowed:
+                return False, why
+        return True, ''
+
+    async def _ask_cli_folder(self, label: str, name: str, place: Any, interface: str, on_grant: Any,
+                              turn_reads: list | None) -> tuple[bool, str]:
+        """The folder card for one folder outside the chat."""
+        from cognitrix.common.folders import READ, FolderError, validate_folder
+
+        try:
+            folder = validate_folder(str(place), READ)
+        except FolderError as exc:
+            return False, f"{exc}. Don't try again another way; say so if you need it."
+
+        from cognitrix.tools.access import Target, card_for
+
+        who = str(getattr(self.agent, 'name', '') or 'The agent')
+        card = card_for(Target(kind='folder', name=folder.path, label=folder.path,
+                               description=f"{who} could read the files in this folder with {label}'s own "
+                                           "tools. It can't change them."),
+                        f'{label} wants to look in it with its {name} tool.', can_add=on_grant is not None)
+        card['agent'] = who
+        risk = RiskAssessment(RiskLevel.MEDIUM, ['access_request', 'file_read'],
+                              f'{label} wants to read a folder outside this chat: {folder.path}')
+        approval = await self.approval_gate.check_approval(
+            tool_call=ToolCall(tool_name=f'{label}: {name}', params={'path': folder.path}, access=card),
+            risk=risk, interface=interface, scope=str(self.agent.id),
+        )
+        if not approval.approved:
+            if approval.error == 'approval_required':
+                return False, ('Reading that folder needs a person to allow it, and nobody is here to ask. '
+                               'Do not try it again.')
+            return False, "The person didn't allow reading that folder. Don't try again another way."
+        # Saved on the chat only when the person picked "Add to this chat".
+        if approval.grant == 'chat' and on_grant is not None and not (approval.auto or approval.standing):
+            on_grant(folder)
+        elif turn_reads is not None:
+            turn_reads.append(folder.path)
+        return True, ''
 
     async def call_tools(
         self,

@@ -6,7 +6,7 @@ import { tr } from '@/lib/i18n';
 
 /** What an agent asks for with Request Access (the approval event's `access`). */
 export interface AccessRequest {
-  kind: 'tool' | 'app' | 'site';
+  kind: 'tool' | 'app' | 'site' | 'folder';
   name: string;
   label: string;
   reason?: string;
@@ -18,7 +18,8 @@ export interface AccessRequest {
   app?: { id: string | null; connected: boolean; can_connect: boolean; setup?: string };
 }
 
-export type AccessGrant = 'chat' | 'agent';
+/** 'once' is only for a folder: this time (the rest of the turn), not added to the chat. */
+export type AccessGrant = 'chat' | 'agent' | 'once';
 
 /** The card for an agent asking for a tool or connected app it doesn't have.
  *  Same panel as the other approval cards: allow in this chat, add to the
@@ -36,6 +37,7 @@ export function AccessRequestCard({
   const [error, setError] = useState<string | null>(null);
   const isApp = access.kind === 'app';
   const isSite = access.kind === 'site';
+  const isFolder = access.kind === 'folder';
   const who = agentName || tr('ui.accessRequestCard.theAgent');
 
   const connect = async () => {
@@ -57,16 +59,16 @@ export function AccessRequestCard({
   const canConnect = isApp && !connected && !!access.app?.can_connect;
   return (
     <PanelCard
-      tag={<>{isSite ? tr('ui.accessRequestCard.siteRequest') : isApp ? tr('ui.accessRequestCard.appRequest') : tr('ui.accessRequestCard.toolRequest')}</>}
+      tag={<>{isFolder ? tr('ui.accessRequestCard.folderRequest') : isSite ? tr('ui.accessRequestCard.siteRequest') : isApp ? tr('ui.accessRequestCard.appRequest') : tr('ui.accessRequestCard.toolRequest')}</>}
       title={(
         <>
-          {isSite ? tr('ui.accessRequestCard.whoWantsToWorkOn', { who }) : tr('ui.accessRequestCard.whoWantsToUse', { who })}{' '}
+          {isFolder ? tr('ui.accessRequestCard.whoWantsToRead', { who }) : isSite ? tr('ui.accessRequestCard.whoWantsToWorkOn', { who }) : tr('ui.accessRequestCard.whoWantsToUse', { who })}{' '}
           <span className="text-accent-ink">{access.label}</span>
         </>
       )}
       subtitle={access.reason || undefined}
       fields={[
-        { label: isSite ? tr('ui.accessRequestCard.site') : isApp ? tr('ui.accessRequestCard.app') : tr('ui.accessRequestCard.tool'), value: access.label },
+        { label: isFolder ? tr('ui.accessRequestCard.folder') : isSite ? tr('ui.accessRequestCard.site') : isApp ? tr('ui.accessRequestCard.app') : tr('ui.accessRequestCard.tool'), value: access.label },
         ...(isSite && access.browser ? [{ label: tr('ui.accessRequestCard.browser'), value: access.browser }] : []),
         ...(isApp ? [{
           label: tr('ui.accessRequestCard.status'),
@@ -77,7 +79,18 @@ export function AccessRequestCard({
       ]}
       footer={(
         <>
-          {canConnect ? (
+          {isFolder ? (
+            <>
+              <PanelButton kind="primary" onClick={() => onAnswer('once')} title={tr('ui.accessRequestCard.onceHint')}>
+                {tr('ui.accessRequestCard.allowOnce')}
+              </PanelButton>
+              {access.can_add && (
+                <PanelButton onClick={() => onAnswer('chat')} title={tr('ui.accessRequestCard.addFolderHint')}>
+                  {tr('ui.accessRequestCard.addFolderToChat')}
+                </PanelButton>
+              )}
+            </>
+          ) : canConnect ? (
             <PanelButton kind="primary" disabled={connecting} onClick={() => void connect()}>
               {connecting ? tr('ui.accessRequestCard.waitingForSignIn') : tr('ui.accessRequestCard.connectLabel', { label: access.label })}
             </PanelButton>
@@ -87,7 +100,7 @@ export function AccessRequestCard({
               {tr('ui.accessRequestCard.allowInThisChat')}
             </PanelButton>
           )}
-          {access.can_add && (
+          {access.can_add && !isFolder && (
             <PanelButton disabled={!connected} onClick={() => onAnswer('agent')}
               title={isSite ? tr('ui.accessRequestCard.everyChatOnThisBrowser') : tr('ui.accessRequestCard.savedOnTheAgentFor')}>
               {isSite ? tr('ui.accessRequestCard.alwaysOnThisBrowser')

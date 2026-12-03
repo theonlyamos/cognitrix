@@ -330,6 +330,34 @@ def checked_approver(approve: Any, standing: str) -> Any:
     return ask
 
 
+FORWARDED_HARNESSES = ASK_HARNESSES
+"""CLIs whose every ask reaches the person as a Cognitrix card in 'edit' runs
+too, not only 'ask' ones: Claude Code through the permission prompt tool, the
+others in their protocol mode (Codex app-server, ACP)."""
+READ_ONLY_FORWARDED = PROMPT_TOOL_HARNESSES
+"""In a 'read_only' run only Claude Code forwards, and only its reads: it keeps
+its own read-only setup (no edit tools) while asking. The others keep their own
+read-only mode (plan modes, Codex's read-only sandbox), which protocol mode
+can't be trusted to keep."""
+
+
+
+def mode_approver(approve: Any, label: str, mode: str) -> Any:
+    """``approve`` for a forwarded 'edit' or 'read_only' run: what the CLI asks
+    about goes to the person (Agent.approve_cli_action: a card, or no card for
+    what the chat's folders already allow). A read-only run changes nothing:
+    only its reads are asked about, and everything else (changes, commands,
+    anything that isn't a plain read) is refused without a card."""
+    from cognitrix.agents.base import CLI_READ_TOOLS
+
+    async def ask(name: str, params: dict[str, Any]) -> tuple[bool, str]:
+        if mode == 'read_only' and str(name or '').casefold() not in CLI_READ_TOOLS:
+            return False, (f'{label} only reads in this chat, so nothing is changed or run. '
+                           "Don't try again another way; say so if it's needed.")
+        return await approve(name, params)
+    return ask
+
+
 def read_only_note(held: list[Any], lent: list[str]) -> str:
     """Tells the CLI which folders it reads through Cognitrix's tools."""
     names = ', '.join(f'"{f.label}" ({f.path})' for f in held)
@@ -565,9 +593,13 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
                   tools_url: str | None = None, settings_file: str | None = None,
                   extra_dirs: list[str] | tuple[str, ...] = (),
                   fast: bool = False, fast_settings_file: str | None = None,
-                  prompt_file: str | None = None, no_commands: bool = False,
+                  prompt_file: str | None = None, no_commands: bool = False, ask_reads: bool = False,
                   ) -> tuple[list[str], dict[str, str]]:
     """(argv, extra environment). The message itself always goes on stdin.
+
+    ``ask_reads`` (Claude Code, 'edit' and 'read_only'): what it would ask
+    about goes to the lent MCP server's approve tool too, which asks the person
+    about each of them (mode_approver).
 
     ``tools_url`` is the turn's MCP server with the agent's Cognitrix tools
     (harness_bridge.py). 'ask' mode needs it, and falls back to 'edit' without.
@@ -604,7 +636,7 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
             Path(settings_file).write_text(json.dumps(
                 {'mcpServers': {SERVER_NAME: {'type': 'http', 'url': tools_url}}}), encoding='utf-8')
             argv += ['--mcp-config', settings_file, '--allowedTools', f'mcp__{SERVER_NAME}']
-        if mode == 'ask':
+        if mode == 'ask' or (ask_reads and tools_url and mode in ('edit', 'read_only')):
             argv += ['--permission-prompt-tool', f'mcp__{SERVER_NAME}__{APPROVE_TOOL}']
         # '=' form: --add-dir takes several values and would swallow what follows.
         argv += [f'--add-dir={d}' for d in extra_dirs]
@@ -1283,11 +1315,21 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         lent = (lendable(list(info.tools), also=READ_TOOLS if held else frozenset())
                 if info is not None and info.call_tool is not None and key not in NO_TOOL_HARNESSES else [])
         asking = can_ask and key in PROMPT_TOOL_HARNESSES
+        # Every CLI asks about some things in its 'edit' runs too (Claude Code
+        # before reading outside its folders, for one). With nobody to ask, a
+        # one-shot run refuses ("haven't granted it yet"), so those asks go to
+        # the person as Cognitrix cards, as in 'ask' runs. Read-only runs keep
+        # each CLI's own read-only mode (READ_ONLY_FORWARDED).
+        forwarded = approver is not None and (
+            (mode == 'edit' and key in FORWARDED_HARNESSES)
+            or (mode == 'read_only' and key in READ_ONLY_FORWARDED))
+        asks_reads = forwarded and key in PROMPT_TOOL_HARNESSES
         # The other CLIs ask over their own protocol, for this turn (harness_rpc.py).
-        rpc = can_ask and key in harness_rpc.RPC_KEYS
+        rpc = (can_ask or forwarded) and key in harness_rpc.RPC_KEYS
+        turn_approver = mode_approver(approver, harness.label, mode) if forwarded else approver
         loop = asyncio.get_running_loop()
         events: asyncio.Queue = asyncio.Queue()
-        if lent or asking:
+        if lent or asking or asks_reads:
             real_call = info.call_tool
 
             async def call_lent(name: str, arguments: dict[str, Any]) -> Any:
@@ -1304,7 +1346,8 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
 
             try:
                 bridge = await Bridge(
-                    tools=lent, call_tool=call_lent, approve=approver if asking else None,
+                    tools=lent, call_tool=call_lent,
+                    approve=approver if asking else turn_approver if asks_reads else None,
                     context=contextvars.copy_context(),
                 ).start()
             except Exception as exc:  # noqa: BLE001 - the turn still works without them
@@ -1360,12 +1403,13 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                                             tools_url=tools_url,
                                             settings_file=settings_file, extra_dirs=extra_dirs,
                                             fast=fast, fast_settings_file=fast_file,
-                                            prompt_file=prompt_file, no_commands=look_only)
+                                            prompt_file=prompt_file, no_commands=look_only,
+                                            ask_reads=asks_reads)
         queue: asyncio.Queue = asyncio.Queue()
         proc = _spawn(argv, None if rpc else stdin_message(key, text), cwd, env_extra, loop, queue)
         if rpc:
             driver = harness_rpc.driver_for(
-                key, label=harness.label, emit=events.put_nowait, approve=approver,
+                key, label=harness.label, emit=events.put_nowait, approve=turn_approver,
                 lent=frozenset(t['name'] for t in lent), event_type=Event)
             peer = harness_rpc.Peer(proc, queue, jsonrpc=key != 'codex', on_request=driver.on_request,
                                     on_notification=driver.on_notification)

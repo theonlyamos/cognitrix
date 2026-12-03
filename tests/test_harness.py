@@ -1021,3 +1021,184 @@ def test_copilot_turns_are_counted_by_the_model_each_call_used(workdir, tmp_path
     ]
     events = [e for line in lines for e in h.parse_line('copilot-cli', json.dumps(line))]
     assert [e.model for e in events] == ['gpt-6.2-sol', 'gpt-6.2-mini', 'gpt-6.2-sol']
+
+
+# --- reading outside the chat's folders ----------------------------------------
+
+def test_claude_code_asks_cognitrix_about_reads_in_edit_and_read_only_runs():
+    for mode in ('edit', 'read_only'):
+        argv, _ = _cmd('claude-code', mode=mode, tools_url='http://127.0.0.1:1/mcp', settings_file='/tmp/x.json',
+                       ask_reads=True)
+        assert '--permission-prompt-tool' in argv, mode
+    full, _ = _cmd('claude-code', mode='full', tools_url='http://127.0.0.1:1/mcp', settings_file='/tmp/x.json',
+                   ask_reads=True)
+    assert '--permission-prompt-tool' not in full
+    plain, _ = _cmd('claude-code', tools_url='http://127.0.0.1:1/mcp', settings_file='/tmp/x.json')
+    assert '--permission-prompt-tool' not in plain
+
+
+async def test_every_ask_reaches_the_person_and_read_only_runs_never_write():
+    asked = []
+
+    async def approve(name, params):
+        asked.append(name)
+        return True, ''
+
+    edit = h.mode_approver(approve, 'Claude Code', 'edit')
+    assert await edit('Glob', {'path': '/elsewhere'}) == (True, '')
+    assert await edit('Bash', {'command': 'ls'}) == (True, '')
+    assert await edit('Write', {'file_path': '/w/a'}) == (True, '')
+    # A read-only run asks only about reads: no command or change, even with a yes.
+    reading = h.mode_approver(approve, 'Claude Code', 'read_only')
+    for name, params in (('Edit', {'file_path': '/w/a'}), ('Bash', {'command': 'ls'}), ('WebFetch', {'url': 'x'})):
+        allowed, why = await reading(name, params)
+        assert allowed is False and 'only reads' in why
+    assert await reading('Read', {'file_path': '/elsewhere/a'}) == (True, '')
+    assert asked == ['Glob', 'Bash', 'Write', 'Read']
+
+
+async def test_reading_outside_the_chat_gets_a_folder_card(tmp_path, monkeypatch):
+    from cognitrix.agents.base import AgentManager
+    from cognitrix.models.agent import Agent
+    from cognitrix.providers.base import LLM
+    from cognitrix.safety.approval_gate import ApprovalResult
+
+    work, other = tmp_path / 'work', tmp_path / 'other'
+    work.mkdir()
+    other.mkdir()
+    (other / 'a.py').write_text('x')
+    cards, answers = [], []
+
+    async def fake_check(tool_call, risk, interface='cli', **kwargs):
+        cards.append((tool_call.access, risk.categories))
+        return answers.pop(0)
+
+    monkeypatch.setattr(AgentManager.approval_gate, 'check_approval', fake_check)
+    monkeypatch.setenv('COGNITRIX_DESKTOP', '1')  # the person's own computer: any folder not blocked
+    manager = AgentManager(Agent(name='Pip', system_prompt='T', tools=[],
+                                 llm=LLM(provider='claude-code', model='sonnet')))
+    folders = (Folder(str(work), WRITE, 'work', True),)
+    granted, reads = [], []
+    ask = lambda name, params: manager.approve_cli_action(  # noqa: E731
+        'Claude Code', name, params, 'web', folders, on_grant=granted.append, turn_reads=reads)
+
+    # Inside the chat's folders: no card. Relative and missing paths start where
+    # the CLI runs (the chat's primary folder), not the engine's own folder.
+    assert await ask('Read', {'file_path': str(work / 'x.py')}) == (True, '')
+    assert await ask('Read', {'file_path': 'x.py'}) == (True, '')
+    assert await ask('Glob', {'pattern': '*.py'}) == (True, '')
+    assert cards == []
+    # Outside: a folder card; "Allow once" covers the rest of the turn.
+    answers.append(ApprovalResult(approved=True, grant='once'))
+    assert await ask('Glob', {'pattern': '*/a.py', 'path': str(other)}) == (True, '')
+    access, categories = cards[0]
+    assert access['kind'] == 'folder' and access['name'] == str(other) and access['can_add'] is True
+    assert 'access_request' in categories and granted == [] and reads == [str(other)]
+    assert await ask('Read', {'file_path': str(other / 'a.py')}) == (True, '')
+    assert len(cards) == 1
+    # "Add to this chat" adds the folder, read only.
+    reads.clear()
+    answers.append(ApprovalResult(approved=True, grant='chat'))
+    assert await ask('Read', {'file_path': str(other / 'a.py')}) == (True, '')
+    assert [(f.path, f.writable) for f in granted] == [(str(other), False)]
+    # A no is a no.
+    answers.append(ApprovalResult(approved=False))
+    allowed, why = await ask('Grep', {'pattern': 'x', 'path': str(tmp_path)})
+    assert allowed is False and "didn't allow" in why
+
+
+def test_a_folder_card_answer_is_once_unless_added():
+    from cognitrix.safety.approval_gate import _grant_answer
+
+    entry = {'access': {'kind': 'folder', 'can_add': True}}
+    assert _grant_answer(entry, True, 'chat') == 'chat'
+    assert _grant_answer(entry, True, None) == 'once'
+    assert _grant_answer({'access': {'kind': 'folder', 'can_add': False}}, True, 'chat') == 'once'
+    assert _grant_answer(entry, False, 'chat') is None
+
+
+def test_an_edit_run_hands_claude_codes_read_asks_to_cognitrix(workdir, fake_claude, tmp_path):
+    """The screenshot bug: in 'edit' mode -p refused a read outside the folder
+    ("haven't granted it yet") with no card. It now asks Cognitrix."""
+    async def approve(name, params):
+        return True, ''
+
+    async def run():
+        token = h.turn.set(h.TurnInfo(session_id='c', folders=(Folder(str(tmp_path), WRITE, 'work', True),),
+                                      host_process_mode=HostProcessMode.TRUSTED_LOCAL, approve=approve))
+        try:
+            return [i async for i in h.stream(_llm(harness_mode='edit'), [{'role': 'user', 'content': 'Hi'}])]
+        finally:
+            h.turn.reset(token)
+
+    asyncio.run(run())
+    argv = json.loads(fake_claude.read_text().splitlines()[0])['argv']
+    assert argv[argv.index('--permission-mode') + 1] == 'acceptEdits'
+    assert argv[argv.index('--permission-prompt-tool') + 1] == 'mcp__cognitrix__approve'
+
+
+async def test_cli_reads_check_every_target_and_need_a_known_one(tmp_path, monkeypatch):
+    from cognitrix.agents.base import AgentManager
+    from cognitrix.models.agent import Agent
+    from cognitrix.providers.base import LLM
+    from cognitrix.safety.approval_gate import ApprovalResult
+
+    work, a, b = tmp_path / 'work', tmp_path / 'a', tmp_path / 'b'
+    for d in (work, a, b):
+        d.mkdir()
+    asked = []
+
+    async def fake_check(tool_call, risk, interface='cli', **kwargs):
+        asked.append(tool_call.params['path'])
+        return ApprovalResult(approved=True, grant='once')
+
+    monkeypatch.setattr(AgentManager.approval_gate, 'check_approval', fake_check)
+    monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
+    agent = Agent(name='Pip', system_prompt='T', tools=[], llm=LLM(provider='claude-code', model='sonnet'))
+    manager = AgentManager(agent)
+    folders = (Folder(str(work), WRITE, 'work', True),)
+
+    # Every target is checked: one card per folder outside the chat.
+    ok = await manager.approve_cli_action('Gemini CLI', 'Read', {'paths': [str(work / 'x'), str(a / 'y'), str(b)]},
+                                          'web', folders, turn_reads=[])
+    assert ok == (True, '') and asked == [str(a), str(b)]
+    # Targets named but none usable: refused, nothing granted.
+    asked.clear()
+    allowed, why = await manager.approve_cli_action('Gemini CLI', 'Grep', {'paths': []}, 'web', folders)
+    assert allowed is False and "isn't clear" in why and asked == []
+    # The CLI's start folder is fixed by the caller, not by the (changing) folder list.
+    assert await manager.approve_cli_action('Claude Code', 'Read', {'file_path': 'y'}, 'web', (), base=a,
+                                            turn_reads=[str(a)]) == (True, '')
+    # An agent that may not ask for folders doesn't.
+    agent.can_request_folders = False
+    allowed, why = await manager.approve_cli_action('Claude Code', 'Read', {'file_path': str(a / 'y')},
+                                                    'web', folders)
+    assert allowed is False and "isn't allowed to ask" in why and asked == []
+
+
+def test_a_plain_yes_on_a_folder_card_is_once():
+    from cognitrix.safety.approval_gate import ToolCall, _plain_grant
+
+    assert _plain_grant(ToolCall('x', {}, access={'kind': 'folder'})) == 'once'
+    assert _plain_grant(ToolCall('x', {}, access={'kind': 'tool'})) == 'chat'
+
+
+def test_team_chats_and_helpers_only_allow_once(monkeypatch):
+    from types import SimpleNamespace
+
+    from cognitrix.sessions.base import Session
+
+    seen = {}
+
+    async def approve_cli_action(label, name, params, **kw):
+        seen.update(kw)
+        return True, ''
+
+    agent = SimpleNamespace(manager=SimpleNamespace(approve_cli_action=approve_cli_action))
+    folders = [Folder('/w', WRITE, 'w', True)]
+    team = SimpleNamespace(team_id='t1', _folder_grant_sink=lambda f: 'sink')
+    asyncio.run(Session._cli_approver(team, agent, 'Claude Code', 'web', folders, ())('Read', {}))
+    assert seen['on_grant'] is None and str(seen['base']) == os.path.abspath('/w')
+    solo = SimpleNamespace(team_id=None, _folder_grant_sink=lambda f: 'sink')
+    asyncio.run(Session._cli_approver(solo, agent, 'Claude Code', 'web', folders, ())('Read', {}))
+    assert seen['on_grant'] == 'sink'

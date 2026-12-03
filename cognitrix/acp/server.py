@@ -428,11 +428,15 @@ class CognitrixAgent:
             resolve(request_id, False, owner)
             return
         outcome = getattr(response, 'outcome', None)
-        grant = 'chat' if event.get('access') else None
+        # Request Access: "allow once" allows it in the chat, except a folder
+        # outside the chat, which it allows this time only; "always" adds it.
+        access = event.get('access') if isinstance(event.get('access'), dict) else None
+        once = ('once' if access.get('kind') == 'folder' else 'chat') if access else None
+        always = 'chat' if access else None
         if isinstance(outcome, AllowedOutcome) and outcome.option_id == 'allow_once':
-            resolve(request_id, True, owner, grant=grant)
+            resolve(request_id, True, owner, grant=once)
         elif isinstance(outcome, AllowedOutcome) and outcome.option_id == 'allow_always':
-            resolve(request_id, True, owner, remember=True, remember_shell=bool(event.get('full_shell')), grant=grant)
+            resolve(request_id, True, owner, remember=True, remember_shell=bool(event.get('full_shell')), grant=always)
         else:
             resolve(request_id, False, owner)
 

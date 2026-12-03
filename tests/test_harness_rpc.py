@@ -141,7 +141,7 @@ def _launcher(tmp_path, key: str, source: str, *extra: str):
 
 
 async def _turn(tmp_path, key: str, answers: dict[str, bool], messages=('hello',), session_id='chat-1',
-                system: str = '', cards: list | None = None):
+                system: str = '', cards: list | None = None, mode: str = 'ask'):
     from cognitrix.providers.base import LLM
 
     asked: list[tuple[str, dict]] = []
@@ -153,7 +153,7 @@ async def _turn(tmp_path, key: str, answers: dict[str, bool], messages=('hello',
     async def call_tool(name, args):
         return 'ok'
 
-    llm = LLM(provider=key, model='', harness_mode='ask')
+    llm = LLM(provider=key, model='', harness_mode=mode)
     h.turn.set(h.TurnInfo(session_id=session_id, folders=(Folder(str(tmp_path), WRITE, 'work', True),),
                           host_process_mode=HostProcessMode.TRUSTED_LOCAL, tools=(
                               {'type': 'function', 'function': {'name': 'Lookup', 'parameters': {
@@ -379,3 +379,84 @@ async def test_codex_writes_only_where_no_read_only_folder_sits_inside(monkeypat
                    mcp_servers=[], writable_roots=[])
     assert sent['thread/start']['sandbox'] == 'read-only'
     assert sent['turn/start']['sandboxPolicy'] == {'type': 'readOnly'}
+
+
+@pytest.mark.parametrize('key', sorted(rpc.ACP_KEYS))
+@pytest.mark.asyncio
+async def test_every_cli_asks_the_person_in_edit_runs_too(workdir, tmp_path, monkeypatch, key):
+    """What a CLI asks about in an 'edit' run reaches the person as a card, the
+    same as in an 'ask' run, instead of being refused with nobody asked."""
+    launcher, log = _launcher(tmp_path, key, FAKE_ACP)
+    monkeypatch.setenv(f"COGNITRIX_{key.upper().replace('-', '_')}_PATH", str(launcher))
+    last, asked = await _turn(tmp_path, key, {'Bash': False}, mode='edit')
+    assert last.error is None, last.error
+    assert asked == [('Bash', {'command': 'make test'}), ('Write', {'file_path': 'x/notes.md'})]
+
+
+@pytest.mark.parametrize('key', sorted(rpc.ACP_KEYS) + ['codex'])
+@pytest.mark.asyncio
+async def test_a_read_only_run_keeps_the_clis_own_read_only_mode(workdir, tmp_path, monkeypatch, key):
+    """Read-only runs stay one-shot, in the CLI's own read-only mode: protocol
+    mode wouldn't keep it, and a card could let a command change things."""
+    launcher, log = _launcher(tmp_path, key, FAKE_CODEX if key == 'codex' else FAKE_ACP, str(tmp_path / 'a.py'))
+    monkeypatch.setenv(f"COGNITRIX_{key.upper().replace('-', '_')}_PATH", str(launcher))
+    _last, asked = await _turn(tmp_path, key, {}, mode='read_only')
+    argv = log.read_text().splitlines()[0]
+    assert asked == []
+    assert '--acp' not in argv and ' acp' not in argv and 'app-server' not in argv
+    expected = {'gemini-cli': '"plan"', 'antigravity-cli': '"plan"', 'codex': '"read-only"'}.get(key)
+    if expected:
+        assert expected in argv, argv
+
+
+@pytest.mark.asyncio
+async def test_codex_edit_runs_ask_through_cards(workdir, tmp_path, monkeypatch):
+    target = str(tmp_path / 'a.py')
+    launcher, log = _launcher(tmp_path, 'codex', FAKE_CODEX, target)
+    monkeypatch.setenv('COGNITRIX_CODEX_PATH', str(launcher))
+    last, asked = await _turn(tmp_path, 'codex', {'Bash': True, 'Write': False}, mode='edit')
+    assert last.error is None, last.error
+    assert asked == [('Bash', {'command': 'npm test'}), ('Write', {'file_path': target})]
+    assert 'app-server' in log.read_text().splitlines()[0]
+
+
+def test_acp_reads_keep_every_target():
+    name, shown, own = rpc.acp_permission_call({'toolCall': {
+        'kind': 'read', 'title': 'ReadManyFiles', 'rawInput': {'paths': ['/a/x.py', '/b/y.py']},
+        'locations': [{'path': '/c/z.py'}]}})
+    assert (name, own) == ('Read', False) and shown == {'paths': ['/c/z.py', '/a/x.py', '/b/y.py']}
+    _name, shown, _own = rpc.acp_permission_call({'toolCall': {'kind': 'search', 'title': 'Search', 'rawInput': {}}})
+    assert shown == {'paths': []}
+
+
+@pytest.mark.parametrize('key,prompt', [('gemini-cli', 100), ('copilot-cli', 140)])
+@pytest.mark.asyncio
+async def test_acp_usage_counts_cached_tokens_once(key, prompt):
+    """Gemini's input count already holds its cached tokens; others' doesn't."""
+    got: list = []
+
+    class FakePeer:
+        closed = False
+
+        async def request(self, method, params, timeout=None):
+            if method == 'session/new':
+                return {'sessionId': 'S'}
+            if method == 'session/prompt':
+                return {'stopReason': 'end_turn',
+                        'usage': {'inputTokens': 100, 'cachedReadTokens': 40, 'outputTokens': 5}}
+            return {}
+
+    turn = rpc.AcpTurn(key=key, label=key, emit=got.extend, approve=None, event_type=h.Event)
+    await turn.run(FakePeer(), cwd='/w', extra_dirs=[], model='', resume=None, text='hi', full_text='hi',
+                   mcp_servers=[])
+    usage = next(e.usage for e in got if e.usage)
+    assert usage['prompt_tokens'] == prompt and usage['cached_tokens'] == 40
+
+
+def test_effort_survives_protocol_mode():
+    argv = rpc.acp_argv('antigravity-cli', 'agy', model='', extra_dirs=[], effort='high')
+    assert argv[argv.index('--effort') + 1] == 'high'
+    assert '--effort' not in rpc.acp_argv('antigravity-cli', 'agy', model='gemini-3.8-flash-medium',
+                                          extra_dirs=[], effort='high')
+    assert '--reasoning-effort=minimal' in rpc.acp_argv('copilot-cli', 'copilot', model='', extra_dirs=[],
+                                                        effort='minimal')
