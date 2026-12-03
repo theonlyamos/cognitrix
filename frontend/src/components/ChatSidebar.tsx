@@ -16,7 +16,7 @@ import { ComputerPreview } from '@/components/ComputerPreview';
 import FolderChips from '@/components/FolderChips';
 import { AgentBadge } from '@/components/StartChat';
 import { SwarmCard } from '@/components/SwarmCard';
-import type { Swarm } from '@/lib/swarms';
+import type { PlanChange, Swarm } from '@/lib/swarms';
 import type { AppViewSummary } from '@/lib/appViews';
 import { modelName, statusLabel } from '@/lib/plain';
 import { tr } from '@/lib/i18n';
@@ -125,6 +125,7 @@ export interface ChatSidebarProps {
   onStopSwarm?: (swarmId: string) => void | Promise<void>;
   onStopWorker?: (swarmId: string, name: string) => void | Promise<void>;
   onMergeWorker?: (swarmId: string, name: string) => Promise<string>;
+  onStartPlan?: (swarmId: string, changes: PlanChange[]) => Promise<void>;
   onOpenChat?: (chatId: string) => void;
   busy: boolean;
   folders: WorkFolder[];
@@ -255,6 +256,7 @@ export function ChatSidebar(props: ChatSidebarProps) {
                   onStop={(id) => props.onStopSwarm?.(id)}
                   onStopWorker={(id, name) => props.onStopWorker?.(id, name)}
                   onMerge={props.onMergeWorker}
+                  onStartPlan={props.onStartPlan}
                   onOpenChat={props.onOpenChat}
                   onOpenBoard={(id) => navigate(`/board?board=swarm:${encodeURIComponent(id)}`)}
                 />

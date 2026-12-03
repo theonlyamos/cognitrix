@@ -94,6 +94,32 @@ async def _confirm(count: int, limits: dict[str, int], title: str) -> None:
         raise SwarmError('declined', 'The person chose not to start the swarm. Carry on without it.')
 
 
+async def _team_roles(current: Any, user_key: str, lead: Any, specs: list[Any]) -> str:
+    """In a Project team chat, every worker is one of the project's agents.
+
+    Sets each spec's agent and returns the project id ('' outside a team)."""
+    if not getattr(current, 'project_team', None) or not getattr(current, 'project_id', None):
+        return ''
+    from cognitrix.projects.store import project_of
+    from cognitrix.projects.team import can_lead, role_for, team_agents
+
+    project = await project_of(user_key, current.project_id)
+    agents = await team_agents(project, user_key) if project is not None else []
+    if not can_lead(project, agents):
+        return ''
+    lead_id = str(getattr(lead, 'id', '') or '')
+    for spec in specs:
+        name, problem = role_for(agents, lead, spec.role)
+        if problem:
+            raise SwarmError('not_in_team', problem)
+        agent = next((a for a in agents if str(a.name) == name), None)
+        if agent is None or str(agent.id) == lead_id:
+            spec.agent, spec.role = None, 'self'
+        else:
+            spec.agent, spec.role = agent, name
+    return str(project.id)
+
+
 def _wake(wait: str) -> dict[str, Any]:
     value = str(wait or 'all').strip().lower()
     if value in ('any', 'first', 'each'):
@@ -118,6 +144,7 @@ async def spawn_workers(
     models: list[str] | None = None,
     review: bool = False,
     wait: str = 'all',
+    plan: bool = False,
     *, parent=None,
 ) -> ToolOutcome:
     """Start a swarm: workers that each do one part of a bigger job at the same time, each in its own chat
@@ -138,6 +165,7 @@ async def spawn_workers(
     :param models: One model per attempt, to compare models on the same job.
     :param review: Have a reviewer check each result and send it back once if it falls short.
     :param wait: When to report to you: "all" (default), "any" (after each worker), a number (after every N workers) or "failure" (as soon as one fails, and at the end).
+    :param plan: Only write the workers down as a plan: the person sees it on a card, can change who does what, and presses Start. Use it in a Project team chat for a feature; end your turn after it.
     """
     ctx = current_execution_context()
     inline = _inline(ctx)
@@ -170,6 +198,7 @@ async def spawn_workers(
 
         current = await _lead_chat(ctx)
         user_key = str(ctx.user_id)
+        project_id = await _team_roles(current, user_key, parent, specs)
         settings = await service.get_settings(user_key)
         if not settings.enabled:
             raise SwarmError('swarms_off', 'Swarms are turned off in Settings. Do the work yourself or with Start Chat.')
@@ -179,15 +208,28 @@ async def spawn_workers(
                              f'A swarm holds at most {limits["max_workers"]} workers; you asked for {len(specs)}. '
                              'Group the work into fewer parts.')
         name = (title or '').strip()[:80] or 'Swarm'
-        if len(specs) > limits['auto_start'] and not swarm_requested.get():
+        if not plan and len(specs) > limits['auto_start'] and not swarm_requested.get():
             await _confirm(len(specs), limits, name)
         from cognitrix.tools.chats import _shared_folders
 
         swarm = await service.start_swarm(
             user_key, parent, specs, session_id=str(current.id), title=name, mode=mode, review=bool(review),
-            wake=_wake(wait), folders=_shared_folders(current, ctx), sandbox=bool(ctx.sandbox))
+            wake=_wake(wait), folders=_shared_folders(current, ctx), sandbox=bool(ctx.sandbox),
+            planned=bool(plan), project_id=project_id)
     except SwarmError as exc:
         return _failure(exc)
+
+    if swarm.status == 'planned':
+        rows = await service.workers_of(str(swarm.id))
+        lines = [f'- {w.name}: {w.role or "you"}' + (f', after {", ".join(w.depends_on)}' if w.depends_on else '')
+                 for w in rows]
+        return ToolOutcome.success(
+            f'Wrote down the plan "{swarm.title}" (swarm id {swarm.id}) with {len(rows)} part(s):\n'
+            + '\n'.join(lines)
+            + '\nNothing runs yet. The person sees the plan on a card in the chat, can change who does each part, '
+            'and presses Start; the combined report then comes to you here. Tell them the plan in a few lines '
+            'and end your turn.',
+            entities=[EntityRef(type='swarm', id=str(swarm.id), name=swarm.title)])
 
     rows = await service.workers_of(str(swarm.id))
     names = ', '.join(w.name for w in rows[:12]) + (f' and {len(rows) - 12} more' if len(rows) > 12 else '')

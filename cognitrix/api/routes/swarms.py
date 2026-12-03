@@ -5,7 +5,8 @@ GET  /api/swarms/settings            my limits
 PUT  /api/swarms/settings            change my limits
 GET  /api/swarms/{id}                one swarm with its workers
 GET  /api/swarms/{id}/workers/{name}/result   a worker's full result
-POST /api/swarms/{id}/stop           stop the swarm
+POST /api/swarms/{id}/start          start a planned swarm, after the person's changes
+POST /api/swarms/{id}/stop           stop the swarm (drops a plan)
 POST /api/swarms/{id}/workers/{name}/stop     stop one worker
 POST /api/swarms/{id}/workers/{name}/merge    merge a worker's separate copy
 POST /api/swarms/stop-all            stop every running swarm of mine
@@ -23,6 +24,17 @@ from cognitrix.swarms import service
 from cognitrix.swarms.models import SwarmRun
 
 swarms_api = APIRouter(prefix='/swarms')
+
+
+class PlanChange(BaseModel):
+    name: str
+    role: str | None = None
+    brief: str | None = None
+    remove: bool = False
+
+
+class StartPlan(BaseModel):
+    changes: list[PlanChange] = []
 
 
 class Limits(BaseModel):
@@ -90,6 +102,16 @@ async def worker_result(swarm_id: str, name: str, offset: int = 0, ctx: AuthCont
         return {'text': await service.read_result(_owner(ctx), swarm_id, name, offset=max(0, offset))}
     except service.SwarmError as exc:
         raise _fail(exc) from None
+
+
+@swarms_api.post('/{swarm_id}/start')
+async def start_plan(swarm_id: str, body: StartPlan | None = None, ctx: AuthContext = Depends(jwt_only)):
+    try:
+        swarm = await service.begin_plan(
+            _owner(ctx), swarm_id, [c.model_dump() for c in (body.changes if body else [])][:60])
+    except service.SwarmError as exc:
+        raise _fail(exc) from None
+    return await service.public_swarm(swarm)
 
 
 @swarms_api.post('/{swarm_id}/stop')

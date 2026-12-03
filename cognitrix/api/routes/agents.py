@@ -788,6 +788,8 @@ async def chat_endpoint(request: Request, user=Depends(get_current_user)):
                    if data.get('computer') and not data.get('session_id') else {}),
                 **({'project_id': str(data.get('project_id'))[:64]}
                    if data.get('project_id') and not data.get('session_id') else {}),
+                **({'project_team': data['project_team']}
+                   if isinstance(data.get('project_team'), bool) else {}),
             })
         except BaseException:
             try:

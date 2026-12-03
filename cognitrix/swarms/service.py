@@ -172,6 +172,8 @@ class WorkerSpec:
     model: str = ''
     may_edit: bool = False
     depends_on: list[str] = field(default_factory=list)
+    agent: Any = None
+    """The saved agent to run as, when the caller already found it (Project team)."""
 
 
 def slug(text: str, fallback: str = 'worker') -> str:
@@ -354,7 +356,7 @@ async def swarms_for_chat(user_key: str, session_id: str) -> list[SwarmRun]:
 
 async def latest_for_chat(user_key: str, session_id: str) -> SwarmRun | None:
     rows = await swarms_for_chat(user_key, session_id)
-    return next((s for s in rows if s.status == 'running'), rows[0] if rows else None)
+    return next((s for s in rows if s.status in ('running', 'planned')), rows[0] if rows else None)
 
 
 # ---------------------------------------------------------------------------
@@ -378,7 +380,11 @@ async def start_swarm(
     task_id: str = '',
     run_id: str = '',
     step_index: int = -1,
+    planned: bool = False,
+    project_id: str = '',
 ) -> SwarmRun:
+    """Start a swarm, or with ``planned`` only write its workers down: they
+    wait for the person's Start on the Swarm card (:func:`begin_plan`)."""
     from cognitrix.usage import caps
 
     capped = await caps.blocked_message(str(user_key))
@@ -398,6 +404,7 @@ async def start_swarm(
         review=bool(review), wake=_clean_wake(wake), folders=list(folders or []), sandbox=bool(sandbox),
         limits={k: limits[k] for k in ('concurrency', 'per_person', 'max_workers', 'token_budget')},
         task_id=str(task_id or ''), run_id=str(run_id or ''), step_index=step_index, started_at=now_iso(),
+        project_id=str(project_id or ''), status='planned' if planned and not inline else 'running',
     )
     await swarm.save()
     folder = swarms_root() / str(swarm.id)
@@ -407,6 +414,15 @@ async def start_swarm(
         logger.exception('Could not make the swarm folder %s', folder)
     await SwarmRun.update_one({'id': swarm.id}, {'folder': str(folder)})
     swarm.folder = str(folder)
+    if swarm.status == 'planned':
+        try:
+            await _add_rows(swarm, lead, specs, added_by='')
+        except SwarmError:
+            await SwarmWorker.delete_many({'swarm_id': str(swarm.id)})
+            await SwarmRun.delete_many({'id': swarm.id})
+            shutil.rmtree(folder, ignore_errors=True)
+            raise
+        return swarm
     live = _LIVE[str(swarm.id)] = _Live(swarm_id=str(swarm.id), user_key=str(user_key), inline=inline,
                                          lead=lead, ctx=ctx)
     try:
@@ -423,6 +439,127 @@ async def start_swarm(
     live.watchdog._swarm_watchdog = True  # type: ignore[attr-defined]
     await _advance(str(swarm.id))
     return swarm
+
+
+async def begin_plan(user_key: str, swarm_id: str, changes: list[dict[str, Any]] | None = None) -> SwarmRun:
+    """The person pressed Start on a planned swarm, after any changes:
+    ``[{'name', 'role'?, 'brief'?, 'remove'?}]``. A changed role must name an
+    agent of the swarm's project (or "self", the lead)."""
+    swarm = await get_swarm(user_key, swarm_id)
+    if swarm is None:
+        raise SwarmError('swarm_not_found', 'No such swarm.')
+    async with _plan_lock(str(swarm_id)):
+        swarm = await SwarmRun.get(str(swarm_id)) or swarm
+        if swarm.status != 'planned':
+            raise SwarmError('not_planned', 'This plan has already been started or dropped.')
+        lead = await _lead_agent(swarm)
+        if lead is None:
+            raise SwarmError('agent_not_found', 'The agent that made this plan no longer exists.')
+        workers = await workers_of(str(swarm_id))
+        by_name = {w.name: w for w in workers}
+        team = await _plan_team(swarm)
+        removed: set[str] = set()
+        edits: dict[str, dict[str, Any]] = {}
+        for change in changes or []:
+            if not isinstance(change, dict):
+                continue
+            worker = by_name.get(str(change.get('name') or ''))
+            if worker is None:
+                raise SwarmError('worker_not_found', f'No part called "{change.get("name")}" in this plan.')
+            if change.get('remove'):
+                removed.add(worker.name)
+                continue
+            edit: dict[str, Any] = {}
+            if 'brief' in change and change['brief'] is not None:
+                brief = str(change['brief']).strip()
+                if not brief:
+                    raise SwarmError('brief_required', f'"{worker.name}" needs a job description.')
+                if len(brief) > BRIEF_MAX_CHARS:
+                    raise SwarmError('brief_too_long', f'A job description holds at most {BRIEF_MAX_CHARS} characters.')
+                if brief != worker.brief:
+                    edit['brief'] = brief
+            if 'role' in change and change['role'] is not None:
+                agent, role = await _plan_agent(swarm, team, lead, str(change['role']))
+                if str(agent.id) != worker.agent_id or role != worker.role:
+                    edit.update({'role': role, 'agent_id': str(agent.id), 'agent_name': str(agent.name or ''),
+                                 'model': {} if str(agent.id) != worker.agent_id else worker.model})
+            if edit:
+                edits[worker.name] = edit
+        if removed and len(removed) >= len(workers):
+            raise SwarmError('empty_plan', 'Keep at least one part, or drop the plan instead.')
+        for worker in workers:
+            if worker.name in removed:
+                await SwarmWorker.delete_many({'id': worker.id})
+                continue
+            edit = dict(edits.get(worker.name) or {})
+            deps = [d for d in worker.depends_on if d not in removed]
+            if deps != list(worker.depends_on):
+                edit['depends_on'] = deps
+            if edit:
+                await SwarmWorker.update_one({'id': worker.id}, edit)
+        await SwarmRun.update_one({'id': swarm.id}, {'status': 'running', 'started_at': now_iso()})
+        swarm.status = 'running'
+        live = _LIVE[str(swarm.id)] = _Live(swarm_id=str(swarm.id), user_key=str(swarm.user_id), lead=lead)
+        live.watchdog = _spawn(_watch(str(swarm.id)))
+        live.watchdog._swarm_watchdog = True  # type: ignore[attr-defined]
+    await _advance(str(swarm.id))
+    return await SwarmRun.get(str(swarm.id)) or swarm
+
+
+_PLAN_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _plan_lock(swarm_id: str) -> asyncio.Lock:
+    return _PLAN_LOCKS.setdefault(swarm_id, asyncio.Lock())
+
+
+async def _plan_team(swarm: SwarmRun) -> list[Any]:
+    """The agents a planned swarm's parts may be given to: its project's agents."""
+    if not swarm.project_id:
+        return []
+    from cognitrix.projects.store import project_of
+    from cognitrix.projects.team import team_agents
+
+    project = await project_of(swarm.user_id, swarm.project_id)
+    return await team_agents(project, swarm.user_id) if project is not None else []
+
+
+async def _plan_agent(swarm: SwarmRun, team: list[Any], lead: Any, role: str) -> tuple[Any, str]:
+    """The agent and role a part is moved to."""
+    from cognitrix.agents.access import find_visible_agent
+    from cognitrix.projects.team import role_for
+
+    wanted = role.strip()
+    if not wanted or wanted.lower() in ('self', 'me', 'copy') or wanted == str(getattr(lead, 'name', '')):
+        return lead, ''
+    if team:
+        name, problem = role_for(team, lead, wanted)
+        if problem:
+            raise SwarmError('not_in_team', problem)
+        agent = next(a for a in team if str(a.name) == name)
+        return agent, name
+    agent = await find_visible_agent(swarm.user_id, name=wanted)
+    if agent is None:
+        raise SwarmError('agent_not_found', f'There is no agent called "{wanted}".')
+    return agent, str(agent.name)
+
+
+async def drop_plan(user_key: str, swarm_id: str) -> SwarmRun:
+    """The person dropped a plan: nothing runs."""
+    swarm = await get_swarm(user_key, swarm_id)
+    if swarm is None:
+        raise SwarmError('swarm_not_found', 'No such swarm.')
+    async with _plan_lock(str(swarm_id)):
+        swarm = await SwarmRun.get(str(swarm_id)) or swarm
+        if swarm.status != 'planned':
+            raise SwarmError('not_planned', 'This plan has already been started or dropped.')
+        workers = await workers_of(str(swarm_id))
+        for worker in workers:
+            await _end_worker(worker, 'stopped', error='The plan was dropped.')
+        await SwarmRun.update_one({'id': swarm.id}, {
+            'status': 'stopped', 'stop_reason': 'You dropped this plan.', 'finished_at': now_iso(),
+            'reported': [w.name for w in workers]})
+    return await SwarmRun.get(str(swarm_id)) or swarm
 
 
 def _clean_wake(wake: dict[str, Any] | None) -> dict[str, Any]:
@@ -456,9 +593,10 @@ async def _add_rows(swarm: SwarmRun, lead: Any, specs: list[WorkerSpec], *, adde
             n += 1
             name = f'{base[:NAME_MAX - 4]}-{n}'
         names.add(name)
-        agent = lead
+        agent = spec.agent if spec.agent is not None else lead
         role = spec.role
-        if role and role.lower() not in ('self', 'copy', 'me') and not (live and live.inline):
+        if spec.agent is None and role and role.lower() not in ('self', 'copy', 'me') \
+                and not (live and live.inline):
             found = (await find_visible_agent(swarm.user_id, name=role)
                      or await find_visible_agent(swarm.user_id, name=role.title()))
             if found is not None:
@@ -757,6 +895,12 @@ async def _start_worker(live: _Live, swarm: SwarmRun, worker: SwarmWorker,
     changes: dict[str, Any] = {'title': f'{swarm.title}: {worker.name}'[:120]}
     if swarm.sandbox:
         changes['run_in_sandbox'] = True
+    if lead_session is not None and getattr(lead_session, 'project_id', None):
+        # Workers of a chat in a project work in the project: its instructions,
+        # knowledge, board channel, shared sandbox or paired PC.
+        changes['project_id'] = str(lead_session.project_id)
+        if getattr(lead_session, 'computer', None):
+            changes['computer'] = str(lead_session.computer)
     try:
         from cognitrix.common.folders import scratch_folder
 
@@ -1516,6 +1660,8 @@ async def stop_swarm(user_key: str, swarm_id: str, *, reason: str = 'Stopped.') 
     swarm = await get_swarm(user_key, swarm_id)
     if swarm is None:
         raise SwarmError('swarm_not_found', 'No such swarm.')
+    if swarm.status == 'planned':
+        return await drop_plan(user_key, swarm_id)
     if swarm.status == 'running':
         workers = await workers_of(str(swarm_id))
         # Told now, so the lead is not woken by a report of its own stop.
@@ -1789,7 +1935,22 @@ async def public_swarm(swarm: SwarmRun) -> dict[str, Any]:
         'ledger': ledger(swarm, workers), 'task_id': swarm.task_id, 'run_id': swarm.run_id,
         'started_at': swarm.started_at, 'finished_at': swarm.finished_at,
         'workers': [public_worker(w, live) for w in workers],
+        'project_id': swarm.project_id,
+        'team': await _team_choices(swarm) if swarm.status == 'planned' else [],
     }
+
+
+async def _team_choices(swarm: SwarmRun) -> list[dict[str, str]]:
+    """Who a planned part can be given to, for the card's picker."""
+    try:
+        team = await _plan_team(swarm)
+    except Exception:
+        logger.debug('Could not read the team of swarm %s', swarm.id, exc_info=True)
+        team = []
+    out = [{'id': str(a.id), 'name': str(a.name or ''), 'lead': str(a.id) == swarm.agent_id} for a in team]
+    if swarm.agent_id and not any(c['lead'] for c in out):
+        out.insert(0, {'id': swarm.agent_id, 'name': swarm.agent_name, 'lead': True})
+    return out
 
 
 def board_text(swarm: SwarmRun, workers: list[SwarmWorker], *, me: str = '') -> str:

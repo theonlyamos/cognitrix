@@ -158,6 +158,25 @@ def _with_folder_prompt(prompt, folders, sandbox: tuple | None = None, session_i
     return [{'role': 'system', 'content': SWARM_MODE_NOTE}, *prompt]
 
 
+async def _team_note(agent: Any) -> str:
+    """Project team: the lead is told who its team is and how to run a feature."""
+    from cognitrix.projects.context import get as turn_project
+    from cognitrix.projects.team import can_lead, team_agents, team_note
+
+    project = turn_project()
+    if project is None:
+        return ''
+    agents = await team_agents(project, project.user_id)
+    if not can_lead(project, agents):
+        return ''
+    from cognitrix.swarms.service import get_settings as swarm_settings
+
+    if not (await swarm_settings(project.user_id)).enabled:
+        return ('## Project team\nProject team is on, but swarms are turned off in Settings > Swarms, so you '
+                'cannot hand work to the other project agents. Do the work yourself and tell the person once.')
+    return team_note(project, agents, agent)
+
+
 def _with_app_screens(prompt, session_id: Any) -> Any:
     """Add what connected-app screens beside the chat reported (MCP Apps
     ``ui/update-model-context``) to the system message."""
@@ -294,6 +313,11 @@ class Session(Model):
     project_id: str | None = None
     """The project this chat belongs to (cognitrix/projects): its
     instructions, folders, knowledge, memories and computer apply."""
+
+    project_team: bool | None = None
+    """Project team: this chat's agent leads the project's agents. It plans
+    a feature, hands the parts to the other project agents as swarm workers
+    and merges what they did (cognitrix/projects/team.py)."""
 
     user_id: str | None = None
     """Durable owner of an ordinary web/API chat (None for local/internal sessions)"""
@@ -927,7 +951,8 @@ class Session(Model):
                 category = None
                 if (self.started_by or {}).get('swarm_id'):
                     category = SWARM_WORKER_TOOL_CATEGORY
-                elif getattr(agent, 'can_create_sub_agents', True) is not False:
+                elif getattr(agent, 'can_create_sub_agents', True) is not False or getattr(self, 'project_team', None):
+                    # Project team was turned on for this chat by the person.
                     from cognitrix.swarms.service import get_settings as swarm_settings
 
                     if (await swarm_settings(str(owner))).enabled:
@@ -1262,6 +1287,11 @@ class Session(Model):
             turn_note = prompt_note()
         except Exception:
             logger.debug('Project note unavailable', exc_info=True)
+        if getattr(self, 'project_team', None) and not getattr(self, 'started_by', None):
+            try:
+                turn_note = '\n\n'.join(filter(None, (turn_note, await _team_note(agent))))
+            except Exception:
+                logger.debug('Project team note unavailable', exc_info=True)
         prompt = await agent.get_context_manager().build_prompt(agent, self)
         prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
 

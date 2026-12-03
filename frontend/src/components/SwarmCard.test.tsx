@@ -73,4 +73,45 @@ describe('SwarmCard', () => {
     expect(onMerge).toHaveBeenCalledWith('s1', 'attempt-2');
     expect(await screen.findByText('Merged 2 changed file(s).')).toBeInTheDocument();
   });
+  it('shows a Project team plan: give a part to another agent, change a job, leave one out, then Start', async () => {
+    const user = userEvent.setup();
+    const onStartPlan = vi.fn().mockResolvedValue(undefined);
+    const onStop = vi.fn();
+    render(
+      <SwarmCard
+        swarm={swarm({
+          status: 'planned', title: 'Apple Pay',
+          team: [{ id: 'a1', name: 'Lead', lead: true }, { id: 'a2', name: 'Coder', lead: false }, { id: 'a3', name: 'Tester', lead: false }],
+          workers: [
+            worker('api', { status: 'queued', role: 'Coder', chat_id: '', may_edit: true, brief: 'add the endpoint' }),
+            worker('tests', { status: 'queued', role: 'Tester', chat_id: '', depends_on: ['api'], brief: 'test it' }),
+            worker('docs', { status: 'queued', role: 'Coder', chat_id: '', brief: 'write docs' }),
+          ],
+        })}
+        onStop={onStop}
+        onStopWorker={vi.fn()}
+        onStartPlan={onStartPlan}
+      />,
+    );
+    const card = screen.getByRole('region', { name: 'Plan: Apple Pay' });
+    expect(within(card).getByText('Plan · 3 parts · waiting for you')).toBeInTheDocument();
+    expect(within(card).getByText('after api')).toBeInTheDocument();
+
+    await user.selectOptions(within(card).getByRole('combobox', { name: 'Who does tests' }), 'Coder');
+    await user.click(within(card).getAllByRole('button', { name: 'Edit job' })[0]);
+    const job = within(card).getByRole('textbox', { name: 'Job for api' });
+    await user.clear(job);
+    await user.type(job, 'add the pay endpoint');
+    await user.click(within(card).getAllByRole('button', { name: 'Leave out' })[2]);
+    expect(within(card).getByText('Plan · 2 parts · waiting for you')).toBeInTheDocument();
+
+    await user.click(within(card).getByRole('button', { name: 'Start 2 parts' }));
+    expect(onStartPlan).toHaveBeenCalledWith('s1', [
+      { name: 'tests', role: 'Coder' },
+      { name: 'api', brief: 'add the pay endpoint' },
+      { name: 'docs', remove: true },
+    ]);
+    await user.click(within(card).getByRole('button', { name: 'Drop plan' }));
+    expect(onStop).toHaveBeenCalledWith('s1');
+  });
 });

@@ -115,3 +115,25 @@ startup (`service.recover`).
 set of 20 jobs (`cognitrix/swarms/evals.py`: lists, multi-part jobs, best-of
 jobs and small jobs that should not use workers) with and without workers, and
 a judge model scores each answer. It makes real model calls.
+
+## Project team
+In a project chat with two or more project agents, the **Team** switch next
+to the project chip in the chat box (`Session.project_team`, set with
+`project_team` on a new chat's first message or `PUT
+/projects/chats/{id}/team`) makes the chat's agent the lead of the project's
+agents (`cognitrix/projects/team.py`). Every turn it is told who its team is
+and how to run a feature: look at the code, plan with Spawn Workers and
+`plan=true`, one part per team agent, `may_edit`, `depends_on` and review.
+In a team chat a worker's role must be a project agent (or "self").
+
+A planned swarm (`SwarmRun.status = 'planned'`, `project_id` set) only writes
+its workers down. The Swarm card shows the plan: the person can give a part to
+another project agent, change its job or leave it out, then **Start**
+(`POST /swarms/{id}/start` with the changes, `service.begin_plan`) or **Drop
+plan** (stop). Nothing runs before Start; the report comes to the lead as for
+any swarm, and the lead merges and checks the work.
+
+Worker chats of a lead chat in a project join the project (`project_id`, and
+the lead's paired PC as `computer`), so they get its instructions, knowledge,
+board channel and shared sandbox. Editors in the shared sandbox or on a PC
+take turns; separate branches (worktrees) are made only on this server.

@@ -33,13 +33,25 @@ export interface Swarm {
   agent_name: string;
   title: string;
   mode: 'fanout' | 'best_of';
-  status: 'running' | 'done' | 'stopped';
+  /** planned: written down by a Project team lead, waiting for the person's Start. */
+  status: 'planned' | 'running' | 'done' | 'stopped';
   stop_reason: string;
+  /** Who a planned part can be given to (the project's agents; the lead first). */
+  team?: { id: string; name: string; lead: boolean }[];
+  project_id?: string;
   judge: { winner?: string; verdict?: string };
   ledger: { total: number; done: number; failed: number; stopped: number; running: number; queued: number; tokens: number; token_budget: number };
   started_at: string;
   finished_at: string;
   workers: SwarmWorker[];
+}
+
+/** A change to a planned part, sent with Start. role '' gives it to the lead. */
+export interface PlanChange {
+  name: string;
+  role?: string;
+  brief?: string;
+  remove?: boolean;
 }
 
 export interface SwarmLimits {
@@ -119,5 +131,10 @@ export function useChatSwarms(sessionId: string | null, busy: boolean) {
     return data.message;
   }, [load]);
 
-  return { swarms, reload: load, stop, stopWorker, merge };
+  const startPlan = useCallback(async (swarmId: string, changes: PlanChange[]) => {
+    await api.post(`/swarms/${swarmId}/start`, { changes });
+    await load();
+  }, [load]);
+
+  return { swarms, reload: load, stop, stopWorker, merge, startPlan };
 }

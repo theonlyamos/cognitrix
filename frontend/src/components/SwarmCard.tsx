@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { cn } from '@/lib/utils';
-import { ENDED, progressLabel, tokensLabel, type Swarm, type SwarmWorker } from '@/lib/swarms';
+import { ENDED, progressLabel, tokensLabel, type PlanChange, type Swarm, type SwarmWorker } from '@/lib/swarms';
 import { tr, trn } from '@/lib/i18n';
 
 interface Props {
@@ -13,6 +13,8 @@ interface Props {
   onOpenChat?: (chatId: string) => void;
   /** Opens the swarm's message board. */
   onOpenBoard?: (swarmId: string) => void;
+  /** Starts a planned swarm (Project team), with the person's changes. */
+  onStartPlan?: (swarmId: string, changes: PlanChange[]) => void | Promise<void>;
 }
 
 const MARK: Record<string, string> = { queued: '○', running: '✱', reviewing: '✱', done: '✓', failed: '×', stopped: '■' };
@@ -30,7 +32,14 @@ function detail(w: SwarmWorker): string {
 }
 
 /** A swarm as the person sees it: how far along it is, and one row per worker. */
-export function SwarmCard({ swarm, compact = false, onStop, onStopWorker, onMerge, onOpenChat, onOpenBoard }: Props) {
+export function SwarmCard({ swarm, compact = false, onStop, onStopWorker, onMerge, onOpenChat, onOpenBoard, onStartPlan }: Props) {
+  if (swarm.status === 'planned') {
+    return <PlanCard swarm={swarm} compact={compact} onDrop={onStop} onStart={onStartPlan} />;
+  }
+  return <RunCard swarm={swarm} compact={compact} onStop={onStop} onStopWorker={onStopWorker} onMerge={onMerge} onOpenChat={onOpenChat} onOpenBoard={onOpenBoard} />;
+}
+
+function RunCard({ swarm, compact = false, onStop, onStopWorker, onMerge, onOpenChat, onOpenBoard }: Omit<Props, 'onStartPlan'>) {
   const running = swarm.status === 'running';
   const [open, setOpen] = useState(running || compact);
   const [busy, setBusy] = useState('');
@@ -145,6 +154,128 @@ export function SwarmCard({ swarm, compact = false, onStop, onStopWorker, onMerg
       {open && swarm.judge?.verdict && <p className="mt-2 text-[12px] leading-snug text-fg-dim">{swarm.judge.verdict}</p>}
       {swarm.status === 'stopped' && swarm.stop_reason && <p className="mt-2 text-[12px] text-fg-dim">{swarm.stop_reason}</p>}
       {note && <p role="status" className="mt-2 text-[12px] text-fg-dim">{note}</p>}
+    </section>
+  );
+}
+
+type Edit = { role?: string; brief?: string; remove?: boolean };
+
+/** A Project team plan: who does each part. The person can give a part to
+ *  another project agent, change its job or leave it out, then Start. */
+function PlanCard({ swarm, compact, onDrop, onStart }: {
+  swarm: Swarm;
+  compact: boolean;
+  onDrop: (swarmId: string) => void | Promise<void>;
+  onStart?: (swarmId: string, changes: PlanChange[]) => void | Promise<void>;
+}) {
+  const [edits, setEdits] = useState<Record<string, Edit>>({});
+  const [editing, setEditing] = useState('');
+  const [busy, setBusy] = useState('');
+  const [note, setNote] = useState('');
+  const team = swarm.team ?? [];
+  const lead = team.find((c) => c.lead);
+  const kept = swarm.workers.filter((w) => !edits[w.name]?.remove);
+
+  const change = (name: string, edit: Edit) => setEdits((prev) => ({ ...prev, [name]: { ...prev[name], ...edit } }));
+  const changes = (): PlanChange[] => Object.entries(edits).map(([name, e]) => ({ name, ...e }));
+  const act = async (key: string, fn: () => void | Promise<unknown>) => {
+    setBusy(key);
+    setNote('');
+    try {
+      await fn();
+    } catch (e) {
+      const detail = (e as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+      setNote(typeof detail === 'string' ? detail : tr('ui.swarmCard.thatDidnTWorkTry'));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  return (
+    <section
+      aria-label={tr('ui.swarmCard.planTitle', { title: swarm.title })}
+      className={cn('rounded-xl border border-accent/50 bg-panel text-[13px]', compact ? 'px-2.5 py-2.5' : 'px-3.5 py-3')}
+    >
+      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+        <span className="min-w-0 flex-1 basis-[160px]">
+          <span className="block font-medium [overflow-wrap:anywhere]">{swarm.title}</span>
+          <span className="block font-mono text-[10.5px] text-fg-dim">
+            {trn(kept.length, 'ui.swarmCard.planParts_one', 'ui.swarmCard.planParts_other')}
+          </span>
+        </span>
+      </div>
+      <p className="mt-1.5 text-[12px] leading-snug text-fg-dim">{tr('ui.swarmCard.planHint')}</p>
+      <ul className="mt-2.5 flex flex-col divide-y divide-line rounded-lg border border-line">
+        {swarm.workers.map((w) => {
+          const e = edits[w.name] ?? {};
+          const removed = !!e.remove;
+          const role = e.role ?? w.role;
+          const brief = e.brief ?? w.brief;
+          const deps = w.depends_on.filter((d) => !edits[d]?.remove);
+          return (
+            <li key={w.id} className={cn('flex flex-col gap-1 px-2.5 py-2', removed && 'opacity-55')}>
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span className={cn('font-medium [overflow-wrap:anywhere]', removed && 'line-through')}>{w.name}</span>
+                {team.length > 1 && !removed ? (
+                  <select
+                    aria-label={tr('ui.swarmCard.whoDoesName', { name: w.name })}
+                    value={role === lead?.name ? '' : role}
+                    onChange={(ev) => change(w.name, { role: ev.target.value })}
+                    className="min-h-11 rounded-md border border-line bg-panel px-1.5 text-[12px] md:min-h-7"
+                  >
+                    {team.map((c) => (
+                      <option key={c.id} value={c.lead ? '' : c.name}>
+                        {c.lead ? tr('ui.swarmCard.nameLead', { name: c.name }) : c.name}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className="font-mono text-[10.5px] text-fg-dim">{role || w.agent_name}</span>
+                )}
+                {deps.length > 0 && <span className="font-mono text-[10.5px] text-fg-dim">{tr('ui.swarmCard.afterDeps', { deps: deps.join(', ') })}</span>}
+                {w.may_edit && <span className="font-mono text-[10.5px] text-fg-dim">{tr('ui.swarmCard.changesFiles')}</span>}
+                <span className="ml-auto flex gap-1.5">
+                  {!removed && (
+                    <button type="button" onClick={() => setEditing(editing === w.name ? '' : w.name)} className={button}>
+                      {editing === w.name ? tr('ui.swarmCard.done') : tr('ui.swarmCard.editJob')}
+                    </button>
+                  )}
+                  <button type="button" onClick={() => change(w.name, { remove: !removed })} className={button}>
+                    {removed ? tr('ui.swarmCard.keep') : tr('ui.swarmCard.leaveOut')}
+                  </button>
+                </span>
+              </div>
+              {editing === w.name && !removed ? (
+                <textarea
+                  aria-label={tr('ui.swarmCard.jobForName', { name: w.name })}
+                  value={brief}
+                  rows={4}
+                  onChange={(ev) => change(w.name, { brief: ev.target.value })}
+                  className="w-full rounded-md border border-line bg-panel px-2 py-1.5 text-[13px] leading-snug"
+                />
+              ) : (
+                <div className={cn('text-[12px] leading-snug text-fg-dim [overflow-wrap:anywhere]', compact ? 'line-clamp-2' : 'line-clamp-3')}>{brief}</div>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      <div className="mt-2.5 flex flex-wrap gap-2">
+        {onStart && (
+          <button
+            type="button"
+            disabled={!!busy || kept.length === 0}
+            onClick={() => void act('start', () => onStart(swarm.id, changes()))}
+            className="inline-flex min-h-11 items-center rounded-md bg-accent px-3 text-[12.5px] font-medium text-accent-foreground hover:opacity-90 disabled:opacity-50 md:min-h-8"
+          >
+            {trn(kept.length, 'ui.swarmCard.startParts_one', 'ui.swarmCard.startParts_other')}
+          </button>
+        )}
+        <button type="button" disabled={!!busy} onClick={() => void act('drop', () => onDrop(swarm.id))} className={button}>
+          {tr('ui.swarmCard.dropPlan')}
+        </button>
+      </div>
+      {note && <p role="status" className="mt-2 text-[12px] text-danger-ink">{note}</p>}
     </section>
   );
 }

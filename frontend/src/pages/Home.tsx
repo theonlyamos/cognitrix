@@ -63,7 +63,7 @@ import { tr, dateLocale } from '@/lib/i18n';
 import ComputerChip from '@/components/ComputerChip';
 import { PcScreenPanel } from '@/components/PcScreen';
 import { getChatComputer, listBrowsers, listDevices, setChatComputer, type PairedDevice } from '@/lib/devices';
-import { getProject, listProjects, projectSwatch, type Project } from '@/lib/projects';
+import { getChatTeam, getProject, listProjects, projectSwatch, setChatTeam, type Project } from '@/lib/projects';
 import { ChillScreen, ModeSwitch, type ChillRailItem } from '@/components/chill/ChillScreen';
 import { repliesOf, splitTurns, type ChillTurn } from '@/lib/chillTurns';
 import { FileCards } from '@/components/files/FileCards';
@@ -986,6 +986,33 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       ?? (adoptedProject?.sid === activeSessionId ? adoptedProject.pid : null))
     : draftProject;
   const chatProject = chatProjectId ? projectsList.find((p) => p.id === chatProjectId) ?? null : null;
+  // ── Project team ──
+  // The chat's agent leads the project's agents: it plans a feature, the
+  // person starts the plan from its card, and the parts run at the same time.
+  const teamAvailable = !!chatProject && (chatProject.agents?.length ?? 0) >= 2 && !incognito;
+  const [teamOn, setTeamOn] = useState(false);
+  const teamRef = useRef(teamOn);
+  teamRef.current = teamOn;
+  useEffect(() => {
+    if (!activeSessionId) { setTeamOn(false); return; }
+    // A new chat adopting its id keeps the switch it was sent with.
+    if (busyRef.current) return;
+    let cancelled = false;
+    setTeamOn(false);
+    getChatTeam(activeSessionId).then((v) => { if (!cancelled) setTeamOn(v.on); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [activeSessionId]);
+  const toggleTeam = useCallback(async () => {
+    const next = !teamRef.current;
+    const sid = activeRef.current;
+    setTeamOn(next);
+    if (!sid) return;
+    try {
+      setTeamOn((await setChatTeam(sid, next)).on);
+    } catch {
+      setTeamOn(!next);
+    }
+  }, []);
 
   const changeComputer = useCallback(async (id: string | null) => {
     const sid = activeRef.current;
@@ -1766,6 +1793,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           ...(!activeRef.current && draftSandboxRef.current !== null ? { run_in_sandbox: draftSandboxRef.current } : {}),
           ...(!activeRef.current && draftComputerRef.current ? { computer: draftComputerRef.current } : {}),
           ...(!activeRef.current && draftProjectRef.current ? { project_id: draftProjectRef.current } : {}),
+          ...(!activeRef.current && draftProjectRef.current && teamRef.current ? { project_team: true } : {}),
         };
         if (pending.length) {
           const form = new FormData();
@@ -2602,6 +2630,26 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                 )}
               </span>
             )}
+            {teamAvailable && (
+              <button
+                type="button"
+                aria-pressed={teamOn}
+                onClick={() => void toggleTeam()}
+                title={teamOn
+                  ? tr('ui.projects.teamOnHint', { count: chatProject?.agents?.length ?? 0 })
+                  : tr('ui.projects.teamOffHint')}
+                className={cn(
+                  'inline-flex h-9 flex-none items-center gap-1.5 rounded-lg border px-2 text-[12px] md:h-7',
+                  teamOn ? 'border-accent bg-accent/10 text-accent-ink' : 'border-line text-fg-dim hover:text-fg',
+                )}
+              >
+                <svg aria-hidden viewBox="0 0 16 16" className="h-3.5 w-3.5 flex-none" fill="none" stroke="currentColor" strokeWidth="1.5">
+                  <circle cx="5.5" cy="5.5" r="2.2" /><circle cx="11" cy="6.5" r="1.8" />
+                  <path d="M1.8 13c.4-2.2 1.9-3.6 3.7-3.6s3.3 1.4 3.7 3.6M9.2 10.1c.5-.4 1.1-.6 1.8-.6 1.5 0 2.7 1.1 3 3" />
+                </svg>
+                {tr('ui.projects.team')}
+              </button>
+            )}
           </ComposerMenu>
           </div>
           <span className="flex-1" />
@@ -3229,7 +3277,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                 </div>
               )}
 
-              {chatSwarms.swarms.filter((s, i) => s.status === 'running' || i === 0).reverse().map((swarm) => (
+              {chatSwarms.swarms.filter((s, i) => s.status === 'running' || s.status === 'planned' || i === 0).reverse().map((swarm) => (
                 <div key={swarm.id} className="mx-auto w-full max-w-3xl px-4 py-2 sm:px-6">
                   <SwarmCard
                     swarm={swarm}
@@ -3238,6 +3286,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                     onMerge={chatSwarms.merge}
                     onOpenChat={openWorkerChat}
                     onOpenBoard={(id) => navigate(`/board?board=swarm:${encodeURIComponent(id)}`)}
+                    onStartPlan={chatSwarms.startPlan}
                   />
                 </div>
               ))}
@@ -3366,6 +3415,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             onStopSwarm={chatSwarms.stop}
             onStopWorker={chatSwarms.stopWorker}
             onMergeWorker={chatSwarms.merge}
+            onStartPlan={chatSwarms.startPlan}
             onOpenChat={openWorkerChat}
             busy={busy}
             folders={shownFolders}
