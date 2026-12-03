@@ -183,6 +183,13 @@ class Voice:
         return bool(self.provider and self.api_key)
 
 
+def live_model_fits(provider: str, model: str) -> bool:
+    """Whether a live model id belongs to this service: Gemini ids (or
+    ``models/...`` resource names) to Google, everything else to OpenAI."""
+    google = model.strip().lower().startswith(('gemini', 'models/'))
+    return google if provider == 'google' else provider == 'openai' and not google
+
+
 async def voices_for(user_id: str, settings: Any) -> tuple[Voice, Voice]:
     """(the read-aloud voice, the live voice model) this person can use: the
     service picked in the settings if it has a key, else the first that does."""
@@ -211,8 +218,11 @@ async def voices_for(user_id: str, settings: Any) -> tuple[Voice, Voice]:
         default = app_setting(GEMINI_LIVE_MODEL_ENV, '').strip() or GEMINI_LIVE_DEFAULT
     else:
         default = ''
+    wanted_model = str(getattr(settings, 'realtime_model', '') or '').strip()
+    if wanted_model and not live_model_fits(live, wanted_model):
+        wanted_model = ''  # picked for the other service, which has no key now: use this one's default
     talker = Voice(live, keys.get(live, ''), str(getattr(settings, 'realtime_voice', '') or ''),
-                   str(getattr(settings, 'realtime_model', '') or '').strip() or default)
+                   wanted_model or default)
     if talker.provider == 'google':
         from cognitrix.providers import google_models
         talker.model = google_models.current(talker.model)  # a retired Live model saved earlier

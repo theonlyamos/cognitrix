@@ -15,10 +15,10 @@ from ...api.routes.auth import auth_api
 from ...api.routes.automations import automations_api, hooks_api
 from ...api.routes.base import api_router
 from ...api.routes.board import board_api
+from ...api.routes.browser import browser_api
 from ...api.routes.channels import channel_hooks_api, channels_api
 from ...api.routes.chat_sharing import chat_sharing_api
 from ...api.routes.computer import computer_api
-from ...api.routes.browser import browser_api
 from ...api.routes.computer_devices import devices_api, link_api
 from ...api.routes.computer_overlay import overlay_api
 from ...api.routes.computer_sandbox import sandbox_api
@@ -28,6 +28,7 @@ from ...api.routes.folders import folders_api
 from ...api.routes.github_watches import github_hooks_api, github_watches_api
 from ...api.routes.hosted_apps import app_access_api, hosted_apps_api
 from ...api.routes.knowledge import knowledge_api
+from ...api.routes.live_voice import live_voice_api
 from ...api.routes.mcp import mcp_api
 from ...api.routes.meetings import meetings_api
 from ...api.routes.memories import memories_api
@@ -100,6 +101,7 @@ api_router.include_router(oauth_api)
 api_router.include_router(onboarding_api)
 api_router.include_router(whats_new_api)
 api_router.include_router(folders_api)
+api_router.include_router(live_voice_api)
 api_router.include_router(audio_api)
 api_router.include_router(api_keys_api)
 api_router.include_router(mcp_api)

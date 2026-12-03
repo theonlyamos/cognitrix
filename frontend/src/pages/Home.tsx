@@ -34,7 +34,9 @@ import { ChatSidebar, loadSidebarOpen, saveSidebarOpen, type SidebarActivity, ty
 import { QuestionCard, type QuestionAnswer, type QuestionRequest } from '@/components/QuestionCard';
 import { MicButton, VoiceBar, VoiceNotice, useVoiceInput } from '@/components/VoiceInput';
 import { LiveVoiceButton, LiveVoicePanel } from '@/components/LiveVoice';
-import { useLiveVoice } from '@/hooks/useLiveVoice';
+import { useLiveVoice, type LiveVoiceOptions } from '@/hooks/useLiveVoice';
+import { useRealtimeVoice } from '@/hooks/useRealtimeVoice';
+import { getLiveVoicePrefs } from '@/lib/liveVoice';
 import { SideQuestionButton, SideQuestionsPanel } from '@/components/SideQuestions';
 import { insertTranscript } from '@/lib/voice';
 import FolderChips from '@/components/FolderChips';
@@ -820,6 +822,14 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // answer. Sending a new message stops whatever was being read.
   // Live voice mode reads replies itself and keeps speaking across turns.
   const [liveVoice, setLiveVoice] = useState(false);
+  /** Why the live model couldn't be used this time (voice mode then
+   *  transcribes and reads aloud instead). Cleared when voice mode ends. */
+  const [liveFallback, setLiveFallback] = useState<string | null>(null);
+  const [liveEngine, setLiveEngine] = useState(() => getLiveVoicePrefs().engine);
+  useEffect(() => {
+    if (liveVoice) setLiveEngine(getLiveVoicePrefs().engine);
+    else setLiveFallback(null);
+  }, [liveVoice]);
   const liveVoiceRef = useRef(liveVoice);
   liveVoiceRef.current = liveVoice;
   const wasBusyRef = useRef(false);
@@ -2298,7 +2308,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     return () => window.removeEventListener('keydown', onKey);
   }, [activeSessionId]);
 
-  const live = useLiveVoice({
+  const liveOptions: LiveVoiceOptions = {
     enabled: liveVoice,
     busy,
     approvals,
@@ -2313,7 +2323,16 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       if (current && current.request_id === q.request_id) void postQuestionAction(current, 'answer', answer).catch(() => undefined);
     },
     onExit: () => setLiveVoice(false),
+  };
+  const realtimeOn = liveVoice && liveEngine === 'realtime' && liveFallback === null;
+  const realtimeLive = useRealtimeVoice({
+    ...liveOptions, enabled: realtimeOn, sessionId: activeSessionId, agentId: currentAgent?.id ?? null,
+    onFallback: (reason) => setLiveFallback(reason),
   });
+  const classicLive = useLiveVoice({ ...liveOptions, enabled: liveVoice && !realtimeOn });
+  const live = realtimeOn
+    ? realtimeLive
+    : { ...classicLive, engine: null, fallback: liveVoice && liveEngine === 'realtime' ? liveFallback : null };
 
   const composer = (
     <div className="relative mx-auto max-w-3xl">
