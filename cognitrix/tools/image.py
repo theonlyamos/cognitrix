@@ -9,10 +9,10 @@ from cognitrix.media.context import current_media_turn_context
 from cognitrix.media.service import media_assets
 from cognitrix.media.types import MediaError, MediaOwnership
 from cognitrix.providers.gemini_image import (
-    MODEL,
     GeminiImageError,
     GeminiImageProvider,
 )
+from cognitrix.providers.gemini_image import model_name as gemini_model_name
 from cognitrix.tools.tool import tool
 from cognitrix.tools.utils import ToolOutcome, current_execution_context
 
@@ -173,7 +173,7 @@ async def generate_image(prompt: str, source_artifact_id: str | None = None,
             {
                 'prompt': prompt_text,
                 'source_artifact_id': parent_artifact_id,
-                'model': getattr(provider_image, 'model', None) or MODEL,
+                'model': getattr(provider_image, 'model', None) or gemini_model_name(),
             },
             ownership,
         )

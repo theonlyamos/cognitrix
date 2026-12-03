@@ -126,3 +126,24 @@ def test_changing_fly_settings_drops_the_cached_fly_manager(monkeypatch):
     monkeypatch.setattr(client, '_manager', docker)
     client.forget_fly_manager()
     assert client._manager is docker
+
+
+def test_reading_a_saved_setting_in_a_fresh_process_does_not_deadlock(tmp_path):
+    """Building the registry under the settings lock must not import modules
+    that read a setting while they load (e.g. the image providers)."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    folder = tmp_path / '.cognitrix'
+    folder.mkdir()
+    (folder / 'app_settings.json').write_text(
+        json.dumps({'values': {'COGNITRIX_GEMINI_IMAGE_MODEL': 'gemini-3-pro-image'}}), encoding='utf-8')
+    env = {**os.environ, 'HOME': str(tmp_path), 'USERPROFILE': str(tmp_path)}
+    code = ('from cognitrix.app_settings import get; '
+            "print(get('COGNITRIX_GEMINI_IMAGE_MODEL'))")
+    result = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True,
+                            text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().endswith('gemini-3-pro-image')

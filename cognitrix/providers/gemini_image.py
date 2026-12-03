@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import base64
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import date
 from typing import Any
 
 import httpx
 
 from cognitrix.media.processing import run_media_cpu
 from cognitrix.media.types import ResolvedImage
+from cognitrix.providers.image_models import GEMINI_IMAGE_MODEL, GEMINI_IMAGE_MODELS
 
-MODEL = 'gemini-nano-banana-2.1'
+MODEL = GEMINI_IMAGE_MODEL
+MODELS = GEMINI_IMAGE_MODELS
 URL = 'https://generativelanguage.googleapis.com/v1beta/interactions'
 MAX_PROVIDER_RESPONSE_BYTES = 15 * 1024 * 1024
 PROVIDER_STREAM_CHUNK_BYTES = 64 * 1024
@@ -23,7 +26,34 @@ class ProviderImage:
     data: bytes
     reported_mime_type: str | None = None
     model: str | None = None
-    """Set when it is not the Gemini model."""
+    """The model that made the image."""
+
+
+def model_name(today: date | None = None) -> str:
+    """The Gemini image model chosen in Settings, or the default. A model
+    Google no longer serves is swapped for its named replacement; one it
+    still serves is used as chosen until its shutdown day."""
+    from cognitrix.app_settings import get as app_setting
+    from cognitrix.providers.google_models import chosen
+
+    name = app_setting('COGNITRIX_GEMINI_IMAGE_MODEL', '').strip()
+    if name.startswith('models/'):
+        name = name[len('models/'):]
+    return chosen(name, today) if name else MODEL
+
+
+def check_aspect_ratio(model: str, aspect_ratio: str) -> None:
+    """Refuse a ratio the model doesn't take, before calling Google."""
+    from cognitrix.providers.google_models import IMAGE_ASPECT_RATIOS
+
+    allowed = IMAGE_ASPECT_RATIOS.get(model)
+    if allowed is not None and aspect_ratio not in allowed:
+        ratios = ', '.join(sorted(allowed, key=lambda r: [int(x) for x in r.split(':')]))
+        raise GeminiImageError(
+            'invalid_aspect_ratio',
+            f'{model} does not make {aspect_ratio} images. Use one of: {ratios}, '
+            'or pick another Gemini image model in Settings.',
+        )
 
 
 class GeminiImageError(ValueError):
@@ -139,6 +169,9 @@ class GeminiImageProvider:
                 'GOOGLE_API_KEY is required for image generation',
             )
 
+        model = model_name()
+        check_aspect_ratio(model, aspect_ratio)
+
         input_content: list[dict[str, Any]] = [
             {'type': 'text', 'text': prompt},
         ]
@@ -150,7 +183,7 @@ class GeminiImageProvider:
             })
 
         payload: dict[str, Any] = {
-            'model': MODEL,
+            'model': model,
             'store': False,
             'input': input_content,
             'response_format': {
@@ -204,4 +237,4 @@ class GeminiImageProvider:
                 'invalid_provider_output',
                 'Image provider returned no image',
             )
-        return selected
+        return replace(selected, model=model)

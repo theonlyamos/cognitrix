@@ -78,12 +78,23 @@ function Control({ s, draft, setDraft, disabled }: {
           placeholder={s.is_set ? '' : tr('ui.settings.appSettings.notSet')}
           onChange={(e) => setDraft(e.target.value)} className={fieldClass} />
       );
-    default:
+    default: {
+      // A text setting with options offers them as suggestions; any other value can still be typed.
+      const listId = s.kind === 'text' && s.options.length ? `${s.name}-suggestions` : undefined;
       return (
-        <input type={s.kind === 'number' ? 'number' : 'text'} inputMode={s.kind === 'number' ? 'decimal' : undefined} min={s.kind === 'number' ? 0 : undefined}
-          aria-label={s.label} value={value} disabled={disabled} placeholder={hint}
-          onChange={(e) => setDraft(e.target.value)} className={fieldClass} />
+        <>
+          <input type={s.kind === 'number' ? 'number' : 'text'} inputMode={s.kind === 'number' ? 'decimal' : undefined} min={s.kind === 'number' ? 0 : undefined}
+            aria-label={s.label} value={value} disabled={disabled} placeholder={hint} list={listId}
+            autoComplete={listId ? 'off' : undefined} spellCheck={listId ? false : undefined}
+            onChange={(e) => setDraft(e.target.value)} className={fieldClass} />
+          {listId && (
+            <datalist id={listId}>
+              {s.options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+            </datalist>
+          )}
+        </>
       );
+    }
   }
 }
 
