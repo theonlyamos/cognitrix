@@ -83,11 +83,10 @@ async def test_only_project_agents_can_be_workers(db, team):  # noqa: F811
 
 
 async def test_start_with_changes_runs_the_workers_in_the_project(db, team, monkeypatch):  # noqa: F811
+    from cognitrix.sessions import agent_chats
     from cognitrix.sessions.base import Session
     from cognitrix.swarms import service
     from cognitrix.tools.swarm import spawn_workers
-
-    from cognitrix.sessions import agent_chats
 
     contexts = {}
     original_run = agent_chats.run_in_background
