@@ -10,6 +10,7 @@ import tarfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlparse
 
 import pytest
 from fastapi import FastAPI
@@ -127,11 +128,12 @@ def test_latest_version_sources_and_cache(monkeypatch):
 
     def fetch(url):
         calls.append(url)
-        if 'registry.npmjs.org' in url:
+        host = urlparse(url).hostname
+        if host == 'registry.npmjs.org':
             return json.dumps({'version': '0.173.0'}).encode()
-        if 'claude-code-releases' in url:
+        if host == 'downloads.claude.ai':
             return b'2.1.335\n'
-        if 'releases.openai.com' in url:
+        if host == 'releases.openai.com':
             return json.dumps({'tag_name': 'rust-v0.172.0'}).encode()
         return json.dumps({'version': '1.5.23'}).encode()
 
