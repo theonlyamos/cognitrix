@@ -96,8 +96,22 @@ describe('out-of-usage card', () => {
     fireEvent.click(screen.getByRole('button', { name: /with your Anthropic key/ }));
     expect(onUse).toHaveBeenLastCalledWith({ provider: 'anthropic', model: 'claude-fable-5-2' });
     fireEvent.click(screen.getByRole('button', { name: /^Send at / }));
-    await waitFor(() => expect(post).toHaveBeenCalledWith('/usage/harness-limits/waiting', { session_id: 's1', text: 'Run the migration' }));
+    await waitFor(() => expect(post).toHaveBeenCalledWith('/usage/harness-limits/waiting', {
+      session_id: 's1', text: 'Run the migration', provider: 'claude-code', model: 'claude-fable-5-2',
+    }));
     expect(await screen.findByRole('button', { name: "Don't send it" })).toBeTruthy();
+  });
+
+  it('keeps a held message cancellable after the limit clears', async () => {
+    answer([claude()], { '/usage/harness-limits/waiting': { waiting: [{ id: 'h1', at: inHours(1), session_id: 's1', text: 'hi' }] } });
+    del.mockResolvedValue({ data: { ok: true } });
+    render(
+      <MemoryRouter>
+        <OutOfUsageCard provider="anthropic" model="claude-fable-5-2" sessionId="s1" lastText="" busy={false} onUse={() => {}} />
+      </MemoryRouter>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: "Don't send it" }));
+    await waitFor(() => expect(del).toHaveBeenCalledWith('/usage/harness-limits/waiting/h1'));
   });
 
   it('stays away when the CLI has room', async () => {

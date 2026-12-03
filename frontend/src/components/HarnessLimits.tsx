@@ -239,26 +239,26 @@ export function OutOfUsageCard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cli?.key, hit?.at, model]);
 
+  // A held message stays cancellable whatever this chat's CLI shows now: the
+  // hit may have cleared before it goes out, or the chat moved to another model.
   useEffect(() => {
-    if (!sessionId || !hit) { setHeld(null); return; }
+    if (!sessionId) { setHeld(null); return; }
     let alive = true;
     api.get<{ waiting: Held[] }>('/usage/harness-limits/waiting', { params: { session_id: sessionId } })
-      .then((r) => { if (alive) setHeld(r.data.waiting?.[0] ?? null); })
+      .then((r) => { if (alive) setHeld(r.data?.waiting?.[0] ?? null); })
       .catch(() => {});
     return () => { alive = false; };
-    // Once per chat and hit.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, hit?.at]);
-
-  if (!cli || !hit || busy || (dismissed && !held)) return null;
-  const clock = resetClock(hit.resets_at);
-  const windowLabel = cli.windows.find((w) => w.id === hit.window)?.label;
+    // Once per chat and hit, and when a turn ends (a held message may have gone out)
+  }, [sessionId, hit?.at, busy]);
 
   const hold = async () => {
     if (!sessionId || !lastText) return;
     setError('');
     try {
-      const r = await api.post<Held>('/usage/harness-limits/waiting', { session_id: sessionId, text: lastText });
+      // The chat's own model: its CLI's reset time, and what the message goes out on.
+      const r = await api.post<Held>('/usage/harness-limits/waiting', {
+        session_id: sessionId, text: lastText, provider: provider || '', model: model || '',
+      });
       setHeld(r.data);
     } catch (e) {
       setError(errorMessage(e));
@@ -273,11 +273,26 @@ export function OutOfUsageCard({
       setError(errorMessage(e));
     }
   };
+
+  if (busy) return null;
+  if (!cli || !hit) {
+    if (!held) return null;
+    return (
+      <div role="status" className="mx-auto mb-2 flex w-full max-w-[760px] flex-wrap items-center gap-2 rounded-[12px] border border-line bg-panel px-3.5 py-2 text-[12.5px] text-fg-dim">
+        <span className="min-w-0 flex-1">{tr('ui.harnessLimits.heldNote', { when: resetClock(held.at) })}</span>
+        <button type="button" onClick={() => void unhold()} className={cn(composerBtn, 'px-2.5')}>{tr('ui.harnessLimits.dontSend')}</button>
+        {error && <p role="alert" className="w-full text-[12px] text-danger-ink">{error}</p>}
+      </div>
+    );
+  }
+  if (dismissed && !held) return null;
+  const clock = resetClock(hit.resets_at);
+  const windowLabel = cli.windows.find((w) => w.id === hit.window)?.label;
   const dismiss = () => {
     try { localStorage.setItem(dismissKey(cli), '1'); } catch { /* this visit only */ }
     setDismissed(true);
   };
-  const btn = 'inline-flex min-h-11 items-center rounded-lg border border-line bg-panel-2 px-3 text-[12.5px] text-fg transition-colors hover:border-fg-dim md:min-h-8';
+  const btn ='inline-flex min-h-11 items-center rounded-lg border border-line bg-panel-2 px-3 text-[12.5px] text-fg transition-colors hover:border-fg-dim md:min-h-8';
 
   return (
     <div role="status" className="mx-auto mb-2 w-full max-w-[760px] rounded-[12px] border border-line border-l-[3px] border-l-warn-ink bg-panel px-3.5 py-3">

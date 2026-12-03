@@ -66,6 +66,9 @@ class HoldBody(BaseModel):
     text: str = Field(..., min_length=1, max_length=100_000)
     at: str | None = Field(None, max_length=60)
     """When to send (ISO). Empty: when the chat's CLI limit resets."""
+    provider: str = Field('', max_length=60)
+    """The model the chat runs on now (a model picked for the chat), if not the agent's own."""
+    model: str = Field('', max_length=200)
 
 
 @usage_api.post('/harness-limits/waiting')
@@ -77,17 +80,29 @@ async def hold_message(body: HoldBody, ctx: AuthContext = Depends(jwt_only)):
 
     from cognitrix.api.routes.sessions import _load_authorized_session
     from cognitrix.providers import harness
+    from cognitrix.providers.base import build_turn_llm
     from cognitrix.usage import harness_limits
 
     binding, session = await _load_authorized_session(body.session_id, ctx)
+    agent = await agent_access.find_visible_agent(agent_access.owner_key(ctx.user), agent_id=binding.agent_id)
+    agent_llm = getattr(agent, 'llm', None)
+    # The chat's own model when one was picked for it: its CLI's limit, and it's
+    # what the message goes out on.
+    picked = (body.provider.strip().lower(), body.model.strip())
+    own = (str(getattr(agent_llm, 'provider', '') or '').lower(), str(getattr(agent_llm, 'model', '') or ''))
+    if not all(picked) or picked == own:
+        picked = ('', '')
+    if picked[0]:
+        try:
+            build_turn_llm(agent_llm, *picked)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    key = picked[0] or own[0]
     when = harness_limits.parse_time(body.at) if body.at else None
     if when is None:
-        agent = await agent_access.find_visible_agent(agent_access.owner_key(ctx.user), agent_id=binding.agent_id)
-        key = str(getattr(getattr(agent, 'llm', None), 'provider', '') or '').lower()
         if not harness.is_harness(key):
-            raise HTTPException(status_code=400, detail="This chat's agent isn't on a coding agent CLI.")
-        row = next((c for c in harness_limits.snapshot()['clis'] if c['key'] == key), None)
-        when = harness_limits.parse_time(((row or {}).get('hit') or {}).get('resets_at'))
+            raise HTTPException(status_code=400, detail="This chat isn't on a coding agent CLI.")
+        when = harness_limits.back_at(key)
         if when is None:
             raise HTTPException(status_code=400, detail='No reset time is known yet. Pick a time.')
     now = datetime.now(UTC)
@@ -97,7 +112,8 @@ async def hold_message(body: HoldBody, ctx: AuthContext = Depends(jwt_only)):
         raise HTTPException(status_code=400, detail='Pick a time within a month.')
     # A minute's grace: the plan's clock and this computer's can differ a little.
     item = harness_limits.add_waiting(user_key=agent_access.owner_key(ctx.user), session_id=str(session.id),
-                                      agent_id=binding.agent_id, text=body.text, at=when + timedelta(minutes=1))
+                                      agent_id=binding.agent_id, text=body.text, at=when + timedelta(minutes=1),
+                                      provider=picked[0], model=picked[1])
     return {k: v for k, v in item.items() if k != 'user_key'}
 
 

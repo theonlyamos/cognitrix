@@ -273,3 +273,44 @@ async def test_a_held_message_goes_out_as_a_chat_turn(db, monkeypatch):
     sent.clear()
     await hl._send({'user_key': 'someone-else', 'session_id': str(session.id), 'agent_id': str(agent.id), 'text': 'x'})
     assert sent == []
+
+
+def test_a_hit_waits_for_every_full_window():
+    soon = datetime.now(UTC) + timedelta(hours=1)
+    later = datetime.now(UTC) + timedelta(hours=20)
+    hl.note('claude-code', [hl.window('five_hour', '5-hour session', 100, soon, 300),
+                            hl.window('seven_day', 'Weekly', 100, later, 10080)])
+    hit = hl.note_hit('claude-code')
+    assert hl.parse_time(hit['resets_at']) == later.replace(microsecond=later.microsecond)
+    # A hit on the session window alone still waits for the full weekly one.
+    hl.note_hit('claude-code', window_id='five_hour')
+    assert hl.back_at('claude-code') == hl.parse_time(hl.iso(later))
+
+
+async def test_a_held_message_keeps_the_chats_picked_model(db, monkeypatch):
+    from cognitrix.api.routes import usage as routes
+    from cognitrix.providers import base
+    from cognitrix.sessions import agent_chats
+
+    ctx, agent, session = await _owner_and_chat()
+    reset = datetime.now(UTC) + timedelta(hours=3)
+    hl.note('codex', [hl.window('primary', '5-hour session', 100, reset, 300)])
+    hl.note_hit('codex', window_id='primary')
+    # The chat moved to Codex; Claude Code has no hit, so its reset can't be used.
+    item = await routes.hold_message(routes.HoldBody(session_id=str(session.id), text='go on',
+                                                     provider='codex', model='gpt-6.2-sol'), ctx)
+    assert hl.parse_time(item['at']) == hl.parse_time(hl.iso(reset + timedelta(minutes=1)))
+    stored = hl._load()['waiting'][-1]
+    assert (stored['provider'], stored['model']) == ('codex', 'gpt-6.2-sol')
+
+    seen = []
+
+    def fake_run(user, a, s, text, setup=None, **kw):
+        setup()
+        override = base.turn_llm_override.get()
+        seen.append((override[0] == a.llm.id, override[1].provider, override[1].model))
+        base.turn_llm_override.set(None)
+
+    monkeypatch.setattr(agent_chats, 'run_in_background', fake_run)
+    await hl._send(stored)
+    assert seen == [(True, 'codex', 'gpt-6.2-sol')]

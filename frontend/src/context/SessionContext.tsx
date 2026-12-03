@@ -44,6 +44,8 @@ export interface ChatMessage {
   speaker?: string;
   /** Sent while the agent was working, and read between its steps. */
   steered?: boolean;
+  /** An error shown in place of the turn's reply (the turn didn't finish). */
+  failed?: boolean;
   /** The turn's final reply: the files the turn made (shelf and picked results). */
   filesMade?: ProducedFileRef[];
 }

@@ -1429,7 +1429,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           break;
         case 'error':
           takeUnsent(event);
-          if (event.content) addMessage('assistant', tr('ui.home.errorContent', { content: event.content }));
+          if (event.content) addMessage('assistant', tr('ui.home.errorContent', { content: event.content }), { failed: true });
           if (event.content?.includes('no longer exists') && agentId) {
             localStorage.removeItem(sessionKey(agentId));
             setActiveSessionId(null);
@@ -2397,7 +2397,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // The chat's coding agent CLI ran out of usage: send the unanswered
   // message on another model for now (the picked model stays for this chat).
   const turnProvider = chatModel?.provider || currentAgent?.llm?.provider || '';
-  const lastAsked = [...messages].reverse().find(isUserTurn)?.content || '';
+  // Only a message that got no answer is sent again: the limit may have run
+  // out in another chat while this one's last turn finished fine.
+  const lastShown = [...messages].reverse().find((m) => m.role !== 'tool' && !m.steered);
+  const unanswered = !!lastShown && (isUserTurn(lastShown) || (lastShown.role === 'assistant' && !!lastShown.failed));
+  const lastAsked = unanswered ? [...messages].reverse().find(isUserTurn)?.content || '' : '';
   const useInstead = (next: ChatModel) => {
     changeChatModel(next);
     chatModelRef.current = next;

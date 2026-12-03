@@ -177,11 +177,12 @@ def note_hit(key: str, *, resets_at: Any = None, window_id: str = '', message: s
         if not reset and known:
             reset = parse_time(known.get('resets_at'))
         if not reset:
-            # The tightest full window says when it comes back.
-            full = [w for w in (entry.get('windows') or {}).values() if float(w.get('used') or 0) >= 99]
-            soonest = min(full, key=lambda w: w.get('resets_at') or '9', default=None)
-            if soonest:
-                reset, wid = parse_time(soonest.get('resets_at')), wid or soonest['id']
+            # Every full window blocks until it resets: the last of them says when it's back.
+            full = [w for w in (entry.get('windows') or {}).values()
+                    if float(w.get('used') or 0) >= 99 and parse_time(w.get('resets_at'))]
+            latest = max(full, key=lambda w: parse_time(w.get('resets_at')), default=None)
+            if latest:
+                reset, wid = parse_time(latest.get('resets_at')), wid or latest['id']
         if wid and wid in (entry.get('windows') or {}):
             entry['windows'][wid]['used'] = 100.0
             if reset:
@@ -710,9 +711,26 @@ def fallbacks(key: str, model: str) -> dict[str, Any]:
 
 # --- send when it resets -------------------------------------------------------------
 
-def add_waiting(*, user_key: str, session_id: str, agent_id: str, text: str, at: datetime) -> dict[str, Any]:
+def back_at(key: str) -> datetime | None:
+    """When ``key`` can take a turn again: its hit's reset, or later if another
+    window that is still full resets after it."""
+    entry = _load().get(key)
+    if not isinstance(entry, dict) or not isinstance(entry.get('hit'), dict):
+        return None
+    now = _now()
+    times = [parse_time(entry['hit'].get('resets_at'))]
+    times += [parse_time(w.get('resets_at')) for w in (entry.get('windows') or {}).values()
+              if isinstance(w, dict) and float(w.get('used') or 0) >= 99]
+    times = [t for t in times if t and t > now]
+    return max(times, default=None)
+
+
+def add_waiting(*, user_key: str, session_id: str, agent_id: str, text: str, at: datetime,
+                provider: str = '', model: str = '') -> dict[str, Any]:
     item = {'id': uuid.uuid4().hex[:12], 'user_key': user_key, 'session_id': session_id, 'agent_id': agent_id,
             'text': text, 'at': iso(at), 'made': iso(_now())}
+    if provider and model:
+        item.update(provider=provider, model=model)  # the model picked for the chat
     with _lock:
         data = _load()
         rows = [w for w in data.get('waiting') or [] if isinstance(w, dict)
@@ -766,9 +784,20 @@ async def _send(item: dict[str, Any]) -> None:
     if agent_chats.is_running(user_key, sid):
         # Busy right now: try again in a minute.
         add_waiting(user_key=user_key, session_id=sid, agent_id=str(agent.id), text=str(item.get('text') or ''),
-                    at=_now() + timedelta(minutes=1))
+                    at=_now() + timedelta(minutes=1), provider=str(item.get('provider') or ''),
+                    model=str(item.get('model') or ''))
         return
-    agent_chats.run_in_background(user_key, agent, session, str(item.get('text') or ''))
+    provider, model = str(item.get('provider') or ''), str(item.get('model') or '')
+    setup = None
+    if provider and model and getattr(agent, 'llm', None) is not None:
+        from cognitrix.providers.base import build_turn_llm, turn_llm_override
+
+        picked = build_turn_llm(agent.llm, provider, model)
+
+        def setup() -> None:
+            # The model the chat was on when the message was held, not the agent's own.
+            turn_llm_override.set((agent.llm.id, picked))
+    agent_chats.run_in_background(user_key, agent, session, str(item.get('text') or ''), setup=setup)
     try:
         from cognitrix.tasks.automation import create_notification
 
