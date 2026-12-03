@@ -4705,6 +4705,8 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.settings.usage.bottomOut": "{bottom} en sortie",
   "ui.settings.usage.byAgent": "PAR AGENT",
   "ui.settings.usage.byModel": "PAR MODÈLE",
+  "ui.settings.usage.unknownModel": "Modèle inconnu",
+  "ui.settings.usage.cliDefaultModel": "{cli} (son modèle par défaut)",
   "ui.settings.usage.cache": "Cache",
   "ui.settings.usage.cacheReads": "Lectures du cache",
   "ui.settings.usage.cache_upper": "CACHE",

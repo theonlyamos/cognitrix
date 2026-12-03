@@ -4,6 +4,7 @@ import { Group, Segmented } from '@/components/settings/ui';
 import { CHATGPT_USAGE_URL } from '@/lib/chatgptPlan';
 import { tr, dateLocale } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
+import { isHarness, providerLabel } from '@/lib/providers';
 
 interface Totals {
   calls: number;
@@ -64,6 +65,13 @@ export const formatCost = (n: number) => {
   return `$${n.toFixed(2)}`;
 };
 
+/** A model's name on the page. A coding agent CLI left on its own default
+ *  model (before it said which it used) shows as that CLI's default. */
+const modelName = (m: { provider: string; model: string }) => {
+  const model = m.model && !['default', 'auto'].includes(m.model) ? m.model : '';
+  if (model) return model;
+  return isHarness(m.provider) ? tr('ui.settings.usage.cliDefaultModel', { cli: providerLabel(m.provider) }) : tr('ui.settings.usage.unknownModel');
+};
 const tokensOf = (t: { prompt_tokens: number; completion_tokens: number }) => t.prompt_tokens + t.completion_tokens;
 const apiCost = (t: { cost: number; api_cost?: number }) => t.api_cost ?? t.cost;
 const sum = (values: number[]) => values.reduce((a, b) => a + b, 0);
@@ -445,7 +453,7 @@ export function UsageSettings() {
       for (const k of rest.map(key)) colours.set(k, COLORS[MAX_SERIES - 1]);
       return { series, colours };
     };
-    const models = build(data.by_model, (m) => `${m.provider}/${m.model}`, (m) => m.model || 'Unknown model', (m) => m, (d) => d.models);
+    const models = build(data.by_model, (m) => `${m.provider}/${m.model}`, modelName, (m) => m, (d) => d.models);
     const agents = build(data.by_agent, (a) => a.agent_id, (a) => a.agent_name, (a) => a, (d) => d.agents);
     return { models: models.series, agents: agents.series, modelColours: models.colours, agentColours: agents.colours };
   }, [data, tokens]);
@@ -547,7 +555,7 @@ export function UsageSettings() {
                   <div className="mb-1 font-mono text-[10.5px] tracking-[0.12em] text-fg-dim">{tr('ui.settings.usage.byModel')}</div>
                   <ShareBars
                     metric={shown}
-                    rows={panelRows(data.by_model, names.modelColours, (m) => `${m.provider}/${m.model}`, (m) => m.model || 'Unknown model', (m) => m.provider)}
+                    rows={panelRows(data.by_model, names.modelColours, (m) => `${m.provider}/${m.model}`, modelName, (m) => providerLabel(m.provider))}
                   />
                 </section>
                 <section className="min-w-0 rounded-[12px] border border-line bg-panel p-3.5" aria-label={tr('ui.settings.usage.byAgent')}>
@@ -562,7 +570,7 @@ export function UsageSettings() {
                     {(() => {
                       if (!tokens) return (total.cache_saved ?? 0) > 0 ? <><br />{tr('ui.settings.usage.savedAboutAtApi', { amount: formatCost(total.cache_saved ?? 0) })}</> : null;
                       const best = [...data.by_model].filter((m) => m.prompt_tokens >= total.prompt_tokens * 0.02).sort((a, b) => b.cached_tokens / (b.prompt_tokens || 1) - a.cached_tokens / (a.prompt_tokens || 1))[0];
-                      return best && best.cached_tokens > 0 ? <><br />{tr('ui.settings.usage.bestCache', { model: best.model, round: percent(best.cached_tokens, best.prompt_tokens) })}</> : null;
+                      return best && best.cached_tokens > 0 ? <><br />{tr('ui.settings.usage.bestCache', { model: modelName(best), round: percent(best.cached_tokens, best.prompt_tokens) })}</> : null;
                     })()}
                   </p>
                 </section>

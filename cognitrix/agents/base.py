@@ -598,7 +598,7 @@ class AgentManager:
                 f'{label} wants to run this command with its own shell',
             )
             shown = {'command': command}
-        elif kind in ('edit', 'write', 'multiedit', 'notebookedit') and isinstance(target, str):
+        elif kind in ('edit', 'write', 'multiedit', 'notebookedit', 'delete') and isinstance(target, str):
             # Like folders.resolve_path: the path as written and the place it
             # really leads (through any links) must both be writable folders.
             inside, read_only = False, False
@@ -615,7 +615,11 @@ class AgentManager:
                 inside = False
             if inside:
                 return True, ''
-            where = 'in a read only folder' if read_only else 'outside the working folders'
+            if read_only:
+                # A read-only folder stays read only: refused, with no card to ask.
+                return False, ("That folder is read only in this chat, so it can't be changed. "
+                               "Don't try again another way; say so if the change is needed.")
+            where = 'outside the working folders'
             risk = RiskAssessment(RiskLevel.MEDIUM, ['file_write'], f'{label} wants to change a file {where}')
             shown = {'file_path': target}
         else:

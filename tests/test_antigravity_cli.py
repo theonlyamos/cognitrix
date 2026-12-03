@@ -108,7 +108,9 @@ def test_parse_stream_json():
                    'cache_read_tokens': 8113, 'total_tokens': 11072}),
         {'type': 'result', 'status': 'SUCCESS', 'response': 'old shape is ignored'},
     )
-    assert ev[0].activity == '› run_command: {"CommandLine": "ls"}\n'
+    assert ev[0].tool['name'] == 'Run command' and ev[0].tool['params'] == {'CommandLine': 'ls'}
+    assert ev[1].tool['status'] == 'done' and ev[1].tool['result'] == 'a.py'
+    ev = ev[1:]
     assert [e.text for e in ev[1:4]] == ['Fo', 'ur.\n', '\n\n']
     assert ev[4].session == 'c1'
     assert ev[4].usage == {'prompt_tokens': 10415, 'completion_tokens': 657, 'cached_tokens': 8113}
@@ -120,7 +122,8 @@ def test_parse_failures():
     failed_tool = _events(_ev('step_update', state='DONE', step_type='tool',
                               tool_info={'name': 'write_to_file', 'parameters': {'path': 'a.py'},
                                          'error': {'type': 'denied', 'message': 'needs approval'}}))
-    assert failed_tool[0].activity == '› write_to_file: a.py (failed: needs approval)\n'
+    assert failed_tool[0].tool['name'] == 'Write file'
+    assert failed_tool[1].tool['status'] == 'error' and failed_tool[1].tool['result'] == 'needs approval'
     err = _events(_ev('result', conversation_id='', status='ERROR', response='',
                       error='invalid model selection (--model "x" --effort ""): model x is not recognized'))
     assert err[-1].error.startswith('invalid model selection')
@@ -194,7 +197,7 @@ def test_turn_streams_then_resumes_the_conversation(workdir, fake_agy, tmp_path)
     folder = Folder(str(tmp_path), WRITE, 'work', True)
     first = [{'role': 'system', 'content': 'Be brief.'}, {'role': 'user', 'content': 'What is 2+2?'}]
     shown, last = asyncio.run(_run(_llm(), first, folder))
-    assert shown == '<think>› view_file: a.py\n\n</think>\nFour.\n'
+    assert shown == '<think>› Read file: a.py\n\n</think>\nFour.\n'
     assert last.llm_response == 'Four.'
     assert last.usage == {'prompt_tokens': 10, 'completion_tokens': 2, 'cached_tokens': 0}
 

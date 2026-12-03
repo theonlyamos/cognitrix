@@ -3,6 +3,7 @@ import { api } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { formatTokens } from '@/components/settings/Usage';
 import { tr, trn } from '@/lib/i18n';
+import { providerLabel } from '@/lib/providers';
 
 export interface ChatTokenTotals {
   calls: number;
@@ -163,7 +164,7 @@ export function ChatTokenStats({ usage }: { usage: ChatTokenUsage | null }) {
         <ul className="mt-1.5 flex flex-col gap-0.5 text-[11.5px] text-fg-dim">
           {usage.by_model.map((m) => (
             <li key={`${m.provider}|${m.model}`} className="flex gap-2">
-              <span className="min-w-0 flex-1 truncate" title={`${m.provider} · ${m.model}`}>{m.model || m.provider}</span>
+              <span className="min-w-0 flex-1 truncate" title={`${providerLabel(m.provider)} · ${m.model}`}>{m.model || providerLabel(m.provider)}</span>
               <span className="font-mono tabular-nums">{formatTokens(tokensOf(m))}</span>
               <span className="w-16 text-right font-mono tabular-nums">{cost(m)}</span>
             </li>

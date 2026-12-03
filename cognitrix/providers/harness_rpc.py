@@ -26,6 +26,8 @@ import threading
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from cognitrix.providers import harness_tools
+
 logger = logging.getLogger('cognitrix.log')
 
 Approver = Callable[[str, dict[str, Any]], Awaitable[tuple[bool, str]]]
@@ -293,6 +295,8 @@ class AcpTurn:
         self.replaying = False
         self.finished = False
         self.peer: Peer | None = None
+        self._calls: dict[str, dict[str, Any]] = {}  # tool call id -> what its updates said so far
+        self._lent: set[str] = set()
 
     # The CLI asks us things: permissions, and (unadvertised) file/terminal access.
     async def on_request(self, method: str, params: Any) -> Any:
@@ -319,15 +323,61 @@ class AcpTurn:
             self.emit([self.Event(text=text)])
         elif kind == 'agent_thought_chunk' and text:
             self.emit([self.Event(activity=text)])
-        elif kind == 'tool_call':
-            title = str(update.get('title') or update.get('name') or 'tool')
-            self.emit([self.Event(activity=f'› {_short(title)}\n')])
-        elif kind == 'tool_call_update' and update.get('status') == 'failed':
-            title = str(update.get('title') or 'a tool')
-            self.emit([self.Event(activity=f'› {_short(title)} (failed)\n')])
+        elif kind in ('tool_call', 'tool_call_update'):
+            card = self._card(update)
+            if card is not None:
+                self.emit([self.Event(tool=card)])
+        elif kind == 'usage_update' and isinstance(update.get('used'), int):
+            # How full the session's context is, and how big it is.
+            self.emit([self.Event(context=update['used'], window=int(update.get('size') or 0))])
+
+    def _card(self, update: dict[str, Any]) -> dict[str, Any] | None:
+        """A tool card update for an ACP tool call (harness_tools.call's shape).
+
+        Updates only carry what changed, so each call's title, kind, input and
+        output are gathered by its id: an in-progress update may bring the
+        input, and the output may come before the final status."""
+        cid = str(update.get('toolCallId') or '')
+        status = str(update.get('status') or '')
+        call = self._calls.setdefault(cid, {'kind': '', 'title': '', 'raw': {}, 'content': None, 'output': None,
+                                            'name': '', 'shown': False})
+        if update.get('kind'):
+            call['kind'] = str(update['kind'])
+        if update.get('title'):
+            call['title'] = str(update['title'])
+        if isinstance(update.get('rawInput'), dict):
+            call['raw'] = {**call['raw'], **update['rawInput']}
+        if update.get('content'):
+            call['content'] = update['content']
+        if update.get('rawOutput') not in (None, '', [], {}):
+            call['output'] = update['rawOutput']
+        kind, title, raw = call['kind'], call['title'], call['raw']
+        if update.get('sessionUpdate') == 'tool_call' or not call['name']:
+            name, _shown, own = acp_permission_call({'toolCall': {**update, 'title': title, 'kind': kind,
+                                                                   'rawInput': raw}}, self.lent)
+            call['name'] = name or title or kind or 'tool'
+            if own or harness_tools.is_lent(title.split(' ')[0] if title else '', '', self.lent):
+                self._lent.add(cid)
+        if cid in self._lent:
+            return None
+        params = {'title': title, **raw} if title else dict(raw)
+        # A known kind names the card; anything else goes by its title.
+        known = kind.lower() in harness_tools.KIND_LABELS
+        card = harness_tools.call(cid, '' if known else (title or call['name']), params, kind=kind)
+        card['raw_name'] = call['name']
+        if status in ('completed', 'failed'):
+            self._calls.pop(cid, None)
+            return {**card, 'status': 'error' if status == 'failed' else 'done',
+                    'result': harness_tools.result_text(call['content'] or call['output'])}
+        if call['shown'] and update.get('sessionUpdate') != 'tool_call' and not (
+                update.get('rawInput') or update.get('title')):
+            return None  # nothing new to show yet
+        call['shown'] = True
+        return card
 
     async def run(self, peer: Peer, *, cwd: str, extra_dirs: list[str], model: str, effort: str = '',
-                  resume: str | None, text: str, full_text: str, mcp_servers: list[dict[str, Any]]) -> None:
+                  resume: str | None, text: str, full_text: str, mcp_servers: list[dict[str, Any]],
+                  writable_roots: list[str] | None = None) -> None:
         """initialize, open or resume the session, send the message, wait for the turn's end."""
         self.peer = peer
         try:
@@ -439,6 +489,7 @@ class CodexTurn:
         self._done: asyncio.Future | None = None
         self._files: dict[str, list[str]] = {}  # file change item id -> paths
         self._usage: dict[str, int] = {}
+        self._open: dict[str, tuple[Any, Any, Any]] = {}  # item id -> (tool, input, server) still running
 
     async def on_request(self, method: str, params: Any) -> Any:
         params = params if isinstance(params, dict) else {}
@@ -483,26 +534,64 @@ class CodexTurn:
         if method in ('item/started', 'item/completed'):
             item = params.get('item') if isinstance(params.get('item'), dict) else {}
             kind = item.get('type')
+            done = method == 'item/completed'
+            iid = str(item.get('id') or '')
             if kind == 'fileChange':
                 paths = [str(c.get('path')) for c in item.get('changes') or [] if isinstance(c, dict) and c.get('path')]
-                self._files[str(item.get('id') or '')] = paths
-                if method == 'item/completed' and item.get('status') == 'completed':
-                    self.emit([self.Event(activity=f"› edited {', '.join(paths) or 'files'}\n")])
-            elif method == 'item/started' and kind == 'commandExecution':
-                self.emit([self.Event(activity=f"› {_short(_command_text(item.get('command')))}\n")])
-            elif method == 'item/completed' and kind == 'agentMessage' and item.get('text'):
+                self._files[iid] = paths
+                if done:
+                    failed = item.get('status') not in (None, 'completed')
+                    self.emit([self.Event(tool=harness_tools.call(
+                        iid, 'file_change', {'files': paths}, status='error' if failed else 'done',
+                        result='The change was not made.' if failed else '\n'.join(paths)))])
+            elif kind == 'commandExecution':
+                params = {'command': _command_text(item.get('command'))}
+                if not done:
+                    self._open[iid] = ('command_execution', params, '')
+                    self.emit([self.Event(tool=harness_tools.call(iid, 'command_execution', params))])
+                else:
+                    self._open.pop(iid, None)
+                    failed = item.get('status') not in (None, 'completed') or int(item.get('exitCode') or 0) != 0
+                    self.emit([self.Event(tool=harness_tools.call(
+                        iid, 'command_execution', params, status='error' if failed else 'done',
+                        result=item.get('aggregatedOutput')))])
+            elif done and kind == 'agentMessage' and item.get('text'):
                 self.emit([self.Event(text=str(item['text']).rstrip() + '\n\n')])
-            elif method == 'item/completed' and kind == 'reasoning':
+            elif done and kind == 'reasoning':
                 summary = item.get('summary')
                 text = '\n'.join(str(x) for x in summary) if isinstance(summary, list) else str(summary or '')
                 if text.strip():
                     self.emit([self.Event(activity=text.strip() + '\n')])
-            elif method == 'item/completed' and kind == 'mcpToolCall':
-                self.emit([self.Event(activity=f"› {item.get('server')}.{item.get('tool')}\n")])
-            elif method == 'item/completed' and kind == 'webSearch':
-                self.emit([self.Event(activity=f"› web search: {_short(item.get('query') or '')}\n")])
+            elif kind == 'mcpToolCall':
+                server, tool, args = item.get('server'), item.get('tool'), item.get('arguments')
+                if not done:
+                    self._open[iid] = (tool, args, server)
+                    self.emit([self.Event(tool=harness_tools.call(iid, tool, args, server=server))])
+                else:
+                    self._open.pop(iid, None)
+                    failed, result = harness_tools.mcp_result(item)
+                    self.emit([self.Event(tool=harness_tools.call(
+                        iid, tool, args, server=server, status='error' if failed else 'done', result=result))])
+            elif kind in ('collabAgentToolCall', 'collabToolCall'):
+                tool, args, failed, result = harness_tools.codex_collab(item)
+                if not done:
+                    self._open[iid] = (tool, args, '')
+                    self.emit([self.Event(tool=harness_tools.call(iid, tool, args))])
+                else:
+                    self._open.pop(iid, None)
+                    self.emit([self.Event(tool=harness_tools.call(
+                        iid, tool, args, status='error' if failed else 'done', result=result))])
+            elif kind == 'webSearch':
+                params = {'query': item.get('query') or ''}
+                self.emit([self.Event(tool=harness_tools.call(
+                    iid, 'web_search', params, status='done' if done else 'started'))])
         elif method == 'thread/tokenUsage/updated':
-            last = ((params.get('tokenUsage') or {}).get('last') or {}) if isinstance(params.get('tokenUsage'), dict) else {}
+            usage = params.get('tokenUsage') if isinstance(params.get('tokenUsage'), dict) else {}
+            last = usage.get('last') or {}
+            if last:
+                # The latest model call: how full the thread's context is.
+                self.emit([self.Event(context=int(last.get('inputTokens') or 0),
+                                      window=int(usage.get('modelContextWindow') or 0))])
             for ours, theirs in (('prompt_tokens', 'inputTokens'), ('completion_tokens', 'outputTokens'),
                                  ('cached_tokens', 'cachedInputTokens')):
                 self._usage[ours] = self._usage.get(ours, 0) + int(last.get(theirs) or 0)
@@ -512,6 +601,13 @@ class CodexTurn:
                 self.emit([self.Event(error=_short(err['message'], 400))])
         elif method == 'turn/completed':
             turn = params.get('turn') if isinstance(params.get('turn'), dict) else {}
+            if turn.get('status') != 'completed':
+                # Stopped or failed: calls still running didn't finish, so
+                # their cards say so instead of closing as done with the turn.
+                for iid, (tool, args, server) in list(self._open.items()):
+                    self.emit([self.Event(tool=harness_tools.call(
+                        iid, tool, args, server=server, status='error', result='Stopped before it finished.'))])
+                self._open.clear()
             if turn.get('status') == 'failed':
                 err = turn.get('error') if isinstance(turn.get('error'), dict) else {}
                 self.emit([self.Event(error=_short(err.get('message') or 'Codex failed', 400))])
@@ -519,14 +615,18 @@ class CodexTurn:
                 self._done.set_result(turn.get('status'))
 
     async def run(self, peer: Peer, *, cwd: str, extra_dirs: list[str], model: str, effort: str = '',
-                  resume: str | None, text: str, full_text: str, mcp_servers: list[dict[str, Any]]) -> None:
+                  resume: str | None, text: str, full_text: str, mcp_servers: list[dict[str, Any]],
+                  writable_roots: list[str] | None = None) -> None:
         self.peer = peer
+        # Where Codex may write without asking: not a folder with a read-only
+        # folder inside it (harness.writable_roots); none at all -> it asks for every change.
+        roots = [cwd, *extra_dirs] if writable_roots is None else list(writable_roots)
         self._done = asyncio.get_running_loop().create_future()
         try:
             await peer.request('initialize', {
                 'clientInfo': {'name': 'cognitrix', 'title': 'Cognitrix', 'version': '1'}}, timeout=120)
             peer.notify('initialized', {})
-            thread_opts = {'cwd': cwd, 'sandbox': 'workspace-write', **_CODEX_ASKING,
+            thread_opts = {'cwd': cwd, 'sandbox': 'workspace-write' if roots else 'read-only', **_CODEX_ASKING,
                            **({'model': model} if model else {})}
             if resume:
                 try:
@@ -545,8 +645,8 @@ class CodexTurn:
                 'threadId': self.thread_id,
                 'input': [{'type': 'text', 'text': text}],
                 **_CODEX_ASKING,
-                'sandboxPolicy': {'type': 'workspaceWrite', 'writableRoots': [cwd, *extra_dirs],
-                                  'networkAccess': False},
+                'sandboxPolicy': ({'type': 'workspaceWrite', 'writableRoots': roots, 'networkAccess': False}
+                                  if roots else {'type': 'readOnly'}),
                 **({'effort': effort} if effort in CODEX_EFFORTS else {}),
             }, timeout=120)
             self.turn_id = str(((started or {}).get('turn') or {}).get('id') or '')

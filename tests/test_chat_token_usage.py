@@ -137,3 +137,47 @@ async def test_usage_route_is_for_the_chats_owner_only(tmp_path, monkeypatch):
     with pytest.raises(HTTPException) as error:
         await routes.get_chat_usage(str(session.id), _ctx('user-2'))
     assert error.value.status_code == 404
+
+
+def test_a_coding_agent_cli_says_how_full_its_context_is():
+    """A CLI turn is many model calls: the meter shows its latest call, under
+    the model it really used, not the turn's total against the agent's alias."""
+    session = SimpleNamespace(token_usage=None, chat=[])
+    llm = _llm(provider='claude-code', model='sonnet', window=200_000)
+    _turn(session, llm, [('claude-code', 'claude-sonnet-5-5', {
+        'prompt_tokens': 900_000, 'completion_tokens': 3_000,
+        'context_tokens': 52_000, 'context_window': 1_000_000})])
+    assert session.token_usage['context'] == {
+        'tokens': 52_000, 'window': 1_000_000, 'provider': 'claude-code', 'model': 'claude-sonnet-5-5'}
+    # When the CLI can't tell (0), the meter keeps what it showed.
+    _turn(session, llm, [('claude-code', 'claude-sonnet-5-5', {
+        'prompt_tokens': 10, 'completion_tokens': 1, 'context_tokens': 0})])
+    assert session.token_usage['context']['tokens'] == 52_000
+    assert session.token_usage['models']['claude-code|claude-sonnet-5-5']['prompt_tokens'] == 900_010
+
+
+async def test_a_cli_context_it_cant_tell_shows_no_meter(monkeypatch):
+    """0 from the CLI is "not known": no estimate from the chat's history
+    (that counts the whole turn and can read as a full context)."""
+    async def prices():
+        return {}
+    monkeypatch.setattr(pricing, 'load', prices)
+    session = SimpleNamespace(token_usage=None, chat=[
+        {'type': 'turn_timing', 'prompt_tokens': 900_000, 'completion_tokens': 1_000}])
+    llm = _llm(provider='copilot-cli', model='auto', window=200_000)
+    _turn(session, llm, [('copilot-cli', 'gpt-6.2-sol', {'prompt_tokens': 900_000, 'completion_tokens': 1_000,
+                                                         'context_tokens': 0})])
+    assert session.token_usage['context']['unknown'] is True
+    assert (await chat_usage.report(session, llm))['context'] is None
+
+
+def test_a_helper_models_calls_leave_the_meter_alone():
+    session = SimpleNamespace(token_usage=None, chat=[])
+    llm = _llm(provider='claude-code', model='sonnet', window=200_000)
+    _turn(session, llm, [
+        ('claude-code', 'claude-sonnet-5-5', {'prompt_tokens': 50, 'completion_tokens': 5,
+                                              'context_tokens': 40_000, 'context_window': 1_000_000}),
+        ('claude-code', 'claude-haiku-5-5', {'prompt_tokens': 9, 'completion_tokens': 1, 'context_skip': True}),
+    ])
+    assert session.token_usage['context'] == {
+        'tokens': 40_000, 'window': 1_000_000, 'provider': 'claude-code', 'model': 'claude-sonnet-5-5'}
