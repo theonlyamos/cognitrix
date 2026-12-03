@@ -536,3 +536,100 @@ async def test_1m_claude_history_compacts_past_400k(monkeypatch):
         over.chat += [_user(f"q{i} " + "x" * 90_000), _assistant(f"a{i} " + "y" * 90_000)]
     await over._maybe_compact(agent)
     assert over.chat[0]["type"] == "summary"
+
+
+def _claude(model="claude-sonnet-5-5", **kw):
+    return LLM(provider="anthropic", base_url="https://api.anthropic.com/v1/", api_key="k", model=model, **kw)
+
+
+def test_compact_trigger_reserves_the_real_output_limit():
+    from cognitrix.sessions.base import COMPACT_THRESHOLD, _compact_trigger
+
+    # The saved default (8,192) is sent as 32k to Claude; the trigger reserves 32k too.
+    assert _compact_trigger(_claude(), COMPACT_THRESHOLD) == 400_000 - 34_000
+    # Both spellings of Sonnet 4.6 land on the same trigger.
+    assert _compact_trigger(_claude("claude-sonnet-4.6"), COMPACT_THRESHOLD) == \
+        _compact_trigger(_claude("claude-sonnet-4-6"), COMPACT_THRESHOLD) == 366_000
+
+
+def _big_chat(turns=10, chars=90_000):
+    chat = []
+    for i in range(turns):
+        chat += [_user(f"q{i} " + "x" * chars), _assistant(f"a{i} " + "y" * chars)]
+    return chat
+
+
+async def _fake_save(self):
+    return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved,picked,compacts", [
+    ("gemini", "claude", True),
+    ("claude", "gemini", False),
+])
+async def test_picked_chat_model_decides_compaction(monkeypatch, saved, picked, compacts):
+    from cognitrix.providers.base import turn_llm_override
+    from cognitrix.sessions.base import Session
+
+    _patch_llm(monkeypatch)
+    monkeypatch.setattr(Session, "save", _fake_save)
+    llms = {
+        "claude": _claude(),
+        "gemini": LLM(provider="google", base_url="http://x", api_key="k", model="gemini-4-neon"),
+    }
+    agent = Agent(name="A", llm=llms[saved], system_prompt="sys")
+    session = Session(agent_id="p")
+    session.chat = _big_chat()  # ~450k estimated tokens
+    token = turn_llm_override.set((agent.llm.id, llms[picked]))
+    try:
+        await session._maybe_compact(agent)
+    finally:
+        turn_llm_override.reset(token)
+    assert (session.chat[0].get("type") == "summary") is compacts
+
+
+@pytest.mark.asyncio
+async def test_folded_results_dont_count_toward_history_compaction(monkeypatch):
+    from cognitrix.sessions.base import Session
+
+    _patch_llm(monkeypatch)
+    monkeypatch.setattr(Session, "save", _fake_save)
+    agent = Agent(name="A", llm=_claude(), system_prompt="sys")
+    session = Session(agent_id="f")
+    for i in range(6):
+        session.chat += [_user(f"q{i}"), _assistant(f"a{i}")]
+    # One finished tool-heavy turn whose results were folded mid-turn:
+    # ~450k stored, a few hundred tokens live.
+    session.chat.append(_user("read everything"))
+    for i in range(30):
+        call, result = _tool_exchange(i, "z" * 60_000)
+        session.chat += [{**call, "folded": True}, {**result, "folded": True}]
+    session.chat += [{"role": "user", "type": "progress_summary", "content": "read 30 files"},
+                     _assistant("done")]
+    before = list(session.chat)
+    await session._maybe_compact(agent)
+    assert session.chat == before
+
+
+@pytest.mark.asyncio
+async def test_400k_turn_compaction_counts_the_whole_next_request(monkeypatch):
+    from cognitrix.sessions.base import Session
+
+    _patch_llm(monkeypatch)
+    agent = Agent(name="A", llm=_claude(), system_prompt="sys")
+    # ~250k of earlier dialogue plus a ~150k running turn: neither alone
+    # passes 366k, together they do.
+    session = Session(agent_id="w")
+    session.chat = _big_chat(turns=5, chars=100_000)
+    session.chat.append(_user("read all the files"))
+    for i in range(10):
+        session.chat += _tool_exchange(i, "r" * 60_000)
+    assert await session._maybe_compact_turn(agent) is True
+
+    # A Gemini chat of the same size still uses its own 60%-of-1M rule.
+    other = Session(agent_id="g")
+    other.chat = list(session.chat[: 10 + 1 + 20])
+    gemini = Agent(name="G", llm=LLM(provider="google", base_url="http://x", api_key="k", model="m"),
+                   system_prompt="sys")
+    assert await other._maybe_compact_turn(gemini) is False

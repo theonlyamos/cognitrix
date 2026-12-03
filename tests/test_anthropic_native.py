@@ -106,6 +106,10 @@ def test_1m_claude_models_compact_at_400k():
     # Other providers are unchanged, 1M Gemini included.
     gemini = LLM(provider='google', model='gemini-4-neon', api_key='k', base_url='http://x')
     assert gemini.get_compact_window() == 1_000_000
+    # Dotted spellings are the same models.
+    assert _llm('claude-sonnet-4.6').get_compact_window() == 400_000
+    assert _llm('claude-sonnet-4.6').get_context_window() == 1_000_000
+    assert _llm('claude-haiku-5.5').get_compact_window() == 400_000
 
 
 class _Events:

@@ -59,6 +59,12 @@ TURN_COMPACT_THRESHOLD = 0.6
 TURN_KEEP_ROUNDS = 4
 
 
+# In the 400k mode, a running turn is only folded when its older rounds hold
+# at least this share of the trigger, so a chat whose earlier turns already
+# fill most of the window doesn't summarize one tool round at a time.
+TURN_MIN_FOLD_SHARE = 0.05
+
+
 def _compact_trigger(llm: Any, fraction: float) -> float:
     """Estimated tokens past which history (or the running turn) is compacted.
 
@@ -66,15 +72,36 @@ def _compact_trigger(llm: Any, fraction: float) -> float:
     output reserve). When the model has a smaller compaction window than its
     context window (Anthropic's 1M models compact at 400k), the chat is
     compacted once it fills that window, less the same output reserve, so
-    it never waits for the larger fraction of 1M.
+    it never waits for the larger fraction of 1M. The reserve is the output
+    limit the request really asks for (output_token_limit), not the saved
+    default.
     """
-    reserve = llm.max_tokens + 2000
+    from cognitrix.providers.base import output_token_limit
+
+    reserve = output_token_limit(llm) + 2000
     budget = max(2000, llm.get_context_window() - reserve)
     trigger = budget * fraction
-    compact_window = llm.get_compact_window()
-    if compact_window < llm.get_context_window():
-        trigger = min(trigger, max(2000, compact_window - reserve))
+    if _has_compact_window(llm):
+        trigger = min(trigger, max(2000, llm.get_compact_window() - reserve))
     return trigger
+
+
+def _has_compact_window(llm: Any) -> bool:
+    """True when the model compacts before its context window fills (400k mode)."""
+    return llm.get_compact_window() < llm.get_context_window()
+
+
+def _prompt_history_tokens(chat: list[dict[str, Any]]) -> int:
+    """Estimated size of the history the next request carries.
+
+    Folded messages are left out and past turns are slimmed the way the
+    prompt builder sends them (shape_history), so tool results that were
+    already summarized or shortened don't count again.
+    """
+    from cognitrix.sessions.context import shape_history
+    from cognitrix.utils.tokens import estimate_tokens
+
+    return estimate_tokens(shape_history(chat, 10**9))
 
 _PROGRESS_SUMMARY_PROMPT = (
     'You compact the working memory of an AI agent that is in the middle of a '
@@ -511,11 +538,13 @@ class Session(Model):
         The summary is stored as a user message (type 'summary') so every
         provider accepts it and the window shaper anchors on it.
         """
+        from cognitrix.providers.base import effective_turn_llm
         from cognitrix.sessions.context import partition_turns
-        from cognitrix.utils.tokens import estimate_tokens
 
-        llm = agent.llm
-        if estimate_tokens(self.chat) <= _compact_trigger(llm, COMPACT_THRESHOLD):
+        # The model picked in the chat window, when there is one: it is what
+        # the next request goes to, so its window decides.
+        llm = effective_turn_llm(agent.llm)
+        if _prompt_history_tokens(self.chat) <= _compact_trigger(llm, COMPACT_THRESHOLD):
             return
 
         turns = partition_turns(self.chat)
@@ -574,9 +603,10 @@ class Session(Model):
         the prompt. If the summarizer fails, nothing changes and the prompt
         builder falls back to shortening old results (fit_current_turn).
         """
+        from cognitrix.providers.base import effective_turn_llm, output_token_limit
         from cognitrix.utils.tokens import estimate_tokens
 
-        llm = agent.llm
+        llm = effective_turn_llm(agent.llm)
         live = [(i, m) for i, m in enumerate(self.chat) if not m.get('folded')]
         start = None
         for k in range(len(live) - 1, -1, -1):
@@ -587,7 +617,14 @@ class Session(Model):
         if start is None:
             return False
         turn = live[start:]
-        if estimate_tokens([m for _, m in turn]) <= _compact_trigger(llm, TURN_COMPACT_THRESHOLD):
+        trigger = _compact_trigger(llm, TURN_COMPACT_THRESHOLD)
+        if _has_compact_window(llm):
+            # 400k mode: the target is the whole next request, so earlier
+            # turns (as the prompt sends them) count along with this one.
+            size = _prompt_history_tokens(self.chat)
+        else:
+            size = estimate_tokens([m for _, m in turn])
+        if size <= trigger:
             return False
 
         earlier_summaries: list[tuple[int, dict[str, Any]]] = []
@@ -602,12 +639,16 @@ class Session(Model):
         if len(rounds) <= TURN_KEEP_ROUNDS:
             return False
         fold = rounds[:-TURN_KEEP_ROUNDS]
+        if _has_compact_window(llm) and (
+            estimate_tokens([m for rnd in fold for _, m in rnd]) < trigger * TURN_MIN_FOLD_SHARE
+        ):
+            return False
 
         # The summarizer's own input has to fit the window too. When the
         # folded rounds are bigger than that, they are summarized in pieces,
         # each piece carrying the summary so far forward, so nothing in the
         # middle is skipped.
-        budget = max(2000, llm.get_context_window() - llm.max_tokens - 2000)
+        budget = max(2000, llm.get_context_window() - output_token_limit(llm) - 2000)
         cap = int(min(budget * 0.7, 120_000) * 4)
 
         def clip(text: str, limit: int) -> str:

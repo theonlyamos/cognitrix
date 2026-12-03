@@ -374,7 +374,15 @@ def _is_openai_reasoning_model(model: str) -> bool:
     return bool(_OPENAI_REASONING_MODEL.match(name)) and '-chat' not in name
 
 
-_CLAUDE_VERSION = re.compile(r'^claude-(?:opus|sonnet|haiku|fable)-(\d+)(?:-(\d{1,2}))?(?!\d)')
+_CLAUDE_VERSION = re.compile(r'^claude-(?:opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d{1,2}))?(?!\d)')
+# "claude-sonnet-4.6" is accepted and sent as "claude-sonnet-4-6"
+# (anthropic_native.api_model_id); read it the same way here.
+_CLAUDE_DOTTED = re.compile(r'^(claude-(?:opus|sonnet|haiku|fable|mythos)-\d+)\.(\d{1,2})(?!\d)')
+
+
+def _claude_name(model: str) -> str:
+    """A Claude model id in Anthropic's dashed form, without any vendor prefix."""
+    return _CLAUDE_DOTTED.sub(r'\1-\2', (model or '').strip().lower().rsplit('/', 1)[-1])
 
 
 def _model_context_window(provider: str, model: str) -> int:
@@ -391,7 +399,7 @@ def _model_context_window(provider: str, model: str) -> int:
         return _NEMOTRON_CONTEXT[_nemotron_name(model)]
     if provider != 'anthropic':
         return 0
-    name = (model or '').lower().rsplit('/', 1)[-1]
+    name = _claude_name(model)
     m = _CLAUDE_VERSION.match(name)
     if not m:
         return 0
@@ -414,8 +422,7 @@ def _anthropic_rejects_temperature(model: str) -> bool:
     Older names (claude-3-*, Sonnet/Haiku 4.5, Opus 4.6 and earlier) still
     accept it. Names we can't parse keep it, so behaviour is unchanged.
     """
-    name = (model or '').lower().rsplit('/', 1)[-1]
-    m = _CLAUDE_VERSION.match(name)
+    m = _CLAUDE_VERSION.match(_claude_name(model))
     if not m:
         return False
     major, minor = int(m.group(1)), int(m.group(2) or 0)
@@ -599,6 +606,16 @@ def _current_model(provider: str, model: str) -> str:
     if provider in ('google', 'gemini', 'gemini-cli') or str(model or '').startswith('google/'):
         return google_models.current(model)
     return model
+
+
+def effective_turn_llm(llm: Any) -> Any:
+    """The LLM a call on ``llm`` really reaches this turn: the model picked in
+    the chat window when there is one (turn_llm_override), else ``llm``.
+    Anything sized to the model (prompt budget, compaction) should read this."""
+    override = turn_llm_override.get()
+    if llm is not None and override is not None and override[0] == getattr(llm, 'id', None):
+        return override[1]
+    return llm
 
 
 def build_turn_llm(base: 'LLM', provider: str, model: str) -> 'LLM':
