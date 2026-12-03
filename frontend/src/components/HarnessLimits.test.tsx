@@ -72,55 +72,105 @@ describe('chat box gauge', () => {
 
 describe('out-of-usage card', () => {
   const hit = { window: 'seven_day_fable', resets_at: inHours(2), at: new Date().toISOString(), message: 'limit' };
+  const failed = { turn: 3, text: 'Run the migration' };
+  const fallbacks = {
+    plans: [{ provider: 'codex', model: 'gpt-6.2-sol', label: 'Codex', plan: 'ChatGPT Pro', left: 17 }],
+    api: [{ provider: 'anthropic', model: 'claude-fable-5-2' }],
+    blocked: true, back_at: inHours(20), window: 'seven_day_fable',
+  };
+  const card = (over: Partial<Parameters<typeof OutOfUsageCard>[0]> = {}) => (
+    <MemoryRouter>
+      <OutOfUsageCard provider="claude-code" model="claude-fable-5-2" agentLlm={{ provider: 'claude-code', model: 'claude-fable-5-2' }}
+        sessionId="s1" failedTurn={failed} busy={false} onUse={() => {}} {...over} />
+    </MemoryRouter>
+  );
 
   it('offers sending at the reset, another plan and the API', async () => {
     answer([claude({ hit })], {
-      '/usage/harness-limits/fallbacks': {
-        plans: [{ provider: 'codex', model: 'gpt-6.2-sol', label: 'Codex', plan: 'ChatGPT Pro', left: 17 }],
-        api: [{ provider: 'anthropic', model: 'claude-fable-5-2' }],
-      },
+      '/usage/harness-limits/fallbacks': fallbacks,
       '/usage/harness-limits/waiting': { waiting: [] },
     });
-    post.mockResolvedValue({ data: { id: 'h1', at: inHours(2), session_id: 's1' } });
+    post.mockResolvedValue({ data: { id: 'h1', at: inHours(20), session_id: 's1' } });
     const onUse = vi.fn();
-    render(
-      <MemoryRouter>
-        <OutOfUsageCard provider="claude-code" model="claude-fable-5-2" agentLlm={{ provider: 'claude-code', model: 'claude-fable-5-2' }}
-          sessionId="s1" lastText="Run the migration" busy={false} onUse={onUse} />
-      </MemoryRouter>,
-    );
+    render(card({ onUse }));
     expect(await screen.findByText(/Claude Code is out of usage until/)).toBeTruthy();
     expect(screen.getByText(/Weekly · Fable limit \(Max\) ran out/)).toBeTruthy();
     fireEvent.click(await screen.findByRole('button', { name: 'Use Codex · ChatGPT Pro' }));
-    expect(onUse).toHaveBeenCalledWith({ provider: 'codex', model: 'gpt-6.2-sol' });
+    await waitFor(() => expect(onUse).toHaveBeenCalledWith({ provider: 'codex', model: 'gpt-6.2-sol' }));
     fireEvent.click(screen.getByRole('button', { name: /with your Anthropic key/ }));
-    expect(onUse).toHaveBeenLastCalledWith({ provider: 'anthropic', model: 'claude-fable-5-2' });
+    await waitFor(() => expect(onUse).toHaveBeenLastCalledWith({ provider: 'anthropic', model: 'claude-fable-5-2' }));
     fireEvent.click(screen.getByRole('button', { name: /^Send at / }));
     await waitFor(() => expect(post).toHaveBeenCalledWith('/usage/harness-limits/waiting', {
-      session_id: 's1', text: 'Run the migration', provider: 'claude-code', model: 'claude-fable-5-2',
+      session_id: 's1', turn: 3, expected: 'Run the migration', provider: 'claude-code', model: 'claude-fable-5-2',
     }));
     expect(await screen.findByRole('button', { name: "Don't send it" })).toBeTruthy();
   });
 
+  it('takes a held message out of the queue before answering it another way', async () => {
+    answer([claude({ hit })], {
+      '/usage/harness-limits/fallbacks': fallbacks,
+      '/usage/harness-limits/waiting': { waiting: [{ id: 'h1', at: inHours(20), session_id: 's1' }] },
+    });
+    const order: string[] = [];
+    del.mockImplementation(() => { order.push('cancel'); return Promise.resolve({ data: { ok: true } }); });
+    const onUse = vi.fn(() => { order.push('use'); });
+    render(card({ onUse }));
+    await screen.findByRole('button', { name: "Don't send it" });
+    fireEvent.click(screen.getByRole('button', { name: 'Use Codex · ChatGPT Pro' }));
+    await waitFor(() => expect(order).toEqual(['cancel', 'use']));
+  });
+
+  it("doesn't answer again when the held message can't be cancelled", async () => {
+    answer([claude({ hit })], {
+      '/usage/harness-limits/fallbacks': fallbacks,
+      '/usage/harness-limits/waiting': { waiting: [{ id: 'h1', at: inHours(20), session_id: 's1' }] },
+    });
+    del.mockRejectedValue(new Error('Not found'));
+    const onUse = vi.fn();
+    render(card({ onUse }));
+    await screen.findByRole('button', { name: "Don't send it" });
+    fireEvent.click(screen.getByRole('button', { name: 'Use Codex · ChatGPT Pro' }));
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(onUse).not.toHaveBeenCalled();
+  });
+
+  it('stays away when only another model is out', async () => {
+    answer([claude({ hit })], {
+      '/usage/harness-limits/fallbacks': { ...fallbacks, blocked: false, back_at: null },
+      '/usage/harness-limits/waiting': { waiting: [] },
+    });
+    const { container } = render(card({ model: 'sonnet' }));
+    await waitFor(() => expect(get).toHaveBeenCalledWith('/usage/harness-limits/fallbacks', expect.anything()));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(container.textContent).toBe('');
+  });
+
+  it('drops a hold answer that comes back after moving to another chat', async () => {
+    answer([claude({ hit })], {
+      '/usage/harness-limits/fallbacks': fallbacks,
+      '/usage/harness-limits/waiting': { waiting: [] },
+    });
+    let finish: (v: unknown) => void = () => {};
+    post.mockReturnValue(new Promise((r) => { finish = r; }));
+    const { rerender } = render(card());
+    fireEvent.click(await screen.findByRole('button', { name: /^Send at / }));
+    rerender(card({ sessionId: 's2' }));
+    finish({ data: { id: 'h1', at: inHours(20), session_id: 's1' } });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(screen.queryByRole('button', { name: "Don't send it" })).toBeNull();
+  });
+
   it('keeps a held message cancellable after the limit clears', async () => {
-    answer([claude()], { '/usage/harness-limits/waiting': { waiting: [{ id: 'h1', at: inHours(1), session_id: 's1', text: 'hi' }] } });
+    answer([claude()], { '/usage/harness-limits/waiting': { waiting: [{ id: 'h1', at: inHours(1), session_id: 's1' }] } });
     del.mockResolvedValue({ data: { ok: true } });
-    render(
-      <MemoryRouter>
-        <OutOfUsageCard provider="anthropic" model="claude-fable-5-2" sessionId="s1" lastText="" busy={false} onUse={() => {}} />
-      </MemoryRouter>,
-    );
+    render(card({ provider: 'anthropic', failedTurn: null }));
     fireEvent.click(await screen.findByRole('button', { name: "Don't send it" }));
     await waitFor(() => expect(del).toHaveBeenCalledWith('/usage/harness-limits/waiting/h1'));
   });
 
   it('stays away when the CLI has room', async () => {
     answer([claude()]);
-    const { container } = render(
-      <MemoryRouter>
-        <OutOfUsageCard provider="claude-code" model="" sessionId="s1" lastText="hi" busy={false} onUse={() => {}} />
-      </MemoryRouter>,
-    );
+    const { container } = render(card({ model: '', failedTurn: null }));
     await waitFor(() => expect(get).toHaveBeenCalled());
     expect(container.textContent).toBe('');
   });

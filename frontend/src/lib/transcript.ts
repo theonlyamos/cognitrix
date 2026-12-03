@@ -10,6 +10,8 @@ export interface BackendChatEntry {
   role?: string;
   name?: string;
   type?: string;
+  /** A failed turn closed in history ("[No answer: ...]"). */
+  turn_error?: boolean;
   content?: unknown;
   tool_calls?: { name?: string; arguments?: unknown; tool_call_id?: string | null }[];
   tool_call_id?: string | null;
@@ -39,7 +41,7 @@ export type TranscriptTool = {
 
 export type TranscriptEntry =
   | { kind: 'user'; content: string; steered?: boolean; at?: string }
-  | { kind: 'assistant'; content: string; name?: string; live?: boolean; at?: string; durationMs?: number; filesMade?: ProducedFileRef[] }
+  | { kind: 'assistant'; content: string; name?: string; live?: boolean; at?: string; durationMs?: number; filesMade?: ProducedFileRef[]; failed?: boolean }
   | { kind: 'tool_calls'; content: string; name?: string; tools: TranscriptTool[] }
   | { kind: 'tool_result'; content: string }
   | { kind: 'image'; artifact: ToolArtifact }
@@ -212,7 +214,7 @@ export function parseChatEntries(chat: BackendChatEntry[] | null | undefined): T
         }),
       });
     } else if (role === 'assistant') {
-      if (content.trim()) out.push({ kind: 'assistant', content, name: m.name || undefined });
+      if (content.trim()) out.push({ kind: 'assistant', content, name: m.name || undefined, ...(m.turn_error ? { failed: true } : {}) });
     } else if (role === 'tool') {
       if (!m.tool_call_id || !pairedResultIds.has(m.tool_call_id)) {
         out.push({ kind: 'tool_result', content });
@@ -262,6 +264,7 @@ export function toChatMessages(
         ...(e.at ? { timestamp: e.at } : {}),
         ...(e.durationMs !== undefined ? { durationMs: e.durationMs } : {}),
         ...(e.filesMade ? { filesMade: e.filesMade } : {}),
+        ...(e.failed ? { failed: true } : {}),
       });
     }
     else if (e.kind === 'tool_calls') {

@@ -5721,6 +5721,7 @@ const uiEn = {
   "ui.harnessLimits.dontSend": "Don't send it",
   "ui.harnessLimits.gaugeLabel": "{cli} plan limits: {state}",
   "ui.harnessLimits.geminiNote": "Gemini CLI doesn't report its quota. You'll see a card here when it runs out.",
+  "ui.harnessLimits.heldGone": "The held message couldn't be cancelled, so nothing else was sent. It may have gone out already. ({reason})",
   "ui.harnessLimits.heldNote": "It will be sent at {when}.",
   "ui.harnessLimits.inHoursMinutes": "in {h} h {m} m",
   "ui.harnessLimits.inMinutes": "in {m} m",

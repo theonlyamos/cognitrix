@@ -50,6 +50,53 @@ _lock = threading.Lock()
 _probing: dict[str, asyncio.Task] = {}
 
 
+class _Locked:
+    """This file is read, changed and written back by every engine process on
+    the computer (a desktop app and a CLI server, or two workers): a lock file
+    made with O_EXCL keeps those changes from crossing, on every OS."""
+
+    STALE = 10.0
+
+    def __enter__(self):
+        import time
+
+        _lock.acquire()
+        path = _file().with_suffix('.lock')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                self.path = path
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - path.stat().st_mtime > self.STALE:
+                        path.unlink(missing_ok=True)  # left by a process that died
+                        continue
+                except OSError:
+                    continue
+                if time.monotonic() > deadline:
+                    self.path = None  # better a rare lost reading than a stuck engine
+                    return self
+                time.sleep(0.02)
+            except OSError:
+                self.path = None
+                return self
+
+    def __exit__(self, *exc):
+        try:
+            if self.path is not None:
+                self.path.unlink(missing_ok=True)
+        finally:
+            _lock.release()
+        return False
+
+
+def _locked() -> _Locked:
+    return _Locked()
+
+
 # --- the stored readings -----------------------------------------------------------
 
 def _file() -> Path:
@@ -118,15 +165,36 @@ def _percent(value: Any) -> float | None:
 
 
 def window(wid: str, label: str, used: Any, resets_at: Any = None, minutes: int | None = None,
-           kind: str = '') -> dict[str, Any] | None:
-    """One limit window as stored and sent: used is 0-100."""
+           kind: str = '', scope: str = '') -> dict[str, Any] | None:
+    """One limit window as stored and sent: used is 0-100. ``scope`` names the
+    models it meters (Claude Code's per-model week, an Antigravity model
+    group); empty: the whole plan."""
     pct = _percent(used)
     if pct is None:
         return None
     reset = parse_time(resets_at)
-    return {'id': wid, 'label': label, 'used': round(pct, 1), 'resets_at': iso(reset),
-            'minutes': int(minutes) if minutes else None,
-            'kind': kind or ('session' if minutes and minutes <= 24 * 60 else 'weekly' if minutes and minutes <= 8 * 24 * 60 else 'monthly' if minutes else '')}
+    row = {'id': wid, 'label': label, 'used': round(pct, 1), 'resets_at': iso(reset),
+           'minutes': int(minutes) if minutes else None,
+           'kind': kind or ('session' if minutes and minutes <= 24 * 60 else 'weekly' if minutes and minutes <= 8 * 24 * 60 else 'monthly' if minutes else '')}
+    if scope:
+        row['scope'] = scope
+    return row
+
+
+def applies(key: str, w: dict[str, Any], model: str) -> bool:
+    """Does window ``w`` of ``key`` meter turns on ``model``? Unknown model: yes."""
+    scope = str(w.get('scope') or '').lower()
+    model = str(model or '').lower()
+    if not scope or not model:
+        return True
+    if key == 'antigravity-cli':
+        # Gemini models and the other models (Claude, GPT) are metered apart.
+        if 'gemini' in scope:
+            return 'gemini' in model
+        if any(name in scope for name in ('claude', 'gpt', 'other', 'third')):
+            return 'gemini' not in model
+        return True
+    return scope.replace('_', '-') in model or scope.replace('_', ' ') in model
 
 
 def note(key: str, windows: list[dict[str, Any] | None] = (), *, plan: str | None = None,
@@ -134,7 +202,7 @@ def note(key: str, windows: list[dict[str, Any] | None] = (), *, plan: str | Non
          extra: dict[str, Any] | None = None) -> None:
     """Merge a reading for one CLI. ``replace`` drops windows not in it (a full probe)."""
     rows = [w for w in windows if w]
-    with _lock:
+    with _locked():
         data = _load()
         entry = data.get(key) if isinstance(data.get(key), dict) else {}
         have = {} if replace else dict(entry.get('windows') or {})
@@ -166,10 +234,11 @@ def note(key: str, windows: list[dict[str, Any] | None] = (), *, plan: str | Non
         _save(data)
 
 
-def note_hit(key: str, *, resets_at: Any = None, window_id: str = '', message: str = '') -> dict[str, Any]:
-    """A turn on ``key`` failed because a limit ran out."""
+def note_hit(key: str, *, resets_at: Any = None, window_id: str = '', message: str = '',
+             model: str = '') -> dict[str, Any]:
+    """A turn on ``key`` (with ``model``) failed because a limit ran out."""
     reset = parse_time(resets_at)
-    with _lock:
+    with _locked():
         data = _load()
         entry = data.get(key) if isinstance(data.get(key), dict) else {}
         wid = window_id
@@ -179,7 +248,7 @@ def note_hit(key: str, *, resets_at: Any = None, window_id: str = '', message: s
         if not reset:
             # Every full window blocks until it resets: the last of them says when it's back.
             full = [w for w in (entry.get('windows') or {}).values()
-                    if float(w.get('used') or 0) >= 99 and parse_time(w.get('resets_at'))]
+                    if float(w.get('used') or 0) >= 99 and parse_time(w.get('resets_at')) and applies(key, w, model)]
             latest = max(full, key=lambda w: parse_time(w.get('resets_at')), default=None)
             if latest:
                 reset, wid = parse_time(latest.get('resets_at')), wid or latest['id']
@@ -188,6 +257,8 @@ def note_hit(key: str, *, resets_at: Any = None, window_id: str = '', message: s
             if reset:
                 entry['windows'][wid]['resets_at'] = iso(reset)
         hit = {'window': wid, 'resets_at': iso(reset), 'at': iso(_now()), 'message': message[:300]}
+        if model:
+            hit['model'] = model
         entry['hit'] = hit
         data[key] = entry
         _save(data)
@@ -215,12 +286,7 @@ def snapshot() -> dict[str, Any]:
                 row['stale'] = True
             windows.append(row)
         windows.sort(key=_window_order)
-        hit = entry.get('hit') if isinstance(entry.get('hit'), dict) else None
-        if hit:
-            reset = parse_time(hit.get('resets_at'))
-            at = parse_time(hit.get('at'))
-            if (reset and reset <= now) or (not reset and at and (now - at).total_seconds() > 5 * 3600):
-                hit = None
+        hit = _live_hit(entry, now)
         out.append({
             'key': key, 'label': spec.label, 'installed': key in found,
             'reports_limits': key in PROBED,
@@ -231,6 +297,53 @@ def snapshot() -> dict[str, Any]:
             'hit': hit,
         })
     return {'clis': out, 'now': iso(now)}
+
+
+DENIED = "Codex says this account can't use its plan's included usage right now."
+
+
+def _live_hit(entry: dict[str, Any], now: datetime) -> dict[str, Any] | None:
+    """The CLI's limit hit while it still holds: until its reset, five hours
+    when no reset is known, and for as long as the CLI says the plan is denied."""
+    if entry.get('denied'):
+        return {'window': '', 'resets_at': None, 'at': entry.get('checked_at'), 'message': DENIED, 'denied': True}
+    hit = entry.get('hit') if isinstance(entry.get('hit'), dict) else None
+    if hit:
+        reset = parse_time(hit.get('resets_at'))
+        at = parse_time(hit.get('at'))
+        if (reset and reset <= now) or (not reset and at and (now - at).total_seconds() > 5 * 3600):
+            return None
+    return hit
+
+
+def blocking(key: str, model: str = '') -> dict[str, Any]:
+    """Whether a turn on ``key`` with ``model`` is blocked by a limit, and when
+    it can go: the last reset among the hit and every full window that meters
+    that model (a Sonnet chat doesn't wait for Fable's week). ``back_at`` is
+    None when no time is known."""
+    entry = _load().get(key)
+    entry = entry if isinstance(entry, dict) else {}
+    now = _now()
+    windows = {k: w for k, w in (entry.get('windows') or {}).items() if isinstance(w, dict)}
+    hit = _live_hit(entry, now)
+    hit_applies = bool(hit) and (not hit.get('window') or hit['window'] not in windows
+                                 or applies(key, windows[hit['window']], model))
+    times: list[datetime] = []
+    if hit_applies and hit.get('resets_at'):
+        times.append(parse_time(hit['resets_at']))
+    full = [w for w in windows.values() if applies(key, w, model) and float(w.get('used') or 0) >= 99
+            and (parse_time(w.get('resets_at')) or now) > now]
+    times += [parse_time(w['resets_at']) for w in full if w.get('resets_at')]
+    times = [t for t in times if t and t > now]
+    blocked = hit_applies or bool(full)
+    first = (hit or {}).get('window') if hit_applies else (full[0]['id'] if full else '')
+    return {'blocked': blocked, 'back_at': max(times) if blocked and times else None,
+            'window': first or '', 'denied': bool(hit and hit.get('denied') and hit_applies)}
+
+
+def back_at(key: str, model: str = '') -> datetime | None:
+    """When ``key`` can take a turn on ``model`` again (None: not blocked, or no time known)."""
+    return blocking(key, model)['back_at']
 
 
 def _window_order(w: dict[str, Any]) -> tuple[int, str]:
@@ -250,7 +363,11 @@ def _model_label(token: str) -> str:
 
 
 def claude_scoped_id(name: str) -> str:
-    return 'seven_day_' + re.sub(r'[^a-z0-9]+', '_', name.lower()).strip('_')
+    return 'seven_day_' + _scope(name)
+
+
+def _scope(name: str) -> str:
+    return re.sub(r'[^a-z0-9]+', '_', str(name).lower()).strip('_')
 
 
 def claude_event(info: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
@@ -276,10 +393,10 @@ def claude_event(info: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
             # The model with its own weekly allowance (Fable today); its name
             # comes from the last get_usage reading.
             name = str((_load().get('claude-code') or {}).get('scoped_name') or 'Fable')
-            out.append(window(claude_scoped_id(name), f'Weekly · {name}', used, reset, WEEK))
+            out.append(window(claude_scoped_id(name), f'Weekly · {name}', used, reset, WEEK, scope=_scope(name)))
         else:
             name = _model_label(token)
-            out.append(window(claude_scoped_id(name), f'Weekly · {name}', used, reset, WEEK))
+            out.append(window(claude_scoped_id(name), f'Weekly · {name}', used, reset, WEEK, scope=token))
     unified = info.get('unifiedWindows')
     if isinstance(unified, dict):
         for wid, label, mins in (('five_hour', '5-hour session', CLAUDE_SESSION), ('seven_day', 'Weekly', WEEK)):
@@ -306,7 +423,18 @@ def claude_usage(response: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
         name = str(entry['display_name'])
         scoped_name = scoped_name or name
         out.append(window(claude_scoped_id(name), f'Weekly · {name}', entry.get('utilization'),
-                          entry.get('resets_at'), WEEK))
+                          entry.get('resets_at'), WEEK, scope=_scope(name)))
+    # Older and other per-model weeks (seven_day_opus, seven_day_sonnet,
+    # seven_day_oauth_apps): each one meters only what its name says.
+    seen = {w['id'] for w in out if w}
+    for wid, part in limits.items():
+        if not (isinstance(wid, str) and wid.startswith('seven_day_') and isinstance(part, dict)) or wid in seen:
+            continue
+        if part.get('utilization') is None:
+            continue
+        token = wid[len('seven_day_'):]
+        name = 'Other apps' if token == 'oauth_apps' else _model_label(token)
+        out.append(window(wid, f'Weekly · {name}', part.get('utilization'), part.get('resets_at'), WEEK, scope=token))
     extra = limits.get('extra_usage')
     if isinstance(extra, dict) and extra.get('is_enabled') and extra.get('monthly_limit'):
         try:
@@ -362,7 +490,8 @@ async def _probe_claude(program: str) -> None:
         init_id, usage_id = f'init_{uuid.uuid4().hex[:8]}', f'usage_{uuid.uuid4().hex[:8]}'
         send(init_id, {'subtype': 'initialize', 'hooks': None})
         init = await asyncio.wait_for(answer(init_id), PROBE_TIMEOUT)
-        send(usage_id, {'subtype': 'get_usage'})
+        # skip_behaviors: a quota meter doesn't need the week of local transcripts scanned.
+        send(usage_id, {'subtype': 'get_usage', 'skip_behaviors': True})
         result = await asyncio.wait_for(answer(usage_id), PROBE_TIMEOUT)
         rows, scoped = claude_usage(result)
         extra = {'scoped_name': scoped} if scoped else None
@@ -370,7 +499,9 @@ async def _probe_claude(program: str) -> None:
             note('claude-code', [], plan=_claude_plan(init), replace=True, source='probe',
                  extra={'no_plan': True})
             return
-        note('claude-code', rows, plan=_claude_plan(init), replace=bool(rows), source='probe', extra=extra)
+        # Merged, not replaced: a window streamed during a turn that this reading
+        # doesn't list stays until it resets.
+        note('claude-code', rows, plan=_claude_plan(init), source='probe', extra=extra)
     finally:
         try:
             proc.stdin.close()
@@ -472,7 +603,11 @@ async def _probe_codex(program: str) -> None:
         if isinstance(by_id, dict) and isinstance(by_id.get('codex'), dict):
             snap = by_id['codex']
         rows = codex_windows(snap or {})
-        note('codex', rows, plan=codex_plan(snap, account), replace=bool(rows), source='probe')
+        allowed = result.get('ordinaryUsageAllowed') if isinstance(result, dict) else None
+        # Codex's own word on whether the plan can be used now; percentages and
+        # reset times don't say that (None: it didn't say).
+        extra = {'denied': allowed is False} if isinstance(allowed, bool) else None
+        note('codex', rows, plan=codex_plan(snap, account), replace=bool(rows), source='probe', extra=extra)
     finally:
         reading.cancel()
         try:
@@ -509,7 +644,8 @@ def antigravity_windows(output: str) -> list[dict[str, Any]]:
                                           (str(bucket.get('name') or bucket.get('window') or 'Limit'), None))
             wid = re.sub(r'[^a-z0-9]+', '_', f"{gname}_{bucket.get('id') or label}".lower()).strip('_')
             out.append(window(wid, f'{gname} · {label}' if gname else label,
-                              (1 - float(bucket['remaining_fraction'])) * 100, bucket.get('reset_time'), mins))
+                              (1 - float(bucket['remaining_fraction'])) * 100, bucket.get('reset_time'), mins,
+                              scope=gname))
     return [w for w in out if w]
 
 
@@ -594,17 +730,25 @@ _BACKGROUND: set[asyncio.Task] = set()
 # --- limit-reached errors -----------------------------------------------------------
 
 _HIT = re.compile(
-    r"usage limit|hit your (?:usage )?limit|limit reached|out of usage|rate_limit_exceeded|usage_limit"
+    r"usage limit|hit your (?:\w+ )?limit|limit reached|out of usage|usage_limit"
     r"|quota (?:exceeded|exhausted)|exhausted your (?:daily )?quota|resource[_ ]exhausted"
-    r"|premium request|exceeded your (?:monthly|copilot)|try again (?:at|in|after)\b|resets? (?:at|in|on)\b",
+    r"|premium request|exceeded your (?:monthly|copilot)",
     re.I)
+# A throttle of seconds or a per-minute rate ("Rate limit reached for gpt-5.1
+# ... tokens per min (TPM) ... try again in 11.054s") is not the plan running out.
+_THROTTLE = re.compile(
+    r"per min(?:ute)?\b|\b[TR]PM\b|try again in \d+(?:\.\d+)?\s*s(?:ec(?:ond)?s?)?\b|rate_limit_exceeded", re.I)
+_PLAN_WORDS = re.compile(r"usage limit|hit your (?:\w+ )?limit|out of usage|quota|premium request", re.I)
 _PIPE_EPOCH = re.compile(r'limit reached\|(\d{9,13})', re.I)
 _CLOCK = re.compile(r'\b(?:at|resets?(?: at)?|after)\s+(\d{1,2})(?::(\d{2}))?\s*([ap]\.?m\.?)?', re.I)
 _IN = re.compile(r'\bin\s+(?:(\d+)\s*(?:h|hours?))?\s*(?:(\d+)\s*(?:m|min|minutes?))?', re.I)
 
 
 def limit_hit(text: str) -> bool:
-    return bool(_HIT.search(str(text or '')))
+    text = str(text or '')
+    if not _HIT.search(text):
+        return False
+    return not (_THROTTLE.search(text) and not _PLAN_WORDS.search(text))
 
 
 def reset_from_text(text: str, now: datetime | None = None) -> datetime | None:
@@ -672,12 +816,15 @@ def api_model_for(key: str, model: str) -> tuple[str, str]:
     return provider, model
 
 
-def fallbacks(key: str, model: str) -> dict[str, Any]:
+def fallbacks(key: str, model: str, owner_id: str = '') -> dict[str, Any]:
     """What a chat on ``key`` can use while its limit is out:
 
     * plans: another CLI here whose limits aren't out, and the ChatGPT plan
-      when it's connected;
+      when it's connected by this person;
     * api: the same model on an API key the engine holds (or OpenRouter).
+
+    Also whether ``model`` is blocked at all and when it's back (``blocking``),
+    so the card shows and promises the same time the queue will use.
     """
     from cognitrix.api.routes.onboarding import _provider_options
     from cognitrix.providers import harness
@@ -689,15 +836,15 @@ def fallbacks(key: str, model: str) -> dict[str, Any]:
         if other == key or not (options.get(other) or {}).get('installed'):
             continue
         row = snap.get(other) or {}
-        if row.get('hit'):
+        first = spec.models[0] if spec.models else ''
+        if blocking(other, first)['blocked']:
             continue
-        tightest = max((float(w.get('used') or 0) for w in row.get('windows') or []), default=None)
-        if tightest is not None and tightest >= 99:
-            continue
-        plans.append({'provider': other, 'model': spec.models[0] if spec.models else '',
+        tightest = max((float(w.get('used') or 0) for w in row.get('windows') or []
+                        if applies(other, w, first)), default=None)
+        plans.append({'provider': other, 'model': first,
                       'label': spec.label, 'plan': row.get('plan') or '',
                       'left': None if tightest is None else round(100 - tightest)})
-    if (options.get('chatgpt') or {}).get('has_key'):
+    if (options.get('chatgpt') or {}).get('has_key') and _chatgpt_is_theirs(owner_id):
         plans.append({'provider': 'chatgpt', 'model': options['chatgpt'].get('default_model') or '',
                       'label': 'ChatGPT plan', 'plan': '', 'left': None})
     api = []
@@ -706,98 +853,246 @@ def fallbacks(key: str, model: str) -> dict[str, Any]:
         api.append({'provider': provider, 'model': same})
     elif provider and same and (options.get('openrouter') or {}).get('has_key'):
         api.append({'provider': 'openrouter', 'model': f'{provider if provider != "google" else "google"}/{same}'})
-    return {'plans': plans, 'api': api}
+    state = blocking(key, model)
+    return {'plans': plans, 'api': api, 'blocked': state['blocked'], 'back_at': iso(state['back_at']),
+            'window': state['window']}
+
+
+def _chatgpt_is_theirs(owner_id: str) -> bool:
+    """Only the person who connected the ChatGPT plan may spend it (the provider refuses others)."""
+    try:
+        from cognitrix.providers import chatgpt_plan
+
+        chatgpt_plan.check_owner(owner_id or None)
+        return True
+    except Exception:  # noqa: BLE001 - someone else's plan, or none
+        return False
 
 
 # --- send when it resets -------------------------------------------------------------
+#
+# A held message is the chat's failed turn, sent again once the limit resets.
+# It is identified by the chat, its ownership generation (a clear or delete
+# rotates it) and the turn's place and text, so it goes out only while that
+# turn is still unanswered: a fallback that answered it first, a cleared
+# chat or an edit all retire it. Items are claimed one at a time under the
+# file lock, and removed only once the turn has started.
 
-def back_at(key: str) -> datetime | None:
-    """When ``key`` can take a turn again: its hit's reset, or later if another
-    window that is still full resets after it."""
-    entry = _load().get(key)
-    if not isinstance(entry, dict) or not isinstance(entry.get('hit'), dict):
-        return None
-    now = _now()
-    times = [parse_time(entry['hit'].get('resets_at'))]
-    times += [parse_time(w.get('resets_at')) for w in (entry.get('windows') or {}).values()
-              if isinstance(w, dict) and float(w.get('used') or 0) >= 99]
-    times = [t for t in times if t and t > now]
-    return max(times, default=None)
+MAX_WAITING_PER_PERSON = 20
+MAX_WAITING = 500
+CLAIM_STALE = 10 * 60
+MAX_ATTEMPTS = 8
+
+
+class WaitingFull(Exception):
+    """No room to hold another message."""
 
 
 def add_waiting(*, user_key: str, session_id: str, agent_id: str, text: str, at: datetime,
-                provider: str = '', model: str = '') -> dict[str, Any]:
+                provider: str = '', model: str = '', turn: int = -1, generation: int = 0) -> dict[str, Any]:
     item = {'id': uuid.uuid4().hex[:12], 'user_key': user_key, 'session_id': session_id, 'agent_id': agent_id,
-            'text': text, 'at': iso(at), 'made': iso(_now())}
-    if provider and model:
-        item.update(provider=provider, model=model)  # the model picked for the chat
-    with _lock:
+            'text': text, 'at': iso(at), 'made': iso(_now()), 'turn': int(turn), 'generation': int(generation),
+            'attempts': 0}
+    if provider:
+        item.update(provider=provider, model=model)  # what the chat was on when held, pinned
+    with _locked():
         data = _load()
         rows = [w for w in data.get('waiting') or [] if isinstance(w, dict)
-                and not (w.get('session_id') == session_id and w.get('user_key') == user_key)]
+                and not (w.get('session_id') == session_id and w.get('user_key') == user_key
+                         and not w.get('claimed'))]
+        if sum(1 for w in rows if w.get('user_key') == user_key) >= MAX_WAITING_PER_PERSON:
+            raise WaitingFull(f'You already have {MAX_WAITING_PER_PERSON} messages waiting. Cancel one first.')
+        if len(rows) >= MAX_WAITING:
+            raise WaitingFull('Too many messages are waiting on this server right now. Try again later.')
         rows.append(item)
-        data['waiting'] = rows[-200:]
+        data['waiting'] = rows
         _save(data)
     return item
+
+
+def _public(w: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in w.items() if k in ('id', 'session_id', 'agent_id', 'text', 'at', 'made', 'provider', 'model')}
 
 
 def waiting_for(user_key: str, session_id: str | None = None) -> list[dict[str, Any]]:
     rows = [w for w in _load().get('waiting') or [] if isinstance(w, dict) and w.get('user_key') == user_key]
     if session_id:
         rows = [w for w in rows if w.get('session_id') == session_id]
-    return [{k: v for k, v in w.items() if k != 'user_key'} for w in rows]
+    return [_public(w) for w in rows]
+
+
+def _remove(match) -> int:
+    with _locked():
+        data = _load()
+        rows = [w for w in data.get('waiting') or [] if isinstance(w, dict)]
+        kept = [w for w in rows if not match(w)]
+        if len(kept) != len(rows):
+            data['waiting'] = kept
+            _save(data)
+        return len(rows) - len(kept)
 
 
 def cancel_waiting(user_key: str, item_id: str) -> bool:
-    with _lock:
-        data = _load()
-        rows = data.get('waiting') or []
-        kept = [w for w in rows if not (isinstance(w, dict) and w.get('id') == item_id and w.get('user_key') == user_key)]
-        if len(kept) == len(rows):
-            return False
-        data['waiting'] = kept
-        _save(data)
-    return True
+    """Cancel a held message; False once it has gone out (or was never there)."""
+    return bool(_remove(lambda w: w.get('id') == item_id and w.get('user_key') == user_key))
 
 
-def _due(now: datetime) -> list[dict[str, Any]]:
-    with _lock:
+def drop_waiting(session_id: str) -> int:
+    """A chat was cleared or deleted: its held messages go with it."""
+    return _remove(lambda w: w.get('session_id') == session_id)
+
+
+def _claim_due(now: datetime) -> list[dict[str, Any]]:
+    """Mark due items as claimed by this process and return them. Others skip a
+    claimed item unless its claim is old (the process that took it died)."""
+    claimed = []
+    with _locked():
         data = _load()
         rows = [w for w in data.get('waiting') or [] if isinstance(w, dict)]
-        due = [w for w in rows if (parse_time(w.get('at')) or now) <= now]
-        if due:
-            data['waiting'] = [w for w in rows if w not in due]
+        for w in rows:
+            if (parse_time(w.get('at')) or now) > now:
+                continue
+            since = parse_time(w.get('claimed'))
+            if since and (now - since).total_seconds() < CLAIM_STALE:
+                continue
+            w['claimed'] = iso(now)
+            claimed.append(dict(w))
+        if claimed:
+            data['waiting'] = rows
             _save(data)
-    return due
+    return claimed
 
 
-async def _send(item: dict[str, Any]) -> None:
+def _settle(item: dict[str, Any], outcome: str, later: datetime | None = None) -> None:
+    """``sent``/``gone``: remove it. ``later``: back in the queue for ``later``."""
+    with _locked():
+        data = _load()
+        rows = [w for w in data.get('waiting') or [] if isinstance(w, dict)]
+        for i, w in enumerate(rows):
+            if w.get('id') != item.get('id'):
+                continue
+            if outcome == 'later' and later is not None:
+                w.pop('claimed', None)
+                w['at'] = iso(later)
+            else:
+                rows.pop(i)
+            break
+        data['waiting'] = rows
+        _save(data)
+
+
+def _turn_index(chat: list[dict[str, Any]], turn: int) -> int:
+    """The chat index of the person's ``turn``-th message (the rewind count), or -1."""
+    seen = -1
+    for index, m in enumerate(chat):
+        if isinstance(m, dict) and _turn_index_hit(m):
+            seen += 1
+            if seen == turn:
+                return index
+    return -1
+
+
+def _is_upload_note(m: dict[str, Any]) -> bool:
+    from cognitrix.media.documents import DOCUMENT_HISTORY_MARKER
+
+    return (str(m.get('role', '')).lower() == 'user'
+            and (m.get('type') != 'text' or str(m.get('content') or '').startswith(DOCUMENT_HISTORY_MARKER)))
+
+
+def failed_turn(chat: list[dict[str, Any]]) -> tuple[int, str] | None:
+    """(turn number, text) of the chat's last message when it got no answer
+    (nothing after it, or only a failed turn's note), else None."""
+    chat = [m for m in chat or [] if isinstance(m, dict)]
+    count = -1
+    last = None
+    for index, m in enumerate(chat):
+        if _turn_index_hit(m):
+            count += 1
+            last = (count, index)
+    if last is None:
+        return None
+    turn, index = last
+    for m in chat[index + 1:]:
+        role = str(m.get('role', '')).lower()
+        if _is_upload_note(m) or role == 'system':
+            continue
+        if role == 'assistant' and m.get('turn_error'):
+            continue
+        if role in ('assistant', 'tool'):
+            return None  # answered (or it acted: a retry could repeat that)
+    return turn, str(chat[index].get('content') or '')
+
+
+def _turn_index_hit(m: dict[str, Any]) -> bool:
+    return (str(m.get('role', '')).lower() == 'user' and m.get('type') == 'text'
+            and bool(str(m.get('content') or '').strip()) and not _is_upload_note(m))
+
+
+async def _send(item: dict[str, Any]) -> tuple[str, datetime | None]:
+    """Send one held message. Returns (outcome, when): ``sent``, ``gone`` (no
+    longer wanted or allowed), or ``later`` with the time to try again."""
     from cognitrix.agents.access import find_visible_agent
+    from cognitrix.session_ownership import OwnershipConflict, OwnershipNotFound, require_active_owned
     from cognitrix.sessions import agent_chats
     from cognitrix.sessions.base import Session
 
     user_key, sid = str(item.get('user_key') or ''), str(item.get('session_id') or '')
-    agent = await find_visible_agent(user_key, agent_id=str(item.get('agent_id') or ''))
-    session = await Session.get(sid) if sid else None
-    if agent is None or session is None or str(getattr(session, 'user_id', '') or '') not in ('', user_key):
-        return
+    agent_id = str(item.get('agent_id') or '')
+    if not (user_key and sid and agent_id):
+        return 'gone', None
+    # The same check as a message typed now: an active chat this person owns,
+    # on this agent, in the generation it was held in (a clear or delete moved on).
+    try:
+        binding = await require_active_owned(sid, user_key, agent_id)
+    except (OwnershipNotFound, OwnershipConflict):
+        return 'gone', None
+    if int(getattr(binding, 'generation', 0) or 0) != int(item.get('generation') or 0):
+        return 'gone', None
+    session = await Session.get(sid)
+    agent = await find_visible_agent(user_key, agent_id=agent_id)
+    if session is None or agent is None or str(session.agent_id or '') != binding.agent_id \
+            or session.task_id or session.run_id:
+        return 'gone', None
     if agent_chats.is_running(user_key, sid):
-        # Busy right now: try again in a minute.
-        add_waiting(user_key=user_key, session_id=sid, agent_id=str(agent.id), text=str(item.get('text') or ''),
-                    at=_now() + timedelta(minutes=1), provider=str(item.get('provider') or ''),
-                    model=str(item.get('model') or ''))
-        return
-    provider, model = str(item.get('provider') or ''), str(item.get('model') or '')
+        return 'later', _now() + timedelta(minutes=1)
+    provider = str(item.get('provider') or '')
+    model = str(item.get('model') or '')
+    # A later limit learned since it was held: wait for that one too.
+    if provider:
+        state = blocking(provider, model)
+        if state['blocked'] and state['back_at'] and state['back_at'] > _now():
+            return 'later', state['back_at'] + timedelta(minutes=1)
+    # Still the same unanswered turn? A fallback may have answered it already.
+    chat = list(session.chat or [])
+    pending = failed_turn(chat)
+    turn = int(item.get('turn', -1))
+    if pending is None or pending[0] != turn or pending[1].strip() != str(item.get('text') or '').strip():
+        return 'gone', None
+    index = _turn_index(chat, turn)
+    if index < 0:
+        return 'gone', None
     setup = None
-    if provider and model and getattr(agent, 'llm', None) is not None:
+    if provider and getattr(agent, 'llm', None) is not None:
         from cognitrix.providers.base import build_turn_llm, turn_llm_override
 
-        picked = build_turn_llm(agent.llm, provider, model)
+        own = (str(agent.llm.provider or '').lower(), str(agent.llm.model or ''))
+        if (provider.lower(), model) != own:
+            picked = build_turn_llm(agent.llm, provider, model)
 
-        def setup() -> None:
-            # The model the chat was on when the message was held, not the agent's own.
-            turn_llm_override.set((agent.llm.id, picked))
-    agent_chats.run_in_background(user_key, agent, session, str(item.get('text') or ''), setup=setup)
+            def setup() -> None:
+                # The model the chat was on when the message was held, not the agent's own now.
+                turn_llm_override.set((agent.llm.id, picked))
+        else:
+            def setup() -> None:
+                turn_llm_override.set(None)
+    # The failed turn is sent again as itself: its reply note goes, the message
+    # (with its uploads) stays and is answered, no second copy is added.
+    end = index + 1
+    while end < len(chat) and _is_upload_note(chat[end]):
+        end += 1
+    session.chat = [*chat[:index], {**chat[index], 'resume': True}, *chat[index + 1:end]]
+    await session.save()
+    agent_chats.run_in_background(user_key, agent, session, str(chat[index].get('content') or ''), setup=setup)
     try:
         from cognitrix.tasks.automation import create_notification
 
@@ -805,17 +1100,50 @@ async def _send(item: dict[str, Any]) -> None:
                                   'The usage limit reset, so the message you held went out.', session_id=sid)
     except Exception:  # noqa: BLE001 - the message still went
         logger.debug('No alert for a held message', exc_info=True)
+    return 'sent', None
+
+
+async def deliver_due(now: datetime | None = None) -> None:
+    for item in _claim_due(now or _now()):
+        try:
+            outcome, when = await _send(item)
+        except Exception:  # noqa: BLE001 - a passing failure (database...): try again
+            attempts = int(item.get('attempts') or 0) + 1
+            logger.exception('Could not send a held message (try %s)', attempts)
+            if attempts >= MAX_ATTEMPTS:
+                _settle(item, 'gone')
+                await _tell_failed(item)
+                continue
+            _bump_attempts(item, attempts)
+            outcome, when = 'later', _now() + timedelta(minutes=min(30, 2 ** attempts))
+        _settle(item, outcome, when)
+
+
+def _bump_attempts(item: dict[str, Any], attempts: int) -> None:
+    with _locked():
+        data = _load()
+        for w in data.get('waiting') or []:
+            if isinstance(w, dict) and w.get('id') == item.get('id'):
+                w['attempts'] = attempts
+        _save(data)
+
+
+async def _tell_failed(item: dict[str, Any]) -> None:
+    try:
+        from cognitrix.tasks.automation import create_notification
+
+        await create_notification(str(item.get('user_key') or ''), "A held message couldn't be sent",
+                                  'It was tried several times after the usage limit reset. Send it again from the chat.',
+                                  session_id=str(item.get('session_id') or '') or None)
+    except Exception:  # noqa: BLE001
+        logger.debug('No alert for a failed held message', exc_info=True)
 
 
 async def waiting_loop(every: float = 30) -> None:
     """Send held messages once their time comes. Runs with the engine."""
     while True:
         try:
-            for item in _due(_now()):
-                try:
-                    await _send(item)
-                except Exception:  # noqa: BLE001 - one bad item must not stop the rest
-                    logger.exception('Could not send a held message')
+            await deliver_due()
         except Exception:  # noqa: BLE001
             logger.exception('Held message check failed')
         await asyncio.sleep(every)

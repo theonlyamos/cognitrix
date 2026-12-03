@@ -5722,6 +5722,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.harnessLimits.dontSend": "Ne pas l'envoyer",
   "ui.harnessLimits.gaugeLabel": "Limites du forfait {cli} : {state}",
   "ui.harnessLimits.geminiNote": "Gemini CLI n'indique pas son quota. Une carte s'affichera ici quand il sera épuisé.",
+  "ui.harnessLimits.heldGone": "Le message en attente n'a pas pu être annulé, donc rien d'autre n'a été envoyé. Il est peut-être déjà parti. ({reason})",
   "ui.harnessLimits.heldNote": "Il sera envoyé à {when}.",
   "ui.harnessLimits.inHoursMinutes": "dans {h} h {m} min",
   "ui.harnessLimits.inMinutes": "dans {m} min",

@@ -1777,8 +1777,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         } else {
           setMessages(messagesRef.current.slice(0, replace.index));
         }
-        setRework(null);
-        setReworkError(null);
+        // A retry of a failed turn leaves an edit the person has open alone.
+        if (!opts.keepComposer) {
+          setRework(null);
+          setReworkError(null);
+        }
       }
       clearStopFallback();
       turnGenerationRef.current += 1;
@@ -2394,18 +2397,35 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     ? realtimeLive
     : { ...classicLive, engine: null, fallback: liveVoice && liveEngine === 'realtime' ? liveFallback : null };
 
-  // The chat's coding agent CLI ran out of usage: send the unanswered
-  // message on another model for now (the picked model stays for this chat).
+  // The chat's coding agent CLI ran out of usage: answer the failed turn on
+  // another model (the picked model stays for this chat). Only a turn that
+  // got no answer is retried, and it's retried as itself: the failed reply
+  // is rewound and the same message (with its uploads) goes again, whatever
+  // is in the chat box or being edited right now.
   const turnProvider = chatModel?.provider || currentAgent?.llm?.provider || '';
-  // Only a message that got no answer is sent again: the limit may have run
-  // out in another chat while this one's last turn finished fine.
-  const lastShown = [...messages].reverse().find((m) => m.role !== 'tool' && !m.steered);
-  const unanswered = !!lastShown && (isUserTurn(lastShown) || (lastShown.role === 'assistant' && !!lastShown.failed));
-  const lastAsked = unanswered ? [...messages].reverse().find(isUserTurn)?.content || '' : '';
+  const failedTurn = (() => {
+    const all = messages;
+    let last = all.length - 1;
+    while (last >= 0 && (all[last].role === 'tool' || all[last].steered)) last -= 1;
+    const tail = all[last];
+    if (!tail || !(isUserTurn(tail) || (tail.role === 'assistant' && tail.failed))) return null;
+    let index = last;
+    while (index >= 0 && !isUserTurn(all[index])) index -= 1;
+    if (index < 0) return null;
+    return {
+      index,
+      turn: all.slice(0, index).filter(isUserTurn).length,
+      expected: all[index].content,
+      keep: carriesUploads(all, index),
+      text: all[index].content.replace(/\n?📎 .*$/s, ''),
+    };
+  })();
   const useInstead = (next: ChatModel) => {
     changeChatModel(next);
     chatModelRef.current = next;
-    if (lastAsked && !busy) void send(lastAsked);
+    if (!failedTurn || busy) return;
+    const { text, ...turn } = failedTurn;
+    void send(text, 'chat', turn, { keepComposer: true });
   };
   const composer = (
     <div className="relative mx-auto max-w-3xl">
@@ -2414,7 +2434,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         model={chatModel?.model || currentAgent?.llm?.model}
         agentLlm={currentAgent?.llm}
         sessionId={activeSessionId}
-        lastText={lastAsked}
+        failedTurn={failedTurn ? { turn: failedTurn.turn, text: failedTurn.text } : null}
         busy={busy}
         onUse={useInstead}
       />

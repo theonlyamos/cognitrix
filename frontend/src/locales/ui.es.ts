@@ -5722,6 +5722,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.harnessLimits.dontSend": "No enviarlo",
   "ui.harnessLimits.gaugeLabel": "Límites del plan de {cli}: {state}",
   "ui.harnessLimits.geminiNote": "Gemini CLI no informa de su cuota. Verás una tarjeta aquí cuando se agote.",
+  "ui.harnessLimits.heldGone": "No se pudo cancelar el mensaje en espera, así que no se envió nada más. Puede que ya se haya enviado. ({reason})",
   "ui.harnessLimits.heldNote": "Se enviará a las {when}.",
   "ui.harnessLimits.inHoursMinutes": "en {h} h {m} min",
   "ui.harnessLimits.inMinutes": "en {m} min",

@@ -187,9 +187,17 @@ export function LimitsGauge({ provider }: { provider: string | null | undefined 
 interface Fallbacks {
   plans: { provider: string; model: string; label: string; plan: string; left: number | null }[];
   api: { provider: string; model: string }[];
+  /** Whether this chat's model is out at all (a Sonnet chat isn't blocked by Fable's week). */
+  blocked?: boolean;
+  /** When it can go again: the same time a held message is sent at. */
+  back_at?: string | null;
+  window?: string;
 }
 
 interface Held { id: string; at: string; session_id: string }
+
+/** The chat's failed turn, as the server counts turns. */
+export interface FailedTurn { turn: number; text: string }
 
 const dismissKey = (cli: CliLimits) => `limitCardDismissed:${cli.key}:${cli.hit?.at || ''}`;
 
@@ -199,15 +207,15 @@ const dismissKey = (cli: CliLimits) => `limitCardDismissed:${cli.key}:${cli.hit?
  * model on an API key, any other model, or just dismiss.
  */
 export function OutOfUsageCard({
-  provider, model, agentLlm, sessionId, lastText, busy, onUse,
+  provider, model, agentLlm, sessionId, failedTurn, busy, onUse,
 }: {
   /** The provider this chat's turns run on (the agent's, or a model picked for the chat). */
   provider: string | null | undefined;
   model: string | null | undefined;
   agentLlm?: { provider?: string | null; model?: string | null } | null;
   sessionId: string | null;
-  /** The message that didn't get an answer, to send again. */
-  lastText: string;
+  /** The turn that didn't get an answer (null: nothing to send again). */
+  failedTurn: FailedTurn | null;
   busy: boolean;
   onUse: (next: ChatModel) => void;
 }) {
@@ -219,7 +227,11 @@ export function OutOfUsageCard({
   const [held, setHeld] = useState<Held | null>(null);
   const [error, setError] = useState('');
   const [dismissed, setDismissed] = useState(false);
+  const [working, setWorking] = useState(false);
   const wasBusy = useRef(busy);
+  // Answers that come back after the person moved to another chat are dropped.
+  const currentSid = useRef(sessionId);
+  currentSid.current = sessionId;
 
   // A turn that just ended may have run out: read the limits again.
   useEffect(() => {
@@ -228,12 +240,13 @@ export function OutOfUsageCard({
   }, [busy, on]);
 
   useEffect(() => {
+    setFallbacks(null);
     if (!cli || !hit) return;
     try { setDismissed(localStorage.getItem(dismissKey(cli)) === '1'); } catch { setDismissed(false); }
     let alive = true;
     api.get<Fallbacks>('/usage/harness-limits/fallbacks', { params: { provider: cli.key, model: model || '' } })
       .then((r) => { if (alive) setFallbacks(r.data); })
-      .catch(() => { if (alive) setFallbacks({ plans: [], api: [] }); });
+      .catch(() => { if (alive) setFallbacks({ plans: [], api: [], blocked: true }); });
     return () => { alive = false; };
     // Once per hit.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -242,7 +255,9 @@ export function OutOfUsageCard({
   // A held message stays cancellable whatever this chat's CLI shows now: the
   // hit may have cleared before it goes out, or the chat moved to another model.
   useEffect(() => {
-    if (!sessionId) { setHeld(null); return; }
+    setHeld(null);
+    setError('');
+    if (!sessionId) return;
     let alive = true;
     api.get<{ waiting: Held[] }>('/usage/harness-limits/waiting', { params: { session_id: sessionId } })
       .then((r) => { if (alive) setHeld(r.data?.waiting?.[0] ?? null); })
@@ -252,31 +267,56 @@ export function OutOfUsageCard({
   }, [sessionId, hit?.at, busy]);
 
   const hold = async () => {
-    if (!sessionId || !lastText) return;
+    const sid = sessionId;
+    if (!sid || !failedTurn || working) return;
     setError('');
+    setWorking(true);
     try {
-      // The chat's own model: its CLI's reset time, and what the message goes out on.
+      // The failed turn itself, on the model the chat is on now (pinned with it).
       const r = await api.post<Held>('/usage/harness-limits/waiting', {
-        session_id: sessionId, text: lastText, provider: provider || '', model: model || '',
+        session_id: sid, turn: failedTurn.turn, expected: failedTurn.text, provider: provider || '', model: model || '',
       });
-      setHeld(r.data);
+      if (currentSid.current === sid && r.data?.session_id === sid) setHeld(r.data);
     } catch (e) {
-      setError(errorMessage(e));
+      if (currentSid.current === sid) setError(errorMessage(e));
+    } finally {
+      setWorking(false);
     }
   };
-  const unhold = async () => {
-    if (!held) return;
+  /** Cancel the held message; false if it couldn't be (it may have gone out already). */
+  const unhold = async (): Promise<boolean> => {
+    const item = held;
+    const sid = sessionId;
+    if (!item) return true;
+    if (item.session_id !== sid) { setHeld(null); return false; }
     try {
-      await api.delete(`/usage/harness-limits/waiting/${encodeURIComponent(held.id)}`);
-      setHeld(null);
+      await api.delete(`/usage/harness-limits/waiting/${encodeURIComponent(item.id)}`);
+      if (currentSid.current === sid) setHeld(null);
+      return true;
     } catch (e) {
-      setError(errorMessage(e));
+      if (currentSid.current === sid) {
+        setHeld(null);
+        setError(tr('ui.harnessLimits.heldGone', { reason: errorMessage(e) }));
+      }
+      return false;
+    }
+  };
+  // One pending action per failed turn: answering it now takes it out of the
+  // queue first, so it can't go out a second time at the reset.
+  const use = async (next: ChatModel) => {
+    if (working) return;
+    setWorking(true);
+    try {
+      if (held && !(await unhold())) return;
+      onUse(next);
+    } finally {
+      setWorking(false);
     }
   };
 
   if (busy) return null;
-  if (!cli || !hit) {
-    if (!held) return null;
+  if (!cli || !hit || (fallbacks && fallbacks.blocked === false)) {
+    if (!held || held.session_id !== sessionId) return null;
     return (
       <div role="status" className="mx-auto mb-2 flex w-full max-w-[760px] flex-wrap items-center gap-2 rounded-[12px] border border-line bg-panel px-3.5 py-2 text-[12.5px] text-fg-dim">
         <span className="min-w-0 flex-1">{tr('ui.harnessLimits.heldNote', { when: resetClock(held.at) })}</span>
@@ -285,9 +325,12 @@ export function OutOfUsageCard({
       </div>
     );
   }
+  // Wait for the server's word on this model and its time before showing.
+  if (!fallbacks) return null;
   if (dismissed && !held) return null;
-  const clock = resetClock(hit.resets_at);
-  const windowLabel = cli.windows.find((w) => w.id === hit.window)?.label;
+  const backAt = fallbacks.back_at ?? null;
+  const clock = resetClock(backAt);
+  const windowLabel = cli.windows.find((w) => w.id === (fallbacks.window || hit.window))?.label;
   const dismiss = () => {
     try { localStorage.setItem(dismissKey(cli), '1'); } catch { /* this visit only */ }
     setDismissed(true);
@@ -313,25 +356,27 @@ export function OutOfUsageCard({
       <div className="mt-2.5 flex flex-wrap gap-1.5">
         {held ? (
           <button type="button" onClick={() => void unhold()} className={btn}>{tr('ui.harnessLimits.dontSend')}</button>
-        ) : hit.resets_at && sessionId && lastText ? (
-          <button type="button" onClick={() => void hold()}
+        ) : backAt && sessionId && failedTurn ? (
+          <button type="button" disabled={working} onClick={() => void hold()}
             className="inline-flex min-h-11 items-center rounded-lg bg-accent px-3 text-[12.5px] font-medium text-accent-foreground hover:brightness-105 md:min-h-8">
             {tr('ui.harnessLimits.sendAt', { when: clock })}
           </button>
         ) : null}
         {fallbacks?.plans.map((p) => (
-          <button key={`plan:${p.provider}`} type="button" onClick={() => onUse({ provider: p.provider, model: p.model })} className={btn}
+          <button key={`plan:${p.provider}`} type="button" disabled={working}
+            onClick={() => void use({ provider: p.provider, model: p.model })} className={btn}
             title={p.left !== null ? tr('ui.harnessLimits.planLeft', { n: p.left }) : undefined}>
             {tr('ui.harnessLimits.usePlan', { name: p.plan ? `${p.label} · ${p.plan}` : p.label })}
           </button>
         ))}
         {fallbacks?.api.map((a) => (
-          <button key={`api:${a.provider}`} type="button" onClick={() => onUse({ provider: a.provider, model: a.model })} className={btn}>
+          <button key={`api:${a.provider}`} type="button" disabled={working}
+            onClick={() => void use({ provider: a.provider, model: a.model })} className={btn}>
             {tr('ui.harnessLimits.useApi', { model: modelName(a.model) || a.model, provider: PROVIDER_LABELS[a.provider] || a.provider })}
           </button>
         ))}
         <ChatModelPicker agentLlm={agentLlm} value={null} forceShow buttonLabel={tr('ui.harnessLimits.anotherModel')}
-          onChange={(next) => { if (next) onUse(next); }} />
+          onChange={(next) => { if (next) void use(next); }} />
         <button type="button" onClick={dismiss} className={cn(composerBtn, 'px-2.5')}>{tr('ui.harnessLimits.dismiss')}</button>
       </div>
       {fallbacks && !fallbacks.plans.length && !fallbacks.api.length && (
