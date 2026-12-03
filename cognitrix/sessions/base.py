@@ -1442,6 +1442,10 @@ class Session(Model):
                                 agent, interface, output, tool_context, turn_folders, inherited_folders,
                                 record_history, turn_sandbox, browser_turn),
                             show_tool=self._cli_tool_cards(agent, interface, output, record_history),
+                            works_elsewhere=(
+                                str(turn_device.get('name') or 'your paired computer')
+                                if isinstance(turn_device, dict) and turn_device
+                                else "the agent's sandbox computer" if turn_sandbox else ''),
                             approve=lambda name, params: agent.manager.approve_cli_action(
                                 _harness.HARNESSES[_turn_provider].label, name, params,
                                 interface=interface, folders=tuple(inherited_folders or turn_folders or ()),
@@ -2043,6 +2047,7 @@ class Session(Model):
         if interface not in ('web', 'ws', 'task'):
             return None
         started: dict[str, dict[str, Any]] = {}
+        saved: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}  # id -> (call entry, result entry)
 
         async def show(card: dict[str, Any]) -> None:
             cid = card['id']
@@ -2050,6 +2055,18 @@ class Session(Model):
                 started[cid] = card
                 await output({'type': 'tool', 'status': 'started', 'tool_name': card['name'],
                               'tool_call_id': cid, 'params': _tool_preview(card.get('params') or {})})
+                if record_history:
+                    # Saved as it starts, in the order the calls start, as stopped
+                    # until it finishes: a turn stopped mid-call keeps its card.
+                    call_entry = {
+                        'role': 'assistant', 'name': agent.name, 'type': 'tool_calls', 'content': '',
+                        'tool_calls': [{'name': card['name'], 'tool_call_id': cid,
+                                        'arguments': card.get('params') or {}}],
+                    }
+                    result_entry = {'role': 'tool', 'tool_call_id': cid, 'content': '',
+                                    'outcome': {'status': 'stopped', 'text': ''}}
+                    self.update_history([call_entry, result_entry])
+                    saved[cid] = (call_entry, result_entry)
                 return
             first = started.pop(cid, card)
             failed = card['status'] == 'error'
@@ -2057,16 +2074,22 @@ class Session(Model):
             await output({'type': 'tool', 'status': 'error' if failed else 'completed', 'tool_name': card['name'],
                           'tool_call_id': cid, 'result': _tool_preview(result)})
             if record_history:
-                # Like a lent tool's call: the call and its result go in together.
-                self.update_history({
-                    'role': 'assistant', 'name': agent.name, 'type': 'tool_calls', 'content': '',
-                    'tool_calls': [{'name': card['name'], 'tool_call_id': cid,
-                                    'arguments': card.get('params') or first.get('params') or {}}],
-                })
-                self.update_history({
-                    'role': 'tool', 'tool_call_id': cid, 'content': result,
-                    'outcome': {'status': 'error' if failed else 'success', 'text': result},
-                })
+                entries = saved.pop(cid, None)
+                if entries is None:
+                    # Never shown starting: the call and its result go in together.
+                    self.update_history([
+                        {'role': 'assistant', 'name': agent.name, 'type': 'tool_calls', 'content': '',
+                         'tool_calls': [{'name': card['name'], 'tool_call_id': cid,
+                                         'arguments': card.get('params') or first.get('params') or {}}]},
+                        {'role': 'tool', 'tool_call_id': cid, 'content': result,
+                         'outcome': {'status': 'error' if failed else 'success', 'text': result}},
+                    ])
+                    return
+                # Updated in place by its id, so parallel calls keep their order.
+                call_entry, result_entry = entries
+                call_entry['tool_calls'][0]['arguments'] = card.get('params') or first.get('params') or {}
+                result_entry['content'] = result
+                result_entry['outcome'] = {'status': 'error' if failed else 'success', 'text': result}
 
         return show
 

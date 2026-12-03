@@ -4,6 +4,7 @@ OpenCode, Antigravity CLI): their permission prompts become Cognitrix cards.
 Fake CLIs speak each protocol on stdio: they ask about a command and a file
 change, and say what they were told."""
 
+import json
 import os
 import stat
 import sys
@@ -293,3 +294,88 @@ def test_acp_tool_calls_become_cards():
         ('a', 'started', 'Run command'), ('a', 'done', 'Run command'), ('c', 'error', 'notion-search')]
     assert cards[0]['params'] == {'title': 'ls -la', 'command': 'ls -la'} and cards[1]['result'] == 'a.py'
     assert got[-1].context == 4000 and got[-1].window == 1000000
+
+
+def test_acp_updates_add_up_by_call_id():
+    """Updates bring only what changed: input from an in-progress update and
+    output from a later one both reach the finished card."""
+    got: list = []
+    turn = rpc.AcpTurn(key='copilot-cli', label='Copilot CLI', emit=got.extend, approve=None,
+                       lent=frozenset(), event_type=h.Event)
+
+    def update(**u):
+        turn.on_notification('session/update', {'sessionId': 'S', 'update': u})
+
+    update(sessionUpdate='tool_call', toolCallId='a', title='Run', kind='execute', status='pending')
+    update(sessionUpdate='tool_call_update', toolCallId='a', status='in_progress', rawInput={'command': 'make'})
+    update(sessionUpdate='tool_call_update', toolCallId='a', status='in_progress',
+           content=[{'type': 'content', 'content': {'type': 'text', 'text': 'built'}}])
+    update(sessionUpdate='tool_call_update', toolCallId='a', status='completed')
+    cards = [e.tool for e in got if e.tool]
+    assert cards[-1]['status'] == 'done' and cards[-1]['result'] == 'built'
+    assert cards[-1]['params'] == {'title': 'Run', 'command': 'make'}
+    assert [c['status'] for c in cards] == ['started', 'started', 'done']
+
+
+def _codex_item(turn, method, **item):
+    turn.on_notification(method, {'item': item})
+
+
+def test_codex_mcp_errors_sub_agents_and_stopped_turns():
+    got: list = []
+    turn = rpc.CodexTurn(label='Codex', emit=got.extend, approve=None, event_type=h.Event)
+    # A failed MCP call that explains itself in result.content, with error empty.
+    _codex_item(turn, 'item/started', type='mcpToolCall', id='m', server='github', tool='create_issue', arguments={})
+    _codex_item(turn, 'item/completed', type='mcpToolCall', id='m', server='github', tool='create_issue',
+                arguments={}, status='failed', error=None,
+                result={'content': [{'type': 'text', 'text': 'Not allowed'}], 'isError': True})
+    # A sub-agent call.
+    _codex_item(turn, 'item/started', type='collabAgentToolCall', id='s', tool='spawn_agent', prompt='Look',
+                status='inProgress')
+    _codex_item(turn, 'item/completed', type='collabAgentToolCall', id='s', tool='spawn_agent', prompt='Look',
+                status='completed', agentsStates={'t2': {'status': 'completed', 'message': 'Found it'}})
+    # A command still running when the turn is stopped.
+    _codex_item(turn, 'item/started', type='commandExecution', id='c', command='sleep 9')
+    turn.on_notification('turn/completed', {'turn': {'status': 'interrupted'}})
+    cards = [e.tool for e in got if e.tool]
+    assert (cards[1]['status'], cards[1]['result']) == ('error', 'Not allowed')
+    assert cards[2]['name'] == 'Start sub-agent' and cards[3]['result'] == 't2: completed - Found it'
+    assert (cards[-1]['id'], cards[-1]['status'], cards[-1]['name']) == ('c', 'error', 'Run command')
+
+
+def test_codex_exec_sub_agent_and_mcp_error_lines():
+    lines = [
+        {'type': 'item.completed', 'item': {'id': 'm', 'type': 'mcp_tool_call', 'server': 's', 'tool': 't',
+                                            'arguments': {}, 'status': 'failed', 'error': None,
+                                            'result': {'content': [{'type': 'text', 'text': 'Bad input'}]}}},
+        {'type': 'item.started', 'item': {'id': 'x', 'type': 'collab_tool_call', 'tool': 'wait'}},
+    ]
+    events = [e for line in lines for e in h.parse_line('codex', json.dumps(line))]
+    cards = [e.tool for e in events if e.tool]
+    assert cards[0]['status'] == 'error' and cards[0]['result'] == 'Bad input'
+    assert cards[-1]['name'] == 'Wait for sub-agents' and cards[-1]['status'] == 'started'
+
+
+async def test_codex_writes_only_where_no_read_only_folder_sits_inside(monkeypatch):
+    sent: dict = {}
+
+    class FakePeer:
+        closed = False
+
+        async def request(self, method, params, timeout=None):
+            sent[method] = params
+            if method == 'thread/start':
+                return {'thread': {'id': 'T'}}
+            if method == 'turn/start':
+                turn.on_notification('turn/completed', {'turn': {'status': 'completed'}})
+                return {'turn': {'id': 'U'}}
+            return {}
+
+        def notify(self, *a):
+            pass
+
+    turn = rpc.CodexTurn(label='Codex', emit=lambda e: None, approve=None, event_type=h.Event)
+    await turn.run(FakePeer(), cwd='/w', extra_dirs=['/x'], model='', resume=None, text='hi', full_text='hi',
+                   mcp_servers=[], writable_roots=[])
+    assert sent['thread/start']['sandbox'] == 'read-only'
+    assert sent['turn/start']['sandboxPolicy'] == {'type': 'readOnly'}

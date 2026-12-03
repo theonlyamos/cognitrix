@@ -46,15 +46,17 @@ def mcp_name(name: str) -> str:
     return re.sub(r'[^A-Za-z0-9_-]', '_', str(name or '').strip())[:64]
 
 
-def lendable(tool_dicts: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Tools in the model-call format, as MCP tool definitions, minus OWN_TOOLS."""
+def lendable(tool_dicts: list[dict[str, Any]], also: frozenset[str] = frozenset()) -> list[dict[str, Any]]:
+    """Tools in the model-call format, as MCP tool definitions, minus OWN_TOOLS
+    (except those named in ``also``)."""
     out, seen = [], set()
+    also_keys = {a.lower() for a in also}
     for item in tool_dicts or []:
         fn = item.get('function') if isinstance(item, dict) else None
         if not isinstance(fn, dict) or not fn.get('name'):
             continue
         name = mcp_name(fn['name'])
-        if name.lower() in OWN_TOOLS or name == APPROVE_TOOL or name in seen:
+        if (name.lower() in OWN_TOOLS and name.lower() not in also_keys) or name == APPROVE_TOOL or name in seen:
             continue
         seen.add(name)
         schema = fn.get('parameters')

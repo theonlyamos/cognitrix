@@ -118,6 +118,10 @@ class TurnInfo:
     show_tool: Any = None
     """async (card update) -> None: shows a call the CLI made itself as a tool card
     (harness_tools.call's shape, with a chat-wide id). None: no cards here."""
+    works_elsewhere: str = ''
+    """Where this chat's files and commands run when it isn't this computer
+    ("the agent's sandbox computer", a paired PC's name). The CLI runs here, so
+    it only reads the chat's folders, and makes changes with the lent tools."""
 
 
 turn: contextvars.ContextVar[TurnInfo | None] = contextvars.ContextVar('harness_turn', default=None)
@@ -200,30 +204,112 @@ def installed() -> dict[str, str]:
     return found
 
 
-def extra_folders(chat_folders: tuple[Any, ...], cwd: str, mode: str) -> list[str]:
-    """The chat's other folders, for the CLI's "add a directory" option: it
-    starts in the primary one (``cwd``). Each CLI lets the run change files
-    in a folder it was given, so a read-only folder goes along only when the
-    whole run is read only. The apps folder every agent may build apps in
-    comes last."""
+READ_TOOLS = frozenset({'Read', 'Glob', 'Grep'})
+"""Cognitrix's own file tools lent for read-only folders the CLI isn't given:
+they check each folder's access, so the CLI can read those folders but not
+change them."""
+
+
+def extra_folders(chat_folders: tuple[Any, ...], cwd: str, mode: str,
+                  key: str = '') -> tuple[list[str], list[Any]]:
+    """(folders for the CLI's "add a directory" option, read-only folders held back).
+
+    The CLI starts in the primary folder (``cwd``). Writable folders always go
+    along. A read-only one goes along only where the CLI can't change it there:
+    in a read-only run, or an 'ask' run, where Cognitrix answers every write it
+    asks about and refuses those (Agent.approve_cli_action). Codex is never
+    given one (its sandbox reads everywhere and only limits writes, and a folder
+    it is given is writable). Anywhere else it is held back, and the CLI reads
+    it through Cognitrix's own file tools (READ_TOOLS). Claude Code's path deny
+    rules aren't used: they don't hold for absolute Windows paths. The apps
+    folder every agent may build apps in comes last."""
     from cognitrix.common import folders as folder_paths
 
     seen = {os.path.normcase(os.path.abspath(cwd))}
     out: list[str] = []
+    held: list[Any] = []
 
-    def add(path: str) -> None:
-        key = os.path.normcase(os.path.abspath(path))
-        if key not in seen:
-            seen.add(key)
-            out.append(path)
+    def fresh(path: str) -> bool:
+        k = os.path.normcase(os.path.abspath(path))
+        if k in seen:
+            return False
+        seen.add(k)
+        return True
 
     for folder in chat_folders:
-        if folder.writable or mode == 'read_only':
-            add(str(folder.root))
+        path = str(folder.root)
+        if folder.writable:
+            if fresh(path):
+                out.append(path)
+        elif key != 'codex' and mode in ('read_only', 'ask'):
+            if fresh(path):
+                out.append(path)
+        elif key != 'codex' and os.path.normcase(os.path.abspath(path)) not in seen:
+            held.append(folder)
+    held = [f for f in held if os.path.normcase(os.path.abspath(str(f.root))) not in seen]
     apps_dir = str(folder_paths.apps_root())
-    if any(f.path == apps_dir and f.writable for f in folder_paths.with_apps_folder(chat_folders)):
-        add(apps_dir)
+    if any(f.path == apps_dir and f.writable for f in folder_paths.with_apps_folder(chat_folders)) and fresh(apps_dir):
+        out.append(apps_dir)
+    return out, held
+
+
+def _key(path: Any) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _within(path: Any, root: Any) -> bool:
+    p, r = _key(path), _key(root)
+    try:
+        return os.path.commonpath([p, r]) == r
+    except ValueError:  # other drives on Windows
+        return False
+
+
+def nested_read_only(chat_folders: tuple[Any, ...]) -> list[tuple[Any, Any]]:
+    """(read-only folder, writable folder it sits in) pairs. A CLI given the
+    writable folder could change the read-only one inside it (a CLI's folder
+    options are whole-folder): those turns need Cognitrix to check each change."""
+    out = []
+    for inner in chat_folders:
+        if inner.writable:
+            continue
+        outer = next((f for f in chat_folders if f.writable and _key(f.root) != _key(inner.root)
+                      and _within(inner.root, f.root)), None)
+        if outer is not None:
+            out.append((inner, outer))
     return out
+
+
+def writable_roots(cwd: str, extra_dirs: list[str], nested: list[tuple[Any, Any]]) -> list[str]:
+    """The folders a sandboxing CLI (Codex) may write without asking: those
+    with no read-only folder inside them. Changes elsewhere are asked about,
+    and Cognitrix refuses the read-only ones."""
+    return [d for d in [cwd, *extra_dirs] if not any(_within(inner.root, d) for inner, _outer in nested)]
+
+
+def checked_approver(approve: Any, standing: str) -> Any:
+    """``approve`` for a turn switched to 'ask' only to guard read-only
+    folders inside writable ones: file changes are still checked folder by
+    folder (Agent.approve_cli_action), the rest is answered as ``standing``
+    ('full': yes without a card; 'edit': as usual)."""
+    async def ask(name: str, params: dict[str, Any]) -> tuple[bool, str]:
+        params = params if isinstance(params, dict) else {}
+        writes = str(name or '').casefold() in ('edit', 'write', 'multiedit', 'notebookedit', 'delete')
+        if standing == 'full' and not writes:
+            return True, ''
+        return await approve(name, params)
+    return ask
+
+
+def read_only_note(held: list[Any], lent: list[str]) -> str:
+    """Tells the CLI which folders it reads through Cognitrix's tools."""
+    names = ', '.join(f'"{f.label}" ({f.path})' for f in held)
+    tools = ', '.join(t for t in ('Read', 'Glob', 'Grep') if t in lent)
+    if not tools:
+        return (f'These folders in this chat are read only and not open to you here: {names}. '
+                'Say so if you need something from them.\n\n')
+    return (f'These folders in this chat are read only: {names}. Your own file tools can\'t reach them; '
+            f'read them with the {tools} tools from the MCP server "cognitrix". Don\'t try to change them.\n\n')
 
 
 def fast_mode_for(llm: Any) -> bool:
@@ -505,13 +591,14 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
         return argv, env
     if key == 'codex':
         sandbox = {'read_only': 'read-only', 'edit': 'workspace-write', 'full': 'danger-full-access'}[mode]
+        # --add-dir belongs to `exec` itself: `exec resume` rejects it, so it
+        # goes before the subcommand.
+        dirs = [a for d in extra_dirs for a in ('--add-dir', d)]
         if resume:
-            argv = [program, 'exec', 'resume', '--json', '--skip-git-repo-check',
+            argv = [program, 'exec', *dirs, 'resume', '--json', '--skip-git-repo-check',
                     '-c', f'sandbox_mode="{sandbox}"']
         else:
-            argv = [program, 'exec', '--json', '--skip-git-repo-check', '--sandbox', sandbox, '-C', cwd]
-        for d in extra_dirs:
-            argv += ['--add-dir', d]
+            argv = [program, 'exec', '--json', '--skip-git-repo-check', '--sandbox', sandbox, '-C', cwd, *dirs]
         if model:
             argv += ['-m', model]
         if effort in ('minimal', 'low', 'medium', 'high', 'xhigh'):
@@ -695,6 +782,8 @@ class Event:
     """The turn's usage split by model, when the CLI says (Claude Code)."""
     window: int = 0
     """The context window of the model the CLI used, when it says."""
+    windows: dict[str, int] | None = None
+    """Each model's context window, when the CLI says (Claude Code)."""
     barrier: Any = None
     """A future to resolve once what was shown so far has gone out (a lent tool is about to show its card)."""
 
@@ -790,9 +879,9 @@ def parse_line(key: str, line: str) -> list[Event]:
             counts = _claude_counts(e.get('usage') or {})
             models = {str(name): u for name, u in (e.get('modelUsage') or {}).items() if isinstance(u, dict)}
             by_model = {name: _claude_counts(u, camel=True) for name, u in models.items()} or None
-            lead = max(models, key=lambda m: _int(models[m].get('outputTokens')), default='')
+            windows = {name: _int(u.get('contextWindow')) for name, u in models.items() if _int(u.get('contextWindow'))}
             events = [Event(session=str(e.get('session_id') or ''), usage=counts, by_model=by_model,
-                            window=_int(models[lead].get('contextWindow')) if lead else 0)]
+                            windows=windows or None)]
             if e.get('is_error') or (e.get('subtype') not in (None, 'success')):
                 events.append(Event(error=_short(e.get('result') or e.get('subtype') or 'Claude Code failed', 400)))
             else:
@@ -825,10 +914,13 @@ def parse_line(key: str, line: str) -> list[Event]:
             server, tool, args = item.get('server'), item.get('tool'), item.get('arguments')
             if not done:
                 return [_started(iid, tool, args, server=server)]
-            err = item.get('error')
-            failed = item.get('status') == 'failed' or bool(err)
-            result = (err.get('message') if isinstance(err, dict) else err) if failed else item.get('result')
+            failed, result = harness_tools.mcp_result(item)
             return [_finished(iid, tool, args, server=server, failed=failed, result=result)]
+        if kind == 'collab_tool_call' and t in ('item.started', 'item.completed'):
+            tool, args, failed, result = harness_tools.codex_collab(item)
+            if not done:
+                return [_started(iid, tool, args)]
+            return [_finished(iid, tool, args, failed=failed, result=result)]
         if kind == 'web_search' and t in ('item.started', 'item.completed'):
             params = {'query': item.get('query')}
             return [_finished(iid, 'web_search', params) if done else _started(iid, 'web_search', params)]
@@ -1081,14 +1173,24 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         chat_folders = tuple(info.folders) if info is not None and info.folders else folder_paths.active_folders()
         primary = next((f for f in chat_folders if getattr(f, 'primary', False)), chat_folders[0] if chat_folders else None)
         cwd = str(primary.root) if primary is not None else str(folder_paths.primary_folder())
-        if primary is not None and mode != 'read_only' and not primary.writable:
+        elsewhere = info.works_elsewhere if info is not None else ''
+        if elsewhere and mode != 'read_only':
+            # Resolved before any folder goes to the CLI: it runs on this
+            # computer, and must not write the host copies of the chat's folders.
+            mode = 'read_only'
+            note = (f"This chat's files and commands are on {elsewhere}, and {harness.label} runs on this "
+                    "computer, so it only reads here and makes changes with Cognitrix's tools.\n")
+            response.add_reasoning_chunk(note)
+            response.current_chunk = '<think>' + note
+            in_reasoning = True
+            yield response
+        elif primary is not None and mode != 'read_only' and not primary.writable:
             mode = 'read_only'
             note = f"'{primary.label}' is read only in this chat, so {harness.label} can't change files.\n"
             response.add_reasoning_chunk(note)
             response.current_chunk = '<think>' + note
             in_reasoning = True
             yield response
-        extra_dirs = extra_folders(chat_folders, cwd, mode)
 
         model = str(getattr(llm, 'model', '') or '').strip()
         if model in ('default', 'auto') and key != 'copilot-cli':
@@ -1107,10 +1209,31 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             resume, text = None, first_message(instructions, earlier, new_message)
         new_session = str(uuid.uuid4()) if harness.resumes_with_new_id and not resume else None
 
-        # Lend the CLI this agent's own tools for the turn (harness_bridge.py).
-        lent = (lendable(list(info.tools))
+        # A read-only folder inside a writable one: the CLIs only take whole
+        # folders, so Cognitrix answers this turn's file changes (or, with
+        # nobody to answer, the turn only reads).
+        nested = nested_read_only(chat_folders) if mode != 'read_only' else []
+        approver = info.approve if info is not None else None
+        if nested and mode in ('edit', 'full'):
+            inner, outer = nested[0]
+            if key in ASK_HARNESSES and approver is not None:
+                approver, mode = checked_approver(approver, mode), 'ask'
+                note = (f"'{inner.label}' is read only inside '{outer.label}', so Cognitrix checks "
+                        f"each change {harness.label} makes this turn.\n")
+            else:
+                mode = 'read_only'
+                note = (f"'{inner.label}' is read only inside '{outer.label}', and {harness.label} can't "
+                        "keep out of it on its own, so it only reads this turn.\n")
+            response.add_reasoning_chunk(note)
+            response.current_chunk = ('' if in_reasoning else '<think>') + note
+            in_reasoning = True
+            yield response
+        can_ask = mode == 'ask' and key in ASK_HARNESSES and info is not None and approver is not None
+        extra_dirs, held = extra_folders(chat_folders, cwd, mode if mode != 'ask' or can_ask else 'edit', key)
+        # Lend the CLI this agent's own tools for the turn (harness_bridge.py),
+        # and its file reading tools for read-only folders the CLI isn't given.
+        lent = (lendable(list(info.tools), also=READ_TOOLS if held else frozenset())
                 if info is not None and info.call_tool is not None and key not in NO_TOOL_HARNESSES else [])
-        can_ask = mode == 'ask' and key in ASK_HARNESSES and info is not None and info.approve is not None
         asking = can_ask and key in PROMPT_TOOL_HARNESSES
         # The other CLIs ask over their own protocol, for this turn (harness_rpc.py).
         rpc = can_ask and key in harness_rpc.RPC_KEYS
@@ -1133,7 +1256,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
 
             try:
                 bridge = await Bridge(
-                    tools=lent, call_tool=call_lent, approve=info.approve if asking else None,
+                    tools=lent, call_tool=call_lent, approve=approver if asking else None,
                     context=contextvars.copy_context(),
                 ).start()
             except Exception as exc:  # noqa: BLE001 - the turn still works without them
@@ -1141,8 +1264,10 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                 bridge = None
         if mode == 'ask' and not rpc and not (asking and bridge is not None):
             # Nobody to ask. 'edit' lets the CLI change files in the folder and
-            # refuses whatever it would have asked about.
-            mode = 'edit'
+            # refuses whatever it would have asked about; with a read-only
+            # folder inside a writable one, the turn only reads.
+            mode = 'read_only' if nested else 'edit'
+            extra_dirs, held = extra_folders(chat_folders, cwd, mode, key)
         if bridge is not None and key in ('claude-code', 'gemini-cli', 'copilot-cli'):
             # In the data folder: Gemini CLI refuses settings from a shared temp folder.
             folder = _store_file().parent
@@ -1165,6 +1290,11 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             full_text = tools_note(harness.label, bridge.tool_names()) + full_text
             if not resume:
                 text = tools_note(harness.label, bridge.tool_names()) + text
+        if held:
+            note = read_only_note(held, bridge.tool_names() if bridge is not None else [])
+            full_text = note + full_text
+            if not resume:
+                text = note + text
 
         fast = fast_mode_for(llm)
         fast_file = None
@@ -1187,7 +1317,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         proc = _spawn(argv, None if rpc else stdin_message(key, text), cwd, env_extra, loop, queue)
         if rpc:
             driver = harness_rpc.driver_for(
-                key, label=harness.label, emit=events.put_nowait, approve=info.approve,
+                key, label=harness.label, emit=events.put_nowait, approve=approver,
                 lent=frozenset(t['name'] for t in lent), event_type=Event)
             peer = harness_rpc.Peer(proc, queue, jsonrpc=key != 'codex', on_request=driver.on_request,
                                     on_notification=driver.on_notification)
@@ -1198,6 +1328,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                 try:
                     running = loop.create_task(driver.run(
                         peer, cwd=cwd, extra_dirs=list(extra_dirs), model=model, effort=effort,
+                        writable_roots=writable_roots(cwd, list(extra_dirs), nested),
                         resume=resume, text=text, full_text=full_text, mcp_servers=session_servers))
                     try:
                         # A CLI that dies mid-turn ends the turn instead of leaving it waiting.
@@ -1219,14 +1350,21 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             helpers.append(loop.create_task(drive()))
         else:
             async def pump() -> None:
-                while True:
-                    line = await queue.get()
-                    if line is None:
-                        break
-                    parsed = parse_line(key, line)
-                    if parsed:
-                        events.put_nowait(parsed)
-                events.put_nowait(None)
+                # Always ends the turn: a line that breaks the reader fails the
+                # turn at once instead of leaving it waiting for the time limit.
+                try:
+                    while True:
+                        line = await queue.get()
+                        if line is None:
+                            break
+                        parsed = parse_line(key, line)
+                        if parsed:
+                            events.put_nowait(parsed)
+                except Exception as exc:  # noqa: BLE001 - shown in the chat
+                    logger.exception('Could not read %s output', harness.label)
+                    events.put_nowait([Event(error=_short(f'could not read its output ({exc})', 400))])
+                finally:
+                    events.put_nowait(None)
 
             helpers.append(loop.create_task(pump()))
         # ACP streams text in pieces even for CLIs whose one-shot output is whole messages.
@@ -1234,6 +1372,10 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         session = resume or new_session or ''
         usage: dict[str, int] | None = None
         by_model: dict[str, dict[str, int]] | None = None
+        windows: dict[str, int] = {}
+        step_models: dict[str, dict[str, int]] = {}
+        step_context: dict[str, int] = {}
+        """Per-call usage added up by the model each call used (Copilot)."""
         used_model = ''
         context = 0
         window = 0
@@ -1263,6 +1405,9 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             card = {**call, 'id': f"cli_{turn_tag}_{call['id'] or calls}"}
             if call['status'] == 'started':
                 if card['id'] in running:
+                    # A later update with more of its input: kept for the finished card.
+                    if card['params']:
+                        running[card['id']]['params'] = {**running[card['id']]['params'], **card['params']}
                     return []
                 calls += 1
                 running[card['id']] = card
@@ -1293,8 +1438,16 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                         usage = {k: usage.get(k, 0) + event.usage.get(k, 0) for k in {*usage, *event.usage}}
                     else:
                         usage = dict(event.usage)
+                    if event.usage_step and event.model:
+                        if event.context:
+                            step_context[event.model] = event.context
+                        had = step_models.get(event.model, {})
+                        step_models[event.model] = {k: had.get(k, 0) + event.usage.get(k, 0)
+                                                    for k in {*had, *event.usage}}
                 if event.by_model:
                     by_model = event.by_model
+                if event.windows:
+                    windows.update(event.windows)
                 if event.model:
                     used_model = event.model
                 if event.context:
@@ -1339,6 +1492,15 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                     else:
                         continue
                 if event.barrier is not None:
+                    if pending:
+                        # Whole-message text before a lent call was a progress
+                        # note: it goes above the call's card, not after it.
+                        note = pending.strip() + '\n'
+                        pending = ''
+                        response.add_reasoning_chunk(note)
+                        response.current_chunk = note if in_reasoning else '<think>' + note
+                        in_reasoning = True
+                        yield response
                     if in_reasoning:
                         response.current_chunk = '\n</think>\n'
                         in_reasoning = False
@@ -1401,16 +1563,24 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
 
             # How full the CLI's context is: its latest model call's input when it
             # says; else the turn's own count when the turn was one call.
+            # 0 means not known: the chat shows no meter rather than a guess.
             seen = context or (_int(usage.get('prompt_tokens')) if not calls else 0)
-            fill = {'context_tokens': seen, **({'context_window': window} if window else {})}
             main = used_model or model
-            if by_model:
-                biggest = max(by_model, key=lambda m: by_model[m].get('prompt_tokens', 0))
-                lead = main if main in by_model else biggest
-                for name, counts in by_model.items():
+            split = by_model or (step_models if len(step_models) > 1 else None)
+            if split:
+                biggest = max(split, key=lambda m: split[m].get('prompt_tokens', 0))
+                lead = main if main in split else biggest
+                # The window of the model the meter is about, not of a helper model's.
+                lead_window = windows.get(lead) or (window if not windows else 0)
+                fill = {'context_tokens': step_context.get(lead, seen) if split is step_models else seen,
+                        **({'context_window': lead_window} if lead_window else {})}
+                for name, counts in split.items():
                     usage_log.note_model_name(name)
-                    record_usage({**counts, **(fill if name == lead else {'context_tokens': 0})})
+                    # Helper models' calls count, but say nothing about the context.
+                    record_usage({**counts, **(fill if name == lead else {'context_skip': True})})
                 return
+            own_window = windows.get(main) or window or (max(windows.values()) if len(windows) == 1 else 0)
+            fill = {'context_tokens': seen, **({'context_window': own_window} if own_window else {})}
             if main != model:
                 usage_log.note_model_name(main)
             record_usage({**usage, **fill})

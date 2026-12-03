@@ -49,6 +49,9 @@ _LABELS = {
     'search_web': 'Web search',
     # The CLI's own bookkeeping
     'task': 'Sub-agent', 'agent': 'Sub-agent',
+    # Codex sub-agents (collab tool calls)
+    'spawn_agent': 'Start sub-agent', 'send_input': 'Message sub-agent', 'wait': 'Wait for sub-agents',
+    'close_agent': 'Close sub-agent',
     'todowrite': 'Update to-do list', 'todoread': 'Read to-do list', 'write_todos': 'Update to-do list',
     'todo_list': 'Update to-do list', 'update_plan': 'Update plan', 'exitplanmode': 'Finish plan',
     'save_memory': 'Save memory', 'skill': 'Use skill', 'think': 'Think',
@@ -94,7 +97,8 @@ def is_lent(name: Any, server: Any = '', lent: frozenset[str] | set[str] = froze
     name, server = str(name or ''), str(server or '')
     if server:
         return server == SERVER_NAME
-    for prefix in (f'mcp__{SERVER_NAME}__', f'{SERVER_NAME}__', f'{SERVER_NAME}_', f'{SERVER_NAME}-',
+    # Claude Code mcp__cognitrix__x, Gemini CLI mcp_cognitrix_x, others cognitrix.x and the like.
+    for prefix in (f'mcp__{SERVER_NAME}__', f'mcp_{SERVER_NAME}_', f'{SERVER_NAME}__', f'{SERVER_NAME}_', f'{SERVER_NAME}-',
                    f'{SERVER_NAME}.', f'{SERVER_NAME}/', f'{SERVER_NAME}:'):
         if name.startswith(prefix):
             return True
@@ -163,6 +167,40 @@ def call(call_id: Any, name: Any, params: Any = None, *, status: str = 'started'
         'status': status if status in ('started', 'done', 'error') else 'done',
         'result': result_text(result),
     }
+
+
+def codex_collab(item: dict[str, Any]) -> tuple[str, dict[str, Any], bool, str]:
+    """(tool, input, failed?, result) of a Codex sub-agent call: a
+    ``collab_tool_call`` item (codex exec) or ``collabAgentToolCall`` (app-server)."""
+    tool = str(item.get('tool') or 'agent')
+    prompt = item.get('prompt')
+    agents = item.get('receiver_thread_ids') or item.get('receiverThreadIds') or []
+    params: dict[str, Any] = {}
+    if prompt:
+        params['prompt'] = prompt
+    if agents:
+        params['agents'] = agents
+    states = item.get('agents_states') or item.get('agentsStates') or {}
+    lines = []
+    if isinstance(states, dict):
+        for agent, state in states.items():
+            if isinstance(state, dict):
+                said = state.get('message')
+                lines.append(f"{agent}: {state.get('status') or ''}" + (f' - {said}' if said else ''))
+    failed = str(item.get('status') or '') == 'failed'
+    return tool, params, failed, '\n'.join(lines)
+
+
+def mcp_result(item: dict[str, Any]) -> tuple[bool, Any]:
+    """(failed?, what to show) for a Codex MCP tool call item. A failed call may
+    explain itself in ``result.content`` with ``error`` empty."""
+    err = item.get('error')
+    result = item.get('result')
+    is_error = isinstance(result, dict) and bool(result.get('isError') or result.get('is_error'))
+    failed = item.get('status') == 'failed' or bool(err) or is_error
+    if failed and err:
+        return True, err.get('message') if isinstance(err, dict) else err
+    return failed, result
 
 
 def line(card: dict[str, Any]) -> str:

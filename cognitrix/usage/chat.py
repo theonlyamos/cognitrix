@@ -94,9 +94,16 @@ def record(session: Any, usage: dict, provider: str, model: str, llm: Any = None
     # A coding agent CLI says how full its context is itself ('context_tokens',
     # 0 when it can't tell): its turn is many model calls, so the turn's total
     # would be far more than its context. Its model may be one the CLI picked.
+    # A helper model's calls ('context_skip') say nothing about it. 0 from a
+    # CLI is "not known": saved as such, so the panel shows no meter instead of
+    # an estimate from the chat's history (which counts the whole turn).
     told = usage.get('context_tokens')
     same = (provider, model) == (agent_provider, agent_model) or (told is not None and provider == agent_provider)
-    if llm is not None and not _side_call.get() and same and (told is None or _int(told)):
+    unknown = told is not None and not _int(told)
+    earlier = data.get('context') if isinstance(data.get('context'), dict) else None
+    if unknown and earlier and not earlier.get('unknown') and earlier.get('provider') == provider:
+        pass  # the meter keeps the last count the CLI gave
+    elif llm is not None and not _side_call.get() and same and not usage.get('context_skip'):
         try:
             window = _int(usage.get('context_window')) or int(llm.get_context_window() or 0)
         except Exception:
@@ -106,6 +113,7 @@ def record(session: Any, usage: dict, provider: str, model: str, llm: Any = None
             'window': window,
             'provider': provider,
             'model': model,
+            **({'unknown': True} if unknown else {}),
         }
     session.token_usage = data
 
@@ -182,7 +190,10 @@ async def report(session: Any, llm: Any = None) -> dict[str, Any]:
     last_models = last.get('models') or {}
     # The window saved with the context is the one of the model that read it
     # (a model picked for one turn included).
-    context = data.get('context') or _context_from_history(session, llm)
+    # A saved context that isn't known stays unknown (no meter): no fallback.
+    context = data['context'] if isinstance(data.get('context'), dict) else _context_from_history(session, llm)
+    if isinstance(context, dict) and context.get('unknown'):
+        context = None
     return {
         'tracked': bool(models),
         'prices_available': bool(prices),

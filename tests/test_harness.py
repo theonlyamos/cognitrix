@@ -151,7 +151,7 @@ def test_parse_claude_code():
                           'params': {'command': 'ls'}, 'status': 'started', 'result': ''}
     assert ev[4].tool['id'] == 'tu1' and ev[4].tool['status'] == 'done' and ev[4].tool['result'] == 'a.py'
     assert ev[5].usage == {'prompt_tokens': 10, 'completion_tokens': 2, 'cached_tokens': 7, 'cache_write_tokens': 0}
-    assert ev[5].by_model == {'claude-sonnet-5-5': ev[5].usage} and ev[5].window == 1000000
+    assert ev[5].by_model == {'claude-sonnet-5-5': ev[5].usage} and ev[5].windows == {'claude-sonnet-5-5': 1000000}
     assert ev[6].final_text == 'Hi'
     assert len(ev) == 7
 
@@ -485,8 +485,9 @@ def test_cli_tool_calls_show_as_tool_cards(workdir, fake_claude, tmp_path, monke
     assert any(x[0] == 'chunk' and x[1].startswith('<think>Remember it.') for x in seen)
     assert last.llm_response == 'Four.' and not last.error
     # Usage per model the CLI used; the context meter gets its latest call, not the turn's sum.
-    assert [(m, u['prompt_tokens'], u['context_tokens']) for m, u in recorded] == [
-        (('claude-code', 'claude-sonnet-5-5'), 8, 52006), (('claude-code', 'claude-haiku-5-5'), 2, 0)]
+    assert [(m, u['prompt_tokens'], u.get('context_tokens')) for m, u in recorded] == [
+        (('claude-code', 'claude-sonnet-5-5'), 8, 52006), (('claude-code', 'claude-haiku-5-5'), 2, None)]
+    assert recorded[1][1]['context_skip'] is True
     assert recorded[0][1]['context_window'] == 200000
 
 
@@ -849,10 +850,147 @@ def test_the_chats_other_folders_go_to_the_cli(workdir, tmp_path):
         d.mkdir()
     folders = (Folder(str(main), WRITE, 'main', True), Folder(str(more), WRITE, 'more'),
                Folder(str(docs), READ, 'docs'), Folder(str(more), WRITE, 'again'))
-    # Writable ones only: a folder the CLI is given is one it may change.
-    assert h.extra_folders(folders, str(main), 'edit')[:1] == [str(more)]
-    assert str(docs) not in h.extra_folders(folders, str(main), 'full')
-    # A read-only run may read them all.
-    assert h.extra_folders(folders, str(main), 'read_only')[:2] == [str(more), str(docs)]
-    argv, _ = _cmd('claude-code', extra_dirs=h.extra_folders(folders, str(main), 'edit'))
+    # Writable ones only: a folder the CLI is given is one it may change. A
+    # read-only one is held back (read through Cognitrix's lent tools).
+    dirs, held = h.extra_folders(folders, str(main), 'edit', 'claude-code')
+    assert dirs[:1] == [str(more)] and str(docs) not in dirs and [f.path for f in held] == [str(docs)]
+    assert str(docs) not in h.extra_folders(folders, str(main), 'full', 'claude-code')[0]
+    # A read-only run, or one where Cognitrix answers every change, may be given them all.
+    assert h.extra_folders(folders, str(main), 'read_only', 'claude-code')[0][:2] == [str(more), str(docs)]
+    assert h.extra_folders(folders, str(main), 'ask', 'gemini-cli') == ([str(more), str(docs), dirs[-1]], [])
+    # Codex reads everywhere anyway, and a folder it is given is writable.
+    assert h.extra_folders(folders, str(main), 'read_only', 'codex') == ([str(more), dirs[-1]], [])
+    argv, _ = _cmd('claude-code', extra_dirs=h.extra_folders(folders, str(main), 'edit')[0])
     assert f'--add-dir={more}' in argv
+
+
+# --- review fixes: folders, cards and usage ------------------------------------
+
+def test_codex_resume_takes_extra_folders_before_the_subcommand():
+    # `codex exec resume` rejects --add-dir: it belongs to `exec`.
+    argv, _ = _cmd('codex', resume='th-1', extra_dirs=['/more'])
+    assert argv[:5] == ['prog', 'exec', '--add-dir', '/more', 'resume']
+    new, _ = _cmd('codex', extra_dirs=['/more'])
+    assert new[new.index('--add-dir') + 1] == '/more' and new.index('--add-dir') > new.index('-C')
+
+
+def test_read_only_folders_inside_writable_ones(tmp_path):
+    from cognitrix.common.folders import READ
+
+    main, docs, other = tmp_path / 'main', tmp_path / 'main' / 'docs', tmp_path / 'other'
+    for d in (main, docs, other):
+        d.mkdir(parents=True)
+    folders = (Folder(str(main), WRITE, 'main', True), Folder(str(docs), READ, 'docs'),
+               Folder(str(other), WRITE, 'other'))
+    nested = h.nested_read_only(folders)
+    assert [(i.label, o.label) for i, o in nested] == [('docs', 'main')]
+    assert h.writable_roots(str(main), [str(other)], nested) == [str(other)]
+    assert h.nested_read_only(folders[::2]) == []
+
+
+async def test_a_full_run_still_checks_changes_near_read_only_folders():
+    asked = []
+
+    async def approve(name, params):
+        asked.append(name)
+        return False, 'no'
+
+    check = h.checked_approver(approve, 'full')
+    assert await check('Bash', {'command': 'ls'}) == (True, '')
+    assert await check('Write', {'file_path': '/w/docs/a'}) == (False, 'no')
+    assert asked == ['Write']
+    assert await h.checked_approver(approve, 'edit')('Bash', {'command': 'ls'}) == (False, 'no')
+
+
+def test_nested_read_only_folder_with_nobody_to_ask_only_reads(workdir, fake_claude, tmp_path):
+    from cognitrix.common.folders import READ
+
+    (tmp_path / 'docs').mkdir()
+    folders = (Folder(str(tmp_path), WRITE, 'work', True), Folder(str(tmp_path / 'docs'), READ, 'docs'))
+
+    async def run():
+        token = h.turn.set(h.TurnInfo(session_id='c', folders=folders,
+                                      host_process_mode=HostProcessMode.TRUSTED_LOCAL))
+        try:
+            return ''.join([i.current_chunk async for i in h.stream(_llm(harness_mode='edit'),
+                                                                    [{'role': 'user', 'content': 'Hi'}])])
+        finally:
+            h.turn.reset(token)
+
+    shown = asyncio.run(run())
+    call = json.loads(fake_claude.read_text().splitlines()[0])
+    assert call['argv'][call['argv'].index('--permission-mode') + 1] == 'plan'
+    assert "'docs' is read only inside 'work'" in shown
+
+
+def test_a_chat_that_works_in_the_sandbox_keeps_the_cli_read_only(workdir, fake_claude, tmp_path):
+    folder = Folder(str(tmp_path), WRITE, 'work', True)
+
+    async def run():
+        token = h.turn.set(h.TurnInfo(session_id='c', folders=(folder,), host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+                                      works_elsewhere="the agent's sandbox computer"))
+        try:
+            return ''.join([i.current_chunk async for i in h.stream(_llm(harness_mode='full'),
+                                                                    [{'role': 'user', 'content': 'Hi'}])])
+        finally:
+            h.turn.reset(token)
+
+    shown = asyncio.run(run())
+    call = json.loads(fake_claude.read_text().splitlines()[0])
+    assert call['argv'][call['argv'].index('--permission-mode') + 1] == 'plan'
+    assert "sandbox computer" in shown
+
+
+def test_an_unreadable_cli_line_ends_the_turn_at_once(workdir, fake_claude, tmp_path, monkeypatch):
+    def broken(key, line):
+        raise KeyError('surprise')
+
+    monkeypatch.setattr(h, 'parse_line', broken)
+    started = time.monotonic()
+    _shown, last = asyncio.run(_run(_llm(), [{'role': 'user', 'content': 'Hi'}],
+                                    Folder(str(tmp_path), WRITE, 'work', True)))
+    assert last.error and 'could not read its output' in last.error
+    assert time.monotonic() - started < 30
+
+
+def test_gemini_lent_tool_names_are_known():
+    from cognitrix.providers import harness_tools as ht
+
+    assert ht.is_lent('mcp_cognitrix_Lookup')
+    assert not ht.is_lent('mcp_github_search')
+
+
+async def test_cli_cards_are_saved_as_they_start_and_updated_by_id():
+    from types import SimpleNamespace
+
+    from cognitrix.sessions.base import Session
+
+    chat: list = []
+    fake = SimpleNamespace(update_history=lambda m: chat.extend(m if isinstance(m, list) else [m]))
+    out: list = []
+
+    async def output(x):
+        out.append(x)
+
+    show = Session._cli_tool_cards(fake, SimpleNamespace(name='Pip'), 'web', output, True)
+    card = {'name': 'Run command', 'params': {'command': 'a'}, 'result': ''}
+    await show({**card, 'id': 'one', 'status': 'started'})
+    await show({**card, 'id': 'two', 'status': 'started', 'params': {'command': 'b'}})
+    await show({**card, 'id': 'two', 'status': 'done', 'result': 'B', 'params': {'command': 'b'}})
+    # 'one' never finishes (the turn was stopped): it stays, as stopped.
+    ids = [m.get('tool_call_id') or m['tool_calls'][0]['tool_call_id'] for m in chat]
+    assert ids == ['one', 'one', 'two', 'two']
+    assert chat[1]['outcome']['status'] == 'stopped'
+    assert chat[3]['outcome'] == {'status': 'success', 'text': 'B'} and chat[3]['content'] == 'B'
+
+
+def test_copilot_turns_are_counted_by_the_model_each_call_used(workdir, tmp_path, monkeypatch):
+    """Each Copilot call says its model: the turn splits its usage by it
+    instead of charging everything to the last one."""
+    lines = [
+        {'type': 'assistant.usage', 'data': {'model': 'gpt-6.2-sol', 'inputTokens': 100, 'outputTokens': 10}},
+        {'type': 'assistant.usage', 'data': {'model': 'gpt-6.2-mini', 'inputTokens': 7, 'outputTokens': 1}},
+        {'type': 'assistant.usage', 'data': {'model': 'gpt-6.2-sol', 'inputTokens': 300, 'outputTokens': 20}},
+    ]
+    events = [e for line in lines for e in h.parse_line('copilot-cli', json.dumps(line))]
+    assert [e.model for e in events] == ['gpt-6.2-sol', 'gpt-6.2-mini', 'gpt-6.2-sol']
