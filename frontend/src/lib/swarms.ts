@@ -160,22 +160,29 @@ export function useChatSwarms(sessionId: string | null, busy: boolean) {
     return data.message;
   }, [load]);
 
+  // The swarm Start or Drop returns is shown at once: a failed refresh after
+  // them never leaves a plan's buttons on screen.
+  const apply = useCallback((row: Swarm | undefined) => {
+    if (row && row.id) setSwarms((prev) => prev.map((s) => (s.id === row.id ? row : s)));
+  }, []);
   const startPlan = useCallback(async (swarmId: string, changes: PlanChange[]) => {
     try {
-      await api.post(`/swarms/${swarmId}/start`, { changes });
+      const { data } = await api.post<Swarm>(`/swarms/${swarmId}/start`, { changes });
+      apply(data);
     } finally {
       await load();
     }
-  }, [load]);
+  }, [load, apply]);
 
   // Only a plan that has not started: never stops work started from another tab.
   const dropPlan = useCallback(async (swarmId: string) => {
     try {
-      await api.post(`/swarms/${swarmId}/drop`);
+      const { data } = await api.post<Swarm>(`/swarms/${swarmId}/drop`);
+      apply(data);
     } finally {
       await load();
     }
-  }, [load]);
+  }, [load, apply]);
 
   return { swarms, reload: load, stop, stopWorker, merge, startPlan, dropPlan };
 }

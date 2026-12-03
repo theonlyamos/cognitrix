@@ -12,7 +12,7 @@ from pydantic import Field, field_validator
 
 from cognitrix.app_settings import get as app_setting
 
-SWARM_STATUSES = ('drafting', 'planned', 'running', 'done', 'stopped')
+SWARM_STATUSES = ('drafting', 'planned', 'starting', 'running', 'done', 'stopped')
 """planned: workers are written down but wait for the person's Start
 (Project team, cognitrix/projects/team.py)."""
 WORKER_STATUSES = ('queued', 'running', 'reviewing', 'done', 'failed', 'stopped')

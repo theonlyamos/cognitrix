@@ -118,7 +118,7 @@ describe('SwarmCard', () => {
     const onDropPlan = vi.fn().mockResolvedValue(undefined);
     const onStop = vi.fn();
     const plan = swarm({
-      id: 's9', status: 'planned', title: 'Search',
+      id: 's9', status: 'planned', title: 'Search', project_id: 'p1',
       team: [{ id: 'a1', name: 'Lead', lead: true }, { id: 'a2', name: 'Coder', lead: false }, { id: 'a4', name: 'Coder', lead: false }],
       workers: [
         worker('ui', { status: 'queued', role: 'Designer', agent_id: 'gone', agent_name: 'Designer', chat_id: '', brief: 'draw it' }),

@@ -165,31 +165,60 @@ def file_key(path: str) -> str:
         ws = None
     if ws is not None:
         return 'sandbox:' + _sandbox_path(ws, raw)
+    device = str(getattr(ctx, 'device', None) or '')
+    if device:
+        return f'pc:{device}:' + _pc_path(raw)
     try:
         from cognitrix.common.folders import lexical_path
         full = str(lexical_path(raw))
     except Exception:
         full = os.path.abspath(os.path.expanduser(raw))
-    device = str(getattr(ctx, 'device', None) or '')
-    return (f'pc:{device}:' if device else '') + os.path.normcase(os.path.normpath(full))
+    return os.path.normcase(os.path.normpath(full))
+
+
+def _pc_path(raw: str) -> str:
+    """A path on a paired PC. Relative ones start where the PC starts them:
+    the first of the project's folders there (never this server's folders).
+    Case and slashes don't tell files apart (Windows PCs)."""
+    text = raw.replace('\\', '/')
+    absolute = text.startswith('/') or (len(text) > 1 and text[1] == ':')
+    if not absolute:
+        try:
+            from cognitrix.projects.context import get as turn_project
+            project = turn_project()
+            first = (list(getattr(project, 'pc_folders', None) or []) or [''])[0] if project is not None else ''
+        except Exception:
+            first = ''
+        text = f'{str(first).replace(chr(92), "/").rstrip("/")}/{text}' if first else f'./{text}'
+    return posixpath.normpath(text).lower()
 
 
 def _sandbox_path(ws, raw: str) -> str:
+    """A file in the sandbox, named by the chat folder it is a copy of when it
+    is one: the same key before and after the folder is first copied in."""
     from cognitrix.common import sandbox_work as sw
     text = raw.replace('\\', '/')
-    if not text.startswith(sw.SANDBOX_WORK_ROOT + '/'):
-        try:
-            for folder in sorted(sw.chat_folders() or [], key=lambda f: len(str(f.path)), reverse=True):
-                rel = sw._host_inside(raw, folder)
-                if rel is not None:
-                    name = ws.project_for(folder, copy=False)
-                    if name:
-                        text = f'{ws.root}/{name}' + ('' if rel in ('', '.') else f'/{rel}')
-                    break
-        except Exception:
-            pass
-    if not text.startswith('/'):
+    try:
+        folders = sorted(sw.chat_folders() or [], key=lambda f: len(str(f.path)), reverse=True)
+    except Exception:
+        folders = []
+    if not text.startswith('/') and not (len(text) > 1 and text[1] == ':'):
         text = f'{ws.root}/{text}'
+    if text.startswith(sw.SANDBOX_WORK_ROOT + '/'):
+        text = posixpath.normpath(text)
+        for folder in folders:
+            try:
+                name = ws.project_for(folder, copy=False)
+            except Exception:
+                name = None
+            copy_root = f'{ws.root}/{name}' if name else ''
+            if copy_root and (text == copy_root or text.startswith(copy_root + '/')):
+                rest = text[len(copy_root):].lstrip('/')
+                return 'host:' + os.path.normcase(os.path.normpath(os.path.join(str(folder.path), rest)))
+        return text
+    for folder in folders:
+        if sw._host_inside(raw, folder) is not None:
+            return 'host:' + os.path.normcase(os.path.normpath(os.path.abspath(os.path.expanduser(raw))))
     return posixpath.normpath(text)
 
 
@@ -348,10 +377,13 @@ async def claim_file(path: str, *, wait: float | None = None, whole: bool = Fals
 
 def _stale(group: str, name: str, key: str, path: str) -> str:
     version, by = (_VERSIONS.get(group) or {}).get(key, (0, ''))
-    if not version or by == name or (_SEEN.get(group) or {}).get((name, key), 0) >= version:
+    # Even the agent that changed it last: a narrow Edit lands on the file as
+    # it is without the agent seeing the rest. Only reading the newest version
+    # (or writing all of it) counts.
+    if not version or (_SEEN.get(group) or {}).get((name, key), 0) >= version:
         return ''
-    return (f'"{_label(group, by)}" changed {path} after you last read it, so writing the whole file now would undo its '
-            f'change. Read {path} again, then make your change on top of what is there (Edit is best). '
+    who = 'The file was changed by others since' if by == name else f'"{_label(group, by)}" changed {path} after'
+    return (f'{who} you last read it, so writing the whole file now could undo a change. Read {path} again, then make your change on top of what is there (Edit is best). '
             'The file stays yours until you are done.')
 
 

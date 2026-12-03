@@ -140,8 +140,21 @@ def merge(tree: dict[str, Any]) -> tuple[bool, str]:
     repo, branch = tree.get('repo') or '', tree.get('branch') or ''
     if not repo or not branch:
         return False, 'This worker has no separate copy to merge.'
-    if not tree.get('changed'):
+    # Git is asked, never what was written down: a save may have failed, or
+    # the app may have stopped before it noted what changed.
+    path = tree.get('path') or ''
+    if path and Path(path).is_dir() and _git(path, 'status', '--porcelain', check=False).stdout.strip():
+        return False, ('Its copy has changes that are not committed (saving them failed). Nothing was merged; '
+                       f'they are still in {path}.')
+    head = tip(repo, branch)
+    if head is None:
+        return False, 'The project folder cannot be reached right now. Nothing was merged.'
+    if not head:
         return True, 'It changed no files, so there was nothing to merge.'
+    if not _has_own_commits(repo, branch, tree.get('base') or ''):
+        return True, 'It changed no files, so there was nothing to merge.'
+    if _git(repo, 'merge-base', '--is-ancestor', branch, 'HEAD', check=False).returncode == 0:
+        return True, 'Its changes are already in the project.'
     if _git(repo, 'status', '--porcelain', '--untracked-files=no').stdout.strip():
         return False, ('The folder has changes that are not committed. Commit or put them aside first, '
                        'then merge again.')
@@ -152,7 +165,8 @@ def merge(tree: dict[str, Any]) -> tuple[bool, str]:
         _git(repo, 'merge', '--abort', check=False)
         listed = ', '.join(conflicts[:20]) or (done.stderr or done.stdout).strip()[:300]
         return False, f'Its changes clash with what is already there: {listed}. Nothing was merged.'
-    return True, f'Merged {len(tree.get("changed") or [])} changed file(s) from {branch}.'
+    names = [n for n in _git(repo, 'diff', '--name-only', 'HEAD^1', 'HEAD', check=False).stdout.split('\n') if n.strip()]
+    return True, f'Merged {len(names)} changed file(s) from {branch}.'
 
 
 def remove(tree: dict[str, Any], *, delete_branch: bool = True) -> None:
@@ -173,15 +187,20 @@ def remove(tree: dict[str, Any], *, delete_branch: bool = True) -> None:
         pass
 
 
-def tip(repo: str, branch: str) -> str:
-    """The commit a branch points at now, or '' when there is no such branch."""
-    if not repo or not branch or not Path(repo).is_dir():
+def tip(repo: str, branch: str) -> str | None:
+    """The commit a branch points at now; '' when git says there is no such
+    branch; None when the repository can't be reached (never "missing")."""
+    if not repo or not branch:
         return ''
     try:
+        if not Path(repo).is_dir() or _git(repo, 'rev-parse', '--git-dir', check=False).returncode != 0:
+            return None
         done = _git(repo, 'rev-parse', '--verify', '--quiet', f'refs/heads/{branch}', check=False)
-    except WorktreeError:
-        return ''
-    return done.stdout.strip() if done.returncode == 0 else ''
+    except (WorktreeError, OSError):
+        return None
+    if done.returncode == 0:
+        return done.stdout.strip()
+    return '' if done.returncode == 1 else None
 
 
 def _has_own_commits(repo: str, branch: str, base: str) -> bool:
@@ -217,7 +236,10 @@ def tidy(tree: dict[str, Any]) -> dict[str, Any]:
         except (WorktreeError, OSError) as exc:
             # Never take away the only copy of work that could not be saved.
             return {**tree, 'tidy_error': str(exc)[:300]}
-    keep = bool(tip(repo, branch)) and _has_own_commits(repo, branch, tree.get('base') or '')
+    head = tip(repo, branch)
+    if head is None:
+        return {**tree, 'tidy_error': 'the project folder cannot be reached'}
+    keep = bool(head) and _has_own_commits(repo, branch, tree.get('base') or '')
     remove(tree, delete_branch=not keep)
     return {**tree, 'removed': True, 'kept_branch': keep, 'tip': tip(repo, branch) if keep else '',
             'removed_at': time.time(), 'tidy_error': ''}
@@ -231,6 +253,8 @@ def drop_branch(tree: dict[str, Any]) -> dict[str, Any] | None:
     would not delete it (checked out somewhere): nothing changes."""
     repo, branch = tree.get('repo') or '', tree.get('branch') or ''
     now = tip(repo, branch)
+    if now is None:
+        return None  # the repository is away: try again another time
     if not now:
         return {**tree, 'kept_branch': False, 'dropped': True, 'tip': ''}
     if tree.get('tip') and now != tree.get('tip'):
@@ -239,7 +263,7 @@ def drop_branch(tree: dict[str, Any]) -> dict[str, Any] | None:
         done = _git(repo, 'branch', '-D', branch, check=False)
     except WorktreeError:
         return None
-    if done.returncode != 0 or tip(repo, branch):
+    if done.returncode != 0 or tip(repo, branch) != '':
         return None
     return {**tree, 'kept_branch': False, 'changed': [], 'dropped': True, 'tip': ''}
 
@@ -257,10 +281,16 @@ def reopen(tree: dict[str, Any]) -> dict[str, Any]:
     _git(repo, 'worktree', 'prune', check=False)
     fresh = {k: v for k, v in tree.items()
              if k not in ('removed', 'removed_at', 'kept_branch', 'dropped', 'tip', 'tidy_error')}
-    if tip(repo, branch) and not tree.get('merged') and not tree.get('dropped'):
-        _git(repo, 'worktree', 'add', path, branch)
-        return fresh
+    head = tip(repo, branch)
+    if head is None:
+        raise WorktreeError('the project folder cannot be reached')
+    if head:
+        merged_in = _git(repo, 'merge-base', '--is-ancestor', branch, 'HEAD', check=False).returncode == 0
+        if not merged_in:
+            # Work only this branch holds: never deleted, the copy carries on from it.
+            _git(repo, 'worktree', 'add', path, branch)
+            return {**fresh, 'merged': False}
+        _git(repo, 'branch', '-D', branch)  # all of it is in the project already
     base = _git(repo, 'rev-parse', 'HEAD').stdout.strip()
-    _git(repo, 'branch', '-D', branch, check=False)
     _git(repo, 'worktree', 'add', '-b', branch, path, 'HEAD')
     return {**fresh, 'base': base, 'changed': [], 'merged': False}

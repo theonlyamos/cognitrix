@@ -1062,3 +1062,131 @@ async def test_cleanup_waits_for_a_worker_asked_for_more(db, world, monkeypatch)
     a = await service.find_worker(sid, 'a')
     # Its follow-up had a copy to work in, made again after the cleanup.
     assert a.status == 'done' and later == [(True, True)]
+
+
+def test_merge_asks_git_not_the_notes(tmp_path):
+    """Review #3: merge never trusts the written-down list of changes."""
+    from pathlib import Path
+
+    from cognitrix.swarms import worktrees
+
+    repo = _repo(tmp_path / 'proj')
+    tree = worktrees.create(str(repo), 'swarm-2', 'w')
+    work = Path(tree['path'])
+    # Work that was never committed (its save failed): not merged, not removed.
+    (work / 'dirty.txt').write_text('unsaved\n')
+    ok, why = worktrees.merge({**tree, 'changed': []})
+    assert not ok and 'not committed' in why and (work / 'dirty.txt').exists()
+    # The app stopped after the commit but before it wrote down what changed.
+    _git(work, 'add', '-A')
+    _git(work, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'w')
+    ok, why = worktrees.merge({**tree, 'changed': []})
+    assert ok and why.startswith('Merged 1') and (repo / 'dirty.txt').exists()
+    ok, why = worktrees.merge({**tree, 'changed': []})
+    assert ok and 'already in the project' in why
+
+
+def test_an_unreachable_project_keeps_its_branches(tmp_path):
+    import shutil
+    import time
+    from pathlib import Path
+
+    from cognitrix.swarms import worktrees
+
+    repo = _repo(tmp_path / 'proj')
+    tree = worktrees.create(str(repo), 'swarm-3', 'w')
+    (Path(tree['path']) / 'new.txt').write_text('work\n')
+    kept = worktrees.tidy(tree)
+    assert kept['kept_branch']
+    old = {**kept, 'removed_at': time.time() - 90 * 86400}
+    # The drive is unplugged: nothing is marked as dropped, and reopen refuses.
+    moved = tmp_path / 'away'
+    shutil.move(str(repo), str(moved))
+    assert worktrees.tip(str(repo), kept['branch']) is None
+    assert worktrees.drop_branch(old) is None
+    with pytest.raises(worktrees.WorktreeError):
+        worktrees.reopen(old)
+    ok, why = worktrees.merge(kept)
+    assert not ok and 'cannot be reached' in why
+    shutil.move(str(moved), str(repo))
+    # Back again: reopen carries on from the unmerged branch, never deletes it.
+    again = worktrees.reopen(old)
+    assert (Path(again['path']) / 'new.txt').exists() and worktrees.tip(str(repo), kept['branch'])
+
+
+async def test_merge_and_discard_wait_for_a_worker_asked_for_more(db, world, monkeypatch):
+    from cognitrix.swarms import service
+    from cognitrix.swarms.models import SwarmWorker
+    from cognitrix.tools.swarm import spawn_workers
+
+    repo = _repo(db / 'proj')
+    monkeypatch.setenv('COGNITRIX_ALLOWED_FOLDERS', str(repo))
+    await _lead(folders=[{'path': str(repo), 'access': 'write', 'primary': True}])
+    sid = _swarm_id(await _call(spawn_workers, workers=[
+        {'name': 'a', 'brief': 'part a', 'edit': True}, {'name': 'b', 'brief': 'part b', 'edit': True}]))
+    await _settle()
+    await _settle()
+    a = await service.find_worker(sid, 'a')
+    # A follow-up is running in its copy: merge and discard leave it alone.
+    await SwarmWorker.update_one({'id': a.id}, {'status': 'running'})
+    with pytest.raises(service.SwarmError) as busy:
+        await service.merge_worker('u1', sid, 'a')
+    assert busy.value.code == 'worker_busy'
+    assert await service.discard_copies('u1', sid) == 1  # only b
+    a = await service.find_worker(sid, 'a')
+    assert not a.worktree.get('dropped') and not a.worktree.get('merged')
+
+
+async def test_work_waited_for_through_a_reader_reaches_the_next_editor(db, world, monkeypatch):
+    import re
+    from pathlib import Path
+
+    from cognitrix.swarms import service
+    from cognitrix.tools.swarm import spawn_workers
+
+    repo = _repo(db / 'proj')
+    monkeypatch.setenv('COGNITRIX_ALLOWED_FOLDERS', str(repo))
+    await _lead(folders=[{'path': str(repo), 'access': 'write', 'primary': True}])
+    seen = {}
+
+    def work(session, text):
+        own = re.search(r'your own copy of the project at (\S+) \(git branch', text)
+        look = re.search(r'The project at (\S+) holds the changes', text)
+        if 'finish the module' in text and own:
+            seen['c'] = (Path(own.group(1)) / 'mod.py').exists()
+        elif look:
+            seen['b'] = (Path(look.group(1)) / 'mod.py').exists()
+        elif own:
+            (Path(own.group(1)) / 'mod.py').write_text('X = 1\n')
+
+    world.on_turn = work
+    await _settle()
+    sid = _swarm_id(await _call(spawn_workers, workers=[
+        {'name': 'a', 'brief': 'make the module', 'may_edit': True},
+        {'name': 'b', 'brief': 'review the module', 'depends_on': ['a']},
+        {'name': 'c', 'brief': 'finish the module', 'may_edit': True, 'depends_on': ['b']}]))
+    for _ in range(4):
+        await _settle()
+    assert seen == {'b': True, 'c': True}, seen
+    assert (await service.find_worker(sid, 'c')).status == 'done'
+
+
+async def test_inline_workers_that_only_look_cannot_change_the_sandbox(db, world, monkeypatch):
+    from cognitrix.sessions.base import Session
+    from cognitrix.tools.swarm import spawn_workers
+
+    seen = {}
+    fake = Session.__call__
+
+    async def spy(self, text, agent, *args, **kwargs):
+        ctx = kwargs.get('tool_context')
+        seen['edit' if 'change it' in text else 'look'] = bool(getattr(ctx, 'read_only', False))
+        return await fake(self, text, agent, *args, **kwargs)
+
+    monkeypatch.setattr(Session, '__call__', spy)
+    set_execution_context(ToolExecutionContext(user_id='u1', agent_id=BOSS.id, task_id='t1', run_id='r1',
+                                               sandbox=True))
+    out = await _call(spawn_workers, title='Step', workers=[
+        {'name': 'look', 'brief': 'look at it'}, {'name': 'edit', 'brief': 'change it', 'may_edit': True}])
+    assert out.status == 'success', out.text
+    assert seen == {'look': True, 'edit': False}

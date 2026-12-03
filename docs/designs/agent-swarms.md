@@ -83,11 +83,14 @@ ends. Two agents that would wait for each other are told straight away.
 that never lets go. Team members answering an @all message together share
 the chat's folders the same way.
 
-A whole-file Write is refused when another agent of the group changed the
-file after this one last read it (versions per file, `_VERSIONS`/`_SEEN`):
-it reads again and writes on top. Claims are keyed by the real file where
-the tools work (`file_key`: the sandbox path, a PC, or this machine with
-relative paths resolved), and the wait happens before the per-path tool
+A whole-file Write is refused when the file changed after this agent last
+read it (versions per file, `_VERSIONS`/`_SEEN`), even when this agent made
+the last change: a narrow Edit lands on the file without its author seeing
+the rest, so only a Read of the newest version (or a whole-file Write)
+brings an agent up to date. It reads again and writes on top. Claims are keyed by the real file where
+the tools work (`file_key`: in the sandbox a chat folder and its copy are one
+key; on a paired PC a relative path starts in the project's first PC folder,
+case-insensitively; on this machine relative paths are resolved), and the wait happens before the per-path tool
 lock in `agents/base.py`, so a waiter never blocks the holder.
 
 ### Where workers work
@@ -95,27 +98,41 @@ lock in `agents/base.py`, so a waiter never blocks the holder.
 (its project, its paired PC but never a linked browser, and its sandbox
 choice), and every worker turn, first or later, works there. Worktrees are
 only made when workers work on this server's folders. A dependent editor's
-worktree merges in the branches of the work it waited for; a look-only
-worker waiting on unmerged branches gets a read-only copy with them in.
-Look-only workers carry `read_only` in their tool context, so the shared
+worktree merges in the branches of all the work it waited for, also through
+a part in between (builder, reviewer, builder); a look-only worker waiting on
+unmerged branches gets a read-only copy with them in. Look-only workers carry
+`read_only` in their tool context, inline task-run workers too, so the shared
 sandbox refuses their Write, Edit, Bash, Coding Agent and copy tools.
 
 ### Plans
 A plan is saved as `drafting` and only becomes `planned` once every part is
 saved. Start checks the whole request first (Swarms still on, limits of
 now, every kept part's agent still in the project, picked by id), and the
-same request can be sent again after a failure. Drop (`POST
-/swarms/{id}/drop`) only drops a plan that has not started. `plan=true` is
+same request can be sent again after a failure (a part already left out
+is out of every wait list too). Only then is the plan claimed in the
+database (`planned` -> `starting`, a conditional update), so of two Starts
+from two tabs or two server processes only one runs it. Drop (`POST
+/swarms/{id}/drop`) claims `planned` -> `stopped` the same way, before it
+ends any part. Start-up leaves `drafting`/`starting` rows alone for ten
+minutes after their last change (another process may be writing them);
+older ones are deleted (drafting) or become a plan again (starting). Only a
+Project team's plan gets a roster on its card; the card edits the whole
+brief, not a preview. `plan=true` is
 refused inside task runs, and a Team chat whose project has fewer than two
 agents gets no swarm tools and no account-wide fallback.
 
 ### Cleaning up
-Cleanup asks git, not what was written down: a copy whose leftover
+Cleanup, Merge and expiry ask git, not what was written down. Merge refuses
+a copy with uncommitted changes and merges a branch with commits past its
+start even when no changed files were recorded (the app stopped in between).
+A repository that can't be reached is never taken as "the branch is gone":
+expiry waits and a follow-up refuses instead of deleting. A copy whose leftover
 changes cannot be committed (a hook, a full disk) is kept as it is; a branch
 is kept while it has commits past its start, with its tip recorded. Expiry
 only deletes a branch still at that tip (new commits start its clock again)
-and only records the deletion when git did it. Cleanup and a worker asked
-for more take the same lock (`_tidy_lock`), so a working worker's copy is
+and only records the deletion when git did it. Cleanup, Merge, Discard and a worker asked
+for more take the same lock (`_tidy_lock`), and Merge and Discard leave a
+worker that is working again alone, so a working worker's copy is
 never removed; merged, discarded or expired copies are made again from the
 project for a follow-up. File handoff notes are advisory
 (`runs.ADVISORY_SOURCES`): one the turn never read starts no new turn, and

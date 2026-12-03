@@ -178,7 +178,8 @@ function PlanCard({ swarm, compact, onDrop, onStart }: {
   const kept = swarm.workers.filter((w) => !edits[w.name]?.remove);
   const agentOf = (w: SwarmWorker) => edits[w.name]?.agent_id ?? w.agent_id;
   // A part whose agent left the project needs someone else before Start.
-  const orphaned = team.length > 0 ? kept.filter((w) => !inTeam.has(agentOf(w))) : [];
+  // Only a Project team's plan has a roster to check against.
+  const orphaned = swarm.project_id && team.length > 0 ? kept.filter((w) => !inTeam.has(agentOf(w))) : [];
 
   const changes = (): PlanChange[] => Object.entries(edits).map(([name, e]) => ({ name, ...e }));
   const act = async (key: string, fn: () => void | Promise<unknown>) => {

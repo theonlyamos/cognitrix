@@ -990,6 +990,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // The chat's agent leads the project's agents: it plans a feature, the
   // person starts the plan from its card, and the parts run at the same time.
   const teamAvailable = !!chatProject && (chatProject.agents?.length ?? 0) >= 2 && !incognito;
+  const teamAvailableRef = useRef(teamAvailable);
+  teamAvailableRef.current = teamAvailable;
   const [teamOn, setTeamOn] = useState(false);
   const teamRef = useRef(teamOn);
   teamRef.current = teamOn;
@@ -1798,6 +1800,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           ...(!activeRef.current && draftComputerRef.current ? { computer: draftComputerRef.current } : {}),
           ...(!activeRef.current && draftProjectRef.current ? { project_id: draftProjectRef.current } : {}),
           ...(!activeRef.current && draftProjectRef.current && teamRef.current ? { project_team: true } : {}),
+          // The switch as shown goes with every message of a chat in a team
+          // project, so a turn never runs on a setting still being saved.
+          ...(activeRef.current && teamAvailableRef.current ? { project_team: teamRef.current } : {}),
         };
         if (pending.length) {
           const form = new FormData();

@@ -405,7 +405,7 @@ async def test_a_swarm_holder_is_told_in_its_running_turn(db, team):  # noqa: F8
     await _settle()
 
 
-def _tool_agent(name):
+def _tool_agent(name, monkeypatch):
     from cognitrix.agents.base import AgentManager
     from cognitrix.models.agent import Agent
     from cognitrix.providers.base import LLM
@@ -419,7 +419,8 @@ def _tool_agent(name):
     async def approve(**_kwargs):
         return type('A', (), {'approved': True, 'cached': True, 'error': None})()
 
-    manager.approval_gate.check_approval = approve
+    # Patched for this test only: the gate can be shared with other tests.
+    monkeypatch.setattr(manager.approval_gate, 'check_approval', approve)
     return manager
 
 
@@ -440,7 +441,7 @@ async def test_a_whole_file_write_from_an_old_read_is_refused(tmp_path, monkeypa
     monkeypatch.chdir(tmp_path)
     target = tmp_path / 'list.md'
     target.write_text('milk\n')
-    coder, tester = _tool_agent('Coder'), _tool_agent('Tester')
+    coder, tester = _tool_agent('Coder', monkeypatch), _tool_agent('Tester', monkeypatch)
     group = 'team:chat-stale'
     both_read, coder_wrote = asyncio.Event(), asyncio.Event()
 
@@ -478,7 +479,7 @@ async def test_a_waiting_editor_does_not_block_the_file_holder(tmp_path, monkeyp
 
     monkeypatch.setattr(settings, 'tools_root', str(tmp_path))
     target = tmp_path / 'log.txt'
-    a, b = _tool_agent('A'), _tool_agent('B')
+    a, b = _tool_agent('A', monkeypatch), _tool_agent('B', monkeypatch)
     group = 'team:chat-lock'
     a_has_it, b_waits = asyncio.Event(), asyncio.Event()
 
@@ -648,3 +649,186 @@ def test_notes_reach_a_local_tool_result():
         assert not file_turns._NOTES.get(('team:chat-note', 'a1'))
     finally:
         file_turns.current.reset(token)
+
+
+async def test_a_narrow_edit_does_not_make_an_old_read_current(tmp_path, monkeypatch):
+    """Review #3: A read v0, B changed it, A made a narrow Edit (it never saw
+    B's line), so A's whole-file Write would still undo B's change."""
+    from cognitrix.common import file_turns
+    from cognitrix.config import settings
+
+    monkeypatch.setattr(settings, 'tools_root', str(tmp_path))
+    target = tmp_path / 'list.md'
+    target.write_text('milk\n')
+    a, b = _tool_agent('A', monkeypatch), _tool_agent('B', monkeypatch)
+    group = 'team:chat-narrow'
+    async with file_turns.editing(group, 'Keeper'):  # keeps the group's record
+        async with file_turns.editing(group, 'A'):
+            await _tool(a, 'Read', file_path=str(target))
+        async with file_turns.editing(group, 'B'):
+            await _tool(b, 'Read', file_path=str(target))
+            await _tool(b, 'Edit', file_path=str(target), old_string='milk\n', new_string='milk\neggs\n')
+        async with file_turns.editing(group, 'A'):
+            await _tool(a, 'Edit', file_path=str(target), old_string='milk', new_string='oat milk')
+            refused = await _tool(a, 'Write', file_path=str(target), content='oat milk\nbread\n')
+            assert 'changed list.md after you last read it' in refused or 'changed by others' in refused
+            assert target.read_text() == 'oat milk\neggs\n'
+            await _tool(a, 'Read', file_path=str(target))
+            await _tool(a, 'Write', file_path=str(target), content='oat milk\neggs\nbread\n')
+    assert target.read_text() == 'oat milk\neggs\nbread\n'
+
+
+def test_claim_keys_on_a_paired_pc_and_in_the_sandbox(monkeypatch):
+    from types import SimpleNamespace
+
+    from cognitrix.common import file_turns
+    from cognitrix.common import sandbox_work as sw
+    from cognitrix.projects import context
+    from cognitrix.tools.utils import ToolExecutionContext, reset_execution_context, set_execution_context
+
+    # A paired PC: a relative path starts in the project's first folder there.
+    token = set_execution_context(ToolExecutionContext(user_id='u1', device='pc-1'))
+    project = context.set_project(context.TurnProject(id='p1', user_id='u1', name='P',
+                                                      pc_folders=('C:\\Code\\Shop',)))
+    try:
+        relative = file_turns.file_key('src\\App.ts')
+        assert relative == file_turns.file_key('c:/code/shop/src/app.ts')
+        assert relative.startswith('pc:pc-1:') and 'home/user' not in relative
+    finally:
+        context.reset(project)
+        reset_execution_context(token)
+
+    # The sandbox: a chat folder's copy and the folder itself are one file.
+    folder = SimpleNamespace(path='/srv/shop')
+    ws = SimpleNamespace(root=sw.SANDBOX_WORK_ROOT + '/u1', project_for=lambda f, copy=False: 'shop')
+    monkeypatch.setattr(sw, 'for_turn', lambda: ws)
+    monkeypatch.setattr(sw, 'chat_folders', lambda: [folder])
+    monkeypatch.setattr(sw, '_host_inside', lambda raw, f: raw if raw.startswith(f.path + '/') else None)
+    host = file_turns.file_key('/srv/shop/a.py')
+    assert host == file_turns.file_key(ws.root + '/shop/a.py') == file_turns.file_key('shop/a.py')
+    assert host.startswith('sandbox:host:')
+    assert file_turns.file_key(ws.root + '/other/a.py') != host
+
+
+async def test_two_starts_or_a_start_and_a_drop_run_a_plan_once(db, team, monkeypatch):  # noqa: F811
+    """Review #3: two server processes each read "planned"; only the one whose
+    claim in the database goes through starts anything."""
+    from cognitrix.swarms import service
+    from cognitrix.swarms.models import SwarmRun
+    from cognitrix.tools.swarm import spawn_workers
+
+    project = await _project()
+    await _team_lead(project)
+    sid = _swarm_id(await _call(spawn_workers, plan=True, workers=[{'name': 'api', 'brief': 'add it', 'role': 'Coder'}]))
+    stale = await SwarmRun.get(sid)  # what the other process read
+    await service.begin_plan('u1', sid)
+    await _settle()
+    turns = len(team.turns)
+    assert turns >= 1
+    real_get = SwarmRun.get
+
+    async def old_read(swarm_id, *a, **kw):
+        return stale if str(swarm_id) == sid else await real_get(swarm_id, *a, **kw)
+
+    monkeypatch.setattr(SwarmRun, 'get', old_read)
+    service._LIVE.pop(sid, None)
+    with pytest.raises(service.SwarmError) as twice:
+        await service.begin_plan('u1', sid)
+    assert twice.value.code == 'not_planned'
+    with pytest.raises(service.SwarmError) as dropped:
+        await service.drop_plan('u1', sid)
+    assert dropped.value.code == 'not_planned'
+    monkeypatch.setattr(SwarmRun, 'get', real_get)
+    await _settle()
+    assert len(team.turns) == turns
+    assert (await service.get_swarm('u1', sid)).status != 'stopped'
+
+
+async def test_a_retried_start_drops_waits_on_parts_left_out(db, team, monkeypatch):  # noqa: F811
+    from cognitrix.swarms import service
+    from cognitrix.swarms.models import SwarmWorker
+    from cognitrix.tools.swarm import spawn_workers
+
+    project = await _project()
+    await _team_lead(project)
+    sid = _swarm_id(await _call(spawn_workers, plan=True, workers=[
+        {'name': 'api', 'brief': 'add it', 'role': 'Coder'},
+        {'name': 'docs', 'brief': 'write it', 'role': 'Researcher', 'depends_on': ['api']}]))
+    real = SwarmWorker.update_one
+    calls = {'n': 0}
+
+    async def flaky(query, changes, *a, **kw):
+        if 'depends_on' in changes and not calls['n']:
+            calls['n'] += 1
+            raise RuntimeError('database went away')
+        return await real(query, changes, *a, **kw)
+
+    monkeypatch.setattr(SwarmWorker, 'update_one', flaky)
+    request = [{'name': 'api', 'remove': True}]
+    with pytest.raises(RuntimeError):
+        await service.begin_plan('u1', sid, request)
+    # api is gone already; the retry no longer finds it in the request.
+    await service.begin_plan('u1', sid, request)
+    await _settle()
+    docs = await service.find_worker(sid, 'docs')
+    assert docs.depends_on == [] and docs.status == 'done'
+
+
+async def test_start_up_leaves_a_plan_being_written_alone(db, team, monkeypatch):  # noqa: F811
+    from datetime import datetime, timedelta
+
+    from cognitrix.swarms import service
+    from cognitrix.swarms.models import SwarmRun, SwarmWorker
+
+    fresh = SwarmRun(user_id='u1', status='drafting', title='being written', started_at=service.now_iso())
+    await fresh.save()
+    await SwarmWorker(user_id='u1', swarm_id=str(fresh.id), name='a', brief='a').save()
+    await service.sweep()
+    assert await SwarmRun.get(str(fresh.id)) is not None
+    old = (datetime.now() - timedelta(hours=1)).strftime('%Y-%m-%d %H:%M:%S')
+    assert service._older_than(old, service.ABANDONED_SECONDS)
+    assert not service._older_than(datetime.now(), service.ABANDONED_SECONDS)
+    # Long untouched (saving sets updated_at, so the wait is shortened instead).
+    monkeypatch.setattr(service, 'ABANDONED_SECONDS', -1)
+    await service.sweep()
+    assert await SwarmRun.get(str(fresh.id)) is None
+    assert await service.workers_of(str(fresh.id)) == []
+
+
+async def test_added_work_with_no_team_left_stays_in_the_project(db, team):  # noqa: F811
+    import asyncio
+
+    from cognitrix.projects.models import Project
+    from cognitrix.swarms import service
+    from cognitrix.tools.swarm import spawn_workers
+
+    project = await _project()
+    await _team_lead(project)
+    team.gate = asyncio.Event()
+    sid = _swarm_id(await _call(spawn_workers, plan=True, workers=[{'name': 'a', 'brief': 'a', 'role': 'Coder'}]))
+    await service.begin_plan('u1', sid)
+    await Project.update_one({'id': project.id}, {'agents': []})
+    with pytest.raises(service.SwarmError) as outside:
+        await service.add_workers('u1', sid, service.parse_specs([{'brief': 'b', 'role': 'Outsider'}]), added_by='a')
+    assert outside.value.code == 'not_in_team'
+    rows = await service.add_workers('u1', sid, service.parse_specs([{'brief': 'b', 'role': 'self'}]), added_by='a')
+    assert rows[0].agent_id == BOSS.id
+    team.gate.set()
+    await _settle()
+
+
+async def test_a_plan_card_gets_the_whole_brief_and_a_roster_only_for_a_team(db, team):  # noqa: F811
+    from cognitrix.swarms import service
+    from cognitrix.swarms.models import SwarmRun
+    from cognitrix.tools.swarm import spawn_workers
+
+    project = await _project()
+    await _team_lead(project)
+    long_brief = 'step ' * 400
+    sid = _swarm_id(await _call(spawn_workers, plan=True, workers=[{'name': 'a', 'brief': long_brief, 'role': 'Coder'}]))
+    swarm = await service.get_swarm('u1', sid)
+    public = await service.public_swarm(swarm)
+    assert public['workers'][0]['brief'] == long_brief.strip() and len(public['team']) == 3
+    await SwarmRun.update_one({'id': swarm.id}, {'project_id': ''})
+    public = await service.public_swarm(await service.get_swarm('u1', sid))
+    assert public['team'] == []
