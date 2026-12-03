@@ -1211,3 +1211,39 @@ async def test_a_failed_model_call_is_a_failed_worker_not_a_done_one(db, world):
     bad, good = await service.find_worker(sid, 'bad'), await service.find_worker(sid, 'good')
     assert bad.status == 'failed' and 'shared server' in bad.error
     assert good.status == 'done'
+
+
+async def test_a_coding_cli_that_cannot_run_here_works_on_an_api_model(db, world, monkeypatch):
+    """A worker whose agent is on Claude Code, on a server where the CLI can't
+    run: its plan says so and it works on an API model instead; with no API
+    model either it fails with the reason (never "done")."""
+    from cognitrix.providers import side
+    from cognitrix.providers.base import LLM
+    from cognitrix.swarms import service
+    from cognitrix.tools.swarm import spawn_workers
+
+    cli = _agent('a-cli', 'Clicoder')
+    cli.llm = LLM(provider='claude-code', model='claude-sonnet-5-5')
+    monkeypatch.setitem(AGENTS, cli.id, cli)
+    monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
+    used = []
+    world.on_turn = lambda session, text: used.append(text)
+    api = LLM(provider='anthropic', model='claude-sonnet-5-5', api_key='k-1234567890')
+    monkeypatch.setattr(side, 'background_llm', lambda llm: (api, ''))
+    await _lead()
+    sid = _swarm_id(await _call(spawn_workers, workers=[{'name': 'w', 'brief': 'look', 'role': 'Clicoder'}]))
+    await _settle()
+    await _settle()
+    w = await service.find_worker(sid, 'w')
+    assert w.status == 'done', w.error
+    assert w.model['instead_of'].startswith('Claude Code runs only in the desktop app')
+    public = service.public_worker(w)
+    assert public['model'] == 'claude-sonnet-5-5' and public['instead_of']
+    assert 'so this part will use claude-sonnet-5-5 instead' in service._stand_in_note(cli)
+
+    monkeypatch.setattr(side, 'background_llm', lambda llm: (None, 'no key'))
+    sid2 = _swarm_id(await _call(spawn_workers, workers=[{'name': 'x', 'brief': 'look', 'role': 'Clicoder'}]))
+    await _settle()
+    await _settle()
+    x = await service.find_worker(sid2, 'x')
+    assert x.status == 'failed' and 'no API model to use instead' in x.error

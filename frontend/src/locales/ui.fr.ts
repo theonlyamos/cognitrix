@@ -4979,6 +4979,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.swarmCard.dropPlan": "Abandonner le plan",
   "ui.swarmCard.editJob": "Modifier la tâche",
   "ui.swarmCard.finished": "terminé",
+  "ui.swarmCard.instead": "A travaillé avec {model} : {why}.",
   "ui.swarmCard.itFailed": "Échec.",
   "ui.swarmCard.jobForName": "Tâche pour {name}",
   "ui.swarmCard.keep": "Garder",

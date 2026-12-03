@@ -145,4 +145,20 @@ describe('SwarmCard', () => {
     expect(onDropPlan).toHaveBeenCalledWith('s9');
     expect(onStop).not.toHaveBeenCalled();
   });
+
+  it('says when a coding CLI cannot run here, on the plan and on the finished part', () => {
+    const plan = swarm({
+      id: 's10', status: 'planned', title: 'Audit', project_id: 'p1',
+      team: [{ id: 'a1', name: 'Lead', lead: true }, { id: 'a2', name: 'Coder', lead: false }],
+      workers: [worker('cli', { status: 'queued', agent_id: 'a2', chat_id: '',
+        cli_note: 'Claude Code runs only in the desktop app, not on this server, so this part will use claude-sonnet-5-5 instead.' })],
+    });
+    const { unmount } = render(<SwarmCard swarm={plan} onStop={vi.fn()} onStopWorker={vi.fn()} onStartPlan={vi.fn()} />);
+    expect(screen.getByText(/so this part will use claude-sonnet-5-5 instead/)).toBeInTheDocument();
+    unmount();
+    const ran = swarm({ workers: [worker('cli', { status: 'done', model: 'claude-sonnet-5-5',
+      instead_of: 'Claude Code runs only in the desktop app, not on this server' })] });
+    render(<SwarmCard swarm={ran} onStop={vi.fn()} onStopWorker={vi.fn()} />);
+    expect(screen.getByText('Worked on claude-sonnet-5-5: Claude Code runs only in the desktop app, not on this server.')).toBeInTheDocument();
+  });
 });

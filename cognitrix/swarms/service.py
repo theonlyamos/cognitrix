@@ -1234,13 +1234,53 @@ async def _board_decisions(swarm: SwarmRun) -> list[str]:
         return []
 
 
+def _stand_in(agent: Any) -> tuple[Any, str, str]:
+    """``(agent, why, failure)`` for a worker turn. An agent on a coding CLI
+    that can't run here (a web server, CLI not installed) works on an API
+    model instead (the same one the chat review and memory tidy use): the
+    agent returned is a copy on that model and ``why`` says why. ``failure``
+    is set (and the agent None) when there is no API model either."""
+    from cognitrix.providers.harness import cannot_run_here
+    from cognitrix.providers.side import background_llm
+
+    llm = getattr(agent, 'llm', None)
+    why = cannot_run_here(getattr(llm, 'provider', ''))
+    if not why:
+        return agent, '', ''
+    candidate, _missing = background_llm(llm)
+    if candidate is None:
+        return None, why, (f'{why}, and there is no API model to use instead. Add a key in Settings, Models and '
+                           'keys, or give this part to another agent.')
+    return agent.model_copy(update={'llm': candidate}), why, ''
+
+
+def _stand_in_note(agent: Any) -> str:
+    """What a plan card says about a part whose agent's CLI can't run here."""
+    stand_in, why, failure = _stand_in(agent)
+    if not why:
+        return ''
+    if stand_in is None:
+        return failure
+    return f'{why}, so this part will use {stand_in.llm.model} instead.'
+
+
 def _run_chat_turn(live: _Live, swarm: SwarmRun, worker: SwarmWorker, agent: Any, session: Any, text: str,
                    *, device: str = '') -> None:
     from cognitrix.sessions import agent_chats
     from cognitrix.tools.utils import HostProcessMode, ToolExecutionContext, signed_in_host_process_mode
 
     swarm_id, name = str(swarm.id), worker.name
-    model = dict(worker.model or {})
+    stand_in, why, failure = _stand_in(agent)
+    if stand_in is None:
+        live.runs[name] = _Failure(failure)
+        _spawn(_worker_turn_ended(swarm_id, name, 'error', ''))
+        return
+    if why:
+        agent = stand_in
+        worker.model = {'provider': str(agent.llm.provider), 'model': str(agent.llm.model), 'instead_of': why}
+        _spawn(SwarmWorker.update_one({'id': worker.id}, {'model': worker.model}))
+    # A stand-in model is the agent's model for the turn already.
+    model = {} if (worker.model or {}).get('instead_of') else dict(worker.model or {})
 
     def count(usage: dict) -> None:
         try:
@@ -2291,6 +2331,8 @@ def public_worker(worker: SwarmWorker, live: _Live | None = None, *, full_brief:
         'id': str(worker.id), 'name': worker.name, 'role': worker.role,
         'agent_id': worker.agent_id, 'agent_name': worker.agent_name,
         'model': (worker.model or {}).get('model') or '',
+        # Its agent's coding CLI could not run here: it worked on this model instead.
+        'instead_of': (worker.model or {}).get('instead_of') or '',
         # A plan's card edits the job, so it gets all of it, not a preview.
         'brief': worker.brief if full_brief else worker.brief[:600], 'depends_on': list(worker.depends_on or []),
         'may_edit': worker.may_edit, 'status': worker.status, 'stalled': bool(worker.stalled),
@@ -2322,10 +2364,24 @@ async def public_swarm(swarm: SwarmRun) -> dict[str, Any]:
         'limits': dict(swarm.limits or {}), 'judge': dict(swarm.judge or {}),
         'ledger': ledger(swarm, workers), 'task_id': swarm.task_id, 'run_id': swarm.run_id,
         'started_at': swarm.started_at, 'finished_at': swarm.finished_at,
-        'workers': [public_worker(w, live, full_brief=swarm.status == 'planned') for w in workers],
+        'workers': [{**public_worker(w, live, full_brief=swarm.status == 'planned'),
+                     **({'cli_note': await _plan_note(swarm, w)} if swarm.status == 'planned' else {})}
+                    for w in workers],
         'project_id': swarm.project_id,
         'team': await _team_choices(swarm) if swarm.status == 'planned' else [],
     }
+
+
+async def _plan_note(swarm: SwarmRun, worker: SwarmWorker) -> str:
+    """A planned part whose agent's coding CLI can't run here says so on the card."""
+    try:
+        from cognitrix.agents.access import find_visible_agent
+
+        agent = await find_visible_agent(swarm.user_id, agent_id=worker.agent_id or swarm.agent_id)
+        return _stand_in_note(agent) if agent is not None else ''
+    except Exception:
+        logger.debug('Could not check the agent of %s', worker.name, exc_info=True)
+        return ''
 
 
 async def _team_choices(swarm: SwarmRun) -> list[dict[str, str]]:

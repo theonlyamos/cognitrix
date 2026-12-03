@@ -133,6 +133,11 @@ function RunCard({ swarm, compact = false, onStop, onStopWorker, onMerge, onOpen
                     {winner && <span className="rounded-[3px] bg-accent px-1 font-mono text-[9.5px] text-accent-foreground">{tr('ui.swarmCard.picked')}</span>}
                   </div>
                   <div className={cn('text-[12px] leading-snug text-fg-dim [overflow-wrap:anywhere]', compact ? 'line-clamp-2' : 'line-clamp-3')}>{detail(w)}</div>
+                  {w.instead_of && (
+                    <div className="text-[11.5px] leading-snug text-warn-ink [overflow-wrap:anywhere]">
+                      {tr('ui.swarmCard.instead', { model: w.model, why: w.instead_of })}
+                    </div>
+                  )}
                   <div className="mt-1 flex flex-wrap gap-1.5 empty:hidden">
                     {w.chat_id && onOpenChat && (
                       <button type="button" onClick={() => onOpenChat(w.chat_id)} className={button}>{tr('ui.swarmCard.openItsChat')}</button>
@@ -255,6 +260,9 @@ function PlanCard({ swarm, compact, onDrop, onStart }: {
                   </button>
                 </span>
               </div>
+              {w.cli_note && !removed && agentId === w.agent_id && (
+                <p className="text-[11.5px] leading-snug text-warn-ink [overflow-wrap:anywhere]">{w.cli_note}</p>
+              )}
               {editing === w.name && !removed ? (
                 <textarea
                   aria-label={tr('ui.swarmCard.jobForName', { name: w.name })}

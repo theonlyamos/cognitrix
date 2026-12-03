@@ -178,6 +178,23 @@ def is_harness(provider: str | None) -> bool:
     return (provider or '').strip().lower() in HARNESSES
 
 
+def cannot_run_here(provider: str | None) -> str:
+    """Why a chat turn of an agent on this CLI can't run on this engine for
+    work nobody started from a chat here (a swarm or team worker): '' when it
+    can. CLIs only run on the person's own computer (the desktop app)."""
+    key = (provider or '').strip().lower()
+    if key not in HARNESSES:
+        return ''
+    from cognitrix.tools.utils import HostProcessMode, signed_in_host_process_mode
+
+    label = HARNESSES[key].label
+    if signed_in_host_process_mode() == HostProcessMode.DENY:
+        return f'{label} runs only in the desktop app, not on this server'
+    if not find_program(key):
+        return f'{label} is not installed on this computer'
+    return ''
+
+
 def normalize_mode(value: Any) -> str:
     text = str(value or '').strip().lower().replace('-', '_')
     return text if text in MODES else DEFAULT_MODE

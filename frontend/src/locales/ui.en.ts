@@ -4978,6 +4978,7 @@ const uiEn = {
   "ui.swarmCard.dropPlan": "Drop plan",
   "ui.swarmCard.editJob": "Edit job",
   "ui.swarmCard.finished": "finished",
+  "ui.swarmCard.instead": "Worked on {model}: {why}.",
   "ui.swarmCard.itFailed": "It failed.",
   "ui.swarmCard.jobForName": "Job for {name}",
   "ui.swarmCard.keep": "Keep",

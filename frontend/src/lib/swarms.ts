@@ -25,6 +25,10 @@ export interface SwarmWorker {
   merged: boolean;
   added_by: string;
   last_step: string;
+  /** Its agent's coding CLI could not run here: why, and it used `model` instead. */
+  instead_of?: string;
+  /** A planned part: what will happen because its agent's coding CLI can't run here. */
+  cli_note?: string;
 }
 
 export interface Swarm {
