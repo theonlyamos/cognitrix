@@ -98,10 +98,11 @@ async def _team_roles(current: Any, user_key: str, lead: Any, specs: list[Any]) 
     """In a Project team chat, every worker is one of the project's agents.
 
     Sets each spec's agent and returns the project id ('' outside a team)."""
-    if not getattr(current, 'project_team', None) or not getattr(current, 'project_id', None):
+    from cognitrix.projects.team import can_lead, role_for, team_agents, team_on
+
+    if not team_on(current) or not getattr(current, 'project_id', None):
         return ''
     from cognitrix.projects.store import project_of
-    from cognitrix.projects.team import can_lead, role_for, team_agents
 
     project = await project_of(user_key, current.project_id)
     agents = await team_agents(project, user_key) if project is not None else []

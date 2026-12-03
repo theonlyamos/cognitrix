@@ -76,8 +76,8 @@ async def test_only_project_agents_can_be_workers(db, team):  # noqa: F811
     outcome = await _call(spawn_workers, plan=True, workers=[{'brief': 'x', 'role': 'Outsider'}])
     assert outcome.status != 'success'
     assert 'not an agent of this project' in outcome.text and 'Coder' in outcome.text
-    # Outside a team chat any agent or made-up role still works.
-    await _lead(project_id=str(project.id))
+    # With Team turned off (it is on by default) any agent or made-up role still works.
+    await _lead(project_id=str(project.id), project_team=False)
     outcome = await _call(spawn_workers, plan=True, workers=[{'brief': 'x', 'role': 'Outsider'}])
     assert outcome.status == 'success'
 
@@ -217,8 +217,13 @@ async def test_team_switch_route(db, team):  # noqa: F811
     original_owner = routes._owner
     routes._owner = lambda _ctx: 'u1'
     try:
+        # On by default in a project chat with a team; turning it off sticks.
         view = await routes.chat_team(str(lead.id), ctx)
-        assert view['available'] and not view['on'] and len(view['team']) == 3
+        assert view['available'] and view['on'] and len(view['team']) == 3
+        view = await routes.set_chat_team(str(lead.id), routes.TeamBody(on=False), ctx)
+        assert not view['on'] and (await Session.get(str(lead.id))).project_team is False
+        view = await routes.chat_team(str(lead.id), ctx)
+        assert not view['on']
         view = await routes.set_chat_team(str(lead.id), routes.TeamBody(on=True), ctx)
         assert view['on'] and (await Session.get(str(lead.id))).project_team
         with pytest.raises(HTTPException):
@@ -832,3 +837,16 @@ async def test_a_plan_card_gets_the_whole_brief_and_a_roster_only_for_a_team(db,
     await SwarmRun.update_one({'id': swarm.id}, {'project_id': ''})
     public = await service.public_swarm(await service.get_swarm('u1', sid))
     assert public['team'] == []
+
+
+def test_project_team_is_on_by_default_only_in_a_persons_project_chat():
+    from types import SimpleNamespace as S
+
+    from cognitrix.projects.team import team_on
+
+    assert team_on(S(project_id='p1', project_team=None))
+    assert not team_on(S(project_id='p1', project_team=False))
+    assert not team_on(S(project_id=None, project_team=None))
+    for field in ('started_by', 'task_id', 'run_id', 'team_id', 'group_chat', 'incognito'):
+        assert not team_on(S(project_id='p1', project_team=None, **{field: {'swarm_id': 's'} if field == 'started_by' else 'x'}))
+    assert team_on(S(project_id='p1', project_team=True, started_by={'agent_id': 'a'}))

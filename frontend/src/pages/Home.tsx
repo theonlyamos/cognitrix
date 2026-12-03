@@ -313,9 +313,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const bypass = autoApprove.on;
   const [confirmAutoApprove, setConfirmAutoApprove] = useState(false);
   // Swarm: the agent splits the next messages' jobs across parallel workers.
-  const [swarmOn, setSwarmOn] = useState(false);
-  const swarmRef = useRef(swarmOn);
-  swarmRef.current = swarmOn;
+  // The person's choice, per project ('' = chats outside a project); without
+  // one, project chats have it on and other chats off (see swarmOn below).
+  const [swarmChoice, setSwarmChoice] = useState<{ key: string; on: boolean } | null>(null);
+  const swarmRef = useRef(false);
   // Reasoning level for this chat; '' keeps the agent's own setting.
   const [reasoning, setReasoning] = useState(() => {
     try { return localStorage.getItem('chatReasoningEffort') ?? ''; } catch { return ''; }
@@ -999,10 +1000,18 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // ── Project team ──
   // The chat's agent leads the project's agents: it plans a feature, the
   // person starts the plan from its card, and the parts run at the same time.
+  const swarmKey = chatProjectId ?? '';
+  const swarmOn = swarmChoice && swarmChoice.key === swarmKey ? swarmChoice.on : !!chatProject;
+  swarmRef.current = swarmOn;
+  const toggleSwarm = useCallback(() => {
+    setSwarmChoice({ key: swarmKey, on: !swarmRef.current });
+  }, [swarmKey]);
   const teamAvailable = !!chatProject && (chatProject.agents?.length ?? 0) >= 2 && !incognito;
   const teamAvailableRef = useRef(teamAvailable);
   teamAvailableRef.current = teamAvailable;
-  const [teamOn, setTeamOn] = useState(false);
+  // On by default in a project with a team; null = the person has not chosen.
+  const [teamChoice, setTeamOn] = useState<boolean | null>(null);
+  const teamOn = teamAvailable && (teamChoice ?? true);
   const teamRef = useRef(teamOn);
   teamRef.current = teamOn;
   // Every read and write of the switch gets a number; only the newest one may
@@ -1010,10 +1019,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const teamSeq = useRef(0);
   useEffect(() => {
     const seq = ++teamSeq.current;
-    if (!activeSessionId) { setTeamOn(false); return; }
+    if (!activeSessionId) { setTeamOn(null); return; }
     // A new chat adopting its id keeps the switch it was sent with.
     if (busyRef.current) return;
-    setTeamOn(false);
+    setTeamOn(null);
     getChatTeam(activeSessionId).then((v) => { if (teamSeq.current === seq) setTeamOn(v.on); }).catch(() => {});
   }, [activeSessionId]);
   const toggleTeam = useCallback(async () => {
@@ -1809,7 +1818,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           ...(!activeRef.current && draftSandboxRef.current !== null ? { run_in_sandbox: draftSandboxRef.current } : {}),
           ...(!activeRef.current && draftComputerRef.current ? { computer: draftComputerRef.current } : {}),
           ...(!activeRef.current && draftProjectRef.current ? { project_id: draftProjectRef.current } : {}),
-          ...(!activeRef.current && draftProjectRef.current && teamRef.current ? { project_team: true } : {}),
+          // Sent either way, so a switch turned off is never taken for "on by default".
+          ...(!activeRef.current && draftProjectRef.current && teamAvailableRef.current
+            ? { project_team: teamRef.current } : {}),
           // The switch as shown goes with every message of a chat in a team
           // project, so a turn never runs on a setting still being saved.
           ...(activeRef.current && teamAvailableRef.current ? { project_team: teamRef.current } : {}),
@@ -2603,7 +2614,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               : tr('ui.home.incognitoTheChatIsnT')}
             reasoning={reasoning}
             onReasoning={changeReasoning}
-            swarm={incognito ? undefined : { on: swarmOn, onToggle: () => setSwarmOn((v) => !v) }}
+            swarm={incognito ? undefined : { on: swarmOn, onToggle: toggleSwarm }}
             fast={fastProvider ? { on: fastOn, onToggle: () => changeFast(!fastOn) } : undefined}
             sandbox={!chatPc && (sandboxOn || runInSandbox) ? {
               on: runInSandbox,
@@ -3203,13 +3214,21 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             while the stream is down, and the chat's side panel. */}
         <header className="app-page-header flex min-h-14 flex-none flex-row flex-nowrap items-center gap-2 border-b border-line py-2 pl-16 pr-3 md:pl-5">
           <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-2.5 overflow-hidden">
-            {currentAgent && (
+            {/* A project chat is named by its project (its agents are in the message box). */}
+            {chatProject ? (
+              <button type="button" onClick={() => navigate(`/projects/${chatProject.id}`)}
+                className="flex min-w-0 flex-none items-center gap-2 hover:text-fg"
+                aria-label={tr('ui.projects.inProject', { name: chatProject.name })}>
+                <span aria-hidden className="h-2.5 w-2.5 flex-none rounded-full" style={{ background: projectSwatch(chatProject) }} />
+                <span className="hidden max-w-[16rem] truncate text-[14px] font-semibold sm:inline">{chatProject.name}</span>
+              </button>
+            ) : currentAgent && (
               <span className="flex flex-none items-center gap-2" aria-label={tr('ui.home.chattingWithName', { name: currentAgent.name })}>
                 <AgentBadge name={currentAgent.name} avatar={currentAgent.avatar} />
                 <span className="hidden text-[14px] font-semibold sm:inline">{currentAgent.name}</span>
               </span>
             )}
-            {currentAgent && <span aria-hidden className="hidden flex-none text-fg-dim sm:inline">/</span>}
+            {(chatProject || currentAgent) && <span aria-hidden className="hidden flex-none text-fg-dim sm:inline">/</span>}
             <h1 className={cn('min-w-0 truncate text-[14px]', activeSessionId ? 'text-fg-dim max-sm:font-semibold max-sm:text-fg' : 'text-fg-dim')}>
               {activeSessionId ? (activeChat?.title || tr('ui.home.chat')) : tr('ui.home.newChat')}
             </h1>
