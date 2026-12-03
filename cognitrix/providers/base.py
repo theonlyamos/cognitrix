@@ -961,6 +961,37 @@ async def _with_backup(llm: 'LLM', once: Any, prompt: list[dict[str, Any]], stre
 LLMList: TypeAlias = list[LLM]
 
 
+def helicone_base_for(llm: Any) -> str:
+    """The Helicone gateway URL a request from ``llm`` goes through, or ''
+    when it goes straight to its own endpoint. The one place that decides it,
+    for the call itself and for showing people where their text goes."""
+    from cognitrix.config import settings
+
+    provider = str(getattr(llm, 'provider', '') or '')
+    # Groq and Ollama go direct; Bedrock keys are AWS bearer tokens Helicone can't forward.
+    if provider in ('groq', 'ollama', 'bedrock', 'chatgpt') or not settings.has_api_key('helicone'):
+        return ''
+    base = settings.helicone_base_url or 'https://gateway.helicone.ai/v1'
+    if provider == 'openrouter':
+        base = base.replace('v1', 'api/v1')
+    if provider in ('google', 'gemini'):
+        base = base + 'beta/openai/v1'
+    return base
+
+
+def request_route(llm: Any) -> list[str]:
+    """Every URL a non-CLI request from ``llm`` is sent to, in order: the
+    gateway (when one is used), then the model's endpoint."""
+    provider = str(getattr(llm, 'provider', '') or '')
+    if provider == 'chatgpt':
+        from cognitrix.providers import chatgpt_plan
+
+        return [chatgpt_plan.API_BASE]
+    target = str(getattr(llm, 'base_url', '') or '').strip() or 'https://api.openai.com/v1'
+    gateway = helicone_base_for(llm)
+    return [gateway, target] if gateway else [target]
+
+
 class LLMManager:
     """Manager for provider-agnostic LLM logic."""
 
@@ -1166,20 +1197,9 @@ class LLMManager:
                     return chatgpt_plan.stream(llm, plan_params)
                 return await chatgpt_plan.respond(llm, plan_params)
 
-            # Groq and Ollama: direct. Others: Helicone.
-            use_helicone = (
-                # Bedrock keys are AWS bearer tokens Helicone can't forward.
-                llm.provider not in ('groq', 'ollama', 'bedrock')
-                and settings.has_api_key('helicone')
-                and (settings.helicone_base_url or 'https://gateway.helicone.ai/v1')
-            )
-            helicone_base = settings.helicone_base_url or 'https://gateway.helicone.ai/v1'
-
-            if llm.provider == 'openrouter':
-                helicone_base = helicone_base.replace('v1', 'api/v1')
-
-            if llm.provider in ('google', 'gemini'):
-                helicone_base = helicone_base + 'beta/openai/v1'
+            # Groq and Ollama: direct. Others: Helicone (helicone_base_for).
+            helicone_base = helicone_base_for(llm)
+            use_helicone = bool(helicone_base)
 
             # Re-checked here because an LLM's fields can change after it
             # was constructed (and stored agents predate the check).

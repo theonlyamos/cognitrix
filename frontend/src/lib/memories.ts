@@ -120,7 +120,8 @@ export async function importMemories(text: string): Promise<ImportResult> {
 
 export interface CodingAgentFile {
   path: string;
-  chars: number;
+  /** Size on disk, from file metadata (nothing is opened to list it). */
+  bytes: number;
   /** Another CLI on the same computer reads the same file; it is sent once. */
   shared?: boolean;
 }
@@ -129,6 +130,8 @@ export interface CodingAgentComputer {
   /** 'local' for the desktop app's own computer, else the paired PC's id. */
   id: string;
   where: string;
+  /** A paired PC (its text goes to this Cognitrix server). */
+  pc?: boolean;
   error?: string;
   found?: { harness: string; label: string; files: CodingAgentFile[] }[];
 }
@@ -139,12 +142,18 @@ export interface CodingAgentReader {
   provider: string;
   provider_label: string;
   model: string;
+  /** Every address the text goes to, in order (a gateway, then the model's endpoint). */
+  route: { name: string; host: string; on_device: boolean }[];
   on_device: boolean;
 }
 
 export interface CodingAgentSources {
   computers: CodingAgentComputer[];
   local: boolean;
+  /** The Cognitrix server is this computer (the desktop app). */
+  server_on_device?: boolean;
+  /** How much is read: per file, per CLI, per computer (characters). */
+  limits?: { file: number; harness: number; total: number };
   reader: CodingAgentReader | null;
 }
 

@@ -151,21 +151,38 @@ def _shown(path: Path, home: Path) -> str:
         return str(path)
 
 
+def _size(path: Path) -> int:
+    """The file's size from its metadata (0 when it can't be used). Opens nothing."""
+    try:
+        if not path.is_file():
+            return 0
+        size = path.stat().st_size
+    except OSError:
+        return 0
+    return size if 0 < size <= MAX_BYTES else 0
+
+
 def scan(home: Path | None = None, env: dict[str, str] | None = None, *, with_text: bool = True,
          only: Any = None) -> dict[str, Any]:
     """What each CLI keeps on this computer.
 
-    ``{'harnesses': [{'harness', 'label', 'installed', 'files': [{'path',
-    'chars', 'text'?}]}], 'chars': n}``. A file two CLIs share (Gemini CLI and
-    Antigravity CLI both read ~/.gemini/GEMINI.md) is read once, under the
-    first; the second lists it with ``'shared': True`` and no text.
+    ``with_text=False`` is the inventory the person picks from: every file
+    (up to MAX_FILES per CLI) with its size, from file metadata only; no file
+    is opened. ``{'harnesses': [{'harness', 'label', 'installed', 'files':
+    [{'path', 'bytes', 'shared'?}]}], 'limits': {...}}``.
 
-    ``only``: the paths (as listed, ``~/...``) the person picked; any other
-    file is left out, never read.
+    ``with_text=True`` reads the files in ``only`` (the paths as listed,
+    ``~/...``), and only those, within the limits: FILE_CHARS per file,
+    HARNESS_CHARS per CLI, TOTAL_CHARS in all, in the listed order. Each file
+    gets ``chars`` and ``text``. ``only=None`` reads every file (tests, CLI).
+
+    A file two CLIs share (Gemini CLI and Antigravity CLI both read
+    ~/.gemini/GEMINI.md) is listed and read once, under the first; the second
+    lists it with ``'shared': True``.
     """
     home = Path(home) if home is not None else Path.home()
     picked = None if only is None else {str(p) for p in only if isinstance(p, str)}
-    seen: set[str] = set()
+    seen: dict[str, str] = {}
     total = 0
     out = []
     for key, folder, candidates in places(home, env):
@@ -174,36 +191,40 @@ def scan(home: Path | None = None, env: dict[str, str] | None = None, *, with_te
         for path in candidates[:MAX_FILES * 2]:
             if len(files) >= MAX_FILES:
                 break
-            if picked is not None and _shown(path, home) not in picked:
+            shown = _shown(path, home)
+            if with_text and picked is not None and shown not in picked:
+                continue
+            size = _size(path)
+            if not size:
                 continue
             try:
                 ident = os.path.normcase(str(path.resolve()))
             except OSError:
                 continue
             if ident in seen:
-                if any(f['id'] == ident for h in out for f in h['files']):
-                    files.append({'id': ident, 'path': _shown(path, home), 'chars': 0, 'shared': True})
+                files.append({'path': shown, 'bytes': size, 'shared': True})
                 continue
-            text = _read(path)
-            if not text:
+            seen[ident] = shown
+            if not with_text:
+                files.append({'path': shown, 'bytes': size})
                 continue
             room = min(HARNESS_CHARS - used, TOTAL_CHARS - total)
             if room <= 200:
                 break
+            text = _read(path)
+            if not text:
+                continue
             if len(text) > room:
                 text = text[:room] + '\n[... left out: too much to read at once ...]'
-            seen.add(ident)
             used += len(text)
             total += len(text)
-            item = {'id': ident, 'path': _shown(path, home), 'chars': len(text)}
-            if with_text:
-                item['text'] = text
-            files.append(item)
+            files.append({'path': shown, 'bytes': size, 'chars': len(text), 'text': text})
         out.append({'harness': key, 'label': LABELS[key], 'installed': folder.is_dir(), 'files': files})
-    for harness in out:
-        for item in harness['files']:
-            item.pop('id', None)
-    return {'harnesses': out, 'chars': total}
+    result: dict[str, Any] = {'harnesses': out,
+                              'limits': {'file': FILE_CHARS, 'harness': HARNESS_CHARS, 'total': TOTAL_CHARS}}
+    if with_text:
+        result['chars'] = total
+    return result
 
 
 def found(result: dict[str, Any]) -> list[dict[str, Any]]:

@@ -559,13 +559,19 @@ async def _run_harness_call(call_id: Any, args: dict[str, Any], fail) -> dict[st
     """What the coding agent CLIs here keep about the person, for an import
     they started in Settings › Memory. Only the CLIs' own fixed files."""
     from cognitrix.memory import harness_sources
+    action = args.get('action')
+    only = args.get('only')
+    if action not in ('list', 'read') or (action == 'read' and not isinstance(only, list)):
+        return fail('bad_call', "Say 'list', or 'read' with the files the person picked.")
     try:
-        only = args.get('only')
-        only = [str(p) for p in only[:500]] if isinstance(only, list) else None
-        out = await asyncio.to_thread(harness_sources.scan, with_text=not args.get('preview'), only=only)
+        if action == 'list':
+            out = await asyncio.to_thread(harness_sources.scan, with_text=False)
+        else:
+            picked = [str(p) for p in only[:500] if isinstance(p, str)]
+            out = await asyncio.to_thread(harness_sources.scan, with_text=True, only=picked)
     except Exception as exc:
         return fail('failed', str(exc))
-    _log({'at': time.time(), 'tool': HARNESS_MEMORY, 'ok': True, 'preview': bool(args.get('preview')),
+    _log({'at': time.time(), 'tool': HARNESS_MEMORY, 'ok': True, 'action': action,
           'files': sum(len(h['files']) for h in out['harnesses'])})
     # Whole JSON under the hub's limit (it cuts longer answers): leave out the
     # biggest file until it fits. Escapes can make the JSON longer than the text.
