@@ -70,8 +70,12 @@ each gets its own worktree on its own branch
 `.cognitrix-swarm/` (ignored through `.git/info/exclude`) when the server only
 allows folders under the project. The worker's changes are committed when it
 finishes, and the lead merges with Swarm (action `merge`), which refuses when
-the folder has uncommitted changes and backs out on a conflict. Without git,
-editors take turns.
+the folder has uncommitted changes and backs out on a conflict. Without a
+separate copy (no git, the sandbox, a paired PC), editors work in the same
+folders at the same time and only a file is taken in turns: a Write or Edit by
+one waits while another working editor is changing that file
+(`service.claim_file`, up to `COGNITRIX_SWARM_FILE_WAIT_SECONDS`, 300), then
+the worker is told who has it.
 
 ## Limits
 Per person, in Settings > Swarms (`SwarmSettings`): on/off, workers at once
@@ -135,5 +139,7 @@ any swarm, and the lead merges and checks the work.
 
 Worker chats of a lead chat in a project join the project (`project_id`, and
 the lead's paired PC as `computer`), so they get its instructions, knowledge,
-board channel and shared sandbox. Editors in the shared sandbox or on a PC
-take turns; separate branches (worktrees) are made only on this server.
+board channel and shared sandbox. A worker that may not edit only looks at
+the lead's PC (`device_read_only`). Separate branches (worktrees) are made
+only on this server; in the shared sandbox or on a PC the editors work in the
+same folders at once, taking only the same file in turns.

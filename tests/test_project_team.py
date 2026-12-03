@@ -220,3 +220,44 @@ async def test_team_switch_route(db, team):  # noqa: F811
     finally:
         sessions_routes._load_authorized_session = original
         routes._owner = original_owner
+
+
+async def test_editors_in_one_folder_work_at_once_and_take_a_file_in_turns(db, team):  # noqa: F811
+    import asyncio
+
+    from cognitrix.swarms import service
+    from cognitrix.tools.swarm import spawn_workers
+
+    team.gate = asyncio.Event()
+    project = await _project()
+    await _team_lead(project, run_in_sandbox=True)
+    sid = _swarm_id(await _call(spawn_workers, plan=True, workers=[
+        {'name': 'api', 'brief': 'add the endpoint', 'role': 'Coder', 'may_edit': True},
+        {'name': 'ui', 'brief': 'add the button', 'role': 'Researcher', 'may_edit': True},
+    ]))
+    await service.begin_plan('u1', sid)
+    await asyncio.sleep(0.05)
+    # Both editors run at the same time in the shared folder.
+    assert team.active == 2
+    live = service._LIVE[sid]
+
+    # The same file is taken in turns; other files are free.
+    token = service.current_editor.set((sid, 'api'))
+    try:
+        assert await service.claim_file('/w/app/pay.py') == ''
+    finally:
+        service.current_editor.reset(token)
+    token = service.current_editor.set((sid, 'ui'))
+    try:
+        assert await service.claim_file('/w/app/Checkout.tsx') == ''
+        busy = await service.claim_file('/w/app/pay.py', wait=0)
+        assert '"api" is changing /w/app/pay.py' in busy
+        # Once api is no longer working, ui may take the file.
+        live.runs.pop('api')
+        assert await service.claim_file('/w/app/pay.py', wait=0) == ''
+    finally:
+        service.current_editor.reset(token)
+    # A turn outside a swarm is never held up.
+    assert await service.claim_file('/w/app/pay.py', wait=0) == ''
+    team.gate.set()
+    await _settle()

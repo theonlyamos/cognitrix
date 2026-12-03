@@ -17,9 +17,11 @@ person), tokens per swarm, one level deep (a worker cannot start a swarm).
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import dataclasses
 import hashlib
 import logging
+import os
 import re
 import shutil
 import time
@@ -307,6 +309,54 @@ class _Live:
 _LIVE: dict[str, _Live] = {}
 # Strong references to background work (a bare create_task can be collected).
 _BACKGROUND: set[asyncio.Task] = set()
+
+# ---------------------------------------------------------------------------
+# Editors in one folder: per-file turns
+# ---------------------------------------------------------------------------
+
+# The swarm worker this turn belongs to, when it edits a folder other
+# workers edit too: (swarm id, worker name).
+current_editor: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar(
+    'swarm_current_editor', default=None)
+# swarm id -> {file: worker that is changing it}
+_FILE_CLAIMS: dict[str, dict[str, str]] = {}
+
+
+def claim_wait_seconds() -> float:
+    try:
+        return max(0.0, float(app_setting('COGNITRIX_SWARM_FILE_WAIT_SECONDS', '') or 300))
+    except ValueError:
+        return 300.0
+
+
+def _file_key(path: str) -> str:
+    return os.path.normcase(os.path.normpath(os.path.expanduser(path.replace('\\', '/'))))
+
+
+async def claim_file(path: str, *, wait: float | None = None) -> str:
+    """Before a Write or Edit by a worker that shares its folder with other
+    editors: the file becomes this worker's while it works. Several workers
+    edit the same folder at once; only the same file is taken in turns. Waits
+    while another working worker has the file, and returns why not ('' = go)."""
+    me = current_editor.get()
+    if me is None or not path:
+        return ''
+    swarm_id, name = me
+    live = _LIVE.get(swarm_id)
+    if live is None:
+        return ''
+    key = _file_key(path)
+    claims = _FILE_CLAIMS.setdefault(swarm_id, {})
+    deadline = time.monotonic() + (claim_wait_seconds() if wait is None else wait)
+    while True:
+        holder = claims.get(key)
+        if holder is None or holder == name or (holder not in live.runs and holder not in live.tasks):
+            claims[key] = name
+            return ''
+        if time.monotonic() >= deadline:
+            return (f'"{holder}" is changing {path} right now, so you cannot change it yet. Do the rest of your '
+                    f'job first and try again later, or ask "{holder}" with Swarm Team (action "message").')
+        await asyncio.sleep(1.0)
 
 
 def _spawn(coro) -> asyncio.Task:
@@ -765,6 +815,7 @@ async def _advance(swarm_id: str) -> None:
 
 
 def _retire(swarm_id: str) -> None:
+    _FILE_CLAIMS.pop(swarm_id, None)
     live = _LIVE.pop(swarm_id, None)
     if live is not None and live.watchdog is not None:
         live.watchdog.cancel()
@@ -810,12 +861,6 @@ async def _start_ready(live: _Live, swarm: SwarmRun, workers: list[SwarmWorker])
         active = len(live.runs) + len(live.tasks)
         if active >= per_swarm or running_workers(swarm.user_id) >= per_person:
             break
-        if worker.may_edit and not worker.worktree:
-            # Editors without a copy of their own take turns.
-            busy = any(e.name in live.runs or e.name in live.tasks for e in editors
-                       if e.name != worker.name and not e.worktree)
-            if busy:
-                continue
         try:
             await _start_worker(live, swarm, worker, by_name, shares_folder=len(editors) > 1)
         except Exception as exc:
@@ -979,6 +1024,8 @@ def _run_chat_turn(live: _Live, swarm: SwarmRun, worker: SwarmWorker, agent: Any
         from cognitrix.providers.base import build_turn_llm, turn_llm_override
 
         usage.set_sink(count)
+        # An editor without a copy of its own shares the folder: file by file turns.
+        current_editor.set(None if worker.worktree or not worker.may_edit else (swarm_id, name))
         # Set either way: this turn may have been started from another worker's context.
         turn_llm_override.set(
             (agent.llm.id, build_turn_llm(agent.llm, model['provider'], model['model']))
@@ -1047,6 +1094,11 @@ async def _worker_folders(swarm: SwarmRun, worker: SwarmWorker, *, shares_folder
                 'last commit: changes that were not committed are not in it. Your changes are committed '
                 'for you when you finish, and the lead merges them.')
         return out, tree, note
+    if shares_folder:
+        return folders, {}, ('- You may change files in the working folders for this job. Other workers change files '
+                             'in the same folders at the same time, each for its own part, so change only the files '
+                             'your job needs and use the file tools (not the shell) to change them. A file another '
+                             'worker is changing waits until it is done with it.')
     return folders, {}, '- You may change files in the working folders for this job. Change only what the job needs.'
 
 
@@ -1272,6 +1324,7 @@ async def _run_inline(live: _Live, swarm: SwarmRun, worker: SwarmWorker, text: s
             ctx = dataclasses.replace(ctx, host_process_mode=HostProcessMode.DENY,
                                       folders=read_only(ctx.folders) if ctx.folders else ())
         usage.set_sink(count)  # this task has its own copy of the context
+        current_editor.set((str(swarm.id), name) if worker.may_edit else None)
         from cognitrix.providers.base import build_turn_llm, turn_llm_override
 
         model = dict(worker.model or {})
