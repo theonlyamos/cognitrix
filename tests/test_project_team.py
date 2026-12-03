@@ -82,15 +82,25 @@ async def test_only_project_agents_can_be_workers(db, team):  # noqa: F811
     assert outcome.status == 'success'
 
 
-async def test_start_with_changes_runs_the_workers_in_the_project(db, team):  # noqa: F811
+async def test_start_with_changes_runs_the_workers_in_the_project(db, team, monkeypatch):  # noqa: F811
     from cognitrix.sessions.base import Session
     from cognitrix.swarms import service
     from cognitrix.tools.swarm import spawn_workers
 
+    from cognitrix.sessions import agent_chats
+
+    contexts = {}
+    original_run = agent_chats.run_in_background
+
+    def spy(user_key, agent, session, text, **kw):
+        contexts[str(session.id)] = kw.get('tool_context')
+        return original_run(user_key, agent, session, text, **kw)
+
+    monkeypatch.setattr(agent_chats, 'run_in_background', spy)
     project = await _project()
     lead = await _team_lead(project, computer='pc-1')
     sid = _swarm_id(await _call(spawn_workers, title='Apple Pay', plan=True, workers=[
-        {'name': 'api', 'brief': 'add the endpoint', 'role': 'Coder'},
+        {'name': 'api', 'brief': 'add the endpoint', 'role': 'Coder', 'may_edit': True},
         {'name': 'docs', 'brief': 'write the docs', 'role': 'Researcher', 'depends_on': ['api']},
         {'name': 'extra', 'brief': 'something not needed', 'role': 'Coder', 'depends_on': ['api']},
     ]))
@@ -108,12 +118,36 @@ async def test_start_with_changes_runs_the_workers_in_the_project(db, team):  # 
     assert workers[1].brief == 'write the docs page'
     for w in workers:
         chat = await Session.get(w.chat_id)
-        assert chat.project_id == str(project.id) and chat.computer == 'pc-1'
-        assert not chat.project_team
+        assert chat.project_id == str(project.id) and not chat.project_team
+    # The editor works on the lead's PC; the reader only looks at it, read only.
+    editor, reader = workers
+    assert (await Session.get(editor.chat_id)).computer == 'pc-1'
+    assert not contexts[editor.chat_id].device_read_only
+    assert not (await Session.get(reader.chat_id)).computer
+    assert contexts[reader.chat_id].device == 'pc-1' and contexts[reader.chat_id].device_read_only
     report = [t[2] for t in team.turns if t[0] == str(lead.id)]
     assert len(report) == 1 and '2 of 2 done' in report[0]
     with pytest.raises(service.SwarmError):
         await service.begin_plan('u1', sid)
+
+
+async def test_added_work_must_go_to_a_project_agent(db, team):  # noqa: F811
+    import asyncio
+
+    from cognitrix.swarms import service
+    from cognitrix.tools.swarm import spawn_workers
+
+    project = await _project()
+    await _team_lead(project)
+    team.gate = asyncio.Event()
+    sid = _swarm_id(await _call(spawn_workers, plan=True, workers=[{'name': 'a', 'brief': 'a', 'role': 'Coder'}]))
+    await service.begin_plan('u1', sid)
+    with pytest.raises(service.SwarmError, match='not an agent of this project'):
+        await service.add_workers('u1', sid, service.parse_specs([{'brief': 'b', 'role': 'Outsider'}]), added_by='a')
+    rows = await service.add_workers('u1', sid, service.parse_specs([{'brief': 'b', 'role': 'researcher'}]), added_by='a')
+    assert rows[0].agent_id == RESEARCHER.id and rows[0].role == 'Researcher'
+    team.gate.set()
+    await _settle()
 
 
 async def test_dropping_a_plan_runs_nothing(db, team):  # noqa: F811

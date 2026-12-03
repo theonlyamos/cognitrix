@@ -583,6 +583,8 @@ async def _add_rows(swarm: SwarmRun, lead: Any, specs: list[WorkerSpec], *, adde
     limit = int((swarm.limits or {}).get('max_workers') or ceiling_workers())
     if len(existing) + len(specs) > limit:
         raise SwarmError('too_many_workers', f'This swarm is limited to {limit} workers.')
+    if swarm.project_id and not (live and live.inline):
+        await _team_only(swarm, lead, specs)
     names = {w.name for w in existing}
     order = max((w.position for w in existing), default=0)
     planned: list[tuple[WorkerSpec, str, Any, dict[str, str], str]] = []
@@ -650,6 +652,28 @@ async def _add_rows(swarm: SwarmRun, lead: Any, specs: list[WorkerSpec], *, adde
         await row.save()
         rows.append(row)
     return rows
+
+
+async def _team_only(swarm: SwarmRun, lead: Any, specs: list[WorkerSpec]) -> None:
+    """A Project team's workers are the project's agents, however they are
+    added (the lead's plan or a worker's Add Work)."""
+    from cognitrix.projects.team import role_for
+
+    team = await _plan_team(swarm)
+    if not team:
+        return
+    lead_id = str(getattr(lead, 'id', '') or '')
+    for spec in specs:
+        if spec.agent is not None and any(str(a.id) == str(spec.agent.id) for a in team):
+            continue
+        name, problem = role_for(team, lead, spec.role)
+        if problem:
+            raise SwarmError('not_in_team', problem)
+        agent = next((a for a in team if str(a.name) == name), None)
+        if agent is None or str(agent.id) == lead_id:
+            spec.agent, spec.role = None, 'self'
+        else:
+            spec.agent, spec.role = agent, name
 
 
 async def add_workers(user_key: str, swarm_id: str, specs: list[WorkerSpec], *, added_by: str = '') -> list[SwarmWorker]:
@@ -899,8 +923,10 @@ async def _start_worker(live: _Live, swarm: SwarmRun, worker: SwarmWorker,
         # Workers of a chat in a project work in the project: its instructions,
         # knowledge, board channel, shared sandbox or paired PC.
         changes['project_id'] = str(lead_session.project_id)
-        if getattr(lead_session, 'computer', None):
-            changes['computer'] = str(lead_session.computer)
+    pc = str(getattr(lead_session, 'computer', None) or '') if lead_session is not None else ''
+    if pc and worker.may_edit:
+        # An editing worker works on the lead's paired PC like the lead does.
+        changes['computer'] = pc
     try:
         from cognitrix.common.folders import scratch_folder
 
@@ -919,7 +945,8 @@ async def _start_worker(live: _Live, swarm: SwarmRun, worker: SwarmWorker,
     worker.chat_id = str(session.id)
     worker.worktree = tree or worker.worktree
     text = worker_brief(swarm, worker, by_name, edit_note=edit_note, decisions=decisions, board=True)
-    _run_chat_turn(live, swarm, worker, agent, session, text)
+    # A worker that may not edit only looks at the lead's PC, read only.
+    _run_chat_turn(live, swarm, worker, agent, session, text, device='' if worker.may_edit else pc)
 
 
 async def _board_decisions(swarm: SwarmRun) -> list[str]:
@@ -932,7 +959,8 @@ async def _board_decisions(swarm: SwarmRun) -> list[str]:
         return []
 
 
-def _run_chat_turn(live: _Live, swarm: SwarmRun, worker: SwarmWorker, agent: Any, session: Any, text: str) -> None:
+def _run_chat_turn(live: _Live, swarm: SwarmRun, worker: SwarmWorker, agent: Any, session: Any, text: str,
+                   *, device: str = '') -> None:
     from cognitrix.sessions import agent_chats
     from cognitrix.tools.utils import HostProcessMode, ToolExecutionContext, signed_in_host_process_mode
 
@@ -963,6 +991,7 @@ def _run_chat_turn(live: _Live, swarm: SwarmRun, worker: SwarmWorker, agent: Any
     ctx = ToolExecutionContext(
         session_id=str(session.id), user_id=swarm.user_id, agent_id=str(agent.id),
         host_process_mode=signed_in_host_process_mode() if worker.may_edit else HostProcessMode.DENY,
+        device=device or None, device_read_only=bool(device),
     )
     live.spent.setdefault(name, worker.tokens)
     run = agent_chats.run_in_background(
@@ -1147,7 +1176,11 @@ async def _continue_chat(live: _Live, swarm: SwarmRun, worker: SwarmWorker, text
     session = await Session.get(worker.chat_id) if worker.chat_id else None
     if agent is None or session is None:
         return False
-    _run_chat_turn(live, swarm, worker, agent, session, text)
+    pc = ''
+    if not worker.may_edit and swarm.session_id:
+        lead_session = await Session.get(swarm.session_id)
+        pc = str(getattr(lead_session, 'computer', None) or '') if lead_session is not None else ''
+    _run_chat_turn(live, swarm, worker, agent, session, text, device=pc)
     return True
 
 
