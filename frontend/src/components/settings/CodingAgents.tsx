@@ -2,13 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { HARNESS_INSTALL, HARNESS_PROVIDERS, PROVIDER_LABELS } from '@/lib/providers';
 import { useSystemInfo } from '@/hooks/useSystemInfo';
 import {
-  loadCodingClis, loadSandboxClis, updateCodingCli, updating,
-  type CodingCli, type CodingClis, type SandboxClis,
+  loadCodingClis, loadPlanSignIns, loadSandboxClis, removePlanSignIn, savePlanSignIn, updateCodingCli, updating,
+  type CodingCli, type CodingClis, type PlanSignIns, type SandboxClis,
 } from '@/lib/codingClis';
 import { updateSandbox } from '@/lib/sandbox';
 import { timeAgo } from '@/lib/agentDraft';
 import { errorMessage } from '@/lib/api';
-import { Group, SettingRow, StatusPill, SubHeading, primaryButtonClass } from './ui';
+import { Group, SettingRow, StatusPill, SubHeading, buttonClass, primaryButtonClass } from './ui';
 import { tr } from '@/lib/i18n';
 
 /** The command to paste: what comes before ", then run" or a bracketed aside. */
@@ -125,6 +125,78 @@ function SandboxSection({ sandbox, onUpdated }: { sandbox: SandboxClis; onUpdate
   );
 }
 
+/** Claude Code in the sandbox on the person's own plan: a `claude setup-token`
+ *  sign-in, used instead of the API key, and how its limits get read there
+ *  (they then show on the Usage page and Dashboard, a shared server too). */
+export function SandboxPlanSignIn() {
+  const [state, setState] = useState<PlanSignIns | null>(null);
+  const [token, setToken] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let alive = true;
+    loadPlanSignIns().then((s) => alive && setState(s)).catch(() => undefined);
+    return () => { alive = false; };
+  }, []);
+  const claude = state?.clis?.claude;
+  if (!claude) return null;
+  const act = async (fn: () => Promise<PlanSignIns>) => {
+    setBusy(true);
+    setError('');
+    try {
+      setState(await fn());
+      setToken('');
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const name = PROVIDER_LABELS['claude-code'] || 'Claude Code';
+  return (
+    <div className="space-y-2 pt-2">
+      <SubHeading>{tr('ui.settings.codingAgents.sandboxPlan')}</SubHeading>
+      <Group>
+        <SettingRow
+          label={tr('ui.settings.codingAgents.sandboxPlanName', { name })}
+          detail={(
+            <span className="block space-y-1.5">
+              <span className="block">
+                {claude.saved
+                  ? tr('ui.settings.codingAgents.sandboxPlanSaved', { hint: claude.hint })
+                  : tr('ui.settings.codingAgents.sandboxPlanDetail')}
+              </span>
+              {!claude.saved && (
+                <span className="block">
+                  {tr('ui.settings.codingAgents.sandboxPlanHow')}{' '}
+                  <CopyCommand line="claude setup-token" name={name} full />
+                </span>
+              )}
+              {!claude.saved && (
+                <form className="flex flex-wrap gap-2 pt-0.5" onSubmit={(e) => { e.preventDefault(); if (token.trim()) void act(() => savePlanSignIn('claude', token)); }}>
+                  <input type="password" autoComplete="off" spellCheck={false} value={token} onChange={(e) => setToken(e.target.value)}
+                    aria-label={tr('ui.settings.codingAgents.sandboxPlanToken')} placeholder="sk-ant-oat01-…"
+                    className="h-9 min-w-0 flex-1 rounded-lg border border-line bg-bg px-2.5 font-mono text-[12px] text-fg outline-none focus:border-accent md:h-8" />
+                  <button type="submit" disabled={busy || !token.trim()} className={primaryButtonClass}>
+                    {tr('ui.settings.codingAgents.sandboxPlanSave')}
+                  </button>
+                </form>
+              )}
+              {error && <span className="block text-danger-ink">{error}</span>}
+            </span>
+          )}
+        >
+          {claude.saved && (
+            <button type="button" disabled={busy} onClick={() => void act(() => removePlanSignIn('claude'))} className={buttonClass}>
+              {tr('ui.settings.codingAgents.sandboxPlanRemove')}
+            </button>
+          )}
+        </SettingRow>
+      </Group>
+    </div>
+  );
+}
+
 /** Settings › Models and keys: the coding agent CLIs an agent can run on
  *  (cognitrix/providers/harness.py HARNESSES), signed in with the person's own
  *  plan instead of a key: which version is installed, which is out, and an
@@ -185,7 +257,12 @@ export function CodingAgents() {
   };
 
   if (unavailable || (!state && info && !info.desktop)) {
-    return <InstalledOnly harnesses={info?.harnesses} loaded={!!info} reload={reload} />;
+    return (
+      <>
+        <InstalledOnly harnesses={info?.harnesses} loaded={!!info} reload={reload} />
+        {sandbox?.enabled && <div className="-mt-4 mb-6"><SandboxPlanSignIn /></div>}
+      </>
+    );
   }
 
   return (
@@ -240,6 +317,7 @@ export function CodingAgents() {
         })}
       </Group>
       {sandbox && <SandboxSection sandbox={sandbox} onUpdated={() => void load()} />}
+      {sandbox?.enabled && <SandboxPlanSignIn />}
     </div>
   );
 }

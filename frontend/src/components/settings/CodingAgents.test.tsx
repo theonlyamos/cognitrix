@@ -2,10 +2,10 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { CodingAgents } from './CodingAgents';
 
-const { get, post } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
+const { get, post, put, del } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), put: vi.fn(), del: vi.fn() }));
 vi.mock('@/lib/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api')>()),
-  api: { get, post },
+  api: { get, post, put, delete: del },
 }));
 
 const base = { path: '/x', busy: 0, job: null, manual: '', can_update: true, update_available: false };
@@ -75,5 +75,27 @@ describe('coding agent CLI updates', () => {
     render(<CodingAgents />);
     expect(await screen.findByText('Check again')).toBeInTheDocument();
     expect(screen.queryByText('Check for updates')).not.toBeInTheDocument();
+  });
+
+  it('saves a Claude plan sign-in for the sandbox, on a shared server too', async () => {
+    const none = { clis: { claude: { harness: 'claude-code', saved: false, hint: '', saved_at: null } } };
+    get.mockImplementation((url: string) => (url === '/system/coding-clis'
+      ? Promise.reject(new Error('403'))
+      : Promise.resolve({ data: url === '/system/coding-clis/sandbox' ? { enabled: true, running: false, clis: [] }
+        : url === '/computer/sandbox/plan-signins' ? none
+          : { version: '0.7.0', desktop: false, harnesses: [] } })));
+    put.mockResolvedValue({ data: { clis: { claude: { harness: 'claude-code', saved: true, hint: 'WXYZ', saved_at: 'x' } } } });
+    del.mockResolvedValue({ data: none });
+    render(<CodingAgents />);
+    expect(await screen.findByText('Your plan in the sandbox')).toBeInTheDocument();
+    expect(screen.getByText('claude setup-token')).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Claude Code sign-in token'), { target: { value: 'sk-ant-oat01-abc' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(put).toHaveBeenCalledWith('/computer/sandbox/plan-signins/claude', { token: 'sk-ant-oat01-abc' }));
+    expect(await screen.findByText(/token ending WXYZ/)).toBeInTheDocument();
+    expect(screen.queryByLabelText('Claude Code sign-in token')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
+    await waitFor(() => expect(del).toHaveBeenCalledWith('/computer/sandbox/plan-signins/claude'));
+    expect(await screen.findByLabelText('Claude Code sign-in token')).toBeInTheDocument();
   });
 });

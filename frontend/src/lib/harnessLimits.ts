@@ -28,7 +28,14 @@ export interface CliLimits {
   checked_at: string | null;
   error: string;
   hit: { window: string; resets_at: string | null; at: string; message: string } | null;
+  /** Where the CLI runs: this computer, or the person's sandbox computer on
+   *  their own plan sign-in (common/sandbox_plans.py). */
+  where?: 'computer' | 'sandbox';
 }
+
+/** The CLI's name, with "in your sandbox" for one running there. */
+export const cliTitle = (cli: CliLimits) =>
+  cli.where === 'sandbox' ? tr('ui.harnessLimits.inSandbox', { cli: cli.label }) : cli.label;
 
 interface Snapshot {
   clis: CliLimits[];
@@ -104,7 +111,8 @@ export function useHarnessLimits(enabled = true) {
 
 export function cliFor(data: Snapshot | null, provider: string | null | undefined): CliLimits | undefined {
   const key = (provider || '').toLowerCase();
-  return data?.clis.find((c) => c.key === key);
+  // A chat on a CLI runs it on this computer, never in the sandbox.
+  return data?.clis.find((c) => c.key === key && c.where !== 'sandbox');
 }
 
 /** The window with the least left (what the gauge shows). */

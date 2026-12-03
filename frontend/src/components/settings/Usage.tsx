@@ -601,7 +601,7 @@ export function UsageSettings() {
   );
 }
 
-/** Plan limits of the coding agent CLIs on this computer (usage/harness_limits.py). */
+/** Plan limits of the coding agent CLIs on this computer, and in the person's sandbox when one runs there on their plan (usage/harness_limits.py). */
 function PlanLimits({ byModel, range }: { byModel?: { provider: string; prompt_tokens: number; completion_tokens: number }[]; range: string }) {
   const { data, loading, refresh } = useHarnessLimits(true);
   const clis = data?.clis ?? [];
@@ -623,7 +623,10 @@ function PlanLimits({ byModel, range }: { byModel?: { provider: string; prompt_t
         </div>
       </div>
       <div className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
-        {clis.map((cli) => <CliLimitsCard key={cli.key} cli={cli} tokens={tokensFor(cli.key)} />)}
+        {clis.map((cli) => (
+          <CliLimitsCard key={`${cli.where ?? 'computer'}:${cli.key}`} cli={cli}
+            tokens={cli.where === 'sandbox' ? undefined : tokensFor(cli.key)} />
+        ))}
       </div>
     </section>
   );

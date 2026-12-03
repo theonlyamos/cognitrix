@@ -9,7 +9,7 @@ import { timeAgo } from '@/lib/agentDraft';
 import { composerBtn, composerPopover } from '@/components/composerStyles';
 import ChatModelPicker, { type ChatModel } from '@/components/ChatModelPicker';
 import {
-  type CliLimits, type LimitWindow, TONE_BAR, TONE_TEXT, cliFor, elapsed, left, loadLimits, paceLabel, paceOf,
+  type CliLimits, type LimitWindow, TONE_BAR, TONE_TEXT, cliFor, cliTitle, elapsed, left, loadLimits, paceLabel, paceOf,
   resetClock, resetIn, tightest, toneOf, useHarnessLimits,
 } from '@/lib/harnessLimits';
 
@@ -70,7 +70,7 @@ export function CliLimitsCard({ cli, tokens, now = Date.now() }: { cli: CliLimit
     <div className="flex min-w-0 flex-col rounded-[12px] border border-line bg-panel px-3.5 py-3">
       <div className="mb-1 flex items-start gap-2">
         <span className="min-w-0 flex-1">
-          <span className="block truncate text-[14px] font-medium text-fg">{cli.label}</span>
+          <span className="block truncate text-[14px] font-medium text-fg">{cliTitle(cli)}</span>
           <span className="block truncate font-mono text-[10.5px] text-fg-dim">{cli.plan || (cli.reports_limits ? tr('ui.harnessLimits.planUnknown') : tr('ui.harnessLimits.tokensOnly'))}</span>
         </span>
         {cli.checked_at && <span className="flex-none font-mono text-[10.5px] text-fg-dim">{tr('ui.harnessLimits.checkedAgo', { ago: timeAgo(cli.checked_at, now) })}</span>}
@@ -400,10 +400,10 @@ export function LimitsSummaryRows({ now = Date.now() }: { now?: number }) {
         const tone = toneOf(used);
         const clock = resetClock(cli.hit?.resets_at ?? top?.resets_at, now);
         return (
-          <li key={cli.key} className="px-4 py-2.5">
+          <li key={`${cli.where ?? 'computer'}:${cli.key}`} className="px-4 py-2.5">
             <div className="flex items-baseline justify-between gap-2 text-[12.5px]">
               <span className="min-w-0 truncate">
-                <span className="font-medium text-fg">{cli.label}</span>
+                <span className="font-medium text-fg">{cliTitle(cli)}</span>
                 {top && <span className="text-fg-dim"> · {top.label}</span>}
               </span>
               <span className={cn('flex-none tabular-nums', tone === 'ok' ? 'text-fg' : TONE_TEXT[tone])}>

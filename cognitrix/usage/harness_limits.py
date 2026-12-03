@@ -197,14 +197,46 @@ def applies(key: str, w: dict[str, Any], model: str) -> bool:
     return scope.replace('_', '-') in model or scope.replace('_', ' ') in model
 
 
+def _bucket(data: dict[str, Any], owner: str = '') -> dict[str, Any]:
+    """Where a CLI's readings live: the top level for the CLIs on this
+    computer, ``sandbox.<person>`` for the CLIs in a person's sandbox."""
+    if not owner:
+        return data
+    boxes = data.get('sandbox') if isinstance(data.get('sandbox'), dict) else {}
+    data['sandbox'] = boxes
+    mine = boxes.get(owner) if isinstance(boxes.get(owner), dict) else {}
+    boxes[owner] = mine
+    return mine
+
+
+def _entries(owner: str = '') -> dict[str, Any]:
+    data = _load()
+    if not owner:
+        return data
+    return ((data.get('sandbox') or {}).get(owner) or {}) if isinstance(data.get('sandbox'), dict) else {}
+
+
+def forget(key: str, *, owner: str) -> None:
+    """Drop the readings of one CLI in a person's sandbox."""
+    with _locked():
+        data = _load()
+        mine = (data.get('sandbox') or {}).get(owner) if isinstance(data.get('sandbox'), dict) else None
+        if isinstance(mine, dict) and mine.pop(key, None) is not None:
+            if not mine:
+                data['sandbox'].pop(owner, None)
+            _save(data)
+
+
 def note(key: str, windows: list[dict[str, Any] | None] = (), *, plan: str | None = None,
          replace: bool = False, source: str = '', error: str | None = None,
-         extra: dict[str, Any] | None = None) -> None:
-    """Merge a reading for one CLI. ``replace`` drops windows not in it (a full probe)."""
+         extra: dict[str, Any] | None = None, owner: str = '') -> None:
+    """Merge a reading for one CLI. ``replace`` drops windows not in it (a full probe).
+    ``owner``: a person's sandbox (their sandbox key) instead of this computer."""
     rows = [w for w in windows if w]
     with _locked():
         data = _load()
-        entry = data.get(key) if isinstance(data.get(key), dict) else {}
+        where = _bucket(data, owner)
+        entry = where.get(key) if isinstance(where.get(key), dict) else {}
         have = {} if replace else dict(entry.get('windows') or {})
         for w in rows:
             old = have.get(w['id']) or {}
@@ -230,7 +262,7 @@ def note(key: str, windows: list[dict[str, Any] | None] = (), *, plan: str | Non
             if (hw and float(hw.get('used') or 0) < 100 and rows and any(w['id'] == hw['id'] for w in rows)) \
                     or (reset and reset < _now()):
                 entry.pop('hit', None)
-        data[key] = entry
+        where[key] = entry
         _save(data)
 
 
@@ -265,15 +297,30 @@ def note_hit(key: str, *, resets_at: Any = None, window_id: str = '', message: s
     return hit
 
 
-def snapshot() -> dict[str, Any]:
-    """Every CLI installed here (plus any with a reading), with its windows."""
+def snapshot(*, local: bool = True, owner: str = '', sandbox_clis: tuple[str, ...] = ()) -> dict[str, Any]:
+    """Every CLI installed here (plus any with a reading), with its windows.
+    ``local`` False leaves out this computer's CLIs (a shared server); with
+    ``owner``, the CLIs in that person's sandbox that run on their plan
+    (``sandbox_clis``) follow, marked ``where: 'sandbox'``."""
     from cognitrix.providers import harness
 
-    data = _load()
-    found = harness.installed()
     now = _now()
     out = []
+    if local:
+        out += _rows(_load(), set(harness.installed()), now, 'computer')
+    if owner and sandbox_clis:
+        out += _rows(_entries(owner), set(sandbox_clis), now, 'sandbox', only=set(sandbox_clis))
+    return {'clis': out, 'now': iso(now)}
+
+
+def _rows(data: dict[str, Any], found: set[str], now: datetime, where: str,
+          only: set[str] | None = None) -> list[dict[str, Any]]:
+    from cognitrix.providers import harness
+
+    out = []
     for key, spec in harness.HARNESSES.items():
+        if only is not None and key not in only:
+            continue
         entry = data.get(key) if isinstance(data.get(key), dict) else {}
         if key not in found and not entry.get('windows'):
             continue
@@ -295,8 +342,9 @@ def snapshot() -> dict[str, Any]:
             'checked_at': entry.get('checked_at'),
             'error': entry.get('error') or '',
             'hit': hit,
+            'where': where,
         })
-    return {'clis': out, 'now': iso(now)}
+    return out
 
 
 DENIED = "Codex says this account can't use its plan's included usage right now."
@@ -316,12 +364,12 @@ def _live_hit(entry: dict[str, Any], now: datetime) -> dict[str, Any] | None:
     return hit
 
 
-def blocking(key: str, model: str = '') -> dict[str, Any]:
+def blocking(key: str, model: str = '', *, owner: str = '') -> dict[str, Any]:
     """Whether a turn on ``key`` with ``model`` is blocked by a limit, and when
     it can go: the last reset among the hit and every full window that meters
     that model (a Sonnet chat doesn't wait for Fable's week). ``back_at`` is
     None when no time is known."""
-    entry = _load().get(key)
+    entry = _entries(owner).get(key)
     entry = entry if isinstance(entry, dict) else {}
     now = _now()
     windows = {k: w for k, w in (entry.get('windows') or {}).items() if isinstance(w, dict)}
@@ -672,8 +720,8 @@ async def _probe_antigravity(program: str) -> None:
 _PROBES = {'claude-code': _probe_claude, 'codex': _probe_codex, 'antigravity-cli': _probe_antigravity}
 
 
-def _fresh(key: str) -> bool:
-    entry = _load().get(key) or {}
+def _fresh(key: str, owner: str = '') -> bool:
+    entry = _entries(owner).get(key) or {}
     stamp = parse_time(entry.get('checked_at')) or parse_time(entry.get('error_at'))
     return bool(stamp and (_now() - stamp).total_seconds() < REFRESH_EVERY)
 
@@ -725,6 +773,184 @@ def refresh_soon(key: str) -> None:
 
 
 _BACKGROUND: set[asyncio.Task] = set()
+
+
+# --- the CLIs in a person's sandbox ------------------------------------------------
+#
+# A person who saved a plan sign-in for the sandbox (common/sandbox_plans.py)
+# gets that CLI's limits read inside their own sandbox, the same way as here:
+# Claude Code's get_usage control request, no model call. A `claude
+# setup-token` sign-in may lack the scope that request needs; then, when the
+# person asks for a fresh reading (or the last is over PING_EVERY old), one
+# tiny Haiku turn brings the same numbers back as rate limit events. It runs
+# only while the sandbox is already running (a reading never starts the computer).
+PING_EVERY = 15 * 60
+
+SANDBOX_CLAUDE_PROBE = r"""
+import json, queue, subprocess, sys, threading, uuid
+ping = 'ping' in sys.argv[1:]
+p = subprocess.Popen(['claude', '-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
+                      '--verbose', '--model', 'haiku', '--max-turns', '1'], stdin=subprocess.PIPE,
+                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+lines = queue.Queue()
+threading.Thread(target=lambda: ([lines.put(l) for l in p.stdout], lines.put(None)), daemon=True).start()
+events = []
+def write(obj):
+    p.stdin.write(json.dumps(obj) + '\n')
+    p.stdin.flush()
+def read_until(done):
+    while True:
+        line = lines.get(timeout=%(timeout)d)
+        if line is None:
+            raise RuntimeError('Claude Code ended before answering: ' + p.stderr.read()[-300:])
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if ev.get('type') == 'rate_limit_event':
+            events.append(ev.get('rate_limit_info') or {})
+        got = done(ev)
+        if got is not None:
+            return got
+def ask(sub, **extra):
+    rid = sub + '_' + uuid.uuid4().hex[:8]
+    write({'type': 'control_request', 'request_id': rid, 'request': {'subtype': sub, **extra}})
+    def done(ev):
+        body = (ev.get('response') or {}) if ev.get('type') == 'control_response' else {}
+        if body.get('request_id') != rid:
+            return None
+        if body.get('subtype') == 'error':
+            raise RuntimeError(str(body.get('error') or 'Claude Code refused the request'))
+        return body.get('response') or {}
+    return read_until(done)
+out = {'events': events}
+try:
+    out['init'] = ask('initialize', hooks=None)
+    try:
+        out['usage'] = ask('get_usage', skip_behaviors=True)
+    except RuntimeError as exc:
+        # A `claude setup-token` sign-in may not be allowed to read usage; one
+        # tiny turn brings the same numbers back as rate limit events.
+        out['usage_error'] = str(exc)[:300]
+        if ping:
+            write({'type': 'user', 'message': {'role': 'user', 'content': 'Reply with just: ok'}})
+            read_until(lambda ev: True if ev.get('type') == 'result' else None)
+    print('COGNITRIX_LIMITS ' + json.dumps(out))
+except Exception as exc:
+    print('COGNITRIX_LIMITS ' + json.dumps({**out, 'error': str(exc)[:300]}))
+finally:
+    try:
+        p.stdin.close()
+    except OSError:
+        pass
+    p.kill()
+""" % {'timeout': PROBE_TIMEOUT}
+
+_sandbox_probing: dict[tuple[str, str], asyncio.Task] = {}
+
+
+def sandbox_plan_clis(user_id: Any) -> tuple[str, ...]:
+    """Harness keys of the CLIs that run on the person's plan in their sandbox."""
+    try:
+        from cognitrix.common import sandbox_plans
+        return tuple(sandbox_plans.HARNESS_OF[c] for c in sandbox_plans.PLAN_SIGNINS if sandbox_plans.has(user_id, c))
+    except Exception:
+        logger.debug("Couldn't read the sandbox plan sign-ins", exc_info=True)
+        return ()
+
+
+def sandbox_owner(user_id: Any) -> str:
+    from cognitrix.common.sandbox_plans import person_key
+    return person_key(user_id)
+
+
+def parse_sandbox_claude(output: str) -> dict[str, Any] | None:
+    for line in reversed((output or '').splitlines()):
+        if line.startswith('COGNITRIX_LIMITS '):
+            try:
+                value = json.loads(line[len('COGNITRIX_LIMITS '):])
+            except ValueError:
+                return None
+            return value if isinstance(value, dict) else None
+    return None
+
+
+def note_sandbox_claude(owner: str, reading: dict[str, Any]) -> None:
+    """Store what the probe in the sandbox printed."""
+    got = False
+    for info in reading.get('events') or []:
+        if isinstance(info, dict):
+            rows, _ = claude_event(info)
+            got = got or bool(rows)
+            note('claude-code', rows, source='stream', owner=owner)
+    init = reading.get('init') or {}
+    if reading.get('error') or 'usage' not in reading:
+        if got:
+            note('claude-code', [], plan=_claude_plan(init), owner=owner)
+        else:
+            note('claude-code', [], owner=owner, error=str(reading.get('error') or reading.get('usage_error')
+                                                       or 'No reading')[:300])
+        return
+    result = reading.get('usage') or {}
+    if result.get('rate_limits_available') is False:
+        note('claude-code', [], plan=_claude_plan(init), replace=True, source='probe', owner=owner,
+             extra={'no_plan': True})
+        return
+    rows, scoped = claude_usage(result)
+    note('claude-code', rows, plan=_claude_plan(init), source='probe', owner=owner,
+         extra={'scoped_name': scoped} if scoped else None)
+
+
+def _probe_sandbox_claude(user_id: Any, force: bool = False) -> None:
+    """Runs in a worker thread: the sandbox calls are blocking HTTP/exec."""
+    from cognitrix.common import sandbox_plans
+    from cognitrix.common import sandbox_work as sw
+    from cognitrix.computer.sandbox.client import get_manager
+
+    owner = sandbox_owner(user_id)
+    env = sandbox_plans.env(user_id, 'claude')
+    if not env:
+        return
+    if get_manager().existing(user_id) is None:
+        return  # not running: don't start a computer just to read a meter
+    entry = _entries(owner).get('claude-code') or {}
+    last = parse_time(entry.get('checked_at'))
+    tried = parse_time(entry.get('error_at'))
+    stale = not last or (_now() - last).total_seconds() > PING_EVERY
+    ping = force or (stale and (not tried or (_now() - tried).total_seconds() > PING_EVERY))
+    ws = sw.SandboxWork(user_id, None)
+    out = ws.run('python3 - ping' if ping else 'python3 -', None, PROBE_TIMEOUT * 3, env=env,
+                 stdin=SANDBOX_CLAUDE_PROBE, label='Plan limits check')
+    reading = parse_sandbox_claude(out.get('output') or '')
+    if reading is None:
+        tail = (out.get('output') or '').strip().splitlines()
+        raise RuntimeError((tail[-1] if tail else '') or f"exit code {out.get('exit_code')}")
+    note_sandbox_claude(owner, reading)
+
+
+async def refresh_sandbox(user_id: Any, *, force: bool = False) -> None:
+    """Read the limits of the CLIs on the person's plan in their sandbox. Never raises."""
+    from starlette.concurrency import run_in_threadpool
+
+    owner = sandbox_owner(user_id)
+    tasks = []
+    for key in sandbox_plan_clis(user_id):
+        if key != 'claude-code' or (not force and _fresh(key, owner)):
+            continue
+        running = _sandbox_probing.get((owner, key))
+        if running is None or running.done():
+            async def go(k: str = key) -> None:
+                try:
+                    await asyncio.wait_for(run_in_threadpool(_probe_sandbox_claude, user_id, force), PROBE_TIMEOUT * 4)
+                except Exception as exc:  # noqa: BLE001 - shown as "couldn't check"
+                    logger.info('Could not read sandbox %s limits: %s', k, exc)
+                    msg = getattr(exc, 'message', '') or str(exc)
+                    note(k, [], error=msg[:300] or type(exc).__name__, owner=owner)
+            running = asyncio.get_running_loop().create_task(go())
+            _sandbox_probing[(owner, key)] = running
+        tasks.append(running)
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 # --- limit-reached errors -----------------------------------------------------------

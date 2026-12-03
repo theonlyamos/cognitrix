@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { LimitsGauge, OutOfUsageCard } from './HarnessLimits';
-import { paceOf, resetIn, resetLimitsStore, toneOf } from '@/lib/harnessLimits';
+import { CliLimitsCard, LimitsGauge, OutOfUsageCard } from './HarnessLimits';
+import { cliFor, paceOf, resetIn, resetLimitsStore, toneOf } from '@/lib/harnessLimits';
 
 const get = vi.hoisted(() => vi.fn());
 const post = vi.hoisted(() => vi.fn());
@@ -60,6 +60,15 @@ describe('chat box gauge', () => {
     expect(screen.getByText('Weekly · Fable')).toBeTruthy();
     expect(screen.getByText('5-hour session')).toBeTruthy();
     expect(screen.getAllByText('Ahead of pace').length).toBeGreaterThan(0);
+  });
+
+  it("reads this computer's CLI, not the same CLI in the sandbox", () => {
+    const sandbox = claude({ where: 'sandbox', plan: 'Pro' });
+    expect(cliFor({ clis: [sandbox], now: '' }, 'claude-code')).toBeUndefined();
+    const local = claude({ where: 'computer' });
+    expect(cliFor({ clis: [sandbox, local], now: '' }, 'claude-code')).toBe(local);
+    render(<CliLimitsCard cli={sandbox} />);
+    expect(screen.getByText('Claude Code · in your sandbox')).toBeTruthy();
   });
 
   it('is not shown for agents on a model API', () => {

@@ -965,8 +965,14 @@ def describe_changes(files: list[dict], limit: int = 40) -> str:
 # Coding agent CLIs in the sandbox
 # ---------------------------------------------------------------------------
 
-def cli_env(key: str) -> dict[str, str]:
-    """API key variables for a coding agent CLI run in the sandbox."""
+def cli_env(key: str, user_id: Any = None) -> dict[str, str]:
+    """The sign-in for a coding agent CLI run in the sandbox: the person's
+    plan sign-in when they saved one (common/sandbox_plans.py), else the API
+    key variables. Never both: an API key would win over the plan."""
+    from cognitrix.common import sandbox_plans
+    plan = sandbox_plans.env(user_id, key)
+    if plan:
+        return plan
     from cognitrix.common.key_proxy import HiddenValue
     from cognitrix.providers.saved_keys import env_key, get_saved_key
     env: dict[str, str] = {}
@@ -977,6 +983,12 @@ def cli_env(key: str) -> dict[str, str]:
             # only for the provider's own API host.
             env[var] = HiddenValue(value, PROVIDER_HOSTS[provider], var)
     return env
+
+
+def plan_in_use(key: str, user_id: Any) -> bool:
+    """True when ``key`` runs on the person's plan sign-in in the sandbox."""
+    from cognitrix.common import sandbox_plans
+    return bool(sandbox_plans.env(user_id, key))
 
 
 def runs_cognitrix(command: str) -> bool:
@@ -1004,23 +1016,25 @@ def cognitrix_cli_env() -> dict[str, str]:
     return env
 
 
-def pick_cli(which: str) -> str:
+def pick_cli(which: str, user_id: Any = None) -> str:
     """The CLI to run in the sandbox for 'auto', 'auto:<keys>' or a key:
-    the first one this engine has an API key for."""
+    the first one the person has a plan sign-in or this engine an API key for."""
     from cognitrix.common.coding_agents import CLIS, CodingAgentError
     if which == 'auto' or which.startswith('auto:'):
         allowed = which[5:].split(',') if which.startswith('auto:') else list(SANDBOX_CLIS)
         for key in SANDBOX_CLIS:
-            if key in allowed and cli_env(key):
+            if key in allowed and cli_env(key, user_id):
                 return key
         names = ', '.join(CLIS[k].label for k in SANDBOX_CLIS if k in allowed)
         raise CodingAgentError(f'No API key is saved for the coding agents in the sandbox ({names}). Add an '
                                'Anthropic, OpenAI or Google key in Settings, Models and keys.')
     if which not in SANDBOX_CLIS:
         raise CodingAgentError(f'{CLIS[which].label} is not in the sandbox. Use one of: {", ".join(SANDBOX_CLIS)}.')
-    if not cli_env(which):
+    if not cli_env(which, user_id):
         provider = PROVIDER_LABELS[CLI_KEYS[which][0][0]]
-        raise CodingAgentError(f'{CLIS[which].label} in the sandbox needs {provider} API key. Add one in '
+        plan = (' or a Claude Code plan sign-in for the sandbox (Settings, Models and keys, Coding agent CLIs)'
+                if which == 'claude' else '')
+        raise CodingAgentError(f'{CLIS[which].label} in the sandbox needs {provider} API key{plan}. Add one in '
                                'Settings, Models and keys.')
     return which
 

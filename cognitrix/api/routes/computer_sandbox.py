@@ -218,6 +218,44 @@ async def put_env(body: EnvBody, ctx: AuthContext = Depends(jwt_only)) -> dict[s
     return _env_view(saved)
 
 
+# --- Plan sign-ins for the coding agent CLIs in the sandbox (common/sandbox_plans.py) ---
+
+class PlanSignInBody(BaseModel):
+    token: str = Field(..., max_length=2000)
+
+
+@sandbox_api.get('/plan-signins')
+async def get_plan_signins(ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    """Which coding agent CLIs in this person's sandbox run on their own plan.
+    The tokens never come back, only their last four characters."""
+    from cognitrix.common import sandbox_plans
+
+    return await run_in_threadpool(sandbox_plans.status, _owner(ctx))
+
+
+@sandbox_api.put('/plan-signins/{cli}')
+async def put_plan_signin(cli: str, body: PlanSignInBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    from cognitrix.common import sandbox_plans
+    from cognitrix.usage import harness_limits
+
+    try:
+        out = await run_in_threadpool(sandbox_plans.save, _owner(ctx), cli, body.token)
+    except sandbox_plans.PlanSignInError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    # A new sign-in may be another account: read its limits afresh.
+    harness_limits.forget(sandbox_plans.HARNESS_OF[cli], owner=sandbox_plans.person_key(_owner(ctx)))
+    return out
+
+
+@sandbox_api.delete('/plan-signins/{cli}')
+async def delete_plan_signin(cli: str, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    from cognitrix.common import sandbox_plans
+
+    if cli not in sandbox_plans.PLAN_SIGNINS:
+        raise HTTPException(status_code=404, detail='No such plan sign-in.')
+    return await run_in_threadpool(sandbox_plans.remove, _owner(ctx), cli)
+
+
 class ChatSandboxBody(BaseModel):
     run_in_sandbox: bool | None = None
 
