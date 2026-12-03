@@ -71,7 +71,15 @@ PROVIDER_ENDPOINTS = {
         'token': 'https://slack.com/api/oauth.v2.user.access',
         'revoke': 'https://slack.com/api/auth.revoke',
     },
+    # One Entra app registration for work, school and personal accounts
+    # ("common"). Microsoft has no token revocation endpoint.
+    'microsoft': {
+        'authorize': 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize',
+        'token': 'https://login.microsoftonline.com/common/oauth2/v2.0/token',
+    },
 }
+# Microsoft may name granted Graph scopes with or without this prefix.
+_GRAPH_SCOPE_PREFIX = 'https://graph.microsoft.com/'
 
 MCP_PROTOCOL_VERSION = '2025-06-18'
 
@@ -409,7 +417,7 @@ async def start_sign_in(
         scope = ' '.join(catalog.scopes_for(app, row))
         resource = None
         params.update(app.extra_params)
-        if app.provider == 'google' and getattr(row, 'account', None):
+        if app.provider in ('google', 'microsoft') and getattr(row, 'account', None):
             params['login_hint'] = str(row.account)
     else:
         meta = await discover(str(row.url or ''), allow_private=allow_private)
@@ -561,6 +569,10 @@ async def _account_label(provider: str | None, access_token: str) -> str:
             if provider == 'github':
                 info = (await client.get('https://api.github.com/user')).json()
                 return str(info.get('login') or '')
+            if provider == 'microsoft':
+                info = (await client.get('https://graph.microsoft.com/v1.0/me',
+                                         params={'$select': 'mail,userPrincipalName'})).json()
+                return str(info.get('mail') or info.get('userPrincipalName') or '')
             if provider == 'slack':
                 info = (await client.post('https://slack.com/api/auth.test')).json()
                 user, team = str(info.get('user') or ''), str(info.get('team') or '')
@@ -736,8 +748,10 @@ def granted_scopes(row: Any) -> set[str]:
     """The scopes the app granted at the last sign-in (empty when it didn't say)."""
     scope = (load(row).get('tokens') or {}).get('scope') or ''
     if isinstance(scope, list):
-        return {str(s) for s in scope}
-    return {s for s in str(scope).replace(',', ' ').split() if s}
+        found = {str(s) for s in scope}
+    else:
+        found = {s for s in str(scope).replace(',', ' ').split() if s}
+    return found | {s[len(_GRAPH_SCOPE_PREFIX):] for s in found if s.startswith(_GRAPH_SCOPE_PREFIX)}
 
 
 def _stale(tokens: dict[str, Any]) -> bool:

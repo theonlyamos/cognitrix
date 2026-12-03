@@ -36,7 +36,7 @@ describe('AutomationPanel triggers', () => {
     render(<AutomationPanel taskId="task-1" task={{}} onChanged={() => {}} />);
     await screen.findByText('Releases');
     fireEvent.change(screen.getByLabelText('Only mail whose sender or subject contains'), { target: { value: ' invoice ' } });
-    fireEvent.click(screen.getByRole('button', { name: '+ Start on new Gmail' }));
+    fireEvent.click(screen.getByRole('button', { name: '+ Start on new mail' }));
     await waitFor(() => expect(api.post).toHaveBeenCalledWith('/tasks/task-1/triggers', { kind: 'gmail', match: 'invoice' }));
     // No secret URL to show for mail.
     expect(screen.queryByText(/Copy this URL now/)).not.toBeInTheDocument();

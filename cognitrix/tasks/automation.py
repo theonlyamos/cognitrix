@@ -8,7 +8,7 @@ A task becomes an automation once it has any of these:
 * webhook triggers (``TaskTrigger``): each has a secret URL, and every POST
   to it is stored as a ``TriggerEvent`` and handed to one run;
 * new-mail triggers (``TaskTrigger`` with ``kind`` "gmail"): the scheduler
-  checks the owner's connected Gmail on a timer and stores new inbox mail as
+  checks the owner's connected Gmail or Outlook on a timer and stores new inbox mail as
   a ``TriggerEvent`` the same way (``cognitrix/tasks/mail_triggers.py``);
 * pull request triggers (``TaskTrigger`` with ``kind`` "github"): made when an
   agent in a task run calls Watch Pull Request; news on the pull request is
@@ -117,7 +117,7 @@ class TaskTrigger(Model):
     fire_count: int = 0
     # New-mail triggers (kind "gmail") only; see tasks/mail_triggers.py.
     source_id: str | None = None
-    """The owner's connected Gmail (an ``MCPServer`` row id)."""
+    """The owner's connected Gmail or Outlook (an ``MCPServer`` row id)."""
     cursor: str | None = None
     """Gmail history id up to which mail has been seen."""
     checked_at: str | None = None

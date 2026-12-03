@@ -161,7 +161,7 @@ async def test_poll_reads_connected_calendars(cal, monkeypatch):
     async def token(row):
         return 'tok'
 
-    async def events(tok, now, hours=24):
+    async def events(tok, now, hours=24, app=None):
         reads.append(tok)
         return [_event('p1', minutes=5)]
 

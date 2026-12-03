@@ -75,7 +75,7 @@ class ProactivitySettings(Model):
     last_fingerprint: str = ''
     """What the free change check saw last time a check-in ran."""
     mail_cursor: str = ''
-    """Gmail history id the main assistant's mail check read up to."""
+    """Gmail history id (or Outlook cursor) the main assistant's mail check read up to."""
 
     @field_validator('level', mode='before')
     @classmethod

@@ -1326,7 +1326,7 @@ const uiEn = {
   "ui.automationPanel.saveEachRunSResult": "Save each run's result as a page",
   "ui.automationPanel.saveNotes": "Save notes",
   "ui.automationPanel.saving": "Saving…",
-  "ui.automationPanel.startOnNewGmail": "+ Start on new Gmail",
+  "ui.automationPanel.startOnNewGmail": "+ Start on new mail",
   "ui.automationPanel.startOnNewMail": "Start on new mail",
   "ui.automationPanel.startWatching": "Start watching",
   "ui.automationPanel.startWhenSomethingChanges": "Start when something changes",

@@ -27,7 +27,7 @@ export interface AppOption {
   needs_sign_in: boolean;
 }
 
-export type Provider = 'google' | 'github' | 'slack';
+export type Provider = 'google' | 'github' | 'slack' | 'microsoft';
 
 export interface CatalogApp {
   id: string;

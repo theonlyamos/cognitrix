@@ -158,10 +158,11 @@ TRIGGERS_SCHEMA = {
         'properties': {
             'kind': {'type': 'string', 'enum': ['webhook', 'gmail', 'page', 'feed', 'folder', 'calendar'],
                      'description': 'webhook: a secret URL (shown to you, since you made the task); gmail: new '
-                                    'mail; page: a web page changes; feed: new RSS/Atom/YouTube items; folder: '
+                                    'mail in Gmail or Outlook; page: a web page changes; feed: new RSS/Atom/YouTube items; folder: '
                                     'new or changed files; calendar: an event is about to start'},
             'name': {'type': 'string', 'description': 'A short name for the trigger'},
-            'target': {'type': 'string', 'description': 'page/feed: the address; folder: the folder'},
+            'target': {'type': 'string', 'description': 'page/feed: the address; folder: the folder; gmail: '
+                                                        '"gmail" or "outlook" when both are connected'},
             'match': {'type': 'string', 'description': 'gmail: text in sender or subject; page: CSS selector '
                                                        'or text; folder: file pattern like *.pdf; calendar: '
                                                        'text in the event title'},

@@ -264,7 +264,7 @@ def event_context(event: dict[str, Any]) -> tuple[str, list[str]]:
 
 
 async def fetch_event(user_id: str, event_id: str) -> dict[str, Any] | None:
-    """One event of the person's connected Google Calendar, or None."""
+    """One event of the person's connected Google (or Outlook) calendar, or None."""
     import httpx
 
     from cognitrix.mcp import oauth
@@ -275,6 +275,10 @@ async def fetch_event(user_id: str, event_id: str) -> dict[str, Any] | None:
         return None
     try:
         token = await oauth.access_token(row)
+        if row.catalog_id == cc.OUTLOOK_CALENDAR_APP:
+            from cognitrix.mcp import outlook
+
+            return await outlook.event_for_meeting(token, event_id)
         async with httpx.AsyncClient(timeout=cc.HTTP_TIMEOUT,
                                      headers={'Authorization': f'Bearer {token}'}) as client:
             response = await client.get(
@@ -447,7 +451,7 @@ async def busy_times(user_id: str, now: datetime | None = None) -> str:
     now = now or datetime.now(UTC).replace(tzinfo=None)
     try:
         token = await oauth.access_token(row)
-        events = await cc.upcoming_events(token, now, hours=BUSY_DAYS * 24)
+        events = await cc.upcoming_events(token, now, hours=BUSY_DAYS * 24, app=getattr(row, 'catalog_id', None))
     except Exception:
         logger.info('Could not read busy times for a meeting answer', exc_info=True)
         return ''

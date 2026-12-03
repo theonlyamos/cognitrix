@@ -13,11 +13,14 @@ const TILE: Record<string, string> = {
   'google-search': 'bg-[#4285f4]/15 text-[#1967d2] dark:text-[#8ab4f8]',
   'google-classroom': 'bg-[#f9ab00]/20 text-[#b06000] dark:text-[#fdd663]',
   slack: 'bg-[#4a154b]/15 text-[#4a154b] dark:text-[#e0b3e2]',
+  'outlook-mail': 'bg-[#0078d4]/15 text-[#0f6cbd] dark:text-[#7fbaf0]',
+  'outlook-calendar': 'bg-[#0078d4]/15 text-[#0f6cbd] dark:text-[#7fbaf0]',
+  'outlook-contacts': 'bg-[#0078d4]/15 text-[#0f6cbd] dark:text-[#7fbaf0]',
 };
 
 /** The two-letter tile that stands in for an app's or a server's logo. */
 export function AppTile({ id, name }: { id: string; name: string }) {
-  const letters = name.replace(/^Google /, '').slice(0, 2);
+  const letters = name.replace(/^(Google|Outlook) /, '').slice(0, 2);
   return (
     <span aria-hidden="true" className={cn(
       'grid h-9 w-9 flex-none place-items-center rounded-[9px] border border-line text-[13px] font-semibold',

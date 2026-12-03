@@ -197,6 +197,10 @@ async def prepare(client: Any, config: MCPServerConfig, *, revision: int | None 
 
     if composio.is_app(config):
         return await composio.prepare(config)  # called over REST: nothing to connect
+    from cognitrix.mcp import native
+
+    if native.is_native_app(config):
+        return await _prepare_native(config)  # built-in tools over REST: nothing to connect
     if config.auth_type == 'oauth' and config.id:
         return await _prepare_oauth(client, config, revision)
     if client.is_connected(config.key):
@@ -215,6 +219,26 @@ async def prepare(client: Any, config: MCPServerConfig, *, revision: int | None 
     except Exception:
         logger.exception("Could not connect to MCP server '%s'", config.name)
     return f"Couldn't connect to '{config.name}'. Check the server in Settings › Agent access."
+
+
+async def _prepare_native(config: MCPServerConfig) -> str | None:
+    """A built-in app (Outlook) is ready when its sign-in still works."""
+    import httpx
+
+    from cognitrix.mcp import oauth
+    from cognitrix.models.mcp_server import MCPServer
+
+    row = await MCPServer.get(config.id) if config.id else None
+    if row is None:
+        return f"'{config.name}' was removed."
+    name = oauth.app_name(row)
+    try:
+        await oauth.access_token(row)
+    except oauth.ReconnectNeeded as exc:
+        return sign_in_message(name, exc.reason)
+    except httpx.HTTPError:
+        return f"Couldn't reach {name} to renew its sign-in. Try again in a moment."
+    return None
 
 
 async def _prepare_oauth(client: Any, config: MCPServerConfig, revision: int | None = None) -> str | None:

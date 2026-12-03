@@ -7,6 +7,9 @@ call Gmail's REST API with the connection's own sign-in, so nothing new is
 stored. (Calendar changes used to live here too; Google's Calendar server now
 has its own create, update, delete and respond tools, see ``AppOption.tools``.)
 
+Outlook has no MCP server at all (``catalog.CatalogApp.native``): every one of
+its tools is here, from ``cognitrix/mcp/outlook.py``.
+
 GitHub connections always have Watch Pull Request and its companions
 (``APP_TOOLS``): they wake the agent when a pull request changes
 (``cognitrix/tasks/pr_watch.py``).
@@ -246,15 +249,33 @@ GITHUB_WATCH = (
     ),
 )
 
+from cognitrix.mcp import outlook as _outlook  # noqa: E402  (it builds on the helpers above)
+
 # catalog app id -> tools every connection of that app has.
 APP_TOOLS: dict[str, tuple[NativeTool, ...]] = {
     'github': GITHUB_WATCH,
+    **_outlook.APP_TOOLS,
 }
 
 # (catalog app id, option id) -> the tools that option adds.
 OPTION_TOOLS: dict[tuple[str, str], tuple[NativeTool, ...]] = {
     ('gmail', 'send'): GMAIL_SEND,
+    **_outlook.OPTION_TOOLS,
 }
+
+
+def is_native_app(config_or_row: Any) -> bool:
+    """A connected app with no MCP server: all its tools are built in (Outlook)."""
+    app = catalog.get(getattr(config_or_row, 'catalog_id', None))
+    return bool(app and app.native)
+
+
+def option_for_tool(app: catalog.CatalogApp | None, tool_name: str) -> catalog.AppOption | None:
+    """The option whose built-in tools include ``tool_name``."""
+    for chosen in (app.options if app else ()):
+        if any(t.name == tool_name for t in OPTION_TOOLS.get((app.id, chosen.id), ())):
+            return chosen
+    return None
 
 
 def option_granted(row: Any, chosen: catalog.AppOption) -> bool:
@@ -263,7 +284,9 @@ def option_granted(row: Any, chosen: catalog.AppOption) -> bool:
         return True
     from cognitrix.mcp import oauth
 
-    return set(chosen.scopes) <= oauth.granted_scopes(row)
+    # Microsoft answers with its own capitalisation of scope names.
+    granted = {s.lower() for s in oauth.granted_scopes(row)}
+    return {s.lower() for s in chosen.scopes} <= granted
 
 
 def tools_for(row: Any) -> list[NativeTool]:
