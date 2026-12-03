@@ -426,7 +426,7 @@ def split_prompt(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, An
     start = harness_attach.request_start(rest, last_user)
     request = rest[start:last_user + 1]
     new_message = '\n\n'.join(
-        t for t in (_text(m.get('content')) for m in request if not harness_attach.is_attachment(m)) if t)
+        t for t in (harness_attach.words(m) for m in request if not harness_attach.is_attachment(m)) if t)
     if not new_message:
         attached = any(harness_attach.is_attachment(m) for m in request)
         new_message = 'The person sent the attached files.' if attached else 'Continue.'

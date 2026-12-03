@@ -81,13 +81,29 @@ def _text_of(content: Any) -> str:
     return ''
 
 
+# Captions providers.base.format_query puts beside an image: not the person's words.
+_CAPTIONS = frozenset({'User-provided image', 'Screenshot from take_screenshot:',
+                       'This is the result of the latest screenshot'})
+
+
+def words(msg: dict[str, Any]) -> str:
+    """The person's own words in a message: its text, without image captions."""
+    content = msg.get('content')
+    if isinstance(content, list):
+        return '\n'.join(t for t in (str(p.get('text') or '') for p in content
+                                      if isinstance(p, dict) and p.get('type') == 'text')
+                          if t.strip() and t.strip() not in _CAPTIONS)
+    return _text_of(content)
+
+
 def is_attachment(msg: dict[str, Any]) -> bool:
-    """A user message that carries an attachment, not the person's own words."""
+    """A user message that only carries an attachment, not the person's own words
+    (a message with words and an image both is theirs, image and all)."""
     if msg.get('role') != 'user':
         return False
     content = msg.get('content')
     if isinstance(content, list) and any(isinstance(p, dict) and p.get('type') == 'image_url' for p in content):
-        return True
+        return not words(msg).strip()
     return _text_of(content).lstrip().startswith(_ATTACHMENT_TEXTS)
 
 

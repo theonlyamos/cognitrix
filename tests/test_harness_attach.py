@@ -132,3 +132,15 @@ def test_other_clis_get_the_paths_and_the_folder():
     assert h.stdin_message('gemini-cli', 'Look', saved) == 'Look'
     assert 'Open them with your own file tools' in ha.note(saved)
     assert 'in this message' in ha.note(saved, inline_images=True)
+
+
+def test_words_and_an_image_in_one_message_keep_the_words(roots):
+    mixed = {'role': 'user', 'content': [
+        {'type': 'text', 'text': 'What colour is this?'},
+        {'type': 'image_url', 'image_url': {'url': f'data:image/png;base64,{PNG}'}},
+    ]}
+    _, _, new, users = h.split_prompt([{'role': 'user', 'content': 'Hi'}, {'role': 'assistant', 'content': 'Hello'},
+                                       mixed])
+    assert new == 'What colour is this?' and users == 2
+    work, _ = roots
+    assert [a.mime for a in ha.save([mixed], work)] == ['image/png']
