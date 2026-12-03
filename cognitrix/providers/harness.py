@@ -16,9 +16,13 @@ CLI instead of a model API:
 * The CLI runs in the chat's primary working folder, with the agent's
   permission level (read only, edit files, or full) mapped to the CLI's own
   permission flags. It does its own tool work (reading, editing, commands).
-* The first turn starts a CLI session with the agent's instructions and the
-  chat so far; later turns resume that session and send only the new
-  message. The mapping lives in ``<data folder>/harness_sessions.json``.
+* The first turn starts a CLI session with the chat so far; later turns
+  resume that session and send only the new message. The mapping lives in
+  ``<data folder>/harness_sessions.json``.
+* The agent's instructions go into the CLI's own system prompt on every turn
+  where the CLI takes one headlessly (``SYSTEM_PROMPT_HARNESSES``), so an
+  edited prompt reaches a chat that's already going. The other CLIs get them
+  in the first message of their session.
 * Text streams into the chat; what the CLI does (commands, edits) shows as
   the reply's reasoning, so the answer stays clean.
 
@@ -68,6 +72,13 @@ PLACEHOLDER_KEY = 'signed-in-cli'
 """Stands in for an API key in agent configs: the CLI signs itself in."""
 WHOLE_MESSAGES = frozenset({'codex', 'opencode'})
 """CLIs that send whole messages, not deltas: the last one is the answer."""
+SYSTEM_PROMPT_HARNESSES = frozenset({'claude-code', 'codex', 'opencode'})
+"""CLIs that add the agent's instructions to their own system prompt on every
+run, resumed ones too: Claude Code (--append-system-prompt-file), Codex
+(developer_instructions) and OpenCode (an ``instructions`` file in its config).
+Gemini CLI can only replace its whole prompt, and Copilot CLI and Antigravity
+have no such option, so those get the instructions in the first message."""
+PROMPT_FILE_PREFIX = '.cli-prompt-'
 FAST_HARNESSES = frozenset({'claude-code', 'codex'})
 """CLIs with a fast mode Cognitrix can turn on for a run. Claude Code takes
 ``{"fastMode": true}`` in ``--settings`` (Opus and Fable models, billed as
@@ -256,6 +267,27 @@ def _transcript(messages: list[dict[str, Any]]) -> str:
     return text
 
 
+def system_prompt(instructions: str) -> str:
+    """The agent's instructions as the CLI's added system prompt."""
+    if not instructions.strip():
+        return ''
+    return ('You are running as an agent inside Cognitrix. Follow these instructions for the whole '
+            f'conversation.\n\n{instructions.strip()}\n')
+
+
+def takes_system_prompt(key: str, program: str, rpc: bool) -> bool:
+    """Whether this run gets the instructions in the CLI's system prompt.
+
+    Codex's one-shot mode takes them as a -c option, which can't carry
+    multi-line text through the .cmd wrapper npm installs on Windows; there
+    they stay in the first message. Its protocol mode sends them as JSON."""
+    if key not in SYSTEM_PROMPT_HARNESSES:
+        return False
+    if key == 'codex' and not rpc:
+        return not str(program).lower().endswith(('.cmd', '.bat'))
+    return True
+
+
 def first_message(instructions: str, earlier: list[dict[str, Any]], new_message: str) -> str:
     parts = []
     if instructions.strip():
@@ -338,6 +370,7 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
                   tools_url: str | None = None, settings_file: str | None = None,
                   extra_dirs: list[str] | tuple[str, ...] = (),
                   fast: bool = False, fast_settings_file: str | None = None,
+                  instructions: str = '', prompt_file: str | None = None,
                   ) -> tuple[list[str], dict[str, str]]:
     """(argv, extra environment). The message itself always goes on stdin.
 
@@ -347,6 +380,9 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
     here: JSON in an argument doesn't survive the .cmd wrappers on Windows.
     ``extra_dirs`` are folders besides ``cwd`` the CLI may use (the apps
     folder): each CLI gets its own "add a directory" option.
+    ``instructions`` (Codex) and ``prompt_file`` (Claude Code, OpenCode: the
+    same text, written to a file) add the agent's instructions to the CLI's
+    system prompt; see SYSTEM_PROMPT_HARNESSES.
     """
     from cognitrix.providers.harness_bridge import APPROVE_TOOL, SERVER_NAME
 
@@ -374,6 +410,9 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
             argv += ['--permission-prompt-tool', f'mcp__{SERVER_NAME}__{APPROVE_TOOL}']
         # '=' form: --add-dir takes several values and would swallow what follows.
         argv += [f'--add-dir={d}' for d in extra_dirs]
+        if prompt_file:
+            # Read on every run, --resume too, so an edited prompt applies at once.
+            argv += ['--append-system-prompt-file', prompt_file]
         if model:
             argv += ['--model', model]
         if fast:
@@ -401,6 +440,10 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
         if fast:
             # No quotes (see below): Codex reads a bare word as a string.
             argv += ['-c', 'service_tier=fast']
+        if instructions:
+            # A TOML string (JSON's escapes are valid TOML). Only where no .cmd
+            # wrapper sits in between (takes_system_prompt).
+            argv += ['-c', 'developer_instructions=' + json.dumps(instructions, ensure_ascii=False)]
         if tools_url:
             # Cognitrix does its own asking for these tools, so Codex needn't.
             # No quotes (they don't survive .cmd wrappers): Codex reads a value
@@ -455,6 +498,8 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
             permission = {**permission, 'external_directory': {
                 f"{d.rstrip('/').rstrip(chr(92))}/**": 'allow' for d in extra_dirs}}
         config: dict[str, Any] = {'permission': permission}
+        if prompt_file:
+            config['instructions'] = [Path(prompt_file).as_posix()]
         if tools_url:
             config['mcp'] = {SERVER_NAME: {'type': 'remote', 'url': tools_url, 'enabled': True, 'oauth': False}}
         env['OPENCODE_CONFIG_CONTENT'] = json.dumps(config)
@@ -496,6 +541,7 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
 
 def rpc_command(key: str, program: str, *, model: str, effort: str, cwd: str, tools_url: str | None,
                 settings_file: str | None, extra_dirs: list[str] | tuple[str, ...], fast: bool = False,
+                prompt_file: str | None = None,
                 ) -> tuple[list[str], dict[str, str], list[dict[str, Any]]]:
     """(argv, extra environment, MCP servers for the session) for an 'ask' turn
     in the CLI's protocol mode (harness_rpc.py).
@@ -527,6 +573,8 @@ def rpc_command(key: str, program: str, *, model: str, effort: str, cwd: str, to
         # project; what's inside the chat's folders Cognitrix then allows.
         config: dict[str, Any] = {'permission': {
             'edit': 'ask', 'bash': 'ask', 'webfetch': 'ask', 'external_directory': 'ask'}}
+        if prompt_file:
+            config['instructions'] = [Path(prompt_file).as_posix()]
         if tools_url:
             config['mcp'] = {SERVER_NAME: {'type': 'remote', 'url': tools_url, 'enabled': True, 'oauth': False}}
         env['OPENCODE_CONFIG_CONTENT'] = json.dumps(config)
@@ -835,6 +883,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
     helpers: list[asyncio.Task] = []
     bridge: Any = None
     settings_file: str | None = None
+    prompt_file: str | None = None
     in_reasoning = False
 
     def fail(msg: str) -> LLMResponse:
@@ -920,6 +969,18 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             folder = _store_file().parent
             folder.mkdir(parents=True, exist_ok=True)
             settings_file = str(folder / f'{AGY_TOOLS_DIR_PREFIX}{uuid.uuid4().hex}')
+        # The instructions go in the CLI's system prompt where it takes one,
+        # on every turn; otherwise in the first message of its session.
+        added = system_prompt(instructions) if takes_system_prompt(key, program, rpc) else ''
+        if added:
+            instructions = ''
+            if not resume:
+                text = first_message('', earlier, new_message)
+            if key in ('claude-code', 'opencode'):
+                folder = _store_file().parent
+                folder.mkdir(parents=True, exist_ok=True)
+                prompt_file = str(folder / f'{PROMPT_FILE_PREFIX}{uuid.uuid4().hex}.md')
+                Path(prompt_file).write_text(added, encoding='utf-8')
         full_text = first_message(instructions, earlier, new_message)
         if bridge is not None and lent:
             full_text = tools_note(harness.label, bridge.tool_names()) + full_text
@@ -935,13 +996,15 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         if rpc:
             argv, env_extra, session_servers = rpc_command(
                 key, program, model=model, effort=effort, cwd=cwd, tools_url=tools_url,
-                settings_file=settings_file, extra_dirs=extra_dirs, fast=fast)
+                settings_file=settings_file, extra_dirs=extra_dirs, fast=fast, prompt_file=prompt_file)
         else:
             argv, env_extra = build_command(key, program, mode=mode, model=model, effort=effort,
                                             resume=resume, new_session=new_session, cwd=cwd,
                                             tools_url=tools_url,
                                             settings_file=settings_file, extra_dirs=extra_dirs,
-                                            fast=fast, fast_settings_file=fast_file)
+                                            fast=fast, fast_settings_file=fast_file,
+                                            instructions=added if key == 'codex' else '',
+                                            prompt_file=prompt_file)
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue()
         events: asyncio.Queue = asyncio.Queue()
@@ -959,7 +1022,8 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                 try:
                     running = loop.create_task(driver.run(
                         peer, cwd=cwd, extra_dirs=list(extra_dirs), model=model, effort=effort,
-                        resume=resume, text=text, full_text=full_text, mcp_servers=session_servers))
+                        resume=resume, text=text, full_text=full_text, mcp_servers=session_servers,
+                        instructions=added if key == 'codex' else ''))
                     try:
                         # A CLI that dies mid-turn ends the turn instead of leaving it waiting.
                         await asyncio.wait({running, reading}, return_when=asyncio.FIRST_COMPLETED)
@@ -1093,6 +1157,11 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                     shutil.rmtree(settings_file, ignore_errors=True)
                 else:
                     os.unlink(settings_file)
+            except OSError:
+                pass
+        if prompt_file:
+            try:
+                os.unlink(prompt_file)
             except OSError:
                 pass
 

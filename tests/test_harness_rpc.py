@@ -139,7 +139,8 @@ def _launcher(tmp_path, key: str, source: str, *extra: str):
     return launcher, log
 
 
-async def _turn(tmp_path, key: str, answers: dict[str, bool], messages=('hello',), session_id='chat-1'):
+async def _turn(tmp_path, key: str, answers: dict[str, bool], messages=('hello',), session_id='chat-1',
+                system: str = ''):
     from cognitrix.providers.base import LLM
 
     asked: list[tuple[str, dict]] = []
@@ -158,7 +159,9 @@ async def _turn(tmp_path, key: str, answers: dict[str, bool], messages=('hello',
                                   'type': 'object', 'properties': {}}}},),
                           call_tool=call_tool, approve=approve))
     last = None
-    async for item in h.stream(llm, [{'role': 'user', 'content': m} for m in messages]):
+    sent = [{'role': 'system', 'content': system}] if system else []
+    sent += [{'role': 'user', 'content': m} for m in messages]
+    async for item in h.stream(llm, sent):
         last = item
     return last, asked
 
@@ -206,6 +209,24 @@ async def test_codex_asks_through_cards(workdir, tmp_path, monkeypatch):
 
     last, _ = await _turn(tmp_path, 'codex', {}, messages=('hello', 'again'))
     assert any('"thread/resume"' in line for line in log.read_text().splitlines())
+
+
+@pytest.mark.asyncio
+async def test_codex_gets_the_instructions_as_developer_instructions(workdir, tmp_path, monkeypatch):
+    launcher, log = _launcher(tmp_path, 'codex', FAKE_CODEX, str(tmp_path / 'a.py'))
+    monkeypatch.setenv('COGNITRIX_CODEX_PATH', str(launcher))
+
+    await _turn(tmp_path, 'codex', {}, system='Be brief.')
+    start = next(line for line in log.read_text().splitlines() if '"thread/start"' in line)
+    assert '"developerInstructions": "You are running as an agent inside Cognitrix.' in start
+    assert 'Be brief.' in start
+    turn = next(line for line in log.read_text().splitlines() if '"turn/start"' in line)
+    assert 'Be brief.' not in turn
+
+    # An edited prompt goes with the resumed thread too.
+    await _turn(tmp_path, 'codex', {}, messages=('hello', 'again'), system='Answer in French.')
+    resumed = next(line for line in log.read_text().splitlines() if '"thread/resume"' in line)
+    assert 'Answer in French.' in resumed
 
 
 def test_permission_mapping():

@@ -219,8 +219,12 @@ def test_remembered_sessions_match_harness_model_and_folder(workdir):
 FAKE_CLAUDE = textwrap.dedent('''\
     import json, os, sys
     prompt = sys.stdin.read()
+    added = ''
+    if '--append-system-prompt-file' in sys.argv:
+        with open(sys.argv[sys.argv.index('--append-system-prompt-file') + 1], encoding='utf-8') as fh:
+            added = fh.read()
     with open(os.environ['FAKE_LOG'], 'a') as fh:
-        fh.write(json.dumps({'argv': sys.argv[1:], 'stdin': prompt, 'cwd': os.getcwd()}) + '\\n')
+        fh.write(json.dumps({'argv': sys.argv[1:], 'stdin': prompt, 'cwd': os.getcwd(), 'system': added}) + '\\n')
     if os.environ.get('FAKE_FAIL'):
         sys.stderr.write('Not logged in. Please run /login\\n')
         sys.exit(1)
@@ -281,13 +285,58 @@ def test_turn_streams_then_resumes_the_cli_session(workdir, fake_claude, tmp_pat
     second = first + [{'role': 'assistant', 'content': 'Four.'}, {'role': 'user', 'content': 'And 3+3?'}]
     asyncio.run(_run(_llm(), second, folder))
     calls = [json.loads(line) for line in fake_claude.read_text().splitlines()]
-    assert '<instructions>\nBe brief.\n</instructions>' in calls[0]['stdin']
+    # The instructions go in Claude Code's system prompt, not the message.
+    assert 'Be brief.' in calls[0]['system'] and 'Be brief.' not in calls[0]['stdin']
+    assert calls[0]['stdin'] == 'What is 2+2?'
     assert '--resume' not in calls[0]['argv']
     assert calls[0]['argv'][calls[0]['argv'].index('--permission-mode') + 1] == 'acceptEdits'
     assert os.path.realpath(calls[0]['cwd']) == os.path.realpath(tmp_path)
     # The CLI remembers the chat, so only the new message goes.
     assert calls[1]['stdin'] == 'And 3+3?'
     assert calls[1]['argv'][calls[1]['argv'].index('--resume') + 1] == 'sess-1'
+    assert 'Be brief.' in calls[1]['system']
+    # The prompt file is gone after each turn.
+    assert not list(h._store_file().parent.glob(h.PROMPT_FILE_PREFIX + '*'))
+
+
+def test_an_edited_prompt_reaches_a_resumed_cli_session(workdir, fake_claude, tmp_path):
+    folder = Folder(str(tmp_path), WRITE, 'work', True)
+    first = [{'role': 'system', 'content': 'Be brief.'}, {'role': 'user', 'content': 'Hi'}]
+    asyncio.run(_run(_llm(), first, folder))
+    second = [{'role': 'system', 'content': 'Answer in French.'}, {'role': 'user', 'content': 'Hi'},
+              {'role': 'assistant', 'content': 'Four.'}, {'role': 'user', 'content': 'Again'}]
+    asyncio.run(_run(_llm(), second, folder))
+    calls = [json.loads(line) for line in fake_claude.read_text().splitlines()]
+    assert '--resume' in calls[1]['argv']
+    assert 'Answer in French.' in calls[1]['system'] and 'Be brief.' not in calls[1]['system']
+
+
+def test_system_prompt_options_per_cli():
+    argv, _ = _cmd('claude-code', prompt_file='/d/p.md')
+    assert argv[argv.index('--append-system-prompt-file') + 1] == '/d/p.md'
+    argv, _ = _cmd('codex', instructions='Line one\nSay "hi"')
+    assert 'developer_instructions="Line one\\nSay \\"hi\\""' in argv
+    argv, _ = _cmd('codex', resume='t-1', instructions='Be brief.')
+    assert 'developer_instructions="Be brief."' in argv and argv[-2:] == ['t-1', '-']
+    _, env = _cmd('opencode', prompt_file='/d/p.md')
+    assert json.loads(env['OPENCODE_CONFIG_CONTENT'])['instructions'] == ['/d/p.md']
+    _, env, _ = h.rpc_command('opencode', 'prog', model='', effort='', cwd='/w', tools_url=None,
+                              settings_file=None, extra_dirs=(), prompt_file='/d/p.md')
+    assert json.loads(env['OPENCODE_CONFIG_CONTENT'])['instructions'] == ['/d/p.md']
+    # Without them, nothing is added.
+    assert '--append-system-prompt-file' not in _cmd('claude-code')[0]
+    assert not any('developer_instructions' in a for a in _cmd('codex')[0])
+
+
+def test_which_runs_take_a_system_prompt():
+    assert h.takes_system_prompt('claude-code', 'claude.cmd', False)
+    assert h.takes_system_prompt('opencode', 'opencode', True)
+    assert h.takes_system_prompt('codex', '/usr/bin/codex', False)
+    # Multi-line -c text can't pass a .cmd wrapper; protocol mode sends JSON.
+    assert not h.takes_system_prompt('codex', r'C:\npm\codex.cmd', False)
+    assert h.takes_system_prompt('codex', r'C:\npm\codex.cmd', True)
+    for key in ('gemini-cli', 'copilot-cli', 'antigravity-cli'):
+        assert not h.takes_system_prompt(key, key, False)
 
 
 def test_edited_history_starts_a_fresh_cli_session(workdir, fake_claude, tmp_path):
