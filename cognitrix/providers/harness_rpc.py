@@ -616,6 +616,12 @@ class CodexTurn:
             for ours, theirs in (('prompt_tokens', 'inputTokens'), ('completion_tokens', 'outputTokens'),
                                  ('cached_tokens', 'cachedInputTokens')):
                 self._usage[ours] = self._usage.get(ours, 0) + int(last.get(theirs) or 0)
+        elif method == 'account/rateLimits/updated':
+            from cognitrix.usage import harness_limits
+
+            rows = harness_limits.codex_windows(params.get('rateLimits') or {})
+            if rows:
+                self.emit([self.Event(limits=rows)])
         elif method == 'error':
             err = params.get('error') if isinstance(params.get('error'), dict) else {}
             if not params.get('willRetry') and err.get('message'):

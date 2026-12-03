@@ -46,10 +46,14 @@ def test_a_chat_can_switch_to_a_coding_agent_cli(provider, model):
     assert picked.api_key != 'sk-test'
 
 
-def test_harness_agent_cannot_switch():
-    agent_llm = base.LLM(provider='claude-code', model='sonnet')
-    with pytest.raises(ValueError):
-        base.build_turn_llm(agent_llm, 'openai', 'gpt-5.5')
+def test_harness_agent_can_switch_when_its_plan_runs_out(monkeypatch):
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'sk-ant-test-key')
+    # The out-of-usage card moves a CLI agent's chat to another plan or a key.
+    agent_llm = base.LLM(provider='claude-code', model='sonnet', harness_mode='full')
+    picked = base.build_turn_llm(agent_llm, 'anthropic', 'claude-fable-5-2')
+    assert (picked.provider, picked.model, picked.harness_mode) == ('anthropic', 'claude-fable-5-2', '')
+    other_cli = base.build_turn_llm(agent_llm, 'codex', 'gpt-6.2-sol')
+    assert (other_cli.provider, other_cli.harness_mode) == ('codex', 'full')
 
 
 @pytest.mark.asyncio

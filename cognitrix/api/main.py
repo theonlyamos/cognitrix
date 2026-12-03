@@ -59,6 +59,7 @@ async def lifespan(app: FastAPI):
     app_sleeper = None
     knowledge_refresher = None
     chat_resumer = None
+    held_sender = None
     maintenance_started = False
     try:
         scheduler = asyncio.create_task(scheduler_loop())
@@ -144,6 +145,13 @@ async def lifespan(app: FastAPI):
             import logging
             logging.getLogger('cognitrix.log').exception('Could not start picking up interrupted chats')
         try:
+            # Messages held until a coding agent CLI's plan limit resets.
+            from ..usage.harness_limits import waiting_loop
+            held_sender = asyncio.create_task(waiting_loop())
+        except Exception:
+            import logging
+            logging.getLogger('cognitrix.log').exception('Could not start sending held messages')
+        try:
             # Settings > Tailscale: the two extra ways in, and the private
             # and public addresses pointed at them.
             from ..tailscale import service as tailscale_service
@@ -180,7 +188,7 @@ async def lifespan(app: FastAPI):
             await stop_email()
         except BaseException as exc:
             cleanup_errors.append(exc)
-        tasks = tuple(task for task in (scheduler, recovery, app_sleeper, knowledge_refresher, chat_resumer)
+        tasks = tuple(task for task in (scheduler, recovery, app_sleeper, knowledge_refresher, chat_resumer, held_sender)
                       if task is not None)
         for task in tasks:
             task.cancel()

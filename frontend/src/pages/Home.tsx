@@ -46,6 +46,7 @@ import { useAutoApprove } from '@/lib/autoApprove';
 import { SwarmCard } from '@/components/SwarmCard';
 import { useChatSwarms } from '@/lib/swarms';
 import ChatModelPicker, { type ChatModel } from '@/components/ChatModelPicker';
+import { LimitsGauge, OutOfUsageCard } from '@/components/HarnessLimits';
 import { getChatFolders, setChatFolders, type WorkFolder } from '@/lib/folders';
 import { getSendKey, isSendKey } from '@/lib/preferences';
 import { SendKeyHint } from '@/components/SendKeyHint';
@@ -2393,8 +2394,26 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     ? realtimeLive
     : { ...classicLive, engine: null, fallback: liveVoice && liveEngine === 'realtime' ? liveFallback : null };
 
+  // The chat's coding agent CLI ran out of usage: send the unanswered
+  // message on another model for now (the picked model stays for this chat).
+  const turnProvider = chatModel?.provider || currentAgent?.llm?.provider || '';
+  const lastAsked = [...messages].reverse().find(isUserTurn)?.content || '';
+  const useInstead = (next: ChatModel) => {
+    changeChatModel(next);
+    chatModelRef.current = next;
+    if (lastAsked && !busy) void send(lastAsked);
+  };
   const composer = (
     <div className="relative mx-auto max-w-3xl">
+      <OutOfUsageCard
+        provider={turnProvider}
+        model={chatModel?.model || currentAgent?.llm?.model}
+        agentLlm={currentAgent?.llm}
+        sessionId={activeSessionId}
+        lastText={lastAsked}
+        busy={busy}
+        onUse={useInstead}
+      />
       {sideOpen && activeSessionId && (
         <div className="animate-rise absolute bottom-full left-0 right-0 z-20 mb-2 md:left-auto md:w-[26rem]">
           <SideQuestionsPanel
@@ -2636,7 +2655,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             phone={isPhone}
             onLiveVoice={() => setLiveVoice(true)}
             liveVoiceDisabled={!isConnected}
-            model={<ChatModelPicker agentLlm={currentAgent?.llm} value={chatModel} onChange={changeChatModel} />}
+            model={(
+              <>
+                <ChatModelPicker agentLlm={currentAgent?.llm} value={chatModel} onChange={changeChatModel} />
+                <LimitsGauge provider={turnProvider} />
+              </>
+            )}
             settings={(
               <>
                 {(pcs.length > 0 || actBrowsers.length > 0 || chatComputerId) && (
