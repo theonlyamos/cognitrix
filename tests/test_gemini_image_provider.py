@@ -406,3 +406,39 @@ def test_settings_offer_only_current_gemini_image_models():
     names = [value for value, _ in spec.options]
     assert names[0] == gemini_image.MODEL
     assert not [n for n in names if n in RETIRED]
+
+
+def test_a_chosen_model_google_still_serves_is_kept_until_its_shutdown(monkeypatch):
+    from datetime import date
+
+    from cognitrix.providers import gemini_image
+
+    monkeypatch.setenv('COGNITRIX_GEMINI_IMAGE_MODEL', 'models/gemini-3.1-flash-image')
+    assert gemini_image.model_name() == 'gemini-3.1-flash-image'
+    monkeypatch.setenv('COGNITRIX_GEMINI_IMAGE_MODEL', 'gemini-2.5-flash-image')
+    assert gemini_image.model_name(date(2027, 3, 14)) == 'gemini-2.5-flash-image'
+    assert gemini_image.model_name(date(2027, 3, 15)) == 'gemini-3.1-flash-lite-image'
+
+
+@pytest.mark.asyncio
+async def test_unsupported_aspect_ratio_is_refused_before_calling_google(monkeypatch):
+    from cognitrix.providers import gemini_image as provider_module
+    from cognitrix.providers.gemini_image import GeminiImageError, GeminiImageProvider
+
+    monkeypatch.setenv('GOOGLE_API_KEY', 'test-key')
+    monkeypatch.setenv('COGNITRIX_GEMINI_IMAGE_MODEL', 'gemini-3-pro-image')
+    captured = _install_stream(monkeypatch, provider_module, _response_image(b'generated'))
+
+    for ratio in ('1:4', '4:1', '1:8', '8:1'):
+        with pytest.raises(GeminiImageError) as err:
+            await GeminiImageProvider().generate('A banner', source=None, aspect_ratio=ratio)
+        assert err.value.code == 'invalid_aspect_ratio'
+        assert '16:9' in str(err.value)
+    assert 'payload' not in captured
+
+    await GeminiImageProvider().generate('A banner', source=None, aspect_ratio='21:9')
+    assert captured['payload']['response_format']['aspect_ratio'] == '21:9'
+
+    monkeypatch.setenv('COGNITRIX_GEMINI_IMAGE_MODEL', 'gemini-nano-banana-2.1')
+    await GeminiImageProvider().generate('A banner', source=None, aspect_ratio='8:1')
+    assert captured['payload']['response_format']['aspect_ratio'] == '8:1'

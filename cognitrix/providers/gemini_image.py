@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 from dataclasses import dataclass, replace
+from datetime import date
 from typing import Any
 
 import httpx
@@ -28,16 +29,31 @@ class ProviderImage:
     """The model that made the image."""
 
 
-def model_name() -> str:
-    """The Gemini image model chosen in Settings, or the default. A retired
-    model is swapped for Google's named replacement."""
+def model_name(today: date | None = None) -> str:
+    """The Gemini image model chosen in Settings, or the default. A model
+    Google no longer serves is swapped for its named replacement; one it
+    still serves is used as chosen until its shutdown day."""
     from cognitrix.app_settings import get as app_setting
-    from cognitrix.providers.google_models import current
+    from cognitrix.providers.google_models import chosen
 
     name = app_setting('COGNITRIX_GEMINI_IMAGE_MODEL', '').strip()
     if name.startswith('models/'):
         name = name[len('models/'):]
-    return current(name) if name else MODEL
+    return chosen(name, today) if name else MODEL
+
+
+def check_aspect_ratio(model: str, aspect_ratio: str) -> None:
+    """Refuse a ratio the model doesn't take, before calling Google."""
+    from cognitrix.providers.google_models import IMAGE_ASPECT_RATIOS
+
+    allowed = IMAGE_ASPECT_RATIOS.get(model)
+    if allowed is not None and aspect_ratio not in allowed:
+        ratios = ', '.join(sorted(allowed, key=lambda r: [int(x) for x in r.split(':')]))
+        raise GeminiImageError(
+            'invalid_aspect_ratio',
+            f'{model} does not make {aspect_ratio} images. Use one of: {ratios}, '
+            'or pick another Gemini image model in Settings.',
+        )
 
 
 class GeminiImageError(ValueError):
@@ -153,6 +169,9 @@ class GeminiImageProvider:
                 'GOOGLE_API_KEY is required for image generation',
             )
 
+        model = model_name()
+        check_aspect_ratio(model, aspect_ratio)
+
         input_content: list[dict[str, Any]] = [
             {'type': 'text', 'text': prompt},
         ]
@@ -163,7 +182,6 @@ class GeminiImageProvider:
                 'data': await run_media_cpu(_encode_source, source.data),
             })
 
-        model = model_name()
         payload: dict[str, Any] = {
             'model': model,
             'store': False,

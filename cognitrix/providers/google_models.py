@@ -13,6 +13,8 @@ on the shutdown date and the person doesn't have to edit every agent.
 
 from __future__ import annotations
 
+from datetime import date
+
 RETIRED: dict[str, str] = {
     # Gemini 2.5 Pro: shut Dec 1 2026, calls route to 3.8 Flash.
     'gemini-2.5-pro': 'gemini-3.8-flash',
@@ -63,6 +65,32 @@ RETIRED: dict[str, str] = {
     'gemini-omni-1.1-flash': 'gemini-omni-1.2-flash',
     'gemini-omni-flash-preview': 'gemini-omni-1.2-flash',
 }
+
+# Models in RETIRED that Google still serves, with their shutdown day (None:
+# none announced). ``current`` still swaps them (old saved values move on),
+# but a model the person picks by name is used as picked until that day.
+STILL_SERVED: dict[str, str | None] = {
+    'gemini-3.1-flash-image': None,
+    'gemini-2.5-flash-image': '2027-03-15',
+}
+
+# Image models that take fewer aspect ratios than the image tool offers
+# (aistudio.google.com/docs/image-generation#aspect-ratios-and-image-size,
+# checked Dec 3 2026). Models not listed take all of them.
+_TEN_RATIOS = frozenset({'1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9'})
+IMAGE_ASPECT_RATIOS: dict[str, frozenset[str]] = {
+    'gemini-3-pro-image': _TEN_RATIOS,
+    'nano-banana-pro-preview': _TEN_RATIOS,
+    'gemini-2.5-flash-image': _TEN_RATIOS,
+}
+
+
+def chosen(model: str, today: date | None = None) -> str:
+    """``model`` if Google still serves it (as of ``today``), else ``current(model)``."""
+    shutdown = STILL_SERVED.get(model, '')
+    if shutdown is None or (shutdown and (today or date.today()) < date.fromisoformat(shutdown)):
+        return model
+    return current(model)
 
 
 def current(model: str) -> str:
