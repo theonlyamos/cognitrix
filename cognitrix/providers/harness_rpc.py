@@ -395,17 +395,21 @@ class AcpTurn:
 
     async def run(self, peer: Peer, *, cwd: str, extra_dirs: list[str], model: str, effort: str = '',
                   resume: str | None, text: str, full_text: str, mcp_servers: list[dict[str, Any]],
-                  writable_roots: list[str] | None = None) -> None:
-        """initialize, open or resume the session, send the message, wait for the turn's end."""
+                  writable_roots: list[str] | None = None, images: list[Any] | tuple[Any, ...] = ()) -> None:
+        """initialize, open or resume the session, send the message, wait for the turn's end.
+
+        ``images`` (harness_attach.Attached) go in the prompt where the CLI
+        says it takes images; the message names their files either way."""
         self.peer = peer
         try:
             await self._run(peer, cwd=cwd, extra_dirs=extra_dirs, model=model, resume=resume,
-                            text=text, full_text=full_text, mcp_servers=mcp_servers)
+                            text=text, full_text=full_text, mcp_servers=mcp_servers, images=images)
         finally:
             self.finished = True
 
     async def _run(self, peer: Peer, *, cwd: str, extra_dirs: list[str], model: str, resume: str | None,
-                   text: str, full_text: str, mcp_servers: list[dict[str, Any]]) -> None:
+                   text: str, full_text: str, mcp_servers: list[dict[str, Any]],
+                   images: list[Any] | tuple[Any, ...] = ()) -> None:
         init = await peer.request('initialize', {
             'protocolVersion': ACP_PROTOCOL_VERSION,
             'clientCapabilities': {'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False},
@@ -443,9 +447,11 @@ class AcpTurn:
         self.emit([self.Event(session=self.session_id)])
         if model:
             await self._set_model(peer, opened or {}, model)
-        result = await peer.request('session/prompt', {
-            'sessionId': self.session_id, 'prompt': [{'type': 'text', 'text': text}],
-        })
+        prompt: list[dict[str, Any]] = [{'type': 'text', 'text': text}]
+        if (caps.get('promptCapabilities') or {}).get('image'):
+            prompt += [{'type': 'image', 'mimeType': i.mime, 'data': i.data}
+                       for i in images if getattr(i, 'inline', False)]
+        result = await peer.request('session/prompt', {'sessionId': self.session_id, 'prompt': prompt})
         result = result or {}
         usage = result.get('usage') if isinstance(result.get('usage'), dict) else None
         if usage:
@@ -653,7 +659,7 @@ class CodexTurn:
 
     async def run(self, peer: Peer, *, cwd: str, extra_dirs: list[str], model: str, effort: str = '',
                   resume: str | None, text: str, full_text: str, mcp_servers: list[dict[str, Any]],
-                  writable_roots: list[str] | None = None) -> None:
+                  writable_roots: list[str] | None = None, images: list[Any] | tuple[Any, ...] = ()) -> None:
         self.peer = peer
         # Where Codex may write without asking: not a folder with a read-only
         # folder inside it (harness.writable_roots); none at all -> it asks for every change.
@@ -678,14 +684,25 @@ class CodexTurn:
                     raise RpcError('Codex did not start a thread')
                 text = full_text
             self.emit([self.Event(session=self.thread_id)])
-            started = await peer.request('turn/start', {
+            turn_opts = {
                 'threadId': self.thread_id,
-                'input': [{'type': 'text', 'text': text}],
                 **_CODEX_ASKING,
                 'sandboxPolicy': ({'type': 'workspaceWrite', 'writableRoots': roots, 'networkAccess': False}
                                   if roots else {'type': 'readOnly'}),
                 **({'effort': effort} if effort in CODEX_EFFORTS else {}),
-            }, timeout=120)
+            }
+            pictures = [{'type': 'localImage', 'path': i.path} for i in images if getattr(i, 'image', False)]
+            try:
+                started = await peer.request('turn/start', {
+                    **turn_opts, 'input': [{'type': 'text', 'text': text}, *pictures]}, timeout=120)
+            except RpcError as exc:
+                if not pictures:
+                    raise
+                # An app-server that doesn't take local images: the message
+                # still names their files, which Codex can open itself.
+                logger.info('Codex did not take the attached images (%s); sending their paths only', exc)
+                started = await peer.request('turn/start', {
+                    **turn_opts, 'input': [{'type': 'text', 'text': text}]}, timeout=120)
             self.turn_id = str(((started or {}).get('turn') or {}).get('id') or '')
             await self._done
             if self._usage:
