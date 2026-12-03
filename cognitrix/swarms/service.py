@@ -317,7 +317,16 @@ def _worker_working(swarm_id: str, name: str) -> bool:
     return live is not None and (name in live.runs or name in live.tasks)
 
 
-file_turns.register('swarm', _worker_working)
+def _tell_worker(swarm_id: str, name: str, text: str) -> bool:
+    """A teammate waits for a file this worker holds: it reads so between steps."""
+    live = _LIVE.get(swarm_id)
+    run = live.runs.get(name) if live is not None else None
+    if run is None or not getattr(run, 'running', False):
+        return False
+    return run.steer(text, source='agent') is not None
+
+
+file_turns.register('swarm', _worker_working, _tell_worker)
 
 
 def _editor(swarm_id: str, worker: SwarmWorker, *, shares: bool) -> tuple[str, str] | None:
@@ -1067,8 +1076,9 @@ async def _worker_folders(swarm: SwarmRun, worker: SwarmWorker, *, shares_folder
     if shares_folder:
         return folders, {}, ('- You may change files in the working folders for this job. Other workers change files '
                              'in the same folders at the same time, each for its own part, so change only the files '
-                             'your job needs and use the file tools (not the shell) to change them. A file another '
-                             'worker is changing waits until it is done with it.')
+                             'your job needs and use the file tools (not the shell) to change them. A file you change is '
+                             'yours until you finish; if another worker has one you need, you wait until they hand it '
+                             'over. When you have finished with a file, call Done With Files so nobody waits on you.')
     return folders, {}, '- You may change files in the working folders for this job. Change only what the job needs.'
 
 
@@ -1103,6 +1113,8 @@ async def _worker_turn_ended(swarm_id: str, name: str, status: str, reply: str) 
     run = live.runs.pop(name, None)
     live.tasks.pop(name, None)
     live.activity.pop(name, None)
+    # Its files are free: a teammate waiting for one goes on now.
+    await file_turns.finished(f'swarm:{swarm_id}', name)
     swarm = await SwarmRun.get(swarm_id)
     worker = await SwarmWorker.find_one({'swarm_id': swarm_id, 'name': name})
     if swarm is None or worker is None:
@@ -1707,6 +1719,7 @@ async def stop_worker(user_key: str, swarm_id: str, name: str) -> SwarmWorker:
             # Nothing is running it in this process (after a restart).
             if live is not None:
                 live.runs.pop(worker.name, None)
+            await file_turns.finished(f'swarm:{swarm_id}', worker.name)
             await _end_worker(worker, 'stopped', error='Stopped.')
             await _advance(str(swarm_id))
     return worker

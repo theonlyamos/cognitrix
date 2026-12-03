@@ -398,3 +398,28 @@ async def swarm_team(action: str, worker: str = '', message: str = '', brief: st
         raise SwarmError('bad_action', 'action must be board, result, message or add_work.')
     except SwarmError as exc:
         return _failure(exc)
+
+
+FILE_TURNS_TOOL_CATEGORY = 'file_turns'
+
+
+@tool(category=FILE_TURNS_TOOL_CATEGORY, retryable=False, max_attempts=1,
+      supported_interfaces=['web', 'ws', 'task'], occupies_execution_slot=False)
+async def done_with_files(files: list[str] | None = None, *, parent=None) -> ToolOutcome:
+    """You change files in folders other agents are working in at the same time. A file you write or
+    edit is yours until your turn ends, and another agent that needs it waits. Call this as soon as you
+    have finished changing a file, above all when you were told someone is waiting for it, so they can go
+    on at once. Leave files out to hand over every file you hold.
+
+    :param files: Paths of the files you are finished with. Leave empty for all of them.
+    """
+    from cognitrix.common import file_turns
+
+    if file_turns.current.get() is None:
+        return ToolOutcome.success('You are not sharing folders with other agents right now; nothing to hand over.')
+    paths = [str(f) for f in (files or []) if str(f).strip()] or None
+    freed = await file_turns.done_with(paths)
+    if not freed:
+        return ToolOutcome.success('You held none of those files.')
+    return ToolOutcome.success(f'Handed over {len(freed)} file(s); anyone waiting for them goes on now. '
+                               'If you change one again, you take it again.')

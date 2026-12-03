@@ -252,7 +252,7 @@ async def test_editors_in_one_folder_work_at_once_and_take_a_file_in_turns(db, t
     try:
         assert await service.claim_file('/w/app/Checkout.tsx') == ''
         busy = await service.claim_file('/w/app/pay.py', wait=0)
-        assert '"api" is changing /w/app/pay.py' in busy
+        assert '"api" is still changing /w/app/pay.py' in busy
         # Once api is no longer working, ui may take the file.
         live.runs.pop('api')
         assert await service.claim_file('/w/app/pay.py', wait=0) == ''
@@ -282,7 +282,7 @@ async def test_team_members_answering_together_take_a_file_in_turns():
         await started.wait()
         async with file_turns.editing(group, 'Tester'):
             assert await file_turns.claim_file('/w/b.py') == ''
-            assert '"Coder" is changing /w/a.py' in await file_turns.claim_file('/w/a.py', wait=0)
+            assert '"Coder" is still changing /w/a.py' in await file_turns.claim_file('/w/a.py', wait=0)
             waiting = asyncio.ensure_future(file_turns.claim_file('/w/a.py', wait=5))
             await asyncio.sleep(0.05)
             assert not waiting.done()
@@ -291,3 +291,109 @@ async def test_team_members_answering_together_take_a_file_in_turns():
 
     await asyncio.wait_for(asyncio.gather(first(), second()), 10)
     assert group not in file_turns._ACTIVE and group not in file_turns._CLAIMS
+
+
+async def test_a_waiter_goes_on_the_moment_the_holder_hands_the_file_over():
+    import asyncio
+    import time
+
+    from cognitrix.common import file_turns
+    from cognitrix.tools.swarm import done_with_files
+
+    group = 'team:chat-2'
+    held, release = asyncio.Event(), asyncio.Event()
+    notes = []
+
+    async def holder():
+        async with file_turns.editing(group, 'Coder'):
+            assert await file_turns.claim_file('/w/a.py') == ''
+            assert await file_turns.claim_file('/w/c.py') == ''
+            held.set()
+            await release.wait()
+            # The waiter's ask comes with the holder's next tool result.
+            notes.append(file_turns.with_notes('Wrote b.py'))
+            out = (await done_with_files.run(files=['/w/a.py'])).outcome
+            assert 'Handed over 1 file' in out.text
+            await asyncio.sleep(0.3)
+            assert file_turns.held() == [file_turns._key('/w/c.py')]
+
+    async def waiter():
+        await held.wait()
+        async with file_turns.editing(group, 'Tester'):
+            asyncio.get_running_loop().call_later(0.05, release.set)
+            start = time.monotonic()
+            assert await file_turns.claim_file('/w/a.py', wait=30) == ''
+            # Handed over while Coder is still working: no waiting out a timer.
+            assert time.monotonic() - start < 1
+
+    await asyncio.wait_for(asyncio.gather(holder(), waiter()), 10)
+    assert '"Tester" is waiting to change /w/a.py' in notes[0] and 'Done With Files' in notes[0]
+    assert notes[0].startswith('Wrote b.py')
+
+
+async def test_two_agents_waiting_for_each_other_are_told_at_once():
+    import asyncio
+
+    from cognitrix.common import file_turns
+
+    group = 'team:chat-3'
+    both = asyncio.Event()
+    a_waits = asyncio.Event()
+
+    async def a():
+        async with file_turns.editing(group, 'A'):
+            assert await file_turns.claim_file('/w/1.py') == ''
+            both.set()
+            task = asyncio.ensure_future(file_turns.claim_file('/w/2.py', wait=30))
+            await asyncio.sleep(0.05)
+            a_waits.set()
+            assert await task == ''
+
+    async def b():
+        async with file_turns.editing(group, 'B'):
+            await both.wait()
+            assert await file_turns.claim_file('/w/2.py') == ''
+            await a_waits.wait()
+            answer = await file_turns.claim_file('/w/1.py', wait=30)
+            assert 'is waiting for' in answer and 'which you hold' in answer
+            await file_turns.done_with(['/w/2.py'])
+
+    await asyncio.wait_for(asyncio.gather(a(), b()), 10)
+
+
+async def test_a_swarm_holder_is_told_in_its_running_turn(db, team):  # noqa: F811
+    import asyncio
+
+    from cognitrix.common import file_turns
+    from cognitrix.swarms import service
+    from cognitrix.tools.swarm import spawn_workers
+
+    team.gate = asyncio.Event()
+    project = await _project()
+    await _team_lead(project)
+    sid = _swarm_id(await _call(spawn_workers, plan=True, workers=[
+        {'name': 'api', 'brief': 'a', 'role': 'Coder', 'may_edit': True},
+        {'name': 'ui', 'brief': 'b', 'role': 'Researcher', 'may_edit': True},
+    ]))
+    await service.begin_plan('u1', sid)
+    await asyncio.sleep(0.05)
+    steered = []
+    run = service._LIVE[sid].runs['api']
+    run.steer = lambda text, source='': steered.append(text) or 'ok'
+    group = f'swarm:{sid}'
+    token = file_turns.current.set((group, 'api'))
+    try:
+        assert await file_turns.claim_file('/w/pay.py') == ''
+    finally:
+        file_turns.current.reset(token)
+    token = file_turns.current.set((group, 'ui'))
+    try:
+        waiting = asyncio.ensure_future(file_turns.claim_file('/w/pay.py', wait=30))
+        await asyncio.sleep(0.05)
+        assert steered and '"ui" is waiting to change /w/pay.py' in steered[0]
+        # api's turn ends: its files are free and ui goes on.
+        team.gate.set()
+        assert await asyncio.wait_for(waiting, 5) == ''
+    finally:
+        file_turns.current.reset(token)
+    await _settle()

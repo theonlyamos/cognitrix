@@ -966,6 +966,23 @@ class Session(Model):
             except Exception:
                 logger.debug('Swarm tools unavailable', exc_info=True)
 
+        # Agents editing one folder together (cognitrix/common/file_turns.py)
+        # hand a file over with Done With Files as soon as they are finished.
+        try:
+            from cognitrix.common import file_turns
+
+            if file_turns.current.get() is not None:
+                from cognitrix.tools.base import ToolManager
+                from cognitrix.tools.swarm import FILE_TURNS_TOOL_CATEGORY
+
+                names = {str(getattr(t, 'name', '')).lower() for t in agent.tools}
+                extra = [t for t in ToolManager.get_tools_by_category(FILE_TURNS_TOOL_CATEGORY)
+                         if t.name.lower() not in names]
+                if extra:
+                    agent = agent.model_copy(update={'tools': [*agent.tools, *extra]})
+        except Exception:
+            logger.debug('Done With Files tool unavailable', exc_info=True)
+
         # The message board (cognitrix/board): the Board tool, and a short
         # note of what's on the board for this agent at the start of the turn.
         try:
