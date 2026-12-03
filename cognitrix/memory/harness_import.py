@@ -59,11 +59,32 @@ def reader_view(llm: Any) -> dict[str, Any] | None:
     model = str(getattr(llm, 'model', '') or '')
     harness = HARNESSES.get(provider)
     label = harness.label if harness is not None else provider_label(provider)
-    host = (urlparse(str(getattr(llm, 'base_url', '') or '')).hostname or '').lower()
+    base_url = str(getattr(llm, 'base_url', '') or '').strip().rstrip('/')
+    host = (urlparse(base_url).hostname or '').lower()
     on_device = provider == 'ollama' and (not host or host in _LOCAL_HOSTS) or (
         bool(host) and host in _LOCAL_HOSTS)
-    return {'key': f'{provider}/{model}', 'provider': provider, 'provider_label': label, 'model': model,
+    # The endpoint is part of what the person agreed to: the same model name on
+    # another server is another destination.
+    return {'key': f'{provider}/{model}@{base_url}', 'provider': provider, 'provider_label': label, 'model': model,
             'on_device': bool(on_device)}
+
+
+def _without_backup(llm: Any) -> Any:
+    """The reviewed model with the automatic backup model switched off: when it
+    fails, the import fails, instead of sending the files to a provider the
+    person never saw (cognitrix/providers/base.py _with_backup)."""
+    if llm is None:
+        return None
+    try:
+        copy = llm.model_copy(deep=True)
+    except Exception:
+        copy = llm
+    try:
+        copy.backup_provider = 'none'
+    except Exception:
+        logger.warning('Could not switch off the backup model for a coding agent import')
+        raise importer.ImportFailed("The model can't be limited to the one you reviewed. Read on this device instead") from None
+    return copy
 
 
 # ---------------------------------------------------------------- the computers
@@ -196,6 +217,6 @@ async def run(user_id: str, selection: Any, *, use_model: bool, reader_key: str 
     readable = [c for c in computers if not c.get('error') and harness_sources.found(c)]
     if not readable:
         raise importer.ImportFailed('None of the picked files could be read')
-    result = await importer.import_from_harnesses(user_id, readable, llm=llm)
+    result = await importer.import_from_harnesses(user_id, readable, llm=_without_backup(llm))
     return {**result, 'computers': _summary(computers),
             'reader': reader_view(llm) if llm is not None else None}

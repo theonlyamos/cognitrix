@@ -173,7 +173,7 @@ async def test_import_on_the_desktop_proposes_facts_per_cli(db, tmp_path, monkey
     user = await _user()
     preview = await harness_import.preview(str(user.id))
     assert preview['local'] is True
-    assert preview['reader'] == {'key': 'anthropic/claude-haiku-5-5', 'provider': 'anthropic',
+    assert preview['reader'] == {'key': 'anthropic/claude-haiku-5-5@', 'provider': 'anthropic',
                                  'provider_label': 'Anthropic', 'model': 'claude-haiku-5-5', 'on_device': False}
     assert llm.seen == []  # looking sends nothing
     local = preview['computers'][0]
@@ -198,6 +198,7 @@ async def test_import_on_the_desktop_proposes_facts_per_cli(db, tmp_path, monkey
     by_label = {s['label']: s['proposed'] for s in result['sources']}
     assert by_label['Claude Code'] == 3 and by_label['Codex'] == 2
     assert 'coding agent CLIs' in llm.seen[0]  # the model is told what it's reading
+    assert llm.backup_provider == 'none'  # no automatic switch to a provider nobody reviewed
     rows = await saved.list_memories(str(user.id))
     assert rows and all(r.pending and r.source == 'import' for r in rows)
     assert 'Prefers short answers.' in {r.content for r in rows}
@@ -238,6 +239,20 @@ def test_who_reads_says_when_the_model_runs_on_this_computer():
     cc = view(SimpleNamespace(provider='claude-code', model='claude-sonnet-5-5', base_url=''))
     assert cc['provider_label'] == 'Claude Code' and cc['on_device'] is False
     assert view(None) is None
+    # Another endpoint is another destination, even with the same names.
+    here = view(SimpleNamespace(provider='ollama', model='m', base_url='http://localhost:11434/v1'))
+    there = view(SimpleNamespace(provider='ollama', model='m', base_url='https://gpu.example.com/v1'))
+    assert here['key'] != there['key']
+
+
+def test_the_reviewed_model_never_falls_back_to_another_provider():
+    from cognitrix.providers import backup
+    from cognitrix.providers.base import LLM
+
+    llm = LLM(provider='ollama', model='llama4', backup_provider='openai', backup_model='gpt-6.2-sol')
+    safe = harness_import._without_backup(llm)
+    assert safe.backup_provider == 'none' and llm.backup_provider == 'openai'
+    assert backup.backup_for(safe) is None
 
 
 async def test_a_hosted_server_never_reads_its_own_home(db, tmp_path, monkeypatch):
