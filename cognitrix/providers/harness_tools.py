@@ -1,0 +1,176 @@
+"""Tool calls a coding agent CLI makes, as the chat's usual tool cards.
+
+Every CLI reports its tool calls in its own shape (Claude Code's tool_use
+blocks, Codex items, ACP tool_call updates, ...). The readers in harness.py
+and harness_rpc.py turn each into one plain dict:
+
+    {'id', 'name', 'server', 'params', 'status', 'result'}
+
+with ``status`` 'started', 'done' or 'error', and a ``name`` people can read
+("Run command", "Read file", "github create_issue"), so the chat shows the
+same cards it shows for any other model instead of raw log lines.
+"""
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+from cognitrix.providers.harness_bridge import SERVER_NAME
+
+RESULT_CHARS = 4000
+"""How much of a tool's output a card keeps."""
+
+_LABELS = {
+    # Commands
+    'bash': 'Run command', 'shell': 'Run command', 'run_shell_command': 'Run command',
+    'command_execution': 'Run command', 'commandexecution': 'Run command', 'execute': 'Run command',
+    'powershell': 'Run command', 'exec_command': 'Run command', 'local_shell': 'Run command',
+    'bashoutput': 'Read command output', 'bash_output': 'Read command output',
+    'read_bash': 'Read command output', 'write_bash': 'Send to command',
+    'killshell': 'Stop command', 'killbash': 'Stop command', 'stop_bash': 'Stop command',
+    # Files
+    'read': 'Read file', 'read_file': 'Read file', 'view': 'Read file', 'read_many_files': 'Read files',
+    'notebookread': 'Read notebook',
+    'write': 'Write file', 'write_file': 'Write file', 'create': 'Create file',
+    'edit': 'Edit file', 'multiedit': 'Edit file', 'replace': 'Edit file', 'str_replace': 'Edit file',
+    'str_replace_editor': 'Edit file', 'notebookedit': 'Edit notebook',
+    'apply_patch': 'Edit files', 'patch': 'Edit files', 'file_change': 'Edit files', 'filechange': 'Edit files',
+    'delete': 'Delete file', 'move': 'Move file',
+    'glob': 'Find files', 'list': 'List folder', 'ls': 'List folder', 'list_directory': 'List folder',
+    'grep': 'Search files', 'search_file_content': 'Search files', 'search': 'Search files',
+    # Web
+    'webfetch': 'Fetch page', 'web_fetch': 'Fetch page', 'fetch': 'Fetch page',
+    'websearch': 'Web search', 'web_search': 'Web search', 'google_web_search': 'Web search',
+    # Antigravity CLI
+    'run_command': 'Run command', 'view_file': 'Read file', 'write_to_file': 'Write file',
+    'replace_file_content': 'Edit file', 'multi_replace_file_content': 'Edit file', 'list_dir': 'List folder',
+    'grep_search': 'Search files', 'find_by_name': 'Find files', 'read_url_content': 'Fetch page',
+    'search_web': 'Web search',
+    # The CLI's own bookkeeping
+    'task': 'Sub-agent', 'agent': 'Sub-agent',
+    'todowrite': 'Update to-do list', 'todoread': 'Read to-do list', 'write_todos': 'Update to-do list',
+    'todo_list': 'Update to-do list', 'update_plan': 'Update plan', 'exitplanmode': 'Finish plan',
+    'save_memory': 'Save memory', 'skill': 'Use skill', 'think': 'Think',
+}
+
+# ACP tool kinds (Gemini CLI, Copilot CLI, OpenCode and agy in 'ask' mode).
+KIND_LABELS = {
+    'read': 'Read file', 'edit': 'Edit file', 'delete': 'Delete file', 'move': 'Move file',
+    'search': 'Search files', 'execute': 'Run command', 'think': 'Think', 'fetch': 'Fetch page',
+}
+
+HIDDEN = frozenset({'report_intent'})
+"""Calls that are the CLI talking to itself, not work worth a card."""
+
+
+def _safe(text: str) -> str:
+    """A name that also works as a model's tool name when the chat goes on
+    with another model (letters, digits, spaces, _ and -; 64 at most)."""
+    text = re.sub(r'[^A-Za-z0-9 _-]+', ' ', str(text or '')).strip()
+    return re.sub(r'\s+', ' ', text)[:64] or 'Tool'
+
+
+def label(name: Any, server: Any = '', kind: Any = '') -> str:
+    """What the card calls this tool."""
+    name, server = str(name or '').strip(), str(server or '').strip()
+    if not server and name.startswith('mcp__'):
+        parts = name.split('__', 2)
+        if len(parts) == 3:
+            server, name = parts[1], parts[2]
+    if server:
+        return _safe(f'{server} {name}')
+    known = _LABELS.get(name.lower())
+    if known:
+        return known
+    if not name and kind:
+        return KIND_LABELS.get(str(kind).lower(), 'Tool')
+    return _safe(name)
+
+
+def is_lent(name: Any, server: Any = '', lent: frozenset[str] | set[str] = frozenset()) -> bool:
+    """Whether this is one of the agent's own Cognitrix tools, lent to the CLI
+    for the turn (harness_bridge.py). Those show their own card when they run."""
+    name, server = str(name or ''), str(server or '')
+    if server:
+        return server == SERVER_NAME
+    for prefix in (f'mcp__{SERVER_NAME}__', f'{SERVER_NAME}__', f'{SERVER_NAME}_', f'{SERVER_NAME}-',
+                   f'{SERVER_NAME}.', f'{SERVER_NAME}/', f'{SERVER_NAME}:'):
+        if name.startswith(prefix):
+            return True
+    return bool(lent) and name in lent
+
+
+def result_text(value: Any, limit: int = RESULT_CHARS) -> str:
+    """A tool's output as text for its card."""
+    if value is None:
+        return ''
+    if isinstance(value, str):
+        text = value
+    elif isinstance(value, list):
+        parts = []
+        for item in value:
+            if isinstance(item, dict):
+                inner = item.get('content') if item.get('type') == 'content' else None
+                if isinstance(inner, dict):
+                    item = inner
+                if item.get('type') == 'text' or 'text' in item:
+                    parts.append(str(item.get('text') or ''))
+                elif item.get('type') == 'diff' and item.get('path'):
+                    parts.append(f"Changed {item['path']}")
+                elif item.get('type') == 'image':
+                    parts.append('[image]')
+                else:
+                    parts.append(result_text(item, limit))
+            else:
+                parts.append(str(item))
+        text = '\n'.join(p for p in parts if p)
+    elif isinstance(value, dict):
+        for key in ('content', 'output', 'aggregated_output', 'aggregatedOutput', 'stdout', 'text', 'result'):
+            if value.get(key) not in (None, '', []):
+                return result_text(value[key], limit)
+        try:
+            text = json.dumps(value, ensure_ascii=False, indent=2)
+        except (TypeError, ValueError):
+            text = str(value)
+    else:
+        text = str(value)
+    text = text.strip()
+    return text if len(text) <= limit else text[:limit] + f'\n… ({len(text) - limit} more characters)'
+
+
+def params_of(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return {'input': value} if value else {}
+        return parsed if isinstance(parsed, dict) else {'input': parsed}
+    return {} if value in (None, '', [], {}) else {'input': value}
+
+
+def call(call_id: Any, name: Any, params: Any = None, *, status: str = 'started', result: Any = None,
+         server: Any = '', kind: Any = '') -> dict[str, Any]:
+    """One tool card update."""
+    return {
+        'id': str(call_id or ''),
+        'raw_name': str(name or ''),
+        'server': str(server or ''),
+        'name': label(name, server, kind),
+        'params': params_of(params),
+        'status': status if status in ('started', 'done', 'error') else 'done',
+        'result': result_text(result),
+    }
+
+
+def line(card: dict[str, Any]) -> str:
+    """The card as one line, for places without cards (the command line)."""
+    params = card.get('params') or {}
+    for key in ('command', 'cmd', 'CommandLine', 'file_path', 'filePath', 'path', 'AbsolutePath', 'TargetFile',
+                'pattern', 'url', 'query', 'description', 'title'):
+        if params.get(key):
+            text = ' '.join(str(params[key]).split())
+            return f"› {card['name']}: {text[:160] + '…' if len(text) > 160 else text}"
+    return f"› {card['name']}"

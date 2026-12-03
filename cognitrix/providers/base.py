@@ -139,6 +139,10 @@ _PROVIDER_CONTEXT_WINDOWS: dict[str, int] = {
     'openrouter': 128_000,
     'bedrock': 128_000,
     'ollama': 32_000,
+    # Coding agent CLIs that don't say (Claude Code and Codex usually do).
+    'claude-code': 200_000,
+    'gemini-cli': 1_000_000,
+    'antigravity-cli': 1_000_000,
 }
 
 

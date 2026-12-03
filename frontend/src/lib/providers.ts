@@ -70,6 +70,11 @@ export const PROVIDER_LABELS: Record<string, string> = {
   'antigravity-cli': 'Antigravity CLI',
 };
 
+/** A provider's name as people know it ("Claude Code", not "claude-code"). */
+export function providerLabel(provider: string | null | undefined): string {
+  return PROVIDER_LABELS[provider || ''] || provider || '';
+}
+
 // Recent models per provider, newest and most useful first. The first one is
 // the default for a new agent. The model pickers also add whatever the
 // provider lists for your key (GET /providers/{id}/models), and "Custom…"

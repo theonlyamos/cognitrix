@@ -91,13 +91,18 @@ def record(session: Any, usage: dict, provider: str, model: str, llm: Any = None
     llm = _turn_llm(llm)
     agent_provider = str(getattr(llm, 'provider', '') or '')
     agent_model = str(getattr(llm, 'model', '') or '')
-    if llm is not None and not _side_call.get() and (provider, model) == (agent_provider, agent_model):
+    # A coding agent CLI says how full its context is itself ('context_tokens',
+    # 0 when it can't tell): its turn is many model calls, so the turn's total
+    # would be far more than its context. Its model may be one the CLI picked.
+    told = usage.get('context_tokens')
+    same = (provider, model) == (agent_provider, agent_model) or (told is not None and provider == agent_provider)
+    if llm is not None and not _side_call.get() and same and (told is None or _int(told)):
         try:
-            window = int(llm.get_context_window() or 0)
+            window = _int(usage.get('context_window')) or int(llm.get_context_window() or 0)
         except Exception:
             window = 0
         data['context'] = {
-            'tokens': counts['prompt_tokens'] + counts['completion_tokens'],
+            'tokens': _int(told) if told is not None else counts['prompt_tokens'] + counts['completion_tokens'],
             'window': window,
             'provider': provider,
             'model': model,

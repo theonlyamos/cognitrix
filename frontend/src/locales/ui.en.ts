@@ -4704,6 +4704,8 @@ const uiEn = {
   "ui.settings.usage.bottomOut": "{bottom} out",
   "ui.settings.usage.byAgent": "BY AGENT",
   "ui.settings.usage.byModel": "BY MODEL",
+  "ui.settings.usage.unknownModel": "Unknown model",
+  "ui.settings.usage.cliDefaultModel": "{cli} (its default model)",
   "ui.settings.usage.cache": "Cache",
   "ui.settings.usage.cacheReads": "Cache reads",
   "ui.settings.usage.cache_upper": "CACHE",

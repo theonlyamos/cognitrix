@@ -140,7 +140,7 @@ def _launcher(tmp_path, key: str, source: str, *extra: str):
 
 
 async def _turn(tmp_path, key: str, answers: dict[str, bool], messages=('hello',), session_id='chat-1',
-                system: str = ''):
+                system: str = '', cards: list | None = None):
     from cognitrix.providers.base import LLM
 
     asked: list[tuple[str, dict]] = []
@@ -157,13 +157,20 @@ async def _turn(tmp_path, key: str, answers: dict[str, bool], messages=('hello',
                           host_process_mode=HostProcessMode.TRUSTED_LOCAL, tools=(
                               {'type': 'function', 'function': {'name': 'Lookup', 'parameters': {
                                   'type': 'object', 'properties': {}}}},),
-                          call_tool=call_tool, approve=approve))
+                          call_tool=call_tool, approve=approve,
+                          show_tool=_collect(cards) if cards is not None else None))
     last = None
     sent = [{'role': 'system', 'content': system}] if system else []
     sent += [{'role': 'user', 'content': m} for m in messages]
     async for item in h.stream(llm, sent):
         last = item
     return last, asked
+
+
+def _collect(cards: list):
+    async def show(card):
+        cards.append((card['status'], card['name'], card['params'], card['result']))
+    return show
 
 
 @pytest.mark.parametrize('key', sorted(rpc.ACP_KEYS))
@@ -197,8 +204,13 @@ async def test_codex_asks_through_cards(workdir, tmp_path, monkeypatch):
     launcher, log = _launcher(tmp_path, 'codex', FAKE_CODEX, target)
     monkeypatch.setenv('COGNITRIX_CODEX_PATH', str(launcher))
 
-    last, asked = await _turn(tmp_path, 'codex', {'Bash': True, 'Write': False})
+    cards: list = []
+    last, asked = await _turn(tmp_path, 'codex', {'Bash': True, 'Write': False}, cards=cards)
     assert last.error is None, last.error
+    # Its command shows as a tool card, closed when the turn ends without a result.
+    assert cards == [('started', 'Run command', {'command': 'npm test'}, ''),
+                     ('done', 'Run command', {'command': 'npm test'}, '')]
+    assert '›' not in last.llm_response
     assert 'cmd=accept edit=decline perms={}' in last.llm_response
     assert asked == [('Bash', {'command': 'npm test'}), ('Write', {'file_path': target})]
     assert last.usage == {'prompt_tokens': 11, 'completion_tokens': 4, 'cached_tokens': 2}
@@ -258,3 +270,26 @@ async def test_a_cli_that_dies_mid_turn_ends_the_turn(workdir, tmp_path, monkeyp
     last, asked = await _turn(tmp_path, 'codex', {})
     assert last.error and 'Codex failed' in last.error
     assert asked == []
+
+
+def test_acp_tool_calls_become_cards():
+    got: list = []
+    turn = rpc.AcpTurn(key='gemini-cli', label='Gemini CLI', emit=got.extend, approve=None,
+                       lent=frozenset({'Lookup'}), event_type=h.Event)
+
+    def update(**u):
+        turn.on_notification('session/update', {'sessionId': 'S', 'update': u})
+
+    update(sessionUpdate='tool_call', toolCallId='a', title='ls -la', kind='execute', status='pending',
+           rawInput={'command': 'ls -la'})
+    update(sessionUpdate='tool_call_update', toolCallId='a', status='completed',
+           content=[{'type': 'content', 'content': {'type': 'text', 'text': 'a.py'}}])
+    update(sessionUpdate='tool_call', toolCallId='b', title='cognitrix__Lookup', kind='other', status='pending')
+    update(sessionUpdate='tool_call_update', toolCallId='b', status='completed')
+    update(sessionUpdate='tool_call', toolCallId='c', title='notion-search', kind='other', status='failed')
+    update(sessionUpdate='usage_update', used=4000, size=1000000)
+    cards = [e.tool for e in got if e.tool]
+    assert [(c['id'], c['status'], c['name']) for c in cards] == [
+        ('a', 'started', 'Run command'), ('a', 'done', 'Run command'), ('c', 'error', 'notion-search')]
+    assert cards[0]['params'] == {'title': 'ls -la', 'command': 'ls -la'} and cards[1]['result'] == 'a.py'
+    assert got[-1].context == 4000 and got[-1].window == 1000000

@@ -1441,6 +1441,7 @@ class Session(Model):
                             call_tool=self._cli_tool_caller(
                                 agent, interface, output, tool_context, turn_folders, inherited_folders,
                                 record_history, turn_sandbox, browser_turn),
+                            show_tool=self._cli_tool_cards(agent, interface, output, record_history),
                             approve=lambda name, params: agent.manager.approve_cli_action(
                                 _harness.HARNESSES[_turn_provider].label, name, params,
                                 interface=interface, folders=tuple(inherited_folders or turn_folders or ()),
@@ -2032,6 +2033,42 @@ class Session(Model):
             except Exception:
                 logger.warning('Could not report delivered messages', exc_info=True)
         return True
+
+    def _cli_tool_cards(self, agent: 'Agent', interface: str, output: Callable, record_history: bool | None):
+        """Shows the tools a coding agent CLI runs itself (its commands, edits and
+        MCP calls) as the same tool cards a model's tool calls get, and keeps
+        them in the chat so they show again when it is opened later
+        (providers/harness.py). None where there are no cards: the CLI then
+        lists its calls in its reasoning."""
+        if interface not in ('web', 'ws', 'task'):
+            return None
+        started: dict[str, dict[str, Any]] = {}
+
+        async def show(card: dict[str, Any]) -> None:
+            cid = card['id']
+            if card['status'] == 'started':
+                started[cid] = card
+                await output({'type': 'tool', 'status': 'started', 'tool_name': card['name'],
+                              'tool_call_id': cid, 'params': _tool_preview(card.get('params') or {})})
+                return
+            first = started.pop(cid, card)
+            failed = card['status'] == 'error'
+            result = card.get('result') or ''
+            await output({'type': 'tool', 'status': 'error' if failed else 'completed', 'tool_name': card['name'],
+                          'tool_call_id': cid, 'result': _tool_preview(result)})
+            if record_history:
+                # Like a lent tool's call: the call and its result go in together.
+                self.update_history({
+                    'role': 'assistant', 'name': agent.name, 'type': 'tool_calls', 'content': '',
+                    'tool_calls': [{'name': card['name'], 'tool_call_id': cid,
+                                    'arguments': card.get('params') or first.get('params') or {}}],
+                })
+                self.update_history({
+                    'role': 'tool', 'tool_call_id': cid, 'content': result,
+                    'outcome': {'status': 'error' if failed else 'success', 'text': result},
+                })
+
+        return show
 
     def _cli_tool_caller(self, agent: 'Agent', interface: str, output: Callable, tool_context,
                          turn_folders: list, inherited_folders: tuple, record_history: bool | None = False,

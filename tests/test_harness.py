@@ -125,21 +125,35 @@ def _events(key, *lines):
 def test_parse_claude_code():
     ev = _events(
         'claude-code',
-        {'type': 'system', 'subtype': 'init', 'session_id': 's1'},
+        {'type': 'system', 'subtype': 'init', 'session_id': 's1', 'model': 'claude-sonnet-5-5'},
+        {'type': 'stream_event', 'event': {'type': 'message_start', 'message': {'usage': {
+            'input_tokens': 5, 'cache_read_input_tokens': 900, 'cache_creation_input_tokens': 100}}}},
         {'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': 'Hi'}}},
         {'type': 'stream_event', 'parent_tool_use_id': 't', 'event': {'type': 'content_block_delta',
                                                                        'delta': {'type': 'text_delta', 'text': 'sub'}}},
-        {'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'name': 'Bash', 'input': {'command': 'ls'}}]}},
+        {'type': 'assistant', 'message': {'content': [
+            {'type': 'tool_use', 'id': 'tu1', 'name': 'Bash', 'input': {'command': 'ls'}}]}},
+        {'type': 'assistant', 'parent_tool_use_id': 't', 'message': {'content': [
+            {'type': 'tool_use', 'id': 'sub1', 'name': 'Read', 'input': {}}]}},
+        {'type': 'user', 'message': {'content': [
+            {'type': 'tool_result', 'tool_use_id': 'tu1', 'content': [{'type': 'text', 'text': 'a.py'}]}]}},
         {'type': 'result', 'subtype': 'success', 'session_id': 's1', 'result': 'Hi',
-         'usage': {'input_tokens': 3, 'cache_read_input_tokens': 7, 'output_tokens': 2}},
+         'usage': {'input_tokens': 3, 'cache_read_input_tokens': 7, 'output_tokens': 2},
+         'modelUsage': {'claude-sonnet-5-5': {'inputTokens': 3, 'outputTokens': 2, 'cacheReadInputTokens': 7,
+                                              'cacheCreationInputTokens': 0, 'contextWindow': 1000000}}},
         'not json',
     )
-    assert ev[0].session == 's1'
-    assert ev[1].text == 'Hi'
-    assert ev[2].activity == '› Bash: ls\n'
-    assert ev[3].usage == {'prompt_tokens': 10, 'completion_tokens': 2, 'cached_tokens': 7}
-    assert ev[4].final_text == 'Hi'
-    assert len(ev) == 5
+    assert ev[0].session == 's1' and ev[0].model == 'claude-sonnet-5-5'
+    assert ev[1].context == 1005
+    assert ev[2].text == 'Hi'
+    # The CLI's own tool calls are cards, not log lines; a sub-agent's are left out.
+    assert ev[3].tool == {'id': 'tu1', 'raw_name': 'Bash', 'server': '', 'name': 'Run command',
+                          'params': {'command': 'ls'}, 'status': 'started', 'result': ''}
+    assert ev[4].tool['id'] == 'tu1' and ev[4].tool['status'] == 'done' and ev[4].tool['result'] == 'a.py'
+    assert ev[5].usage == {'prompt_tokens': 10, 'completion_tokens': 2, 'cached_tokens': 7, 'cache_write_tokens': 0}
+    assert ev[5].by_model == {'claude-sonnet-5-5': ev[5].usage} and ev[5].window == 1000000
+    assert ev[6].final_text == 'Hi'
+    assert len(ev) == 7
 
     err = _events('claude-code', {'type': 'result', 'subtype': 'error_during_execution', 'is_error': True,
                                   'result': 'Invalid API key · Please run /login'})
@@ -150,37 +164,73 @@ def test_parse_codex():
     ev = _events(
         'codex',
         {'type': 'thread.started', 'thread_id': 'th'},
-        {'type': 'item.started', 'item': {'type': 'command_execution', 'command': 'ls -la'}},
+        {'type': 'item.started', 'item': {'id': 'i1', 'type': 'command_execution', 'command': 'ls -la'}},
+        {'type': 'item.completed', 'item': {'id': 'i1', 'type': 'command_execution', 'command': 'ls -la',
+                                            'aggregated_output': 'x', 'exit_code': 2, 'status': 'failed'}},
+        {'type': 'item.completed', 'item': {'id': 'i2', 'type': 'mcp_tool_call', 'server': 'github',
+                                            'tool': 'create_issue', 'arguments': {'title': 'Bug'},
+                                            'result': {'content': [{'type': 'text', 'text': '#12'}]},
+                                            'status': 'completed'}},
         {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'Done.'}},
         {'type': 'turn.completed', 'usage': {'input_tokens': 5, 'cached_input_tokens': 1, 'output_tokens': 2}},
         {'type': 'turn.failed', 'error': {'message': 'boom'}},
     )
     assert [e.session for e in ev][0] == 'th'
-    assert ev[1].activity == '› ls -la\n'
-    assert ev[2].text == 'Done.\n\n'
-    assert ev[3].usage['cached_tokens'] == 1
-    assert ev[4].error == 'boom'
+    assert ev[1].tool['name'] == 'Run command' and ev[1].tool['params'] == {'command': 'ls -la'}
+    assert ev[2].tool['status'] == 'error' and ev[2].tool['result'] == 'x'
+    assert ev[3].tool['name'] == 'github create_issue' and ev[3].tool['result'] == '#12'
+    assert ev[4].text == 'Done.\n\n'
+    assert ev[5].usage['cached_tokens'] == 1
+    assert ev[6].error == 'boom'
 
 
 def test_parse_gemini_copilot_opencode():
     g = _events('gemini-cli',
-                {'type': 'init', 'session_id': 'g1'},
+                {'type': 'init', 'session_id': 'g1', 'model': 'gemini-3.6-flash'},
                 {'type': 'message', 'role': 'user', 'content': 'ignored'},
                 {'type': 'message', 'role': 'assistant', 'content': 'Yo', 'delta': True},
+                {'type': 'tool_use', 'tool_name': 'read_file', 'tool_id': 'r1', 'parameters': {'path': 'a'}},
+                {'type': 'tool_result', 'tool_id': 'r1', 'status': 'error', 'error': {'message': 'nope'}},
                 {'type': 'result', 'status': 'success', 'stats': {'input_tokens': 4, 'output_tokens': 1}})
-    assert [e.session for e in g][0] == 'g1' and g[1].text == 'Yo' and g[2].usage['prompt_tokens'] == 4
+    assert [e.session for e in g][0] == 'g1' and g[0].model == 'gemini-3.6-flash' and g[1].text == 'Yo'
+    assert g[2].tool['name'] == 'Read file' and g[3].tool['status'] == 'error' and g[3].tool['result'] == 'nope'
+    assert g[4].usage['prompt_tokens'] == 4
 
     c = _events('copilot-cli',
                 {'type': 'assistant.message_delta', 'data': {'deltaContent': 'Hel'}},
-                {'type': 'tool.execution_start', 'data': {'toolName': 'view', 'arguments': '{"path": "a.py"}'}},
+                {'type': 'tool.execution_start', 'data': {'toolCallId': 'k', 'toolName': 'view',
+                                                          'arguments': '{"path": "a.py"}'}},
+                {'type': 'tool.execution_start', 'data': {'toolCallId': 'x', 'toolName': 'report_intent'}},
+                {'type': 'tool.execution_complete', 'data': {'toolCallId': 'k', 'success': True,
+                                                             'result': {'content': 'print(1)'}}},
+                {'type': 'assistant.usage', 'data': {'model': 'claude-sonnet-5-5', 'inputTokens': 9, 'outputTokens': 2}},
                 {'type': 'session.error', 'data': {'message': 'Not logged in'}})
-    assert c[0].text == 'Hel' and c[1].activity == '› view: a.py\n' and c[2].error == 'Not logged in'
+    assert c[0].text == 'Hel' and c[1].tool['name'] == 'Read file' and c[1].tool['params'] == {'path': 'a.py'}
+    assert c[2].tool['status'] == 'done' and c[2].tool['result'] == 'print(1)'
+    assert c[3].usage_step and c[3].context == 9 and c[3].model == 'claude-sonnet-5-5'
+    assert c[4].error == 'Not logged in'
 
     o = _events('opencode',
                 {'type': 'text', 'sessionID': 'ses', 'part': {'text': 'Answer'}},
+                {'type': 'tool_use', 'sessionID': 'ses', 'part': {'callID': 'c1', 'tool': 'bash', 'state': {
+                    'status': 'completed', 'input': {'command': 'ls'}, 'output': 'a.py'}}},
                 {'type': 'step_finish', 'sessionID': 'ses', 'part': {'tokens': {'input': 2, 'output': 3, 'cache': {'read': 4}}}})
     assert o[0].session == 'ses' and o[1].text == 'Answer\n\n'
-    assert o[3].usage == {'prompt_tokens': 6, 'completion_tokens': 3, 'cached_tokens': 4}
+    assert [e.tool['status'] for e in o if e.tool] == ['started', 'done']
+    assert o[-1].usage == {'prompt_tokens': 6, 'completion_tokens': 3, 'cached_tokens': 4, 'cache_write_tokens': 0}
+    assert o[-1].usage_step
+
+
+def test_tool_labels_and_lent_tools():
+    from cognitrix.providers import harness_tools as ht
+
+    assert ht.label('Bash') == 'Run command' and ht.label('mcp__notion__search') == 'notion search'
+    assert ht.label('', kind='execute') == 'Run command' and ht.label('weird:name!') == 'weird name'
+    assert ht.is_lent('mcp__cognitrix__Memory') and ht.is_lent('x', 'cognitrix')
+    assert ht.is_lent('Memory', lent={'Memory'}) and not ht.is_lent('Bash', lent={'Memory'})
+    assert not ht.is_lent('mcp__notion__search')
+    assert ht.result_text([{'type': 'text', 'text': 'a'}, {'type': 'text', 'text': 'b'}]) == 'a\nb'
+    assert ht.result_text('x' * 5000).endswith('(1000 more characters)')
 
 
 # --- what gets sent ---------------------------------------------------------------
@@ -232,12 +282,32 @@ FAKE_CLAUDE = textwrap.dedent('''\
         sys.exit(1)
     def out(o):
         print(json.dumps(o), flush=True)
-    out({'type': 'system', 'subtype': 'init', 'session_id': 'sess-1'})
+    out({'type': 'system', 'subtype': 'init', 'session_id': 'sess-1', 'model': 'claude-sonnet-5-5'})
+    if os.environ.get('FAKE_CARDS'):
+        def think(text):
+            out({'type': 'stream_event', 'event': {'type': 'content_block_delta',
+                 'delta': {'type': 'thinking_delta', 'thinking': text}}})
+        def call(cid, name, args, result):
+            out({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': cid, 'name': name, 'input': args}]}})
+            out({'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': cid, 'content': result}]}})
+        out({'type': 'stream_event', 'event': {'type': 'message_start', 'message': {'usage': {
+            'input_tokens': 4, 'cache_read_input_tokens': 40000}}}})
+        think('Look first.')
+        call('t1', 'Bash', {'command': 'ls'}, 'a.py')
+        think('Remember it.')
+        call('t2', 'mcp__cognitrix__Memory', {'q': 'x'}, 'saved')
+        call('t3', 'mcp__github__get_issue', {'n': 1}, 'Issue 1')
+        out({'type': 'stream_event', 'event': {'type': 'message_start', 'message': {'usage': {
+            'input_tokens': 6, 'cache_read_input_tokens': 52000}}}})
     out({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'name': 'Read', 'input': {'file_path': 'a.py'}}]}})
     for word in ['Four', '.']:
         out({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': word}}})
     out({'type': 'result', 'subtype': 'success', 'session_id': 'sess-1', 'result': 'Four.',
-         'usage': {'input_tokens': 10, 'output_tokens': 2}})
+         'usage': {'input_tokens': 10, 'output_tokens': 2},
+         **({'modelUsage': {
+             'claude-sonnet-5-5': {'inputTokens': 8, 'outputTokens': 2, 'contextWindow': 200000},
+             'claude-haiku-5-5': {'inputTokens': 2, 'outputTokens': 0, 'contextWindow': 200000}}}
+            if os.environ.get('FAKE_CARDS') else {})})
 ''')
 
 
@@ -280,9 +350,9 @@ def test_turn_streams_then_resumes_the_cli_session(workdir, fake_claude, tmp_pat
     folder = Folder(str(tmp_path), WRITE, 'work', True)
     first = [{'role': 'system', 'content': 'Be brief.'}, {'role': 'user', 'content': 'What is 2+2?'}]
     shown, last = asyncio.run(_run(_llm(), first, folder))
-    assert shown == '<think>› Read: a.py\n\n</think>\nFour.'
+    assert shown == '<think>› Read file: a.py\n\n</think>\nFour.'
     assert last.llm_response == 'Four.'
-    assert last.usage == {'prompt_tokens': 10, 'completion_tokens': 2, 'cached_tokens': 0}
+    assert last.usage == {'prompt_tokens': 10, 'completion_tokens': 2, 'cached_tokens': 0, 'cache_write_tokens': 0}
 
     second = first + [{'role': 'assistant', 'content': 'Four.'}, {'role': 'user', 'content': 'And 3+3?'}]
     asyncio.run(_run(_llm(), second, folder))
@@ -364,6 +434,58 @@ def test_prompt_files_are_shared_by_content_and_old_ones_pruned(workdir):
     os.utime(old, (stale, stale))
     h.prompt_file_for('one')
     assert not old.exists() and Path(a).exists()
+
+
+def test_cli_tool_calls_show_as_tool_cards(workdir, fake_claude, tmp_path, monkeypatch):
+    """The CLI's own tool calls go out as the chat's tool cards (not log lines),
+    after the reasoning before them is closed; a lent Cognitrix tool is left to
+    its own card; usage goes under the models the CLI really used."""
+    from cognitrix import usage as usage_log
+
+    monkeypatch.setenv('FAKE_CARDS', '1')
+    seen: list = []
+    recorded: list = []
+
+    async def show(card):
+        seen.append(('card', card['status'], card['name'], card['params'], card['result']))
+
+    def sink(u):
+        recorded.append((usage_log.current_model(), u))
+
+    async def run():
+        usage_log.note_model('claude-code', 'sonnet')
+        token = usage_log.set_sink(sink)
+        h.turn.set(h.TurnInfo(session_id='chat-1', folders=(Folder(str(tmp_path), WRITE, 'w', True),),
+                              host_process_mode=HostProcessMode.TRUSTED_LOCAL, show_tool=show))
+        last = None
+        try:
+            async for item in h.stream(_llm(), [{'role': 'user', 'content': 'Hi'}]):
+                seen.append(('chunk', item.current_chunk))
+                last = item
+        finally:
+            usage_log.reset_sink(token)
+        return last
+
+    last = asyncio.run(run())
+    chunks = ''.join(x[1] for x in seen if x[0] == 'chunk')
+    assert '›' not in chunks and 'mcp__' not in chunks
+    cards = [x for x in seen if x[0] == 'card']
+    assert [(c[1], c[2]) for c in cards] == [
+        ('started', 'Run command'), ('done', 'Run command'),
+        ('started', 'github get_issue'), ('done', 'github get_issue'),
+        ('started', 'Read file'), ('done', 'Read file'),
+    ]
+    assert cards[1][3] == {'command': 'ls'} and cards[1][4] == 'a.py'
+    # Reasoning before a card is closed first, and what follows opens its own.
+    first_card = seen.index(cards[0])
+    assert seen[first_card - 1] == ('chunk', '\n</think>\n')
+    assert seen[first_card - 2][1].startswith('<think>Look first.')
+    assert any(x[0] == 'chunk' and x[1].startswith('<think>Remember it.') for x in seen)
+    assert last.llm_response == 'Four.' and not last.error
+    # Usage per model the CLI used; the context meter gets its latest call, not the turn's sum.
+    assert [(m, u['prompt_tokens'], u['context_tokens']) for m, u in recorded] == [
+        (('claude-code', 'claude-sonnet-5-5'), 8, 52006), (('claude-code', 'claude-haiku-5-5'), 2, 0)]
+    assert recorded[0][1]['context_window'] == 200000
 
 
 def test_edited_history_starts_a_fresh_cli_session(workdir, fake_claude, tmp_path):
@@ -715,3 +837,20 @@ def test_llm_keeps_fast_mode():
     llm = LLM(provider='claude-code', model='opus', fast_mode=True)
     assert llm.fast_mode is True
     assert LLM(**llm.model_dump(exclude={'client'})).fast_mode is True
+
+
+def test_the_chats_other_folders_go_to_the_cli(workdir, tmp_path):
+    from cognitrix.common.folders import READ
+
+    main, more, docs = tmp_path / 'main', tmp_path / 'more', tmp_path / 'docs'
+    for d in (main, more, docs):
+        d.mkdir()
+    folders = (Folder(str(main), WRITE, 'main', True), Folder(str(more), WRITE, 'more'),
+               Folder(str(docs), READ, 'docs'), Folder(str(more), WRITE, 'again'))
+    # Writable ones only: a folder the CLI is given is one it may change.
+    assert h.extra_folders(folders, str(main), 'edit')[:1] == [str(more)]
+    assert str(docs) not in h.extra_folders(folders, str(main), 'full')
+    # A read-only run may read them all.
+    assert h.extra_folders(folders, str(main), 'read_only')[:2] == [str(more), str(docs)]
+    argv, _ = _cmd('claude-code', extra_dirs=h.extra_folders(folders, str(main), 'edit'))
+    assert f'--add-dir={more}' in argv

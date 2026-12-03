@@ -66,6 +66,13 @@ def note_model(provider: str | None, model: str | None, side_for: str = '') -> N
     _side_for.set(str(side_for or ''))
 
 
+def note_model_name(model: str | None) -> None:
+    """The call being recorded ran on this model after all (a coding agent CLI
+    says which model it used): keeps the provider and side job noted before."""
+    provider, _ = _model.get() or ('', '')
+    _model.set((provider, str(model or '')))
+
+
 def _today() -> str:
     return datetime.now(UTC).strftime('%Y-%m-%d')
 

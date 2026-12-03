@@ -54,7 +54,7 @@ from pathlib import Path
 from typing import Any
 
 from cognitrix.errors import ExecutionControlError
-from cognitrix.providers import harness_rpc
+from cognitrix.providers import harness_rpc, harness_tools
 from cognitrix.providers.harness_bridge import Bridge, lendable
 from cognitrix.utils.llm_response import LLMResponse
 
@@ -115,6 +115,9 @@ class TurnInfo:
     """async (tool name, arguments) -> (text, worked?), run through the agent's usual checks."""
     approve: Any = None
     """async (the CLI's tool name, its input) -> (allowed?, why not): asks the person."""
+    show_tool: Any = None
+    """async (card update) -> None: shows a call the CLI made itself as a tool card
+    (harness_tools.call's shape, with a chat-wide id). None: no cards here."""
 
 
 turn: contextvars.ContextVar[TurnInfo | None] = contextvars.ContextVar('harness_turn', default=None)
@@ -195,6 +198,32 @@ def installed() -> dict[str, str]:
         if program:
             found[key] = program
     return found
+
+
+def extra_folders(chat_folders: tuple[Any, ...], cwd: str, mode: str) -> list[str]:
+    """The chat's other folders, for the CLI's "add a directory" option: it
+    starts in the primary one (``cwd``). Each CLI lets the run change files
+    in a folder it was given, so a read-only folder goes along only when the
+    whole run is read only. The apps folder every agent may build apps in
+    comes last."""
+    from cognitrix.common import folders as folder_paths
+
+    seen = {os.path.normcase(os.path.abspath(cwd))}
+    out: list[str] = []
+
+    def add(path: str) -> None:
+        key = os.path.normcase(os.path.abspath(path))
+        if key not in seen:
+            seen.add(key)
+            out.append(path)
+
+    for folder in chat_folders:
+        if folder.writable or mode == 'read_only':
+            add(str(folder.root))
+    apps_dir = str(folder_paths.apps_root())
+    if any(f.path == apps_dir and f.writable for f in folder_paths.with_apps_folder(chat_folders)):
+        add(apps_dir)
+    return out
 
 
 def fast_mode_for(llm: Any) -> bool:
@@ -429,8 +458,9 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
     (harness_bridge.py). 'ask' mode needs it, and falls back to 'edit' without.
     CLIs that take MCP servers as JSON get it in ``settings_file``, written
     here: JSON in an argument doesn't survive the .cmd wrappers on Windows.
-    ``extra_dirs`` are folders besides ``cwd`` the CLI may use (the apps
-    folder): each CLI gets its own "add a directory" option.
+    ``extra_dirs`` are folders besides ``cwd`` the CLI may use (the chat's
+    other folders and the apps folder, see extra_folders): each CLI gets its
+    own "add a directory" option.
     ``prompt_file`` (Claude Code, OpenCode) adds the agent's instructions to
     the CLI's system prompt; see SYSTEM_PROMPT_HARNESSES.
     """
@@ -645,7 +675,7 @@ def stdin_message(key: str, text: str) -> str:
 
 @dataclass
 class Event:
-    """One thing worth showing: text, activity, a session id, usage, an error."""
+    """One thing worth showing: text, activity, a tool call, a session id, usage, an error."""
     text: str = ''
     activity: str = ''
     session: str = ''
@@ -653,6 +683,20 @@ class Event:
     error: str = ''
     final_text: str = ''
     """A whole message, for CLIs that don't stream deltas (used if no deltas came)."""
+    tool: dict[str, Any] | None = None
+    """A tool call the CLI made, as a card update (harness_tools.call)."""
+    usage_step: bool = False
+    """``usage`` is one model call's, to add up, not the whole turn's."""
+    context: int = 0
+    """Tokens the CLI's latest model call read: how full its context is."""
+    model: str = ''
+    """The model the CLI really used, when it says."""
+    by_model: dict[str, dict[str, int]] | None = None
+    """The turn's usage split by model, when the CLI says (Claude Code)."""
+    window: int = 0
+    """The context window of the model the CLI used, when it says."""
+    barrier: Any = None
+    """A future to resolve once what was shown so far has gone out (a lent tool is about to show its card)."""
 
 
 def _short(value: Any, limit: int = 160) -> str:
@@ -669,6 +713,35 @@ def _tool_line(name: str, args: Any) -> str:
     return f'› {name}' + (f': {_short(args)}' if args else '')
 
 
+def _int(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _claude_counts(u: dict[str, Any], camel: bool = False) -> dict[str, int]:
+    """Claude's usage: input_tokens leaves out what was read from or written to the cache."""
+    get = (lambda a, b: u.get(b)) if camel else (lambda a, b: u.get(a))
+    read = _int(get('cache_read_input_tokens', 'cacheReadInputTokens'))
+    written = _int(get('cache_creation_input_tokens', 'cacheCreationInputTokens'))
+    return {
+        'prompt_tokens': _int(get('input_tokens', 'inputTokens')) + read + written,
+        'completion_tokens': _int(get('output_tokens', 'outputTokens')),
+        'cached_tokens': read,
+        'cache_write_tokens': written,
+    }
+
+
+def _started(call_id: Any, name: Any, params: Any = None, **kw) -> Event:
+    return Event(tool=harness_tools.call(call_id, name, params, **kw))
+
+
+def _finished(call_id: Any, name: Any, params: Any = None, *, failed: bool = False, result: Any = None, **kw) -> Event:
+    return Event(tool=harness_tools.call(call_id, name, params, status='error' if failed else 'done',
+                                         result=result, **kw))
+
+
 def parse_line(key: str, line: str) -> list[Event]:
     line = line.strip()
     if not line.startswith('{'):
@@ -682,35 +755,44 @@ def parse_line(key: str, line: str) -> list[Event]:
     t = e.get('type')
     if key == 'claude-code':
         if t == 'system' and e.get('subtype') == 'init':
-            return [Event(session=str(e.get('session_id') or ''))]
+            return [Event(session=str(e.get('session_id') or ''), model=str(e.get('model') or ''))]
+        if e.get('parent_tool_use_id'):
+            return []  # a sub-agent's own stream: its Sub-agent card stands for it
         if t == 'stream_event':
             ev = e.get('event') or {}
-            if e.get('parent_tool_use_id'):
-                return []  # a sub-agent's own stream
             if ev.get('type') == 'content_block_delta':
                 d = ev.get('delta') or {}
                 if d.get('type') == 'text_delta':
                     return [Event(text=d.get('text') or '')]
                 if d.get('type') == 'thinking_delta':
                     return [Event(activity=d.get('thinking') or '')]
+            if ev.get('type') == 'message_start':
+                u = (ev.get('message') or {}).get('usage') or {}
+                return [Event(context=_claude_counts(u)['prompt_tokens'])] if u else []
             if ev.get('type') == 'message_stop':
                 return [Event(text='\n\n')]
             return []
         if t == 'assistant':
             out = []
             for block in (e.get('message') or {}).get('content') or []:
-                if block.get('type') == 'tool_use':
-                    out.append(Event(activity=_tool_line(block.get('name') or 'tool', block.get('input')) + '\n'))
+                if isinstance(block, dict) and block.get('type') == 'tool_use':
+                    out.append(_started(block.get('id'), block.get('name') or 'tool', block.get('input')))
+            return out
+        if t == 'user':
+            out = []
+            content = (e.get('message') or {}).get('content')
+            for block in content if isinstance(content, list) else []:
+                if isinstance(block, dict) and block.get('type') == 'tool_result':
+                    out.append(_finished(block.get('tool_use_id'), '', failed=bool(block.get('is_error')),
+                                         result=block.get('content')))
             return out
         if t == 'result':
-            usage = e.get('usage') or {}
-            counts = {
-                'prompt_tokens': int(usage.get('input_tokens') or 0) + int(usage.get('cache_read_input_tokens') or 0)
-                + int(usage.get('cache_creation_input_tokens') or 0),
-                'completion_tokens': int(usage.get('output_tokens') or 0),
-                'cached_tokens': int(usage.get('cache_read_input_tokens') or 0),
-            }
-            events = [Event(session=str(e.get('session_id') or ''), usage=counts)]
+            counts = _claude_counts(e.get('usage') or {})
+            models = {str(name): u for name, u in (e.get('modelUsage') or {}).items() if isinstance(u, dict)}
+            by_model = {name: _claude_counts(u, camel=True) for name, u in models.items()} or None
+            lead = max(models, key=lambda m: _int(models[m].get('outputTokens')), default='')
+            events = [Event(session=str(e.get('session_id') or ''), usage=counts, by_model=by_model,
+                            window=_int(models[lead].get('contextWindow')) if lead else 0)]
             if e.get('is_error') or (e.get('subtype') not in (None, 'success')):
                 events.append(Event(error=_short(e.get('result') or e.get('subtype') or 'Claude Code failed', 400)))
             else:
@@ -722,40 +804,60 @@ def parse_line(key: str, line: str) -> list[Event]:
             return [Event(session=str(e.get('thread_id') or ''))]
         item = e.get('item') or {}
         kind = item.get('type')
-        if t == 'item.completed' and kind == 'agent_message':
+        iid = item.get('id')
+        done = t == 'item.completed'
+        if done and kind == 'agent_message':
             return [Event(text=(item.get('text') or '').rstrip() + '\n\n')]
-        if t == 'item.completed' and kind == 'reasoning':
+        if done and kind == 'reasoning':
             return [Event(activity=(item.get('text') or '') + '\n')]
-        if t == 'item.started' and kind == 'command_execution':
-            return [Event(activity=f"› {_short(item.get('command'))}\n")]
-        if t == 'item.completed' and kind == 'file_change':
-            files = ', '.join(str(c.get('path')) for c in item.get('changes') or [] if isinstance(c, dict))
-            return [Event(activity=f'› edited {files or "files"}\n')]
-        if t == 'item.completed' and kind == 'mcp_tool_call':
-            return [Event(activity=f"› {item.get('server')}.{item.get('tool')}\n")]
-        if t == 'item.completed' and kind == 'web_search':
-            return [Event(activity=f"› web search: {_short(item.get('query'))}\n")]
+        if kind == 'command_execution' and t in ('item.started', 'item.completed'):
+            params = {'command': item.get('command')}
+            if not done:
+                return [_started(iid, 'command_execution', params)]
+            failed = item.get('status') == 'failed' or _int(item.get('exit_code')) != 0
+            return [_finished(iid, 'command_execution', params, failed=failed, result=item.get('aggregated_output'))]
+        if done and kind == 'file_change':
+            files = [str(c.get('path')) for c in item.get('changes') or [] if isinstance(c, dict)]
+            failed = item.get('status') == 'failed'
+            return [_finished(iid, 'file_change', {'files': files}, failed=failed,
+                              result='Could not change the files.' if failed else '\n'.join(files))]
+        if kind == 'mcp_tool_call' and t in ('item.started', 'item.completed'):
+            server, tool, args = item.get('server'), item.get('tool'), item.get('arguments')
+            if not done:
+                return [_started(iid, tool, args, server=server)]
+            err = item.get('error')
+            failed = item.get('status') == 'failed' or bool(err)
+            result = (err.get('message') if isinstance(err, dict) else err) if failed else item.get('result')
+            return [_finished(iid, tool, args, server=server, failed=failed, result=result)]
+        if kind == 'web_search' and t in ('item.started', 'item.completed'):
+            params = {'query': item.get('query')}
+            return [_finished(iid, 'web_search', params) if done else _started(iid, 'web_search', params)]
         if t == 'turn.completed':
             u = e.get('usage') or {}
-            return [Event(usage={'prompt_tokens': int(u.get('input_tokens') or 0),
-                                 'completion_tokens': int(u.get('output_tokens') or 0),
-                                 'cached_tokens': int(u.get('cached_input_tokens') or 0)})]
+            return [Event(usage={'prompt_tokens': _int(u.get('input_tokens')),
+                                 'completion_tokens': _int(u.get('output_tokens')),
+                                 'cached_tokens': _int(u.get('cached_input_tokens'))})]
         if t in ('turn.failed', 'error'):
             err = e.get('error') or {}
             return [Event(error=_short(err.get('message') if isinstance(err, dict) else e.get('message') or err, 400))]
         return []
     if key == 'gemini-cli':
         if t == 'init':
-            return [Event(session=str(e.get('session_id') or ''))]
+            return [Event(session=str(e.get('session_id') or ''), model=str(e.get('model') or ''))]
         if t == 'message' and e.get('role') == 'assistant':
             return [Event(text=str(e.get('content') or ''))]
         if t == 'tool_use':
-            return [Event(activity=_tool_line(str(e.get('tool_name') or 'tool'), e.get('parameters')) + '\n')]
+            return [_started(e.get('tool_id'), str(e.get('tool_name') or 'tool'), e.get('parameters'))]
+        if t == 'tool_result':
+            err = e.get('error')
+            failed = e.get('status') == 'error'
+            result = (err.get('message') if isinstance(err, dict) else err) if failed and err else e.get('output')
+            return [_finished(e.get('tool_id'), '', failed=failed, result=result)]
         if t == 'result':
             stats = e.get('stats') or {}
-            events = [Event(usage={'prompt_tokens': int(stats.get('input_tokens') or 0),
-                                   'completion_tokens': int(stats.get('output_tokens') or 0),
-                                   'cached_tokens': int(stats.get('cached') or 0)})]
+            events = [Event(usage={'prompt_tokens': _int(stats.get('input_tokens')),
+                                   'completion_tokens': _int(stats.get('output_tokens')),
+                                   'cached_tokens': _int(stats.get('cached'))})]
             if e.get('status') == 'error':
                 events.append(Event(error=_short((e.get('error') or {}).get('message') or 'Gemini CLI failed', 400)))
             return events
@@ -773,15 +875,25 @@ def parse_line(key: str, line: str) -> list[Event]:
         if t == 'assistant.reasoning_delta':
             return [Event(activity=str(data.get('deltaContent') or ''))]
         if t == 'tool.execution_start':
-            args = data.get('arguments')
-            try:
-                args = json.loads(args) if isinstance(args, str) else args
-            except ValueError:
-                pass
-            return [Event(activity=_tool_line(str(data.get('toolName') or 'tool'), args) + '\n')]
+            name = str(data.get('toolName') or 'tool')
+            if name in harness_tools.HIDDEN:
+                return []
+            return [_started(data.get('toolCallId'), name, data.get('arguments'))]
+        if t == 'tool.execution_complete':
+            if str(data.get('toolName') or '') in harness_tools.HIDDEN:
+                return []
+            err = data.get('error')
+            failed = data.get('success') is False or bool(err)
+            result = (err.get('message') if isinstance(err, dict) else err) if failed and err else data.get('result')
+            return [_finished(data.get('toolCallId'), str(data.get('toolName') or ''), failed=failed, result=result)]
         if t == 'assistant.usage':
-            return [Event(usage={'prompt_tokens': int(data.get('inputTokens') or 0),
-                                 'completion_tokens': int(data.get('outputTokens') or 0)})]
+            read = _int(data.get('cacheReadTokens'))
+            prompt = _int(data.get('inputTokens'))
+            return [Event(usage={'prompt_tokens': prompt,
+                                 'completion_tokens': _int(data.get('outputTokens')),
+                                 'cached_tokens': read,
+                                 'cache_write_tokens': _int(data.get('cacheWriteTokens'))},
+                          usage_step=True, context=prompt, model=str(data.get('model') or ''))]
         if t == 'session.error':
             return [Event(error=_short(data.get('message') or 'Copilot CLI failed', 400))]
         return []
@@ -795,14 +907,24 @@ def parse_line(key: str, line: str) -> list[Event]:
         elif t == 'reasoning':
             events.append(Event(activity=str(part.get('text') or '') + '\n'))
         elif t == 'tool_use':
+            # Sent once the call has finished.
             state = part.get('state') or {}
-            events.append(Event(activity=_tool_line(str(part.get('tool') or 'tool'), state.get('input')) + '\n'))
+            cid = part.get('callID') or part.get('id')
+            name = str(part.get('tool') or 'tool')
+            failed = state.get('status') == 'error'
+            events.append(_started(cid, name, state.get('input')))
+            if state.get('status') in ('completed', 'error'):
+                events.append(_finished(cid, name, state.get('input'), failed=failed,
+                                        result=state.get('error') if failed else state.get('output')))
         elif t == 'step_finish':
             tokens = part.get('tokens') or {}
             cache = tokens.get('cache') or {}
-            events.append(Event(usage={'prompt_tokens': int(tokens.get('input') or 0) + int(cache.get('read') or 0),
-                                       'completion_tokens': int(tokens.get('output') or 0),
-                                       'cached_tokens': int(cache.get('read') or 0)}))
+            prompt = _int(tokens.get('input')) + _int(cache.get('read')) + _int(cache.get('write'))
+            events.append(Event(usage={'prompt_tokens': prompt,
+                                       'completion_tokens': _int(tokens.get('output')) + _int(tokens.get('reasoning')),
+                                       'cached_tokens': _int(cache.get('read')),
+                                       'cache_write_tokens': _int(cache.get('write'))},
+                                usage_step=True, context=prompt))
         elif t == 'error':
             err = e.get('error') or {}
             msg = (err.get('data') or {}).get('message') if isinstance(err, dict) else None
@@ -823,19 +945,21 @@ def parse_line(key: str, line: str) -> list[Event]:
                 return [Event(text='\n\n')] if body.get('state') == 'DONE' else []
             if step == 'tool' and body.get('state') == 'DONE':
                 tool = body.get('tool_info') or {}
-                line = _tool_line(str(tool.get('name') or body.get('tool_name') or 'tool'), tool.get('parameters'))
+                name = str(tool.get('name') or body.get('tool_name') or 'tool')
+                cid = body.get('step_id') or tool.get('id') or body.get('id') or body.get('step_index')
                 err = tool.get('error')
-                if isinstance(err, dict) and err.get('message'):
-                    line += f" (failed: {_short(err['message'], 120)})"
-                return [Event(activity=line + '\n')]
+                failed = isinstance(err, dict) and bool(err.get('message'))
+                return [_started(cid, name, tool.get('parameters')),
+                        _finished(cid, name, tool.get('parameters'), failed=failed,
+                                  result=err['message'] if failed else (tool.get('result') or tool.get('output')))]
             return []
         if kind == 'result':
             u = body.get('usage') or {}
             # input_tokens includes cached reads, output_tokens includes thinking.
             events = [Event(session=str(body.get('conversation_id') or ''),
-                            usage={'prompt_tokens': int(u.get('input_tokens') or 0),
-                                   'completion_tokens': int(u.get('output_tokens') or 0),
-                                   'cached_tokens': int(u.get('cache_read_tokens') or 0)})]
+                            usage={'prompt_tokens': _int(u.get('input_tokens')),
+                                   'completion_tokens': _int(u.get('output_tokens')),
+                                   'cached_tokens': _int(u.get('cache_read_tokens'))})]
             status = str(body.get('status') or 'SUCCESS').upper()
             if status != 'SUCCESS' or body.get('error'):
                 err = body.get('error')
@@ -960,11 +1084,6 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         chat_folders = tuple(info.folders) if info is not None and info.folders else folder_paths.active_folders()
         primary = next((f for f in chat_folders if getattr(f, 'primary', False)), chat_folders[0] if chat_folders else None)
         cwd = str(primary.root) if primary is not None else str(folder_paths.primary_folder())
-        # The apps folder every agent may build apps in, unless it's where the CLI starts.
-        apps_dir = str(folder_paths.apps_root())
-        extra_dirs = [apps_dir] if (
-            any(f.path == apps_dir and f.writable for f in folder_paths.with_apps_folder(chat_folders))
-            and os.path.normcase(apps_dir) != os.path.normcase(cwd)) else []
         if primary is not None and mode != 'read_only' and not primary.writable:
             mode = 'read_only'
             note = f"'{primary.label}' is read only in this chat, so {harness.label} can't change files.\n"
@@ -972,6 +1091,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             response.current_chunk = '<think>' + note
             in_reasoning = True
             yield response
+        extra_dirs = extra_folders(chat_folders, cwd, mode)
 
         model = str(getattr(llm, 'model', '') or '').strip()
         if model in ('default', 'auto') and key != 'copilot-cli':
@@ -997,10 +1117,26 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         asking = can_ask and key in PROMPT_TOOL_HARNESSES
         # The other CLIs ask over their own protocol, for this turn (harness_rpc.py).
         rpc = can_ask and key in harness_rpc.RPC_KEYS
+        loop = asyncio.get_running_loop()
+        events: asyncio.Queue = asyncio.Queue()
         if lent or asking:
+            real_call = info.call_tool
+
+            async def call_lent(name: str, arguments: dict[str, Any]) -> Any:
+                # A lent tool shows its own card (sessions/base.py). Let the
+                # chat close any reasoning shown so far first, so the card
+                # lands after it and what follows starts a fresh reply row.
+                ready = loop.create_future()
+                events.put_nowait([Event(barrier=ready)])
+                try:
+                    await asyncio.wait_for(asyncio.shield(ready), timeout=5)
+                except TimeoutError:
+                    pass
+                return await real_call(name, arguments)
+
             try:
                 bridge = await Bridge(
-                    tools=lent, call_tool=info.call_tool, approve=info.approve if asking else None,
+                    tools=lent, call_tool=call_lent, approve=info.approve if asking else None,
                     context=contextvars.copy_context(),
                 ).start()
             except Exception as exc:  # noqa: BLE001 - the turn still works without them
@@ -1050,9 +1186,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                                             settings_file=settings_file, extra_dirs=extra_dirs,
                                             fast=fast, fast_settings_file=fast_file,
                                             prompt_file=prompt_file)
-        loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue()
-        events: asyncio.Queue = asyncio.Queue()
         proc = _spawn(argv, None if rpc else stdin_message(key, text), cwd, env_extra, loop, queue)
         if rpc:
             driver = harness_rpc.driver_for(
@@ -1102,10 +1236,50 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         whole = key in WHOLE_MESSAGES and not (rpc and key in harness_rpc.ACP_KEYS)
         session = resume or new_session or ''
         usage: dict[str, int] | None = None
+        by_model: dict[str, dict[str, int]] | None = None
+        used_model = ''
+        context = 0
+        window = 0
+        calls = 0
         errors: list[str] = []
         final_text = ''
         pending = ''
+        # The chat's tool cards for the CLI's own calls (sessions/base.py); without
+        # them (the command line) a call shows as one line of the reasoning.
+        show_tool = info.show_tool if info is not None else None
+        lent_names = frozenset(bridge.tool_names()) if bridge is not None else frozenset()
+        running: dict[str, dict[str, Any]] = {}
+        lent_ids: set[str] = set()
+        turn_tag = uuid.uuid4().hex[:8]
+        fresh_row = False
+        """A card went out since the last text: what comes next starts a new reply row."""
         deadline = time.monotonic() + TURN_TIMEOUT
+
+        def cards_for(call: dict[str, Any]) -> list[dict[str, Any]]:
+            """The card updates to show for this call (none when it already shows)."""
+            nonlocal calls
+            if not call['id'] and call['status'] != 'started':
+                # No id to pair by: the latest call of that tool still running.
+                same = [k for k, c in running.items() if c['raw_name'] == call['raw_name'] or not call['raw_name']]
+                if same:
+                    call = {**call, 'id': same[-1][len(f'cli_{turn_tag}_'):]}
+            card = {**call, 'id': f"cli_{turn_tag}_{call['id'] or calls}"}
+            if call['status'] == 'started':
+                if card['id'] in running:
+                    return []
+                calls += 1
+                running[card['id']] = card
+                return [card]
+            first = running.pop(card['id'], None)
+            if first is None:
+                # Reported only once it finished.
+                calls += 1
+                return [{**card, 'status': 'started', 'result': ''}, card]
+            # Results often come without the name or input (Claude Code, Gemini CLI).
+            card['name'], card['raw_name'] = first['name'], first['raw_name']
+            card['params'] = card['params'] or first['params']
+            return [card]
+
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -1118,38 +1292,132 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                 if event.session:
                     session = event.session
                 if event.usage:
-                    usage = event.usage
+                    if event.usage_step and usage is not None:
+                        usage = {k: usage.get(k, 0) + event.usage.get(k, 0) for k in {*usage, *event.usage}}
+                    else:
+                        usage = dict(event.usage)
+                if event.by_model:
+                    by_model = event.by_model
+                if event.model:
+                    used_model = event.model
+                if event.context:
+                    context = event.context
+                if event.window:
+                    window = event.window
                 if event.error:
                     errors.append(event.error)
                 if event.final_text:
                     final_text = event.final_text
+                if event.tool is not None:
+                    call = event.tool
+                    if (call['id'] and call['id'] in lent_ids) or harness_tools.is_lent(
+                            call['raw_name'], call['server'], lent_names):
+                        if call['id']:
+                            lent_ids.add(call['id'])
+                        continue  # the lent tool's own card shows it
+                    cards = cards_for(call)
+                    if show_tool is None:
+                        # One line per call, as it starts.
+                        if not cards or cards[0]['status'] != 'started':
+                            continue
+                        event.activity = harness_tools.line(cards[0]) + '\n'
+                    elif cards:
+                        if pending:
+                            # Text followed by more work was a progress note, not the answer.
+                            note = pending.strip() + '\n'
+                            pending = ''
+                            response.add_reasoning_chunk(note)
+                            response.current_chunk = note if in_reasoning else '<think>' + note
+                            in_reasoning = True
+                            yield response
+                        if in_reasoning:
+                            # Close the reasoning row so the card goes under it.
+                            response.current_chunk = '\n</think>\n'
+                            in_reasoning = False
+                            yield response
+                        fresh_row = True
+                        for card in cards:
+                            await show_tool(card)
+                        continue
+                    else:
+                        continue
+                if event.barrier is not None:
+                    if in_reasoning:
+                        response.current_chunk = '\n</think>\n'
+                        in_reasoning = False
+                        yield response
+                    fresh_row = True
+                    if not event.barrier.done():
+                        event.barrier.set_result(None)
+                    continue
                 if event.activity:
                     if pending:
                         # Text followed by more work was a progress note, not the answer.
                         event.activity, pending = pending.strip() + '\n' + event.activity, ''
+                    if not in_reasoning:
+                        event.activity = event.activity.lstrip('\n')
+                        if not event.activity.strip():
+                            continue
                     response.add_reasoning_chunk(event.activity)
                     response.current_chunk = event.activity if in_reasoning else '<think>' + event.activity
                     in_reasoning = True
+                    fresh_row = False
                     yield response
                 if event.text and whole:
                     if pending:
                         response.add_reasoning_chunk(pending.strip() + '\n')
                         response.current_chunk = (pending.strip() + '\n') if in_reasoning else '<think>' + pending.strip() + '\n'
                         in_reasoning = True
+                        fresh_row = False
                         yield response
                     pending = event.text
                     continue
                 if event.text:
                     chunk = event.text
-                    if not response.llm_response:
+                    if not response.llm_response or fresh_row:
                         chunk = chunk.lstrip()
                         if not chunk:
                             continue
+                        if response.llm_response and not response.llm_response.endswith('\n\n'):
+                            # Keep the saved reply's paragraphs apart across tool calls.
+                            response.llm_response = response.llm_response.rstrip() + '\n\n'
                     response.add_chunk(chunk)
                     response.current_chunk = ('\n</think>\n' + chunk) if in_reasoning else chunk
                     in_reasoning = False
+                    fresh_row = False
                     yield response
         code = 0 if rpc else proc.wait(timeout=30)
+
+        async def close_cards(status: str) -> None:
+            # Calls the CLI never reported back on: done when the turn worked.
+            for card in list(running.values()):
+                running.pop(card['id'], None)
+                if show_tool is not None:
+                    await show_tool({**card, 'status': status, 'result': ''})
+
+        def record() -> None:
+            # What the turn cost, under the model the CLI really used when it says
+            # (the agent may leave the model to the CLI), split by model when it can.
+            if not usage:
+                return
+            from cognitrix import usage as usage_log
+
+            # How full the CLI's context is: its latest model call's input when it
+            # says; else the turn's own count when the turn was one call.
+            seen = context or (_int(usage.get('prompt_tokens')) if not calls else 0)
+            fill = {'context_tokens': seen, **({'context_window': window} if window else {})}
+            main = used_model or model
+            if by_model:
+                biggest = max(by_model, key=lambda m: by_model[m].get('prompt_tokens', 0))
+                lead = main if main in by_model else biggest
+                for name, counts in by_model.items():
+                    usage_log.note_model_name(name)
+                    record_usage({**counts, **(fill if name == lead else {'context_tokens': 0})})
+                return
+            if main != model:
+                usage_log.note_model_name(main)
+            record_usage({**usage, **fill})
+
         if pending.strip():
             chunk = pending.strip()
             response.add_chunk(chunk)
@@ -1161,18 +1429,21 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             response.add_chunk(final_text.strip())
             closing += final_text.strip()
         if errors or (code not in (0, None) and not (response.llm_response or '').strip()):
+            await close_cards('error')
+            record()
             detail = errors[-1] if errors else (_stderr_hint(proc) or f'it exited with code {code}')
             msg = f'{harness.label} failed: {detail}'
             if any(w in detail.lower() for w in ('login', 'log in', 'sign in', 'auth', 'credential')):
                 msg += f' Sign in to {harness.label} on this computer first ({harness.install_hint.split(", then ")[-1]}).'
             yield fail(msg)
             return
+        await close_cards('done')
         remember(chat_id, key, model, cwd, session, users, digest)
         response.llm_response = (response.llm_response or '').rstrip()
         response.finish_reason = 'stop'
         if usage:
-            response.usage = usage
-            record_usage(usage)
+            response.usage = {k: v for k, v in usage.items() if k != 'context_tokens'}
+            record()
         response.current_chunk = closing
         yield response
     except ExecutionControlError:
