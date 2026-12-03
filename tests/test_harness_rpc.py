@@ -4,6 +4,7 @@ OpenCode, Antigravity CLI): their permission prompts become Cognitrix cards.
 Fake CLIs speak each protocol on stdio: they ask about a command and a file
 change, and say what they were told."""
 
+import asyncio
 import json
 import os
 import stat
@@ -523,3 +524,66 @@ async def test_acp_clis_get_images_when_they_take_them(takes_images):
     prompt = sent['session/prompt']['prompt']
     assert prompt[0] == {'type': 'text', 'text': 'hi'}
     assert prompt[1:] == ([{'type': 'image', 'mimeType': 'image/png', 'data': 'AA=='}] if takes_images else [])
+
+
+@pytest.mark.asyncio
+async def test_a_slow_cli_reader_does_not_block_the_event_loop():
+    """A big prompt (images) is written by the writer thread, not the loop."""
+    import threading
+    import time as _time
+
+    class SlowPipe:
+        def __init__(self):
+            self.got: list = []
+            self.release = threading.Event()
+
+        def write(self, data):
+            self.release.wait(2)
+            self.got.append(data)
+
+        def flush(self):
+            pass
+
+    class Proc:
+        stdin = SlowPipe()
+
+    peer = rpc.Peer(Proc(), asyncio.Queue())
+    started = _time.monotonic()
+    peer.notify('session/prompt', {'data': 'x' * 600_000})
+    peer.notify('second', {})
+    await asyncio.sleep(0.03)
+    assert _time.monotonic() - started < 0.5  # the loop kept running
+    Proc.stdin.release.set()
+    for _ in range(100):
+        if len(Proc.stdin.got) == 2:
+            break
+        await asyncio.sleep(0.01)
+    # In order.
+    assert [json.loads(d)['method'] for d in Proc.stdin.got] == ['session/prompt', 'second']
+
+
+@pytest.mark.asyncio
+async def test_a_failed_write_ends_waiting_requests():
+    class Broken:
+        def write(self, data):
+            raise BrokenPipeError('gone')
+
+        def flush(self):
+            pass
+
+    class Proc:
+        stdin = Broken()
+
+    peer = rpc.Peer(Proc(), asyncio.Queue())
+    with pytest.raises(rpc.Closed):
+        await peer.request('initialize', {}, timeout=2)
+
+
+def test_opencode_reads_the_attached_files_without_asking():
+    argv, env, _ = h.rpc_command('opencode', 'opencode', model='', effort='', cwd='/w', tools_url=None,
+                                 settings_file=None, extra_dirs=[], read_files=['/d/t/a.pdf'])
+    outside = json.loads(env['OPENCODE_CONFIG_CONTENT'])['permission']['external_directory']
+    assert outside == {'*': 'ask', '/d/t/a.pdf': 'allow'}
+    _, env, _ = h.rpc_command('opencode', 'opencode', model='', effort='', cwd='/w', tools_url=None,
+                              settings_file=None, extra_dirs=[])
+    assert json.loads(env['OPENCODE_CONFIG_CONTENT'])['permission']['external_directory'] == 'ask'

@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import queue
 import subprocess
 import threading
 from collections.abc import Awaitable, Callable
@@ -67,22 +68,53 @@ class Peer:
         self.on_notification = on_notification
         self._next_id = 0
         self._waiting: dict[Any, asyncio.Future] = {}
-        self._write_lock = threading.Lock()
+        self._outbox: queue.SimpleQueue = queue.SimpleQueue()
+        self._writer: threading.Thread | None = None
+        self._write_error = ''
         self._tasks: set[asyncio.Task] = set()
         self.closed = False
 
     # --- sending -----------------------------------------------------------
 
     def _send(self, message: dict[str, Any]) -> None:
+        """Queues one message for the writer thread, in order. A pipe write
+        blocks until the CLI reads it, and a prompt with images can be large,
+        so it never happens on the event loop."""
+        if self._write_error:
+            raise Closed(f'could not write to the CLI: {self._write_error}')
         if self.jsonrpc:
             message = {'jsonrpc': '2.0', **message}
         data = (json.dumps(message, ensure_ascii=False) + '\n').encode('utf-8')
-        with self._write_lock:
+        if self._writer is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            self._writer = threading.Thread(target=self._write_all, args=(loop,), daemon=True)
+            self._writer.start()
+        self._outbox.put(data)
+
+    def _write_all(self, loop: asyncio.AbstractEventLoop | None) -> None:
+        while True:
+            data = self._outbox.get()
+            if data is None:
+                return
             try:
                 self.proc.stdin.write(data)
                 self.proc.stdin.flush()
             except (OSError, ValueError) as exc:
-                raise Closed(f'could not write to the CLI: {exc}') from exc
+                self._write_error = str(exc) or type(exc).__name__
+                if loop is not None and not loop.is_closed():
+                    try:
+                        loop.call_soon_threadsafe(self._fail_waiting, f'could not write to the CLI: {exc}')
+                    except RuntimeError:
+                        pass
+                return
+
+    def _fail_waiting(self, why: str) -> None:
+        for future in list(self._waiting.values()):
+            if not future.done():
+                future.set_exception(Closed(why))
 
     async def request(self, method: str, params: Any = None, timeout: float | None = None) -> Any:
         if self.closed:
@@ -120,6 +152,7 @@ class Peer:
                     self._dispatch(message)
         finally:
             self.closed = True
+            self._outbox.put(None)
             for future in list(self._waiting.values()):
                 if not future.done():
                     future.set_exception(Closed('the CLI ended before answering'))

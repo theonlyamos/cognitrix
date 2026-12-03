@@ -790,10 +790,13 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
 
 def rpc_command(key: str, program: str, *, model: str, effort: str, cwd: str, tools_url: str | None,
                 settings_file: str | None, extra_dirs: list[str] | tuple[str, ...], fast: bool = False,
-                prompt_file: str | None = None,
+                prompt_file: str | None = None, read_files: list[str] | tuple[str, ...] = (),
                 ) -> tuple[list[str], dict[str, str], list[dict[str, Any]]]:
     """(argv, extra environment, MCP servers for the session) for an 'ask' turn
     in the CLI's protocol mode (harness_rpc.py).
+
+    ``read_files`` (OpenCode): the turn's attached files, readable without
+    asking (only those files, not their folder or the data folder).
 
     The lent Cognitrix tools reach each CLI the way its one-shot mode gets
     them where that works in protocol mode too (Gemini's settings file,
@@ -820,8 +823,12 @@ def rpc_command(key: str, program: str, *, model: str, effort: str, cwd: str, to
     elif key == 'opencode':
         # Ask before commands, edits, web fetches and anything outside the
         # project; what's inside the chat's folders Cognitrix then allows.
+        outside: Any = 'ask'
+        if read_files:
+            # The last matching rule wins: ask about everything else.
+            outside = {'*': 'ask', **{Path(f).as_posix(): 'allow' for f in read_files}}
         config: dict[str, Any] = {'permission': {
-            'edit': 'ask', 'bash': 'ask', 'webfetch': 'ask', 'external_directory': 'ask'}}
+            'edit': 'ask', 'bash': 'ask', 'webfetch': 'ask', 'external_directory': outside}}
         if prompt_file:
             config['instructions'] = [Path(prompt_file).as_posix()]
         if tools_url:
@@ -1350,10 +1357,13 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             model = ''
         chat_id = info.session_id if info is not None else None
         instructions, earlier, new_message, users = split_prompt(messages)
-        # Files and images the person attached: saved where the CLI can read
-        # them, and named in the message (harness_attach.py).
+        # Files and images the person attached this turn (the server's grants,
+        # not the message text): copied where the CLI can read them, and named
+        # in the message (harness_attach.py).
         try:
-            attached = await asyncio.to_thread(harness_attach.save, messages, _store_file().parent)
+            from cognitrix.providers.base import sees_images
+
+            attached = await harness_attach.stage(inline_images=sees_images(llm))
         except Exception:  # noqa: BLE001 - the turn still goes ahead without them
             logger.warning('Could not save the attachments for %s', harness.label, exc_info=True)
             attached = []
@@ -1482,7 +1492,8 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         if rpc:
             argv, env_extra, session_servers = rpc_command(
                 key, program, model=model, effort=effort, cwd=cwd, tools_url=tools_url,
-                settings_file=settings_file, extra_dirs=extra_dirs, fast=fast, prompt_file=prompt_file)
+                settings_file=settings_file, extra_dirs=extra_dirs, fast=fast, prompt_file=prompt_file,
+                read_files=[a.path for a in attached])
         else:
             argv, env_extra = build_command(key, program, mode=mode, model=model, effort=effort,
                                             resume=resume, new_session=new_session, cwd=cwd,

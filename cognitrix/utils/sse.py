@@ -95,6 +95,29 @@ async def _kept_turn_document_ids(session) -> tuple[str, ...]:
     return tuple(dict.fromkeys(ids))[:MAX_TURN_DOCUMENT_CAPABILITIES]
 
 
+def _kept_turn_image_ids(session) -> tuple[str, ...]:
+    """Pictures of the turn that edit or regenerate kept, from the chat's own
+    record (the image entries after the rewound message), like its files in
+    _kept_turn_document_ids. Each one is checked against the chat's owner
+    before it is shown to the model again."""
+    chat = list(getattr(session, 'chat', None) or [])
+    start = next(
+        (i for i in range(len(chat) - 1, max(len(chat) - 13, -1), -1)
+         if isinstance(chat[i], dict) and chat[i].get('resume')),
+        None,
+    )
+    if start is None:
+        return ()
+    ids: list[str] = []
+    for item in chat[start + 1:]:
+        if not isinstance(item, dict) or str(item.get('role', '')).lower() != 'user':
+            break
+        artifact = item.get('artifact') if item.get('type') == 'image' else None
+        if isinstance(artifact, dict) and artifact.get('id'):
+            ids.append(str(artifact['id']))
+    return tuple(dict.fromkeys(ids))[:8]
+
+
 async def _settle_mutation(operation):
     """Join one started database mutation before cancellation escapes."""
     mutation = asyncio.create_task(operation)
@@ -478,6 +501,12 @@ class SSEManager:
             agent_id=token.agent_id,
             generation=token.generation,
         )
+        try:
+            from cognitrix.providers import harness_attach
+
+            await asyncio.to_thread(harness_attach.forget_chat, token.session_id)
+        except Exception:  # noqa: BLE001 - the maintenance sweep removes them later
+            logger.debug('Could not delete CLI attachment copies', exc_info=True)
         await session_ownerships.finish_clear(token)
         return session
 
@@ -796,6 +825,15 @@ class SSEManager:
             )
             if staged is None and not adopted_document_ids:
                 adopted_document_ids = await _kept_turn_document_ids(session)
+            # Answering a kept turn again: its pictures come back too, for
+            # this turn only (not as new uploads: the turn's entries stay).
+            kept_images: list = []
+            if staged is None:
+                for image_id in _kept_turn_image_ids(session):
+                    try:
+                        kept_images.append(await media_assets.resolve_ref(image_id, ownership))
+                    except Exception:  # noqa: BLE001 - deleted or not this chat's: left out
+                        logger.debug('Kept image %s is unavailable', image_id, exc_info=True)
             document_capabilities = await load_turn_document_capabilities(
                 ownership,
                 fresh_document_ids=fresh_document_ids,
@@ -902,7 +940,7 @@ class SSEManager:
                 )
                 media_token = set_media_turn_context(MediaTurnContext(
                     ownership=ownership,
-                    current_images=image_refs,
+                    current_images=[*image_refs, *kept_images],
                     selected_image=selected_ref,
                     vision_data_uri_cache={},
                 ))
