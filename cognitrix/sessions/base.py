@@ -1259,11 +1259,20 @@ class Session(Model):
             entry = agent.process_prompt(message)
             # Regenerate or edit of a turn that keeps its uploads: the message
             # is already in the history (marked by the rewind), so update it
-            # in place and answer it again without adding a second copy.
-            kept = next(
-                (m for m in reversed(self.chat[-12:]) if isinstance(m, dict) and m.get('resume')),
+            # in place and answer it again without adding a second copy. An
+            # edit that adds uploads too: they follow the kept ones. The mark
+            # is only ever on the chat's last request.
+            from cognitrix.media.documents import DOCUMENT_HISTORY_MARKER as _DOCS
+
+            last_request = next(
+                (m for m in reversed(self.chat) if isinstance(m, dict)
+                 and str(m.get('role', '')).lower() == 'user'
+                 and m.get('type', 'text') in ('text', 'summary')
+                 and not str(m.get('content') or '').startswith(_DOCS)),
                 None,
-            ) if isinstance(entry, dict) and not attachments else None
+            )
+            kept = last_request if (
+                isinstance(entry, dict) and last_request is not None and last_request.get('resume')) else None
             if kept is not None:
                 kept.pop('resume', None)
                 kept['content'] = entry.get('content', kept.get('content'))
@@ -1522,6 +1531,8 @@ class Session(Model):
                                 else "the agent's sandbox computer" if turn_sandbox else ''),
                             approve=self._cli_approver(agent, _harness.HARNESSES[_turn_provider].label,
                                                        interface, turn_folders, inherited_folders),
+                            documents=tuple(_ctx.document_capabilities or ()),
+                            chat=str(self.id),
                         ))
 
                     from cognitrix.providers import backup as _backup

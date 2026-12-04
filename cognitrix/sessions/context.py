@@ -28,16 +28,24 @@ class BaseContextManager(ABC):
 def partition_turns(chat: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     """Split chat into turns; each turn starts at a user text/summary message.
 
-    User image and image-selection records are companions to the preceding
-    request, not independent turns. Messages before the first user request
-    form their own leading group.
+    User image and image-selection records, and the note listing uploaded
+    files, are companions to the preceding request, not independent turns
+    (trimming must never keep the files and drop the question). Messages
+    before the first user request form their own leading group.
     """
+    from cognitrix.media.documents import DOCUMENT_HISTORY_MARKER
+
     turns: list[list[dict[str, Any]]] = []
     current: list[dict[str, Any]] = []
     for m in chat:
         is_user_request = (
             str(m.get('role', '')).lower() == 'user'
             and m.get('type', 'text') in {'text', 'summary'}
+            and not (
+                current
+                and str(current[-1].get('role', '')).lower() == 'user'
+                and str(m.get('content') or '').startswith(DOCUMENT_HISTORY_MARKER)
+            )
         )
         if is_user_request and current:
             turns.append(current)

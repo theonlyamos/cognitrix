@@ -137,6 +137,13 @@ async def cleanup_owned_session_resources(
         harness_limits.drop_waiting(session_id)
     except Exception:  # noqa: BLE001 - delivery checks the chat's generation too
         logger.debug('Could not drop held messages for %s', session_id, exc_info=True)
+    try:
+        # Copies of the chat's attachments made for coding agent CLIs.
+        from cognitrix.providers import harness_attach
+
+        await asyncio.to_thread(harness_attach.forget_chat, session_id)
+    except Exception:  # noqa: BLE001 - the maintenance sweep removes them later
+        logger.debug('Could not delete CLI attachment copies for %s', session_id, exc_info=True)
 
 
 def _session_title(chat) -> str:

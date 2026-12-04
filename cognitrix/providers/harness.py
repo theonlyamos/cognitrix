@@ -54,7 +54,7 @@ from pathlib import Path
 from typing import Any
 
 from cognitrix.errors import ExecutionControlError
-from cognitrix.providers import harness_rpc, harness_tools
+from cognitrix.providers import harness_attach, harness_rpc, harness_tools
 from cognitrix.providers.harness_bridge import Bridge, lendable
 from cognitrix.utils.llm_response import LLMResponse
 
@@ -125,6 +125,13 @@ class TurnInfo:
     """Where this chat's files and commands run when it isn't this computer
     ("the agent's sandbox computer", a paired PC's name). The CLI runs here, so
     it only reads the chat's folders, and makes changes with the lent tools."""
+    documents: tuple[Any, ...] | None = None
+    """The files the person attached that this turn may read: the session's
+    document grants (ToolExecutionContext.document_capabilities). The tools'
+    execution context is only set while a tool runs, so they come here (None:
+    read that context instead)."""
+    chat: str = ''
+    """The chat's id (``session_id`` also names the agent), for the chat's copies."""
 
 
 turn: contextvars.ContextVar[TurnInfo | None] = contextvars.ContextVar('harness_turn', default=None)
@@ -395,7 +402,7 @@ def _text(content: Any) -> str:
             if part.get('type') == 'text':
                 parts.append(str(part.get('text') or ''))
             elif part.get('type') == 'image_url':
-                parts.append('[an image was attached here; it is not passed to this agent]')
+                parts.append('[an image]')
     return '\n'.join(p for p in parts if p)
 
 
@@ -403,11 +410,17 @@ def split_prompt(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, An
     """(instructions, earlier messages, the new user message, user message count)."""
     instructions: list[str] = []
     rest: list[dict[str, Any]] = []
+    turn_notes: list[str] = []
     started = False
     for msg in messages:
         if msg.get('role') == 'system' and not started:
             text = _text(msg.get('content'))
-            if text:
+            if text and harness_attach.is_image_context(msg):
+                # About this turn's images, not the agent: kept out of the
+                # instructions, whose digest would otherwise start a new CLI
+                # session whenever an image comes or goes.
+                turn_notes.append(text)
+            elif text:
                 instructions.append(text)
             continue
         started = True
@@ -415,13 +428,23 @@ def split_prompt(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, An
     last_user = max((i for i, m in enumerate(rest) if m.get('role') == 'user'), default=None)
     if last_user is None:
         return '\n\n'.join(instructions), rest, 'Continue.', 0
-    new_message = _text(rest[last_user].get('content')) or 'Continue.'
+    # The person's words and what they attached are one message (the
+    # attachments are user messages of their own after the words).
+    start = harness_attach.request_start(rest, last_user)
+    request = rest[start:last_user + 1]
+    new_message = '\n\n'.join(
+        t for t in (harness_attach.words(m) for m in request if not harness_attach.is_attachment(m)) if t)
+    if not new_message:
+        attached = any(harness_attach.is_attachment(m) for m in request)
+        new_message = 'The person sent the attached files.' if attached else 'Continue.'
     # Anything after the last user message (system notes) rides along with it.
     tail = [_text(m.get('content')) for m in rest[last_user + 1:] if m.get('role') == 'system']
-    if tail:
+    tail += turn_notes
+    if any(tail):
         new_message += '\n\n' + '\n'.join(t for t in tail if t)
-    users = sum(1 for m in rest if m.get('role') == 'user')
-    return '\n\n'.join(instructions), rest[:last_user], new_message, users
+    # Counted by the person's messages: attachments ride along with theirs.
+    users = sum(1 for m in rest if m.get('role') == 'user' and not harness_attach.is_attachment(m))
+    return '\n\n'.join(instructions), rest[:start], new_message, users
 
 
 def _transcript(messages: list[dict[str, Any]]) -> str:
@@ -429,6 +452,8 @@ def _transcript(messages: list[dict[str, Any]]) -> str:
     for msg in messages:
         role = msg.get('role')
         text = _text(msg.get('content')).strip()
+        if role == 'user' and text.startswith(harness_attach.DOCUMENTS_MARKER):
+            text = '[attached files]'  # paths under Cognitrix's tools folder mean nothing to the CLI
         if role == 'tool':
             text = f'(tool result) {text[:2000]}'
         elif msg.get('tool_calls'):
@@ -594,6 +619,7 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
                   extra_dirs: list[str] | tuple[str, ...] = (),
                   fast: bool = False, fast_settings_file: str | None = None,
                   prompt_file: str | None = None, no_commands: bool = False, ask_reads: bool = False,
+                  stream_input: bool = False,
                   ) -> tuple[list[str], dict[str, str]]:
     """(argv, extra environment). The message itself always goes on stdin.
 
@@ -610,6 +636,8 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
     own "add a directory" option.
     ``prompt_file`` (Claude Code, OpenCode) adds the agent's instructions to
     the CLI's system prompt; see SYSTEM_PROMPT_HARNESSES.
+    ``stream_input`` (Claude Code): the message on stdin is stream-json, so it
+    can carry attached images (stdin_message).
     """
     from cognitrix.providers.harness_bridge import APPROVE_TOOL, SERVER_NAME
 
@@ -627,6 +655,8 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
             permission = 'default'
         argv = [program, '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
                 '--permission-mode', permission]
+        if stream_input:
+            argv += ['--input-format', 'stream-json']
         blocked = ['Edit', 'Write', 'NotebookEdit'] if mode == 'read_only' and tools_url else []
         if no_commands:
             blocked += ['Bash']  # read-only commands too: this turn may only look
@@ -767,10 +797,15 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
 
 def rpc_command(key: str, program: str, *, model: str, effort: str, cwd: str, tools_url: str | None,
                 settings_file: str | None, extra_dirs: list[str] | tuple[str, ...], fast: bool = False,
-                prompt_file: str | None = None,
+                prompt_file: str | None = None, read_files: list[str] | tuple[str, ...] = (),
                 ) -> tuple[list[str], dict[str, str], list[dict[str, Any]]]:
     """(argv, extra environment, MCP servers for the session) for an 'ask' turn
     in the CLI's protocol mode (harness_rpc.py).
+
+    ``read_files`` (OpenCode): the turn's attached files, readable without
+    asking. OpenCode checks the folder a file is in (``<folder>/*``), so the
+    turn's own attachments folder is allowed: it holds nothing else, and the
+    data folder around it stays asked about.
 
     The lent Cognitrix tools reach each CLI the way its one-shot mode gets
     them where that works in protocol mode too (Gemini's settings file,
@@ -797,8 +832,13 @@ def rpc_command(key: str, program: str, *, model: str, effort: str, cwd: str, to
     elif key == 'opencode':
         # Ask before commands, edits, web fetches and anything outside the
         # project; what's inside the chat's folders Cognitrix then allows.
+        outside: Any = 'ask'
+        if read_files:
+            # The last matching rule wins: ask about everything else.
+            folders = dict.fromkeys(Path(f).parent.as_posix() for f in read_files)
+            outside = {'*': 'ask', **{f'{d}/{tail}': 'allow' for d in folders for tail in ('*', '**')}}
         config: dict[str, Any] = {'permission': {
-            'edit': 'ask', 'bash': 'ask', 'webfetch': 'ask', 'external_directory': 'ask'}}
+            'edit': 'ask', 'bash': 'ask', 'webfetch': 'ask', 'external_directory': outside}}
         if prompt_file:
             config['instructions'] = [Path(prompt_file).as_posix()]
         if tools_url:
@@ -815,8 +855,18 @@ def rpc_command(key: str, program: str, *, model: str, effort: str, cwd: str, to
     return argv, env, servers
 
 
-def stdin_message(key: str, text: str) -> str:
-    """What goes on the CLI's stdin for this message."""
+def stdin_message(key: str, text: str, images: list[Any] | tuple[Any, ...] = ()) -> str:
+    """What goes on the CLI's stdin for this message.
+
+    Claude Code gets attached images in the message itself: one stream-json
+    user message with image blocks (build_command's ``stream_input``)."""
+    inline = [i for i in images if getattr(i, 'inline', False)]
+    if key == 'claude-code' and inline:
+        content: list[dict[str, Any]] = [{'type': 'text', 'text': text}]
+        content += [{'type': 'image', 'source': {'type': 'base64', 'media_type': i.mime, 'data': i.data}}
+                    for i in inline]
+        return json.dumps({'type': 'user', 'message': {'role': 'user', 'content': content}},
+                          ensure_ascii=False) + '\n'
     if key == 'antigravity-cli':
         return json.dumps({'event': 'user', 'message': {'content': text}}, ensure_ascii=False) + '\n'
     return text
@@ -1317,6 +1367,21 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             model = ''
         chat_id = info.session_id if info is not None else None
         instructions, earlier, new_message, users = split_prompt(messages)
+        # Files and images the person attached this turn (the server's grants,
+        # not the message text): copied where the CLI can read them, and named
+        # in the message (harness_attach.py).
+        try:
+            from cognitrix.providers.base import sees_images
+
+            attached = await harness_attach.stage(
+                inline_images=sees_images(llm),
+                documents=info.documents if info is not None else None,
+                chat=info.chat if info is not None else '')
+        except Exception:  # noqa: BLE001 - the turn still goes ahead without them
+            logger.warning('Could not save the attachments for %s', harness.label, exc_info=True)
+            attached = []
+        if attached:
+            new_message += '\n\n' + harness_attach.note(attached, inline_images=key == 'claude-code')
         known = remembered(chat_id, key, model, cwd)
         digest = prompt_digest(instructions)
         # An edited prompt starts a new CLI session with the chat so far: the
@@ -1399,6 +1464,10 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             # folder inside a writable one, the turn only reads.
             mode = 'read_only' if nested else 'edit'
             extra_dirs, held = extra_folders(chat_folders, cwd, mode, key)
+        if attached and key != 'codex':
+            # Their folder, to read. Codex reads everywhere, and a folder it's
+            # given is one it may write in.
+            extra_dirs = [*extra_dirs, harness_attach.folder_of(attached)]
         if bridge is not None and key in ('claude-code', 'gemini-cli', 'copilot-cli'):
             # In the data folder: Gemini CLI refuses settings from a shared temp folder.
             folder = _store_file().parent
@@ -1436,7 +1505,8 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         if rpc:
             argv, env_extra, session_servers = rpc_command(
                 key, program, model=model, effort=effort, cwd=cwd, tools_url=tools_url,
-                settings_file=settings_file, extra_dirs=extra_dirs, fast=fast, prompt_file=prompt_file)
+                settings_file=settings_file, extra_dirs=extra_dirs, fast=fast, prompt_file=prompt_file,
+                read_files=[a.path for a in attached])
         else:
             argv, env_extra = build_command(key, program, mode=mode, model=model, effort=effort,
                                             resume=resume, new_session=new_session, cwd=cwd,
@@ -1444,9 +1514,10 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                                             settings_file=settings_file, extra_dirs=extra_dirs,
                                             fast=fast, fast_settings_file=fast_file,
                                             prompt_file=prompt_file, no_commands=look_only,
-                                            ask_reads=asks_reads)
+                                            ask_reads=asks_reads,
+                                            stream_input=key == 'claude-code' and any(a.inline for a in attached))
         queue: asyncio.Queue = asyncio.Queue()
-        proc = _spawn(argv, None if rpc else stdin_message(key, text), cwd, env_extra, loop, queue)
+        proc = _spawn(argv, None if rpc else stdin_message(key, text, attached), cwd, env_extra, loop, queue)
         if rpc:
             driver = harness_rpc.driver_for(
                 key, label=harness.label, emit=events.put_nowait, approve=turn_approver,
@@ -1461,7 +1532,10 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                     running = loop.create_task(driver.run(
                         peer, cwd=cwd, extra_dirs=list(extra_dirs), model=model, effort=effort,
                         writable_roots=writable_roots(cwd, list(extra_dirs), nested),
-                        resume=resume, text=text, full_text=full_text, mcp_servers=session_servers))
+                        resume=resume, text=text, full_text=full_text, mcp_servers=session_servers,
+                        # Only for a model that sees images (staging leaves
+                        # the preview out otherwise); the files stay named.
+                        images=[a for a in attached if a.inline]))
                     try:
                         # A CLI that dies mid-turn ends the turn instead of leaving it waiting.
                         await asyncio.wait({running, reading}, return_when=asyncio.FIRST_COMPLETED)

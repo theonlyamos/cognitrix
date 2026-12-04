@@ -4,6 +4,7 @@ OpenCode, Antigravity CLI): their permission prompts become Cognitrix cards.
 Fake CLIs speak each protocol on stdio: they ask about a command and a file
 change, and say what they were told."""
 
+import asyncio
 import json
 import os
 import stat
@@ -460,3 +461,158 @@ def test_effort_survives_protocol_mode():
                                           extra_dirs=[], effort='high')
     assert '--reasoning-effort=minimal' in rpc.acp_argv('copilot-cli', 'copilot', model='', extra_dirs=[],
                                                         effort='minimal')
+
+
+@pytest.mark.parametrize('refuse', [False, True])
+@pytest.mark.asyncio
+async def test_codex_gets_attached_images_as_local_images(refuse):
+    from cognitrix.providers.harness_attach import Attached
+
+    sent: list = []
+
+    class FakePeer:
+        closed = False
+
+        async def request(self, method, params, timeout=None):
+            if method == 'thread/start':
+                return {'thread': {'id': 'T'}}
+            if method == 'turn/start':
+                sent.append(params)
+                if refuse and len(params['input']) > 1:
+                    raise rpc.RpcError('unknown variant localImage')
+                turn.on_notification('turn/completed', {'turn': {'status': 'completed'}})
+                return {'turn': {'id': 'U'}}
+            return {}
+
+        def notify(self, *a):
+            pass
+
+    images = [Attached(path='/d/image-1.png', mime='image/png', data='AA=='), Attached(path='/d/a.pdf')]
+    turn = rpc.CodexTurn(label='Codex', emit=lambda e: None, approve=None, event_type=h.Event)
+    await turn.run(FakePeer(), cwd='/w', extra_dirs=[], model='', resume=None, text='hi', full_text='hi',
+                   mcp_servers=[], images=images)
+    assert sent[0]['input'] == [{'type': 'text', 'text': 'hi'}, {'type': 'localImage', 'path': '/d/image-1.png'}]
+    # An app-server that won't take them still gets the message (with the paths).
+    assert len(sent) == (2 if refuse else 1)
+    assert sent[-1]['input'][0] == {'type': 'text', 'text': 'hi'}
+
+
+@pytest.mark.parametrize('takes_images', [False, True])
+@pytest.mark.asyncio
+async def test_acp_clis_get_images_when_they_take_them(takes_images):
+    from cognitrix.providers.harness_attach import Attached
+
+    sent: dict = {}
+
+    class FakePeer:
+        closed = False
+
+        async def request(self, method, params, timeout=None):
+            sent[method] = params
+            if method == 'initialize':
+                return {'agentCapabilities': {'promptCapabilities': {'image': takes_images}}}
+            if method == 'session/new':
+                return {'sessionId': 'S'}
+            if method == 'session/prompt':
+                return {'stopReason': 'end_turn'}
+            return {}
+
+    images = [Attached(path='/d/image-1.png', mime='image/png', data='AA==')]
+    turn = rpc.AcpTurn(key='gemini-cli', label='Gemini CLI', emit=lambda e: None, approve=None, event_type=h.Event)
+    await turn.run(FakePeer(), cwd='/w', extra_dirs=[], model='', resume=None, text='hi', full_text='hi',
+                   mcp_servers=[], images=images)
+    prompt = sent['session/prompt']['prompt']
+    assert prompt[0] == {'type': 'text', 'text': 'hi'}
+    assert prompt[1:] == ([{'type': 'image', 'mimeType': 'image/png', 'data': 'AA=='}] if takes_images else [])
+
+
+@pytest.mark.asyncio
+async def test_a_slow_cli_reader_does_not_block_the_event_loop():
+    """A big prompt (images) is written by the writer thread, not the loop."""
+    import threading
+    import time as _time
+
+    class SlowPipe:
+        def __init__(self):
+            self.got: list = []
+            self.release = threading.Event()
+
+        def write(self, data):
+            self.release.wait(2)
+            self.got.append(data)
+
+        def flush(self):
+            pass
+
+    class Proc:
+        stdin = SlowPipe()
+
+    peer = rpc.Peer(Proc(), asyncio.Queue())
+    started = _time.monotonic()
+    peer.notify('session/prompt', {'data': 'x' * 600_000})
+    peer.notify('second', {})
+    await asyncio.sleep(0.03)
+    assert _time.monotonic() - started < 0.5  # the loop kept running
+    Proc.stdin.release.set()
+    for _ in range(100):
+        if len(Proc.stdin.got) == 2:
+            break
+        await asyncio.sleep(0.01)
+    # In order.
+    assert [json.loads(d)['method'] for d in Proc.stdin.got] == ['session/prompt', 'second']
+
+
+@pytest.mark.asyncio
+async def test_a_failed_write_ends_waiting_requests():
+    class Broken:
+        def write(self, data):
+            raise BrokenPipeError('gone')
+
+        def flush(self):
+            pass
+
+    class Proc:
+        stdin = Broken()
+
+    peer = rpc.Peer(Proc(), asyncio.Queue())
+    with pytest.raises(rpc.Closed):
+        await peer.request('initialize', {}, timeout=2)
+
+
+def test_opencode_reads_the_attached_files_without_asking():
+    argv, env, _ = h.rpc_command('opencode', 'opencode', model='', effort='', cwd='/w', tools_url=None,
+                                 settings_file=None, extra_dirs=[], read_files=['/d/t/a.pdf'])
+    outside = json.loads(env['OPENCODE_CONFIG_CONTENT'])['permission']['external_directory']
+    assert outside == {'*': 'ask', '/d/t/*': 'allow', '/d/t/**': 'allow'}
+    _, env, _ = h.rpc_command('opencode', 'opencode', model='', effort='', cwd='/w', tools_url=None,
+                              settings_file=None, extra_dirs=[])
+    assert json.loads(env['OPENCODE_CONFIG_CONTENT'])['permission']['external_directory'] == 'ask'
+
+
+@pytest.mark.asyncio
+async def test_codex_sends_no_image_input_for_a_text_only_model():
+    from cognitrix.providers.harness_attach import Attached
+
+    sent: list = []
+
+    class FakePeer:
+        closed = False
+
+        async def request(self, method, params, timeout=None):
+            if method == 'thread/start':
+                return {'thread': {'id': 'T'}}
+            if method == 'turn/start':
+                sent.append(params)
+                turn.on_notification('turn/completed', {'turn': {'status': 'completed'}})
+                return {'turn': {'id': 'U'}}
+            return {}
+
+        def notify(self, *a):
+            pass
+
+    # Staged for a text-only model: the file, no preview.
+    images = [Attached(path='/d/image-1.png', mime='image/png')]
+    turn = rpc.CodexTurn(label='Codex', emit=lambda e: None, approve=None, event_type=h.Event)
+    await turn.run(FakePeer(), cwd='/w', extra_dirs=[], model='', resume=None, text='hi', full_text='hi',
+                   mcp_servers=[], images=images)
+    assert sent[0]['input'] == [{'type': 'text', 'text': 'hi'}]
