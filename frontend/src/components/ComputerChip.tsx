@@ -89,7 +89,8 @@ export default function ComputerChip({ devices, browsers = [], value, onChange, 
         onClick={() => { setOpen((v) => !v); onOpen?.(); }}
         className={cn(composerBtn, picked && !offline && 'text-accent-ink', offline && composerWarn)}
       >
-        {pickedBrowser ? <GlobeIcon /> : picked ? <PcIcon /> : <BoxIcon />}
+        {/* A computer icon here; the cube is the Sandbox switch's. */}
+        {pickedBrowser ? <GlobeIcon /> : <PcIcon />}
         <span className="hidden max-w-[9rem] truncate sm:inline">{label}</span>
         {picked && <span aria-hidden className={cn('h-1.5 w-1.5 flex-none rounded-full', offline ? 'bg-warn-ink' : 'bg-ok')} />}
       </button>
