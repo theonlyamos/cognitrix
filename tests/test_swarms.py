@@ -1302,3 +1302,35 @@ async def test_task_run_workers_and_follow_ups_use_the_right_model(db, world, mo
     assert service._note_stand_in(worker, None, '') == {} and worker.model == {}
     assert service._note_stand_in(worker, None, '') is None
     world.on_turn = real
+
+
+async def test_worker_desktops_only_for_working_workers(monkeypatch):
+    """The chat side panel shows a worker's screen only while it works, on the
+    desktop its turns use: the project's shared one, else its agent's own."""
+    from cognitrix.projects import store
+    from cognitrix.swarms import service
+
+    projects = {'p1': SimpleNamespace(id='p1', computer='sandbox'), 'p2': SimpleNamespace(id='p2', computer='')}
+
+    async def project_of(user_id, project_id):
+        return projects.get(project_id)
+
+    monkeypatch.setattr(store, 'project_of', project_of)
+
+    def worker(name, status, agent='Coder', may_edit=False):
+        return SimpleNamespace(name=name, status=status, agent_id=agent, may_edit=may_edit)
+
+    def swarm(status='running', project_id='', target=None):
+        return SimpleNamespace(id='s1', status=status, project_id=project_id, target=target or {},
+                               user_id='u1', agent_id='Lead')
+
+    workers = [worker('a', 'running'), worker('b', 'queued'), worker('c', 'reviewing', agent=''), worker('d', 'done')]
+    assert await service._worker_desktops(swarm(), workers) == {'a': 'coder', 'c': 'lead'}
+    # A plan nobody started has no screens, even for parts already marked queued.
+    assert await service._worker_desktops(swarm(status='planned'), workers) == {}
+    # One shared sandbox: every worker is on the project's desktop.
+    assert await service._worker_desktops(swarm(project_id='p1'), workers) == {'a': 'project-p1', 'c': 'project-p1'}
+    assert await service._worker_desktops(swarm(project_id='p2'), workers) == {'a': 'coder', 'c': 'lead'}
+    # An editing worker on the lead's paired PC has no sandbox desktop.
+    on_pc = [worker('a', 'running', may_edit=True), worker('e', 'running')]
+    assert await service._worker_desktops(swarm(target={'computer': 'pc1'}), on_pc) == {'e': 'coder'}

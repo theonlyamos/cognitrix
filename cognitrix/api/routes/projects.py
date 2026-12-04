@@ -192,6 +192,8 @@ async def _team_view(session: Any, owner: str) -> dict[str, Any]:
     agents = await team_agents(project, owner) if project is not None else []
     available = can_lead(project, agents)
     return {
+        # The chat's project, also for chats the chat list leaves out (swarm workers).
+        'project_id': str(project.id) if project is not None else None,
         'on': team_on(session) and available,
         'available': available,
         'team': [{'id': str(a.id), 'name': str(a.name or '')} for a in agents],
