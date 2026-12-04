@@ -40,6 +40,8 @@ from typing import Any
 logger = logging.getLogger('cognitrix.log')
 
 PROBED = ('claude-code', 'codex', 'antigravity-cli')
+# The CLIs whose limits are read for a person's sandbox (Gemini CLI by the server itself).
+SANDBOX_PROBED = ('claude-code', 'codex', 'gemini-cli')
 """CLIs we can ask for their limits."""
 PROBE_TIMEOUT = 25
 REFRESH_EVERY = 60
@@ -340,7 +342,7 @@ def _rows(data: dict[str, Any], found: set[str], now: datetime, where: str,
         hit = _live_hit(entry, now)
         out.append({
             'key': key, 'label': spec.label, 'installed': key in found,
-            'reports_limits': key in PROBED,
+            'reports_limits': key in (SANDBOX_PROBED if where == 'sandbox' else PROBED),
             'plan': entry.get('plan') or '',
             'windows': windows,
             'checked_at': entry.get('checked_at'),
@@ -973,25 +975,102 @@ async def refresh_sandbox(user_id: Any, *, force: bool = False) -> None:
     owner = sandbox_owner(user_id)
     tasks = []
     for key in sandbox_plan_clis(user_id):
-        if key != 'claude-code' or (not force and _sandbox_fresh(owner, key)):
+        probe = _SANDBOX_PROBES.get(key)
+        if probe is None or (not force and _sandbox_fresh(owner, key)):
             continue
         running = _sandbox_probing.get((owner, key))
         if running is None or running.done():
-            version = sandbox_plans.version(user_id, 'claude')
+            cli = sandbox_plans.SANDBOX_OF[key]
+            version = sandbox_plans.version(user_id, cli)
 
-            async def go(k: str = key, v: str = version) -> None:
+            async def go(k: str = key, c: str = cli, v: str = version, fn: Any = probe) -> None:
                 try:
-                    await asyncio.wait_for(run_in_threadpool(_probe_sandbox_claude, user_id, force), PROBE_TIMEOUT * 4)
+                    await asyncio.wait_for(run_in_threadpool(fn, user_id, force), PROBE_TIMEOUT * 6)
                 except Exception as exc:  # noqa: BLE001 - shown as "couldn't check"
                     logger.info('Could not read sandbox %s limits: %s', k, exc)
                     msg = getattr(exc, 'message', '') or str(exc)
                     note(k, [], error=msg[:300] or type(exc).__name__, owner=owner,
-                         guard=lambda: sandbox_plans.version(user_id, 'claude') == v)
+                         guard=lambda: sandbox_plans.version(user_id, c) == v)
             running = asyncio.get_running_loop().create_task(go())
             _sandbox_probing[(owner, key)] = running
         tasks.append(running)
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _probe_sandbox_codex(user_id: Any, force: bool = False) -> None:
+    """Codex's own rate-limit request, run in the person's sandbox (only when
+    it's already running, quietly). A sign-in that's due is renewed on the way."""
+    from cognitrix.common import sandbox_plan_logins as logins
+    from cognitrix.common import sandbox_plans
+    from cognitrix.computer.sandbox.client import get_manager
+
+    owner = sandbox_owner(user_id)
+    if not sandbox_plans.has(user_id, 'codex'):
+        return
+    sandbox_plans.token(user_id, 'codex')  # UnreadableSignIn: shown as the reading's error
+    box = get_manager().existing(user_id)
+    if box is None:
+        return  # not running: don't start a computer just to read a meter
+    version = sandbox_plans.version(user_id, 'codex')
+    done = logins.codex_check(user_id, renew=logins._renew_due(user_id), box=box, quiet=True)
+    if done is None:
+        return
+    still = lambda: sandbox_plans.version(user_id, 'codex') == version  # noqa: E731
+    account = done.get('account') if isinstance(done.get('account'), dict) else {}
+    limits = done.get('limits') if isinstance(done.get('limits'), dict) else {}
+    snap = limits.get('rateLimits') if isinstance(limits.get('rateLimits'), dict) else {}
+    rows = codex_windows(snap)
+    allowed = limits.get('ordinaryUsageAllowed')
+    extra = {'denied': allowed is False} if isinstance(allowed, bool) else None
+    plan = codex_plan(snap, {'account': account}) or None
+    if rows:
+        note('codex', rows, plan=plan, replace=True, source='probe', owner=owner, extra=extra, guard=still)
+        return
+    why = done.get('error') or account.get('limits_error') or account.get('error') or 'Codex gave no plan limits.'
+    note('codex', [], plan=plan, owner=owner, extra=extra, error=str(why)[:300], guard=still)
+
+
+def gemini_windows(buckets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Code Assist quota buckets -> one daily window per model (the fuller
+    one when a model has several)."""
+    rows: dict[str, dict[str, Any]] = {}
+    for b in buckets or []:
+        model = str(b.get('modelId') or '') if isinstance(b, dict) else ''
+        try:
+            left = float(b.get('remainingFraction'))
+        except (TypeError, ValueError):
+            continue
+        if not model:
+            continue
+        w = window('daily_' + _scope(model), f'Daily · {model}', (1 - left) * 100, b.get('resetTime'), 24 * 60,
+                   scope=model)
+        if w and (w['id'] not in rows or w['used'] > rows[w['id']]['used']):
+            rows[w['id']] = w
+    return list(rows.values())
+
+
+def _probe_sandbox_gemini(user_id: Any, force: bool = False) -> None:
+    """Gemini CLI's quota, read by the server from Code Assist with the saved
+    sign-in: the computer isn't needed (nor woken)."""
+    from cognitrix.common import sandbox_plan_logins as logins
+    from cognitrix.common import sandbox_plans
+
+    owner = sandbox_owner(user_id)
+    version = sandbox_plans.version(user_id, 'gemini')
+    still = lambda: sandbox_plans.version(user_id, 'gemini') == version  # noqa: E731
+    got = logins.gemini_quota(user_id)
+    rows = gemini_windows(got.get('buckets') or [])
+    if rows:
+        note('gemini-cli', rows, plan=got.get('plan') or None, replace=True, source='probe', owner=owner,
+             guard=still)
+    else:
+        note('gemini-cli', [], plan=got.get('plan') or None, owner=owner, guard=still,
+             error=str(got.get('error') or 'Gemini CLI gave no limits for this sign-in.')[:300])
+
+
+_SANDBOX_PROBES = {'claude-code': _probe_sandbox_claude, 'codex': _probe_sandbox_codex,
+                   'gemini-cli': _probe_sandbox_gemini}
 
 
 # --- limit-reached errors -----------------------------------------------------------
