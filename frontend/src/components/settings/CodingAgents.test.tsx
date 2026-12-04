@@ -115,4 +115,47 @@ describe('coding agent CLI updates', () => {
     // Removed, and the sandbox is off: nothing left to show.
     await waitFor(() => expect(screen.queryByText('Your plan in the sandbox')).not.toBeInTheDocument());
   });
+
+  it('signs Codex in with a ChatGPT device code and Gemini CLI with a pasted Google code', async () => {
+    const off = { saved: false, hint: '', saved_at: null, login: null };
+    let codex: object = { harness: 'codex', kind: 'codex', ...off };
+    const gemini = { harness: 'gemini-cli', kind: 'google', ...off };
+    const state = () => ({ data: { clis: { codex, gemini } } });
+    get.mockImplementation((url: string) => (url === '/system/coding-clis'
+      ? Promise.reject(new Error('403'))
+      : Promise.resolve(url === '/computer/sandbox/plan-signins' || url.endsWith('/login') ? state()
+        : { data: url === '/system/coding-clis/sandbox' ? { enabled: true, running: false, clis: [] }
+          : { version: '0.7.0', desktop: false, harnesses: [] } })));
+    const waiting = { state: 'waiting', error: '', expires_at: 'x' };
+    post.mockImplementation((url: string) => {
+      if (url.endsWith('/codex/login')) {
+        codex = { ...codex, login: { ...waiting, url: 'https://auth.openai.com/codex/device', code: 'ABCD-1234' } };
+        return Promise.resolve(state());
+      }
+      if (url.endsWith('/gemini/login')) {
+        // An answer about Gemini carrying an older Codex row: only Gemini's row is taken from it.
+        return Promise.resolve({ data: { clis: { codex: { harness: 'codex', kind: 'codex', ...off },
+          gemini: { ...gemini, login: { ...waiting, url: 'https://accounts.google.com/x', code: '' } } } } });
+      }
+      return Promise.resolve({ data: { clis: { codex, gemini: { ...gemini, saved: true, hint: 'me@example.com', plan: 'Gemini Code Assist' } } } });
+    });
+    render(<CodingAgents />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Sign in with ChatGPT' }));
+    // What agents get is said before anyone signs in.
+    expect(screen.getAllByText(/Agents never get this sign-in/)).toHaveLength(2);
+    expect(await screen.findByText('ABCD-1234')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'https://auth.openai.com/codex/device' })).toBeInTheDocument();
+    expect(screen.getByText(/Waiting for you to finish/)).toBeInTheDocument();
+    // The sandbox finishes it: Settings looks in until it's saved.
+    codex = { harness: 'codex', kind: 'codex', saved: true, hint: 'me@example.com', plan: 'ChatGPT Plus', saved_at: 'x', login: null };
+    expect(await screen.findByText(/signed in as me@example.com \(ChatGPT Plus\)/, {}, { timeout: 5000 })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in with Google' }));
+    expect(await screen.findByRole('link', { name: "Open Google's sign-in page" })).toHaveAttribute('href', 'https://accounts.google.com/x');
+    expect(screen.getByText(/signed in as me@example.com \(ChatGPT Plus\)/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Code from Google'), { target: { value: ' 4/abc ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(post).toHaveBeenCalledWith('/computer/sandbox/plan-signins/gemini/code', { code: ' 4/abc ' }));
+    expect(await screen.findByText(/Gemini CLI in your sandbox runs on your plan, signed in as me@example.com/)).toBeInTheDocument();
+  }, 10000);
 });

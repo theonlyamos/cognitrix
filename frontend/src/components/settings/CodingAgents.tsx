@@ -2,8 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { HARNESS_INSTALL, HARNESS_PROVIDERS, PROVIDER_LABELS } from '@/lib/providers';
 import { useSystemInfo } from '@/hooks/useSystemInfo';
 import {
-  loadCodingClis, loadPlanSignIns, loadSandboxClis, removePlanSignIn, savePlanSignIn, updateCodingCli, updating,
-  type CodingCli, type CodingClis, type PlanSignIns, type SandboxClis,
+  cancelPlanLogin, checkPlanLogin, finishPlanLogin, loadCodingClis, loadPlanSignIns, loadSandboxClis, removePlanSignIn,
+  savePlanSignIn, startPlanLogin, updateCodingCli, updating,
+  type CodingCli, type CodingClis, type PlanSignIn, type PlanSignIns, type SandboxClis,
 } from '@/lib/codingClis';
 import { updateSandbox } from '@/lib/sandbox';
 import { forgetLimits } from '@/lib/harnessLimits';
@@ -131,74 +132,221 @@ function SandboxSection({ sandbox, onUpdated }: { sandbox: SandboxClis; onUpdate
  *  (they then show on the Usage page and Dashboard, a shared server too). */
 export function SandboxPlanSignIn({ sandboxOn }: { sandboxOn: boolean }) {
   const [state, setState] = useState<PlanSignIns | null>(null);
-  const [token, setToken] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
   useEffect(() => {
     let alive = true;
     loadPlanSignIns().then((s) => alive && setState(s)).catch(() => undefined);
     return () => { alive = false; };
   }, []);
-  const claude = state?.clis?.claude;
   // A saved sign-in stays removable even with the sandbox turned off.
-  if (!claude || (!sandboxOn && !claude.saved)) return null;
+  const shown = Object.entries(state?.clis ?? {}).filter(([, c]) => sandboxOn || c.saved);
+  if (!shown.length) return null;
+  // Each row's answers only update that row: two rows busy at once never
+  // undo each other.
+  const merge = (cli: string, next: PlanSignIns) => setState((prev) => (prev
+    ? { ...next, clis: { ...prev.clis, [cli]: next.clis[cli] ?? prev.clis[cli] } }
+    : next));
+  const changed = (cli: string, next: PlanSignIns) => {
+    merge(cli, next);
+    forgetLimits(); // the sandbox's readings belong to the old sign-in
+  };
+  return (
+    <div className="space-y-2 pt-2">
+      <SubHeading>{tr('ui.settings.codingAgents.sandboxPlan')}</SubHeading>
+      <Group>
+        {shown.map(([cli, info]) => (info.kind ?? 'token') === 'token'
+          ? <TokenPlanRow key={cli} cli={cli} info={info} onChange={(s) => changed(cli, s)} />
+          : <LoginPlanRow key={cli} cli={cli} info={info} sandboxOn={sandboxOn}
+            onChange={(s) => changed(cli, s)} onState={(s) => merge(cli, s)} />)}
+      </Group>
+    </div>
+  );
+}
+
+const PLAN_PROVIDER: Record<string, string> = { claude: 'Claude', codex: 'ChatGPT', gemini: 'Google' };
+
+/** Claude Code: a long-lived token from `claude setup-token`, pasted. */
+function TokenPlanRow({ cli, info, onChange }: { cli: string; info: PlanSignIn; onChange: (s: PlanSignIns) => void }) {
+  const [token, setToken] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const latest = useRef(0);
   const act = async (fn: () => Promise<PlanSignIns>) => {
+    const id = ++latest.current;
     setBusy(true);
     setError('');
     try {
-      setState(await fn());
+      const next = await fn();
+      if (id !== latest.current) return; // a newer action answers for this row
+      onChange(next);
       setToken('');
-      forgetLimits(); // the sandbox's readings belong to the old sign-in
     } catch (err) {
       setError(errorMessage(err));
     } finally {
       setBusy(false);
     }
   };
-  const name = PROVIDER_LABELS['claude-code'] || 'Claude Code';
+  const name = PROVIDER_LABELS[info.harness] || 'Claude Code';
   return (
-    <div className="space-y-2 pt-2">
-      <SubHeading>{tr('ui.settings.codingAgents.sandboxPlan')}</SubHeading>
-      <Group>
-        <SettingRow
-          label={tr('ui.settings.codingAgents.sandboxPlanName', { name })}
-          detail={(
-            <span className="block space-y-1.5">
+    <SettingRow
+      label={tr('ui.settings.codingAgents.sandboxPlanName', { name })}
+      detail={(
+        <span className="block space-y-1.5">
+          <span className="block">
+            {info.unreadable
+              ? <span className="text-danger-ink">{tr('ui.settings.codingAgents.sandboxPlanUnreadable')}</span>
+              : info.saved
+                ? tr('ui.settings.codingAgents.sandboxPlanSaved', { hint: info.hint })
+                : tr('ui.settings.codingAgents.sandboxPlanDetail')}
+          </span>
+          {(!info.saved || info.unreadable) && (
+            <span className="block">
+              {tr('ui.settings.codingAgents.sandboxPlanHow')}{' '}
+              <CopyCommand line="claude setup-token" name={name} full />
+            </span>
+          )}
+          {(!info.saved || info.unreadable) && (
+            <form className="flex flex-wrap gap-2 pt-0.5" onSubmit={(e) => { e.preventDefault(); if (token.trim()) void act(() => savePlanSignIn(cli, token)); }}>
+              <input type="password" autoComplete="off" spellCheck={false} value={token} onChange={(e) => setToken(e.target.value)}
+                aria-label={tr('ui.settings.codingAgents.sandboxPlanToken')} placeholder="sk-ant-oat01-…"
+                className="h-9 min-w-0 flex-1 rounded-lg border border-line bg-bg px-2.5 font-mono text-[12px] text-fg outline-none focus:border-accent md:h-8" />
+              <button type="submit" disabled={busy || !token.trim()} className={primaryButtonClass}>
+                {tr('ui.settings.codingAgents.sandboxPlanSave')}
+              </button>
+            </form>
+          )}
+          {error && <span className="block text-danger-ink">{error}</span>}
+        </span>
+      )}
+    >
+      {info.saved && (
+        <button type="button" disabled={busy} onClick={() => void act(() => removePlanSignIn(cli))} className={buttonClass}>
+          {tr('ui.settings.codingAgents.sandboxPlanRemove')}
+        </button>
+      )}
+    </SettingRow>
+  );
+}
+
+/** Codex (ChatGPT device code, run in the sandbox) and Gemini CLI (Google's
+ *  sign-in page, then paste the code it shows). */
+function LoginPlanRow({ cli, info, sandboxOn, onChange, onState }: {
+  cli: string; info: PlanSignIn; sandboxOn: boolean;
+  onChange: (s: PlanSignIns) => void; onState: (s: PlanSignIns) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [code, setCode] = useState('');
+  const name = PROVIDER_LABELS[info.harness] || cli;
+  const provider = PLAN_PROVIDER[cli] || name;
+  const login = info.login && info.login.state === 'waiting' ? info.login : null;
+  const failed = info.login && info.login.state === 'failed' ? info.login.error : '';
+  // Only the newest request's answer is used (a slow check never undoes a cancel).
+  const latest = useRef(0);
+  const handlers = useRef({ onChange, onState });
+  handlers.current = { onChange, onState };
+
+  // Codex finishes in the sandbox (the server sees it through even when this
+  // page is closed): look in every few seconds to show it.
+  useEffect(() => {
+    if (!login || info.kind !== 'codex') return;
+    let alive = true;
+    const timer = window.setInterval(() => {
+      const id = ++latest.current;
+      checkPlanLogin(cli).then((s) => {
+        if (!alive || id !== latest.current) return;
+        const now = s.clis[cli];
+        if (now?.saved && !now.login) handlers.current.onChange(s); else handlers.current.onState(s);
+      }).catch(() => undefined);
+    }, 3000);
+    return () => { alive = false; window.clearInterval(timer); };
+  }, [!!login, info.kind, cli]);
+
+  const act = async (fn: () => Promise<PlanSignIns>, changesSignIn = false) => {
+    const id = ++latest.current;
+    setBusy(true);
+    setError('');
+    try {
+      const next = await fn();
+      if (id !== latest.current) return;
+      if (changesSignIn) onChange(next); else onState(next);
+      setCode('');
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const status = info.unreadable
+    ? <span className="text-danger-ink">{tr('ui.settings.codingAgents.sandboxPlanUnreadableAny', { name })}</span>
+    : info.problem
+      ? <span className="text-danger-ink">{info.problem}</span>
+      : info.saved
+        ? tr('ui.settings.codingAgents.sandboxPlanSignedIn', {
+          name, who: info.hint || provider, plan: info.plan ? ` (${info.plan})` : '',
+        })
+        : tr(cli === 'codex' ? 'ui.settings.codingAgents.sandboxPlanCodexDetail' : 'ui.settings.codingAgents.sandboxPlanGeminiDetail');
+
+  return (
+    <SettingRow
+      label={tr('ui.settings.codingAgents.sandboxPlanName', { name })}
+      detail={(
+        <span className="block space-y-1.5">
+          <span className="block">{status}</span>
+          {/* Said before the first sign-in too: what the agents get, and what they don't. */}
+          <span className="block text-fg-subtle">{tr('ui.settings.codingAgents.sandboxPlanFileNote', { name, provider })}</span>
+          {login && (
+            <span className="block space-y-1.5 rounded-lg border border-line bg-bg-subtle p-2.5">
               <span className="block">
-                {claude.unreadable
-                  ? <span className="text-danger-ink">{tr('ui.settings.codingAgents.sandboxPlanUnreadable')}</span>
-                  : claude.saved
-                    ? tr('ui.settings.codingAgents.sandboxPlanSaved', { hint: claude.hint })
-                    : tr('ui.settings.codingAgents.sandboxPlanDetail')}
+                {tr(cli === 'codex' ? 'ui.settings.codingAgents.sandboxPlanCodexStep' : 'ui.settings.codingAgents.sandboxPlanGeminiStep')}
               </span>
-              {(!claude.saved || claude.unreadable) && (
+              <a href={login.url} target="_blank" rel="noopener noreferrer"
+                className="block break-all text-accent-ink underline underline-offset-2">
+                {cli === 'codex' ? login.url : tr('ui.settings.codingAgents.sandboxPlanOpenGoogle')}
+              </a>
+              {login.code && (
                 <span className="block">
-                  {tr('ui.settings.codingAgents.sandboxPlanHow')}{' '}
-                  <CopyCommand line="claude setup-token" name={name} full />
+                  <CopyCommand line={login.code} name={name} full />
                 </span>
               )}
-              {(!claude.saved || claude.unreadable) && (
-                <form className="flex flex-wrap gap-2 pt-0.5" onSubmit={(e) => { e.preventDefault(); if (token.trim()) void act(() => savePlanSignIn('claude', token)); }}>
-                  <input type="password" autoComplete="off" spellCheck={false} value={token} onChange={(e) => setToken(e.target.value)}
-                    aria-label={tr('ui.settings.codingAgents.sandboxPlanToken')} placeholder="sk-ant-oat01-…"
+              {cli === 'codex' && (
+                <span className="block text-fg-subtle" role="status">{tr('ui.settings.codingAgents.sandboxPlanWaiting')}</span>
+              )}
+              {cli !== 'codex' && (
+                <form className="flex flex-wrap gap-2 pt-0.5" onSubmit={(e) => { e.preventDefault(); if (code.trim()) void act(() => finishPlanLogin(cli, code), true); }}>
+                  <input type="password" autoComplete="off" spellCheck={false} value={code} onChange={(e) => setCode(e.target.value)}
+                    aria-label={tr('ui.settings.codingAgents.sandboxPlanGoogleCode')} placeholder={tr('ui.settings.codingAgents.sandboxPlanGoogleCode')}
                     className="h-9 min-w-0 flex-1 rounded-lg border border-line bg-bg px-2.5 font-mono text-[12px] text-fg outline-none focus:border-accent md:h-8" />
-                  <button type="submit" disabled={busy || !token.trim()} className={primaryButtonClass}>
+                  <button type="submit" disabled={busy || !code.trim()} className={primaryButtonClass}>
                     {tr('ui.settings.codingAgents.sandboxPlanSave')}
                   </button>
                 </form>
               )}
-              {error && <span className="block text-danger-ink">{error}</span>}
             </span>
           )}
-        >
-          {claude.saved && (
-            <button type="button" disabled={busy} onClick={() => void act(() => removePlanSignIn('claude'))} className={buttonClass}>
-              {tr('ui.settings.codingAgents.sandboxPlanRemove')}
-            </button>
-          )}
-        </SettingRow>
-      </Group>
-    </div>
+          {failed && !login && <span className="block text-danger-ink">{failed}</span>}
+          {error && <span className="block text-danger-ink">{error}</span>}
+        </span>
+      )}
+    >
+      <span className="flex flex-wrap justify-end gap-2">
+        {login && (
+          <button type="button" disabled={busy} onClick={() => void act(() => cancelPlanLogin(cli))} className={buttonClass}>
+            {tr('ui.settings.codingAgents.sandboxPlanCancel')}
+          </button>
+        )}
+        {!login && sandboxOn && (!info.saved || info.unreadable || !!info.problem) && (
+          <button type="button" disabled={busy} onClick={() => void act(() => startPlanLogin(cli))} className={primaryButtonClass}>
+            {busy ? tr('ui.settings.codingAgents.sandboxPlanStarting') : tr('ui.settings.codingAgents.sandboxPlanSignIn', { provider })}
+          </button>
+        )}
+        {info.saved && !login && (
+          <button type="button" disabled={busy} onClick={() => void act(() => removePlanSignIn(cli), true)} className={buttonClass}>
+            {tr('ui.settings.codingAgents.sandboxPlanRemove')}
+          </button>
+        )}
+      </span>
+    </SettingRow>
   );
 }
 
