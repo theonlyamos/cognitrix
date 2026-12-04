@@ -29,8 +29,8 @@ class _Resolved:
 def roots(tmp_path, monkeypatch):
     """A turn with one granted image (full size + preview) and one granted file."""
     from cognitrix.config import settings
-    from cognitrix.media import document_storage, media_assets
     from cognitrix.media import document_capabilities as caps
+    from cognitrix.media import document_storage, media_assets
     from cognitrix.media.context import MediaTurnContext, reset_media_turn_context, set_media_turn_context
     from cognitrix.media.types import MediaAccessError, MediaOwnership
     from cognitrix.tools.utils import ArtifactRef, ToolExecutionContext, _execution_context
