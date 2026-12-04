@@ -1588,6 +1588,15 @@ async def _run_attachment_maintenance(
                 raise
             except Exception:
                 logger.exception('Document maintenance sweep failed')
+            try:
+                # Week-old copies of attachments made for coding agent CLIs.
+                from cognitrix.providers import harness_attach
+
+                await asyncio.to_thread(harness_attach.sweep)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception('CLI attachment sweep failed')
             task = asyncio.current_task()
             if task is not None and task.cancelling():
                 raise asyncio.CancelledError

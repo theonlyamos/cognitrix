@@ -290,3 +290,20 @@ async def test_dream_keeps_same_fact_in_two_projects(monkeypatch):
     monkeypatch.setattr(saved, 'delete', fake_delete)
     counts = await dream.free_pass('u1', rows, 'd1', auto=True, proposals=[])
     assert counts['duplicates'] == 0 and not deleted
+
+
+async def test_deleting_a_project_with_its_chats_removes_their_cli_copies(client, tmp_path, monkeypatch):
+    from cognitrix.config import settings
+    from cognitrix.providers import harness_attach
+    from cognitrix.sessions.base import Session
+
+    monkeypatch.setattr(settings, 'workdir', tmp_path)
+    p = (await client.http.post('/projects', json={'name': 'P', 'computer': 'sandbox'})).json()
+    session = Session(agent_id='a1', user_id='u1', project_id=p['id'])
+    await session.save()
+    copies = harness_attach.chat_folder(str(session.id)) / 'turn'
+    copies.mkdir(parents=True)
+    (copies / 'list.txt').write_text('eggs')
+    assert (await client.http.delete(f"/projects/{p['id']}?delete_chats=true")).status_code == 200
+    assert await Session.get(session.id) is None
+    assert not copies.exists()
