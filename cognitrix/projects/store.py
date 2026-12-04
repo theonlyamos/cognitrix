@@ -207,6 +207,7 @@ async def delete(row: Project, *, delete_chats: bool = False) -> int:
             continue
         if delete_chats:
             await Session.delete_many({'id': session.id})
+            _forget_cli_copies(str(session.id))
         else:
             await Session.update_one({'id': session.id}, {'project_id': None})
     try:
@@ -300,3 +301,13 @@ def view(row: Project, extra: dict[str, Any] | None = None) -> dict[str, Any]:
         'updated': row.updated or row.created,
         **(extra or {}),
     }
+
+
+def _forget_cli_copies(session_id: str) -> None:
+    """A deleted chat's copies of its attachments, made for coding agent CLIs."""
+    try:
+        from cognitrix.providers import harness_attach
+
+        harness_attach.forget_chat(session_id)
+    except Exception:  # noqa: BLE001 - the maintenance sweep removes them later
+        pass

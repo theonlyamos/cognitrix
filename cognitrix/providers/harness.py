@@ -125,6 +125,13 @@ class TurnInfo:
     """Where this chat's files and commands run when it isn't this computer
     ("the agent's sandbox computer", a paired PC's name). The CLI runs here, so
     it only reads the chat's folders, and makes changes with the lent tools."""
+    documents: tuple[Any, ...] | None = None
+    """The files the person attached that this turn may read: the session's
+    document grants (ToolExecutionContext.document_capabilities). The tools'
+    execution context is only set while a tool runs, so they come here (None:
+    read that context instead)."""
+    chat: str = ''
+    """The chat's id (``session_id`` also names the agent), for the chat's copies."""
 
 
 turn: contextvars.ContextVar[TurnInfo | None] = contextvars.ContextVar('harness_turn', default=None)
@@ -796,7 +803,9 @@ def rpc_command(key: str, program: str, *, model: str, effort: str, cwd: str, to
     in the CLI's protocol mode (harness_rpc.py).
 
     ``read_files`` (OpenCode): the turn's attached files, readable without
-    asking (only those files, not their folder or the data folder).
+    asking. OpenCode checks the folder a file is in (``<folder>/*``), so the
+    turn's own attachments folder is allowed: it holds nothing else, and the
+    data folder around it stays asked about.
 
     The lent Cognitrix tools reach each CLI the way its one-shot mode gets
     them where that works in protocol mode too (Gemini's settings file,
@@ -826,7 +835,8 @@ def rpc_command(key: str, program: str, *, model: str, effort: str, cwd: str, to
         outside: Any = 'ask'
         if read_files:
             # The last matching rule wins: ask about everything else.
-            outside = {'*': 'ask', **{Path(f).as_posix(): 'allow' for f in read_files}}
+            folders = dict.fromkeys(Path(f).parent.as_posix() for f in read_files)
+            outside = {'*': 'ask', **{f'{d}/{tail}': 'allow' for d in folders for tail in ('*', '**')}}
         config: dict[str, Any] = {'permission': {
             'edit': 'ask', 'bash': 'ask', 'webfetch': 'ask', 'external_directory': outside}}
         if prompt_file:
@@ -1363,7 +1373,10 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         try:
             from cognitrix.providers.base import sees_images
 
-            attached = await harness_attach.stage(inline_images=sees_images(llm))
+            attached = await harness_attach.stage(
+                inline_images=sees_images(llm),
+                documents=info.documents if info is not None else None,
+                chat=info.chat if info is not None else '')
         except Exception:  # noqa: BLE001 - the turn still goes ahead without them
             logger.warning('Could not save the attachments for %s', harness.label, exc_info=True)
             attached = []
@@ -1520,7 +1533,9 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                         peer, cwd=cwd, extra_dirs=list(extra_dirs), model=model, effort=effort,
                         writable_roots=writable_roots(cwd, list(extra_dirs), nested),
                         resume=resume, text=text, full_text=full_text, mcp_servers=session_servers,
-                        images=attached))
+                        # Only for a model that sees images (staging leaves
+                        # the preview out otherwise); the files stay named.
+                        images=[a for a in attached if a.inline]))
                     try:
                         # A CLI that dies mid-turn ends the turn instead of leaving it waiting.
                         await asyncio.wait({running, reading}, return_when=asyncio.FIRST_COMPLETED)

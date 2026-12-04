@@ -129,6 +129,9 @@ async def manage_sessions(args: Namespace) -> None:
 
         await Session.delete(str(session.id))
         await delete_session_artifacts(str(session.id))
+        from cognitrix.providers import harness_attach
+
+        harness_attach.forget_chat(str(session.id))  # copies made for coding agent CLIs
         print(f"Deleted session {session.id}")
 
 

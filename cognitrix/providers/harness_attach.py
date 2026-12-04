@@ -61,6 +61,7 @@ _EXTENSIONS = {
 }
 # What every CLI's image input takes (Claude, Codex and Gemini all do these).
 INLINE_IMAGE_TYPES = frozenset({'image/png', 'image/jpeg', 'image/gif', 'image/webp'})
+MAX_NAME_BYTES = 200
 _UNSAFE = re.compile(r'[^\w .()+,=@-]+', re.UNICODE)
 _RESERVED = frozenset({'con', 'prn', 'aux', 'nul', *(f'com{i}' for i in range(1, 10)),
                        *(f'lpt{i}' for i in range(1, 10))})
@@ -160,10 +161,17 @@ def chat_folder(session_id: str) -> Path:
 def safe_name(name: str, fallback: str) -> str:
     """A file name that is safe on every OS, close to what the person called it."""
     base = Path(str(name or '').replace('\\', '/')).name.strip().strip('.')
-    base = _UNSAFE.sub('_', base)[:120].strip(' ._')
+    base = _UNSAFE.sub('_', base).strip(' ._')
     if not base or base.split('.')[0].casefold() in _RESERVED:
         base = fallback
-    return base
+    # File systems limit a name to 255 bytes, not characters: keep room for
+    # " (2)" and the extension. The person's name stays in the message.
+    stem, suffix = (base.rsplit('.', 1)[0], '.' + base.rsplit('.', 1)[1]) if '.' in base[1:] else (base, '')
+    if len(suffix.encode('utf-8')) > 20:
+        stem, suffix = base, ''
+    while stem and len((stem + suffix).encode('utf-8')) > MAX_NAME_BYTES:
+        stem = stem[:-1]
+    return (stem.rstrip(' ._') or Path(fallback).stem) + suffix
 
 
 def _unique(folder: Path, name: str) -> Path:
@@ -195,9 +203,12 @@ def _write(folder: Path, name: str, data: bytes) -> Path:
     return path
 
 
-async def stage(*, inline_images: bool = True) -> list[Attached]:
+async def stage(*, inline_images: bool = True, documents: tuple[Any, ...] | None = None,
+                chat: str = '') -> list[Attached]:
     """Copies this turn's granted attachments for the CLI. ``inline_images``
-    is False for a model that can't see images: they are saved, not sent."""
+    is False for a model that can't see images: they are saved, not sent.
+    ``documents`` are the session's grants for the turn (harness.TurnInfo);
+    None reads them from the tools' execution context."""
     from cognitrix.media.context import current_media_turn_context
     from cognitrix.tools.utils import current_execution_context
 
@@ -210,10 +221,13 @@ async def stage(*, inline_images: bool = True) -> list[Attached]:
                 seen.add(ref.id)
                 images.append(ref)
     context = current_execution_context()
-    documents = tuple(getattr(context, 'document_capabilities', ()) or ())
+    if documents is None:
+        documents = tuple(getattr(context, 'document_capabilities', ()) or ())
+    documents = tuple(documents)
     if not images and not documents:
         return []
-    session_id = str((turn.ownership.session_id if turn is not None else '') or context.session_id or 'chat')
+    session_id = str((turn.ownership.session_id if turn is not None else '') or chat
+                     or context.session_id or 'chat')
     folder = await asyncio.to_thread(_new_turn_folder, session_id)
     saved: list[Attached] = []
     if images:

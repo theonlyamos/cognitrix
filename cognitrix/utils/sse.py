@@ -61,6 +61,31 @@ _ATTACHMENT_UNAVAILABLE = (
 )
 
 
+def _kept_turn_records(session) -> list[dict]:
+    """What the person attached to the turn that edit or regenerate kept (see
+    the rewind route): the user entries after that turn's message, up to the
+    next request. The kept message is the chat's last request, marked
+    ``resume``; with no such mark there is nothing to bring back."""
+    from cognitrix.media.documents import DOCUMENT_HISTORY_MARKER
+
+    chat = [m for m in (getattr(session, 'chat', None) or []) if isinstance(m, dict)]
+
+    def is_request(item: dict) -> bool:
+        return (str(item.get('role', '')).lower() == 'user'
+                and item.get('type', 'text') in ('text', 'summary')
+                and not str(item.get('content') or '').startswith(DOCUMENT_HISTORY_MARKER))
+
+    start = next((i for i in range(len(chat) - 1, -1, -1) if is_request(chat[i])), None)
+    if start is None or not chat[start].get('resume'):
+        return []
+    records: list[dict] = []
+    for item in chat[start + 1:]:
+        if str(item.get('role', '')).lower() != 'user' or is_request(item):
+            break
+        records.append(item)
+    return records
+
+
 async def _kept_turn_document_ids(session) -> tuple[str, ...]:
     """Files of the turn that edit or regenerate kept (see the rewind route).
 
@@ -72,18 +97,8 @@ async def _kept_turn_document_ids(session) -> tuple[str, ...]:
     from cognitrix.media.document_capabilities import MAX_TURN_DOCUMENT_CAPABILITIES
     from cognitrix.media.documents import DOCUMENT_HISTORY_MARKER
 
-    chat = list(getattr(session, 'chat', None) or [])
-    start = next(
-        (i for i in range(len(chat) - 1, max(len(chat) - 13, -1), -1)
-         if isinstance(chat[i], dict) and chat[i].get('resume')),
-        None,
-    )
-    if start is None:
-        return ()
     keys: list[str] = []
-    for item in chat[start + 1:]:
-        if not isinstance(item, dict) or str(item.get('role', '')).lower() != 'user':
-            break
+    for item in _kept_turn_records(session):
         lines = str(item.get('content') or '').splitlines() if item.get('type') == 'text' else []
         if lines and lines[0] == DOCUMENT_HISTORY_MARKER:
             keys.extend(line.strip() for line in lines[1:] if line.strip())
@@ -95,27 +110,24 @@ async def _kept_turn_document_ids(session) -> tuple[str, ...]:
     return tuple(dict.fromkeys(ids))[:MAX_TURN_DOCUMENT_CAPABILITIES]
 
 
-def _kept_turn_image_ids(session) -> tuple[str, ...]:
-    """Pictures of the turn that edit or regenerate kept, from the chat's own
-    record (the image entries after the rewound message), like its files in
+def _kept_turn_image_ids(session) -> tuple[tuple[str, ...], str | None]:
+    """(pictures, the picture picked as the edit source) of the turn that edit
+    or regenerate kept, from the chat's own record, like its files in
     _kept_turn_document_ids. Each one is checked against the chat's owner
     before it is shown to the model again."""
-    chat = list(getattr(session, 'chat', None) or [])
-    start = next(
-        (i for i in range(len(chat) - 1, max(len(chat) - 13, -1), -1)
-         if isinstance(chat[i], dict) and chat[i].get('resume')),
-        None,
-    )
-    if start is None:
-        return ()
+    from cognitrix.media.staging import MAX_UPLOAD_COUNT
+
     ids: list[str] = []
-    for item in chat[start + 1:]:
-        if not isinstance(item, dict) or str(item.get('role', '')).lower() != 'user':
-            break
-        artifact = item.get('artifact') if item.get('type') == 'image' else None
-        if isinstance(artifact, dict) and artifact.get('id'):
+    selected: str | None = None
+    for item in _kept_turn_records(session):
+        artifact = item.get('artifact')
+        if not (isinstance(artifact, dict) and artifact.get('id')):
+            continue
+        if item.get('type') == 'image':
             ids.append(str(artifact['id']))
-    return tuple(dict.fromkeys(ids))[:8]
+        elif item.get('type') == 'image_selection':
+            selected = str(artifact['id'])
+    return tuple(dict.fromkeys(ids))[:MAX_UPLOAD_COUNT], selected
 
 
 async def _settle_mutation(operation):
@@ -828,12 +840,19 @@ class SSEManager:
             # Answering a kept turn again: its pictures come back too, for
             # this turn only (not as new uploads: the turn's entries stay).
             kept_images: list = []
+            kept_selected_ref = None
             if staged is None:
-                for image_id in _kept_turn_image_ids(session):
+                kept_ids, kept_selected = _kept_turn_image_ids(session)
+                for image_id in kept_ids:
                     try:
                         kept_images.append(await media_assets.resolve_ref(image_id, ownership))
                     except Exception:  # noqa: BLE001 - deleted or not this chat's: left out
                         logger.debug('Kept image %s is unavailable', image_id, exc_info=True)
+                if kept_selected and selected_ref is None:
+                    try:
+                        kept_selected_ref = await media_assets.resolve_ref(kept_selected, ownership)
+                    except Exception:  # noqa: BLE001 - deleted or not this chat's: left out
+                        logger.debug('Kept edit source %s is unavailable', kept_selected, exc_info=True)
             document_capabilities = await load_turn_document_capabilities(
                 ownership,
                 fresh_document_ids=fresh_document_ids,
@@ -941,7 +960,7 @@ class SSEManager:
                 media_token = set_media_turn_context(MediaTurnContext(
                     ownership=ownership,
                     current_images=[*image_refs, *kept_images],
-                    selected_image=selected_ref,
+                    selected_image=selected_ref or kept_selected_ref,
                     vision_data_uri_cache={},
                 ))
                 # Messages sent to this chat while it runs are read
@@ -963,7 +982,8 @@ class SSEManager:
                             agent_id=str(self.agent.id),
                             document_capabilities=document_capabilities,
                             selected_image_artifact_id=(
-                                selected_ref.id if selected_ref is not None else None
+                                (selected_ref or kept_selected_ref).id
+                                if (selected_ref or kept_selected_ref) is not None else None
                             ),
                             host_process_mode=signed_in_host_process_mode(),
                         ),

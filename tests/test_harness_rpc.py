@@ -583,7 +583,36 @@ def test_opencode_reads_the_attached_files_without_asking():
     argv, env, _ = h.rpc_command('opencode', 'opencode', model='', effort='', cwd='/w', tools_url=None,
                                  settings_file=None, extra_dirs=[], read_files=['/d/t/a.pdf'])
     outside = json.loads(env['OPENCODE_CONFIG_CONTENT'])['permission']['external_directory']
-    assert outside == {'*': 'ask', '/d/t/a.pdf': 'allow'}
+    assert outside == {'*': 'ask', '/d/t/*': 'allow', '/d/t/**': 'allow'}
     _, env, _ = h.rpc_command('opencode', 'opencode', model='', effort='', cwd='/w', tools_url=None,
                               settings_file=None, extra_dirs=[])
     assert json.loads(env['OPENCODE_CONFIG_CONTENT'])['permission']['external_directory'] == 'ask'
+
+
+@pytest.mark.asyncio
+async def test_codex_sends_no_image_input_for_a_text_only_model():
+    from cognitrix.providers.harness_attach import Attached
+
+    sent: list = []
+
+    class FakePeer:
+        closed = False
+
+        async def request(self, method, params, timeout=None):
+            if method == 'thread/start':
+                return {'thread': {'id': 'T'}}
+            if method == 'turn/start':
+                sent.append(params)
+                turn.on_notification('turn/completed', {'turn': {'status': 'completed'}})
+                return {'turn': {'id': 'U'}}
+            return {}
+
+        def notify(self, *a):
+            pass
+
+    # Staged for a text-only model: the file, no preview.
+    images = [Attached(path='/d/image-1.png', mime='image/png')]
+    turn = rpc.CodexTurn(label='Codex', emit=lambda e: None, approve=None, event_type=h.Event)
+    await turn.run(FakePeer(), cwd='/w', extra_dirs=[], model='', resume=None, text='hi', full_text='hi',
+                   mcp_servers=[], images=images)
+    assert sent[0]['input'] == [{'type': 'text', 'text': 'hi'}]

@@ -196,8 +196,10 @@ def test_deleting_the_chat_and_the_sweep_remove_copies(roots):
 def test_safe_names():
     assert ha.safe_name('../../etc/passwd', 'x') == 'passwd'
     assert ha.safe_name('CON.txt', 'f_1.txt') == 'f_1.txt'
-    assert ha.safe_name('a<b>:c?.pdf', 'x') == 'a_b_c_.pdf'
+    assert ha.safe_name('a<b>:c?.pdf', 'x') == 'a_b_c.pdf'
     assert ha.safe_name('', 'image-1.png') == 'image-1.png'
+    long = ha.safe_name('购物清单' * 30 + '.pdf', 'f_1.pdf')
+    assert long.endswith('.pdf') and len(long.encode('utf-8')) <= ha.MAX_NAME_BYTES
 
 
 def test_group_chat_upload_paths_are_not_sent():
@@ -222,11 +224,88 @@ def test_regenerate_brings_back_the_kept_turns_pictures():
 
     from cognitrix.utils.sse import _kept_turn_image_ids
 
+    pictures = [{'role': 'User', 'type': 'image', 'artifact': {'id': f'img_{n}'}} for n in range(1, 21)]
     chat = [{'role': 'User', 'type': 'text', 'content': 'old'},
             {'role': 'User', 'type': 'image', 'artifact': {'id': 'img_0'}},
             {'role': 'assistant', 'type': 'text', 'content': 'ok'},
             {'role': 'User', 'type': 'text', 'content': 'What colour?', 'resume': True},
-            {'role': 'User', 'type': 'image', 'artifact': {'id': 'img_1'}},
+            *pictures,
+            {'role': 'User', 'type': 'image_selection', 'artifact': {'id': 'img_0'}},
             {'role': 'User', 'type': 'text', 'content': ha.DOCUMENTS_MARKER + '\nuploads/d/f.pdf'}]
-    assert _kept_turn_image_ids(SimpleNamespace(chat=chat)) == ('img_1',)
-    assert _kept_turn_image_ids(SimpleNamespace(chat=chat[:3])) == ()
+    ids, selected = _kept_turn_image_ids(SimpleNamespace(chat=chat))
+    # Every picture the composer accepts (20), and the picked edit source.
+    assert ids == tuple(f'img_{n}' for n in range(1, 21)) and selected == 'img_0'
+    assert _kept_turn_image_ids(SimpleNamespace(chat=chat[:3])) == ((), None)
+    # A mark left behind on an earlier turn is not this turn's.
+    later = chat + [{'role': 'assistant', 'type': 'text', 'content': 'Red'},
+                    {'role': 'User', 'type': 'text', 'content': 'Thanks'}]
+    assert _kept_turn_image_ids(SimpleNamespace(chat=later)) == ((), None)
+
+
+async def test_an_edit_with_new_uploads_answers_the_kept_message_once(monkeypatch):
+    """The rewind's mark is used up even when the edit adds uploads."""
+    from cognitrix.models.agent import Agent
+    from cognitrix.providers.base import LLM
+    from cognitrix.sessions.base import Session
+    from cognitrix.tools.utils import ArtifactRef
+
+    async def no_save(self):
+        return None
+
+    async def no_reply(self, *a, **k):
+        return None
+
+    monkeypatch.setattr(Session, 'save', no_save)
+    agent = Agent(name='Pip', system_prompt='Test', tools=[], llm=LLM(provider='openai', model='gpt-x'))
+    session = Session(agent_id=str(agent.id))
+    session.chat = [{'role': 'User', 'type': 'text', 'content': 'Old question', 'resume': True},
+                    {'role': 'User', 'type': 'image', 'artifact': {'id': 'img_1'}, 'content': '[x]'}]
+    entry_count = len(session.chat)
+    image = ArtifactRef(id='img_2', mime_type='image/png').model_dump()
+    # Only the history step matters here: stop the turn right after it.
+    monkeypatch.setattr(Session, '_turn_folders', lambda self, *a: (_ for _ in ()).throw(RuntimeError('stop')))
+    with pytest.raises(RuntimeError, match='stop'):
+        await session._run_turn('Edited question', agent, 'web', attachments={'images': [image], 'files': []})
+    requests = [m for m in session.chat if m.get('type') == 'text']
+    assert [m['content'] for m in requests] == ['Edited question']
+    assert not any(m.get('resume') for m in session.chat)
+    assert [m['artifact']['id'] for m in session.chat if m.get('type') == 'image'] == ['img_1', 'img_2']
+    assert len(session.chat) == entry_count + 1
+
+
+async def test_a_web_turn_hands_its_document_grants_to_the_cli(workdir, fake_claude, tmp_path, monkeypatch):  # noqa: F811
+    """The whole path: the route gives Session the grants, Session gives the CLI the file."""
+    from cognitrix.common.process_security import HostProcessMode
+    from cognitrix.media import document_capabilities as caps
+    from cognitrix.media import document_storage
+    from cognitrix.models.agent import Agent
+    from cognitrix.providers.base import LLM
+    from cognitrix.sessions.base import Session
+    from cognitrix.tools.utils import ToolExecutionContext
+
+    monkeypatch.setattr(caps, 'storage_record', lambda capability: capability.storage_key)
+    monkeypatch.setattr(document_storage, 'read_document_sync',
+                        lambda record: {'uploads/d/f_1.txt': b'eggs, milk'}[record])
+
+    async def no_save(self):
+        return None
+
+    monkeypatch.setattr(Session, 'save', no_save)
+    agent = Agent(name='Pip', system_prompt='Test', tools=[], llm=LLM(provider='claude-code', model='sonnet'))
+    session = Session(agent_id=str(agent.id))
+    context = ToolExecutionContext(host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+                                   folders=(Folder(str(tmp_path), WRITE, 'work', True),),
+                                   document_capabilities=(_capability('uploads/d/f_1.txt', 'shopping list.txt'),))
+    events = []
+
+    async def sink(event):
+        events.append(event)
+
+    await session('What is on the shopping list?', agent, 'web', True, sink, {'type': 'chat', 'action': 'x'}, True,
+                  attachments={'images': [], 'files': [{'path': 'uploads/d/f_1.txt'}]}, tool_context=context)
+    call = json.loads(fake_claude.read_text().splitlines()[0])
+    assert 'What is on the shopping list?' in call['stdin']
+    staged = next(line for line in call['stdin'].splitlines() if 'shopping list.txt' in line)
+    path = staged.split(': ', 1)[1] if '": ' in staged else staged[2:]
+    assert Path(path.strip()).read_bytes() == b'eggs, milk'
+    assert Path(path.strip()).parent.parent == ha.chat_folder(str(session.id))

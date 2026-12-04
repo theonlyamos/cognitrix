@@ -724,7 +724,7 @@ class CodexTurn:
                                   if roots else {'type': 'readOnly'}),
                 **({'effort': effort} if effort in CODEX_EFFORTS else {}),
             }
-            pictures = [{'type': 'localImage', 'path': i.path} for i in images if getattr(i, 'image', False)]
+            pictures = [{'type': 'localImage', 'path': i.path} for i in images if getattr(i, 'inline', False)]
             try:
                 started = await peer.request('turn/start', {
                     **turn_opts, 'input': [{'type': 'text', 'text': text}, *pictures]}, timeout=120)
