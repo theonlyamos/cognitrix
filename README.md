@@ -107,9 +107,11 @@ pip install cognitrix
 cognitrix --help
 ```
 
-The PyPI package has the engine, the command line, the API, `cognitrix acp` and `cognitrix connect`. It does **not** include the built web UI; for that, use the desktop app, Docker, or a source install.
+The PyPI package has the engine, the command line, the API, `cognitrix acp`, `cognitrix connect` and the built web UI. Run `cognitrix --ui web` and open `http://localhost:8000`; the first account you create is the owner and admin. `uv tool install cognitrix` works the same way.
 
-### From source (with the web UI)
+The desktop app adds things the package can't: the tray icon, the Alt+Space quick ask, native notifications, launch at login, self-update, the on-screen overlay when an agent controls your computer, and features the engine turns on only under the desktop app (the built-in terminal for this PC, memory import from coding CLIs, passkey sign-in through your browser, and pairing this PC with a web account).
+
+### From source
 
 Needs Python 3.11 to 3.13 and Node.js 22 with [pnpm](https://pnpm.io).
 
@@ -128,7 +130,9 @@ cognitrix --ui web
 
 Open `http://localhost:8000` and create an account; the first account is the owner and admin.
 
-Use an editable install (`pip install -e .`): the server looks for the built UI in `frontend/dist` next to the package, which a regular install would not find. To serve a UI built somewhere else, set `COGNITRIX_FRONTEND_DIR` to its `dist` folder.
+Use an editable install (`pip install -e .`) so the server finds the UI in `frontend/dist` next to the package. To serve a UI built somewhere else, set `COGNITRIX_FRONTEND_DIR` to its `dist` folder.
+
+To build the package yourself with the UI inside it, run `python scripts/bundle_webui.py` after `pnpm run build`, then `python -m build`.
 
 ## Command line
 

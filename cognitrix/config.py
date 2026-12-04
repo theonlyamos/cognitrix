@@ -258,13 +258,33 @@ settings = CognitrixSettings()
 # Legacy compatibility - maintain existing constants and functions
 COGNITRIX_WORKDIR = settings.workdir
 BASE_DIR = Path(__file__).parent
+# Where `python -m build` (python-publish.yml) puts the built web UI inside the
+# package, so a pip/uv install serves it. Filled by scripts/bundle_webui.py and
+# gitignored; empty in a source checkout.
+PACKAGED_FRONTEND_DIR = BASE_DIR / 'webui'
+
+
 def _frontend_build_dir() -> Path:
+    """Find the built web UI (the folder holding index.html).
+
+    In order: COGNITRIX_FRONTEND_DIR; the desktop app's PyInstaller bundle;
+    frontend/dist in a source checkout (so a fresh `pnpm run build` wins in an
+    editable install); the copy shipped inside the pip/uv package.
+    """
+    override = os.environ.get('COGNITRIX_FRONTEND_DIR', '').strip()
+    if override:
+        return Path(override).expanduser()
     # A PyInstaller build (the desktop app's engine) unpacks bundled data
     # files under sys._MEIPASS; the spec copies frontend/dist to frontend/dist.
     bundle = getattr(sys, '_MEIPASS', None)
     if bundle:
         return Path(bundle) / 'frontend' / 'dist'
-    return BASE_DIR.joinpath('..', 'frontend', 'dist')
+    checkout = (BASE_DIR / '..' / 'frontend' / 'dist').resolve()
+    if (checkout / 'index.html').is_file():
+        return checkout
+    if (PACKAGED_FRONTEND_DIR / 'index.html').is_file():
+        return PACKAGED_FRONTEND_DIR
+    return checkout
 
 
 FRONTEND_BUILD_DIR = _frontend_build_dir()
