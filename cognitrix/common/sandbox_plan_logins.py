@@ -441,7 +441,10 @@ def prepare_codex(ws) -> None:
 def _adopt_handback(ws) -> None:
     from cognitrix.common.sandbox_work import SandboxWorkError
     user_id = ws.user_id
-    path = f'{ws.root}/{sp.handback_path("codex")}'
+    version = sp.version(user_id, 'codex')
+    # Only a renewal of the sign-in saved now: one of a removed or replaced
+    # sign-in (another account, maybe) is never taken up.
+    path = f'{ws.root}/{sp.handback_path("codex", version)}'
     with _renew_lock(_owner(user_id)):
         try:
             text = _read_b64(ws, path)
@@ -453,10 +456,11 @@ def _adopt_handback(ws) -> None:
         saved = _parse_time(sp.meta(user_id, 'codex').get('last_refresh'))
         theirs = _parse_time((data or {}).get('last_refresh'))
         if data is not None and theirs and (saved is None or theirs > saved):
-            sp.store(user_id, 'codex', json.dumps(data), expect=sp.version(user_id, 'codex'),
-                     meta=_codex_meta(data))
+            sp.store(user_id, 'codex', json.dumps(data), expect=version, meta=_codex_meta(data))
         try:
-            ws.run(f'rm -f {shlex.quote(path)}', None, 30, label='Tidy up a plan sign-in')
+            # This one, and any left from sign-ins that are gone.
+            ws.run(f'rm -f {shlex.quote(path)} {shlex.quote(ws.root)}/{sp.HANDBACK_DIR}/codex-handback-*.b64', None, 30,
+                   label='Tidy up a plan sign-in')
         except SandboxWorkError:
             pass
 

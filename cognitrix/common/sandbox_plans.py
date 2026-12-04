@@ -305,24 +305,28 @@ class PlanFile(str):
 
     cli: str
     path: str
+    version: str  # the saved sign-in it is a copy of
 
-    def __new__(cls, value: str, *, cli: str, path: str) -> PlanFile:
+    def __new__(cls, value: str, *, cli: str, path: str, version: str = '') -> PlanFile:
         obj = super().__new__(cls, value)
         obj.cli = cli
         obj.path = path
+        obj.version = version
         return obj
 
     def __reduce__(self):
-        return (_plan_file, (str(self), self.cli, self.path))
+        return (_plan_file, (str(self), self.cli, self.path, self.version))
 
 
-def _plan_file(value: str, cli: str, path: str) -> PlanFile:
-    return PlanFile(value, cli=cli, path=path)
+def _plan_file(value: str, cli: str, path: str, version: str = '') -> PlanFile:
+    return PlanFile(value, cli=cli, path=path, version=version)
 
 
-def handback_path(cli: str) -> str:
-    """Where (under the agent's home) a run leaves a sign-in it renewed."""
-    return f'{HANDBACK_DIR}/{cli}-handback.b64'
+def handback_path(cli: str, version: str) -> str:
+    """Where (under the agent's home) a run leaves a sign-in it renewed: named
+    by the saved sign-in it was a copy of, so a renewal of a removed or
+    replaced sign-in is never taken up."""
+    return f'{HANDBACK_DIR}/{cli}-handback-{re.sub(r"[^A-Za-z0-9_-]", "", version) or "none"}.b64'
 
 
 def plan_var(cli: str) -> str:
@@ -346,7 +350,7 @@ def env(user_id: Any, cli: str) -> dict[str, str]:
         return {spec.var: PlanValue(value, spec.hosts, spec.var, cli=cli)}
     import base64
     out: dict[str, str] = {plan_var(cli): PlanFile(base64.b64encode(value.encode()).decode(), cli=cli,
-                                                   path=spec.file)}
+                                                   path=spec.file, version=version(user_id, cli))}
     if cli == 'gemini':
         out['GOOGLE_GENAI_USE_GCA'] = 'true'
     return out
@@ -354,37 +358,48 @@ def env(user_id: Any, cli: str) -> dict[str, str]:
 
 def files_script(env: dict[str, Any]) -> tuple[str, str]:
     """Shell to put a command's sign-in files in place before it runs (taking
-    their variables out of its environment), and to take them away after. A
-    file the CLI renewed meanwhile is kept for the server (HANDBACK_DIR)."""
+    their variables out of its environment), and to take them away after.
+
+    Several runs of one agent can overlap (they share its home): each one
+    marks itself in ``~/.cognitrix-plans/<cli>-runs/<its pid>``, and the file
+    is removed only by the last one still running (marks of runs that died
+    without cleaning up don't count). A file a run renewed is handed back to
+    the server (HANDBACK_DIR) when that run ends."""
     import shlex
     before, after = [], []
     for var, value in env.items():
         if not isinstance(value, PlanFile) or value.cli not in PLAN_SIGNINS or not var.isidentifier():
             continue
+        cli = value.cli
         target = '"$HOME"/' + shlex.quote(value.path)
         folder = '"$HOME"/' + shlex.quote(value.path.rsplit('/', 1)[0])
-        label = PLAN_SIGNINS[value.cli].label
-        mark = f'__cgx_{value.cli}'
+        runs = f'"$HOME"/{HANDBACK_DIR}/{cli}-runs'
+        label = PLAN_SIGNINS[cli].label
+        mark = f'__cgx_{cli}'
         before.append(
-            f'( umask 077 && mkdir -p {folder} && printf %s "${var}" | base64 -d > {target}.cgx && '
-            f'mv -f {target}.cgx {target} ) || {{ echo "Could not set up the {label} plan sign-in." >&2; exit 1; }}\n'
+            f'( umask 077 && mkdir -p {folder} {runs} && : > {runs}/$$ && printf %s "${var}" | base64 -d > '
+            f'{target}.cgx.$$ && mv -f {target}.cgx.$$ {target} ) || '
+            f'{{ echo "Could not set up the {label} plan sign-in." >&2; exit 1; }}\n'
             f'{mark}=$(sha256sum < {target} 2>/dev/null)\nunset {var}\n')
-        if value.cli == 'gemini':
+        if cli == 'gemini':
             settings = '{"security": {"auth": {"selectedType": "oauth-personal"}}}'
             before.append(
-                f'( umask 007 && mkdir -p "$HOME"/{HANDBACK_DIR} && printf %s {shlex.quote(settings)} '
-                f'> "$HOME"/{GEMINI_SYSTEM_SETTINGS} )\n'
+                f'( umask 007 && printf %s {shlex.quote(settings)} > "$HOME"/{GEMINI_SYSTEM_SETTINGS}.$$ && '
+                f'mv -f "$HOME"/{GEMINI_SYSTEM_SETTINGS}.$$ "$HOME"/{GEMINI_SYSTEM_SETTINGS} )\n'
                 f'export GEMINI_CLI_SYSTEM_SETTINGS_PATH="$HOME"/{GEMINI_SYSTEM_SETTINGS}\n')
-            after.append(f'rm -f {target}\n')  # Google's refresh token doesn't change: nothing to hand back
-            continue
-        back = f'"$HOME"/{handback_path(value.cli)}'
-        # Renewed during the run: hand it back, base64 in short lines, readable
-        # by the computer's own user (the agent's group) for the server.
+        hand = ''
+        if cli != 'gemini':  # Google's refresh token doesn't change: nothing to hand back
+            back = f'"$HOME"/{handback_path(cli, value.version)}'
+            # Renewed during the run: hand it back, base64 in short lines,
+            # readable by the computer's own user (the agent's group).
+            hand = (f'if [ -s {target} ] && [ "$(sha256sum < {target} 2>/dev/null)" != "${mark}" ]; then '
+                    f'chmod 750 "$HOME"/{HANDBACK_DIR} && base64 < {target} > {back}.$$ && chmod 640 {back}.$$ && '
+                    f'mv -f {back}.$$ {back}; fi\n')
         after.append(
-            f'if [ -s {target} ] && [ "$(sha256sum < {target} 2>/dev/null)" != "${mark}" ]; then '
-            f'mkdir -p "$HOME"/{HANDBACK_DIR} && chmod 750 "$HOME"/{HANDBACK_DIR} && '
-            f'base64 < {target} > {back}.cgx && chmod 640 {back}.cgx && mv -f {back}.cgx {back}; fi; '
-            f'rm -f {target}\n')
+            f'rm -f {runs}/$$\n{hand}'
+            f'__cgx_left=0; for __cgx_f in {runs}/*; do [ -e "$__cgx_f" ] || continue; '
+            f'if kill -0 "${{__cgx_f##*/}}" 2>/dev/null; then __cgx_left=1; else rm -f "$__cgx_f"; fi; done\n'
+            f'[ "$__cgx_left" = 1 ] || rm -f {target}\n')
     return ''.join(before), ''.join(after)
 
 

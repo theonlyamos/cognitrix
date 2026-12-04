@@ -227,7 +227,7 @@ def test_a_codex_run_gets_the_sign_in_file_only_while_it_runs(box, monkeypatch):
                          'HOME': str(home), 'PATH': os.environ['PATH']}, capture_output=True, text=True)
     assert '"refresh_token": "r1"' in out.stdout and '[]' in out.stdout
     assert not (home / '.codex' / 'auth.json').exists()
-    assert not (home / sp.handback_path('codex')).exists()  # unchanged: nothing to hand back
+    assert not list((home / sp.HANDBACK_DIR).glob('codex-handback-*'))  # unchanged: nothing to hand back
 
 
 def test_codex_renewals_happen_in_one_place_and_a_runs_renewal_comes_back(box):
@@ -243,7 +243,7 @@ def test_codex_renewals_happen_in_one_place_and_a_runs_renewal_comes_back(box):
     assert json.loads(sp.token('u1', 'codex'))['tokens']['refresh_token'] == 'r2'  # not due again
     # A run renewed its copy anyway (a 401): the next run starts from it.
     later = (datetime.now(UTC) + timedelta(minutes=5)).strftime('%Y-%m-%dT%H:%M:%SZ')
-    back = Path(agent.root) / sp.handback_path('codex')
+    back = Path(agent.root) / sp.handback_path('codex', version)
     back.parent.mkdir(parents=True)
     renewed = {'auth_mode': 'chatgpt', 'last_refresh': later,
                'tokens': {'access_token': 'a3', 'refresh_token': 'r3', 'id_token': 'x'}}
@@ -397,3 +397,46 @@ def test_gemini_clis_sign_in_client_is_read_from_the_sandbox_once(box, tmp_path,
     runs = len(box.calls)
     assert logins._google_client('u1') == ('cid.apps.googleusercontent.com', 'client-secret')
     assert len(box.calls) == runs  # kept: the computer isn't asked again
+
+
+def test_a_handback_of_a_removed_sign_in_is_never_taken_up(box):
+    _sign_in_codex(box)
+    old_version = sp.version('u1', 'codex')
+    agent = FakeWs(Path(box.root).parent / 'agent-1', box.bin)
+    stale = Path(agent.root) / sp.handback_path('codex', old_version)
+    stale.parent.mkdir(parents=True)
+    later = (datetime.now(UTC) + timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    stale.write_text(base64.encodebytes(json.dumps({'auth_mode': 'chatgpt', 'last_refresh': later, 'tokens': {
+        'access_token': 'a', 'refresh_token': 'old-account', 'id_token': 'x'}}).encode()).decode())
+    # Removed, and signed in again (maybe another account): the old run's renewal is ignored.
+    sp.remove('u1', 'codex')
+    _sign_in_codex(box)
+    logins.prepare_codex(agent)
+    assert json.loads(sp.token('u1', 'codex'))['tokens']['refresh_token'] != 'old-account'
+
+
+def _run_with_plan(home: Path, env: dict, body: str) -> subprocess.Popen:
+    before, after = sp.files_script(env)
+    script = f'{before}trap {shlex.quote(after)} EXIT\ntrap "exit 143" TERM HUP INT\n{body}'
+    return subprocess.Popen(['bash', '-c', script], env={**{k: str(v) for k, v in env.items()}, 'HOME': str(home),
+                            'PATH': os.environ['PATH']}, stdout=subprocess.PIPE, text=True)
+
+
+def test_overlapping_runs_keep_the_sign_in_file_until_the_last_one_ends(tmp_path):
+    home = tmp_path / 'agent'
+    home.mkdir()
+    for cli in ('gemini', 'codex'):
+        value = base64.b64encode(b'{"refresh_token": "r"}').decode()
+        env = {sp.plan_var(cli): sp.PlanFile(value, cli=cli, path=sp.PLAN_SIGNINS[cli].file, version='v1')}
+        target = home / sp.PLAN_SIGNINS[cli].file
+        long = _run_with_plan(home, env, 'sleep 1.5; cat ' + shlex.quote(str(target)))
+        time.sleep(0.4)
+        short = _run_with_plan(home, env, 'true')
+        short.wait(10)
+        assert target.exists()  # the longer run still needs it
+        assert 'refresh_token' in long.communicate(timeout=10)[0]
+        assert not target.exists()  # the last one out removes it
+        # A run killed without cleaning up doesn't keep it there for good.
+        (home / sp.HANDBACK_DIR / f'{cli}-runs' / '999999').write_text('')
+        _run_with_plan(home, env, 'true').wait(10)
+        assert not target.exists()
