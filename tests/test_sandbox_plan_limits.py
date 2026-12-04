@@ -312,7 +312,7 @@ def test_a_saved_sandbox_api_key_never_wins_over_the_plan(monkeypatch):
     from cognitrix.common.key_proxy import HiddenValue
 
     sp.save('u1', 'claude', TOKEN)
-    monkeypatch.setattr(sw, 'sandbox_env', lambda user: {'ANTHROPIC_API_KEY': 'sk-ant-api03-saved',
+    monkeypatch.setattr(sw, 'sandbox_env', lambda user: {'ANTHROPIC_API_KEY': 'saved-api-key',
                                                           'ANTHROPIC_BASE_URL': 'https://elsewhere', 'OTHER': '1'})
     sent = {}
     monkeypatch.setattr(sw.SandboxWork, 'hide_keys', lambda self, env: env)
