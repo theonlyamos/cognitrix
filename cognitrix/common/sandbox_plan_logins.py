@@ -469,7 +469,7 @@ def _adopt_handback(ws) -> None:
 # Gemini CLI signs in with its own OAuth client: an installed app's client,
 # published in its source (packages/core/src/code_assist/oauth2.ts), which
 # Google treats as public. Cognitrix reads it from the Gemini CLI in the
-# sandbox image (so it follows Gemini CLI if that ever changes) and keeps it.
+# sandbox image (so it follows Gemini CLI if that ever changes).
 _GOOGLE_CLIENT_COMMAND = (
     'd=$(dirname "$(readlink -f "$(command -v gemini)")") && '
     'grep -rhoE --include="*.js" \'OAUTH_CLIENT_(ID|SECRET) = "[^"]+"\' "$d/.." 2>/dev/null | sort -u | head -4')
@@ -484,28 +484,13 @@ CODE_ASSIST = 'https://cloudcode-pa.googleapis.com/v1internal'
 CODE_ASSIST_META = {'ideType': 'IDE_UNSPECIFIED', 'platform': 'PLATFORM_UNSPECIFIED', 'pluginType': 'GEMINI'}
 
 
-def _client_file():
-    from pathlib import Path
-
-    from cognitrix.config import settings
-    return Path(settings.workdir) / 'gemini-cli-client.json'
-
-
 def _google_client(user_id: Any, *, box: Any = None, quiet: bool = False, start: bool = False) -> tuple[str, str]:
-    """Gemini CLI's OAuth client (id, secret): kept here once read from the
-    sandbox. ``start``: the sandbox may be started to read it (a sign-in the
+    """Gemini CLI's OAuth client (id, secret): kept in memory once read from
+    the sandbox (never written to disk; read again after a restart). ``start``: the sandbox may be started to read it (a sign-in the
     person asked for); otherwise only a computer that's already running."""
     global _google_client_cache
     if _google_client_cache:
         return _google_client_cache
-    from cognitrix.common.secret_box import SecretBoxError, seal, unseal
-    try:
-        kept = json.loads(unseal(json.loads(_client_file().read_text(encoding='utf-8'))['v']))
-        if kept.get('id') and kept.get('secret'):
-            _google_client_cache = (kept['id'], kept['secret'])
-            return _google_client_cache
-    except (OSError, ValueError, KeyError, TypeError, SecretBoxError):
-        pass
     if box is None and not start:
         from cognitrix.computer.sandbox.client import get_manager
         box = get_manager().existing(user_id)
@@ -523,10 +508,6 @@ def _google_client(user_id: Any, *, box: Any = None, quiet: bool = False, start:
         raise LoginError("Gemini CLI isn't in your sandbox computer, or its sign-in changed. Update the sandbox "
                          '(Settings, Computer) and try again.')
     _google_client_cache = (found['ID'], found['SECRET'])
-    path = _client_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({'v': seal(json.dumps({'id': found['ID'], 'secret': found['SECRET']}))}),
-                    encoding='utf-8')
     return _google_client_cache
 
 

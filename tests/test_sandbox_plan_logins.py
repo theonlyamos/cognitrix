@@ -392,8 +392,6 @@ def test_gemini_clis_sign_in_client_is_read_from_the_sandbox_once(box, tmp_path,
     (Path(box.bin) / 'gemini').symlink_to(pkg / 'gemini.js')
     monkeypatch.setattr(logins, '_google_client_cache', None)
     assert logins._google_client('u1', start=True) == ('cid.apps.googleusercontent.com', 'client-secret')
-    assert 'client-secret' not in logins._client_file().read_text()  # sealed
-    monkeypatch.setattr(logins, '_google_client_cache', None)
     runs = len(box.calls)
     assert logins._google_client('u1') == ('cid.apps.googleusercontent.com', 'client-secret')
     assert len(box.calls) == runs  # kept: the computer isn't asked again
