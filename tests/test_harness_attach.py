@@ -256,7 +256,7 @@ async def test_an_edit_with_new_uploads_answers_the_kept_message_once(monkeypatc
         return None
 
     monkeypatch.setattr(Session, 'save', no_save)
-    agent = Agent(name='Pip', system_prompt='Test', tools=[], llm=LLM(provider='openai', model='gpt-x'))
+    agent = Agent(name='Pip', system_prompt='Test', tools=[], llm=LLM(provider='openai', model='gpt-x', api_key='test'))
     session = Session(agent_id=str(agent.id))
     session.chat = [{'role': 'User', 'type': 'text', 'content': 'Old question', 'resume': True},
                     {'role': 'User', 'type': 'image', 'artifact': {'id': 'img_1'}, 'content': '[x]'}]
