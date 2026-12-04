@@ -2733,8 +2733,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                 title={teamOn
                   ? tr('ui.projects.teamOnHint', { count: chatProject?.agents?.length ?? 0 })
                   : tr('ui.projects.teamOffHint')}
+                aria-label={tr('ui.projects.team')}
                 className={cn(
-                  'inline-flex h-9 flex-none items-center gap-1.5 rounded-lg border px-2 text-[12px] md:h-7',
+                  'inline-grid h-9 w-9 flex-none place-items-center rounded-lg border md:h-7 md:w-7',
                   teamOn ? 'border-accent bg-accent/10 text-accent-ink' : 'border-line text-fg-dim hover:text-fg',
                 )}
               >
@@ -2742,7 +2743,6 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                   <circle cx="5.5" cy="5.5" r="2.2" /><circle cx="11" cy="6.5" r="1.8" />
                   <path d="M1.8 13c.4-2.2 1.9-3.6 3.7-3.6s3.3 1.4 3.7 3.6M9.2 10.1c.5-.4 1.1-.6 1.8-.6 1.5 0 2.7 1.1 3 3" />
                 </svg>
-                {tr('ui.projects.team')}
               </button>
             )}
           </ComposerMenu>
