@@ -130,6 +130,59 @@ describe('ComputerPanel', () => {
     expect(screen.getByRole('tab', { name: 'Researcher' })).toHaveAttribute('aria-selected', 'false');
   });
 
+  it('says a desktop opened from a preview has stopped, instead of showing another one', async () => {
+    lib.sandboxStatus.mockResolvedValue({
+      enabled: true, running: true, desktops: [{ name: 'b2', display: ':2', held_by: null, running: true }],
+    });
+    render(<ComputerPanel agents={agents} focusAgentId="A1" requestedDesktop="a1" onClose={() => {}} />);
+    expect(await screen.findByText(/Researcher's desktop isn't running any more/)).toBeInTheDocument();
+    expect(rfb.made.length).toBe(0);
+    expect(screen.queryByRole('button', { name: 'Take over' })).toBeNull();
+    fireEvent.click(screen.getByRole('tab', { name: 'Writer' }));
+    await waitFor(() => expect(rfb.made.length).toBe(1));
+    expect(screen.queryByText(/isn't running any more/)).toBeNull();
+  });
+
+  it('keeps the tab you picked when the first desktop goes and comes back', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const a1 = { name: 'a1', display: ':1', held_by: null, running: true };
+      const b2 = { name: 'b2', display: ':2', held_by: null, running: true };
+      lib.sandboxStatus.mockResolvedValue({ enabled: true, running: true, desktops: [a1, b2] });
+      render(<ComputerPanel agents={agents} focusAgentId="A1" focusDesktop="a1" onClose={() => {}} />);
+      expect(await screen.findByRole('tab', { name: 'Researcher' })).toHaveAttribute('aria-selected', 'true');
+      fireEvent.click(screen.getByRole('tab', { name: 'Writer' }));
+      lib.sandboxStatus.mockResolvedValue({ enabled: true, running: true, desktops: [b2] });
+      await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+      lib.sandboxStatus.mockResolvedValue({ enabled: true, running: true, desktops: [a1, b2] });
+      await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+      expect(await screen.findByRole('tab', { name: 'Researcher' })).toHaveAttribute('aria-selected', 'false');
+      expect(screen.getByRole('tab', { name: 'Writer' })).toHaveAttribute('aria-selected', 'true');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("teaches on a project's shared desktop with the chat's agent", async () => {
+    lib.sandboxStatus.mockResolvedValue({
+      enabled: true, running: true, desktops: [{ name: 'project-p1', display: ':1', held_by: null, running: true }],
+    });
+    lib.startTeaching.mockResolvedValue('full');
+    lib.teachingStatus.mockResolvedValue({ recording: true, steps: [], text: '' });
+    lib.stopTeaching.mockResolvedValue({ steps: [{ kind: 'click', app: 'chromium', target: 'link' }], text: '' });
+    lib.draftTaughtSkill.mockResolvedValue({ name: 'x', description: 'x', body: 'x' });
+    render(<ComputerPanel agents={agents} focusDesktop="project-p1" desktopLabels={{ 'project-p1': 'Website' }}
+      desktopAgents={{ 'project-p1': 'b2' }} onClose={() => {}} />);
+    await waitFor(() => expect(rfb.made.length).toBe(1));
+    fireEvent.click(screen.getByRole('button', { name: 'Teach a task' }));
+    await waitFor(() => expect(lib.startTeaching).toHaveBeenCalledWith('project-p1'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Done' }));
+    await screen.findByRole('dialog', { name: 'Teach a task' });
+    fireEvent.click(screen.getByRole('button', { name: 'Write the skill' }));
+    await waitFor(() => expect(lib.draftTaughtSkill).toHaveBeenCalledWith(
+      expect.objectContaining({ desktop: 'project-p1', agentId: 'b2' })));
+  });
+
   it('teaches a task: records while you show it, then writes and saves a skill', async () => {
     lib.sandboxStatus.mockResolvedValue({
       enabled: true, running: true, desktops: [{ name: 'a1', display: ':1', held_by: null, running: true }],

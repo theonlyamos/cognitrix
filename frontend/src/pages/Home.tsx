@@ -775,8 +775,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
 
   // While the panel is open or the agent is working, keep an eye on whether
   // its desktop is running, so the live preview appears and goes by itself.
+  // Workers keep going after the lead's turn ends, so watch while a swarm runs.
+  const swarmWorking = chatSwarms.swarms.some((s) => s.status === 'running');
   useEffect(() => {
-    if (!sandboxOn || !(sidebarOpen || busy)) return;
+    if (!sandboxOn || !(sidebarOpen || busy || swarmWorking)) return;
     let alive = true;
     const check = () => {
       if (document.hidden) return;
@@ -785,7 +787,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     check();
     const timer = window.setInterval(check, 5000);
     return () => { alive = false; window.clearInterval(timer); };
-  }, [sandboxOn, sidebarOpen, busy]);
+  }, [sandboxOn, sidebarOpen, busy, swarmWorking]);
 
   // Ctrl+. (Cmd+. on a Mac) opens and closes the panel.
   useEffect(() => {
@@ -967,6 +969,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const draftProjectRef = useRef<string | null>(null);
   draftProjectRef.current = draftProject;
   const [adoptedProject, setAdoptedProject] = useState<{ sid: string; pid: string } | null>(null);
+  // The project of a chat the chat list leaves out (a swarm worker's), from
+  // its Swarm card or the chat itself.
+  const [sessionProject, setSessionProject] = useState<{ sid: string; pid: string } | null>(null);
   useEffect(() => {
     if (!activeSessionId || !draftProjectRef.current) return;
     // A new chat adopting its id keeps the project; opening another chat drops the draft.
@@ -983,7 +988,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   }, [draftProject, projectsList, agentId, activeSessionId]);
   const chatProjectId = activeSessionId
     ? (allChatsData?.find((c) => c.id === activeSessionId)?.project_id
-      ?? (adoptedProject?.sid === activeSessionId ? adoptedProject.pid : null))
+      ?? (adoptedProject?.sid === activeSessionId ? adoptedProject.pid : null)
+      ?? (sessionProject?.sid === activeSessionId ? sessionProject.pid : null))
     : draftProject;
   const chatProject = chatProjectId ? projectsList.find((p) => p.id === chatProjectId) ?? null : null;
   // The chat's computer: in a project set to one shared sandbox every agent
@@ -996,27 +1002,33 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     [desktops, chatDesktopName],
   );
   // Other agents working for this chat (a project team's or a swarm's
-  // workers) on their own desktops, while they work.
+  // workers), on the desktop the server says each one's turns use, only
+  // while it works: a planned or queued part has no screen yet.
   const workerDesktops = useMemo(() => {
-    if (projectDesktop) return [];
     const out: SidebarDesktop[] = [];
     const seen = new Set(chatDesktopName ? [chatDesktopName] : []);
     for (const swarm of chatSwarms.swarms) {
+      if (swarm.status !== 'running') continue;
       for (const w of swarm.workers) {
-        if (!w.agent_id || !['queued', 'running', 'reviewing'].includes(w.status)) continue;
-        const name = desktopName(w.agent_id);
+        const name = w.desktop;
+        if (!name || seen.has(name) || !['running', 'reviewing'].includes(w.status)) continue;
         const desk = desktops.find((d) => d.running && d.name === name);
-        if (!desk || seen.has(name)) continue;
+        if (!desk) continue;
         seen.add(name);
         out.push({ name, label: w.agent_name || w.agent_id, heldBy: desk.held_by });
       }
     }
     return out;
-  }, [projectDesktop, chatDesktopName, chatSwarms.swarms, desktops]);
+  }, [chatDesktopName, chatSwarms.swarms, desktops]);
   // Names the computer panel shows for project desktops.
   const projectDesktopLabels = useMemo(
     () => Object.fromEntries(projectsList.map((p) => [desktopName(`project-${p.id}`), p.name])),
     [projectsList],
+  );
+  // Teach a task on the project's desktop drafts with this chat's agent.
+  const projectDesktopAgents = useMemo<Record<string, string>>(
+    () => (projectDesktop && agentId ? { [projectDesktop]: agentId } : {}),
+    [projectDesktop, agentId],
   );
   // Which desktop the computer panel shows first (Open on a worker's preview).
   const [computerFocus, setComputerFocus] = useState<string | null>(null);
@@ -1064,7 +1076,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     if (busyRef.current) return;
     setTeamOn(null);
     teamPickedRef.current = null;
-    getChatTeam(activeSessionId).then((v) => { if (teamSeq.current === seq) setTeamOn(v.on); }).catch(() => {});
+    const sid = activeSessionId;
+    getChatTeam(sid).then((v) => {
+      if (v.project_id) setSessionProject({ sid, pid: v.project_id });
+      if (teamSeq.current === seq) setTeamOn(v.on);
+    }).catch(() => {});
   }, [activeSessionId]);
   const toggleTeam = useCallback(async () => {
     const next = !teamRef.current;
@@ -2126,7 +2142,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
 
   // A swarm worker's chat is not in the chat list; it opens from the Swarm card.
   const openWorkerChat = (chatId: string) => {
-    const worker = chatSwarms.swarms.flatMap((s) => s.workers).find((w) => w.chat_id === chatId);
+    const swarm = chatSwarms.swarms.find((s) => s.workers.some((w) => w.chat_id === chatId));
+    const worker = swarm?.workers.find((w) => w.chat_id === chatId);
+    // Workers work in the lead chat's project (its shared computer too).
+    const pid = swarm?.project_id || chatProjectId;
+    if (pid) setSessionProject({ sid: chatId, pid });
     if (!isWideScreen()) setSidebar(false);
     openChat({ id: chatId, kind: 'agent', agent_id: worker?.agent_id || agentId } as ChatSummary);
   };
@@ -3113,7 +3133,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         ) : computerOpen ? (chatPcDevice
           ? <PcScreenPanel device={chatPcDevice} onClose={closeStage} />
           : <ComputerPanel agents={agents.map((a) => ({ id: String(a.id), name: a.name }))} focusAgentId={agentId}
-            focusDesktop={computerFocus ?? chatDesktopName} desktopLabels={projectDesktopLabels}
+            focusDesktop={chatDesktopName} requestedDesktop={computerFocus}
+            desktopLabels={projectDesktopLabels} desktopAgents={projectDesktopAgents}
             takeOverRequest={takeOverRequest} onTakeOverStarted={() => setTakeOverRequest(null)} onClose={closeStage} />
         ) : null;
 
@@ -3535,8 +3556,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           <ComputerPanel
             agents={agents.map((a) => ({ id: String(a.id), name: a.name }))}
             focusAgentId={agentId}
-            focusDesktop={computerFocus ?? chatDesktopName}
+            focusDesktop={chatDesktopName}
+            requestedDesktop={computerFocus}
             desktopLabels={projectDesktopLabels}
+            desktopAgents={projectDesktopAgents}
             takeOverRequest={takeOverRequest}
             onTakeOverStarted={() => setTakeOverRequest(null)}
             onClose={closeRightSide}

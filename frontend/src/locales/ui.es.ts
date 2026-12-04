@@ -2027,6 +2027,8 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.computerPanel.agentDesktop": "Escritorio del agente",
   "ui.computerPanel.agentDesktops": "Escritorios de los agentes",
   "ui.computerPanel.agentnameSScreen": "Pantalla de {agentName}",
+  "ui.computerPanel.desktopGone": "El escritorio de {name} ya no está en marcha.",
+  "ui.computerPanel.pickAnotherDesktop": "Elige otro escritorio arriba.",
   "ui.computerPanel.agentsComputer": "Equipo de los agentes",
   "ui.computerPanel.cancel": "Cancelar",
   "ui.computerPanel.close": "Cerrar",

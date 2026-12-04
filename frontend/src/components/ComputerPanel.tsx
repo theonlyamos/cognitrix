@@ -17,13 +17,19 @@ interface PanelAgent {
 /** The agents' sandboxed computer: one desktop per agent, watched live, with
  *  Take over / Hand back. While a person has control the agent waits and
  *  sees nothing of what they do. */
-export function ComputerPanel({ agents, focusAgentId, focusDesktop, desktopLabels, takeOverRequest, onTakeOverStarted, onClose, onBack }: {
+export function ComputerPanel({
+  agents, focusAgentId, focusDesktop, requestedDesktop, desktopLabels, desktopAgents, takeOverRequest, onTakeOverStarted, onClose, onBack,
+}: {
   agents: PanelAgent[];
   focusAgentId?: string | null;
-  /** Show this desktop first (a project's shared one, or a worker's); wins over focusAgentId. */
+  /** Show this desktop first when it runs (the chat's own, such as a project's shared one); wins over focusAgentId. */
   focusDesktop?: string | null;
+  /** The person asked for this desktop (Open on a preview): show it, or say it's gone, never another one instead. */
+  requestedDesktop?: string | null;
   /** Names for desktops that aren't one agent's, such as a project's shared computer. */
   desktopLabels?: Record<string, string>;
+  /** The agent working on a desktop that isn't named after it (a project's shared one), for Teach a task. */
+  desktopAgents?: Record<string, string>;
   /** An agent asked you to take over (Take over on its card): open this desktop with you in control. */
   takeOverRequest?: { desktop: string; at: number } | null;
   /** Called once that take over has been started, so it isn't repeated. */
@@ -52,27 +58,36 @@ export function ComputerPanel({ agents, focusAgentId, focusDesktop, desktopLabel
 
   const desktops = useMemo(() => status?.desktops ?? [], [status]);
   const focusName = focusDesktop || (focusAgentId ? desktopName(focusAgentId) : null);
-  // Asking for another desktop (Open on another agent's preview) shows it,
-  // once it is listed; picking a tab afterwards still works.
-  const focusListed = !!focusDesktop && desktops.some((d) => d.name === focusDesktop);
+  // The person chose the shown desktop (a tab, Open on a preview, an agent's
+  // take-over request): it stays shown, and if it stops the panel says so
+  // instead of switching to another desktop.
+  const [chosen, setChosen] = useState(false);
+  const choose = useCallback((name: string) => { setSelected(name); setChosen(true); }, []);
+  // Each request is taken once, so a later tab pick isn't undone.
+  const takenRequest = useRef<string | null>(null);
   useEffect(() => {
-    if (focusDesktop && focusListed) setSelected(focusDesktop);
-  }, [focusDesktop, focusListed]);
+    if (!requestedDesktop || takenRequest.current === requestedDesktop) return;
+    takenRequest.current = requestedDesktop;
+    choose(requestedDesktop);
+  }, [requestedDesktop, choose]);
   useEffect(() => {
+    if (chosen) return;
     if (selected && desktops.some((d) => d.name === selected)) return;
     const pick = desktops.find((d) => d.name === focusName) ?? desktops[0];
     if (pick) setSelected(pick.name);
-  }, [desktops, focusName, selected]);
+  }, [desktops, focusName, selected, chosen]);
   // Show the desktop an agent asked you to take over.
   const takeOverName = takeOverRequest?.desktop ?? null;
   useEffect(() => {
-    if (takeOverName && desktops.some((d) => d.name === takeOverName)) setSelected(takeOverName);
-  }, [desktops, takeOverName]);
+    if (takeOverName && desktops.some((d) => d.name === takeOverName)) choose(takeOverName);
+  }, [desktops, takeOverName, choose]);
 
   const label = (d: SandboxDesktop) => desktopLabels?.[d.name]
     ?? agents.find((a) => desktopName(a.id) === d.name)?.name ?? (d.name === 'main' ? 'Shared' : d.name);
-  const agentIdOf = (d: SandboxDesktop) => agents.find((a) => desktopName(a.id) === d.name)?.id ?? null;
+  const agentIdOf = (d: SandboxDesktop) => desktopAgents?.[d.name] ?? agents.find((a) => desktopName(a.id) === d.name)?.id ?? null;
   const current = desktops.find((d) => d.name === selected) ?? null;
+  // The chosen desktop has stopped (or never started): say so, and offer the others.
+  const gone = chosen && !!selected && !!status && !current;
 
   // Expand fills the app window; Full screen then takes the whole monitor.
   // On a phone the panel already fills the window, so Expand goes straight to
@@ -130,8 +145,8 @@ export function ComputerPanel({ agents, focusAgentId, focusDesktop, desktopLabel
       <CloseIcon />
     </button>
   );
-  const tabs = desktops.length > 1 && (
-    <DesktopTabs desktops={desktops} selected={selected} label={label} onSelect={setSelected} />
+  const tabs = (desktops.length > 1 || (gone && desktops.length > 0)) && (
+    <DesktopTabs desktops={desktops} selected={selected} label={label} onSelect={choose} />
   );
   const oneBar = expanded && !!current;
 
@@ -189,8 +204,14 @@ export function ComputerPanel({ agents, focusAgentId, focusDesktop, desktopLabel
             {tr('ui.computerPanel.theSandboxedComputerIsOff')}{' '}<code>COGNITRIX_COMPUTER_SANDBOX=docker</code>{' '}{tr('ui.computerPanel.needsDocker')}
           </p>
         )}
-        {status?.enabled && !current && status.asleep && !status.error && <AsleepNote desktop={focusName} onWoken={load} />}
-        {status?.enabled && !current && !(status.asleep && !status.error) && (
+        {status?.enabled && gone && !status.asleep && (
+          <p role="status" className="p-4 text-[12.5px] leading-relaxed text-fg-dim">
+            {tr('ui.computerPanel.desktopGone', { name: desktopLabels?.[selected!] ?? agents.find((a) => desktopName(a.id) === selected)?.name ?? selected! })}
+            {desktops.length > 0 && <>{' '}{tr('ui.computerPanel.pickAnotherDesktop')}</>}
+          </p>
+        )}
+        {status?.enabled && !current && status.asleep && !status.error && <AsleepNote desktop={selected ?? focusName} onWoken={load} />}
+        {status?.enabled && !current && !gone && !(status.asleep && !status.error) && (
           <p className="p-4 text-[12.5px] leading-relaxed text-fg-dim">
             {status.error || tr('ui.computerPanel.nothingToShowYetThe')}
           </p>
@@ -215,7 +236,7 @@ export function ComputerPanel({ agents, focusAgentId, focusDesktop, desktopLabel
                 {desktops.length > 1 && (
                   <>
                     <div className="min-w-0 max-md:hidden side:hidden">{tabs}</div>
-                    <DesktopSelect desktops={desktops} selected={selected} label={label} onSelect={setSelected} className="md:hidden side:block side:max-w-[84px] side:px-1 side:text-[11.5px]" />
+                    <DesktopSelect desktops={desktops} selected={selected} label={label} onSelect={choose} className="md:hidden side:block side:max-w-[84px] side:px-1 side:text-[11.5px]" />
                   </>
                 )}
               </>

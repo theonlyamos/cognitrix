@@ -2026,6 +2026,8 @@ const uiEn = {
   "ui.computerPanel.agentDesktop": "Agent desktop",
   "ui.computerPanel.agentDesktops": "Agent desktops",
   "ui.computerPanel.agentnameSScreen": "{agentName}'s screen",
+  "ui.computerPanel.desktopGone": "{name}'s desktop isn't running any more.",
+  "ui.computerPanel.pickAnotherDesktop": "Pick another desktop above.",
   "ui.computerPanel.agentsComputer": "Agents' computer",
   "ui.computerPanel.cancel": "Cancel",
   "ui.computerPanel.close": "Close",
