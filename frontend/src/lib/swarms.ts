@@ -29,6 +29,8 @@ export interface SwarmWorker {
   instead_of?: string;
   /** A planned part: what will happen because its agent's coding CLI can't run here. */
   cli_note?: string;
+  /** The sandbox desktop its turns use while it works ('' before it starts, or on a paired PC). */
+  desktop?: string;
 }
 
 export interface Swarm {

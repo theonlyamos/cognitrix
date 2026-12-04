@@ -81,8 +81,33 @@ export async function updateCodingCli(key: string, force = false): Promise<Updat
 /** Plan sign-ins for the CLIs in the person's sandbox computer
  *  (/computer/sandbox/plan-signins, cognitrix/common/sandbox_plans.py).
  *  The token never comes back, only its last four characters. */
+/** A Codex or Gemini CLI sign-in under way: the link to open (and, for
+ *  Codex, the code to type there). */
+export interface PlanLogin {
+  state: 'waiting' | 'failed';
+  url: string;
+  code: string;
+  error: string;
+  expires_at: string;
+}
+
+export interface PlanSignIn {
+  harness: string;
+  /** token: a pasted token (Claude Code); codex: ChatGPT device code; google: Google's code page. */
+  kind?: 'token' | 'codex' | 'google';
+  saved: boolean;
+  unreadable?: boolean;
+  /** Token's last four characters, or the account's email. */
+  hint: string;
+  saved_at: string | null;
+  plan?: string;
+  /** Why a saved sign-in stopped working (the provider refused a renewal). */
+  problem?: string;
+  login?: PlanLogin | null;
+}
+
 export interface PlanSignIns {
-  clis: Record<string, { harness: string; saved: boolean; unreadable?: boolean; hint: string; saved_at: string | null }>;
+  clis: Record<string, PlanSignIn>;
   /** Whether other keys reach the sandbox hidden; plan tokens always do. */
   hiding?: boolean;
 }
@@ -97,4 +122,23 @@ export async function savePlanSignIn(cli: string, token: string): Promise<PlanSi
 
 export async function removePlanSignIn(cli: string): Promise<PlanSignIns> {
   return (await api.delete<PlanSignIns>(`/computer/sandbox/plan-signins/${encodeURIComponent(cli)}`)).data;
+}
+
+/** Start signing Codex (ChatGPT device code, in the sandbox) or Gemini CLI
+ *  (Google's code page) in to the person's plan. */
+export async function startPlanLogin(cli: string): Promise<PlanSignIns> {
+  return (await api.post<PlanSignIns>(`/computer/sandbox/plan-signins/${encodeURIComponent(cli)}/login`)).data;
+}
+
+export async function checkPlanLogin(cli: string): Promise<PlanSignIns> {
+  return (await api.get<PlanSignIns>(`/computer/sandbox/plan-signins/${encodeURIComponent(cli)}/login`)).data;
+}
+
+export async function cancelPlanLogin(cli: string): Promise<PlanSignIns> {
+  return (await api.delete<PlanSignIns>(`/computer/sandbox/plan-signins/${encodeURIComponent(cli)}/login`)).data;
+}
+
+/** The code Google showed after the person signed in (Gemini CLI). */
+export async function finishPlanLogin(cli: string, code: string): Promise<PlanSignIns> {
+  return (await api.post<PlanSignIns>(`/computer/sandbox/plan-signins/${encodeURIComponent(cli)}/code`, { code })).data;
 }

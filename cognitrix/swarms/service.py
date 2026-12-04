@@ -2401,9 +2401,48 @@ def _last_step(run: Any) -> str:
     return ''
 
 
+# A worker has a sandbox desktop only once it is working: a planned or queued
+# part hasn't started, so no screen belongs to its job yet.
+_ON_SCREEN = ('running', 'reviewing')
+
+
+async def _worker_desktops(swarm: SwarmRun, workers: list[SwarmWorker]) -> dict[str, str]:
+    """The sandbox desktop each working worker's turns use, by worker name.
+
+    The same rule the engine follows (projects/context.py sandbox_identity):
+    a project on one shared sandbox works on the project's desktop, any other
+    worker on its own agent's. An editing worker on the lead's paired PC has
+    no sandbox desktop."""
+    if swarm.status != 'running' or not any(w.status in _ON_SCREEN for w in workers):
+        return {}
+    from cognitrix.computer.sandbox import desktop_name
+
+    target = dict(swarm.target or {})
+    project_id = swarm.project_id or str(target.get('project_id') or '')
+    shared = ''
+    if project_id:
+        try:
+            from cognitrix.projects.store import project_of
+
+            project = await project_of(swarm.user_id, project_id)
+            if project is not None and str(project.computer or '') == 'sandbox':
+                shared = desktop_name(f'project-{project_id}')
+        except Exception:
+            logger.debug('Could not read the project of swarm %s', swarm.id, exc_info=True)
+    out: dict[str, str] = {}
+    for worker in workers:
+        if worker.status not in _ON_SCREEN:
+            continue
+        if target.get('computer') and worker.may_edit:
+            continue
+        out[worker.name] = shared or desktop_name(worker.agent_id or swarm.agent_id)
+    return out
+
+
 async def public_swarm(swarm: SwarmRun) -> dict[str, Any]:
     workers = await workers_of(str(swarm.id))
     live = _LIVE.get(str(swarm.id))
+    desktops = await _worker_desktops(swarm, workers)
     return {
         'id': str(swarm.id), 'session_id': swarm.session_id, 'agent_id': swarm.agent_id,
         'agent_name': swarm.agent_name, 'title': swarm.title, 'mode': swarm.mode, 'status': swarm.status,
@@ -2412,6 +2451,7 @@ async def public_swarm(swarm: SwarmRun) -> dict[str, Any]:
         'ledger': ledger(swarm, workers), 'task_id': swarm.task_id, 'run_id': swarm.run_id,
         'started_at': swarm.started_at, 'finished_at': swarm.finished_at,
         'workers': [{**public_worker(w, live, full_brief=swarm.status == 'planned'),
+                     'desktop': desktops.get(w.name, ''),
                      **({'cli_note': await _plan_note(swarm, w)} if swarm.status == 'planned' else {})}
                     for w in workers],
         'project_id': swarm.project_id,

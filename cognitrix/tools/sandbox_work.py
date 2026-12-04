@@ -166,6 +166,11 @@ def sb_coding_agent(ws: sw.SandboxWork, which: str, run_mode: str, model: str | 
         working_dir = sw.to_sandbox_path(ws, working_dir)
         from cognitrix.common.sandbox_plans import UnreadableSignIn
         try:
+            if key in ('codex', 'gemini') and sw.plan_in_use(key, ws.user_id):
+                # Renew the sign-in here first when that's due, so the run
+                # rarely has to ask (it would ask Cognitrix, too).
+                from cognitrix.common.sandbox_plan_logins import prepare
+                prepare(ws.user_id, key)
             env = sw.cli_env(key, ws.user_id)
         except UnreadableSignIn as e:
             return f'Error: {e}'

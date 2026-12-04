@@ -114,6 +114,8 @@ export async function moveChatToProject(sessionId: string, projectId: string | n
 
 /** Project team: the chat's agent leads the project's agents (two or more). */
 export interface ChatTeam {
+  /** The chat's project, also for chats the chat list leaves out (swarm workers). */
+  project_id?: string | null;
   on: boolean;
   available: boolean;
   team: { id: string; name: string }[];

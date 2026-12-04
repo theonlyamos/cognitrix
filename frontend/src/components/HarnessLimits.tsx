@@ -152,7 +152,8 @@ export function LimitsGauge({ provider }: { provider: string | null | undefined 
         className={cn(composerBtn, open && 'bg-panel-2 text-fg', tone !== 'ok' && TONE_TEXT[tone])}
       >
         <Ring used={used} />
-        <span className={cn('tabular-nums', tone === 'ok' && 'hidden sm:inline')}>{label}</span>
+        {/* Just the number in the chat box; the full reading is in the tooltip. */}
+        <span aria-hidden className={cn('tabular-nums', tone === 'ok' && 'hidden sm:inline')}>{cli.hit ? label : `${top ? left(top) : 100}%`}</span>
       </button>
       {open && (
         <>

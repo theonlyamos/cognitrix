@@ -505,12 +505,18 @@ class SandboxWork:
     def run(self, command: str, cwd: str | None = None, timeout: float = 120, background: bool = False,
             env: dict | None = None, stdin: str | None = None, label: str | None = None) -> dict:
         # The person's saved variables (Settings, Computer), then the call's own.
-        from cognitrix.common.sandbox_plans import competing_for, without_competing
+        import shlex
+
+        from cognitrix.common.sandbox_plans import competing_for, files_script, without_competing
         base = {**cognitrix_cli_env(), **self._main_assistant_env()} if runs_cognitrix(command) else {}
         # A plan sign-in in the call's env: nothing the person saved, nor the
         # computer's own environment, may win over it.
         merged = self.hide_keys(without_competing({**base, **sandbox_env(self.user_id), **(env or {})}))
         drop = competing_for(env or {})
+        # Codex's and Gemini CLI's sign-in files: there only while the command runs.
+        before, after = files_script(env or {})
+        if before:
+            command = f'{before}trap {shlex.quote(after)} EXIT\ntrap "exit 143" TERM HUP INT\n{command}'
         if drop:
             command = f"unset {' '.join(drop)}\n{command}"
         body = {'command': command, 'cwd': cwd, 'timeout': timeout, 'background': background,
@@ -1057,14 +1063,16 @@ def _pick_cli(which: str, user_id: Any) -> str:
             if key in allowed and cli_env(key, user_id):
                 return key
         names = ', '.join(CLIS[k].label for k in SANDBOX_CLIS if k in allowed)
-        raise CodingAgentError(f'No API key is saved for the coding agents in the sandbox ({names}). Add an '
-                               'Anthropic, OpenAI or Google key in Settings, Models and keys.')
+        raise CodingAgentError(f'No API key or plan sign-in is saved for the coding agents in the sandbox ({names}). '
+                               'Add an Anthropic, OpenAI or Google key, or sign in with your plan, in Settings, '
+                               'Models and keys.')
     if which not in SANDBOX_CLIS:
         raise CodingAgentError(f'{CLIS[which].label} is not in the sandbox. Use one of: {", ".join(SANDBOX_CLIS)}.')
     if not cli_env(which, user_id):
         provider = PROVIDER_LABELS[CLI_KEYS[which][0][0]]
-        plan = (' or a Claude Code plan sign-in for the sandbox (Settings, Models and keys, Coding agent CLIs)'
-                if which == 'claude' else '')
+        from cognitrix.common.sandbox_plans import PLAN_SIGNINS
+        plan = (f' or a {PLAN_SIGNINS[which].label} plan sign-in for the sandbox (Settings, Models and keys, Coding '
+                'agent CLIs)' if which in PLAN_SIGNINS else '')
         raise CodingAgentError(f'{CLIS[which].label} in the sandbox needs {provider} API key{plan}. Add one in '
                                'Settings, Models and keys.')
     return which

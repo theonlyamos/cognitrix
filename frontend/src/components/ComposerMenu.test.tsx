@@ -45,6 +45,23 @@ describe('ComposerMenu', () => {
     expect(screen.getByRole('menu')).toBeInTheDocument();
   });
 
+  it('shows compact chips: effort as a letter, switches as icons only', () => {
+    setup({
+      reasoning: 'xhigh',
+      swarm: { on: true, onToggle: vi.fn() },
+      sandbox: { on: true, available: true, onToggle: vi.fn() },
+      fast: { on: true, onToggle: vi.fn() },
+    });
+    const effort = screen.getByRole('button', { name: /Reasoning/i });
+    expect(effort).toHaveTextContent(/^XH$/);
+    expect(effort.getAttribute('title')).toMatch(/extra high/i);
+    for (const name of ['Turn off helpers', 'Turn off run in sandbox', 'Turn off fast mode']) {
+      const b = screen.getByRole('button', { name: new RegExp(name, 'i') });
+      expect(b.textContent).toBe('');
+      expect(b.getAttribute('title')).toBeTruthy();
+    }
+  });
+
   it('closes on Escape', async () => {
     const user = userEvent.setup();
     setup();

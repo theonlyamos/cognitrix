@@ -69,6 +69,24 @@ describe('ChatSidebar', () => {
     expect(props.onDeny).toHaveBeenCalledWith('r1');
   });
 
+  it("shows a project's shared computer under the project's name", async () => {
+    const user = userEvent.setup();
+    const props = setup({ desktop: 'project-p1', desktopLabel: 'Website' });
+    const computer = screen.getByRole('region', { name: 'Computer' });
+    expect(within(computer).getByText("Website's shared computer")).toBeInTheDocument();
+    await user.click(within(computer).getByRole('button', { name: "Open Website's computer" }));
+    expect(props.onOpenComputer).toHaveBeenCalledWith('project-p1');
+  });
+
+  it("shows the desktops of other agents working for the chat, even while the chat's own is idle", async () => {
+    const user = userEvent.setup();
+    const props = setup({ desktop: null, otherDesktops: [{ name: 'coder', label: 'Coder', heldBy: null }] });
+    const computer = screen.getByRole('region', { name: 'Computer' });
+    expect(within(computer).getByText("Coder's desktop")).toBeInTheDocument();
+    await user.click(within(computer).getByRole('button', { name: "Open Coder's computer" }));
+    expect(props.onOpenComputer).toHaveBeenCalledWith('coder');
+  });
+
   it('leaves the computer section out while the computer is idle or off', () => {
     setup({ desktop: null });
     expect(screen.queryByRole('region', { name: 'Computer' })).toBeNull();

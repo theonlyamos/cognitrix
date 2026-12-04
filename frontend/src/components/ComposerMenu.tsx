@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { REASONING_LEVELS, reasoningLabel } from '@/lib/reasoning';
+import { REASONING_LEVELS, reasoningLabel, reasoningShort } from '@/lib/reasoning';
 import { cn } from '@/lib/utils';
 import { composerBtn, composerDanger, composerIconBtn, composerPopover, composerWarn } from '@/components/composerStyles';
 import { tr } from '@/lib/i18n';
@@ -20,9 +20,6 @@ const WavesIcon = () => svg(<path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4" />)
 const FastIcon = ({ size = 15 }: { size?: number }) => svg(<><path d="M13 19l9-7-9-7v14z" /><path d="M2 19l9-7-9-7v14z" /></>, size);
 /** Reasoning effort: stacked lines, "how much thinking". */
 const EffortIcon = ({ size = 15 }: { size?: number }) => svg(<path d="M4 18h2M4 14h5M4 10h9M4 6h14" />, size);
-const ChevronIcon = ({ open }: { open: boolean }) => (
-  <svg aria-hidden width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" className={cn('flex-none transition-transform', open && 'rotate-180')}><path d="M6 9l6 6 6-6" /></svg>
-);
 
 function Switch({ on, tone }: { on: boolean; tone: 'danger' | 'warn' | 'accent' }) {
   return (
@@ -71,8 +68,8 @@ function EffortChip({ value, onChange }: { value: string; onChange: (value: stri
         className={cn(composerBtn, open && 'bg-panel-2 text-fg')}
       >
         <EffortIcon size={15} />
-        <span className="hidden sm:inline">{label}</span>
-        <ChevronIcon open={open} />
+        {/* Icon + first letter(s); the full level is in the tooltip. */}
+        <span aria-hidden className="text-[12px] font-semibold tracking-[0.02em]">{reasoningShort(value)}</span>
       </button>
       {open && (
         <div role="listbox" aria-label={tr('ui.composerMenu.reasoningLevel')} className="absolute bottom-full left-0 z-50 mb-2 min-w-[9.5rem] rounded-xl border border-line bg-panel p-1 shadow-lg">
@@ -338,10 +335,9 @@ export default function ComposerMenu(p: Props) {
           onClick={p.fast.onToggle}
           title={tr('ui.composerMenu.fastModeIsOnClick')}
           aria-label={tr('ui.composerMenu.turnOffFastMode')}
-          className={cn(composerBtn, 'text-accent-ink')}
+          className={cn(composerIconBtn, 'bg-accent/10 text-accent-ink hover:bg-accent/20 hover:text-accent-ink')}
         >
           <FastIcon size={15} />
-          <span className="hidden sm:inline">{tr('ui.composerMenu.fast')}</span>
         </button>
       )}
       {!p.phone && p.settings}
@@ -351,10 +347,9 @@ export default function ComposerMenu(p: Props) {
           onClick={p.swarm.onToggle}
           title={tr('ui.composerMenu.swarmIsOnTheAgent')}
           aria-label={tr('ui.composerMenu.turnOffSwarm')}
-          className={cn(composerBtn, 'text-accent-ink')}
+          className={cn(composerIconBtn, 'bg-accent/10 text-accent-ink hover:bg-accent/20 hover:text-accent-ink')}
         >
           <SwarmIcon size={15} />
-          <span className="hidden sm:inline">{tr('ui.composerMenu.swarm')}</span>
         </button>
       )}
       {p.sandbox?.on && !p.sandbox.hideTag && !p.phone && (
@@ -365,10 +360,9 @@ export default function ComposerMenu(p: Props) {
             ? tr('ui.composerMenu.runInSandboxIsOn')
             : tr('ui.composerMenu.runInSandboxIsOn_1513')}
           aria-label={tr('ui.composerMenu.turnOffRunInSandbox')}
-          className={cn(composerBtn, 'text-accent-ink', !p.sandbox.available && composerWarn)}
+          className={cn(composerIconBtn, 'bg-accent/10 text-accent-ink hover:bg-accent/20 hover:text-accent-ink', !p.sandbox.available && composerWarn)}
         >
           <BoxIcon size={15} />
-          <span className="hidden sm:inline">{tr('ui.composerMenu.sandbox')}</span>
         </button>
       )}
       {p.bypass && (
