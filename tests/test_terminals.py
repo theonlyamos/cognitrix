@@ -383,6 +383,12 @@ def test_job_keys():
 def _client(monkeypatch, user_id='u1'):
     from cognitrix.api.routes import terminals as routes
     from cognitrix.common.security import AuthContext, jwt_only
+    from cognitrix.computer.paired import store
+
+    async def no_devices(user_id):
+        return []
+
+    monkeypatch.setattr(store, 'devices_of', no_devices)  # no paired PCs (and no database)
 
     app = FastAPI()
     app.include_router(routes.terminals_api)
