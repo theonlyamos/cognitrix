@@ -822,20 +822,32 @@ class Connector:
                 self.status = 'connected'
                 self.last_error = ''
                 self.connected_since = time.time()
-                async for msg in ws:
-                    data = _decode(msg)
-                    kind = data.get('type')
-                    if kind == 'call':
-                        task = asyncio.create_task(self._answer(ws, data))
-                        self._calls.add(task)
-                        task.add_done_callback(self._calls.discard)
-                    elif kind == 'unpaired':
-                        raise LinkError('unpaired', 'This PC was unpaired on the web.')
-                    elif kind == 'error':
-                        raise LinkError(str(data.get('code') or 'failed'), str(data.get('message') or ''))
+                # Terminals the person opens on this PC from the web (cognitrix/terminals/pc.py).
+                from cognitrix.terminals.pc import PcShells
+                shells = PcShells(ws, asyncio.get_running_loop())
+                try:
+                    await self._receive(ws, shells)
+                finally:
+                    shells.close_all()
                 close_code = ws.close_code
                 if close_code == 4401:
                     raise LinkError('revoked', 'The server no longer knows this PC. Pair it again.')
+
+    async def _receive(self, ws: Any, shells: Any) -> None:
+        async for msg in ws:
+            data = _decode(msg)
+            kind = data.get('type')
+            if kind == 'call':
+                task = asyncio.create_task(self._answer(ws, data))
+                self._calls.add(task)
+                task.add_done_callback(self._calls.discard)
+            elif kind in ('term_open', 'term_input', 'term_resize', 'term_close'):
+                # In order: typing must reach the shell as it was typed.
+                await shells.handle(load_config(), data)
+            elif kind == 'unpaired':
+                raise LinkError('unpaired', 'This PC was unpaired on the web.')
+            elif kind == 'error':
+                raise LinkError(str(data.get('code') or 'failed'), str(data.get('message') or ''))
 
     async def _answer(self, ws: Any, message: dict[str, Any]) -> None:
         reply = await run_call(load_config(), message)

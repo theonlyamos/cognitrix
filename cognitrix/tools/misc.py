@@ -2346,7 +2346,8 @@ def _bash_background(sh, plan, command: str, context, work_dir: Path, root: Path
     else:
         argv = sh.build_shell_argv(command)
     try:
-        shell = sh.start_background(argv, owner=_shell_owner(context), command=command, cwd=work_dir)
+        shell = sh.start_background(argv, owner=_shell_owner(context), command=command, cwd=work_dir,
+                                    session_id=context.session_id, agent_id=context.agent_id)
     except RuntimeError as e:
         return f"Error: {e}"
     time.sleep(0.5)  # let fast failures (bad flags, missing files) show up
@@ -2577,7 +2578,7 @@ def coding_agent(
         shell = sh.start_background(
             argv, owner=_shell_owner(context), command=label, cwd=work_dir,
             stdin_data=task_text.encode('utf-8'), max_seconds=ca.time_limit(),
-            env=env, on_finish=report,
+            env=env, on_finish=report, session_id=context.session_id, agent_id=context.agent_id,
         )
     except RuntimeError as e:
         return f'Error: {e}'

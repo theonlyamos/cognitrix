@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChatHorizon } from '@/components/ThemeArtwork';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
 import { QuoteChips, SelectionReply } from '@/components/SelectionReply';
@@ -31,6 +31,7 @@ import { AccessRequestCard, type AccessGrant, type AccessRequest } from '@/compo
 import { announceArtifactUpdate, onArtifactUpdate, onOpenArtifact, parseStamp, publishedFrom, type ArtifactList } from '@/lib/artifactPages';
 import { desktopName, getChatSandbox, sandboxStatus, setChatSandbox, type ChatSandbox, type SandboxDesktop } from '@/lib/sandbox';
 import { ChatSidebar, loadSidebarOpen, saveSidebarOpen, type SidebarActivity, type SidebarWaiting } from '@/components/ChatSidebar';
+import { loadDrawerOpen, saveDrawerOpen } from '@/lib/terminals';
 import { QuestionCard, type QuestionAnswer, type QuestionRequest } from '@/components/QuestionCard';
 import { MicButton, VoiceBar, VoiceNotice, useVoiceInput } from '@/components/VoiceInput';
 import { LiveVoiceButton, LiveVoicePanel } from '@/components/LiveVoice';
@@ -98,6 +99,9 @@ interface Rework {
   /** The turn was sent with files or images: keep it and them, redo the answer. */
   keep?: boolean;
 }
+
+// xterm is big: load the drawer only when a terminal opens.
+const TerminalDrawer = lazy(() => import('@/components/terminal/TerminalDrawer').then((m) => ({ default: m.TerminalDrawer })));
 
 /** The note the server keeps after a turn with uploaded files. */
 const UPLOAD_NOTE = '[User uploaded files, readable with your file tools:]';
@@ -2370,6 +2374,43 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [activeSessionId]);
+  // The terminal drawer under the chat (Ctrl+J), remembered per chat.
+  const [terminalOpen, setTerminalOpen] = useState(false);
+  const [terminalMax, setTerminalMax] = useState(false);
+  const terminalChat = activeSessionId || 'new';
+  useEffect(() => {
+    setTerminalOpen(loadDrawerOpen(terminalChat));
+    setTerminalMax(false);
+  }, [terminalChat]);
+  const toggleTerminal = useCallback((open?: boolean) => {
+    setTerminalOpen((was) => {
+      const next = open ?? !was;
+      saveDrawerOpen(terminalChat, next);
+      if (!next) {
+        setTerminalMax(false);
+        window.setTimeout(() => inputRef.current?.focus(), 0);
+      }
+      return next;
+    });
+  }, [terminalChat]);
+  useEffect(() => {
+    if (picking) return;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key.toLowerCase() === 'j' || e.code === 'Backquote')) {
+        // Inside a terminal the terminal itself hands Ctrl+J over (XtermView).
+        if ((e.target as HTMLElement | null)?.closest?.('[data-terminal-drawer]')) return;
+        e.preventDefault();
+        toggleTerminal();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [picking, toggleTerminal]);
+  const askAboutOutput = useCallback((text: string) => {
+    addQuote(text);
+    if (!isWideScreen()) toggleTerminal(false);
+    window.setTimeout(() => inputRef.current?.focus(), 0);
+  }, [addQuote, toggleTerminal]);
 
   const liveOptions: LiveVoiceOptions = {
     enabled: liveVoice,
@@ -3265,7 +3306,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-1 overflow-hidden bg-bg text-fg">
       {/* Chat column */}
-      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <div data-chat-column className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {/* The theme's whole drawing, faint, behind messages and the message box */}
         <ChatHorizon className={cn((empty || picking) && 'hidden')} />
         {/* Slim header: who the chat is with and its name, the model, reconnect
@@ -3318,6 +3359,21 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             >
               <svg aria-hidden width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9" /><path d="M8.5 14.5c1 1 2.2 1.5 3.5 1.5s2.5-.5 3.5-1.5" /><path d="M9 9.5h.01M15 9.5h.01" /></svg>
             </button>
+            {!picking && (
+              <button
+                type="button"
+                onClick={() => toggleTerminal()}
+                aria-pressed={terminalOpen}
+                aria-label={tr('ui.home.terminal')}
+                title={tr('ui.home.terminalCtrlJ')}
+                className={cn(
+                  'inline-flex h-11 min-w-11 flex-none items-center justify-center rounded-lg px-2.5 text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg md:h-9 md:min-w-9',
+                  terminalOpen && 'bg-panel-2 text-fg',
+                )}
+              >
+                <svg aria-hidden width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M5 7l5 5-5 5" /><path d="M12 18h7" /></svg>
+              </button>
+            )}
             {agentId && !picking && (
               <button
                 type="button"
@@ -3348,7 +3404,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           role="log"
           aria-live="polite"
           aria-relevant="additions text"
-          className="relative min-h-0 flex-1 overscroll-contain overflow-y-auto"
+          className={cn('relative min-h-0 flex-1 overscroll-contain overflow-y-auto', terminalOpen && terminalMax && 'md:hidden')}
         >
           {incognito && !picking && (
             <div role="note" className="mx-4 mt-3 flex items-start gap-2 rounded-lg border border-dashed border-warn/60 bg-warn/10 px-3 py-2 text-[12.5px] leading-relaxed sm:mx-6">
@@ -3433,6 +3489,20 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           <div className="relative flex-none px-3 pb-4 pt-2 sm:px-6">
             {composer}
           </div>
+        )}
+        {terminalOpen && !picking && (
+          <Suspense fallback={null}>
+            <TerminalDrawer
+              key={terminalChat}
+              sessionId={activeSessionId}
+              agentId={agentId || null}
+              agentName={currentAgent?.name || tr('ui.dashboard.agent')}
+              onClose={() => toggleTerminal(false)}
+              onAsk={askAboutOutput}
+              maximized={terminalMax}
+              onMaximize={setTerminalMax}
+            />
+          </Suspense>
         )}
       </div>
 

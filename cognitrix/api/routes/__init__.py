@@ -29,6 +29,7 @@ from ...api.routes.github_watches import github_hooks_api, github_watches_api
 from ...api.routes.hosted_apps import app_access_api, hosted_apps_api
 from ...api.routes.knowledge import knowledge_api
 from ...api.routes.live_voice import live_voice_api
+from ...api.routes.terminals import terminals_api
 from ...api.routes.mcp import mcp_api
 from ...api.routes.meetings import meetings_api
 from ...api.routes.memories import memories_api
@@ -102,6 +103,7 @@ api_router.include_router(onboarding_api)
 api_router.include_router(whats_new_api)
 api_router.include_router(folders_api)
 api_router.include_router(live_voice_api)
+api_router.include_router(terminals_api)
 api_router.include_router(audio_api)
 api_router.include_router(api_keys_api)
 api_router.include_router(mcp_api)
