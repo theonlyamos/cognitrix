@@ -77,6 +77,8 @@ export const desktop = {
   appNotify: (slug: string, appTitle: string, title: string, body: string) =>
     invokeDesktop<boolean>('app_notify', { slug, appTitle, title, body }),
   getSettings: () => invokeDesktop<DesktopSettings>('get_desktop_settings'),
+  /** The token the app started its engine with: terminals on this PC need it (desktop app 0.7.1+). */
+  terminalToken: () => invokeDesktop<string | null>('terminal_token'),
   setSettings: (patch: Partial<Pick<DesktopSettings, 'close_to_tray' | 'notify_desktop' | 'start_with_windows' | 'agent_cursor'>>) =>
     invokeDesktop<DesktopSettings>('set_desktop_settings', { patch }),
   pickWorkingFolder: () => invokeDesktop<string | null>('pick_working_folder'),

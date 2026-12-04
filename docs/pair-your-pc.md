@@ -16,7 +16,7 @@ box.
      do, then **Allow**; or
    - a terminal: `cognitrix connect https://your-server --code XXXX-XXXX
      --folder ~/code` (repeat `--folder`; `--read-only`, `--no-commands`,
-     `--apps`, `--pc-name`; `--status` and `--unpair` later).
+     `--apps`, `--terminal`, `--pc-name`; `--status` and `--unpair` later).
 
 The PC keeps its token in the system keychain: Windows Credential Manager, the
 macOS Keychain, or the Secret Service on Linux (when `secret-tool` is
@@ -49,6 +49,12 @@ of what ran in `~/.cognitrix/paired-log.jsonl`.
 
 - **Files**: Read, Write, Edit, Glob and Grep in the shared folders.
 - **Commands**: Bash, in read & write folders only, each one approved in the chat.
+- **Terminal** (off unless switched on): the person opens a terminal on the PC
+  from the web app's terminal drawer (Ctrl+J under a chat). It's a full shell as
+  the PC's user: it starts in a read & write folder but isn't kept in the shared
+  folders, so it is a switch of its own. Pausing agents, switching it off or no
+  longer sharing the folder a terminal started in ends the terminal within a
+  second, with everything it started.
 - **Apps**: the window tools work on the PC's own screen, and the chat's side
   panel shows the screen. Opening an app always asks the person first.
 - **Send tasks**: the desktop app can hand a task to the web account (on the

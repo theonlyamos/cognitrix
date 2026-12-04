@@ -15,7 +15,7 @@ import asyncio
 import sys
 from typing import Any
 
-from cognitrix.computer.paired import APPS, COMMANDS, FILES
+from cognitrix.computer.paired import APPS, COMMANDS, FILES, TERMINAL
 
 
 def add_parser(subparsers) -> None:
@@ -33,6 +33,9 @@ def add_parser(subparsers) -> None:
     p.add_argument('--no-commands', action='store_true', help="Don't let agents run commands here")
     p.add_argument('--apps', action='store_true',
                    help='Also let agents work in app windows on this screen (in the background; opening an app asks you)')
+    p.add_argument('--terminal', action='store_true',
+                   help='Also let you open a terminal here from the web app: a full shell as you, which starts in a '
+                        "shared folder but isn't kept in it")
     p.add_argument('--pc-name', default='', help='What to call this PC on the web (default: its host name)')
     p.add_argument('--yes', '-y', action='store_true', help="Don't ask before allowing")
     p.add_argument('--status', action='store_true', help='Show the saved link and exit')
@@ -136,7 +139,8 @@ async def command(args) -> None:
             sys.exit(exc.message)
         if not folders:
             sys.exit('Share at least one folder with --folder, like --folder ~/code/my-app')
-        powers = [FILES] + ([] if args.no_commands else [COMMANDS]) + ([APPS] if args.apps else [])
+        powers = ([FILES] + ([] if args.no_commands else [COMMANDS]) + ([APPS] if args.apps else [])
+                  + ([TERMINAL] if args.terminal else []))
         name = args.pc_name or default_name()
         print(f"Let agents of {info['account']} on {info['server']} use this PC ({name})?")
         for f in folders:
@@ -144,6 +148,8 @@ async def command(args) -> None:
         print('  They can: read' + ('' if args.read_only else ' and edit') + ' files there'
               + ('' if args.no_commands else ', and run commands (each one asks you in the chat first)')
               + (', and use apps on this screen' if args.apps else ''))
+        if args.terminal:
+            print('  You can open a terminal here from the web app: a full shell as you, not kept in these folders')
         if not args.yes:
             answer = input('Allow? [y/N] ').strip().lower()
             if answer not in ('y', 'yes'):

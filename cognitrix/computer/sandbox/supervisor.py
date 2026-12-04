@@ -708,7 +708,7 @@ def make_server(sup: Supervisor, port: int = SERVICE_PORT, host: str | None = No
                     self._reply(200, {'ok': True, **work.run(
                         agent, b.get('command', ''), b.get('cwd'), b.get('timeout') or 120, b.get('env') or {},
                         bool(b.get('background')), b.get('stdin'), b.get('label'),
-                        show=self.headers.get('X-Cognitrix-Quiet') != '1')})
+                        show=self.headers.get('X-Cognitrix-Quiet') != '1', session=str(b.get('session') or ''))})
                 elif what == 'jobs' and len(parts) == 3 and method == 'GET':
                     self._reply(200, {'ok': True, 'jobs': work.list_jobs(agent)})
                 elif what == 'jobs' and len(parts) == 5 and method == 'POST':
@@ -720,6 +720,8 @@ def make_server(sup: Supervisor, port: int = SERVICE_PORT, host: str | None = No
                         self._reply(200, {'ok': True, **work.wait(job_id, agent, b.get('seconds') or 0)})
                     elif action == 'stop':
                         self._reply(200, {'ok': True, **work.stop(job_id, agent)})
+                    elif action == 'full' and b.get('offset') is not None:
+                        self._reply(200, {'ok': True, **work.output_since(job_id, agent, b.get('offset') or 0)})
                     elif action == 'full':
                         self._reply(200, {'ok': True, 'output': work.full_output(job_id, agent)})
                     else:

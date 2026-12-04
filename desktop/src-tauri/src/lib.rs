@@ -569,6 +569,15 @@ fn show_main_window(app: AppHandle, path: Option<String>) {
     show_main(&app, path);
 }
 
+/// The token the app started the engine with, for the app's own windows:
+/// terminals on this PC answer only requests that carry it, so a browser
+/// signed in on the same PC can't open a shell here (the engine pages'
+/// capability grants this; other pages can't call it).
+#[tauri::command]
+fn terminal_token(app: AppHandle) -> Option<String> {
+    engine::desktop_token(&app)
+}
+
 /// The Stop button on the agent cursor's pill (stop.html).
 #[tauri::command]
 async fn overlay_stop(app: AppHandle, agent_id: Option<String>) -> Result<(), String> {
@@ -694,6 +703,7 @@ pub fn run() {
             hide_quick_ask,
             fit_quick_ask,
             overlay_stop,
+            terminal_token,
             get_saved_session,
             save_session,
             clear_session,

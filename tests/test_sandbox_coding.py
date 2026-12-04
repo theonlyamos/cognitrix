@@ -85,6 +85,20 @@ def test_commands_time_out_and_background_jobs_are_read_in_parts(workspace):
 
 
 @needs_git
+def test_background_jobs_say_their_chat_and_output_reads_from_an_offset(workspace):
+    job = workspace.run('a', "printf 'caf\\303\\251 one\\n'; sleep 0.3; echo two", background=True, session='chat-1')
+    assert job['background'] and job['session'] == 'chat-1'
+    assert workspace.run('a', 'true')['background'] is False
+    time.sleep(1)
+    first = workspace.output_since(job['id'], 'a', 0, limit=4)
+    # Never half a character: 'caf' then the rest.
+    assert first['output'] == 'caf' and first['more']
+    rest = workspace.output_since(job['id'], 'a', first['offset'])
+    assert rest['output'] == '\u00e9 one\ntwo\n' and rest['done'] and not rest['more']
+    assert workspace.output_since(job['id'], 'a', rest['offset'])['output'] == ''
+
+
+@needs_git
 def test_variables_reach_the_command_but_not_the_container_token(workspace, monkeypatch):
     monkeypatch.setenv('COGNITRIX_SANDBOX_TOKEN', 'secret-token')
     out = workspace.run('a', 'echo "[$APP_MODE] [$COGNITRIX_SANDBOX_TOKEN]"', env={'APP_MODE': 'test', 'bad name': 'x'})

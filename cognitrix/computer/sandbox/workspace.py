@@ -108,6 +108,8 @@ class Job:
     read_at: int = 0  # bytes of the log already returned
     killed: str = ''  # why it was stopped ('timeout', 'stopped')
     cwd_file: str = ''
+    session: str = ''  # the chat that started it
+    background: bool = False
 
     @property
     def running(self) -> bool:
@@ -117,7 +119,20 @@ class Job:
         code = self.proc.poll()
         return {'id': self.id, 'command': self.label, 'cwd': self.cwd, 'running': code is None,
                 'exit_code': code, 'killed': self.killed, 'started': self.started,
-                'seconds': round((self.ended or time.time()) - self.started, 1)}
+                'seconds': round((self.ended or time.time()) - self.started, 1),
+                'session': self.session, 'background': self.background, 'done': self.ended is not None}
+
+
+def _whole_utf8(data: bytes) -> int:
+    """Where ``data`` ends without a UTF-8 character cut in half."""
+    for back in range(1, min(4, len(data)) + 1):
+        byte = data[-back]
+        if byte < 0x80:
+            return len(data)
+        if byte >= 0xC0:  # a lead byte: is its character all there?
+            need = 2 if byte < 0xE0 else 3 if byte < 0xF0 else 4
+            return len(data) if back >= need else len(data) - back
+    return len(data)
 
 
 def _clip(text: str, limit: int = MAX_OUTPUT) -> str:
@@ -303,7 +318,7 @@ class Workspace:
     # -- commands -------------------------------------------------------------
     def start(self, agent: str, command: str, cwd: str | None = None, env: dict | None = None,
               stdin: str | None = None, label: str | None = None, max_seconds: int = MAX_TIMEOUT * 4,
-              show: bool = True) -> Job:
+              show: bool = True, session: str = '', background: bool = False) -> Job:
         command = str(command or '')
         if not command.strip():
             raise WorkspaceError('bad_request', 'Give a command to run.')
@@ -354,7 +369,8 @@ class Workspace:
             ['nice', '-n', str(niceness), 'bash', '-c', script], cwd=work, env=run_env, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
             start_new_session=True, **as_user)
-        job = Job(job_id, agent, command, shown, work, proc, log, cwd_file=cwd_file)
+        job = Job(job_id, agent, command, shown, work, proc, log, cwd_file=cwd_file,
+                  session=str(session or '')[:100], background=bool(background))
         with self._guard:
             self.jobs[job_id] = job
             self._prune()
@@ -428,12 +444,14 @@ class Workspace:
 
     def run(self, agent: str, command: str, cwd: str | None = None, timeout: float = 120,
             env: dict | None = None, background: bool = False, stdin: str | None = None,
-            label: str | None = None, show: bool = True) -> dict:
+            label: str | None = None, show: bool = True, session: str = '') -> dict:
         """Run a command. Waits up to ``timeout`` seconds unless ``background``.
-        ``show`` False: no terminal window opens for it (a meter reading)."""
+        ``show`` False: no terminal window opens for it (a meter reading).
+        ``session``: the chat that asked, so its terminal drawer can show it."""
         timeout = max(1, min(float(timeout or 120), MAX_TIMEOUT))
         job = self.start(agent, command, cwd, env, stdin, label,
-                         max_seconds=MAX_TIMEOUT * 4 if background else int(timeout) + 1, show=show)
+                         max_seconds=MAX_TIMEOUT * 4 if background else int(timeout) + 1, show=show,
+                         session=session, background=background)
         if background:
             time.sleep(0.5)  # let fast failures show up
             return {**job.status(), 'output': self.read(job.id, agent)['output']}
@@ -477,6 +495,28 @@ class Workspace:
                 return fh.read().decode('utf-8', errors='replace')
         except OSError:
             return ''
+
+    def output_since(self, job_id: str, agent: str, offset: int, limit: int = 256_000) -> dict:
+        """The log from ``offset`` on (at most ``limit`` bytes), the next
+        offset, and the job's status. The status is taken before the read, so
+        when it says done the output is complete up to the returned offset
+        once ``more`` is false."""
+        job = self.get(job_id, agent)
+        status = job.status()
+        offset = max(0, int(offset or 0))
+        try:
+            with open(job.log, 'rb') as fh:
+                size = os.fstat(fh.fileno()).st_size
+                if offset > size:
+                    offset = 0
+                fh.seek(offset)
+                data = fh.read(limit)
+        except OSError:
+            data, size = b'', offset
+        if not (status['done'] and offset + len(data) >= size):
+            data = data[:_whole_utf8(data)]
+        return {**status, 'output': data.decode('utf-8', errors='replace'), 'offset': offset + len(data),
+                'more': offset + len(data) < size}
 
     def list_jobs(self, agent: str) -> list[dict]:
         return [j.status() for j in self.jobs.values() if j.agent == agent]

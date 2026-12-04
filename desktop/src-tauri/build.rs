@@ -24,6 +24,7 @@ const COMMANDS: &[&str] = &[
     "hide_quick_ask",
     "fit_quick_ask",
     "overlay_stop",
+    "terminal_token",
     "get_saved_session",
     "save_session",
     "clear_session",

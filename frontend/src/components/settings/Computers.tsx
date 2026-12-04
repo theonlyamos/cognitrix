@@ -22,6 +22,7 @@ function powersText(d: PairedDevice) {
   const names = [
     d.powers.includes('files') && tr('ui.computers.files'),
     d.powers.includes('commands') && tr('ui.computers.commands'),
+    d.powers.includes('terminal') && tr('ui.computers.terminal'),
     d.powers.includes('apps') && tr('ui.computers.apps'),
     d.powers.includes('tasks') && tr('ui.computers.sendsTasks'),
   ].filter(Boolean);

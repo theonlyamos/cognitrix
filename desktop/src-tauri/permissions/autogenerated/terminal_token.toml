@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-terminal-token"
+description = "Enables the terminal_token command without any pre-configured scope."
+commands.allow = ["terminal_token"]
+
+[[permission]]
+identifier = "deny-terminal-token"
+description = "Denies the terminal_token command without any pre-configured scope."
+commands.deny = ["terminal_token"]

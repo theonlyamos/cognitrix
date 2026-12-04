@@ -41,6 +41,7 @@ from pydantic import BaseModel, Field
 
 from cognitrix.common.security import AuthContext, jwt_only
 from cognitrix.computer.paired import PROTOCOL, clean_folders, clean_powers, is_browser
+from cognitrix.terminals import PC_MESSAGES as TERMINAL_MESSAGES
 
 logger = logging.getLogger('cognitrix.paired')
 
@@ -759,6 +760,9 @@ async def connect(websocket: WebSocket) -> None:
             kind = message.get('type')
             if kind == 'result':
                 hub.answer(conn, message)
+            elif kind in TERMINAL_MESSAGES and not browser:
+                from cognitrix.terminals.pc import on_message as terminal_message
+                terminal_message(str(device.id), message)
             elif kind == 'state':
                 conn.folders = [] if browser else clean_folders(message.get('folders'))
                 conn.powers = powers_for(device, message.get('powers'))
@@ -808,6 +812,9 @@ async def connect(websocket: WebSocket) -> None:
         logger.debug('Paired PC connection failed', exc_info=True)
     finally:
         hub.unregister(conn)
+        if hub.get(device.id) is None:
+            from cognitrix.terminals.pc import pc_gone
+            pc_gone(str(device.id))
         try:
             await PairedDevice.update_one({'id': device.id}, {'last_seen_at': now_stamp()})
         except Exception:

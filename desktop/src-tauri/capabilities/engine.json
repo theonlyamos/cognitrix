@@ -47,6 +47,7 @@
     "allow-check-for-update",
     "allow-install-update",
     "allow-update-progress",
-    "allow-take-pending-link"
+    "allow-take-pending-link",
+    "allow-terminal-token"
   ]
 }

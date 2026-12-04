@@ -1,7 +1,7 @@
 import { api } from '@/lib/api';
 
 /** What a paired PC lets agents do: work with files, run commands. */
-export type DevicePower = 'files' | 'commands' | 'apps' | 'tasks' | 'page' | 'act';
+export type DevicePower = 'files' | 'commands' | 'apps' | 'tasks' | 'page' | 'act' | 'terminal';
 
 export interface DeviceFolder {
   path: string;

@@ -24,7 +24,9 @@ hiddenimports = collect_submodules('cognitrix')
 for package in ('celery', 'kombu', 'billiard', 'uvicorn', 'chromadb', 'onnxruntime',
                 'tokenizers', 'odbms', 'mcp', 'sse_starlette', 'tiktoken', 'fitz', 'pymupdf', 'anthropic',
                 # Run Code's V8 engine (a native library + ICU data) and the ACP SDK.
-                'py_mini_racer', 'acp'):
+                'py_mini_racer', 'acp',
+                # Terminals on Windows (ConPTY, native module + its DLLs).
+                'winpty'):
     try:
         pkg_datas, pkg_binaries, pkg_hidden = collect_all(package)
     except Exception:

@@ -696,6 +696,9 @@ class BackgroundShell:
     lock: threading.Lock = field(default_factory=threading.Lock)
     reader: threading.Thread | None = None
     watchdog: threading.Timer | None = None
+    # The chat that started it (shown as a live tab in that chat's terminal drawer).
+    session_id: str = ''
+    agent_id: str = ''
 
     def status(self) -> str:
         code = self.proc.poll()
@@ -770,6 +773,8 @@ def start_background(
     max_seconds: float | None = None,
     env: dict[str, str] | None = None,
     on_finish: Callable[[BackgroundShell], str] | None = None,
+    session_id: str | None = None,
+    agent_id: str | None = None,
 ) -> BackgroundShell:
     """Start ``argv`` without waiting for it.
 
@@ -795,6 +800,7 @@ def start_background(
     shell = BackgroundShell(
         id=f'shell_{next(_BG_IDS)}', owner=owner, command=command, proc=proc,
         started=time.time(), cwd=cwd, on_finish=on_finish,
+        session_id=str(session_id or ''), agent_id=str(agent_id or ''),
     )
     if stdin_data is not None:
         threading.Thread(target=_feed_stdin, args=(proc, stdin_data), daemon=True).start()
@@ -829,6 +835,15 @@ def get_background(shell_id: str, owner: str) -> BackgroundShell | None:
 def list_background(owner: str) -> list[BackgroundShell]:
     with _BG_LOCK:
         return [s for s in _BACKGROUND.values() if s.owner == owner]
+
+
+def peek_background(shell: BackgroundShell, offset: int) -> tuple[bytes, int]:
+    """Output from absolute byte ``offset`` on, and the offset after it, for a
+    person watching (never moves what the model has read)."""
+    with shell.lock:
+        start = max(int(offset or 0), shell.dropped)
+        data = bytes(shell.buffer[start - shell.dropped:])
+        return data, shell.dropped + len(shell.buffer)
 
 
 def read_background(shell: BackgroundShell, pattern: str | None = None) -> str:
