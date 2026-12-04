@@ -48,6 +48,9 @@ let users = 0;
 let timer: ReturnType<typeof setInterval> | null = null;
 let pending: Promise<void> | null = null;
 let lastFetch = 0;
+// Bumped on sign-in, sign-out and plan changes: an answer to an older request
+// (maybe another person's) is dropped instead of shown.
+let generation = 0;
 const POLL_MS = 2 * 60_000;
 
 function set(next: Partial<typeof state>) {
@@ -60,23 +63,36 @@ export function loadLimits(opts: { refresh?: boolean; force?: boolean } = {}): P
   if (pending && !opts.force) return pending;
   set({ loading: true });
   lastFetch = Date.now();
+  const gen = generation;
   const params = opts.force ? { force: true } : opts.refresh ? { refresh: true } : {};
-  pending = api
+  const request: Promise<void> = api
     .get<Snapshot>('/usage/harness-limits', { params })
-    .then((r) => set({ data: r.data && Array.isArray(r.data.clis) ? r.data : { clis: [], now: '' }, error: '' }))
-    .catch(() => set({ error: tr('ui.harnessLimits.couldNotLoad') }))
+    .then((r) => {
+      if (gen === generation) set({ data: r.data && Array.isArray(r.data.clis) ? r.data : { clis: [], now: '' }, error: '' });
+    })
+    .catch(() => { if (gen === generation) set({ error: tr('ui.harnessLimits.couldNotLoad') }); })
     .finally(() => {
-      pending = null;
-      set({ loading: false });
+      if (pending === request) pending = null;
+      if (gen === generation) set({ loading: false });
     });
-  return pending;
+  pending = request;
+  return request;
 }
 
 /** Test hook. */
 export function resetLimitsStore() {
+  generation += 1;
   state = { data: null, loading: false, error: '' };
   pending = null;
   lastFetch = 0;
+}
+
+/** Drop what's shown (sign-in, sign-out, a plan sign-in saved or removed):
+ *  the readings are per person. Anything still open reads them again. */
+export function forgetLimits() {
+  resetLimitsStore();
+  listeners.forEach((l) => l());
+  if (users > 0) void loadLimits({ refresh: true });
 }
 
 function subscribe(listener: () => void) {

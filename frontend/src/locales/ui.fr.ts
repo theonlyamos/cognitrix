@@ -5761,6 +5761,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.settings.codingAgents.sandboxPlanToken": "Jeton de connexion Claude Code",
   "ui.settings.codingAgents.sandboxPlanSave": "Enregistrer",
   "ui.settings.codingAgents.sandboxPlanRemove": "Supprimer",
+  "ui.settings.codingAgents.sandboxPlanUnreadable": "Votre connexion enregistrée ne peut plus être lue (la clé de chiffrement du serveur a changé) : Claude Code ne s'exécutera pas dans le bac à sable tant que vous ne l'aurez pas enregistrée à nouveau ou supprimée. Il ne bascule jamais sur votre clé d'API.",
   "ui.settings.codingAgents.sandboxPlanSaved": "Claude Code dans votre bac à sable utilise votre forfait Claude (jeton se terminant par {hint}), pas votre clé d'API. Le jeton n'arrive dans le bac à sable que sous forme d'un substitut que Cognitrix remplace pour Anthropic.",
   "ui.harnessLimits.heldGone": "Le message en attente n'a pas pu être annulé, donc rien d'autre n'a été envoyé. Il est peut-être déjà parti. ({reason})",
   "ui.harnessLimits.heldNote": "Il sera envoyé à {when}.",

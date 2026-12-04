@@ -236,15 +236,12 @@ async def get_plan_signins(ctx: AuthContext = Depends(jwt_only)) -> dict[str, An
 @sandbox_api.put('/plan-signins/{cli}')
 async def put_plan_signin(cli: str, body: PlanSignInBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
     from cognitrix.common import sandbox_plans
-    from cognitrix.usage import harness_limits
 
     try:
-        out = await run_in_threadpool(sandbox_plans.save, _owner(ctx), cli, body.token)
+        # Saving drops the old token from the key proxy and the old readings.
+        return await run_in_threadpool(sandbox_plans.save, _owner(ctx), cli, body.token)
     except sandbox_plans.PlanSignInError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
-    # A new sign-in may be another account: read its limits afresh.
-    harness_limits.forget(sandbox_plans.HARNESS_OF[cli], owner=sandbox_plans.person_key(_owner(ctx)))
-    return out
 
 
 @sandbox_api.delete('/plan-signins/{cli}')

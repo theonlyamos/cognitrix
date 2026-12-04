@@ -460,14 +460,18 @@ def credential_env(names: list[str], agent: Any = None) -> dict[str, str]:
 class SandboxWork:
     """One agent's folder, shell and projects in the user's sandbox."""
 
-    def __init__(self, user_id: Any, agent_id: Any):
+    def __init__(self, user_id: Any, agent_id: Any, *, box: Any = None, quiet: bool = False):
+        """``box``: a computer already found running, used as it is (never
+        started or woken). ``quiet``: these calls aren't activity, so they don't
+        keep the computer from going idle (a meter reading, not work)."""
         from cognitrix.computer.sandbox import desktop_name
         from cognitrix.projects.context import sandbox_identity
         self.user_id = user_id
         # In a project with the shared sandbox, every agent uses the project's
         # desktop, Linux user and ~/work folder.
         self.agent = desktop_name(sandbox_identity(agent_id))
-        self._box = None
+        self._box = box
+        self.quiet = quiet
 
     @property
     def box(self):
@@ -485,7 +489,7 @@ class SandboxWork:
         from cognitrix.computer import DriverError
         try:
             out = self.box.call(method, f'/work/{self.agent}{path}', body, content=content, params=params,
-                                timeout=timeout)
+                                timeout=timeout, quiet=self.quiet)
         except DriverError as exc:
             raise SandboxWorkError('no_sandbox', str(exc)) from None
         if not out.get('ok'):
@@ -501,8 +505,14 @@ class SandboxWork:
     def run(self, command: str, cwd: str | None = None, timeout: float = 120, background: bool = False,
             env: dict | None = None, stdin: str | None = None, label: str | None = None) -> dict:
         # The person's saved variables (Settings, Computer), then the call's own.
+        from cognitrix.common.sandbox_plans import competing_for, without_competing
         base = {**cognitrix_cli_env(), **self._main_assistant_env()} if runs_cognitrix(command) else {}
-        merged = self.hide_keys({**base, **sandbox_env(self.user_id), **(env or {})})
+        # A plan sign-in in the call's env: nothing the person saved, nor the
+        # computer's own environment, may win over it.
+        merged = self.hide_keys(without_competing({**base, **sandbox_env(self.user_id), **(env or {})}))
+        drop = competing_for(env or {})
+        if drop:
+            command = f"unset {' '.join(drop)}\n{command}"
         body = {'command': command, 'cwd': cwd, 'timeout': timeout, 'background': background,
                 'env': merged, 'stdin': stdin, 'label': label}
         return self._call('POST', '/run', body, timeout=(15 if background else float(timeout) + 30))
@@ -533,21 +543,31 @@ class SandboxWork:
         """Swap every hidden value for its placeholder and send the command's
         HTTPS through the key proxy, which fills the real values in for their
         own sites only. The real values never reach the container."""
-        from cognitrix.common.key_proxy import HiddenValue, hiding_enabled
+        from cognitrix.common.key_proxy import HiddenValue, PlanValue, hiding_enabled
+        if not hiding_enabled():
+            # Hiding is off: values go in as they are, except plan sign-ins,
+            # which only ever reach the sandbox as placeholders.
+            env = {k: (v if isinstance(v, PlanValue) else str(v) if isinstance(v, HiddenValue) else v)
+                   for k, v in env.items()}
         hidden = {k: v for k, v in env.items() if isinstance(v, HiddenValue)}
         if not hidden:
             return env
-        if not hiding_enabled():
-            return {k: str(v) for k, v in env.items()}
         from cognitrix.common.key_proxy import get_proxy
         from cognitrix.computer import DriverError, Unsupported
         from cognitrix.computer.sandbox.client import get_manager, user_key
         try:
-            extra = get_manager().key_proxy_env(self.user_id)
+            mgr = get_manager()
+            # A computer handed in as running is used as it is, never woken.
+            extra = mgr.key_proxy_env(self.user_id, box=self._box) if self.quiet and self._box is not None \
+                else mgr.key_proxy_env(self.user_id)
         except (DriverError, Unsupported) as exc:
             raise SandboxWorkError('no_sandbox', str(exc)) from None
         except Exception as exc:
             logger.warning("The sandbox key proxy didn't start", exc_info=True)
+            if any(isinstance(v, PlanValue) for v in hidden.values()):
+                raise SandboxWorkError('key_proxy', 'Claude Code in the sandbox runs on your plan, and the plan '
+                                       "sign-in only reaches the sandbox through Cognitrix's key proxy, which didn't "
+                                       f'start ({exc}). Ask the person to check Docker.') from None
             raise SandboxWorkError('key_proxy', "This command needs keys the sandbox only gets through Cognitrix's key "
                                    f"proxy, and the proxy didn't start ({exc}). Ask the person to check Docker, or "
                                    'to turn off "Hide keys from the computer" in Settings, Computers.') from None
@@ -986,9 +1006,10 @@ def cli_env(key: str, user_id: Any = None) -> dict[str, str]:
 
 
 def plan_in_use(key: str, user_id: Any) -> bool:
-    """True when ``key`` runs on the person's plan sign-in in the sandbox."""
+    """True when ``key`` runs on the person's plan sign-in in the sandbox
+    (a saved one that can't be read counts: it never falls back to a key)."""
     from cognitrix.common import sandbox_plans
-    return bool(sandbox_plans.env(user_id, key))
+    return sandbox_plans.has(user_id, key)
 
 
 def runs_cognitrix(command: str) -> bool:
@@ -1019,6 +1040,16 @@ def cognitrix_cli_env() -> dict[str, str]:
 def pick_cli(which: str, user_id: Any = None) -> str:
     """The CLI to run in the sandbox for 'auto', 'auto:<keys>' or a key:
     the first one the person has a plan sign-in or this engine an API key for."""
+    from cognitrix.common import sandbox_plans
+    from cognitrix.common.coding_agents import CodingAgentError
+    try:
+        return _pick_cli(which, user_id)
+    except sandbox_plans.UnreadableSignIn as exc:
+        # Never fall back to the API key: the person chose their plan.
+        raise CodingAgentError(str(exc)) from None
+
+
+def _pick_cli(which: str, user_id: Any) -> str:
     from cognitrix.common.coding_agents import CLIS, CodingAgentError
     if which == 'auto' or which.startswith('auto:'):
         allowed = which[5:].split(',') if which.startswith('auto:') else list(SANDBOX_CLIS)

@@ -6,6 +6,7 @@ import {
   type CodingCli, type CodingClis, type PlanSignIns, type SandboxClis,
 } from '@/lib/codingClis';
 import { updateSandbox } from '@/lib/sandbox';
+import { forgetLimits } from '@/lib/harnessLimits';
 import { timeAgo } from '@/lib/agentDraft';
 import { errorMessage } from '@/lib/api';
 import { Group, SettingRow, StatusPill, SubHeading, buttonClass, primaryButtonClass } from './ui';
@@ -128,7 +129,7 @@ function SandboxSection({ sandbox, onUpdated }: { sandbox: SandboxClis; onUpdate
 /** Claude Code in the sandbox on the person's own plan: a `claude setup-token`
  *  sign-in, used instead of the API key, and how its limits get read there
  *  (they then show on the Usage page and Dashboard, a shared server too). */
-export function SandboxPlanSignIn() {
+export function SandboxPlanSignIn({ sandboxOn }: { sandboxOn: boolean }) {
   const [state, setState] = useState<PlanSignIns | null>(null);
   const [token, setToken] = useState('');
   const [busy, setBusy] = useState(false);
@@ -139,13 +140,15 @@ export function SandboxPlanSignIn() {
     return () => { alive = false; };
   }, []);
   const claude = state?.clis?.claude;
-  if (!claude) return null;
+  // A saved sign-in stays removable even with the sandbox turned off.
+  if (!claude || (!sandboxOn && !claude.saved)) return null;
   const act = async (fn: () => Promise<PlanSignIns>) => {
     setBusy(true);
     setError('');
     try {
       setState(await fn());
       setToken('');
+      forgetLimits(); // the sandbox's readings belong to the old sign-in
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -162,17 +165,19 @@ export function SandboxPlanSignIn() {
           detail={(
             <span className="block space-y-1.5">
               <span className="block">
-                {claude.saved
-                  ? tr('ui.settings.codingAgents.sandboxPlanSaved', { hint: claude.hint })
-                  : tr('ui.settings.codingAgents.sandboxPlanDetail')}
+                {claude.unreadable
+                  ? <span className="text-danger-ink">{tr('ui.settings.codingAgents.sandboxPlanUnreadable')}</span>
+                  : claude.saved
+                    ? tr('ui.settings.codingAgents.sandboxPlanSaved', { hint: claude.hint })
+                    : tr('ui.settings.codingAgents.sandboxPlanDetail')}
               </span>
-              {!claude.saved && (
+              {(!claude.saved || claude.unreadable) && (
                 <span className="block">
                   {tr('ui.settings.codingAgents.sandboxPlanHow')}{' '}
                   <CopyCommand line="claude setup-token" name={name} full />
                 </span>
               )}
-              {!claude.saved && (
+              {(!claude.saved || claude.unreadable) && (
                 <form className="flex flex-wrap gap-2 pt-0.5" onSubmit={(e) => { e.preventDefault(); if (token.trim()) void act(() => savePlanSignIn('claude', token)); }}>
                   <input type="password" autoComplete="off" spellCheck={false} value={token} onChange={(e) => setToken(e.target.value)}
                     aria-label={tr('ui.settings.codingAgents.sandboxPlanToken')} placeholder="sk-ant-oat01-…"
@@ -260,7 +265,7 @@ export function CodingAgents() {
     return (
       <>
         <InstalledOnly harnesses={info?.harnesses} loaded={!!info} reload={reload} />
-        {sandbox?.enabled && <div className="-mt-4 mb-6"><SandboxPlanSignIn /></div>}
+        <div className="-mt-4 mb-6 empty:hidden"><SandboxPlanSignIn sandboxOn={!!sandbox?.enabled} /></div>
       </>
     );
   }
@@ -317,7 +322,7 @@ export function CodingAgents() {
         })}
       </Group>
       {sandbox && <SandboxSection sandbox={sandbox} onUpdated={() => void load()} />}
-      {sandbox?.enabled && <SandboxPlanSignIn />}
+      <SandboxPlanSignIn sandboxOn={!!sandbox?.enabled} />
     </div>
   );
 }

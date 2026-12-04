@@ -284,4 +284,11 @@ async def remove(user: Any, *, new_owner: str | None) -> dict[str, Any]:
         caps.forget(key)
     except Exception:
         pass
+    try:
+        # Their Claude plan sign-in for the sandbox, its readings and key-proxy entries.
+        from cognitrix.common import sandbox_plans
+
+        sandbox_plans.purge(str(user.id))
+    except Exception:
+        logger.debug('Removing a person: could not purge their sandbox plan sign-in', exc_info=True)
     return {'moved': moved, 'deleted': deleted, 'paused': paused}

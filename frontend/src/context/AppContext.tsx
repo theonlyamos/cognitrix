@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { AUTH_EXPIRED_EVENT, clearToken, getToken, refreshTokenIfOld, restoreToken, setToken } from '@/lib/session';
+import { forgetLimits } from '@/lib/harnessLimits';
 
 const API_BACKEND_URI = `${import.meta.env.VITE_BACKEND_URL ?? ''}/api/v1`;
 
@@ -54,6 +55,7 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
 
   const login = useCallback((user: User, token: string) => {
     setToken(token);
+    forgetLimits(); // plan limits are per person
     setUser(user);
   }, []);
 
@@ -69,6 +71,7 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
         .catch(() => undefined);
     }
     clearToken();
+    forgetLimits();
     setUser(null);
   }, []);
 

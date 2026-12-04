@@ -94,6 +94,25 @@ class HiddenValue(str):
         return (HiddenValue, (str(self), self.hosts, self.label))
 
 
+class PlanValue(HiddenValue):
+    """A plan sign-in token (common/sandbox_plans.py): always proxied, even
+    with hiding off, and the command it goes to gets no competing credentials."""
+
+    cli: str
+
+    def __new__(cls, value: str, hosts: Any, label: str = '', *, cli: str = '') -> PlanValue:
+        obj = super().__new__(cls, value, hosts, label)
+        obj.cli = cli
+        return obj
+
+    def __reduce__(self):
+        return (_plan_value, (str(self), self.hosts, self.label, self.cli))
+
+
+def _plan_value(value: str, hosts: Any, label: str, cli: str) -> PlanValue:
+    return PlanValue(value, hosts, label, cli=cli)
+
+
 def hidden_if_hosts(value: str, hosts: Any, label: str = '') -> str:
     """A HiddenValue when there are sites to limit it to, else the plain value."""
     hosts = [h for h in (hosts or []) if str(h).strip()]
@@ -391,6 +410,25 @@ class KeyProxy:
             while len(table) > MAX_ENTRIES_PER_PERSON:
                 table.popitem(last=False)
         return placeholder
+
+    def forget_value(self, person: str, value: str) -> int:
+        """Stop filling in ``value`` for ``person`` (a removed or replaced sign-in):
+        its placeholders go out as they are from now on."""
+        with self._lock:
+            table = self._entries.get(person)
+            if not table:
+                return 0
+            gone = [core for core, entry in table.items() if entry.value == value]
+            for core in gone:
+                table.pop(core, None)
+            return len(gone)
+
+    def forget_person(self, person: str) -> None:
+        with self._lock:
+            self._entries.pop(person, None)
+            for token, who in list(self._tokens.items()):
+                if who == person:
+                    self._tokens.pop(token, None)
 
     def entries(self, person: str) -> dict[str, _Entry]:
         with self._lock:

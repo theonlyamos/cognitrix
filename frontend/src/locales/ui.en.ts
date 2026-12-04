@@ -5760,6 +5760,7 @@ const uiEn = {
   "ui.settings.codingAgents.sandboxPlanToken": "Claude Code sign-in token",
   "ui.settings.codingAgents.sandboxPlanSave": "Save",
   "ui.settings.codingAgents.sandboxPlanRemove": "Remove",
+  "ui.settings.codingAgents.sandboxPlanUnreadable": "Your saved sign-in can't be read any more (the server's encryption key changed), so Claude Code in the sandbox won't run until you save it again or remove it. It never falls back to your API key.",
   "ui.settings.codingAgents.sandboxPlanSaved": "Claude Code in your sandbox runs on your Claude plan (token ending {hint}), not your API key. The token reaches the sandbox only as a placeholder that Cognitrix fills in for Anthropic.",
   "ui.harnessLimits.heldGone": "The held message couldn't be cancelled, so nothing else was sent. It may have gone out already. ({reason})",
   "ui.harnessLimits.heldNote": "It will be sent at {when}.",

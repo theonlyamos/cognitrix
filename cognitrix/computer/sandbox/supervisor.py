@@ -503,6 +503,11 @@ def make_server(sup: Supervisor, port: int = SERVICE_PORT, host: str | None = No
                 self._reply(200, {'ok': True, 'idle_s': round(time.time() - activity.last, 1),
                                   'busy': busy_reasons(sup, work, activity)})
                 return
+            if self.headers.get('X-Cognitrix-Quiet') == '1':
+                # A meter reading (plan limits): not activity, so it never
+                # keeps an idle computer from stopping.
+                self._dispatch(method)
+                return
             activity.begin()
             try:
                 self._dispatch(method)
@@ -702,7 +707,8 @@ def make_server(sup: Supervisor, port: int = SERVICE_PORT, host: str | None = No
                     b = self._body()
                     self._reply(200, {'ok': True, **work.run(
                         agent, b.get('command', ''), b.get('cwd'), b.get('timeout') or 120, b.get('env') or {},
-                        bool(b.get('background')), b.get('stdin'), b.get('label'))})
+                        bool(b.get('background')), b.get('stdin'), b.get('label'),
+                        show=self.headers.get('X-Cognitrix-Quiet') != '1')})
                 elif what == 'jobs' and len(parts) == 3 and method == 'GET':
                     self._reply(200, {'ok': True, 'jobs': work.list_jobs(agent)})
                 elif what == 'jobs' and len(parts) == 5 and method == 'POST':

@@ -5761,6 +5761,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.settings.codingAgents.sandboxPlanToken": "Token de inicio de sesión de Claude Code",
   "ui.settings.codingAgents.sandboxPlanSave": "Guardar",
   "ui.settings.codingAgents.sandboxPlanRemove": "Quitar",
+  "ui.settings.codingAgents.sandboxPlanUnreadable": "Tu inicio de sesión guardado ya no se puede leer (cambió la clave de cifrado del servidor), así que Claude Code no se ejecutará en el sandbox hasta que lo guardes de nuevo o lo quites. Nunca vuelve a tu clave de API.",
   "ui.settings.codingAgents.sandboxPlanSaved": "Claude Code en tu sandbox usa tu plan de Claude (token que termina en {hint}), no tu clave de API. El token solo llega al sandbox como un marcador que Cognitrix rellena para Anthropic.",
   "ui.harnessLimits.heldGone": "No se pudo cancelar el mensaje en espera, así que no se envió nada más. Puede que ya se haya enviado. ({reason})",
   "ui.harnessLimits.heldNote": "Se enviará a las {when}.",

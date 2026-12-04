@@ -82,7 +82,9 @@ export async function updateCodingCli(key: string, force = false): Promise<Updat
  *  (/computer/sandbox/plan-signins, cognitrix/common/sandbox_plans.py).
  *  The token never comes back, only its last four characters. */
 export interface PlanSignIns {
-  clis: Record<string, { harness: string; saved: boolean; hint: string; saved_at: string | null }>;
+  clis: Record<string, { harness: string; saved: boolean; unreadable?: boolean; hint: string; saved_at: string | null }>;
+  /** Whether other keys reach the sandbox hidden; plan tokens always do. */
+  hiding?: boolean;
 }
 
 export async function loadPlanSignIns(): Promise<PlanSignIns> {

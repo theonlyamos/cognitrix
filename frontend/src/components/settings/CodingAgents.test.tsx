@@ -98,4 +98,21 @@ describe('coding agent CLI updates', () => {
     await waitFor(() => expect(del).toHaveBeenCalledWith('/computer/sandbox/plan-signins/claude'));
     expect(await screen.findByLabelText('Claude Code sign-in token')).toBeInTheDocument();
   });
+
+  it('keeps Remove for a saved sign-in with the sandbox off, and flags an unreadable one', async () => {
+    get.mockImplementation((url: string) => (url === '/system/coding-clis'
+      ? Promise.reject(new Error('403'))
+      : Promise.resolve({ data: url === '/system/coding-clis/sandbox' ? { enabled: false, running: false, clis: [] }
+        : url === '/computer/sandbox/plan-signins'
+          ? { clis: { claude: { harness: 'claude-code', saved: true, unreadable: true, hint: 'WXYZ', saved_at: 'x' } } }
+          : { version: '0.7.0', desktop: false, harnesses: [] } })));
+    del.mockResolvedValue({ data: { clis: { claude: { harness: 'claude-code', saved: false, hint: '', saved_at: null } } } });
+    render(<CodingAgents />);
+    expect(await screen.findByText(/can't be read any more/)).toBeInTheDocument();
+    expect(screen.getByLabelText('Claude Code sign-in token')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
+    await waitFor(() => expect(del).toHaveBeenCalledWith('/computer/sandbox/plan-signins/claude'));
+    // Removed, and the sandbox is off: nothing left to show.
+    await waitFor(() => expect(screen.queryByText('Your plan in the sandbox')).not.toBeInTheDocument());
+  });
 });
