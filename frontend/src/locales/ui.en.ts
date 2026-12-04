@@ -5773,7 +5773,7 @@ const uiEn = {
   "ui.settings.codingAgents.sandboxPlanGoogleCode": "Code from Google",
   "ui.settings.codingAgents.sandboxPlanWaiting": "Waiting for you to finish signing in…",
   "ui.settings.codingAgents.sandboxPlanSignedIn": "{name} in your sandbox runs on your plan, signed in as {who}{plan}, not your API key.",
-  "ui.settings.codingAgents.sandboxPlanFileNote": "{name} renews its sign-in itself, so while it runs its sign-in file is in that agent's folder on the sandbox computer, where the agent could read it. It's removed when the run ends.",
+  "ui.settings.codingAgents.sandboxPlanFileNote": "Agents never get this sign-in: each run gets stand-ins that only work through Cognitrix, for {provider} alone, and Cognitrix renews the sign-in itself. Your agents' own {name} logins in the sandbox terminal aren't touched.",
   "ui.settings.codingAgents.sandboxPlanUnreadableAny": "Your saved {name} sign-in can't be read any more (the server's encryption key changed), so {name} in the sandbox won't run until you sign in again or remove it. It never falls back to your API key.",
   "ui.harnessLimits.heldGone": "The held message couldn't be cancelled, so nothing else was sent. It may have gone out already. ({reason})",
   "ui.harnessLimits.heldNote": "It will be sent at {when}.",

@@ -196,7 +196,22 @@ def applies(key: str, w: dict[str, Any], model: str) -> bool:
         if any(name in scope for name in ('claude', 'gpt', 'other', 'third')):
             return 'gemini' not in model
         return True
+    if key == 'gemini-cli':
+        # Code Assist counts every model of a family (flash, flash-lite, pro)
+        # against the one bucket it reports for it (gemini-3-flash also
+        # meters gemini-3.5-flash and gemini-flash-latest, not flash-lite).
+        family = _gemini_family(scope)
+        if family:
+            return family == _gemini_family(model)
     return scope.replace('_', '-') in model or scope.replace('_', ' ') in model
+
+
+def _gemini_family(name: str) -> str:
+    name = name.lower()
+    for family in ('flash-lite', 'flash-image', 'pro-image', 'flash', 'pro'):
+        if family in name or family.replace('-', '_') in name:
+            return family
+    return ''
 
 
 def _bucket(data: dict[str, Any], owner: str = '') -> dict[str, Any]:
@@ -1008,12 +1023,11 @@ def _probe_sandbox_codex(user_id: Any, force: bool = False) -> None:
     owner = sandbox_owner(user_id)
     if not sandbox_plans.has(user_id, 'codex'):
         return
-    sandbox_plans.token(user_id, 'codex')  # UnreadableSignIn: shown as the reading's error
+    _, version = sandbox_plans.read(user_id, 'codex')  # UnreadableSignIn: shown as the reading's error
     box = get_manager().existing(user_id)
     if box is None:
         return  # not running: don't start a computer just to read a meter
-    version = sandbox_plans.version(user_id, 'codex')
-    done = logins.codex_check(user_id, renew=logins._renew_due(user_id), box=box, quiet=True)
+    done = logins.codex_check(user_id, box=box, quiet=True)
     if done is None:
         return
     still = lambda: sandbox_plans.version(user_id, 'codex') == version  # noqa: E731
@@ -1057,7 +1071,7 @@ def _probe_sandbox_gemini(user_id: Any, force: bool = False) -> None:
     from cognitrix.common import sandbox_plans
 
     owner = sandbox_owner(user_id)
-    version = sandbox_plans.version(user_id, 'gemini')
+    _, version = sandbox_plans.read(user_id, 'gemini')
     still = lambda: sandbox_plans.version(user_id, 'gemini') == version  # noqa: E731
     got = logins.gemini_quota(user_id)
     rows = gemini_windows(got.get('buckets') or [])

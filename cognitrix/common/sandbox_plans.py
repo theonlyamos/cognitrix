@@ -18,18 +18,21 @@ computer or in the sandbox's terminal). When one is saved:
 Codex and Gemini CLI sign in another way (``common/sandbox_plan_logins.py``):
 
 * Codex signs in with ChatGPT by device code, run in the sandbox by Codex's
-  own app-server. Cognitrix keeps the one main copy of its ``auth.json``. A
-  ChatGPT sign-in rotates its refresh token on every renewal, and a renewed
-  copy makes every older copy useless, so Cognitrix renews it itself (one
-  renewal at a time, days before Codex would) and hands each run a copy
-  fresh enough that Codex doesn't renew it mid-run; a copy a run did renew
-  comes back (``~/.cognitrix-plans``) and is taken up before the next run.
-* Gemini CLI signs in with Google: the person opens Google's page and pastes
-  the code it shows back into Settings. Google's refresh tokens don't rotate,
-  so each run simply gets a copy, and the server reads the limits itself.
-* Both files are refreshed with a secret in the request body, which the key
-  proxy can't fill in, so the real file is in the agent's home while the CLI
-  runs (written just before, removed right after). Settings says so.
+  own app-server (as a user of its own, never an agent's); Gemini CLI signs
+  in with Google: the person opens Google's page and pastes the code it shows
+  back into Settings. Cognitrix keeps the one copy of each sign-in.
+* A run never gets the real sign-in. It gets a CLI folder of its own
+  (``CODEX_HOME``/``GEMINI_CLI_HOME`` under ``~/.cognitrix-plans``, linked to
+  the agent's own settings, sessions and history, so the agent's terminal
+  login is never touched) whose sign-in file holds placeholders made for
+  that run (key_proxy.PlanRef). The key proxy fills the current access token
+  in for the provider's hosts, and answers the CLI's renewals itself:
+  Cognitrix renews the saved sign-in once, however many runs ask, so a
+  ChatGPT refresh token (which changes on every renewal) is never lost to a
+  run that overlapped another, was killed, or ran on another desktop.
+* The folder goes when the run ends; one left by a killed run holds only
+  placeholders (which stop working a few hours after it started) and is
+  swept by the next run.
 
 The sign-ins are sealed at rest (``common/secret_box.py``) in
 ``<workdir>/sandbox-plans.json``, one entry per person.
@@ -65,12 +68,17 @@ PLAN_SIGNINS = {
 }
 HARNESS_OF = {cli: spec.harness for cli, spec in PLAN_SIGNINS.items()}
 SANDBOX_OF = {spec.harness: cli for cli, spec in PLAN_SIGNINS.items()}
-# A copy of a sign-in that a run renewed waits here (in the agent's home) for
-# the server to take it up: ~/.cognitrix-plans/<cli>-handback.b64.
-HANDBACK_DIR = '.cognitrix-plans'
-# Gemini CLI: system settings win over the agent's own, so a plan run signs in
-# with Google whatever the agent's ~/.gemini/settings.json says.
-GEMINI_SYSTEM_SETTINGS = f'{HANDBACK_DIR}/gemini-system-settings.json'
+# Where (under $HOME in the sandbox) runs get their own CLI folders, and
+# Codex's sign-in is made.
+PLANS_DIR = '.cognitrix-plans'
+# The hosts a run's access token is filled in for, and where it renews.
+ACCESS_HOSTS = {
+    'codex': ('chatgpt.com', '*.chatgpt.com'),
+    'gemini': ('cloudcode-pa.googleapis.com', 'oauth2.googleapis.com', 'www.googleapis.com'),
+}
+REFRESH_HOSTS = {'codex': ('auth.openai.com',), 'gemini': ('oauth2.googleapis.com',)}
+# Stand-ins in a run's sign-in file, swapped for that run's placeholders in the sandbox.
+ACCESS_MARK, REFRESH_MARK = '__COGNITRIX_ACCESS__', '__COGNITRIX_REFRESH__'
 
 # What `claude setup-token` prints: sk-ant-oat01-... (one line, no spaces).
 _CLAUDE_TOKEN = re.compile(r'^sk-ant-oat\d{2}-[A-Za-z0-9_\-]{20,400}$')
@@ -155,6 +163,18 @@ def _forget_on_proxy(user_id: Any, value: str) -> None:
         logger.debug("Couldn't drop the old token from the key proxy", exc_info=True)
 
 
+def _forget_runs(user_id: Any, cli: str) -> None:
+    """Runs of an old sign-in stop working at once (their placeholders were
+    tied to it anyway: this frees them)."""
+    if PLAN_SIGNINS.get(cli) is None or PLAN_SIGNINS[cli].kind == 'token':
+        return
+    try:
+        from cognitrix.common.key_proxy import get_proxy
+        get_proxy().forget_plan(person_key(user_id), cli)
+    except Exception:
+        logger.debug("Couldn't drop old runs' placeholders from the key proxy", exc_info=True)
+
+
 def save(user_id: Any, cli: str, raw_token: Any) -> dict[str, Any]:
     """Save a pasted sign-in token (Claude Code's setup-token)."""
     token_value = clean_token(cli, raw_token)
@@ -163,11 +183,13 @@ def save(user_id: Any, cli: str, raw_token: Any) -> dict[str, Any]:
 
 
 def store(user_id: Any, cli: str, value: str, *, hint: str = '', meta: dict[str, Any] | None = None,
-          expect: str | None = None) -> bool:
+          expect: str | None = None, replace: str | None = None) -> bool:
     """Seal and save one CLI's sign-in. ``expect``: a renewal of the sign-in
     saved as this version; dropped when that one was removed or replaced
     meanwhile, and it keeps the version (the same account, so the readings
-    stay). Returns whether it was saved."""
+    stay). ``replace``: a new sign-in made while the one saved as this
+    version ('' none) was there; dropped when that changed meanwhile.
+    Returns whether it was saved."""
     import uuid
 
     from cognitrix.common.secret_box import seal
@@ -178,6 +200,8 @@ def store(user_id: Any, cli: str, value: str, *, hint: str = '', meta: dict[str,
         mine = data.get(person_key(user_id)) if isinstance(data.get(person_key(user_id)), dict) else {}
         current = mine.get(cli) if isinstance(mine.get(cli), dict) else None
         if renewal and (current is None or str(current.get('version') or '') != expect):
+            return False
+        if replace is not None and str((current or {}).get('version') or '') != replace:
             return False
         entry = {**(current if renewal and current else {}), **(meta or {}), 'v': seal(value),
                  'version': expect if renewal else uuid.uuid4().hex[:12]}
@@ -193,6 +217,7 @@ def store(user_id: Any, cli: str, value: str, *, hint: str = '', meta: dict[str,
         return True
     if old and old != value:
         _forget_on_proxy(user_id, old)
+    _forget_runs(user_id, cli)
     # A new sign-in may be another account: read its limits afresh.
     from cognitrix.usage import harness_limits
     harness_limits.forget(HARNESS_OF[cli], owner=person_key(user_id))
@@ -211,6 +236,12 @@ def note_problem(user_id: Any, cli: str, message: str, *, expect: str) -> None:
 
 
 def remove(user_id: Any, cli: str) -> dict[str, Any]:
+    if PLAN_SIGNINS.get(cli) is not None and PLAN_SIGNINS[cli].kind != 'token':
+        try:  # a sign-in under way would otherwise save itself after this
+            from cognitrix.common import sandbox_plan_logins
+            sandbox_plan_logins.cancel(user_id, cli)
+        except Exception:
+            logger.debug("Couldn't cancel a plan sign-in", exc_info=True)
     old = _token_or_empty(user_id, cli)
     with _LOCK:
         data = _read()
@@ -222,6 +253,7 @@ def remove(user_id: Any, cli: str) -> dict[str, Any]:
                 data.pop(person_key(user_id), None)
             _write(data)
     _forget_on_proxy(user_id, old)
+    _forget_runs(user_id, cli)
     # Readings from a plan that's no longer used here would only mislead.
     from cognitrix.usage import harness_limits
     harness_limits.forget(HARNESS_OF.get(cli, ''), owner=person_key(user_id))
@@ -253,13 +285,14 @@ def _entry(user_id: Any, cli: str) -> dict[str, Any] | None:
     return entry if isinstance(entry, dict) and isinstance(entry.get('v'), str) else None
 
 
-def token(user_id: Any, cli: str) -> str:
-    """The saved token ('' when none). Raises UnreadableSignIn when one is
-    saved but can't be decrypted."""
+def read(user_id: Any, cli: str) -> tuple[str, str]:
+    """The saved sign-in and its version, read together ('', '' when none),
+    so a renewal is always tied to the sign-in it renews. Raises
+    UnreadableSignIn when one is saved but can't be decrypted."""
     from cognitrix.common.secret_box import SecretBoxError, unseal
     entry = _entry(user_id, cli)
     if not entry:
-        return ''
+        return '', ''
     try:
         value = unseal(entry['v'])
     except SecretBoxError:
@@ -268,7 +301,13 @@ def token(user_id: Any, cli: str) -> str:
         raise UnreadableSignIn(f"Your saved {PLAN_SIGNINS[cli].label} plan sign-in for the sandbox can't be read any "
                                "more (the server's encryption key changed). Sign in again in Settings, Models and "
                                'keys, Coding agent CLIs, or remove it to use the API key.')
-    return value
+    return value, str(entry.get('version') or entry.get('saved_at') or '')
+
+
+def token(user_id: Any, cli: str) -> str:
+    """The saved token ('' when none). Raises UnreadableSignIn when one is
+    saved but can't be decrypted."""
+    return read(user_id, cli)[0]
 
 
 def _token_or_empty(user_id: Any, cli: str) -> str:
@@ -297,109 +336,180 @@ def has(user_id: Any, cli: str) -> bool:
 
 
 class PlanFile(str):
-    """A sign-in file's contents (base64) for one sandbox command: the command
-    writes it to ``path`` (under $HOME) just before the CLI starts and removes
-    it when it ends (sandbox_work.SandboxWork.run). Not a hidden value: the
-    CLI renews it with its secret in a request body, which the key proxy
-    can't fill in."""
+    """A run's sign-in file for one CLI (base64), with ACCESS_MARK and
+    REFRESH_MARK where its tokens go: the command swaps them for this run's
+    placeholders (in the variables ``access_var``/``refresh_var``) and puts
+    the file in a CLI folder of the run's own (``files_script``). Nothing
+    secret: the real tokens stay in Cognitrix."""
 
     cli: str
-    path: str
-    version: str  # the saved sign-in it is a copy of
+    access_var: str
+    refresh_var: str
 
-    def __new__(cls, value: str, *, cli: str, path: str, version: str = '') -> PlanFile:
+    def __new__(cls, value: str, *, cli: str, access_var: str = '', refresh_var: str = '') -> PlanFile:
         obj = super().__new__(cls, value)
         obj.cli = cli
-        obj.path = path
-        obj.version = version
+        obj.access_var = access_var
+        obj.refresh_var = refresh_var
         return obj
 
     def __reduce__(self):
-        return (_plan_file, (str(self), self.cli, self.path, self.version))
+        return (_plan_file, (str(self), self.cli, self.access_var, self.refresh_var))
 
 
-def _plan_file(value: str, cli: str, path: str, version: str = '') -> PlanFile:
-    return PlanFile(value, cli=cli, path=path, version=version)
-
-
-def handback_path(cli: str, version: str) -> str:
-    """Where (under the agent's home) a run leaves a sign-in it renewed: named
-    by the saved sign-in it was a copy of, so a renewal of a removed or
-    replaced sign-in is never taken up."""
-    return f'{HANDBACK_DIR}/{cli}-handback-{re.sub(r"[^A-Za-z0-9_-]", "", version) or "none"}.b64'
+def _plan_file(value: str, cli: str, access_var: str = '', refresh_var: str = '') -> PlanFile:
+    return PlanFile(value, cli=cli, access_var=access_var, refresh_var=refresh_var)
 
 
 def plan_var(cli: str) -> str:
     return f'COGNITRIX_PLAN_{cli.upper()}'
 
 
+def _run_file(cli: str, value: str) -> dict[str, Any]:
+    """The sign-in file a run gets: the saved one with its tokens marked."""
+    data = json.loads(value)
+    if cli == 'codex':
+        tokens = dict(data.get('tokens') or {})
+        tokens.update(access_token=ACCESS_MARK, refresh_token=REFRESH_MARK)
+        # Just renewed, as far as Codex knows: it renews again only when
+        # ChatGPT turns the token down, and that renewal comes to Cognitrix.
+        now = datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+        return {**{k: v for k, v in data.items() if k != 'tokens'}, 'tokens': tokens, 'last_refresh': now}
+    out = {k: data[k] for k in ('scope', 'token_type', 'expiry_date') if k in data}
+    out.update(access_token=ACCESS_MARK, refresh_token=REFRESH_MARK)
+    return out
+
+
+def plan_field(user_id: Any, cli: str, field: str, version: str) -> str:
+    """The real value behind a run's placeholder (key_proxy.PlanRef), from the
+    sign-in saved now, only while it is still the one the run started with."""
+    try:
+        value, saved = read(user_id, cli)
+    except UnreadableSignIn:
+        return ''
+    if not value or saved != version:
+        return ''
+    try:
+        data = json.loads(value)
+    except ValueError:
+        return ''
+    tokens = data.get('tokens') if cli == 'codex' else data
+    key = {'access': 'access_token', 'refresh': 'refresh_token'}.get(field, '')
+    got = tokens.get(key) if isinstance(tokens, dict) and key else ''
+    return str(got or '')
+
+
 def env(user_id: Any, cli: str) -> dict[str, str]:
     """The plan sign-in for one CLI run in the sandbox. Claude Code: a hidden
     value (a placeholder in the container; the key proxy fills the real token
     in for the provider's API host only, even when hiding keys is off).
-    Codex, Gemini CLI: the sign-in file, there for the run's length. Empty
-    when the person saved none; UnreadableSignIn when the saved one can't be read."""
+    Codex, Gemini CLI: the run's sign-in file and its own placeholders.
+    Empty when the person saved none; UnreadableSignIn when the saved one
+    can't be read."""
     if user_id is None or cli not in PLAN_SIGNINS:
         return {}
-    value = token(user_id, cli)
+    value, saved = read(user_id, cli)
     if not value:
         return {}
     spec = PLAN_SIGNINS[cli]
+    from cognitrix.common.key_proxy import PlanRef, PlanValue
     if spec.kind == 'token':
-        from cognitrix.common.key_proxy import PlanValue
         return {spec.var: PlanValue(value, spec.hosts, spec.var, cli=cli)}
     import base64
-    out: dict[str, str] = {plan_var(cli): PlanFile(base64.b64encode(value.encode()).decode(), cli=cli,
-                                                   path=spec.file, version=version(user_id, cli))}
+    import secrets
+    nonce = secrets.token_hex(8)
+    var = plan_var(cli)
+    access, refresh = f'{var}_ACCESS', f'{var}_REFRESH'
+    out: dict[str, str] = {
+        var: PlanFile(base64.b64encode(json.dumps(_run_file(cli, value)).encode()).decode(), cli=cli,
+                      access_var=access, refresh_var=refresh),
+        access: PlanRef(owner=user_id, cli=cli, field='access', version=saved, hosts=ACCESS_HOSTS[cli],
+                        nonce=nonce),
+        refresh: PlanRef(owner=user_id, cli=cli, field='refresh', version=saved, hosts=REFRESH_HOSTS[cli],
+                         nonce=nonce),
+    }
     if cli == 'gemini':
         out['GOOGLE_GENAI_USE_GCA'] = 'true'
     return out
 
 
-def files_script(env: dict[str, Any]) -> tuple[str, str]:
-    """Shell to put a command's sign-in files in place before it runs (taking
-    their variables out of its environment), and to take them away after.
+# Each CLI's own folder (under $HOME), what a run's folder doesn't take from
+# it (the run writes its own), and the folders made first so that what the
+# CLI keeps in them (sessions, chats) lands in the agent's own folder.
+_CLI_HOME = {
+    'codex': ('.codex', ('auth.json', 'config.toml'), ('sessions', 'archived_sessions', 'log')),
+    'gemini': ('.gemini', ('oauth_creds.json', 'settings.json', 'google_accounts.json'), ('tmp', 'history')),
+}
+# Gemini CLI's own settings, with the sign-in set to Google (its settings may
+# carry comments; when they can't be read they're used as they are, and
+# GOOGLE_GENAI_USE_GCA still picks the Google sign-in).
+_GEMINI_SETTINGS = r"""
+import json, re, shutil, sys
+src, dst = sys.argv[1], sys.argv[2]
+try:
+    text = open(src, encoding='utf-8').read()
+except OSError:
+    text = '{}'
+try:
+    data = json.loads(re.sub(r'(?m)^\s*//.*$', '', text) or '{}')
+    if not isinstance(data, dict):
+        raise ValueError
+except ValueError:
+    shutil.copyfile(src, dst)
+    sys.exit(0)
+data.setdefault('security', {}).setdefault('auth', {})['selectedType'] = 'oauth-personal'
+if 'selectedAuthType' in data:
+    data['selectedAuthType'] = 'oauth-personal'
+with open(dst, 'w', encoding='utf-8') as fh:
+    json.dump(data, fh, indent=2)
+"""
 
-    Several runs of one agent can overlap (they share its home): each one
-    marks itself in ``~/.cognitrix-plans/<cli>-runs/<its pid>``, and the file
-    is removed only by the last one still running (marks of runs that died
-    without cleaning up don't count). A file a run renewed is handed back to
-    the server (HANDBACK_DIR) when that run ends."""
+
+def files_script(env: dict[str, Any]) -> tuple[str, str]:
+    """Shell to give a command's CLI a folder of its own for the plan sign-in
+    (taking the sign-in's variables out of its environment), and to remove
+    it after.
+
+    The folder is ``~/.cognitrix-plans/<cli>-run-<pid>``: the sign-in file
+    (with this run's placeholders) and the CLI's settings are its own; all
+    else links to the agent's own ``~/.codex`` or ``~/.gemini`` (sessions,
+    history, instructions), so the agent's terminal login is never touched.
+    Several runs can overlap; folders of runs that were killed (only
+    placeholders in them) are swept by the next one."""
     import shlex
     before, after = [], []
     for var, value in env.items():
-        if not isinstance(value, PlanFile) or value.cli not in PLAN_SIGNINS or not var.isidentifier():
+        if not isinstance(value, PlanFile) or value.cli not in _CLI_HOME or not var.isidentifier():
+            continue
+        if not value.access_var.isidentifier() or not value.refresh_var.isidentifier():
             continue
         cli = value.cli
-        target = '"$HOME"/' + shlex.quote(value.path)
-        folder = '"$HOME"/' + shlex.quote(value.path.rsplit('/', 1)[0])
-        runs = f'"$HOME"/{HANDBACK_DIR}/{cli}-runs'
+        own, skip, folders = _CLI_HOME[cli]
         label = PLAN_SIGNINS[cli].label
-        mark = f'__cgx_{cli}'
+        runs = f'"$HOME"/{PLANS_DIR}'
+        home = f'{runs}/{cli}-run-$$'
+        inner = home if cli == 'codex' else f'{home}/{own}'
+        src = f'"$HOME"/{own}'
+        name = PLAN_SIGNINS[cli].file.rsplit('/', 1)[-1]
+        if cli == 'codex':
+            settings = (f'{{ echo \'cli_auth_credentials_store = "file"\'; [ ! -f {src}/config.toml ] || '
+                        f'grep -v \'^[[:space:]]*cli_auth_credentials_store[[:space:]]*=\' {src}/config.toml; true; }} '
+                        f'> {inner}/config.toml')
+            export = f'export CODEX_HOME={home}\n'
+        else:
+            settings = f'python3 -c {shlex.quote(_GEMINI_SETTINGS)} {src}/settings.json {inner}/settings.json'
+            export = f'export GEMINI_CLI_HOME={home}\n'
         before.append(
-            f'( umask 077 && mkdir -p {folder} {runs} && : > {runs}/$$ && printf %s "${var}" | base64 -d > '
-            f'{target}.cgx.$$ && mv -f {target}.cgx.$$ {target} ) || '
-            f'{{ echo "Could not set up the {label} plan sign-in." >&2; exit 1; }}\n'
-            f'{mark}=$(sha256sum < {target} 2>/dev/null)\nunset {var}\n')
-        if cli == 'gemini':
-            settings = '{"security": {"auth": {"selectedType": "oauth-personal"}}}'
-            before.append(
-                f'( umask 007 && printf %s {shlex.quote(settings)} > "$HOME"/{GEMINI_SYSTEM_SETTINGS}.$$ && '
-                f'mv -f "$HOME"/{GEMINI_SYSTEM_SETTINGS}.$$ "$HOME"/{GEMINI_SYSTEM_SETTINGS} )\n'
-                f'export GEMINI_CLI_SYSTEM_SETTINGS_PATH="$HOME"/{GEMINI_SYSTEM_SETTINGS}\n')
-        hand = ''
-        if cli != 'gemini':  # Google's refresh token doesn't change: nothing to hand back
-            back = f'"$HOME"/{handback_path(cli, value.version)}'
-            # Renewed during the run: hand it back, base64 in short lines,
-            # readable by the computer's own user (the agent's group).
-            hand = (f'if [ -s {target} ] && [ "$(sha256sum < {target} 2>/dev/null)" != "${mark}" ]; then '
-                    f'chmod 750 "$HOME"/{HANDBACK_DIR} && base64 < {target} > {back}.$$ && chmod 640 {back}.$$ && '
-                    f'mv -f {back}.$$ {back}; fi\n')
-        after.append(
-            f'rm -f {runs}/$$\n{hand}'
-            f'__cgx_left=0; for __cgx_f in {runs}/*; do [ -e "$__cgx_f" ] || continue; '
-            f'if kill -0 "${{__cgx_f##*/}}" 2>/dev/null; then __cgx_left=1; else rm -f "$__cgx_f"; fi; done\n'
-            f'[ "$__cgx_left" = 1 ] || rm -f {target}\n')
+            f'for __cgx_d in {runs}/{cli}-run-*; do [ -d "$__cgx_d" ] || continue; '
+            f'kill -0 "${{__cgx_d##*-}}" 2>/dev/null || rm -rf "$__cgx_d"; done\n'
+            f'( umask 077 && mkdir -p {src} {inner} && (cd {src} && mkdir -p {" ".join(folders)}) && '
+            f'for __cgx_f in {src}/* {src}/.[!.]*; do [ -e "$__cgx_f" ] || continue; '
+            f'case "${{__cgx_f##*/}}" in {"|".join(skip)}) continue;; esac; ln -s "$__cgx_f" {inner}/; done && '
+            f'{settings} && printf %s "${var}" | base64 -d | '
+            f'sed -e "s|{ACCESS_MARK}|${value.access_var}|g" -e "s|{REFRESH_MARK}|${value.refresh_var}|g" '
+            f'> {inner}/{name} ) || {{ echo "Could not set up the {label} plan sign-in." >&2; exit 1; }}\n'
+            f'unset {var} {value.access_var} {value.refresh_var}\n{export}')
+        after.append(f'rm -rf {home}\n')
     return ''.join(before), ''.join(after)
 
 

@@ -5774,7 +5774,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.settings.codingAgents.sandboxPlanGoogleCode": "Code de Google",
   "ui.settings.codingAgents.sandboxPlanWaiting": "En attente de la fin de votre connexion…",
   "ui.settings.codingAgents.sandboxPlanSignedIn": "{name} dans votre bac à sable utilise votre forfait, connecté en tant que {who}{plan}, et non votre clé d'API.",
-  "ui.settings.codingAgents.sandboxPlanFileNote": "{name} renouvelle lui-même sa connexion : pendant son exécution, son fichier de connexion se trouve dans le dossier de cet agent sur l'ordinateur bac à sable, où l'agent pourrait le lire. Il est supprimé à la fin de l'exécution.",
+  "ui.settings.codingAgents.sandboxPlanFileNote": "Les agents n'obtiennent jamais cette connexion : chaque exécution reçoit des substituts qui ne fonctionnent qu'à travers Cognitrix, pour {provider} uniquement, et Cognitrix renouvelle lui-même la connexion. Les connexions {name} de vos agents dans le terminal du bac à sable ne sont pas modifiées.",
   "ui.settings.codingAgents.sandboxPlanUnreadableAny": "Votre connexion {name} enregistrée ne peut plus être lue (la clé de chiffrement du serveur a changé) : {name} ne s'exécutera pas dans le bac à sable tant que vous ne vous serez pas reconnecté ou ne l'aurez pas supprimée. Il ne bascule jamais sur votre clé d'API.",
   "ui.harnessLimits.heldGone": "Le message en attente n'a pas pu être annulé, donc rien d'autre n'a été envoyé. Il est peut-être déjà parti. ({reason})",
   "ui.harnessLimits.heldNote": "Il sera envoyé à {when}.",

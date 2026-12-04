@@ -5774,7 +5774,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.settings.codingAgents.sandboxPlanGoogleCode": "Código de Google",
   "ui.settings.codingAgents.sandboxPlanWaiting": "Esperando a que termines de iniciar sesión…",
   "ui.settings.codingAgents.sandboxPlanSignedIn": "{name} en tu sandbox usa tu plan, con la sesión de {who}{plan}, no tu clave de API.",
-  "ui.settings.codingAgents.sandboxPlanFileNote": "{name} renueva su inicio de sesión por sí mismo, así que mientras se ejecuta su archivo de inicio de sesión está en la carpeta de ese agente en el ordenador sandbox, donde el agente podría leerlo. Se elimina al terminar.",
+  "ui.settings.codingAgents.sandboxPlanFileNote": "Los agentes nunca reciben este inicio de sesión: cada ejecución recibe sustitutos que solo funcionan a través de Cognitrix, solo para {provider}, y Cognitrix renueva el inicio de sesión por sí mismo. Los inicios de sesión de {name} de tus agentes en el terminal del sandbox no se tocan.",
   "ui.settings.codingAgents.sandboxPlanUnreadableAny": "Tu inicio de sesión de {name} guardado ya no se puede leer (cambió la clave de cifrado del servidor), así que {name} no se ejecutará en el sandbox hasta que vuelvas a iniciar sesión o lo quites. Nunca vuelve a tu clave de API.",
   "ui.harnessLimits.heldGone": "No se pudo cancelar el mensaje en espera, así que no se envió nada más. Puede que ya se haya enviado. ({reason})",
   "ui.harnessLimits.heldNote": "Se enviará a las {when}.",

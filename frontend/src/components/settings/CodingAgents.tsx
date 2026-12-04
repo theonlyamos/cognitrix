@@ -140,8 +140,13 @@ export function SandboxPlanSignIn({ sandboxOn }: { sandboxOn: boolean }) {
   // A saved sign-in stays removable even with the sandbox turned off.
   const shown = Object.entries(state?.clis ?? {}).filter(([, c]) => sandboxOn || c.saved);
   if (!shown.length) return null;
-  const changed = (next: PlanSignIns) => {
-    setState(next);
+  // Each row's answers only update that row: two rows busy at once never
+  // undo each other.
+  const merge = (cli: string, next: PlanSignIns) => setState((prev) => (prev
+    ? { ...next, clis: { ...prev.clis, [cli]: next.clis[cli] ?? prev.clis[cli] } }
+    : next));
+  const changed = (cli: string, next: PlanSignIns) => {
+    merge(cli, next);
     forgetLimits(); // the sandbox's readings belong to the old sign-in
   };
   return (
@@ -149,8 +154,9 @@ export function SandboxPlanSignIn({ sandboxOn }: { sandboxOn: boolean }) {
       <SubHeading>{tr('ui.settings.codingAgents.sandboxPlan')}</SubHeading>
       <Group>
         {shown.map(([cli, info]) => (info.kind ?? 'token') === 'token'
-          ? <TokenPlanRow key={cli} cli={cli} info={info} onChange={changed} />
-          : <LoginPlanRow key={cli} cli={cli} info={info} sandboxOn={sandboxOn} onChange={changed} onState={setState} />)}
+          ? <TokenPlanRow key={cli} cli={cli} info={info} onChange={(s) => changed(cli, s)} />
+          : <LoginPlanRow key={cli} cli={cli} info={info} sandboxOn={sandboxOn}
+            onChange={(s) => changed(cli, s)} onState={(s) => merge(cli, s)} />)}
       </Group>
     </div>
   );
@@ -163,11 +169,15 @@ function TokenPlanRow({ cli, info, onChange }: { cli: string; info: PlanSignIn; 
   const [token, setToken] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const latest = useRef(0);
   const act = async (fn: () => Promise<PlanSignIns>) => {
+    const id = ++latest.current;
     setBusy(true);
     setError('');
     try {
-      onChange(await fn());
+      const next = await fn();
+      if (id !== latest.current) return; // a newer action answers for this row
+      onChange(next);
       setToken('');
     } catch (err) {
       setError(errorMessage(err));
@@ -230,26 +240,34 @@ function LoginPlanRow({ cli, info, sandboxOn, onChange, onState }: {
   const provider = PLAN_PROVIDER[cli] || name;
   const login = info.login && info.login.state === 'waiting' ? info.login : null;
   const failed = info.login && info.login.state === 'failed' ? info.login.error : '';
+  // Only the newest request's answer is used (a slow check never undoes a cancel).
+  const latest = useRef(0);
+  const handlers = useRef({ onChange, onState });
+  handlers.current = { onChange, onState };
 
-  // Codex finishes in the sandbox: look in every few seconds until it's done.
+  // Codex finishes in the sandbox (the server sees it through even when this
+  // page is closed): look in every few seconds to show it.
   useEffect(() => {
     if (!login || info.kind !== 'codex') return;
     let alive = true;
     const timer = window.setInterval(() => {
+      const id = ++latest.current;
       checkPlanLogin(cli).then((s) => {
-        if (!alive) return;
+        if (!alive || id !== latest.current) return;
         const now = s.clis[cli];
-        if (now?.saved && !now.login) onChange(s); else onState(s);
+        if (now?.saved && !now.login) handlers.current.onChange(s); else handlers.current.onState(s);
       }).catch(() => undefined);
     }, 3000);
     return () => { alive = false; window.clearInterval(timer); };
-  }, [login, info.kind, cli, onChange, onState]);
+  }, [!!login, info.kind, cli]);
 
   const act = async (fn: () => Promise<PlanSignIns>, changesSignIn = false) => {
+    const id = ++latest.current;
     setBusy(true);
     setError('');
     try {
       const next = await fn();
+      if (id !== latest.current) return;
       if (changesSignIn) onChange(next); else onState(next);
       setCode('');
     } catch (err) {
@@ -275,9 +293,8 @@ function LoginPlanRow({ cli, info, sandboxOn, onChange, onState }: {
       detail={(
         <span className="block space-y-1.5">
           <span className="block">{status}</span>
-          {info.saved && !info.unreadable && (
-            <span className="block text-fg-subtle">{tr('ui.settings.codingAgents.sandboxPlanFileNote', { name })}</span>
-          )}
+          {/* Said before the first sign-in too: what the agents get, and what they don't. */}
+          <span className="block text-fg-subtle">{tr('ui.settings.codingAgents.sandboxPlanFileNote', { name, provider })}</span>
           {login && (
             <span className="block space-y-1.5 rounded-lg border border-line bg-bg-subtle p-2.5">
               <span className="block">

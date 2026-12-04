@@ -268,6 +268,7 @@ async def start_plan_login(cli: str, ctx: AuthContext = Depends(jwt_only)) -> di
     start = {'codex': logins.start_codex, 'gemini': logins.start_gemini}.get(cli)
     if start is None:
         raise HTTPException(status_code=404, detail='No such plan sign-in.')
+    _manager()  # starts the sandbox: never when the admin turned it off
     try:
         return await run_in_threadpool(start, _owner(ctx))
     except sandbox_plans.PlanSignInError as exc:
@@ -293,6 +294,7 @@ async def finish_plan_login(cli: str, body: PlanCodeBody, ctx: AuthContext = Dep
 
     if cli != 'gemini':
         raise HTTPException(status_code=404, detail='No such plan sign-in.')
+    _manager()
     try:
         return await run_in_threadpool(logins.finish_gemini, _owner(ctx), body.code)
     except sandbox_plans.PlanSignInError as exc:

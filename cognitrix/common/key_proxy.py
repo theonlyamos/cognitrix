@@ -34,6 +34,16 @@ How it works:
 
 A tool that ignores HTTPS_PROXY just sends the placeholder and gets an
 authentication error; the real value still never enters the container.
+
+Plan sign-ins Cognitrix keeps for Codex and Gemini CLI (``PlanRef``) work a
+little differently: each run gets placeholders of its own (they stop working
+a few hours after the run started), the value filled in is read from the
+saved sign-in at that moment (so a renewal reaches every running CLI, and a
+removed or replaced sign-in stops working at once), and the refresh token's
+placeholder is never filled in anywhere. When the CLI renews its sign-in, the
+proxy answers that request itself (``_broker``): Cognitrix renews the saved
+sign-in once (common/sandbox_plan_logins.py ``broker_refresh``) and the CLI
+gets its same placeholders back.
 """
 from __future__ import annotations
 
@@ -51,6 +61,7 @@ import socket
 import ssl
 import tempfile
 import threading
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -113,6 +124,50 @@ def _plan_value(value: str, hosts: Any, label: str, cli: str) -> PlanValue:
     return PlanValue(value, hosts, label, cli=cli)
 
 
+# How long a run's plan placeholders keep working: the longest a sandbox
+# command may run (sandbox_work: background jobs end after 2 hours), and some.
+PLAN_REF_TTL = 2 * 60 * 60 + 15 * 60
+
+
+class PlanRef(PlanValue):
+    """One part (``field``: 'access' or 'refresh') of a plan sign-in that
+    Cognitrix keeps (Codex, Gemini CLI), for one run. Not a secret itself:
+    the proxy reads the real value from the sign-in saved as ``version`` when
+    it fills a request in, and never fills in a refresh token."""
+
+    owner: Any
+    field: str
+    version: str
+    nonce: str
+
+    def __new__(cls, *, owner: Any, cli: str, field: str, version: str, hosts: Any, nonce: str = '') -> PlanRef:
+        nonce = nonce or secrets.token_hex(8)
+        obj = super().__new__(cls, f'plan:{cli}:{field}:{nonce}', hosts, f'{cli} plan sign-in', cli=cli)
+        obj.owner = owner
+        obj.field = field
+        obj.version = version
+        obj.nonce = nonce
+        return obj
+
+    def __reduce__(self):
+        return (_plan_ref, (self.owner, self.cli, self.field, self.version, self.hosts, self.nonce))
+
+
+def _plan_ref(owner: Any, cli: str, field: str, version: str, hosts: Any, nonce: str) -> PlanRef:
+    return PlanRef(owner=owner, cli=cli, field=field, version=version, hosts=hosts, nonce=nonce)
+
+
+def _plan_secret(ref: PlanRef) -> str:
+    """The real value behind a run's access placeholder now ('' when that
+    sign-in was removed or replaced)."""
+    try:
+        from cognitrix.common.sandbox_plans import plan_field
+        return plan_field(ref.owner, ref.cli, ref.field, ref.version)
+    except Exception:
+        logger.debug("Couldn't read a plan sign-in for the key proxy", exc_info=True)
+        return ''
+
+
 def hidden_if_hosts(value: str, hosts: Any, label: str = '') -> str:
     """A HiddenValue when there are sites to limit it to, else the plain value."""
     hosts = [h for h in (hosts or []) if str(h).strip()]
@@ -125,6 +180,11 @@ class _Entry:
     value: str
     hosts: tuple[str, ...]
     label: str
+    ref: PlanRef | None = None  # a run's plan sign-in placeholder: read when filled in
+    expires: float = 0.0  # 0: kept until forgotten
+
+    def live(self, now: float | None = None) -> bool:
+        return not self.expires or (now or time.time()) < self.expires
 
 
 # ---------------------------------------------------------------------------
@@ -256,12 +316,18 @@ def fill(text: str, entries: dict[str, _Entry], host: str, used: set[str]) -> st
         return text
     for core in set(_CORE.findall(text)):
         entry = entries.get(core)
-        if entry is None or entry.placeholder not in text:
+        if entry is None or entry.placeholder not in text or not entry.live():
             continue
         if not _host_allowed(host, entry.hosts):
             logger.info('Key proxy kept %s hidden: %s is not one of its sites', entry.label or 'a key', host)
             continue
-        text = text.replace(entry.placeholder, entry.value)
+        value = entry.value
+        if entry.ref is not None:
+            # A refresh token is never filled in: the CLI's renewal is answered here (_broker).
+            value = _plan_secret(entry.ref) if entry.ref.field == 'access' else ''
+            if not value:
+                continue
+        text = text.replace(entry.placeholder, value)
         used.add(entry.label or core[:6])
     return text
 
@@ -335,6 +401,69 @@ async def _read_head(reader: asyncio.StreamReader) -> bytes:
         return b''
 
 
+# Where CLIs renew (or check) a plan sign-in Cognitrix keeps: the only
+# requests whose body the proxy reads. Token endpoints are answered by
+# _broker; on the others access placeholders are filled into the body too.
+PLAN_ENDPOINTS = {
+    'auth.openai.com': ('/oauth/token',),
+    'oauth2.googleapis.com': ('/token', '/tokeninfo'),
+}
+MAX_PLAN_BODY = 64 * 1024
+
+
+def _header(head: bytes, name: str) -> str:
+    for line in head.decode('latin-1').split('\r\n')[1:]:
+        key, sep, value = line.partition(':')
+        if sep and key.strip().lower() == name:
+            return value.strip()
+    return ''
+
+
+def _plan_endpoint(head: bytes, entries: dict[str, _Entry], host: str) -> bool:
+    parts = head.decode('latin-1').split('\r\n', 1)[0].split()
+    if len(parts) != 3 or parts[0].upper() != 'POST':
+        return False
+    path = parts[1].split('?', 1)[0]
+    if path not in PLAN_ENDPOINTS.get(host.split(':', 1)[0], ()):
+        return False
+    return any(e.ref is not None and _host_allowed(host, e.hosts) for e in entries.values())
+
+
+async def _read_body(reader: asyncio.StreamReader, head: bytes) -> bytes | None:
+    """A small request body read whole (by Content-Length). None when it
+    can't be (chunked, too big, cut off)."""
+    if _header(head, 'transfer-encoding'):
+        return None
+    try:
+        size = int(_header(head, 'content-length') or 0)
+    except ValueError:
+        return None
+    if not 0 <= size <= MAX_PLAN_BODY:
+        return None
+    if not size:
+        return b''
+    try:
+        return await asyncio.wait_for(reader.readexactly(size), timeout=60)
+    except (TimeoutError, asyncio.IncompleteReadError, ConnectionError):
+        return None
+
+
+def _fill_body(head: bytes, body: bytes, entries: dict[str, _Entry], host: str) -> tuple[bytes, bytes]:
+    """Access placeholders in a token-check body (Google's tokeninfo takes
+    the token there), with the head's Content-Length to match."""
+    if not body or MARK.encode() not in body:
+        return head, body
+    used: set[str] = set()
+    plan_only = {c: e for c, e in entries.items() if e.ref is not None}
+    filled = fill(body.decode('latin-1'), plan_only, host, used).encode('latin-1')
+    if filled == body:
+        return head, body
+    lines = [line for line in head.decode('latin-1').split('\r\n') if line]
+    lines = [line for line in lines if line.partition(':')[0].strip().lower() != 'content-length']
+    lines.append(f'Content-Length: {len(filled)}')
+    return ('\r\n'.join(lines) + '\r\n\r\n').encode('latin-1'), filled
+
+
 async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:
         while True:
@@ -396,7 +525,23 @@ class KeyProxy:
     def placeholder(self, person: str, name: str, value: HiddenValue) -> str:
         """The stand-in the container gets for ``value``. The same person,
         name and value always give the same placeholder, so config files a
-        tool saved keep working after the engine restarts."""
+        tool saved keep working after the engine restarts. A run's plan
+        sign-in (PlanRef) gets one of its own, which stops working after
+        PLAN_REF_TTL."""
+        if isinstance(value, PlanRef):
+            core = self._mac('plan-ref', person, value.cli, value.field, value.version, value.nonce)[:32]
+            placeholder = f'{MARK}{core}'
+            with self._lock:
+                table = self._entries.setdefault(person, OrderedDict())
+                now = time.time()
+                for gone in [c for c, e in table.items() if not e.live(now)]:
+                    table.pop(gone, None)
+                table[core] = _Entry(placeholder, '', value.hosts, value.label or name, ref=value,
+                                     expires=now + PLAN_REF_TTL)
+                table.move_to_end(core)
+                while len(table) > MAX_ENTRIES_PER_PERSON:
+                    table.popitem(last=False)
+            return placeholder
         core = self._mac('placeholder', person, name, str(value))[:32]
         match = _PREFIX.match(str(value))
         # Keep a short known prefix (sk-ant-, ghp_, xoxb-) so tools that check
@@ -418,7 +563,7 @@ class KeyProxy:
             table = self._entries.get(person)
             if not table:
                 return 0
-            gone = [core for core, entry in table.items() if entry.value == value]
+            gone = [core for core, entry in table.items() if value and entry.value == value]
             for core in gone:
                 table.pop(core, None)
             return len(gone)
@@ -430,9 +575,21 @@ class KeyProxy:
                 if who == person:
                     self._tokens.pop(token, None)
 
-    def entries(self, person: str) -> dict[str, _Entry]:
+    def forget_plan(self, person: str, cli: str) -> int:
+        """Stop filling in every run's placeholders for one CLI's plan sign-in."""
         with self._lock:
-            return dict(self._entries.get(person) or {})
+            table = self._entries.get(person)
+            if not table:
+                return 0
+            gone = [core for core, entry in table.items() if entry.ref is not None and entry.ref.cli == cli]
+            for core in gone:
+                table.pop(core, None)
+            return len(gone)
+
+    def entries(self, person: str) -> dict[str, _Entry]:
+        now = time.time()
+        with self._lock:
+            return {c: e for c, e in (self._entries.get(person) or {}).items() if e.live(now)}
 
     def hosts_for(self, person: str) -> list[str]:
         out: set[str] = set()
@@ -557,6 +714,19 @@ class KeyProxy:
             request = await _read_head(reader)
             if not request:
                 return
+            body = b''
+            if _plan_endpoint(request, entries, hostport):
+                body = await _read_body(reader, request)
+                if body is None:
+                    writer.write(b'HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
+                    await writer.drain()
+                    return
+                answer = await self._broker(request, body, entries, hostport)
+                if answer is not None:
+                    writer.write(answer)
+                    await writer.drain()
+                    return
+                request, body = _fill_body(request, body, entries, hostport)
             try:
                 request, used = rewrite_head(request, entries, hostport)
             except ValueError:
@@ -579,7 +749,7 @@ class KeyProxy:
                 return
             if used:
                 logger.info('Key proxy filled %s for %s', ', '.join(sorted(used)), host)
-            upstream.write(request)
+            upstream.write(request + body)
             await upstream.drain()
             await self._tunnel(reader, writer, up_reader, upstream)
         except Exception:  # one bad connection never stops the proxy
@@ -587,6 +757,35 @@ class KeyProxy:
         finally:
             _close(upstream)
             _close(writer)
+
+    @staticmethod
+    async def _broker(request: bytes, body: bytes, entries: dict[str, _Entry], host: str) -> bytes | None:
+        """A CLI renewing its plan sign-in with a refresh placeholder: Cognitrix
+        renews the saved sign-in (once, however many runs ask) and answers
+        with this run's own placeholders. None: not such a request."""
+        text = body.decode('latin-1')
+        refresh = next((e for c, e in entries.items() if e.ref is not None and e.ref.field == 'refresh'
+                        and c in text and e.placeholder in text and _host_allowed(host, e.hosts)), None)
+        if refresh is None:
+            return None
+        access = next((e for e in entries.values() if e.ref is not None and e.ref.field == 'access'
+                       and e.ref.nonce == refresh.ref.nonce and e.ref.cli == refresh.ref.cli), None)
+        content_type = _header(request, 'content-type')
+        try:
+            from cognitrix.common.sandbox_plan_logins import broker_refresh
+            status, payload = await asyncio.to_thread(
+                broker_refresh, refresh.ref, access.placeholder if access else '', refresh.placeholder, body,
+                content_type)
+        except Exception:
+            logger.warning('Key proxy could not renew a plan sign-in', exc_info=True)
+            status, payload = 502, {'error': 'temporarily_unavailable',
+                                    'error_description': "Cognitrix couldn't renew this sign-in."}
+        import json
+        data = json.dumps(payload).encode()
+        reason = {200: 'OK', 400: 'Bad Request', 401: 'Unauthorized'}.get(status, 'Bad Gateway')
+        logger.info('Key proxy answered a %s plan sign-in renewal (%s)', refresh.ref.cli, status)
+        return (f'HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n'
+                f'Content-Length: {len(data)}\r\nConnection: close\r\n\r\n').encode() + data
 
     @staticmethod
     async def _tunnel(reader, writer, up_reader, upstream) -> None:
