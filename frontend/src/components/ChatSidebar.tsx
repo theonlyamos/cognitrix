@@ -93,6 +93,14 @@ export interface SidebarActivity {
   status: 'running' | 'done' | 'error' | string;
 }
 
+/** A running desktop of another agent working for this chat. */
+export interface SidebarDesktop {
+  name: string;
+  /** The agent's name. */
+  label: string;
+  heldBy?: string | null;
+}
+
 export interface ChatSidebarProps {
   onClose: () => void;
   /** The agent's desktop name when its sandboxed computer is running, else null. */
@@ -100,9 +108,14 @@ export interface ChatSidebarProps {
   /** The sandboxed computer is switched on for this server. */
   sandboxOn: boolean;
   desktopHeldBy?: string | null;
+  /** Whose desktop `desktop` is when it isn't the agent's own: a project's shared computer. */
+  desktopLabel?: string | null;
+  /** Other agents working for this chat (a project team's or swarm's workers) whose desktops are running. */
+  otherDesktops?: SidebarDesktop[];
   /** The person's own paired PC this chat works on, instead of the sandbox. */
   pc?: PairedDevice | null;
-  onOpenComputer: () => void;
+  /** Open the computer panel, on this desktop when one is named. */
+  onOpenComputer: (desktop?: string) => void;
   waiting: SidebarWaiting[];
   onApprove: (id: string) => void;
   onDeny: (id: string) => void;
@@ -154,6 +167,8 @@ export function ChatSidebar(props: ChatSidebarProps) {
   const navigate = useNavigate();
   const { onClose, desktop, sandboxOn, waiting, pages, images, files, activity, about } = props;
   const madeFiles = props.madeFiles ?? [];
+  const otherDesktops = props.otherDesktops ?? [];
+  const desktopLabel = props.desktopLabel || about.agentName;
   const [closed, setClosed] = useState(() => loadSet(CLOSED_STORE));
   const [hidden, setHidden] = useState(() => loadSet(HIDDEN_STORE));
   const [customizing, setCustomizing] = useState(false);
@@ -268,30 +283,48 @@ export function ChatSidebar(props: ChatSidebarProps) {
 
         {props.pc ? section('computer', '', (
           <>
-            {props.pc.powers.includes('apps') && <button type="button" onClick={props.onOpenComputer} className="block w-full text-left" aria-label={tr('ui.chatSidebar.openNameSScreen', { name: props.pc.name })}><PcScreen device={props.pc} every={4000} /></button>}
+            {props.pc.powers.includes('apps') && <button type="button" onClick={() => props.onOpenComputer()} className="block w-full text-left" aria-label={tr('ui.chatSidebar.openNameSScreen', { name: props.pc.name })}><PcScreen device={props.pc} every={4000} /></button>}
             <div className="mt-2 flex items-center gap-2 text-[12.5px]">
               <span className="min-w-0 flex-1 truncate">{tr('ui.chatSidebar.thisChatWorksOnName', { name: props.pc.name })}</span>
-              {props.pc.powers.includes('apps') && <button type="button" onClick={props.onOpenComputer} className={smallButton}>{tr('ui.chatSidebar.open')}</button>}
+              {props.pc.powers.includes('apps') && <button type="button" onClick={() => props.onOpenComputer()} className={smallButton}>{tr('ui.chatSidebar.open')}</button>}
             </div>
             {props.sessionId && props.pc.online && <PcChanges sessionId={props.sessionId} busy={props.busy} />}
           </>
-        )) : section('computer', '', desktop ? (
-          <>
-            <ComputerPreview desktop={desktop} label={about.agentName} onOpen={props.onOpenComputer} />
-            <div className="mt-2 flex items-center gap-2 text-[12.5px]">
-              <AgentBadge name={about.agentName} avatar={about.avatar} size="sm" />
-              <span className="min-w-0 flex-1 truncate">
-                {props.desktopHeldBy ? tr('ui.chatSidebar.desktopheldbyHasControl', { desktopHeldBy: props.desktopHeldBy }) : tr('ui.chatSidebar.agentnameSDesktop', { agentName: about.agentName })}
-              </span>
-              <button type="button" onClick={props.onOpenComputer} className={smallButton}>{tr('ui.chatSidebar.open')}</button>
-            </div>
-          </>
+        )) : section('computer', otherDesktops.length ? otherDesktops.length + (desktop ? 1 : 0) : '', desktop || otherDesktops.length ? (
+          <div className="flex flex-col gap-3">
+            {desktop && (
+              <div>
+                <ComputerPreview desktop={desktop} label={desktopLabel} onOpen={() => props.onOpenComputer(desktop)} />
+                <div className="mt-2 flex items-center gap-2 text-[12.5px]">
+                  {!props.desktopLabel && <AgentBadge name={about.agentName} avatar={about.avatar} size="sm" />}
+                  <span className="min-w-0 flex-1 truncate">
+                    {props.desktopHeldBy ? tr('ui.chatSidebar.desktopheldbyHasControl', { desktopHeldBy: props.desktopHeldBy })
+                      : props.desktopLabel ? tr('ui.chatSidebar.projectSharedComputer', { name: props.desktopLabel })
+                        : tr('ui.chatSidebar.agentnameSDesktop', { agentName: about.agentName })}
+                  </span>
+                  <button type="button" onClick={() => props.onOpenComputer(desktop)} className={smallButton}>{tr('ui.chatSidebar.open')}</button>
+                </div>
+              </div>
+            )}
+            {otherDesktops.map((d) => (
+              <div key={d.name}>
+                <ComputerPreview desktop={d.name} label={d.label} onOpen={() => props.onOpenComputer(d.name)} />
+                <div className="mt-2 flex items-center gap-2 text-[12.5px]">
+                  <AgentBadge name={d.label} size="sm" />
+                  <span className="min-w-0 flex-1 truncate">
+                    {d.heldBy ? tr('ui.chatSidebar.desktopheldbyHasControl', { desktopHeldBy: d.heldBy }) : tr('ui.chatSidebar.agentnameSDesktop', { agentName: d.label })}
+                  </span>
+                  <button type="button" onClick={() => props.onOpenComputer(d.name)} className={smallButton}>{tr('ui.chatSidebar.open')}</button>
+                </div>
+              </div>
+            ))}
+          </div>
         ) : sandboxOn ? (
           <>
             {empty(tr('ui.chatSidebar.agentnameIsnTUsingIts', { agentName: about.agentName }))}
-            <button type="button" onClick={props.onOpenComputer} className={cn(smallButton, 'mt-2')}>{tr('ui.chatSidebar.openTheComputerPanel')}</button>
+            <button type="button" onClick={() => props.onOpenComputer()} className={cn(smallButton, 'mt-2')}>{tr('ui.chatSidebar.openTheComputerPanel')}</button>
           </>
-        ) : empty(tr('ui.chatSidebar.theSandboxedComputerIsOff')), Boolean(desktop))}
+        ) : empty(tr('ui.chatSidebar.theSandboxedComputerIsOff')), Boolean(desktop) || otherDesktops.length > 0)}
 
         {props.onOpenChanges && section('changes', (props.changes ?? []).reduce((n, s) => n + s.files.length, 0) || '', (
             <div className="flex flex-col gap-3">

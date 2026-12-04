@@ -1802,6 +1802,7 @@ const uiEn = {
   "ui.chatSidebar.activity": "Activity",
   "ui.chatSidebar.agent": "agent",
   "ui.chatSidebar.agentnameIsnTUsingIts": "{agentName} isn't using its computer right now. A live picture shows here when it does.",
+  "ui.chatSidebar.projectSharedComputer": "{name}'s shared computer",
   "ui.chatSidebar.agentnameSDesktop": "{agentName}'s desktop",
   "ui.chatSidebar.answerInChat": "Answer in chat",
   "ui.chatSidebar.approve": "Approve",

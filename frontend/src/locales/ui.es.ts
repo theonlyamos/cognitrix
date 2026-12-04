@@ -1803,6 +1803,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.chatSidebar.activity": "Actividad",
   "ui.chatSidebar.agent": "agente",
   "ui.chatSidebar.agentnameIsnTUsingIts": "{agentName} no está usando su equipo ahora mismo. Cuando lo haga, aquí verás una imagen en vivo.",
+  "ui.chatSidebar.projectSharedComputer": "Equipo compartido de {name}",
   "ui.chatSidebar.agentnameSDesktop": "Escritorio de {agentName}",
   "ui.chatSidebar.answerInChat": "Responder en el chat",
   "ui.chatSidebar.approve": "Aprobar",

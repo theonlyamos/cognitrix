@@ -119,6 +119,17 @@ describe('ComputerPanel', () => {
     expect(await screen.findByRole('button', { name: 'Take over' })).toBeInTheDocument();
   });
 
+  it("opens on a project's shared desktop and names it after the project", async () => {
+    lib.sandboxStatus.mockResolvedValue({
+      enabled: true, running: true,
+      desktops: [{ name: 'a1', display: ':1', held_by: null, running: true }, { name: 'project-p1', display: ':2', held_by: null, running: true }],
+    });
+    render(<ComputerPanel agents={agents} focusAgentId="A1" focusDesktop="project-p1"
+      desktopLabels={{ 'project-p1': 'Website' }} onClose={() => {}} />);
+    expect(await screen.findByRole('tab', { name: 'Website' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('tab', { name: 'Researcher' })).toHaveAttribute('aria-selected', 'false');
+  });
+
   it('teaches a task: records while you show it, then writes and saves a skill', async () => {
     lib.sandboxStatus.mockResolvedValue({
       enabled: true, running: true, desktops: [{ name: 'a1', display: ':1', held_by: null, running: true }],

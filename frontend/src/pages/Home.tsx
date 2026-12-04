@@ -30,7 +30,7 @@ import { PanelButton, PanelCard } from '@/components/cards/PanelCard';
 import { AccessRequestCard, type AccessGrant, type AccessRequest } from '@/components/AccessRequestCard';
 import { announceArtifactUpdate, onArtifactUpdate, onOpenArtifact, parseStamp, publishedFrom, type ArtifactList } from '@/lib/artifactPages';
 import { desktopName, getChatSandbox, sandboxStatus, setChatSandbox, type ChatSandbox, type SandboxDesktop } from '@/lib/sandbox';
-import { ChatSidebar, loadSidebarOpen, saveSidebarOpen, type SidebarActivity, type SidebarWaiting } from '@/components/ChatSidebar';
+import { ChatSidebar, loadSidebarOpen, saveSidebarOpen, type SidebarActivity, type SidebarDesktop, type SidebarWaiting } from '@/components/ChatSidebar';
 import { QuestionCard, type QuestionAnswer, type QuestionRequest } from '@/components/QuestionCard';
 import { MicButton, VoiceBar, VoiceNotice, useVoiceInput } from '@/components/VoiceInput';
 import { LiveVoiceButton, LiveVoicePanel } from '@/components/LiveVoice';
@@ -786,19 +786,6 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     const timer = window.setInterval(check, 5000);
     return () => { alive = false; window.clearInterval(timer); };
   }, [sandboxOn, sidebarOpen, busy]);
-  const agentDesktop = useMemo(
-    () => (agentId ? desktops.find((d) => d.running && d.name === desktopName(agentId)) ?? null : null),
-    [desktops, agentId],
-  );
-
-  // The first time a chat publishes a page or its agent starts the computer,
-  // the panel opens by itself (wide screens only). After that it stays how
-  // the person left it.
-  const hasChatPages = (chatItems?.pages.length ?? 0) > 0;
-  useEffect(() => {
-    if (chill || loadSidebarOpen() !== null || !isWideScreen()) return;
-    if (hasChatPages || agentDesktop) setSidebar(true);
-  }, [chill, hasChatPages, agentDesktop, setSidebar]);
 
   // Ctrl+. (Cmd+. on a Mac) opens and closes the panel.
   useEffect(() => {
@@ -999,6 +986,51 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       ?? (adoptedProject?.sid === activeSessionId ? adoptedProject.pid : null))
     : draftProject;
   const chatProject = chatProjectId ? projectsList.find((p) => p.id === chatProjectId) ?? null : null;
+  // The chat's computer: in a project set to one shared sandbox every agent
+  // works on the project's desktop (see projects/context.py sandbox_identity),
+  // otherwise on its own.
+  const projectDesktop = chatProject?.computer === 'sandbox' ? desktopName(`project-${chatProject.id}`) : null;
+  const chatDesktopName = projectDesktop ?? (agentId ? desktopName(agentId) : null);
+  const agentDesktop = useMemo(
+    () => (chatDesktopName ? desktops.find((d) => d.running && d.name === chatDesktopName) ?? null : null),
+    [desktops, chatDesktopName],
+  );
+  // Other agents working for this chat (a project team's or a swarm's
+  // workers) on their own desktops, while they work.
+  const workerDesktops = useMemo(() => {
+    if (projectDesktop) return [];
+    const out: SidebarDesktop[] = [];
+    const seen = new Set(chatDesktopName ? [chatDesktopName] : []);
+    for (const swarm of chatSwarms.swarms) {
+      for (const w of swarm.workers) {
+        if (!w.agent_id || !['queued', 'running', 'reviewing'].includes(w.status)) continue;
+        const name = desktopName(w.agent_id);
+        const desk = desktops.find((d) => d.running && d.name === name);
+        if (!desk || seen.has(name)) continue;
+        seen.add(name);
+        out.push({ name, label: w.agent_name || w.agent_id, heldBy: desk.held_by });
+      }
+    }
+    return out;
+  }, [projectDesktop, chatDesktopName, chatSwarms.swarms, desktops]);
+  // Names the computer panel shows for project desktops.
+  const projectDesktopLabels = useMemo(
+    () => Object.fromEntries(projectsList.map((p) => [desktopName(`project-${p.id}`), p.name])),
+    [projectsList],
+  );
+  // Which desktop the computer panel shows first (Open on a worker's preview).
+  const [computerFocus, setComputerFocus] = useState<string | null>(null);
+  useEffect(() => { setComputerFocus(null); }, [activeSessionId]);
+
+  // The first time a chat publishes a page or its agent starts the computer,
+  // the panel opens by itself (wide screens only). After that it stays how
+  // the person left it.
+  const hasChatPages = (chatItems?.pages.length ?? 0) > 0;
+  const anyDesktop = !!agentDesktop || workerDesktops.length > 0;
+  useEffect(() => {
+    if (chill || loadSidebarOpen() !== null || !isWideScreen()) return;
+    if (hasChatPages || anyDesktop) setSidebar(true);
+  }, [chill, hasChatPages, anyDesktop, setSidebar]);
   // ── Project team ──
   // The chat's agent leads the project's agents: it plans a feature, the
   // person starts the plan from its card, and the parts run at the same time.
@@ -2832,6 +2864,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     closeAppView();
     closeChanges();
     closeFile();
+    setComputerFocus(null);
     setComputerOpen(true);
   }, [closeArtifact, closeAppView, closeChanges, closeFile]);
   // Turn by turn: null is the newest turn, which also follows new turns.
@@ -3080,6 +3113,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         ) : computerOpen ? (chatPcDevice
           ? <PcScreenPanel device={chatPcDevice} onClose={closeStage} />
           : <ComputerPanel agents={agents.map((a) => ({ id: String(a.id), name: a.name }))} focusAgentId={agentId}
+            focusDesktop={computerFocus ?? chatDesktopName} desktopLabels={projectDesktopLabels}
             takeOverRequest={takeOverRequest} onTakeOverStarted={() => setTakeOverRequest(null)} onClose={closeStage} />
         ) : null;
 
@@ -3501,6 +3535,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           <ComputerPanel
             agents={agents.map((a) => ({ id: String(a.id), name: a.name }))}
             focusAgentId={agentId}
+            focusDesktop={computerFocus ?? chatDesktopName}
+            desktopLabels={projectDesktopLabels}
             takeOverRequest={takeOverRequest}
             onTakeOverStarted={() => setTakeOverRequest(null)}
             onClose={closeRightSide}
@@ -3515,8 +3551,14 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             desktop={agentDesktop?.name ?? null}
             sandboxOn={sandboxOn}
             desktopHeldBy={agentDesktop?.held_by}
+            desktopLabel={projectDesktop ? chatProject?.name : null}
+            otherDesktops={workerDesktops}
             pc={chatPcDevice}
-            onOpenComputer={() => { closeArtifact(); closeAppView(); closeChanges(); closeFile(); setComputerOpen(true); }}
+            onOpenComputer={(desktop) => {
+              closeArtifact(); closeAppView(); closeChanges(); closeFile();
+              setComputerFocus(desktop ?? null);
+              setComputerOpen(true);
+            }}
             waiting={sidebarWaiting}
             onApprove={(id) => void respondApproval(id, true)}
             onDeny={(id) => void respondApproval(id, false)}

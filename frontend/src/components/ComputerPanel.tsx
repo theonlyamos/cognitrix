@@ -17,9 +17,13 @@ interface PanelAgent {
 /** The agents' sandboxed computer: one desktop per agent, watched live, with
  *  Take over / Hand back. While a person has control the agent waits and
  *  sees nothing of what they do. */
-export function ComputerPanel({ agents, focusAgentId, takeOverRequest, onTakeOverStarted, onClose, onBack }: {
+export function ComputerPanel({ agents, focusAgentId, focusDesktop, desktopLabels, takeOverRequest, onTakeOverStarted, onClose, onBack }: {
   agents: PanelAgent[];
   focusAgentId?: string | null;
+  /** Show this desktop first (a project's shared one, or a worker's); wins over focusAgentId. */
+  focusDesktop?: string | null;
+  /** Names for desktops that aren't one agent's, such as a project's shared computer. */
+  desktopLabels?: Record<string, string>;
   /** An agent asked you to take over (Take over on its card): open this desktop with you in control. */
   takeOverRequest?: { desktop: string; at: number } | null;
   /** Called once that take over has been started, so it isn't repeated. */
@@ -47,7 +51,13 @@ export function ComputerPanel({ agents, focusAgentId, takeOverRequest, onTakeOve
   }, [load]);
 
   const desktops = useMemo(() => status?.desktops ?? [], [status]);
-  const focusName = focusAgentId ? desktopName(focusAgentId) : null;
+  const focusName = focusDesktop || (focusAgentId ? desktopName(focusAgentId) : null);
+  // Asking for another desktop (Open on another agent's preview) shows it,
+  // once it is listed; picking a tab afterwards still works.
+  const focusListed = !!focusDesktop && desktops.some((d) => d.name === focusDesktop);
+  useEffect(() => {
+    if (focusDesktop && focusListed) setSelected(focusDesktop);
+  }, [focusDesktop, focusListed]);
   useEffect(() => {
     if (selected && desktops.some((d) => d.name === selected)) return;
     const pick = desktops.find((d) => d.name === focusName) ?? desktops[0];
@@ -59,7 +69,8 @@ export function ComputerPanel({ agents, focusAgentId, takeOverRequest, onTakeOve
     if (takeOverName && desktops.some((d) => d.name === takeOverName)) setSelected(takeOverName);
   }, [desktops, takeOverName]);
 
-  const label = (d: SandboxDesktop) => agents.find((a) => desktopName(a.id) === d.name)?.name ?? (d.name === 'main' ? 'Shared' : d.name);
+  const label = (d: SandboxDesktop) => desktopLabels?.[d.name]
+    ?? agents.find((a) => desktopName(a.id) === d.name)?.name ?? (d.name === 'main' ? 'Shared' : d.name);
   const agentIdOf = (d: SandboxDesktop) => agents.find((a) => desktopName(a.id) === d.name)?.id ?? null;
   const current = desktops.find((d) => d.name === selected) ?? null;
 
