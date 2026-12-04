@@ -482,3 +482,13 @@ def test_watch_an_agents_command_over_the_socket(monkeypatch, tmp_path):
         assert 'building' in seen and 'built' in seen and frame['code'] == 0
     finally:
         sh.stop_background(shell)
+
+
+def test_a_paired_pcs_folder_is_never_looked_up_on_the_server():
+    from cognitrix.terminals.manager import TerminalError
+    from cognitrix.terminals.places import _pick_folder
+
+    place = {'kind': 'pc', 'folders': [{'path': 'C:\\Users\\amos\\code', 'name': 'code'}]}
+    assert _pick_folder(place, 'C:\\Users\\amos\\code\\app') == 'C:\\Users\\amos\\code\\app'
+    with pytest.raises(TerminalError):
+        _pick_folder(place, 'C:\\Users\\amos\\codex')

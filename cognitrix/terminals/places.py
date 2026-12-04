@@ -183,14 +183,19 @@ def _pick_folder(place: dict[str, Any], folder: str | None) -> str:
             if os.path.normcase(str(f['path'])) == os.path.normcase(str(folder)):
                 return str(f['path'])
         # A folder inside one of them is fine too (the person moved there before).
-        if place['kind'] != 'sandbox':
-            wanted = Path(folder)
+        if place['kind'] == 'this_pc':
+            real = os.path.realpath(str(folder))
             for f in folders:
-                try:
-                    wanted.resolve().relative_to(Path(f['path']).resolve())
-                    return str(wanted)
-                except (ValueError, OSError):
-                    continue
+                root = os.path.realpath(str(f['path']))
+                if real == root or real.startswith(root.rstrip(os.sep) + os.sep):
+                    return real
+        elif place['kind'] == 'pc':
+            # The PC's own path rules apply, and it checks again against what it shares.
+            wanted = os.path.normcase(str(folder))
+            for f in folders:
+                root = os.path.normcase(str(f['path'])).rstrip('/\\')
+                if wanted.startswith(root + '/') or wanted.startswith(root + '\\'):
+                    return str(folder)
         raise TerminalError("That folder isn't one of this chat's folders there.", 400)
     if not folders:
         raise TerminalError('There is no folder to start in there.', 409)
