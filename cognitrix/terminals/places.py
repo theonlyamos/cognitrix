@@ -209,7 +209,7 @@ def sandbox_argv(docker: str, container: str, cwd: str) -> list[str]:
     """A login shell in the person's sandbox as the computer's own user. Files
     it makes stay usable by the agents (group read & write, like theirs)."""
     script = (f'umask 007; cd {_sh_quote(cwd)} 2>/dev/null || cd {SANDBOX_HOME}; '
-              'exec bash -l 2>/dev/null || exec sh -l')
+              'if command -v bash >/dev/null 2>&1; then exec bash -l; else exec sh -l; fi')
     return [docker, 'exec', '-it', '-u', 'agent', '-e', 'TERM=xterm-256color', '-e', 'COLORTERM=truecolor',
             '-e', f'HOME={SANDBOX_HOME}', '-e', 'TERM_PROGRAM=Cognitrix', '-w', SANDBOX_HOME, container,
             'sh', '-c', script]

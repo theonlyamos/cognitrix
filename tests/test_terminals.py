@@ -225,6 +225,8 @@ def test_sandbox_shell_runs_as_the_computers_user():
     assert argv[:5] == ['docker', 'exec', '-it', '-u', 'agent']
     assert 'box' in argv and argv[-3:-1] == ['sh', '-c']
     assert "'/home/agent/work/it'\\''s'" in argv[-1] and 'umask 007' in argv[-1]
+    # The shell keeps its stderr (errors and prompts show).
+    assert 'then exec bash -l;' in argv[-1] and 'bash -l 2>' not in argv[-1]
 
 
 # ---------------------------------------------------------------------------
@@ -303,6 +305,27 @@ def test_pc_opens_a_shell_inside_a_shared_folder(tmp_path, monkeypatch):
         data = ''.join(m['data'] for m in ws.sent if m['type'] == 'term_data')
         assert str(shared.resolve()) in data
         assert ws.sent[-1] == {'type': 'term_exit', 'id': 't1', 'code': 2}
+
+        # Commands switched off on the PC after a shell opened: the next key closes it.
+        await shells.handle(cfg, {'type': 'term_open', 'id': 't2', 'cwd': str(shared), 'cols': 80, 'rows': 24})
+        assert ws.sent[-1]['ok']
+        await shells.handle({**cfg, 'powers': []}, {'type': 'term_input', 'id': 't2', 'data': 'echo nope\n'})
+        assert 't2' not in shells.shells
+        for _ in range(200):
+            if ws.sent[-1].get('type') == 'term_exit':
+                break
+            await asyncio.sleep(0.05)
+        notes = ''.join(m['data'] for m in ws.sent if m['type'] == 'term_data' and m['id'] == 't2')
+        assert 'Commands are switched off' in notes and 'nope' not in notes.replace('echo nope', '')
+        assert ws.sent[-1]['type'] == 'term_exit' and ws.sent[-1]['id'] == 't2'
+
+        # The shell's folder stopped being shared: closed too.
+        other = tmp_path / 'other'
+        other.mkdir()
+        await shells.handle(cfg, {'type': 'term_open', 'id': 't3', 'cwd': str(shared), 'cols': 80, 'rows': 24})
+        moved = {**cfg, 'folders': [{'path': str(other), 'writable': True}]}
+        await shells.handle(moved, {'type': 'term_resize', 'id': 't3', 'cols': 90, 'rows': 30})
+        assert 't3' not in shells.shells
         shells.close_all()
 
     asyncio.run(run())
@@ -396,6 +419,16 @@ def test_open_type_and_close_a_terminal(monkeypatch, tmp_path):
     opened = client.post('/terminals', json={'place': 'this_pc', 'cols': 80, 'rows': 24}).json()
     assert opened['running'] and opened['cwd'] == str(tmp_path) and opened['title'] == 'sh'
     assert [t['id'] for t in client.get('/terminals').json()['terminals']] == [opened['id']]
+    # The same person over the tailnet or the network can't reach this PC's shell.
+    monkeypatch.setattr(places, 'at_this_pc', lambda request: False)
+    assert client.get('/terminals').json()['terminals'] == []
+    assert client.post(f"/terminals/{opened['id']}/ticket").status_code == 403
+    monkeypatch.setattr(places, 'at_this_pc', lambda request: True)
+    early = client.post(f"/terminals/{opened['id']}/ticket").json()['path']
+    monkeypatch.setattr(places, 'at_this_pc', lambda request: False)
+    with client.websocket_connect('/' + early) as ws:  # a ticket carried elsewhere
+        assert json.loads(ws.receive_text()) == {'t': 'closed'}
+    monkeypatch.setattr(places, 'at_this_pc', lambda request: True)
     # Someone else's ticket request fails.
     assert _client(monkeypatch, 'u2').post(f"/terminals/{opened['id']}/ticket").status_code == 404
 

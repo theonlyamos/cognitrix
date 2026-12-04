@@ -67,7 +67,8 @@ async def get_places(request: Request, session_id: str | None = None, agent_id: 
 
 
 @terminals_api.get('')
-async def list_terminals(session_id: str | None = None, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+async def list_terminals(request: Request, session_id: str | None = None,
+                         ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
     from cognitrix.terminals import jobs
     from cognitrix.terminals.places import sandbox_identity_for
     session, agent = await _chat(ctx, session_id)
@@ -79,7 +80,7 @@ async def list_terminals(session_id: str | None = None, ctx: AuthContext = Depen
             desktop = await sandbox_identity_for(session, getattr(agent, 'id', None))
             out_jobs += await asyncio.to_thread(jobs.sandbox_jobs, session, desktop,
                                                 str(getattr(agent, 'name', '') or 'Agent'))
-    return {'terminals': [t.view() for t in manager.list(_owner(ctx), chat)],
+    return {'terminals': [t.view() for t in manager.list(_owner(ctx), chat) if _reachable(t, request)],
             'jobs': sorted(out_jobs, key=lambda j: j['started'])}
 
 
@@ -110,10 +111,6 @@ class JobBody(BaseModel):
     key: str = Field(max_length=200)
 
 
-# ticket -> (session id, job key): what the socket needs besides the ticket's owner.
-_job_tickets: dict[str, tuple[str, str]] = {}
-
-
 @terminals_api.post('/jobs/ticket')
 async def job_ticket(body: JobBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
     from cognitrix.terminals import jobs
@@ -137,12 +134,22 @@ async def stop_job(body: JobBody, ctx: AuthContext = Depends(jwt_only)) -> dict[
     return {'stopped': body.key}
 
 
+def _reachable(term: Any, request: Any) -> bool:
+    """A shell on this PC is only for the app on this PC itself, every time, not
+    just when it opens (a session over the tailnet or the network gets none)."""
+    from cognitrix.terminals import THIS_PC
+    from cognitrix.terminals.places import this_pc_allowed
+    return term.place != THIS_PC or this_pc_allowed(request)[0]
+
+
 @terminals_api.post('/{term_id}/ticket')
-async def terminal_ticket(term_id: str, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+async def terminal_ticket(term_id: str, request: Request, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
     try:
         term = manager.get(_owner(ctx), term_id)
     except TerminalError as exc:
         raise _http(exc) from None
+    if not _reachable(term, request):
+        raise HTTPException(status_code=403, detail='Only the Cognitrix app on this PC itself can use its terminals.')
     return {'path': f'terminals/socket?ticket={manager.issue(_owner(ctx), "terminal", term.id)}'}
 
 
@@ -190,6 +197,9 @@ async def _terminal(websocket: WebSocket, owner: str, term_id: str) -> None:
     try:
         term = manager.get(owner, term_id)
     except TerminalError:
+        await _send(websocket, {'t': 'closed'})
+        return
+    if not _reachable(term, websocket):
         await _send(websocket, {'t': 'closed'})
         return
     view, seen = term.attach(asyncio.get_running_loop())

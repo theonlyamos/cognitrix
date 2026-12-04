@@ -149,6 +149,7 @@ class PcShells:
         self.loop = loop
         self.shells: dict[str, Any] = {}
         self._queues: dict[str, asyncio.Queue] = {}
+        self._cwds: dict[str, Path] = {}
         self._senders: set[asyncio.Task] = set()
 
     async def handle(self, cfg: dict[str, Any], message: dict[str, Any]) -> None:
@@ -158,7 +159,21 @@ class PcShells:
             return
         if kind == 'term_open':
             await self._open(cfg, term_id, message)
-        elif kind == 'term_input':
+            return
+        if kind in ('term_input', 'term_resize') and term_id in self.shells:
+            # The person here may have paused agents, switched commands off or
+            # stopped sharing folders since the shell opened.
+            why = self._refusal(cfg)
+            cwd = self._cwds.get(term_id)
+            if not why and cwd is not None and not any(_inside(cwd, f) for f in self._folders(cfg)):
+                why = f'{cfg.get("name") or "This PC"} no longer shares the folder this terminal started in.'
+            if why:
+                shell = self.shells.pop(term_id, None)
+                await self._say(term_id, f'\r\n[{why}]\r\n')
+                if shell is not None:
+                    await asyncio.to_thread(shell.close)
+                return
+        if kind == 'term_input':
             shell = self.shells.get(term_id)
             if shell is not None:
                 await asyncio.to_thread(shell.write, str(message.get('data') or '')[:MAX_INPUT_CHARS])
@@ -171,6 +186,24 @@ class PcShells:
             if shell is not None:
                 await asyncio.to_thread(shell.close)
 
+    def _refusal(self, cfg: dict[str, Any]) -> str:
+        """Why this PC won't run a shell for the server right now ('' when it will)."""
+        from cognitrix.computer.paired import COMMANDS, clean_powers
+        name = cfg.get('name') or 'This PC'
+        if cfg.get('paused'):
+            return f'Agents are paused on {name}.'
+        if COMMANDS not in clean_powers(cfg.get('powers')):
+            return f'Commands are switched off on {name}. Switch them on there to use a terminal.'
+        if not self._folders(cfg):
+            return f'{name} shares no read & write folder, so a terminal has nowhere to start.'
+        return ''
+
+    async def _say(self, term_id: str, text: str) -> None:
+        try:
+            await self.ws.send_json({'type': 'term_data', 'id': term_id, 'data': text})
+        except Exception:
+            logger.debug('Could not send a terminal note', exc_info=True)
+
     def _folders(self, cfg: dict[str, Any]) -> list[Path]:
         from cognitrix.computer.paired import clean_folders
         out = []
@@ -181,48 +214,44 @@ class PcShells:
         return out
 
     async def _open(self, cfg: dict[str, Any], term_id: str, message: dict[str, Any]) -> None:
-        from cognitrix.computer.paired import COMMANDS, clean_powers
         from cognitrix.terminals.pty import LocalPty, PtyError, default_shell, shell_env
 
         def refuse(text: str) -> dict[str, Any]:
             return {'type': 'term_opened', 'id': term_id, 'ok': False, 'error': text}
 
         name = cfg.get('name') or 'This PC'
-        if cfg.get('paused'):
-            reply = refuse(f'Agents are paused on {name}.')
-        elif COMMANDS not in clean_powers(cfg.get('powers')):
-            reply = refuse(f'Commands are switched off on {name}. Switch them on there to use a terminal.')
+        why = self._refusal(cfg)
+        if why:
+            reply = refuse(why)
         elif len(self.shells) >= MAX_SHELLS_ON_PC:
             reply = refuse(f'{len(self.shells)} terminals are open on {name} already.')
         else:
             folders = self._folders(cfg)
-            if not folders:
-                reply = refuse(f'{name} shares no read & write folder, so a terminal has nowhere to start.')
+            wanted = Path(str(message.get('cwd') or '')).expanduser()
+            cwd = folders[0]
+            if str(wanted) and wanted.is_dir():
+                real = wanted.resolve()
+                if any(_inside(real, f) for f in folders):
+                    cwd = real
+            argv, label = default_shell()
+            queue: asyncio.Queue = asyncio.Queue()
+            self._queues[term_id] = queue
+            try:
+                shell = LocalPty(argv, cwd=cwd, env=shell_env(), cols=int(message.get('cols') or 80),
+                                 rows=int(message.get('rows') or 24),
+                                 on_data=lambda text: self.loop.call_soon_threadsafe(queue.put_nowait, text),
+                                 on_exit=lambda code: self.loop.call_soon_threadsafe(queue.put_nowait, ('exit', code)))
+            except PtyError as exc:
+                self._queues.pop(term_id, None)
+                reply = refuse(str(exc))
             else:
-                wanted = Path(str(message.get('cwd') or '')).expanduser()
-                cwd = folders[0]
-                if str(wanted) and wanted.is_dir():
-                    real = wanted.resolve()
-                    if any(_inside(real, f) for f in folders):
-                        cwd = real
-                argv, label = default_shell()
-                queue: asyncio.Queue = asyncio.Queue()
-                self._queues[term_id] = queue
-                try:
-                    shell = LocalPty(argv, cwd=cwd, env=shell_env(), cols=int(message.get('cols') or 80),
-                                     rows=int(message.get('rows') or 24),
-                                     on_data=lambda text: self.loop.call_soon_threadsafe(queue.put_nowait, text),
-                                     on_exit=lambda code: self.loop.call_soon_threadsafe(queue.put_nowait, ('exit', code)))
-                except PtyError as exc:
-                    self._queues.pop(term_id, None)
-                    reply = refuse(str(exc))
-                else:
-                    self.shells[term_id] = shell
-                    task = self.loop.create_task(self._send_output(term_id, queue))
-                    self._senders.add(task)
-                    task.add_done_callback(self._senders.discard)
-                    reply = {'type': 'term_opened', 'id': term_id, 'ok': True, 'cwd': str(cwd), 'shell': label}
-                    _log_open(cwd)
+                self.shells[term_id] = shell
+                self._cwds[term_id] = cwd
+                task = self.loop.create_task(self._send_output(term_id, queue))
+                self._senders.add(task)
+                task.add_done_callback(self._senders.discard)
+                reply = {'type': 'term_opened', 'id': term_id, 'ok': True, 'cwd': str(cwd), 'shell': label}
+                _log_open(cwd)
         try:
             await self.ws.send_json(reply)
         except Exception:
@@ -234,6 +263,7 @@ class PcShells:
             if isinstance(item, tuple):
                 self.shells.pop(term_id, None)
                 self._queues.pop(term_id, None)
+                self._cwds.pop(term_id, None)
                 try:
                     await self.ws.send_json({'type': 'term_exit', 'id': term_id, 'code': item[1]})
                 except Exception:
