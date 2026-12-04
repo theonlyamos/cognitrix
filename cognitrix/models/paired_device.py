@@ -20,7 +20,7 @@ class PairedDevice(Model):
     folders_json: str = '[]'
     """JSON list of {path, writable}: the folders the PC shares."""
     powers: str = ''
-    """Comma separated: 'files', 'commands', 'apps', 'tasks'."""
+    """Comma separated: 'files', 'commands', 'apps', 'tasks', 'terminal'."""
     paused: bool = False
     version: str = ''
     """The connector's Cognitrix version."""

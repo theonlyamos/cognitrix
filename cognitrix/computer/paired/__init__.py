@@ -32,12 +32,16 @@ FILES = 'files'
 COMMANDS = 'commands'
 APPS = 'apps'  # work in app windows on the PC's own screen, in the background
 TASKS = 'tasks'  # the other way round: this PC may hand tasks to the web account
+# The person opens a terminal on this PC from the web app (cognitrix/terminals).
+# A full shell as the PC's user: it starts in a shared folder but isn't kept
+# in one, so it is its own switch, off unless switched on.
+TERMINAL = 'terminal'
 # A linked browser (the Cognitrix extension, cognitrix/browser) is a paired
 # device too. Its powers: the person may send pages they are looking at, and
 # (later) agents may act in tabs on sites the person allowed.
 PAGE = 'page'
 ACT = 'act'
-POWERS = (FILES, COMMANDS, APPS, TASKS, PAGE, ACT)
+POWERS = (FILES, COMMANDS, APPS, TASKS, PAGE, ACT, TERMINAL)
 BROWSER_POWERS = (PAGE, ACT)
 
 # PairedDevice.client: what kind of device it is.

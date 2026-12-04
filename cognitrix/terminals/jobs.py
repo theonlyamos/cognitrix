@@ -63,7 +63,15 @@ def _sandbox_work(session: Any, desktop: str):
     return ws
 
 
+def _chat_job(job: dict[str, Any], chat: str) -> bool:
+    """A background command this chat started (foreground ones stay out of the
+    drawer: the agent is waiting on them, and their output comes back in its
+    reply). Commands from an image too old to say which chat ran them don't show."""
+    return bool(chat) and bool(job.get('background')) and str(job.get('session') or '') == chat
+
+
 def sandbox_jobs(session: Any, desktop: str, agent_name: str) -> list[dict[str, Any]]:
+    chat = str(getattr(session, 'id', '') or '')
     try:
         ws = _sandbox_work(session, desktop)
         if ws is None:
@@ -75,6 +83,8 @@ def sandbox_jobs(session: Any, desktop: str, agent_name: str) -> list[dict[str, 
     now = time.time()
     out = []
     for job in jobs:
+        if not _chat_job(job, chat):
+            continue
         running = bool(job.get('running'))
         started = float(job.get('started') or now)
         ended = started + float(job.get('seconds') or 0)
@@ -99,20 +109,38 @@ def parse_key(key: str) -> tuple[str, str, str]:
     raise TerminalError('No such command.', 404)
 
 
+def _local_shell(user: Any, chat: str, shell_id: str):
+    """This chat's background command on this computer, or 404."""
+    from cognitrix.common import shell as sh
+    shell = sh.get_background(shell_id, _shell_owner(user))
+    if shell is None or not chat or shell.session_id != chat:
+        raise TerminalError('No such command.', 404)
+    return shell
+
+
+def _sandbox_job(ws: Any, chat: str, job_id: str) -> dict[str, Any]:
+    """This chat's background command in the sandbox, or 404."""
+    job = next((j for j in ws.jobs() if str(j.get('id')) == job_id), None)
+    if job is None or not _chat_job(job, chat):
+        raise TerminalError('No such command.', 404)
+    return job
+
+
 def stop(user: Any, session: Any, key: str) -> None:
     from cognitrix.common import shell as sh
+    chat = str(getattr(session, 'id', '') or '')
     where, desktop, job_id = parse_key(key)
     if where == 'local':
-        shell = sh.get_background(job_id, _shell_owner(user))
-        if shell is None:
-            raise TerminalError('No such command.', 404)
-        sh.stop_background(shell)
+        sh.stop_background(_local_shell(user, chat, job_id))
         return
     ws = _sandbox_work(session, desktop)
     if ws is None:
         raise TerminalError("The sandbox isn't running.", 409)
     try:
+        _sandbox_job(ws, chat, job_id)
         ws.stop_job(job_id)
+    except TerminalError:
+        raise
     except Exception as exc:
         raise TerminalError(f"Couldn't stop it: {exc}", 409) from None
 
@@ -121,11 +149,10 @@ async def stream(user: Any, session: Any, key: str, send, stopped: asyncio.Event
     """Send a job's output with ``send(kind, value)`` until it ends or ``stopped`` is set."""
     from cognitrix.common import shell as sh
     from cognitrix.common.encoding import decode_output
+    chat = str(getattr(session, 'id', '') or '')
     where, desktop, job_id = parse_key(key)
     if where == 'local':
-        shell = sh.get_background(job_id, _shell_owner(user))
-        if shell is None:
-            raise TerminalError('No such command.', 404)
+        shell = _local_shell(user, chat, job_id)
         offset = 0
         while not stopped.is_set():
             data, offset_after = sh.peek_background(shell, offset)
@@ -147,11 +174,42 @@ async def stream(user: Any, session: Any, key: str, send, stopped: asyncio.Event
     ws = await asyncio.to_thread(_sandbox_work, session, desktop)
     if ws is None:
         raise TerminalError("The sandbox isn't running.", 409)
+    await asyncio.to_thread(_sandbox_job, ws, chat, job_id)
+    offset = 0
+    while not stopped.is_set():
+        try:
+            got = await asyncio.to_thread(ws.output_since, job_id, offset)
+        except Exception as exc:
+            await send('data', f'\r\n[Lost the sandbox: {exc}]\r\n')
+            await send('exit', None)
+            return
+        if got is None:  # an older computer image: read it whole each time
+            await _stream_whole(ws, job_id, send, stopped)
+            return
+        if got.get('output'):
+            await send('data', got['output'])
+        offset = int(got.get('offset') or offset)
+        if got.get('more'):
+            continue  # more is waiting already: read on without a pause
+        # The status came from before the read, so a finished job's output is all in.
+        if got.get('done') or not got.get('running', True):
+            await send('exit', got.get('exit_code'))
+            return
+        try:
+            await asyncio.wait_for(stopped.wait(), SANDBOX_POLL_S)
+        except TimeoutError:
+            pass
+
+
+async def _stream_whole(ws: Any, job_id: str, send, stopped: asyncio.Event) -> None:
+    """For computer images that can't read output from an offset."""
     shown = ''
     while not stopped.is_set():
         try:
-            text = await asyncio.to_thread(ws.full_output, job_id)
             jobs = await asyncio.to_thread(ws.jobs)
+            # The job's state first, then its log: a finished job's log is complete.
+            job = next((j for j in jobs if str(j.get('id')) == job_id), None)
+            text = await asyncio.to_thread(ws.full_output, job_id)
         except Exception as exc:
             await send('data', f'\r\n[Lost the sandbox: {exc}]\r\n')
             await send('exit', None)
@@ -162,7 +220,6 @@ async def stream(user: Any, session: Any, key: str, send, stopped: asyncio.Event
             else:
                 await send('data', ('\x1b[2J\x1b[H' if shown else '') + text)
             shown = text
-        job = next((j for j in jobs if str(j.get('id')) == job_id), None)
         if job is None or not job.get('running'):
             await send('exit', (job or {}).get('exit_code'))
             return

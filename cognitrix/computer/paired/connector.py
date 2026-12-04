@@ -824,7 +824,7 @@ class Connector:
                 self.connected_since = time.time()
                 # Terminals the person opens on this PC from the web (cognitrix/terminals/pc.py).
                 from cognitrix.terminals.pc import PcShells
-                shells = PcShells(ws, asyncio.get_running_loop())
+                shells = PcShells(ws, asyncio.get_running_loop(), load_config)
                 try:
                     await self._receive(ws, shells)
                 finally:

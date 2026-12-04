@@ -169,6 +169,16 @@ def take_chat_switch(session_id: Any) -> bool | None:
         return _chat_switch.pop(str(session_id), None)
 
 
+def _turn_session() -> str:
+    """The chat whose turn is running, so its background commands show in
+    that chat's terminal drawer (and only there)."""
+    try:
+        from cognitrix.tools.utils import current_execution_context
+        return str(getattr(current_execution_context(), 'session_id', '') or '')
+    except Exception:
+        return ''
+
+
 def for_turn() -> SandboxWork | None:
     """The sandbox to work in for this turn, or None when the turn works on
     this machine. Raises SandboxWorkError when the chat asks for the sandbox
@@ -520,7 +530,7 @@ class SandboxWork:
         if drop:
             command = f"unset {' '.join(drop)}\n{command}"
         body = {'command': command, 'cwd': cwd, 'timeout': timeout, 'background': background,
-                'env': merged, 'stdin': stdin, 'label': label}
+                'env': merged, 'stdin': stdin, 'label': label, 'session': _turn_session()}
         return self._call('POST', '/run', body, timeout=(15 if background else float(timeout) + 30))
 
     def _main_assistant_env(self) -> dict[str, str]:
@@ -593,6 +603,12 @@ class SandboxWork:
 
     def full_output(self, job_id: str) -> str:
         return str(self._call('POST', f'/jobs/{self._q(job_id)}/full', {}).get('output') or '')
+
+    def output_since(self, job_id: str, offset: int) -> dict | None:
+        """{output, offset, more, done, ...status} from ``offset`` on, or None
+        when the computer's image is too old to read output in pieces."""
+        out = self._call('POST', f'/jobs/{self._q(job_id)}/full', {'offset': int(offset)})
+        return out if 'offset' in out else None
 
     def jobs(self) -> list[dict]:
         return list(self._call('GET', '/jobs').get('jobs') or [])

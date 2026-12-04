@@ -78,6 +78,35 @@ def _clamp(cols: int, rows: int) -> tuple[int, int]:
     return max(10, min(int(cols or 80), 500)), max(4, min(int(rows or 24), 300))
 
 
+def session_pids(sid: int) -> set[int]:
+    """Processes in session ``sid`` (POSIX): /proc on Linux, else pgrep."""
+    if IS_WINDOWS or sid <= 0:
+        return set()
+    out: set[int] = set()
+    proc = Path('/proc')
+    if proc.is_dir():
+        for entry in proc.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat = (entry / 'stat').read_text()
+            except OSError:
+                continue
+            # pid (comm) state ppid pgrp session ...; comm may hold spaces.
+            fields = stat[stat.rfind(')') + 2:].split()
+            if len(fields) > 3 and fields[3] == str(sid):
+                out.add(int(entry.name))
+        return out
+    try:
+        found = subprocess.run(['pgrep', '-s', str(sid)], capture_output=True, text=True, timeout=5)  # noqa: S603,S607
+    except (OSError, subprocess.SubprocessError):
+        return out
+    for line in found.stdout.split():
+        if line.isdigit():
+            out.add(int(line))
+    return out
+
+
 class LocalPty:
     """One process in a pseudo-terminal."""
 
@@ -94,6 +123,10 @@ class LocalPty:
         self.closed = False
         self._lock = threading.Lock()
         self._exited = threading.Event()
+        # The shell itself ended (its terminal may stay open while something it
+        # started in the background still holds it).
+        self._shell_done = threading.Event()
+        self._shell_code: int | None = None
         cols, rows = _clamp(cols, rows)
         program = shutil.which(self.argv[0]) or self.argv[0]
         self.argv[0] = program
@@ -105,6 +138,8 @@ class LocalPty:
             self._start_posix(dict(env or os.environ), cols, rows)
         self._reader = threading.Thread(target=self._read_loop, name='terminal-reader', daemon=True)
         self._reader.start()
+        if self._proc is not None:
+            threading.Thread(target=self._wait_shell, name='terminal-waiter', daemon=True).start()
 
     # -- POSIX -----------------------------------------------------------------
     def _start_posix(self, env: dict[str, str], cols: int, rows: int) -> None:
@@ -201,11 +236,10 @@ class LocalPty:
                     time.sleep(0.02)
                 code = self._win.exitstatus
             elif self._proc is not None:
-                try:
-                    code = self._proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    self._kill()
-                    code = self._proc.wait(timeout=5)
+                if not self._shell_done.wait(5):
+                    self._kill_session(signal.SIGKILL)
+                    self._shell_done.wait(5)
+                code = self._shell_code
         except Exception:
             logger.debug('Could not read a terminal exit code', exc_info=True)
         if self._fd >= 0:
@@ -252,13 +286,32 @@ class LocalPty:
         except Exception:
             logger.debug('Could not resize a terminal', exc_info=True)
 
-    def _kill(self, sig: int | None = None) -> None:
+    def _wait_shell(self) -> None:
+        """POSIX: notice the shell ending even while a job it left behind keeps
+        the terminal open, and end that job too, so the terminal closes."""
+        try:
+            self._shell_code = self._proc.wait()
+        except Exception:
+            self._shell_code = None
+        self._shell_done.set()
+        if self._exited.wait(0.5):
+            return
+        self._kill_session(signal.SIGHUP)
+        if not self._exited.wait(1.5):
+            self._kill_session(signal.SIGKILL)
+
+    def _kill_session(self, sig: int) -> None:
+        """Signal every process still in the shell's session: its own process
+        group, the jobs it started (each in a group of its own) and whatever
+        those left behind, which would otherwise outlive the terminal."""
         if self._proc is None:
             return
-        try:
-            os.killpg(self._proc.pid, sig or signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
+        sid = self._proc.pid
+        for pid in session_pids(sid) | {sid}:
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
 
     def close(self, wait: float = 2.0) -> None:
         """End the shell and everything it started in its terminal."""
@@ -270,9 +323,9 @@ class LocalPty:
             except Exception:
                 pass
         else:
-            self._kill(signal.SIGHUP)
+            self._kill_session(signal.SIGHUP)
             if not self._exited.wait(wait):
-                self._kill(signal.SIGKILL)
+                self._kill_session(signal.SIGKILL)
         self._exited.wait(wait)
 
     def wait(self, timeout: float | None = None) -> bool:

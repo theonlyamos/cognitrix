@@ -115,14 +115,23 @@ export const XtermView = forwardRef<XtermHandle, Props>(function XtermView(props
     let attempt = 0;
     let finished = false;
     let timer: number | undefined;
+    const retry = () => {
+      const wait = RETRY_MS[Math.min(attempt, RETRY_MS.length - 1)];
+      attempt += 1;
+      timer = window.setTimeout(() => { void open(); }, wait);
+    };
     const open = async () => {
       if (!alive) return;
       let url: string;
       try {
         url = await latest.current.connect();
-      } catch {
-        // The terminal is gone (closed elsewhere, or the server restarted).
-        if (alive) latest.current.onClosed?.();
+      } catch (err) {
+        if (!alive) return;
+        const status = (err as { response?: { status?: number } })?.response?.status;
+        // Gone (closed elsewhere, the server restarted, or not ours to use): say so.
+        if (status === 403 || status === 404) latest.current.onClosed?.();
+        // Anything else (offline for a moment, a slow server): try again.
+        else retry();
         return;
       }
       if (!alive) return;
@@ -148,6 +157,11 @@ export const XtermView = forwardRef<XtermHandle, Props>(function XtermView(props
           if (frame.d) xterm.write(frame.d);
         } else if (frame.t === 'out') {
           xterm.write(frame.d);
+        } else if (frame.t === 'reset') {
+          // This view fell behind: everything shown so far, from the top.
+          xterm.reset();
+          if (latest.current.readOnly) xterm.write('\x1b[?25l');
+          if (frame.d) xterm.write(frame.d);
         } else if (frame.t === 'exit') {
           finished = true;
           latest.current.onExit?.(frame.code);
@@ -159,9 +173,7 @@ export const XtermView = forwardRef<XtermHandle, Props>(function XtermView(props
       ws.onclose = (event) => {
         if (socket.current === ws) socket.current = null;
         if (!alive || finished || (event.code === 4401 && attempt > 2)) return;
-        const wait = RETRY_MS[Math.min(attempt, RETRY_MS.length - 1)];
-        attempt += 1;
-        timer = window.setTimeout(() => { void open(); }, wait);
+        retry();
       };
     };
     void open();

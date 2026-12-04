@@ -13,12 +13,15 @@ import logging
 import secrets
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from cognitrix.terminals import IDLE_CLOSE_S, MAX_PER_PERSON, SCROLLBACK_CHARS, TICKET_TTL_S
+from cognitrix.terminals import IDLE_CLOSE_S, MAX_PER_PERSON, OUTBOX_CHARS, SCROLLBACK_CHARS, TICKET_TTL_S
 
 logger = logging.getLogger('cognitrix.terminals')
+
+REAP_EVERY_S = 60.0
 
 
 class TerminalError(RuntimeError):
@@ -37,18 +40,80 @@ class Backend(Protocol):
     def close(self) -> None: ...
 
 
-class View:
-    """One open view of a terminal: output waits in a queue for its socket."""
+class Outbox:
+    """Items waiting for one reader on an event loop, pushed from any thread.
 
-    def __init__(self, loop: asyncio.AbstractEventLoop):
+    Output is bounded: past ``limit`` characters waiting, the waiting output
+    is dropped and the reader is told how much (``take`` returns it), so a
+    slow reader never holds an unbounded backlog. Other items are kept.
+    """
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, limit: int = OUTBOX_CHARS):
         self.loop = loop
-        self.queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        self.limit = limit
+        self._items: deque[tuple[str, Any]] = deque()
+        self._chars = 0
+        self._dropped = 0
+        self._muted = False
+        self._lock = threading.Lock()
+        self._wake = asyncio.Event()
 
     def push(self, kind: str, value: Any) -> None:
+        with self._lock:
+            if kind == 'data':
+                if self._muted:
+                    return
+                if self._dropped:
+                    self._dropped += len(value)
+                    return
+                if self._chars + len(value) > self.limit:
+                    self._dropped = self._chars + len(value)
+                    self._items = deque(item for item in self._items if item[0] != 'data')
+                    self._chars = 0
+                else:
+                    self._chars += len(value)
+                    self._items.append((kind, value))
+            else:
+                self._items.append((kind, value))
         try:
-            self.loop.call_soon_threadsafe(self.queue.put_nowait, (kind, value))
-        except RuntimeError:  # the view's loop is gone
+            self.loop.call_soon_threadsafe(self._wake.set)
+        except RuntimeError:  # the reader's loop is gone
             pass
+
+    def mute(self) -> None:
+        """No more output from here on (other items still come)."""
+        with self._lock:
+            self._muted = True
+        self.drop_output()
+
+    def drop_output(self) -> None:
+        """Forget waiting output (the reader is about to get it another way)."""
+        with self._lock:
+            self._items = deque(item for item in self._items if item[0] != 'data')
+            self._chars = 0
+            self._dropped = 0
+
+    def take_now(self) -> tuple[list[tuple[str, Any]], int]:
+        with self._lock:
+            items, dropped = list(self._items), self._dropped
+            self._items.clear()
+            self._chars = 0
+            self._dropped = 0
+        return items, dropped
+
+    async def take(self) -> tuple[list[tuple[str, Any]], int]:
+        """Everything waiting (at least one item, or some output dropped), and
+        how many characters of output were dropped first."""
+        while True:
+            await self._wake.wait()
+            self._wake.clear()
+            items, dropped = self.take_now()
+            if items or dropped:
+                return items, dropped
+
+
+class View(Outbox):
+    """One open view of a terminal (a browser socket)."""
 
 
 @dataclass
@@ -81,9 +146,10 @@ class Terminal:
             self._size += len(text)
             if self._size > SCROLLBACK_CHARS * 2:
                 self._trim()
-            views = list(self._views)
-        for view in views:
-            view.push('data', text)
+            # Under the lock, so a view catching up from the scrollback
+            # (``catch_up``) never gets the same output twice.
+            for view in self._views:
+                view.push('data', text)
 
     def _trim(self) -> None:
         joined = ''.join(self._chunks)[-SCROLLBACK_CHARS:]
@@ -115,6 +181,14 @@ class Terminal:
             self._views.add(view)
             self.last_seen = time.time()
         return view, seen
+
+    def catch_up(self, view: View) -> str:
+        """A view that fell behind: everything it missed is in the scrollback,
+        so it starts over from there (its waiting output is dropped)."""
+        with self._lock:
+            view.drop_output()
+            self._trim()
+            return self._chunks[0] if self._chunks else ''
 
     def detach(self, view: View) -> None:
         with self._lock:
@@ -162,6 +236,10 @@ class Ticket:
     owner: str
     kind: str  # 'terminal' | 'job'
     target: str  # terminal id, or a job key (jobs.py)
+    user_id: str = ''
+    sid: str = ''  # the signed-in device that asked for it ('' for older sign-ins)
+    native: bool = False  # asked for by the desktop app's own window (its token)
+    issued: float = field(default_factory=time.time)
     expires: float = field(default_factory=lambda: time.monotonic() + TICKET_TTL_S)
 
 
@@ -171,21 +249,63 @@ class Manager:
         self._tickets: dict[str, Ticket] = {}
         self._ids = itertools.count(1)
         self._guard = threading.Lock()
+        self._held: dict[str, str] = {}  # slot -> owner, terminals still starting
+        self._reaper: threading.Thread | None = None
+        self._stop = threading.Event()
 
     # -- terminals -----------------------------------------------------------------
     def new_id(self) -> str:
         return f'term-{next(self._ids)}-{secrets.token_hex(3)}'
 
-    def check_room(self, owner: str) -> None:
+    def reserve(self, owner: str) -> str:
+        """Hold one of the person's terminal slots while a terminal starts, so
+        two opens at once can't both take the last one. ``add`` fills the
+        slot; ``release`` gives it back when the start failed."""
         self.reap()
-        mine = [t for t in self._terms.values() if t.owner == owner]
-        if len(mine) >= MAX_PER_PERSON:
-            raise TerminalError(f'{len(mine)} terminals are open already. Close one first.', 409)
+        with self._guard:
+            mine = sum(1 for t in self._terms.values() if t.owner == owner)
+            held = sum(1 for o in self._held.values() if o == owner)
+            if mine + held >= MAX_PER_PERSON:
+                raise TerminalError(f'{mine + held} terminals are open already. Close one first.', 409)
+            slot = secrets.token_hex(6)
+            self._held[slot] = owner
+        self._start_reaper()
+        return slot
 
-    def add(self, term: Terminal) -> Terminal:
+    def release(self, slot: str) -> None:
+        with self._guard:
+            self._held.pop(slot, None)
+
+    def add(self, term: Terminal, slot: str = '') -> Terminal:
         with self._guard:
             self._terms[term.id] = term
+            self._held.pop(slot, None)
+        self._start_reaper()
         return term
+
+    def forget(self, term_id: str) -> Terminal | None:
+        """Take a terminal off the list without closing it (it never started)."""
+        with self._guard:
+            return self._terms.pop(term_id, None)
+
+    def _start_reaper(self) -> None:
+        """Idle terminals close on time even when nobody asks for the list."""
+        with self._guard:
+            if self._reaper is not None and self._reaper.is_alive():
+                return
+            self._reaper = threading.Thread(target=self._reap_loop, name='terminal-reaper', daemon=True)
+            self._reaper.start()
+
+    def _reap_loop(self) -> None:
+        while not self._stop.wait(REAP_EVERY_S):
+            try:
+                self.reap()
+            except Exception:
+                logger.debug('Closing idle terminals failed', exc_info=True)
+            with self._guard:
+                if not self._terms and not self._held:
+                    self._reaper = None
+                    return
 
     def get(self, owner: str, term_id: str) -> Terminal:
         term = self._terms.get(str(term_id or ''))
@@ -219,19 +339,22 @@ class Manager:
                 term.close()
 
     def close_all(self) -> None:
+        self._stop.set()
         for term in list(self._terms.values()):
             term.close()
         self._terms.clear()
 
     # -- tickets -----------------------------------------------------------------
-    def issue(self, owner: str, kind: str, target: str) -> str:
+    def issue(self, owner: str, kind: str, target: str, *, user_id: str = '', sid: str = '',
+              native: bool = False) -> str:
         now = time.monotonic()
         with self._guard:
             for key, t in list(self._tickets.items()):
                 if t.expires < now:
                     self._tickets.pop(key, None)
             token = secrets.token_urlsafe(24)
-            self._tickets[token] = Ticket(owner=owner, kind=kind, target=target)
+            self._tickets[token] = Ticket(owner=owner, kind=kind, target=target, user_id=user_id, sid=sid,
+                                          native=native)
         return token
 
     def redeem(self, token: str) -> Ticket | None:

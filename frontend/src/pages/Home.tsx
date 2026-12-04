@@ -31,7 +31,7 @@ import { AccessRequestCard, type AccessGrant, type AccessRequest } from '@/compo
 import { announceArtifactUpdate, onArtifactUpdate, onOpenArtifact, parseStamp, publishedFrom, type ArtifactList } from '@/lib/artifactPages';
 import { desktopName, getChatSandbox, sandboxStatus, setChatSandbox, type ChatSandbox, type SandboxDesktop } from '@/lib/sandbox';
 import { ChatSidebar, loadSidebarOpen, saveSidebarOpen, type SidebarActivity, type SidebarDesktop, type SidebarWaiting } from '@/components/ChatSidebar';
-import { loadDrawerOpen, saveDrawerOpen } from '@/lib/terminals';
+import { loadDrawerOpen, newDraftKey, saveDrawerOpen } from '@/lib/terminals';
 import { QuestionCard, type QuestionAnswer, type QuestionRequest } from '@/components/QuestionCard';
 import { MicButton, VoiceBar, VoiceNotice, useVoiceInput } from '@/components/VoiceInput';
 import { LiveVoiceButton, LiveVoicePanel } from '@/components/LiveVoice';
@@ -972,6 +972,15 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const [draftProject, setDraftProject] = useState<string | null>(null);
   const draftProjectRef = useRef<string | null>(null);
   draftProjectRef.current = draftProject;
+  // ── Terminal drawer of a new chat ──
+  // Its terminals are filed under a key of the draft's own until the chat is
+  // saved; then they move to the chat, and the drawer stays as it was.
+  const [terminalDraftKey, setTerminalDraftKey] = useState(newDraftKey);
+  const terminalDraftKeyRef = useRef(terminalDraftKey);
+  terminalDraftKeyRef.current = terminalDraftKey;
+  // chat id -> the draft key it was saved from (this page's lifetime)
+  const terminalAdopted = useRef<Record<string, string>>({});
+  const terminalOpenRef = useRef(false);
   const [adoptedProject, setAdoptedProject] = useState<{ sid: string; pid: string } | null>(null);
   // The project of a chat the chat list leaves out (a swarm worker's), from
   // its Swarm card or the chat itself.
@@ -1418,6 +1427,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       // arrive here and must not hijack this thread.
       if (sid && !activeRef.current) {
         if (!waitingRef.current) return;
+        // The draft's terminal drawer carries on as this chat's.
+        terminalAdopted.current[sid] = terminalDraftKeyRef.current;
+        if (terminalOpenRef.current) saveDrawerOpen(sid, true);
+        setTerminalDraftKey(newDraftKey());
         setActiveSessionId(sid);
         if (agentId) localStorage.setItem(sessionKey(agentId), sid);
         // List the new conversation now, not only once its reply is saved.
@@ -2428,12 +2441,21 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   }, [activeSessionId]);
   // The terminal drawer under the chat (Ctrl+J), remembered per chat.
   const [terminalOpen, setTerminalOpen] = useState(false);
+  terminalOpenRef.current = terminalOpen;
   const [terminalMax, setTerminalMax] = useState(false);
   const terminalChat = activeSessionId || 'new';
+  // The drawer's identity: a chat saved from a draft keeps the draft's drawer.
+  const adoptedFrom = activeSessionId ? terminalAdopted.current[activeSessionId] : undefined;
+  const terminalDrawerKey = adoptedFrom ? `draft:${adoptedFrom}` : activeSessionId || `draft:${terminalDraftKey}`;
   useEffect(() => {
     setTerminalOpen(loadDrawerOpen(terminalChat));
-    setTerminalMax(false);
+    if (!(activeSessionId && terminalAdopted.current[activeSessionId])) setTerminalMax(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [terminalChat]);
+  const terminalDraft = useMemo(() => ({
+    key: terminalDraftKey, folders: draftFolders, computer: draftComputer, run_in_sandbox: draftSandbox,
+    project_id: draftProject,
+  }), [terminalDraftKey, draftFolders, draftComputer, draftSandbox, draftProject]);
   const toggleTerminal = useCallback((open?: boolean) => {
     setTerminalOpen((was) => {
       const next = open ?? !was;
@@ -3548,8 +3570,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         {terminalOpen && !picking && (
           <Suspense fallback={null}>
             <TerminalDrawer
-              key={terminalChat}
+              key={terminalDrawerKey}
               sessionId={activeSessionId}
+              draft={activeSessionId ? null : terminalDraft}
               agentId={agentId || null}
               agentName={currentAgent?.name || tr('ui.dashboard.agent')}
               onClose={() => toggleTerminal(false)}

@@ -5,6 +5,8 @@
  * up as read-only "live" tabs.
  */
 import { api } from '@/lib/api';
+import { desktop, isDesktop } from '@/lib/desktop';
+import type { WorkFolder } from '@/lib/folders';
 import { websocketUrl } from '@/lib/sandbox';
 
 export interface TerminalFolder {
@@ -59,35 +61,85 @@ export interface TerminalList {
 export type TerminalFrame =
   | { t: 'hello'; d: string; terminal?: TerminalInfo; job?: string }
   | { t: 'out'; d: string }
+  // This view fell behind: start over from everything shown so far.
+  | { t: 'reset'; d: string }
   | { t: 'exit'; code: number | null }
   | { t: 'closed' };
 
-export async function loadPlaces(sessionId: string | null, agentId: string | null): Promise<TerminalPlaces> {
+/**
+ * A new chat with no record yet, as its message box has it set: its
+ * terminals are filed under `key` until the chat is saved (adoptDraft).
+ */
+export interface TerminalDraft {
+  key: string;
+  folders?: WorkFolder[] | null;
+  computer?: string | null;
+  run_in_sandbox?: boolean | null;
+  project_id?: string | null;
+}
+
+/** A draft's key: only names it among the person's own terminals (the server checks whose they are). */
+export function newDraftKey(): string {
+  const bytes = new Uint8Array(9);
+  try {
+    crypto.getRandomValues(bytes);
+  } catch {
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+let appToken: Promise<string | null> | null = null;
+
+/** In the desktop app: the header that shows a request comes from the app's own window. */
+async function appHeaders(): Promise<Record<string, string>> {
+  if (!isDesktop()) return {};
+  appToken ??= desktop.terminalToken().catch(() => null);
+  const token = await appToken;
+  return token ? { 'X-Cognitrix-Desktop-Token': token } : {};
+}
+
+export async function loadPlaces(sessionId: string | null, agentId: string | null, draft?: TerminalDraft | null): Promise<TerminalPlaces> {
   const { data } = await api.get<TerminalPlaces>('/terminals/places', {
-    params: { session_id: sessionId || undefined, agent_id: agentId || undefined },
+    params: {
+      session_id: sessionId || undefined, agent_id: agentId || undefined,
+      draft: !sessionId && draft ? JSON.stringify(draft) : undefined,
+    },
+    headers: await appHeaders(),
   });
   return data;
 }
 
-export async function listTerminals(sessionId: string | null): Promise<TerminalList> {
-  const { data } = await api.get<TerminalList>('/terminals', { params: { session_id: sessionId || undefined } });
+export async function listTerminals(sessionId: string | null, draftKey?: string | null): Promise<TerminalList> {
+  const { data } = await api.get<TerminalList>('/terminals', {
+    params: { session_id: sessionId || undefined, draft_key: !sessionId && draftKey ? draftKey : undefined },
+    headers: await appHeaders(),
+  });
   return data;
 }
 
 export async function openTerminal(body: {
-  session_id: string | null; agent_id: string | null; place: string; folder?: string | null; cols: number; rows: number;
+  session_id: string | null; agent_id: string | null; draft?: TerminalDraft | null; place: string;
+  folder?: string | null; cols: number; rows: number;
 }): Promise<TerminalInfo> {
-  const { data } = await api.post<TerminalInfo>('/terminals', body);
+  const { data } = await api.post<TerminalInfo>('/terminals', { ...body, draft: body.session_id ? null : body.draft ?? null },
+    { headers: await appHeaders() });
   return data;
 }
 
+/** A draft chat was saved: its terminals move to the chat. */
+export async function adoptDraft(draftKey: string, sessionId: string): Promise<void> {
+  await api.post('/terminals/adopt', { draft_key: draftKey, session_id: sessionId });
+}
+
 export async function closeTerminal(id: string): Promise<void> {
-  await api.delete(`/terminals/${encodeURIComponent(id)}`);
+  await api.delete(`/terminals/${encodeURIComponent(id)}`, { headers: await appHeaders() });
 }
 
 /** The socket address for a terminal (a one-use ticket). */
 export async function terminalSocket(id: string): Promise<string> {
-  const { data } = await api.post<{ path: string }>(`/terminals/${encodeURIComponent(id)}/ticket`);
+  const { data } = await api.post<{ path: string }>(`/terminals/${encodeURIComponent(id)}/ticket`, undefined,
+    { headers: await appHeaders() });
   return websocketUrl(data.path);
 }
 

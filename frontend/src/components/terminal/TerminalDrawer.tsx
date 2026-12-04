@@ -4,13 +4,20 @@ import { cn } from '@/lib/utils';
 import { errorMessage } from '@/lib/api';
 import { tr } from '@/lib/i18n';
 import {
-  closeTerminal, folderName, jobSocket, listTerminals, loadDrawerHeight, loadPlaces, openTerminal, saveDrawerHeight,
-  stopJob, terminalSocket, type AgentJob, type TerminalInfo, type TerminalPlace,
+  adoptDraft, closeTerminal, folderName, jobSocket, listTerminals, loadDrawerHeight, loadPlaces, openTerminal,
+  saveDrawerHeight, stopJob, terminalSocket, type AgentJob, type TerminalDraft, type TerminalInfo, type TerminalList,
+  type TerminalPlace,
 } from '@/lib/terminals';
 import { XtermView, type XtermHandle } from './XtermView';
 
 interface Props {
   sessionId: string | null;
+  /**
+   * A new chat with no record yet: where it will work (its computer, folders,
+   * sandbox switch and project). When the chat gets its id, its terminals
+   * move to it and the drawer stays as it is.
+   */
+  draft?: TerminalDraft | null;
   agentId: string | null;
   agentName: string;
   onClose: () => void;
@@ -25,6 +32,11 @@ type Tab = { kind: 'term'; id: string } | { kind: 'job'; key: string };
 
 const POLL_MS = 4000;
 const MIN_HEIGHT = 140;
+// A failed list is asked again this often before the drawer says so (and it
+// never opens a shell on a list it couldn't read).
+const LIST_RETRY_MS = [400, 1200, 3000];
+
+const sleep = (ms: number) => new Promise((resolve) => { window.setTimeout(resolve, ms); });
 
 function placeIcon(kind: TerminalPlace['kind'] | undefined) {
   if (kind === 'sandbox') return <Box aria-hidden size={13} />;
@@ -38,7 +50,7 @@ function tabKey(tab: Tab | null): string {
 }
 
 /** The terminal drawer under a chat: your shells and agents' live commands, in tabs. */
-export function TerminalDrawer({ sessionId, agentId, agentName, onClose, onAsk, maximized, onMaximize }: Props) {
+export function TerminalDrawer({ sessionId, draft, agentId, agentName, onClose, onAsk, maximized, onMaximize }: Props) {
   const [places, setPlaces] = useState<TerminalPlace[] | null>(null);
   const [placeId, setPlaceId] = useState<string | null>(null);
   const [folder, setFolder] = useState<string | null>(null);
@@ -54,19 +66,31 @@ export function TerminalDrawer({ sessionId, agentId, agentName, onClose, onAsk, 
   const [ctrlArmed, setCtrlArmed] = useState(false);
   const views = useRef(new Map<string, XtermHandle | null>());
   const started = useRef(false);
+  // Live tabs connect once they are first opened, not while hidden.
+  const [visited, setVisited] = useState<string[]>([]);
+  const draftKey = sessionId ? null : draft?.key ?? null;
+  // Where the draft works, as a stable value (the object is new each render).
+  const draftJson = sessionId || !draft ? '' : JSON.stringify(draft);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  // What the drawer showed last: a draft that just got its chat id moves over.
+  const shownFor = useRef<{ session: string | null; draft: string | null }>({ session: sessionId, draft: draftKey });
 
   const place = useMemo(() => places?.find((p) => p.id === placeId) ?? null, [places, placeId]);
 
-  const refresh = useCallback(async () => {
+  /** The chat's terminals and agents' commands, or null when they couldn't be read. */
+  const refresh = useCallback(async (): Promise<TerminalList | null> => {
     try {
-      const list = await listTerminals(sessionId);
+      const list = await listTerminals(sessionId, draftKey);
       setTerms(list.terminals);
       setJobs(list.jobs);
+      const failed = tr('ui.terminal.couldnTLoadTerminals');
+      setError((was) => (was === failed ? '' : was));
       return list;
     } catch {
       return null;
     }
-  }, [sessionId]);
+  }, [sessionId, draftKey]);
 
   const create = useCallback(async (where: string | null, inFolder: string | null) => {
     if (!where) return;
@@ -77,7 +101,9 @@ export function TerminalDrawer({ sessionId, agentId, agentName, onClose, onAsk, 
       // A first guess at the size; the terminal fits itself once it is on screen.
       const cols = box ? Math.max(40, Math.floor(box.clientWidth / 8)) : 100;
       const rows = box ? Math.max(8, Math.floor(box.clientHeight / 17)) : 24;
-      const made = await openTerminal({ session_id: sessionId, agent_id: agentId, place: where, folder: inFolder, cols, rows });
+      const made = await openTerminal({
+        session_id: sessionId, agent_id: agentId, draft: draftRef.current, place: where, folder: inFolder, cols, rows,
+      });
       setTerms((prev) => [...prev.filter((t) => t.id !== made.id), made]);
       setActive({ kind: 'term', id: made.id });
     } catch (err) {
@@ -90,11 +116,19 @@ export function TerminalDrawer({ sessionId, agentId, agentName, onClose, onAsk, 
   // First open: where this chat works, then the chat's terminals (or a new one).
   useEffect(() => {
     let alive = true;
-    started.current = false;
+    const before = shownFor.current;
+    shownFor.current = { session: sessionId, draft: draftKey };
+    // The draft was just saved as this chat: its terminals come along, and
+    // nothing new opens (the drawer already shows them).
+    const adopting = !before.session && before.draft && sessionId ? before.draft : null;
+    if (!adopting) started.current = false;
     (async () => {
+      if (adopting && sessionId) {
+        try { await adoptDraft(adopting, sessionId); } catch { /* listed under the draft still; retried below */ }
+      }
       let found: Awaited<ReturnType<typeof loadPlaces>> | null = null;
       try {
-        found = await loadPlaces(sessionId, agentId);
+        found = await loadPlaces(sessionId, agentId, sessionId ? null : (draftJson ? JSON.parse(draftJson) as TerminalDraft : null));
       } catch (err) {
         if (alive) setError(errorMessage(err, tr('ui.terminal.couldnTLoadWhereTerminals')));
       }
@@ -104,20 +138,30 @@ export function TerminalDrawer({ sessionId, agentId, agentName, onClose, onAsk, 
       const first = found?.default ?? null;
       setPlaceId(first);
       setFolder(list.find((p) => p.id === first)?.folders[0]?.path ?? null);
-      const current = await refresh();
+      let current = await refresh();
+      for (const wait of LIST_RETRY_MS) {
+        if (current || !alive) break;
+        await sleep(wait);
+        current = alive ? await refresh() : null;
+      }
       if (!alive || started.current) return;
+      if (!current) {
+        // Unknown is not empty: never start another shell on a list that failed.
+        setError(tr('ui.terminal.couldnTLoadTerminals'));
+        return;
+      }
       started.current = true;
-      if (current && current.terminals.length) {
+      if (current.terminals.length) {
         setActive({ kind: 'term', id: current.terminals[current.terminals.length - 1].id });
       } else if (first && list.find((p) => p.id === first)?.available) {
         // Your own shell first; agents' commands sit beside it as live tabs.
         void create(first, list.find((p) => p.id === first)?.folders[0]?.path ?? null);
-      } else if (current && current.jobs.some((j) => j.running)) {
+      } else if (current.jobs.some((j) => j.running)) {
         setActive({ kind: 'job', key: current.jobs.filter((j) => j.running).slice(-1)[0].key });
       }
     })();
     return () => { alive = false; };
-  }, [sessionId, agentId, refresh, create]);
+  }, [sessionId, draftKey, draftJson, agentId, refresh, create]);
 
   // New live commands from agents appear while the drawer is open.
   useEffect(() => {
@@ -131,6 +175,9 @@ export function TerminalDrawer({ sessionId, agentId, agentName, onClose, onAsk, 
     ...shownJobs.map((j) => ({ kind: 'job', key: j.key }) as Tab),
   ];
   const activeKey = tabKey(active);
+  useEffect(() => {
+    if (active?.kind === 'job' && !visited.includes(active.key)) setVisited((prev) => [...prev, active.key]);
+  }, [active, visited]);
   useEffect(() => {
     // The open tab went away (closed, or the command was cleared): show another.
     if (active && !tabs.some((t) => tabKey(t) === activeKey) && tabs.length) setActive(tabs[tabs.length - 1]);
@@ -275,14 +322,14 @@ export function TerminalDrawer({ sessionId, agentId, agentName, onClose, onAsk, 
             </button>
             {place && place.folders.length > 0 && (
               <button type="button" onClick={() => setMenu(menu === 'folder' ? '' : 'folder')} aria-haspopup="menu" aria-expanded={menu === 'folder'}
-                className="hidden items-center gap-1 rounded-md border border-line px-2 py-1 text-[12px] text-fg-dim hover:bg-panel-2 hover:text-fg sm:flex"
+                className="flex items-center gap-1 rounded-md border border-line px-2 py-1 text-[12px] text-fg-dim hover:bg-panel-2 hover:text-fg"
                 title={folder ?? ''}>
-                <span className="max-w-[8rem] truncate">{folder ? folderName(folder) : ''}</span>
+                <span className="max-w-[5rem] truncate sm:max-w-[8rem]">{folder ? folderName(folder) : ''}</span>
                 <ChevronDown aria-hidden size={12} />
               </button>
             )}
             {menu === 'place' && (
-              <div role="menu" className="absolute bottom-full right-0 z-30 mb-2 w-72 rounded-lg border border-line bg-panel p-1.5 shadow-xl md:bottom-auto md:top-full md:mb-0 md:mt-2">
+              <div role="menu" className="absolute right-0 top-full z-30 mt-2 max-h-[60vh] w-72 max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-lg border border-line bg-panel p-1.5 shadow-xl">
                 <div className="px-2.5 pb-1 pt-1.5 font-mono text-[10.5px] uppercase tracking-wider text-fg-dim">{tr('ui.terminal.openTheTerminalOn')}</div>
                 {(places ?? []).map((p) => (
                   <button key={p.id} type="button" role="menuitemradio" aria-checked={p.id === placeId} disabled={!p.available}
@@ -303,7 +350,7 @@ export function TerminalDrawer({ sessionId, agentId, agentName, onClose, onAsk, 
               </div>
             )}
             {menu === 'folder' && place && (
-              <div role="menu" className="absolute bottom-full right-0 z-30 mb-2 w-72 rounded-lg border border-line bg-panel p-1.5 shadow-xl md:bottom-auto md:top-full md:mb-0 md:mt-2">
+              <div role="menu" className="absolute right-0 top-full z-30 mt-2 max-h-[60vh] w-72 max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-lg border border-line bg-panel p-1.5 shadow-xl">
                 <div className="px-2.5 pb-1 pt-1.5 font-mono text-[10.5px] uppercase tracking-wider text-fg-dim">{tr('ui.terminal.startIn')}</div>
                 {place.folders.map((f) => (
                   <button key={f.path} type="button" role="menuitemradio" aria-checked={f.path === folder}
@@ -344,7 +391,7 @@ export function TerminalDrawer({ sessionId, agentId, agentName, onClose, onAsk, 
               />
             </div>
           ))}
-          {sessionId && shownJobs.map((j) => (
+          {sessionId && shownJobs.filter((j) => visited.includes(j.key)).map((j) => (
             <div key={j.key} className={cn('absolute inset-0', activeKey !== `j:${j.key}` && 'invisible')}>
               <XtermView
                 ref={(h) => { views.current.set(`j:${j.key}`, h); }}

@@ -64,7 +64,7 @@ describe('TerminalDrawer', () => {
     show();
     await waitFor(() => expect(api.post).toHaveBeenCalledWith('/terminals', expect.objectContaining({
       session_id: 's1', agent_id: 'a1', place: 'sandbox', folder: '/home/agent/work/ada',
-    })));
+    }), expect.anything()));
     expect(await screen.findByRole('tab', { selected: true })).toHaveTextContent('bash');
     // The agent's command is still there, beside it.
     expect(screen.getByText('Ada · npm run dev')).toBeInTheDocument();
@@ -75,10 +75,12 @@ describe('TerminalDrawer', () => {
     show();
     expect(await screen.findByText('Ada · npm run dev')).toBeInTheDocument();
     expect(screen.getByText('LIVE')).toBeInTheDocument();
-    expect(api.post).not.toHaveBeenCalledWith('/terminals', expect.anything());
-    expect(screen.getByTestId('job-view')).toBeInTheDocument();
+    expect(api.post.mock.calls.filter(([url]) => url === '/terminals')).toEqual([]);
+    // A live tab connects only once it is opened.
+    expect(screen.queryByTestId('job-view')).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByText('Ada · npm run dev'));
+    expect(await screen.findByTestId('job-view')).toBeInTheDocument();
     fireEvent.click(await screen.findByRole('button', { name: /Stop/ }));
     await waitFor(() => expect(api.post).toHaveBeenCalledWith('/terminals/jobs/stop', { session_id: 's1', key: 'local:shell_1' }));
   });
@@ -98,14 +100,63 @@ describe('TerminalDrawer', () => {
     routes({ terminals: [term()], jobs: [] });
     show();
     fireEvent.click(await screen.findByRole('button', { name: 'Close bash' }));
-    await waitFor(() => expect(api.delete).toHaveBeenCalledWith('/terminals/t1'));
+    await waitFor(() => expect(api.delete).toHaveBeenCalledWith('/terminals/t1', expect.anything()));
   });
 
   it('says why when no place can run a terminal', async () => {
     routes({ terminals: [], jobs: [] }, [place({ available: false, reason: "Terminals on Fly computers aren't supported yet." })]);
     show();
     expect(await screen.findByText("Terminals on Fly computers aren't supported yet.")).toBeInTheDocument();
-    expect(api.post).not.toHaveBeenCalledWith('/terminals', expect.anything());
+    expect(api.post.mock.calls.filter(([url]) => url === '/terminals')).toEqual([]);
+  });
+
+  it('never opens another shell when the list could not be read', async () => {
+    routes({ terminals: [], jobs: [] });
+    const ok = api.get.getMockImplementation()!;
+    api.get.mockImplementation(async (url: string, ...rest: unknown[]) => {
+      if (url === '/terminals') throw new Error('offline');
+      return ok(url, ...rest);
+    });
+    show();
+    expect(await screen.findByText("Couldn't load this chat's terminals. Trying again…", undefined, { timeout: 8000 }))
+      .toBeInTheDocument();
+    expect(api.post.mock.calls.filter(([url]) => url === '/terminals')).toEqual([]);
+  }, 10000);
+
+  it('keeps a draft chat\'s terminal when the chat is saved', async () => {
+    routes({ terminals: [], jobs: [] });
+    const draft = { key: 'draftkey01', computer: 'dev1', folders: null, run_in_sandbox: null, project_id: null };
+    const { rerender } = show({ sessionId: null, draft });
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith('/terminals', expect.objectContaining({
+      session_id: null, draft,
+    }), expect.anything()));
+    expect(api.get).toHaveBeenCalledWith('/terminals/places', expect.objectContaining({
+      params: expect.objectContaining({ draft: JSON.stringify(draft) }),
+    }));
+    const opened = api.post.mock.calls.filter(([url]) => url === '/terminals').length;
+    // The first message saved the chat: same drawer, its terminals move over, nothing new opens.
+    rerender(
+      <div data-chat-column>
+        <TerminalDrawer sessionId="s9" draft={null} agentId="a1" agentName="Ada" onClose={vi.fn()} onAsk={vi.fn()}
+          maximized={false} onMaximize={vi.fn()} />
+      </div>,
+    );
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith('/terminals/adopt', { draft_key: 'draftkey01', session_id: 's9' }));
+    await waitFor(() => expect(api.get).toHaveBeenCalledWith('/terminals', expect.objectContaining({
+      params: expect.objectContaining({ session_id: 's9' }),
+    })));
+    expect(api.post.mock.calls.filter(([url]) => url === '/terminals').length).toBe(opened);
+  });
+
+  it('opens the place and folder menus below the toolbar (the phone sheet\'s top)', async () => {
+    routes({ terminals: [term()], jobs: [] });
+    show();
+    await screen.findByRole('tab', { selected: true });
+    fireEvent.click(screen.getByTitle('Where new terminals open'));
+    expect(screen.getByRole('menu').className).toContain('top-full');
+    expect(screen.getByRole('menu').className).not.toContain('bottom-full');
+    // The folder pick is there on phones too.
+    expect(screen.getByTitle('/home/agent/work/ada').className).not.toContain('hidden');
   });
 
   it('sends the phone key row\'s keys to the open terminal', async () => {

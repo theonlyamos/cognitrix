@@ -5,17 +5,18 @@ Server side: ``PcBackend`` sends the person's typing to the PC and
 
 PC side (the connector, cognitrix/computer/paired/connector.py):
 ``PcShells`` runs the shells, inside the folders the PC shares read & write
-and only while commands are on and agents aren't paused there.
+and only while Terminal is on and agents aren't paused there.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from cognitrix.terminals import MAX_INPUT_CHARS, PC_PREFIX
-from cognitrix.terminals.manager import TerminalError, manager
+from cognitrix.terminals.manager import Outbox, TerminalError, manager
 
 logger = logging.getLogger('cognitrix.terminals')
 
@@ -23,6 +24,10 @@ OPEN_TIMEOUT_S = 20
 # Output a PC sends in one message at most (more waits for the next one).
 MAX_SEND_CHARS = 32_000
 MAX_SHELLS_ON_PC = 16
+# Typing waiting to go to a PC at most.
+MAX_WAITING_INPUT = 1_000_000
+# How often a PC looks again at what its person allows, for its open shells.
+WATCH_S = 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -36,6 +41,7 @@ class PcBackend:
         self.device_id = device_id
         self.term_id = term_id
         self._out: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self._waiting = 0  # characters of typing not sent yet
         self._loop = asyncio.get_running_loop()
         self._task = self._loop.create_task(self._send_loop())
 
@@ -45,6 +51,7 @@ class PcBackend:
             message = await self._out.get()
             if message is None:
                 return
+            self._waiting -= len(message.get('data') or '')
             if not await hub.tell(self.device_id, message):
                 term = manager._terms.get(self.term_id)
                 if term is not None:
@@ -63,7 +70,16 @@ class PcBackend:
             self._loop.call_soon_threadsafe(self._out.put_nowait, message)
 
     def write(self, data: str) -> None:
-        self._put({'type': 'term_input', 'id': self.term_id, 'data': data[:MAX_INPUT_CHARS]})
+        data = data[:MAX_INPUT_CHARS]
+        if self._waiting + len(data) > MAX_WAITING_INPUT:
+            # The PC isn't taking typing as fast as it comes: drop it rather
+            # than hold an ever longer backlog here.
+            term = manager._terms.get(self.term_id)
+            if term is not None:
+                term.feed('\r\n[The PC is behind: some typing was dropped.]\r\n')
+            return
+        self._waiting += len(data)
+        self._put({'type': 'term_input', 'id': self.term_id, 'data': data})
 
     def resize(self, cols: int, rows: int) -> None:
         self._put({'type': 'term_resize', 'id': self.term_id, 'cols': int(cols), 'rows': int(rows)})
@@ -142,15 +158,22 @@ def _inside(path: Path, root: Path) -> bool:
 
 
 class PcShells:
-    """The shells the server opened on this PC, one connection's worth."""
+    """The shells the server opened on this PC, one connection's worth.
 
-    def __init__(self, ws: Any, loop: asyncio.AbstractEventLoop):
+    What the person here allows is checked when a shell opens, on every
+    message for it, and every ``WATCH_S`` while any is open: pausing agents,
+    switching Terminal off or no longer sharing its folder ends the shell
+    (and everything it started) at once, and its output stops."""
+
+    def __init__(self, ws: Any, loop: asyncio.AbstractEventLoop, load: Callable[[], dict[str, Any]] | None = None):
         self.ws = ws
         self.loop = loop
+        self.load = load
         self.shells: dict[str, Any] = {}
-        self._queues: dict[str, asyncio.Queue] = {}
+        self._outboxes: dict[str, Outbox] = {}
         self._cwds: dict[str, Path] = {}
         self._senders: set[asyncio.Task] = set()
+        self._watcher: asyncio.Task | None = None
 
     async def handle(self, cfg: dict[str, Any], message: dict[str, Any]) -> None:
         kind = message.get('type')
@@ -161,17 +184,9 @@ class PcShells:
             await self._open(cfg, term_id, message)
             return
         if kind in ('term_input', 'term_resize') and term_id in self.shells:
-            # The person here may have paused agents, switched commands off or
-            # stopped sharing folders since the shell opened.
-            why = self._refusal(cfg)
-            cwd = self._cwds.get(term_id)
-            if not why and cwd is not None and not any(_inside(cwd, f) for f in self._folders(cfg)):
-                why = f'{cfg.get("name") or "This PC"} no longer shares the folder this terminal started in.'
+            why = self._revoked(cfg, term_id)
             if why:
-                shell = self.shells.pop(term_id, None)
-                await self._say(term_id, f'\r\n[{why}]\r\n')
-                if shell is not None:
-                    await asyncio.to_thread(shell.close)
+                await self._end(term_id, why)
                 return
         if kind == 'term_input':
             shell = self.shells.get(term_id)
@@ -186,14 +201,54 @@ class PcShells:
             if shell is not None:
                 await asyncio.to_thread(shell.close)
 
+    def _revoked(self, cfg: dict[str, Any], term_id: str) -> str:
+        """Why an open shell may no longer run ('' while it may)."""
+        why = self._refusal(cfg)
+        cwd = self._cwds.get(term_id)
+        if not why and cwd is not None and not any(_inside(cwd, f) for f in self._folders(cfg)):
+            why = f'{cfg.get("name") or "This PC"} no longer shares the folder this terminal started in.'
+        return why
+
+    async def _end(self, term_id: str, why: str) -> None:
+        """End a shell the person here no longer allows: nothing more of its
+        output goes out, only the reason and its end."""
+        shell = self.shells.pop(term_id, None)
+        self._cwds.pop(term_id, None)
+        outbox = self._outboxes.get(term_id)
+        if outbox is not None:
+            outbox.mute()
+        await self._say(term_id, f'\r\n[{why}]\r\n')
+        if shell is not None:
+            await asyncio.to_thread(shell.close)
+
+    async def _watch(self) -> None:
+        """While shells are open, end the ones the person stopped allowing."""
+        while self.shells:
+            await asyncio.sleep(WATCH_S)
+            if self.load is None or not self.shells:
+                continue
+            try:
+                cfg = await asyncio.to_thread(self.load)
+            except Exception:
+                logger.debug('Could not read the PC settings for its terminals', exc_info=True)
+                continue
+            for term_id in list(self.shells):
+                why = self._revoked(cfg, term_id)
+                if why:
+                    await self._end(term_id, why)
+
+    def _start_watch(self) -> None:
+        if self.load is not None and (self._watcher is None or self._watcher.done()):
+            self._watcher = self.loop.create_task(self._watch())
+
     def _refusal(self, cfg: dict[str, Any]) -> str:
         """Why this PC won't run a shell for the server right now ('' when it will)."""
-        from cognitrix.computer.paired import COMMANDS, clean_powers
+        from cognitrix.computer.paired import TERMINAL, clean_powers
         name = cfg.get('name') or 'This PC'
         if cfg.get('paused'):
             return f'Agents are paused on {name}.'
-        if COMMANDS not in clean_powers(cfg.get('powers')):
-            return f'Commands are switched off on {name}. Switch them on there to use a terminal.'
+        if TERMINAL not in clean_powers(cfg.get('powers')):
+            return f'Terminal is switched off on {name}. Switch it on there to use a terminal.'
         if not self._folders(cfg):
             return f'{name} shares no read & write folder, so a terminal has nowhere to start.'
         return ''
@@ -221,6 +276,7 @@ class PcShells:
 
         name = cfg.get('name') or 'This PC'
         why = self._refusal(cfg)
+        started = False
         if why:
             reply = refuse(why)
         elif len(self.shells) >= MAX_SHELLS_ON_PC:
@@ -234,57 +290,63 @@ class PcShells:
                 if any(_inside(real, f) for f in folders):
                     cwd = real
             argv, label = default_shell()
-            queue: asyncio.Queue = asyncio.Queue()
-            self._queues[term_id] = queue
+            outbox = Outbox(self.loop)
+            self._outboxes[term_id] = outbox
             try:
                 shell = LocalPty(argv, cwd=cwd, env=shell_env(), cols=int(message.get('cols') or 80),
                                  rows=int(message.get('rows') or 24),
-                                 on_data=lambda text: self.loop.call_soon_threadsafe(queue.put_nowait, text),
-                                 on_exit=lambda code: self.loop.call_soon_threadsafe(queue.put_nowait, ('exit', code)))
+                                 on_data=lambda text: outbox.push('data', text),
+                                 on_exit=lambda code: outbox.push('exit', code))
             except PtyError as exc:
-                self._queues.pop(term_id, None)
+                self._outboxes.pop(term_id, None)
                 reply = refuse(str(exc))
             else:
                 self.shells[term_id] = shell
                 self._cwds[term_id] = cwd
-                task = self.loop.create_task(self._send_output(term_id, queue))
-                self._senders.add(task)
-                task.add_done_callback(self._senders.discard)
                 reply = {'type': 'term_opened', 'id': term_id, 'ok': True, 'cwd': str(cwd), 'shell': label}
+                started = True
                 _log_open(cwd)
         try:
             await self.ws.send_json(reply)
         except Exception:
             logger.debug('Could not answer a terminal open', exc_info=True)
+        if started:
+            # Output goes out only after the answer, so the server has the
+            # terminal listed before its first prompt arrives.
+            task = self.loop.create_task(self._send_output(term_id, self._outboxes[term_id]))
+            self._senders.add(task)
+            task.add_done_callback(self._senders.discard)
+            self._start_watch()
 
-    async def _send_output(self, term_id: str, queue: asyncio.Queue) -> None:
+    async def _send_output(self, term_id: str, outbox: Outbox) -> None:
         while True:
-            item = await queue.get()
-            if isinstance(item, tuple):
+            items, dropped = await outbox.take()
+            parts: list[str] = []
+            if dropped:
+                parts.append(f'\r\n[{dropped:,} characters of output skipped: the link to the server is slow.]\r\n')
+            ended = None
+            for kind, value in items:
+                if kind == 'data':
+                    parts.append(value)
+                elif kind == 'exit':
+                    ended = value
+                    break
+            text = ''.join(parts)
+            for at in range(0, len(text), MAX_SEND_CHARS):
+                try:
+                    await self.ws.send_json({'type': 'term_data', 'id': term_id, 'data': text[at:at + MAX_SEND_CHARS]})
+                except Exception:
+                    logger.debug('Could not send terminal output', exc_info=True)
+                    break
+            if ended is not None or any(kind == 'exit' for kind, _ in items):
                 self.shells.pop(term_id, None)
-                self._queues.pop(term_id, None)
+                self._outboxes.pop(term_id, None)
                 self._cwds.pop(term_id, None)
                 try:
-                    await self.ws.send_json({'type': 'term_exit', 'id': term_id, 'code': item[1]})
+                    await self.ws.send_json({'type': 'term_exit', 'id': term_id, 'code': ended})
                 except Exception:
                     pass
                 return
-            parts = [item]
-            size = len(item)
-            ended = None
-            while size < MAX_SEND_CHARS and not queue.empty():
-                more = queue.get_nowait()
-                if isinstance(more, tuple):
-                    ended = more
-                    break
-                parts.append(more)
-                size += len(more)
-            try:
-                await self.ws.send_json({'type': 'term_data', 'id': term_id, 'data': ''.join(parts)})
-            except Exception:
-                logger.debug('Could not send terminal output', exc_info=True)
-            if ended is not None:
-                queue.put_nowait(ended)
 
     def close_all(self) -> None:
         """The connection dropped: end every shell it opened."""
@@ -296,6 +358,8 @@ class PcShells:
         self.shells.clear()
         for task in list(self._senders):
             task.cancel()
+        if self._watcher is not None:
+            self._watcher.cancel()
 
 
 def _log_open(cwd: Path) -> None:

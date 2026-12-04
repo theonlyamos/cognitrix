@@ -8,7 +8,8 @@ the chat works and starts in one of its folders:
   the same rule as the Bash tool).
 - ``sandbox``: the person's sandboxed computer (``docker exec`` into it).
 - ``pc:<id>``: one of the person's paired PCs, over the PC's existing
-  connection, when its owner switched commands on there.
+  connection, when its owner switched Terminal on there (a power of its
+  own: the shell starts in a shared folder but isn't kept in it).
 
 The engine owns every shell (``pty.py`` locally, ``places.py`` picks where)
 and keeps their recent output, so the drawer can close, the chat can change
@@ -31,6 +32,9 @@ MAX_PER_PERSON = 16
 # A terminal nobody has looked at for this long is closed.
 IDLE_CLOSE_S = 24 * 3600
 TICKET_TTL_S = 60
+# Output waiting for one slow reader (a browser, or a PC's link to the server)
+# at most; past this it is dropped and the reader catches up from the scrollback.
+OUTBOX_CHARS = 1_000_000
 DEFAULT_COLS = 100
 DEFAULT_ROWS = 28
 # One write from the browser (a paste) at most this long.
