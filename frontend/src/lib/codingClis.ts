@@ -77,3 +77,24 @@ export async function updateCodingCli(key: string, force = false): Promise<Updat
     return { ok: false, busy: false, message };
   }
 }
+
+/** Plan sign-ins for the CLIs in the person's sandbox computer
+ *  (/computer/sandbox/plan-signins, cognitrix/common/sandbox_plans.py).
+ *  The token never comes back, only its last four characters. */
+export interface PlanSignIns {
+  clis: Record<string, { harness: string; saved: boolean; unreadable?: boolean; hint: string; saved_at: string | null }>;
+  /** Whether other keys reach the sandbox hidden; plan tokens always do. */
+  hiding?: boolean;
+}
+
+export async function loadPlanSignIns(): Promise<PlanSignIns> {
+  return (await api.get<PlanSignIns>('/computer/sandbox/plan-signins')).data;
+}
+
+export async function savePlanSignIn(cli: string, token: string): Promise<PlanSignIns> {
+  return (await api.put<PlanSignIns>(`/computer/sandbox/plan-signins/${encodeURIComponent(cli)}`, { token })).data;
+}
+
+export async function removePlanSignIn(cli: string): Promise<PlanSignIns> {
+  return (await api.delete<PlanSignIns>(`/computer/sandbox/plan-signins/${encodeURIComponent(cli)}`)).data;
+}

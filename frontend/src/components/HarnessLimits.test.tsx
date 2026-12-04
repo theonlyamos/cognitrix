@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { LimitsGauge, OutOfUsageCard } from './HarnessLimits';
-import { paceOf, resetIn, resetLimitsStore, toneOf } from '@/lib/harnessLimits';
+import { CliLimitsCard, LimitsGauge, OutOfUsageCard } from './HarnessLimits';
+import { cliFor, forgetLimits, paceOf, resetIn, resetLimitsStore, toneOf } from '@/lib/harnessLimits';
 
 const get = vi.hoisted(() => vi.fn());
 const post = vi.hoisted(() => vi.fn());
@@ -60,6 +60,30 @@ describe('chat box gauge', () => {
     expect(screen.getByText('Weekly · Fable')).toBeTruthy();
     expect(screen.getByText('5-hour session')).toBeTruthy();
     expect(screen.getAllByText('Ahead of pace').length).toBeGreaterThan(0);
+  });
+
+  it("reads this computer's CLI, not the same CLI in the sandbox", () => {
+    const sandbox = claude({ where: 'sandbox', plan: 'Pro' });
+    expect(cliFor({ clis: [sandbox], now: '' }, 'claude-code')).toBeUndefined();
+    const local = claude({ where: 'computer' });
+    expect(cliFor({ clis: [sandbox, local], now: '' }, 'claude-code')).toBe(local);
+    render(<CliLimitsCard cli={sandbox} />);
+    expect(screen.getByText('Claude Code · in your sandbox')).toBeTruthy();
+  });
+
+  it("drops an answer that arrives after a sign-out (it may be someone else's)", async () => {
+    const releases: ((v: unknown) => void)[] = [];
+    get.mockImplementation(() => new Promise((resolve) => { releases.push(resolve); }));
+    const { rerender } = render(<MemoryRouter><LimitsGauge provider="claude-code" /></MemoryRouter>);
+    await waitFor(() => expect(get).toHaveBeenCalled());
+    forgetLimits(); // asks again for whoever is signed in now
+    releases[0]({ data: { clis: [claude()], now: new Date().toISOString() } });
+    await Promise.resolve();
+    rerender(<MemoryRouter><LimitsGauge provider="claude-code" /></MemoryRouter>);
+    expect(screen.queryByRole('button', { name: /Claude Code plan limits/ })).toBeNull();
+    // The new person's own answer does show.
+    releases[1]({ data: { clis: [claude()], now: new Date().toISOString() } });
+    expect(await screen.findByRole('button', { name: /Claude Code plan limits/ })).toBeTruthy();
   });
 
   it('is not shown for agents on a model API', () => {

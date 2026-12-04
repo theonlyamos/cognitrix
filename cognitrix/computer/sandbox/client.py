@@ -157,6 +157,11 @@ def docker_status() -> dict:
     return {'installed': True, 'running': running, 'image': bool(image)}
 
 
+# A call the computer doesn't count as activity (supervisor.py): a meter
+# reading must not keep an idle computer up.
+QUIET_HEADER = 'X-Cognitrix-Quiet'
+
+
 def user_key(user_id: Any) -> str:
     return hashlib.sha256(str(user_id or 'local').encode()).hexdigest()[:12]
 
@@ -199,15 +204,19 @@ class Sandbox:
         return out
 
     def call(self, method: str, path: str, body: dict | None = None, *, content: bytes | None = None,
-             params: dict | None = None, timeout: float | None = None) -> dict:
+             params: dict | None = None, timeout: float | None = None, quiet: bool = False) -> dict:
         """Like ``request`` but returns the answer even when it is an error
         ({'ok': False, 'error': code, 'message': ...}), for callers that
-        tell errors apart. Only a computer that doesn't answer raises."""
+        tell errors apart. Only a computer that doesn't answer raises.
+        ``quiet``: the computer doesn't count this call as activity."""
+        headers = {'Content-Type': 'application/gzip'} if content is not None else {}
+        if quiet:
+            headers[QUIET_HEADER] = '1'
         try:
             resp = self._client.request(
                 method, self.api + path, json=body if content is None else None, content=content, params=params,
                 timeout=timeout if timeout is not None else httpx.USE_CLIENT_DEFAULT,
-                headers={'Content-Type': 'application/gzip'} if content is not None else None)
+                headers=headers or None)
         except httpx.HTTPError as exc:
             raise DriverError(f"The agent's computer is not responding ({type(exc).__name__}). "
                               'It may still be starting; try again in a moment.') from None
@@ -673,12 +682,13 @@ class SandboxManager:
             raise DriverError(f"Couldn't give the agents' computer the key proxy's certificate: {err.strip()[-300:]}")
         self._ca_installed[box.name] = f'{box.container_id}:{fingerprint}'
 
-    def key_proxy_env(self, user_id: Any) -> dict[str, str]:
+    def key_proxy_env(self, user_id: Any, box: Sandbox | None = None) -> dict[str, str]:
         """Variables that send a command's HTTPS through the key proxy, which
-        fills in this person's hidden keys for their approved sites only."""
+        fills in this person's hidden keys for their approved sites only.
+        ``box``: a computer already found running (it isn't woken)."""
         from cognitrix.common.key_proxy import get_proxy, proxy_env
 
-        box = self.sandbox(user_id)
+        box = box or self.sandbox(user_id)
         proxy = get_proxy()
         bind, host = self._proxy_addresses()
         ports = self._proxy_ports()

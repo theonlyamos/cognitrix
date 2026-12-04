@@ -291,6 +291,9 @@ def test_supervisor_reports_activity_and_busy(monkeypatch, host):
         assert first['ok'] and first['busy'] == []
         server.activity.last -= 600  # ten minutes ago
         assert httpx.get(url + '/activity', headers=auth).json()['idle_s'] >= 599  # asking doesn't count
+        # A quiet call (a plan limits reading) isn't activity either.
+        httpx.get(url + '/desktops', headers={**auth, 'X-Cognitrix-Quiet': '1'})
+        assert httpx.get(url + '/activity', headers=auth).json()['idle_s'] >= 599
         httpx.get(url + '/desktops', headers=auth)
         assert httpx.get(url + '/activity', headers=auth).json()['idle_s'] < 5
         sup.desktops['a'] = SimpleNamespace(held_by='Amos', info=lambda: {})

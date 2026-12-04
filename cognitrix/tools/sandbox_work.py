@@ -155,7 +155,7 @@ def sb_coding_agent(ws: sw.SandboxWork, which: str, run_mode: str, model: str | 
                     working_dir: str | None, wait_seconds: Any) -> str:
     from cognitrix.common import coding_agents as ca
     try:
-        key = sw.pick_cli(which)
+        key = sw.pick_cli(which, ws.user_id)
     except ca.CodingAgentError as e:
         return f'Error: {e}'
     cli = ca.CLIS[key]
@@ -164,7 +164,12 @@ def sb_coding_agent(ws: sw.SandboxWork, which: str, run_mode: str, model: str | 
     label = f'{cli.label} ({run_mode}): {task.splitlines()[0][:80]}'
     try:
         working_dir = sw.to_sandbox_path(ws, working_dir)
-        out = ws.run(command, working_dir, background=True, env=sw.cli_env(key), stdin=task, label=label)
+        from cognitrix.common.sandbox_plans import UnreadableSignIn
+        try:
+            env = sw.cli_env(key, ws.user_id)
+        except UnreadableSignIn as e:
+            return f'Error: {e}'
+        out = ws.run(command, working_dir, background=True, env=env, stdin=task, label=label)
         try:
             wait = max(0, min(int(wait_seconds or 0), ca.MAX_WAIT))
         except (TypeError, ValueError):

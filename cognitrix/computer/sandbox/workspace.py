@@ -302,7 +302,8 @@ class Workspace:
 
     # -- commands -------------------------------------------------------------
     def start(self, agent: str, command: str, cwd: str | None = None, env: dict | None = None,
-              stdin: str | None = None, label: str | None = None, max_seconds: int = MAX_TIMEOUT * 4) -> Job:
+              stdin: str | None = None, label: str | None = None, max_seconds: int = MAX_TIMEOUT * 4,
+              show: bool = True) -> Job:
         command = str(command or '')
         if not command.strip():
             raise WorkspaceError('bad_request', 'Give a command to run.')
@@ -338,7 +339,7 @@ class Workspace:
         # build can't starve the others.
         script = f'echo {JOB_OOM_SCORE} > /proc/self/oom_score_adj 2>/dev/null\n{script}'
         niceness = min(15, 3 * mine)
-        if self.terminal_opener is not None:
+        if self.terminal_opener is not None and show:
             # Starting the desktop takes a few seconds; the command doesn't wait.
             threading.Thread(target=self._open_terminal, args=(agent,), daemon=True).start()
         shown = label or command
@@ -427,11 +428,12 @@ class Workspace:
 
     def run(self, agent: str, command: str, cwd: str | None = None, timeout: float = 120,
             env: dict | None = None, background: bool = False, stdin: str | None = None,
-            label: str | None = None) -> dict:
-        """Run a command. Waits up to ``timeout`` seconds unless ``background``."""
+            label: str | None = None, show: bool = True) -> dict:
+        """Run a command. Waits up to ``timeout`` seconds unless ``background``.
+        ``show`` False: no terminal window opens for it (a meter reading)."""
         timeout = max(1, min(float(timeout or 120), MAX_TIMEOUT))
         job = self.start(agent, command, cwd, env, stdin, label,
-                         max_seconds=MAX_TIMEOUT * 4 if background else int(timeout) + 1)
+                         max_seconds=MAX_TIMEOUT * 4 if background else int(timeout) + 1, show=show)
         if background:
             time.sleep(0.5)  # let fast failures show up
             return {**job.status(), 'output': self.read(job.id, agent)['output']}

@@ -3,6 +3,8 @@ that cost. Browser sessions only.
 """
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 
@@ -40,13 +42,24 @@ async def get_harness_limits(refresh: bool = Query(False), force: bool = Query(F
     from cognitrix.tools.utils import HostProcessMode, signed_in_host_process_mode
     from cognitrix.usage import harness_limits
 
-    if signed_in_host_process_mode() == HostProcessMode.DENY:
-        # A shared server never runs the CLIs for signed-in people, so any
-        # reading in its folder isn't theirs to see.
-        return {'clis': [], 'now': harness_limits.iso(harness_limits._now())}
+    # A shared server never runs the CLIs for signed-in people, so readings
+    # of its own CLIs aren't theirs to see; their own sandbox's are.
+    local = signed_in_host_process_mode() != HostProcessMode.DENY
+    person = sandbox_person(ctx)
+    plan_clis = harness_limits.sandbox_plan_clis(person)
     if refresh or force:
-        await harness_limits.refresh(force=force)
-    return harness_limits.snapshot()
+        jobs = [harness_limits.refresh_sandbox(person, force=force)] if plan_clis else []
+        if local:
+            jobs.append(harness_limits.refresh(force=force))
+        await asyncio.gather(*jobs)
+    return harness_limits.snapshot(local=local, owner=harness_limits.sandbox_owner(person) if plan_clis else '',
+                                   sandbox_clis=plan_clis)
+
+
+def sandbox_person(ctx: AuthContext) -> str:
+    """The key the sandbox computer uses for this person (routes/computer_sandbox.py)."""
+    user = ctx.user
+    return str(getattr(user, 'id', None) or getattr(user, 'email', 'anon'))
 
 
 @usage_api.get('/harness-limits/fallbacks')

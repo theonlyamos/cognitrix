@@ -2499,7 +2499,9 @@ def coding_agent(
                 from cognitrix.common import sandbox_work as sw
                 return '\n'.join(
                     f"- {k} ({ca.CLIS[k].label}): in the sandbox, "
-                    + ('ready' if sw.cli_env(k) else f'needs {sw.PROVIDER_LABELS[sw.CLI_KEYS[k][0][0]]} API key '
+                    + ('ready (on the person\'s plan)' if sw.plan_in_use(k, context.user_id)
+                       else 'ready' if sw.cli_env(k, context.user_id)
+                       else f'needs {sw.PROVIDER_LABELS[sw.CLI_KEYS[k][0][0]]} API key '
                        '(Settings, Models and keys)')
                     for k in sw.SANDBOX_CLIS)
             return ca.describe_installed(sh.child_env().get('PATH'))

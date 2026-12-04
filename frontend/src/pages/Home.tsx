@@ -2680,10 +2680,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             onLiveVoice={() => setLiveVoice(true)}
             liveVoiceDisabled={!isConnected}
             model={(
-              <>
-                <ChatModelPicker agentLlm={currentAgent?.llm} value={chatModel} onChange={changeChatModel} />
-                <LimitsGauge provider={turnProvider} />
-              </>
+<ChatModelPicker agentLlm={currentAgent?.llm} value={chatModel} onChange={changeChatModel} />
             )}
             settings={(
               <>
@@ -2751,6 +2748,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           </ComposerMenu>
           </div>
           <span className="flex-1" />
+          {/* Plan limits sit on the right, next to the send controls. */}
+          <div className="flex-none"><LimitsGauge provider={turnProvider} /></div>
           {!voice.active && !liveVoice && !(busy && input.trim()) && (
             <>
               {activeSessionId && (
