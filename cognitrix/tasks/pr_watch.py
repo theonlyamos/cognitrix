@@ -1276,7 +1276,12 @@ async def _trigger_paused(watch: PullRequestWatch) -> bool:
     from cognitrix.tasks.automation import TaskTrigger
 
     trigger = await TaskTrigger.get(watch.trigger_id)
-    return trigger is not None and not trigger.enabled
+    if trigger is None:
+        return False
+    from cognitrix.devices import homes
+    from cognitrix.tasks.trigger_service import authority_here
+
+    return not (trigger.enabled and homes.is_source_device(trigger.source_device) and authority_here(trigger))
 
 
 async def _save(watch: PullRequestWatch, update: dict[str, Any]) -> None:
@@ -1423,7 +1428,7 @@ async def _put_back(watch: PullRequestWatch, lines: list[str], now: datetime, re
 async def deliver(watch: PullRequestWatch, now: datetime) -> bool:
     """Hand pending news to the chat or task. True when it was handed over."""
     lines = _loads(watch.pending, [])
-    if not lines or not await _claim_pending(watch):
+    if not lines or await _trigger_paused(watch) or not await _claim_pending(watch):
         return False
     cleared = {'pending': '', 'final': False, 'hold_until': None}
     if watch.target == TASK:

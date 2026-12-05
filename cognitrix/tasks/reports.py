@@ -572,6 +572,11 @@ async def _deliver_to_task(row: TaskReport, task: Any, now: datetime) -> None:
         code = getattr(exc, 'status_code', None)
         if code == 404:
             return await _fall_back(row, task, 'The task that created it no longer exists.')
+        from cognitrix.devices.automation_budget import BudgetFull, BudgetUnavailable
+        if isinstance(exc, BudgetFull | BudgetUnavailable):
+            if _age(row, now) > GIVE_UP_AFTER:
+                return await _fall_back(row, task, 'The creating task could not obtain a daily automation run slot.')
+            return await _release(row, now, CAP_RETRY_SECONDS)
         if code == 409:  # the creating run is still going: try once it ends
             if _age(row, now) > GIVE_UP_AFTER:
                 return await _fall_back(row, task, 'The task that created it stayed busy.')

@@ -116,6 +116,8 @@ class TaskTrigger(Model):
     last_fired_at: str | None = None
     fire_count: int = 0
     # New-mail triggers (kind "gmail") only; see tasks/mail_triggers.py.
+    source_device: str | None = None
+    """Device that owns this trigger's folder, connected app or pull request watch."""
     source_id: str | None = None
     """The owner's connected Gmail or Outlook (an ``MCPServer`` row id)."""
     cursor: str | None = None
@@ -262,10 +264,17 @@ async def automation_runs_last_day(task_id: str, now: datetime | None = None) ->
     for run in await TaskRun.find({'task_id': task_id}) or []:
         if run.trigger_kind not in AUTOMATION_TRIGGER_KINDS:
             continue
-        created = _timestamp(run.json().get('created_at') or run.queued_at)
+        created = _timestamp(run.queued_at or run.json().get('created_at'))
         if created and created >= cutoff:
             count += 1
     return count
+
+
+def settings_daily_cap(settings: Any) -> int | None:
+    value = settings.get('max_runs_per_day') if isinstance(settings, dict) else None
+    if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= MAX_RUNS_PER_DAY_LIMIT:
+        return value
+    return None
 
 
 async def agent_daily_cap(task: Any) -> int | None:
@@ -278,9 +287,7 @@ async def agent_daily_cap(task: Any) -> int | None:
         except Exception:
             agent = None
         settings_ = getattr(agent, 'automation', None) if agent is not None else None
-        value = settings_.get('max_runs_per_day') if isinstance(settings_, dict) else None
-        if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= MAX_RUNS_PER_DAY_LIMIT:
-            return value
+        return settings_daily_cap(settings_)
     return None
 
 
@@ -419,6 +426,11 @@ async def fire_due_wakes(now: datetime | None = None) -> int:
                 continue
             if datetime.fromisoformat(task.wake_at) > now:
                 continue
+            from cognitrix.devices import homes
+            if not homes.runs_here(task, task.wake_at, now.replace(tzinfo=UTC).timestamp(),
+                                  authority_kind=task.wake_authority_kind,
+                                  authority_id=task.wake_authority_id, requested_by=task.wake_requested_by):
+                continue  # its home device wakes it (devices/homes.py)
             cleared = {field: None for field in WAKE_FIELDS}
             cleared['wake_pending'] = False
             claimed = await Task.update_one(
@@ -441,7 +453,7 @@ async def fire_due_wakes(now: datetime | None = None) -> int:
                 )
                 fired += 1
             except Exception as exc:
-                if _status_code(exc) in (404, 422):
+                if _status_code(exc) in (404, 422, 429):
                     continue  # gone, or a start that can never work as armed: not re-armed
                 # Busy (the run that armed it may still be going) or the queue
                 # is down: re-arm unless the agent armed a newer wake-up.
@@ -479,6 +491,7 @@ async def recover_stale_dispatches(now: datetime | None = None) -> int:
 async def dispatch_trigger_events(now: datetime | None = None) -> int:
     """Hand the oldest waiting webhook event of each idle task to a new run."""
     from cognitrix.tasks.base import Task
+    from cognitrix.tasks.trigger_service import authority_here
 
     now = now or utcnow()
     try:
@@ -503,6 +516,8 @@ async def dispatch_trigger_events(now: datetime | None = None) -> int:
                     {'id': event.id, 'status': PENDING},
                     {'status': DROPPED, 'error': 'trigger or task no longer exists'})
                 continue
+            if not authority_here(trigger):
+                continue  # the local delivery is still pending if the owner renews its authority here
             if await over_daily_cap(task, now):
                 continue  # waits for the rolling window to free up
             if await TriggerEvent.update_one(

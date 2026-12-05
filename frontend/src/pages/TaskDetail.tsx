@@ -33,6 +33,7 @@ import {
   type TaskRunEvent,
 } from '@/lib/task-run-events';
 import { tr, dateLocale } from '@/lib/i18n';
+import type { DevicesStatus } from '@/lib/syncDevices';
 
 interface TaskData {
   id?: string;
@@ -53,6 +54,9 @@ interface TaskData {
   report_only_on?: string | null;
   report_to_effective?: string;
   result_artifact?: string | null;
+  /** The device of the person's group that runs it (devices/homes.py). */
+  home_device?: string | null;
+  effective_home_device?: string | null;
 }
 
 const TRIGGER_LABEL: Record<string, string> = {
@@ -854,6 +858,25 @@ export default function TaskDetail() {
   };
 
   const hasSchedule = !!(task?.schedule_at || task?.schedule_interval || task?.schedule_cron);
+  const { data: deviceGroup } = useResource<DevicesStatus>(task?.effective_home_device ? '/devices' : null);
+  const groupDevices = deviceGroup?.grouped && deviceGroup.mine
+    ? deviceGroup.devices.filter((device) => !device.removed_at) : [];
+  const effectiveHome = groupDevices.find((d) => d.id === task?.effective_home_device);
+  const needsHome = task?.effective_home_device === '@unknown';
+  const orphanedHome = !!effectiveHome && !!task?.home_device && task.home_device !== effectiveHome.id;
+  const [movingHome, setMovingHome] = useState(false);
+  const changeHome = async (device: string) => {
+    setMovingHome(true);
+    setError('');
+    try {
+      await api.post(`/tasks/${taskId}/home`, { device });
+      await refetch({ silent: true });
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setMovingHome(false);
+    }
+  };
 
   const toggleSchedule = async () => {
     if (!taskId) return;
@@ -1247,6 +1270,32 @@ export default function TaskDetail() {
             {actionStatus && <span role="status" className="sr-only">{actionStatus}</span>}
           </div>
         </header>
+
+        {groupDevices.length > 0 && (needsHome || (effectiveHome && (groupDevices.length > 1 || orphanedHome))) && (
+          <label className="flex flex-none flex-wrap items-center gap-2 border-b border-line px-4 py-1.5 text-xs text-fg-dim md:px-6">
+            {tr('ui.taskDetail.runsOn')}
+            <select
+              aria-label={tr('ui.taskDetail.runsOn')}
+              title={tr('ui.taskDetail.runsOnTitle')}
+              value={needsHome ? '' : task?.home_device || effectiveHome?.id}
+              disabled={movingHome}
+              onChange={(e) => void changeHome(e.target.value)}
+              className="min-h-11 max-w-full rounded border border-line bg-panel px-2 text-fg md:min-h-8"
+            >
+              {needsHome && <option value="" disabled>{tr('ui.taskDetail.chooseHome')}</option>}
+              {orphanedHome && effectiveHome && (
+                <option value={task?.home_device || ''} disabled>
+                  {tr('ui.taskDetail.removedHome', { name: effectiveHome.name })}
+                </option>
+              )}
+              {groupDevices.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.this || d.online ? d.name : tr('ui.taskDetail.deviceOffline', { name: d.name })}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
 
         {error && (
           <p role="alert" className="mx-6 mt-3 border-l-2 border-danger bg-danger/5 px-3 py-2 font-mono text-[12px] text-danger-ink">{error}</p>

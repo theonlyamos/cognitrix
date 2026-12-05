@@ -134,6 +134,10 @@ class ActiveRunExists(RuntimeError):
     """A task already owns a queued/running/cancelling run."""
 
 
+class FreshJoinInProgress(RuntimeError):
+    """New task reservations are paused until this owner's fresh join completes."""
+
+
 class TaskDeleted(RuntimeError):
     """A task's durable admission head has been tombstoned."""
 
@@ -258,7 +262,7 @@ def _force_cancel_ready(
 def _terminal_notification_state(run: TaskRun) -> str:
     return (
         _NOTIFICATION_PENDING
-        if run.callback_url and run.callback_key_id
+        if (run.callback_url and run.callback_key_id) or run.callback_binding
         else _NOTIFICATION_SKIPPED
     )
 
@@ -1062,14 +1066,14 @@ class RunRepository:
                     )
                 return stored
 
-            if head.deleted_at:
-                return head
             if head.active_run_id:
                 active = await TaskRun.get(head.active_run_id)
                 if active is None or active.status in _ACTIVE_STATUSES:
                     raise ActiveRunExists(
                         f"Task {task_id} already has an active run"
                     )
+            if head.deleted_at:
+                return head
 
             changed = await TaskRunHead.update_one(
                 {"id": task_id, "version": head.version},
@@ -1573,6 +1577,8 @@ class RunRepository:
         authority_id: str | None = None,
         acl_team_id: str | None = None,
         acl_agent_ids: list[str] | None = None,
+        callback_binding: str | None = None,
+        callback_owner_id: str | None = None,
         callback_url: str | None = None,
         callback_key_id: str | None = None,
         resume_from_run_id: str | None = None,
@@ -1601,6 +1607,8 @@ class RunRepository:
             authority_kind=authority_kind,
             authority_id=authority_id,
             **run_acl_snapshot(team_id=acl_team_id, agent_ids=acl_agent_ids),
+            callback_binding=callback_binding,
+            callback_owner_id=callback_owner_id,
             callback_url=callback_url,
             callback_key_id=callback_key_id,
             resume_from_run_id=resume_from_run_id,
@@ -1617,10 +1625,26 @@ class RunRepository:
             event_outbox=[],
         )
         run.id = str(uuid.uuid4())
-        previous_latest = await self._reserve_head(task_id, run.id)
+        try:
+            previous_latest = await self._reserve_head(task_id, run.id)
+        except Exception as exc:
+            from cognitrix.devices.fresh_join import PAUSED
+
+            if PAUSED in str(exc):
+                raise FreshJoinInProgress(PAUSED) from exc
+            raise
         try:
             # Read as close to the durable insert as possible so a paused head
             # reservation cannot make a newly inserted run look queue-stale.
+            from cognitrix.tasks.automation import AUTOMATION_TRIGGER_KINDS
+            if trigger_kind in AUTOMATION_TRIGGER_KINDS:
+                from cognitrix.devices.automation_budget import admit
+                from cognitrix.tasks.base import Task
+
+                task = await Task.get(task_id)
+                if task is None or task.deleted_at:
+                    raise TaskDeleted(task_id)
+                await admit(task, run.id)
             run.queued_at = await _database_timestamp()
             await _insert_with_explicit_id(TaskRun, run)
         except Exception:
