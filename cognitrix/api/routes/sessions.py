@@ -940,6 +940,35 @@ async def _delete_owned(session_id: str, ctx: AuthContext) -> None:
         raise
 
 
+async def _session_stream(request: Request, ctx: AuthContext, binding, *, create: bool):
+    """The event stream a session's chat actions go through.
+
+    `cognitrix --ui web` with an agent adds its own manager to every request
+    (cli/ui.py). Servers started without one (the desktop engine, a first
+    run before the assistant is set up) use a stream per user, agent and
+    session, as the agent chat routes do (utils/sse.get_sse_manager).
+    """
+    manager = getattr(request.state, 'sse_manager', None)
+    if manager is not None:
+        return manager
+    from cognitrix.agents import Agent
+    from cognitrix.utils.sse import SSEManagerCapacityError, get_sse_manager
+
+    agent = await Agent.find_one({'id': binding.agent_id})
+    if agent is None:
+        raise _not_found()
+    try:
+        manager = get_sse_manager(
+            principal_key(ctx.user), binding.agent_id, agent,
+            stream_id=f'session:{binding.session_id}', create=create,
+        )
+    except SSEManagerCapacityError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if manager is None:
+        raise HTTPException(status_code=409, detail='Connect to the event stream before sending a message')
+    return manager
+
+
 # Browser-session plumbing rejects API keys, but still consumes the same cached
 # AuthContext so authorization is resolved once per request.
 @sessions_api.get('/{session_id}/events', dependencies=[Depends(jwt_only)])
@@ -948,8 +977,9 @@ async def sse_endpoint(
     session_id: str,
     ctx: AuthContext = Depends(get_auth_context),
 ):
-    await _load_authorized_session(session_id, ctx)
-    return await request.state.sse_manager.sse_endpoint(request)
+    binding, _ = await _load_authorized_session(session_id, ctx)
+    manager = await _session_stream(request, ctx, binding, create=True)
+    return await manager.sse_endpoint(request)
 
 
 @sessions_api.post('/{session_id}/chat', dependencies=[Depends(jwt_only)])
@@ -979,7 +1009,8 @@ async def chat_endpoint(
         raise _not_found()
     message['session_id'] = binding.session_id
     message['agent_id'] = binding.agent_id
-    await request.state.sse_manager.action_queue.put(message)
+    manager = await _session_stream(request, ctx, binding, create=False)
+    await manager.action_queue.put(message)
     return {'status': 'Message sent'}
 
 

@@ -17,6 +17,7 @@ from cognitrix.tasks.handler import parse_task_request
 from cognitrix.teams.base import Team
 from cognitrix.tools.base import ToolManager
 
+from .args import serves_web_ui
 from .handlers import list_agents, list_sessions, list_tasks, list_teams
 from .shell import initialize_shell
 from .tui import CognitrixApp
@@ -137,6 +138,15 @@ async def start(args: Namespace):
                     provider_overrides['max_tokens'] = args.max_tokens
                 provider_input = provider_overrides
 
+            if serves_web_ui(args) and not (args.provider or args.api_key or args.api_base or args.model):
+                from cognitrix.providers.base import provider_key_missing
+                if provider_key_missing(cli_agent._default_provider()):
+                    # A first `cognitrix --ui web` with no provider key: the web
+                    # app's first sign-in sets up the assistant
+                    # (api/routes/onboarding.py), so serve it instead of failing.
+                    logger.info("No provider key yet; serving the web app's setup")
+                    await start_web_ui(None, first_run=True)
+                    return
             assistant = await Agent.create_agent(
                 name=args.agent or cli_agent.LEGACY_NAME,
                 provider=provider_input,

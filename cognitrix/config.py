@@ -258,13 +258,64 @@ settings = CognitrixSettings()
 # Legacy compatibility - maintain existing constants and functions
 COGNITRIX_WORKDIR = settings.workdir
 BASE_DIR = Path(__file__).parent
+# Where `python -m build` (python-publish.yml) puts the built web UI inside the
+# package, so a pip/uv install serves it. Filled by scripts/bundle_webui.py and
+# gitignored; empty in a source checkout.
+PACKAGED_FRONTEND_DIR = BASE_DIR / 'webui'
+
+
+def _has_ui(folder: Path) -> bool:
+    return (folder / 'index.html').is_file()
+
+
 def _frontend_build_dir() -> Path:
+    """Find the built web UI (the folder holding index.html).
+
+    In order: the desktop app's PyInstaller bundle; COGNITRIX_FRONTEND_DIR when
+    it holds a build; frontend/dist in Cognitrix's own source checkout (an
+    editable install); the copy shipped inside the pip/uv package.
+    """
     # A PyInstaller build (the desktop app's engine) unpacks bundled data
     # files under sys._MEIPASS; the spec copies frontend/dist to frontend/dist.
     bundle = getattr(sys, '_MEIPASS', None)
     if bundle:
         return Path(bundle) / 'frontend' / 'dist'
-    return BASE_DIR.joinpath('..', 'frontend', 'dist')
+    override = os.environ.get('COGNITRIX_FRONTEND_DIR', '').strip()
+    if override:
+        custom = Path(override).expanduser().resolve()
+        if _has_ui(custom):
+            return custom
+        logger.warning('COGNITRIX_FRONTEND_DIR=%s has no index.html; using the built-in web UI', custom)
+    # Only Cognitrix's own source checkout: in a pip install BASE_DIR's parent
+    # is site-packages (or a --target folder inside another project), where
+    # another project's frontend/dist may sit.
+    source_root = (BASE_DIR / '..').resolve()
+    checkout = source_root / 'frontend' / 'dist'
+    if _is_cognitrix_checkout(source_root):
+        # A checkout serves its own build or says it isn't built, never a
+        # leftover copy from scripts/bundle_webui.py.
+        if not _has_ui(checkout) and _has_ui(PACKAGED_FRONTEND_DIR):
+            logger.warning('frontend/dist is not built; ignoring the old copy in %s. '
+                           'Run `pnpm run build` in frontend/.', PACKAGED_FRONTEND_DIR)
+        return checkout
+    return PACKAGED_FRONTEND_DIR
+
+
+def _is_cognitrix_checkout(root: Path) -> bool:
+    """root holds Cognitrix's own pyproject.toml and frontend/package.json."""
+    if not (root / 'frontend' / 'package.json').is_file():
+        return False
+    try:
+        import tomllib
+
+        meta = tomllib.loads((root / 'pyproject.toml').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    names = {
+        str(meta.get('project', {}).get('name', '')),
+        str(meta.get('tool', {}).get('poetry', {}).get('name', '')),
+    }
+    return 'cognitrix' in {n.strip().lower() for n in names}
 
 
 FRONTEND_BUILD_DIR = _frontend_build_dir()

@@ -259,6 +259,21 @@ def assert_key_destination_allowed(base_url: str, api_key: str) -> None:
     )
 
 
+class MissingApiKey(ValueError):
+    """The provider needs a key and none is set (Settings, env or saved keys)."""
+
+
+def provider_key_missing(provider: str) -> bool:
+    """True when `provider` (or AI_PROVIDER when empty) has no key to use yet."""
+    try:
+        _resolve_runtime_config(provider)
+    except MissingApiKey:
+        return True
+    except Exception:
+        return False
+    return False
+
+
 def _resolve_runtime_config(provider: str, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
     """
     Resolve runtime config from env and overrides.
@@ -320,7 +335,7 @@ def _resolve_runtime_config(provider: str, overrides: dict[str, Any] | None = No
             "Set its address in Settings, Models and keys, or pass base_url."
         )
     if not api_key:
-        raise ValueError(
+        raise MissingApiKey(
             f"Missing api_key for provider '{effective_provider}'. "
             "Add a key in Settings, Models and keys, or pass api_key."
         )

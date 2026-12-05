@@ -184,3 +184,6 @@ desktop/node_modules/
 
 # Screenshots taken while building features (shown in PRs, not shipped)
 docs/screenshots/
+
+# Built web UI copied into the package for PyPI (scripts/bundle_webui.py)
+cognitrix/webui/

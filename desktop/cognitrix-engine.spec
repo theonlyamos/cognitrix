@@ -16,7 +16,8 @@ datas = [
     (str(ROOT / 'pyproject.toml'), '.'),
 ]
 # Built-in skills ship .md files and helper scripts that are read as files.
-datas += collect_data_files('cognitrix', include_py_files=True, excludes=['**/__pycache__'])
+# cognitrix/webui is the pip package's copy of frontend/dist (added above).
+datas += collect_data_files('cognitrix', include_py_files=True, excludes=['**/__pycache__', 'webui/**'])
 binaries = []
 hiddenimports = collect_submodules('cognitrix')
 

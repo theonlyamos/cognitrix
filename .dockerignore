@@ -19,3 +19,6 @@ frontend/dist/
 docs/
 tests/
 fly.toml
+
+# The pip package's copy of frontend/dist (scripts/bundle_webui.py)
+cognitrix/webui/

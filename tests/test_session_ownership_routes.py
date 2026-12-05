@@ -388,6 +388,38 @@ async def test_sse_plumbing_authorizes_path_and_rejects_action_spoofing(tmp_path
     assert queued['agent_id'] == 'agent-1'
 
 
+async def test_session_stream_without_the_cli_agent(tmp_path, monkeypatch):
+    """Servers started without a CLI agent (desktop engine, first `--ui web`)
+    give each user, agent and session its own stream instead of a 500."""
+    from cognitrix.agents import Agent
+    from cognitrix.api.routes import sessions as routes
+    from cognitrix.utils import sse
+
+    await _initialize_routes_db(tmp_path)
+    own = await _owned_session('user-1', 'agent-1')
+    agent = SimpleNamespace(id='agent-1', name='Assistant')
+
+    async def find_one(query):
+        return agent if query == {'id': 'agent-1'} else None
+
+    monkeypatch.setattr(Agent, 'find_one', staticmethod(find_one))
+    monkeypatch.setattr(sse, '_SSE_MANAGERS', {})
+    bare = _QueueRequest({'message': json.dumps({'type': 'chat', 'content': 'hi'})}, None)
+    bare.state = SimpleNamespace()
+
+    # Sending before the stream is open is refused, not a crash.
+    with pytest.raises(HTTPException) as exc_info:
+        await routes.chat_endpoint(bare, str(own.id), _ctx('user-1'))
+    assert exc_info.value.status_code == 409
+
+    binding, _ = await routes._load_authorized_session(str(own.id), _ctx('user-1'))
+    manager = await routes._session_stream(bare, _ctx('user-1'), binding, create=True)
+    assert manager.agent is agent
+    await routes.chat_endpoint(bare, str(own.id), _ctx('user-1'))
+    queued = await manager.action_queue.get()
+    assert queued['session_id'] == own.id and queued['content'] == 'hi'
+
+
 async def test_all_chats_lists_agent_and_team_chats_newest_first(tmp_path, monkeypatch):
     from cognitrix.api.routes import sessions as routes
     from cognitrix.sessions.base import Session
