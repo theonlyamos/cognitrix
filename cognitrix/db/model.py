@@ -13,3 +13,15 @@ class Model(_OdbmsModel):
     """
 
     __id_type__ = str
+
+    @classmethod
+    async def find_many(cls, conditions=None, eager_load=None, skip=0, limit=None, sort=None):
+        """Rows in the order they were created unless a sort is given.
+
+        SQLite returns unsorted rows oldest first, and code written against it
+        came to expect that. MySQL returns them by id (a uuid, so shuffled)
+        and PostgreSQL moves a row when it is updated.
+        """
+        if sort is None and getattr(cls._db(), 'dbms', '') in ('postgresql', 'mysql'):
+            sort = 'created_at'
+        return await super().find_many(conditions, eager_load=eager_load, skip=skip, limit=limit, sort=sort)

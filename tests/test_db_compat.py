@@ -238,3 +238,29 @@ def test_raw_sql_numbers_named_parameters_for_postgresql():
     statement, values = sql._bind(sqlite, 'UPDATE t SET b = :b WHERE id = :id', {'id': 'row', 'b': [1]})
     assert statement == 'UPDATE t SET b = :b WHERE id = :id'
     assert values == {'id': 'row', 'b': 'json'}
+
+
+@pytest.mark.parametrize(('dbms', 'expected'), [
+    ('sqlite', None), ('mongodb', None), ('postgresql', 'created_at'), ('mysql', 'created_at'),
+])
+@pytest.mark.asyncio
+async def test_unsorted_reads_come_oldest_first_on_server_sql(monkeypatch, dbms, expected):
+    from types import SimpleNamespace
+
+    from odbms import Model as OdbmsModel
+
+    from cognitrix.models.user import User
+
+    seen = []
+
+    async def find_many(conditions=None, eager_load=None, skip=0, limit=None, sort=None):
+        seen.append(sort)
+        return []
+
+    monkeypatch.setattr(OdbmsModel, 'find_many', find_many)
+    monkeypatch.setattr(User, '_db', classmethod(lambda cls: SimpleNamespace(dbms=dbms)))
+
+    await User.find({'name': 'a'})
+    await User.find({'name': 'a'}, sort='-name')
+
+    assert seen == [expected, '-name']
