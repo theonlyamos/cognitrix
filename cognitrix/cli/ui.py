@@ -73,6 +73,15 @@ async def start_web_ui(agent, first_run: bool = False):
     host = "127.0.0.1" if get_bool('COGNITRIX_LISTEN_LOCAL', False) else "0.0.0.0"  # noqa: S104
     config = uvicorn.Config(app, host=host, port=8000, log_level="info")
     server = uvicorn.Server(config)
+    # A separate worker (Docker Compose) reaches this process on a relay-only port, which keeps
+    # working when the app itself listens on loopback only (cognitrix/computer/paired/relay.py).
+    from cognitrix.computer.paired.relay import only_relay, relay_port
+    if relay_port() is not None:
+        import asyncio as _asyncio
+        relay_server = uvicorn.Server(uvicorn.Config(
+            only_relay(app), host="0.0.0.0", port=relay_port(), log_level="warning", lifespan="off"))  # noqa: S104
+        relay_task = _asyncio.ensure_future(relay_server.serve())
+        relay_task.add_done_callback(lambda t: t.cancelled() or t.exception())
     if not first_run:
         await server.serve()
         return

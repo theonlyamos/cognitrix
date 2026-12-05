@@ -937,6 +937,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   }, []);
   useEffect(() => { refreshPcs(); }, [refreshPcs]);
   const [chatComputer, setChatComputerState] = useState<string | null>(null);
+  // Every read and write of the chat's computer takes a number; only the latest one may set it,
+  // so a slow read can't put back a pick the person has just changed.
+  const computerSeq = useRef(0);
   const [draftComputer, setDraftComputer] = useState<string | null>(null);
   const draftComputerRef = useRef<string | null>(null);
   draftComputerRef.current = draftComputer;
@@ -946,21 +949,19 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   useEffect(() => {
     setChatComputerState(null);
     if (!activeSessionId) return;
-    let cancelled = false;
+    const seq = ++computerSeq.current;
     getChatComputer(activeSessionId)
-      .then((v) => { if (!cancelled) setChatComputerState(v.computer); })
+      .then((v) => { if (computerSeq.current === seq) setChatComputerState(v.computer); })
       .catch(() => {});
-    return () => { cancelled = true; };
   }, [activeSessionId]);
   // An agent can move the chat to another computer from its next turn (Manage Paired
   // Computers 'use'): read it again when a turn ends, so the chip shows where the next one runs.
   useEffect(() => {
     if (busy || !activeSessionId) return;
-    let cancelled = false;
+    const seq = ++computerSeq.current;
     getChatComputer(activeSessionId)
-      .then((v) => { if (!cancelled) setChatComputerState(v.computer); })
+      .then((v) => { if (computerSeq.current === seq) setChatComputerState(v.computer); })
       .catch(() => {});
-    return () => { cancelled = true; };
   }, [busy, activeSessionId]);
   const chatComputerId = activeSessionId ? chatComputer : draftComputer;
   // A chat in a browser keeps the agent's usual computer and folders: only
@@ -1123,8 +1124,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const changeComputer = useCallback(async (id: string | null) => {
     const sid = activeRef.current;
     if (sid) {
+      const seq = ++computerSeq.current;
       try {
-        setChatComputerState((await setChatComputer(sid, id)).computer);
+        const saved = (await setChatComputer(sid, id)).computer;
+        if (computerSeq.current === seq) setChatComputerState(saved);
       } catch { /* keep the old pick */ }
     } else {
       setDraftComputer(id);

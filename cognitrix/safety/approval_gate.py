@@ -65,6 +65,9 @@ def _auto_approve_enabled() -> bool:
 # Per-turn web context: lets check_approval reach the SSE emit callback and the
 # turn's owner without threading them through every call layer. Set by the SSE
 # runner for a web chat turn; None for CLI/task/programmatic paths.
+# Approvals only a signed-in device's own card can say yes to (a computer asking to pair).
+DEVICE_BOUND_CATEGORY = 'paired_approve'
+
 web_turn_ctx: ContextVar[dict | None] = ContextVar('web_turn_ctx', default=None)
 
 # Pending browser approvals keyed by request_id. Module-level (not per gate
@@ -112,6 +115,10 @@ def resolve_web_approval(request_id: str, approved: bool, user_key: str | None =
         return False
     owner = entry.get('user_key')
     if user_key is not None and owner is not None and owner != user_key:
+        return False
+    if approved and entry.get('needs_device') and not sid:
+        # A yes that only counts from a signed-in device's card (a computer asking to pair): a
+        # notification, chat app, email or the terminal can't give it. The card stays open.
         return False
     future = entry.get('future')
     if future is not None and not future.done():
@@ -805,6 +812,8 @@ class ApprovalGate:
             'href': str(ctx.get('href') or (f'/home?chat={session_id}' if session_id else '/inbox')),
             # A chat app that started the turn already shows the buttons.
             'origin': str(ctx.get('origin') or ''),
+            # Only a yes from a signed-in device's card counts (resolve_web_approval).
+            'needs_device': DEVICE_BOUND_CATEGORY in (risk.categories or []),
             'created': time.monotonic(),
             'created_at': datetime.now(UTC).isoformat().replace('+00:00', 'Z'),
             'seen_at': None,  # last time an open chat page showed the card

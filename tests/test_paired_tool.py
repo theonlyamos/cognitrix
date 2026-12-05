@@ -327,7 +327,11 @@ def test_the_approval_card_names_the_computer_asking(linked):
     from cognitrix.tools.paired import risk_details
 
     item = _ask()
-    text = risk_details({'action': 'approve_request', 'request_id': item.id})
+    set_execution_context(ToolExecutionContext(user_id='u1'))
+    try:
+        text = risk_details({'action': 'approve_request', 'request_id': item.id})
+    finally:
+        set_execution_context(ToolExecutionContext())
     assert '"Hetzner VM"' in text and 'vm-1' in text and 'kofi@example.com' in text
 
 
@@ -514,3 +518,100 @@ async def test_a_switch_from_the_terminal_lands_on_its_own_copy(db, as_u1, monke
     assert running.computer == str(device.id)
     await running.save()  # the terminal's checkpoint
     assert (await Session.get(str(chat.id))).computer == str(device.id)
+
+
+async def test_use_is_refused_in_a_team_chat(db, as_u1):  # noqa: F811
+    from cognitrix.models.paired_device import PairedDevice
+    from cognitrix.sessions.base import Session
+
+    await PairedDevice(user_id='u1', name='Hetzner VM', platform='linux', token_hash='h').save()
+    team = Session(agent_id='a1', user_id='u1', team_id='t1', group_chat=True)
+    await team.save()
+    set_execution_context(ToolExecutionContext(session_id=str(team.id), user_id='u1'))
+    out = _text(await _run(action='use', computer='Hetzner VM'))
+    assert "team chat's computer can't be changed" in out
+    assert (await Session.get(str(team.id))).computer is None
+
+
+def test_the_card_only_describes_the_callers_own_request(linked):
+    from cognitrix.tools.paired import risk_details
+
+    item = _ask()
+    set_execution_context(ToolExecutionContext(user_id='u2'))
+    try:
+        text = risk_details({'action': 'approve_request', 'request_id': item.id})
+    finally:
+        set_execution_context(ToolExecutionContext())
+    assert 'Hetzner VM' not in text and 'kofi@example.com' not in text and item.id in text
+
+
+async def test_a_pairing_approval_needs_its_card_on_a_signed_in_device(monkeypatch):
+    """A notification only offers Deny, and a yes from it (or any answer with no device) leaves the card open."""
+    import asyncio
+
+    from cognitrix.safety import approval_alerts
+    from cognitrix.safety.approval_gate import _WEB_PENDING, resolve_web_approval
+
+    future = asyncio.get_running_loop().create_future()
+    _WEB_PENDING['r1'] = {'future': future, 'user_key': 'u1', 'needs_device': True}
+    try:
+        assert not resolve_web_approval('r1', approved=True, user_key='u1')
+        assert not future.done()
+        monkeypatch.setattr(approval_alerts, 'read_action_token',
+                            lambda token: {'kind': 'chat', 'id': 'r1', 'user_key': 'u1', 'run_id': ''})
+
+        async def active(key):
+            return True
+
+        monkeypatch.setattr(approval_alerts, '_account_active', active)
+        monkeypatch.setattr(approval_alerts, 'still_pending', lambda rid: True)
+        assert await approval_alerts.answer_with_token('t' * 30, True) == 'needs_device'
+        assert not future.done()
+        actions = approval_alerts.push_actions('chat', 'r1', 'u1', deny_only=True)['actions']
+        assert [a['action'] for a in actions] == ['deny']
+        assert resolve_web_approval('r1', approved=True, user_key='u1', sid='sid-1')
+        assert future.result().approved and future.result().sid == 'sid-1'
+    finally:
+        _WEB_PENDING.pop('r1', None)
+
+
+async def test_the_database_fallback_does_not_say_offline(db, as_u1, monkeypatch):  # noqa: F811
+    from cognitrix.computer.paired import relay
+    from cognitrix.models.paired_device import PairedDevice
+
+    async def down(*a, **k):
+        return None
+
+    await PairedDevice(user_id='u1', name='Hetzner VM', platform='linux', token_hash='h').save()
+    monkeypatch.setattr(relay, 'send', down)
+    monkeypatch.setattr(hub, 'serving', False)
+    listed = _text(await _run(action='list'))
+    assert 'online or not unknown here' in listed and ': offline' not in listed
+
+
+async def test_pair_steps_tell_a_service_to_use_the_token_file(db, as_u1):  # noqa: F811
+    assert 'COGNITRIX_PAIRED_KEYCHAIN=0' in _text(await _run(action='pair_steps'))
+
+
+async def test_the_relay_only_port_answers_only_the_relay(monkeypatch):
+    import httpx
+
+    from cognitrix.computer.paired import relay
+
+    seen = []
+
+    async def app(scope, receive, send):
+        seen.append(scope['path'])
+        await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+        await send({'type': 'http.response.body', 'body': b'{}'})
+
+    transport = httpx.ASGITransport(app=relay.only_relay(app))
+    async with httpx.AsyncClient(transport=transport, base_url='http://web:8001') as http:
+        assert (await http.post(relay.PATH, content=b'{}')).status_code == 200
+        assert (await http.get('/api/v1/sessions')).status_code == 404
+        assert (await http.get(relay.PATH)).status_code == 404
+    assert seen == [relay.PATH]
+    monkeypatch.setenv('COGNITRIX_RELAY_PORT', '8001')
+    assert relay.relay_port() == 8001
+    monkeypatch.setenv('COGNITRIX_RELAY_PORT', 'nope')
+    assert relay.relay_port() is None

@@ -90,11 +90,15 @@ def _when(stamp: Any) -> str:
     return text[:16].replace('T', ' ') if text else 'never'
 
 
-def _describe(device: dict[str, Any]) -> str:
+def _describe(device: dict[str, Any], live: bool = True) -> str:
+    """One computer as the list shows it. ``live`` False: only the database was read (a worker that
+    can't reach the web process), so whether it is online isn't known."""
     kind = 'browser' if device.get('client') == 'browser' else (device.get('platform') or 'computer')
     state = 'online' if device.get('online') else f"offline (last seen {_when(device.get('last_seen_at'))})"
     if device.get('online') and device.get('paused'):
         state = 'online, agents paused there'
+    if not live:
+        state = f"online or not unknown here (last seen {_when(device.get('last_seen_at'))})"
     folders = ', '.join(f"{f.get('path')}{'' if f.get('writable', True) else ' (read only)'}"
                         for f in device.get('folders') or []) or 'none'
     powers = ', '.join(device.get('powers') or []) or 'nothing'
@@ -177,8 +181,8 @@ def refusal(action: str) -> dict[str, Any] | None:
 
 async def perform(user_id: str, action: str, computer: str = '', name: str = '',
                   request_id: str = '', approved: bool = False, approval_sid: str = '',
-                  session_id: str = '', in_task_run: bool = False) -> dict[str, Any]:
-    """Do it in this (web) process: {ok, code, text}."""
+                  session_id: str = '', in_task_run: bool = False, live: bool = True) -> dict[str, Any]:
+    """Do it in this (web) process: {ok, code, text}. ``live`` False: a worker reading only the database."""
     from cognitrix.computer.paired import store
 
     def fail(code: str, text: str) -> dict[str, Any]:
@@ -191,7 +195,7 @@ async def perform(user_id: str, action: str, computer: str = '', name: str = '',
     if action == 'list':
         devices = [store.view(d) for d in await store.devices_of(user_id)]
         lines = [f'{len(devices)} paired computer(s):' if devices else 'No paired computers yet.']
-        lines += [_describe(d) for d in devices]
+        lines += [_describe(d, live) for d in devices]
         waiting = store.requests_of(user_id)
         if waiting:
             lines.append('Asking to pair over the tailnet (the person approves or declines in Settings, Computers):')
@@ -286,9 +290,12 @@ def pair_steps() -> str:
         f'   cognitrix connect {url} --code <CODE> --folder ~/work',
         '   It asks "Allow?" in the terminal before anything is shared, so the person runs it there themselves.',
         '3. What agents may do there: with only --folder, files can be read and changed and commands run (each '
-        'command asks the person first). Add --read-only to only let them look, --no-commands to stop commands, '
+        'command asks the person first, unless they saved an Always allow for it). Add --read-only to only let them look, --no-commands to stop commands, '
         'and --apps or --terminal for those. For a look-only computer: --folder ~/work --read-only --no-commands.',
-        '4. After it pairs, plain `cognitrix connect` reconnects (fits a service). The list action then shows it.',
+        '4. After it pairs, plain `cognitrix connect` reconnects. To run it as a system service (systemd), pair '
+        'with COGNITRIX_PAIRED_KEYCHAIN=0 in front of the command and set the same in the service, so the token '
+        "goes in a file the service can read rather than a desktop keychain it can't; the cloud-computer-tailscale "
+        'skill has the whole service setup. The list action then shows the computer.',
     ]
     lines += _address_lines()
     return '\n'.join(lines)
@@ -306,6 +313,11 @@ async def _use(user_id: str, session_id: str, computer: str) -> dict[str, Any]:
         return fail('no_chat', 'This only works inside a saved chat of the person.')
     if getattr(session, 'run_id', None) or getattr(session, 'task_id', None):
         return fail('task_run', "A task run's computer can't be changed. Start Chat with a computer instead.")
+    if getattr(session, 'group_chat', None) or getattr(session, 'team_id', None):
+        # Each teammate's turn works on its own copy of the chat, saved over by the team's: a switch wouldn't
+        # last. The person picks a team chat's computer in the chat box.
+        return fail('team_chat', "A team chat's computer can't be changed by an agent: the person picks it in the "
+                                 'chat box. To work on a computer, use Start Chat with its computer instead.')
     device = None
     if str(computer or '').strip().lower() not in SANDBOX:
         device, why = await pick_computer(user_id, computer)
@@ -343,10 +355,10 @@ async def _without_web(user_id: str, action: str, computer: str, name: str) -> d
     """A worker that can't reach the web process: what the database alone can answer."""
     action = str(action or '').strip().lower()
     if action in ('list', 'rename', 'pair_steps'):
-        out = await perform(user_id, action, computer, name)
+        out = await perform(user_id, action, computer, name, live=False)
         if action == 'list' and out.get('ok'):
-            out['text'] += ("\n(Couldn't reach the web app just now, so online state and computers asking to pair "
-                            'are not shown.)')
+            out['text'] += ("\n(Couldn't reach the web app just now, so whether each computer is online, and "
+                            'computers asking to pair, are not shown.)')
         return out
     return {'ok': False, 'code': 'no_web', 'text': "Couldn't reach the web app, where paired computers are connected. "
                                                    'Try again in a moment.'}
@@ -359,20 +371,37 @@ def _in_task_run() -> bool:
     return bool(getattr(current_execution_context(), 'task_id', None))
 
 
-def _request_identity(request_id: str) -> str:
-    """The computer asking to pair, as the person can check it: its name, tailnet machine and login."""
+def _caller() -> str:
+    """The person whose turn this is, for showing only their own things on a card."""
+    from cognitrix.tools.utils import current_execution_context
+
     try:
-        from cognitrix.computer.paired import store
-        item = store._requests.get(str(request_id or '').strip())
+        from cognitrix.safety.approval_gate import web_turn_ctx
+        key = str((web_turn_ctx.get(None) or {}).get('user_key') or '')
     except Exception:
-        item = None
+        key = ''
+    return key or str(getattr(current_execution_context(), 'user_id', '') or '')
+
+
+def _request_identity(request_id: str) -> str:
+    """The computer asking to pair, as the person can check it: its name, tailnet machine and login.
+    Only one of the caller's own requests, still waiting, is described."""
+    request_id = str(request_id or '').strip()
+    caller = _caller()
+    item = None
+    if caller and request_id:
+        try:
+            from cognitrix.computer.paired import store
+            item = next((r for r in store.requests_of(caller) if str(r.get('id')) == request_id), None)
+        except Exception:
+            item = None
     if item is None:
-        return f'request {str(request_id or "?")[:40]}'
-    parts = [f'"{str(getattr(item, "name", "") or "?")[:80]}"']
-    if getattr(item, 'node', ''):
-        parts.append(f'tailnet machine {str(item.node)[:120]}')
-    if getattr(item, 'login', ''):
-        parts.append(f'Tailscale login {str(item.login)[:120]}')
+        return f'request {request_id[:40] or "?"}'
+    parts = [f'"{str(item.get("name") or "?")[:80]}"']
+    if item.get('node'):
+        parts.append(f'tailnet machine {str(item["node"])[:120]}')
+    if item.get('login'):
+        parts.append(f'Tailscale login {str(item["login"])[:120]}')
     return ', '.join(parts)
 
 

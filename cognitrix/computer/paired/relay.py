@@ -7,6 +7,12 @@ a loopback HTTP call, signed with the server's own secret.
 The web process writes where it listens to ``paired-relay.json`` in the work
 folder when a PC connects; ``COGNITRIX_INTERNAL_URL`` overrides it (a worker
 on another machine).
+
+``COGNITRIX_RELAY_PORT`` makes the web process also listen on that port, on
+every interface, for this relay path only (``only_relay``). Docker Compose
+uses it so the worker keeps reaching the web container when the web app
+itself listens on loopback only (Settings > Tailscale > Only reachable
+through Tailscale). Relay calls are signed, and nothing else answers there.
 """
 from __future__ import annotations
 
@@ -59,6 +65,29 @@ def remember_address(port: int) -> None:
         path.write_text(json.dumps(data), encoding='utf-8')
     except (OSError, ValueError, TypeError):
         logger.debug('Could not save the relay address', exc_info=True)
+
+
+def relay_port() -> int | None:
+    """The relay-only port to listen on, from COGNITRIX_RELAY_PORT, or None."""
+    text = os.environ.get('COGNITRIX_RELAY_PORT', '').strip()
+    return int(text) if text.isdigit() and 0 < int(text) < 65536 else None
+
+
+def only_relay(app):
+    """An ASGI app that passes only POSTs to the relay path to ``app`` and answers 404 to the rest."""
+
+    async def guarded(scope, receive, send):
+        if scope.get('type') == 'http' and scope.get('path') == PATH and scope.get('method') == 'POST':
+            return await app(scope, receive, send)
+        if scope.get('type') == 'http':
+            await send({'type': 'http.response.start', 'status': 404,
+                        'headers': [(b'content-type', b'text/plain')]})
+            await send({'type': 'http.response.body', 'body': b'Not found'})
+            return
+        if scope.get('type') == 'websocket':
+            await send({'type': 'websocket.close', 'code': 1008})
+
+    return guarded
 
 
 def address() -> str:
