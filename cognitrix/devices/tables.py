@@ -250,11 +250,14 @@ RULES: dict[str, Rule] = {r.table: r for r in (
 )}
 
 
-# Tables synced since a later version than the first: a device that upgrades
-# sends its rows of them and applies what other devices sent before
-# (Engine._adopt_new_tables). Add each newly synced table here.
-ADDED_LATER = frozenset({'artifacts', 'produced_files'})
-
-
 def rule(table: str) -> Rule | None:
     return RULES.get(table)
+
+
+# The tables phase 1 synced. A database that synced before the engine kept
+# its own record of them (syncmeta 'tables') synced these: the others were
+# added since, and an upgrade catches them up (Engine._catch_up_new_tables).
+PHASE1_TABLES = frozenset({
+    DEVICES_TABLE, 'agents', 'teams', 'projects', 'personal_skills', 'sessions', 'chat_indexes', 'memories',
+    'memory_cards', 'memory_changes', 'memory_profiles', 'memory_settings', 'theme_settings',
+})

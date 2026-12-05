@@ -160,15 +160,14 @@ def test_an_upgraded_device_sends_its_chats_older_pictures(pair, monkeypatch):  
     from cognitrix.devices import tables
 
     a, b = pair
-    for name in tables.ADDED_LATER:
+    for name in ('artifacts', 'produced_files'):
         monkeypatch.delitem(tables.RULES, name)  # the version before
     sid = _session(a)
     aid, fid = _picture(a, sid), _file(a, sid)
     sync(a, b)
     assert b.one('SELECT COUNT(*) FROM artifacts WHERE id=?', aid)[0] == 0
     monkeypatch.undo()
-    a.run("INSERT OR REPLACE INTO syncmeta (key, value) VALUES ('tables', ?)",
-          ','.join(t for t in tables.RULES if t not in tables.ADDED_LATER))
+    a.run("DELETE FROM syncmeta WHERE key='tables'")  # recorded since phase 2
     a.engine.setup()  # the upgrade
     sync(a, b)
     assert b.one('SELECT COUNT(*) FROM artifacts WHERE id=?', aid)[0] == 1
@@ -184,14 +183,13 @@ def test_an_upgraded_device_applies_what_it_acknowledged_before(pair, monkeypatc
     a.engine.capture()
     entries = a.engine.entries_after(b.engine.vector(), limit=10_000)
     assert any(e['t'] == 'artifacts' for e in entries)
-    saved = {name: tables.RULES.pop(name) for name in tables.ADDED_LATER}  # b is the older version
+    saved = {name: tables.RULES.pop(name) for name in ('artifacts', 'produced_files')}  # b is the older version
     try:
         b.engine.apply(entries, upto=a.engine.vector())
     finally:
         tables.RULES.update(saved)
     assert b.one('SELECT COUNT(*) FROM artifacts WHERE id=?', aid)[0] == 0
-    b.run("INSERT OR REPLACE INTO syncmeta (key, value) VALUES ('tables', ?)",
-          ','.join(t for t in tables.RULES if t not in tables.ADDED_LATER))
+    b.run("DELETE FROM syncmeta WHERE key='tables'")  # recorded since phase 2
     b.engine.setup()  # the upgrade
     assert b.one('SELECT user_id FROM artifacts WHERE id=?', aid)[0] == 'user-b'
 

@@ -50,10 +50,10 @@ from collections.abc import Iterable
 from typing import Any
 
 from cognitrix.devices.tables import (
-    ADDED_LATER,
     AGENT_REF_COLUMNS,
     AGENT_REF_LISTS,
     DEVICES_TABLE,
+    PHASE1_TABLES,
     RULES,
     SKIP_ALWAYS,
     Rule,
@@ -247,7 +247,7 @@ class Engine:
             for table in RULES:
                 if table in tables:
                     self._triggers(conn, table)
-            self._adopt_new_tables(conn, tables)
+            self._catch_up_new_tables(conn, tables)
         finally:
             conn.close()
 
@@ -272,39 +272,46 @@ class Engine:
         out, self.dropped = self.dropped, []
         return out
 
-    def _adopt_new_tables(self, conn, tables: set[str]) -> None:
-        """A table this version syncs that an earlier version didn't (an
-        upgrade): its rows already here go out, and the entries other devices
-        sent for it before (kept, never applied) are applied now."""
-        known = self._meta(conn, 'tables')
-        current = sorted(t for t in RULES if t in tables)
-        if not known:
-            # First start of the sync tables (a snapshot follows on joining),
-            # or a version from before this record: only the tables added
-            # since the first release of device sync are new to it.
-            added = [t for t in current if t in ADDED_LATER]
-        else:
-            had = set(known.split(','))
-            added = [t for t in current if t not in had]
-        if added:
+    def _catch_up_new_tables(self, conn, tables: set[str]) -> None:
+        """Tables this version syncs and the one before didn't (an upgrade
+        in a group that already syncs). Two things were missed: the rows
+        saved here before the upgrade, which no trigger saw, and the entries
+        other devices sent for them, which the older version kept to pass on
+        and acknowledged without applying. The first go out now; the second
+        are applied now, from the log, oldest first."""
+        known_text = self._meta(conn, 'tables')
+        try:
+            known = set(json.loads(known_text)) if known_text else None
+        except ValueError:
+            known = None
+        if known is None:
+            # Recorded since phase 2: a database without the record synced
+            # the phase 1 tables only (or nothing yet: then there is no log).
+            known = set(PHASE1_TABLES)
+        new = [t for t in RULES if t not in known and t in tables]
+        if new:
             conn.execute('BEGIN IMMEDIATE')
             try:
                 single = self._single_person(conn)
-                for table in added:
+                needs: list[tuple[str, str, str]] = []
+                marks = ','.join('?' for _ in new)
+                for row in conn.execute(f'SELECT origin, seq, hlc, tbl, row_id, body FROM synclog '
+                                        f'WHERE tbl IN ({marks}) AND origin != ? ORDER BY hlc', (*new, self.me)
+                                        ).fetchall():
+                    entry = _entry(row)
+                    if _valid(entry):
+                        self._apply_one(conn, RULES[entry['t']], entry, single, needs)
+                for table in new:
                     conn.execute(f'INSERT OR IGNORE INTO syncdirty (tbl, row_id) SELECT ?, id FROM {_q(table)} '
                                  'WHERE id IS NOT NULL', (table,))
-                    entries = [_entry(r) for r in conn.execute(
-                        'SELECT origin, seq, hlc, tbl, row_id, body FROM synclog WHERE tbl=? AND origin<>? '
-                        'ORDER BY hlc', (table, self.me))]
-                    for entry in entries:
-                        self._apply_one(conn, RULES[table], entry, single, [])
-                self._set_meta(conn, 'tables', ','.join(current))
+                self._set_meta(conn, 'tables', json.dumps(sorted({*known, *(t for t in RULES if t in tables)})))
                 conn.execute('COMMIT')
             except BaseException:
                 conn.execute('ROLLBACK')
                 raise
-        elif known != ','.join(current):
-            self._set_meta(conn, 'tables', ','.join(current))
+        elif known_text is None or not known >= {t for t in RULES if t in tables}:
+            self._set_meta(conn, 'tables', json.dumps(sorted({*known, *(t for t in RULES if t in tables)})))
+
 
     def _triggers(self, conn, table: str) -> None:
         t = _q(table)
@@ -378,7 +385,7 @@ class Engine:
             # The sequence counter and clock carry on: a device that rejoins
             # under the same id must never reuse numbers its old peers saw.
             if 'syncmeta' in tables:
-                conn.execute("DELETE FROM syncmeta WHERE key NOT IN ('seq', 'hlc')")
+                conn.execute("DELETE FROM syncmeta WHERE key NOT IN ('seq', 'hlc', 'tables')")
         finally:
             conn.close()
 
