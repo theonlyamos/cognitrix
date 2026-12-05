@@ -33,7 +33,10 @@ until the other device has proved it. Ten wrong tries in ten minutes cancel
 the code, and a code brings one request only.
 
 While a join waits for approval, the choice you made (keep and merge, or start
-fresh) is shown as sent; to change it, cancel and join again. If you show a
+fresh) is shown as sent; to change it, cancel and join again. Once the other
+device allows the join it can't be canceled any more: the device joins first
+and only then clears its own things for Start fresh, and if it is shut down in
+between it finishes clearing before it syncs anything. If you show a
 code and cancel it before any device joins, this device is free to join
 another one.
 
@@ -63,20 +66,23 @@ Syncs: agents, teams, projects, personal skills, chats and their messages,
 chat search, memories and memory cards, memory and theme settings.
 
 Stays on each device: working folders and their paths, the sandbox, coding
-agent CLI sign-ins, running processes, which computer a chat runs on,
-incognito chats, and sharing on a server (an agent shared with everyone there,
+agent CLI sign-ins, running processes, which computer a chat runs on and the
+sites and tools allowed for that chat, incognito chats, a public link's
+visitor chats, and sharing on a server (an agent shared with everyone there,
 memory shared with the team): those mean other people on that install. A
-provider key the server holds (Settings › Models and keys) stays too; each
-device uses its own. A key you typed for an agent goes with the agent.
+provider key the server holds or held (Settings › Models and keys, including
+one since replaced) stays too, in sub-agents as well; each device uses its
+own. A key you typed for an agent goes with the agent.
 
 When two devices change the same thing while apart, each field keeps the newest
 change. Chat messages from both devices are all kept, in the same order on
-every device. Clearing or rewinding a chat reaches the other devices too;
+every device, also when a message arrives while the chat is answering. Clearing or rewinding a chat reaches the other devices too;
 messages added elsewhere after that are kept. A chat deleted on one device but
 answered later on another comes back whole.
 
 The starter agents every install makes (the assistant and the starter team,
-still as the template made them) become one when two devices meet, and what
+still as the template made them, with the same name and description) become
+one when two devices meet, and what
 points at them (chats, teams, tasks) follows. An agent you wrote or edited is
 never merged with another, even one with the same name.
 
