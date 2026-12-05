@@ -1890,7 +1890,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             && teamPickedRef.current !== null ? { project_team: teamPickedRef.current } : {}),
         };
         // The next turn reads the saved computer on the server.
-        if (activeSessionId) await pendingChatComputerSave(activeSessionId);
+        // A failed save keeps the old computer: send anyway (the chip already shows it).
+        if (activeSessionId) await pendingChatComputerSave(activeSessionId)?.catch(() => {});
         if (pending.length) {
           const form = new FormData();
           form.append('payload', new Blob([JSON.stringify(payload)], { type: 'application/json' }));
