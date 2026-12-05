@@ -155,6 +155,7 @@ def run_in_background(
     force_local: bool = False,
     bypass_permissions: bool = False,
     recovery_kind: str = '',
+    attachments: dict[str, Any] | None = None,
 ) -> chat_runs.ChatRun:
     """Run one turn of ``session`` as a background task the page can follow.
 
@@ -163,6 +164,8 @@ def run_in_background(
     context (to set context variables for it). ``tool_context`` replaces the
     turn's default authority. A device receiving a turn uses ``force_local``
     to run it here without changing the chat's saved device selection.
+    ``attachments``: pictures and files sent with the message, as a chat turn
+    takes them (sessions/base.py).
     """
     run = chat_runs.start_run(
         user_key, str(agent.id), str(session.id), prompt=text,
@@ -185,7 +188,7 @@ def run_in_background(
     task = asyncio.get_running_loop().create_task(
         _turn(user_key, agent, session, text, run, on_done, setup, tool_context,
               attended=attended, force_local=force_local, bypass_permissions=bypass_permissions,
-              recovery_kind=recovery_kind),
+              recovery_kind=recovery_kind, attachments=attachments),
         context=contextvars.Context(),
     )
     _TASKS.add(task)
@@ -207,6 +210,7 @@ async def _turn(
     force_local: bool = False,
     bypass_permissions: bool = False,
     recovery_kind: str = '',
+    attachments: dict[str, Any] | None = None,
 ) -> None:
     from cognitrix.questions.broker import QuestionTurnContext, question_turn_ctx
     from cognitrix.safety.approval_gate import web_turn_ctx
@@ -287,6 +291,7 @@ async def _turn(
         await asyncio.wait_for(
             session(text, agent, interface='web', stream=True, output=output,
                     wsquery={'type': 'generate', 'action': 'chat_message'},
+                    **({'attachments': attachments} if attachments else {}),
                     tool_context=tool_context or ToolExecutionContext(
                         session_id=sid, user_id=user_key, agent_id=str(agent.id),
                         host_process_mode=signed_in_host_process_mode(),

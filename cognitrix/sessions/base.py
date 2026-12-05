@@ -534,8 +534,12 @@ class Session(Model):
         where = {'id': self.id}
         async with db.transaction():
             # Supply all original fields if a later edit recreates a deleted chat.
-            await db.update_one(self.table_name(), where, data, upsert=True,
-                                on_insert={field: getattr(self, field) for field in preserve})
+            # update_many, not update_one: on SQLite update_one reads the table's
+            # layout first, and a transaction that reads before it writes fails at
+            # once ("database is locked") if device sync wrote in between. The id
+            # matches one row, so the UPDATE is the same.
+            await db.update_many(self.table_name(), where, data, upsert=True,
+                                 on_insert={field: getattr(self, field) for field in preserve})
             stored = await db.find_one(self.table_name(), where, projection=sorted(preserve))
             for field in preserve:
                 setattr(self, field, stored[field])

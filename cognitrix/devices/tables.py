@@ -61,6 +61,18 @@ class Rule:
     ownerless: bool = False
     match_key: Callable[[dict[str, Any]], str] | None = None
     skip_if: tuple[str, ...] = ()
+    # (table, column): the row goes only with the row it belongs to (a chat's
+    # pictures go only where the chat does, never an incognito chat's). A row
+    # with no parent at all (a task run's file) stays on its device.
+    parent: tuple[str, str] | None = None
+    # The row names files this device keeps for it (a fetched copy, a
+    # thumbnail): when another device deletes the row, they are removed here
+    # too (devices/files.py drop_copies).
+    copies: bool = False
+    # (columns, resets): when another device changes one of these columns (the
+    # file was made again), this device's own copy is out of date: its local
+    # columns are reset and the copy removed, so it is fetched again.
+    refresh: tuple[tuple[str, ...], tuple[tuple[str, Any], ...]] | None = None
     # Columns holding a value sealed with this install's secret box (a saved
     # sign-in): they travel sealed with the group key (devices/sealed.py).
     sealed: frozenset[str] = field(default_factory=frozenset)
@@ -292,6 +304,21 @@ RULES: dict[str, Rule] = {r.table: r for r in (
     Rule('memory_profiles', owner='user_id', singleton=True),
     Rule('memory_settings', owner='user_id', singleton=True),
     Rule('theme_settings', owner='user_id', singleton=True),
+    # A chat's pictures and the files its agents made: what they are goes
+    # everywhere the chat does; the files themselves are fetched from a device
+    # that has them when they are opened (devices/files.py). A thumbnail is
+    # made by each device for itself. A task run's pictures stay with the run.
+    Rule('artifacts', owner='user_id', local=frozenset({'thumbnail_storage_key'}), skip_if=('run_id',),
+         parent=('sessions', 'session_id'), copies=True),
+    # Each device keeps its own copy (stored, storage_key, thumb_key); a
+    # paired PC's id is this install's. ``path`` is where the file is on the
+    # device that made it (``made_on``), meaningless anywhere else: another
+    # device only ever fetches it from there. A task run's files stay put.
+    Rule('produced_files', owner='owner_id',
+         local=frozenset({'stored', 'storage_key', 'thumb_key', 'device_id', 'info_json', 'path'}),
+         device_defaults=('made_on',), parent=('sessions', 'session_id'), skip_if=('task_id',), copies=True,
+         refresh=(('mtime', 'size_bytes', 'made_on'),
+                  (('stored', 0), ('storage_key', ''), ('thumb_key', ''), ('info_json', '')))),
     # Tasks and their triggers: every device lists them; the task's home
     # device runs it (devices/homes.py). Its paired PC and its process are
     # this install's; an API key it reports with is too.

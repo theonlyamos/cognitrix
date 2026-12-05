@@ -117,7 +117,9 @@ async def get_file(file_id: str, fetch: bool = False, ctx: AuthContext = Depends
     """A file's details and signed links. With fetch, a file still in the
     sandbox or on a PC is copied in first (it may take a moment)."""
     row = await _mine(file_id, ctx)
-    if fetch or (row.source == SERVER and not row.info_json):
+    # Details alone never copy a file over from another device: only a
+    # viewer, preview or download (fetch) does.
+    if fetch or (row.source == SERVER and not row.info_json and not service.made_elsewhere(row)):
         try:
             await service.local_path(row)
         except SourceError as exc:

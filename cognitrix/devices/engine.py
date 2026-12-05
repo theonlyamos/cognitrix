@@ -187,6 +187,9 @@ class Engine:
         # The device's group keys, for saved sign-ins and provider keys.
         self.keyring = keyring or sealed.default()
         self._columns: dict[str, list[str]] = {}
+        # Rows whose files kept on this device must go (deleted or made again
+        # on another device): (table, row as it was). See take_dropped().
+        self.dropped: list[tuple[str, dict[str, Any]]] = []
         self._last_ms = 0
         self._counter = 0
 
@@ -278,6 +281,27 @@ class Engine:
             raise
         finally:
             conn.close()
+
+    def row_syncs(self, table: str, row_id: str) -> bool:
+        """This row goes to the other devices of the group (and so may be
+        served to them): the owner's, not kept here (an incognito chat's, a
+        task run's), and the row it belongs to goes too."""
+        rule = RULES.get(table)
+        if rule is None:
+            return False
+        conn = self._conn()
+        try:
+            if table not in self._tables(conn):
+                return False
+            row = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (str(row_id),)).fetchone()
+            return row is not None and self._syncs(rule, row, self._single_person(conn), conn)
+        finally:
+            conn.close()
+
+    def take_dropped(self) -> list[tuple[str, dict[str, Any]]]:
+        """Rows whose local files are to be removed, since the last call."""
+        out, self.dropped = self.dropped, []
+        return out
 
     def _initialize_rule(self, conn, rule: Rule) -> None:
         """Materialize entries an older version relayed, and publish local rows once."""
@@ -577,13 +601,28 @@ class Engine:
             return True
         return bool(rule.ownerless and single and not value)
 
-    def _syncs(self, rule: Rule, row: sqlite3.Row, single: bool) -> bool:
+    def _syncs(self, rule: Rule, row: sqlite3.Row, single: bool, conn=None) -> bool:
         """This row goes to the other devices: it is the group owner's and
-        not kept on this device (an incognito chat)."""
+        not kept on this device (an incognito chat), and the row it belongs
+        to goes too."""
         if not self._ours(rule, row, single):
             return False
         keys = row.keys()
-        return not any(column in keys and row[column] for column in rule.skip_if)
+        if any(column in keys and row[column] for column in rule.skip_if):
+            return False
+        if rule.parent:
+            table, column = rule.parent
+            if column not in keys or not row[column]:
+                return False  # nothing it goes with (a task run's file)
+            if conn is None:
+                return True  # checked when it was sent
+            parent_rule = RULES.get(table)
+            if parent_rule is None or table not in self._tables(conn):
+                return False
+            parent = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (row[column],)).fetchone()
+            if parent is None or not self._syncs(parent_rule, parent, single, conn):
+                return False
+        return True
 
     def _writable(self, rule: Rule, row: sqlite3.Row, single: bool, fields: dict) -> bool:
         """Another device's change may touch this row here: it is the group
@@ -791,7 +830,7 @@ class Engine:
             state['deleted'] = stamp
             self._save_state(conn, table, row_id, state)
             return self._append(conn, table, row_id, stamp, {'del': True})
-        if not self._syncs(rule, row, single):
+        if not self._syncs(rule, row, single, conn):
             if rule.table == 'credentials' and not state['new'] and self._ours(rule, row, single):
                 # It went out before and is now kept here only: it stops
                 # being the shared row, so deleting it here later deletes
@@ -878,9 +917,21 @@ class Engine:
             fields[column] = [digest, stamp, self.me, size, tail]
         if not body:
             return None
+        if state['new']:
+            self._dirty_children(conn, table, row_id)
         state['deleted'] = ''
         self._save_state(conn, table, row_id, state)
         return self._append(conn, table, row_id, stamp, body)
+
+    def _dirty_children(self, conn, table: str, row_id: str) -> None:
+        """A row going out for the first time: rows that belong to it (a
+        chat's pictures, made before the chat was first saved) go next."""
+        tables = self._tables(conn)
+        for child in RULES.values():
+            if child.parent and child.parent[0] == table and child.table in tables \
+                    and child.parent[1] in self.columns(conn, child.table):
+                conn.execute(f'INSERT OR IGNORE INTO syncdirty (tbl, row_id) SELECT ?, id FROM {_q(child.table)} '
+                             f'WHERE {_q(child.parent[1])} = ?', (child.table, row_id))
 
     def detach(self, table: str, row_id: str) -> None:
         """A row that went out before is now kept on this device only (a saved
@@ -913,7 +964,7 @@ class Engine:
             row = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (row_id,)).fetchone()
             local = rule.local_columns(row['kind'] if row is not None and 'kind' in row.keys() else None)
             if row is None or column not in row.keys() or column in local or column in SKIP_ALWAYS \
-                    or not self._syncs(rule, row, self._single_person(conn)):
+                    or not self._syncs(rule, row, self._single_person(conn), conn):
                 conn.execute('COMMIT')
                 return None
             state = self._state(conn, table, row_id)
@@ -1038,6 +1089,8 @@ class Engine:
                 conn.execute('UPDATE tasks SET deleted_at = ?, schedule_enabled = 0, next_run_at = NULL, '
                              'wake_pending = 0, autostart = 0 WHERE id = ?', (local_deleted_at, row_id))
             else:
+                if row is not None and rule.copies:
+                    self.dropped.append((table, dict(row)))  # its files here go too
                 conn.execute(f'DELETE FROM {_q(table)} WHERE id=?', (row_id,))
             state['deleted'] = stamp
             self._save_state(conn, table, row_id, state)
@@ -1184,6 +1237,13 @@ class Engine:
                 conn.execute(f'INSERT INTO {_q(table)} ({", ".join(_q(n) for n in names)}) VALUES ({marks})',
                              [row_id, *changes.values()])
             else:
+                if rule.refresh and any(c in changes and c in row.keys() and changes[c] != row[c]
+                                        for c in rule.refresh[0]):
+                    # Made again elsewhere: this device's copy is out of date.
+                    self.dropped.append((table, dict(row)))
+                    for column, reset in rule.refresh[1]:
+                        if column in columns:
+                            changes[column] = reset
                 sets = ', '.join(f'{_q(c)} = ?' for c in changes)
                 conn.execute(f'UPDATE {_q(table)} SET {sets} WHERE id=?', [*changes.values(), row_id])
         # Columns this device has that the entry didn't name: remember them as

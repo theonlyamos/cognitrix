@@ -66,4 +66,4 @@ def op(name: str) -> Callable[[Handler], Handler]:
 
 def load() -> None:
     """Register the ops other modules provide."""
-    from cognitrix.devices import inbox, turns  # noqa: F401
+    from cognitrix.devices import files, inbox, turns  # noqa: F401

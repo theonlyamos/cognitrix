@@ -271,10 +271,12 @@ def busy_text(device: str) -> str:
 
 
 async def forward(device: str, session: Any, text: str, emit: Callable[[dict[str, Any]], Awaitable[None]],
-                  options: dict[str, Any] | None = None) -> dict[str, Any]:
+                  options: dict[str, Any] | None = None, *, media: bool = False) -> dict[str, Any]:
     """Run this turn of ``session`` on ``device``. Its output goes to ``emit``
     as it comes; returns the turn's last event (turn_complete, turn_stopped
-    or error). Cancelling this stops the turn there."""
+    or error). Cancelling this stops the turn there. ``media``: pictures or
+    files go with it (``chat_turn_media``, which a device too old to take
+    them refuses rather than running the text alone)."""
     svc = sync()
     sid = str(session.id)
     if svc is None:
@@ -319,7 +321,7 @@ async def forward(device: str, session: Any, text: str, emit: Callable[[dict[str
         await emit(event)
 
     try:
-        terminal = await svc.call(device, 'chat_turn', {
+        terminal = await svc.call(device, 'chat_turn_media' if media else 'chat_turn', {
             **(options or {}), **steering, 'session_id': sid, 'agent_id': str(session.agent_id),
             'history_revision': _history_revision(session), 'text': text,
         }, on_event=on_event, timeout=120, sync_first=True)
@@ -327,6 +329,9 @@ async def forward(device: str, session: Any, text: str, emit: Callable[[dict[str
         if exc.code == 'offline':
             content = (f'{name} is offline, so this message wasn\'t run. Pick "This device" in Runs on '
                        f'to run it here, or send it again once {name} is back.')
+        elif exc.code == 'unknown' and media:
+            content = (f'{name} needs an update before it can take pictures and files sent from here. '
+                       'Update it, or pick "This device" in Runs on.')
         elif exc.code == 'unknown':
             content = f'{name} needs an update before it can run turns sent from here.'
         else:
@@ -379,13 +384,208 @@ async def mark_approval_seen(owner: str, request_id: str) -> bool:
 # -- on the device that runs it ------------------------------------------------
 
 
+class _Upload:
+    """An attachment fetched from the sending device, read like an upload."""
+
+    def __init__(self, data: bytes, filename: str, content_type: str):
+        self._data = data
+        self._at = 0
+        self.filename = filename
+        self.content_type = content_type
+
+    async def read(self, size: int = -1) -> bytes:
+        end = len(self._data) if size is None or size < 0 else self._at + size
+        piece = self._data[self._at:end]
+        self._at += len(piece)
+        return piece
+
+    async def close(self) -> None:
+        self._data = b''
+
+
+class _Attached:
+    """Pictures and files that came with a message from another device,
+    fetched from it a piece at a time (devices/files.py) and taken in as if
+    they were uploaded here (media/staging.py), with the same adopt-or-roll-back
+    care as a message sent here (utils/sse.py)."""
+
+    def __init__(self, ownership: Any):
+        self.ownership = ownership
+        self.staged = None
+        self.promoted = None
+        self.adopted = False
+        self.adoption: asyncio.Task | None = None
+        self.images: list = []
+        self.selected = None
+        self.kept_images: list = []
+        self.kept_selected = None
+
+    async def take(self, peer: str, owner: str, session: Any, args: dict[str, Any], send) -> None:
+        from fastapi import HTTPException
+
+        from cognitrix.devices import files as group_files
+        from cognitrix.media import MediaError, media_assets
+        from cognitrix.media.staging import (
+            MAX_UPLOAD_COUNT,
+            MAX_UPLOAD_FILE_BYTES,
+            MAX_UPLOAD_TOTAL_BYTES,
+            promote_staged_attachments,
+            stage_upload_files,
+        )
+
+        listing = args.get('files')
+        listing = listing if isinstance(listing, list) else []
+        token = args.get('files_token')
+        sizes = [f.get('size') if isinstance(f, dict) else None for f in listing]
+        if len(listing) > MAX_UPLOAD_COUNT or (listing and not isinstance(token, str)) \
+                or any(not isinstance(n, int) or isinstance(n, bool) or not 0 <= n <= MAX_UPLOAD_FILE_BYTES
+                       for n in sizes) or sum(n for n in sizes if isinstance(n, int)) > MAX_UPLOAD_TOTAL_BYTES:
+            raise CallError('refused', 'The pictures or files sent with it are over the upload limits.')
+        try:
+            if listing:
+                said = time.monotonic()
+
+                async def still_here() -> None:
+                    # The sender waits for this turn's events: pieces coming
+                    # in count as signs of life.
+                    nonlocal said
+                    if time.monotonic() - said >= 10:
+                        said = time.monotonic()
+                        await send({'type': IDLE})
+
+                uploads = []
+                for index, item in enumerate(listing):
+                    data = await group_files.receive_bytes(
+                        peer, 'attachment_file', {'token': token, 'index': index}, sizes[index], still_here)
+                    uploads.append(_Upload(data, str(item.get('name') or 'file'),
+                                           str(item.get('mime') or 'application/octet-stream')))
+                self.staged = await stage_upload_files(uploads, user_key=owner, stream_id=f'device-{session.id}')
+                self.promoted = await promote_staged_attachments(self.staged, self.ownership)
+                self.images = list(self.promoted.image_refs)
+            artifact_id = args.get('edit_source_artifact_id')
+            index = args.get('edit_source_image_index')
+            if artifact_id is not None and index is not None:
+                raise CallError('refused', 'Select exactly one picture to edit.')
+            if artifact_id is not None:
+                if not isinstance(artifact_id, str) or not artifact_id:
+                    raise CallError('refused', 'The picture picked to edit is unavailable.')
+                self.selected = await media_assets.resolve_ref(artifact_id, self.ownership)
+            elif index is not None:
+                if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(self.images):
+                    raise CallError('refused', 'The picture picked to edit is unavailable.')
+                self.selected = self.images[index]
+            if not listing:
+                # Answering a kept turn again (edit, regenerate): its pictures
+                # come back for this turn only, from the chat's own history,
+                # as on the device it was sent from (utils/sse.py). They are
+                # fetched from the device that has them when looked at.
+                from cognitrix.utils.sse import _kept_turn_image_ids
+
+                kept_ids, kept_selected = _kept_turn_image_ids(session)
+                for image_id in kept_ids:
+                    try:
+                        self.kept_images.append(await media_assets.resolve_ref(image_id, self.ownership))
+                    except Exception:  # noqa: BLE001 - deleted or not this chat's: left out
+                        logger.debug('Kept image %s is unavailable', image_id, exc_info=True)
+                if kept_selected and self.selected is None:
+                    try:
+                        self.kept_selected = await media_assets.resolve_ref(kept_selected, self.ownership)
+                    except Exception:  # noqa: BLE001
+                        logger.debug('Kept edit source %s is unavailable', kept_selected, exc_info=True)
+        except HTTPException as exc:
+            raise CallError('refused', str(exc.detail)) from exc
+        except MediaError as exc:
+            raise CallError('refused', f'The pictures or files sent with it couldn\'t be taken in: {exc}') from exc
+
+    @property
+    def edit_source(self):
+        return self.selected or self.kept_selected
+
+    def mark_adopted(self) -> None:
+        """The turn saved the message with them: they stay. The sending
+        browser hears which pictures they became, as for a message sent there."""
+        from cognitrix.media.documents import document_assets
+        from cognitrix.media.staging import release_promoted_attachment_reservation
+        from cognitrix.sessions import runs as chat_runs
+
+        if self.adopted or self.promoted is None:
+            return
+        self.adopted = True
+        release_promoted_attachment_reservation(self.promoted)
+        ids = [str(item['id']) for item in self.promoted.document_paths if item.get('id')]
+        if ids:
+            self.adoption = asyncio.create_task(document_assets.mark_documents_adopted(ids, self.ownership))
+        run = chat_runs.current_run.get()
+        if run is not None:
+            run.record({'type': 'attachments_ingested',
+                        'artifacts': [item.model_dump() for item in self.promoted.image_refs],
+                        'document_count': len(self.promoted.document_paths),
+                        'session_id': self.ownership.session_id})
+
+    def attachments(self) -> dict[str, Any] | None:
+        documents = list(self.promoted.document_paths) if self.promoted else []
+        if not self.images and not documents and self.selected is None:
+            return None
+        return {'images': [item.model_dump() for item in self.images], 'files': documents,
+                'image_selection': self.selected.model_dump() if self.selected is not None else None,
+                '_on_adopted': self.mark_adopted}
+
+    async def capabilities(self):
+        from cognitrix.media.document_capabilities import load_turn_document_capabilities
+
+        documents = list(self.promoted.document_paths) if self.promoted else []
+        return await load_turn_document_capabilities(
+            self.ownership, fresh_document_ids=tuple(str(d['id']) for d in documents if d.get('id')),
+            adopted_document_ids=())
+
+    async def settle(self) -> BaseException | None:
+        """Keep what the turn adopted, roll back the rest. Returns the error
+        of a failed adoption or cleanup (the turn's result is then an error)."""
+        from cognitrix.media.staging import cleanup_staged_attachments, rollback_promoted_attachments
+
+        failed: BaseException | None = None
+        if self.adoption is not None:
+            try:
+                await self.adoption
+            except BaseException as exc:  # noqa: BLE001 - reported to the sender
+                logger.error('Document adoption failed after a turn from another device', exc_info=exc)
+                failed = exc
+        if self.promoted is not None and not self.adopted:
+            try:
+                await rollback_promoted_attachments(self.promoted, self.ownership)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception('Could not roll back attachments of a turn from another device')
+                failed = failed or exc
+        if self.staged is not None:
+            try:
+                await cleanup_staged_attachments(self.staged)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception('Could not clean up attachments of a turn from another device')
+                failed = failed or exc
+        self.staged = self.promoted = self.adoption = None
+        return failed
+
+
 def _history_revision(session: Any) -> str:
     from cognitrix.devices.chat_merge import item_hash
 
     return item_hash(getattr(session, 'chat', None) or [])
 
 
+_SETTLING: set[asyncio.Task] = set()
+
+
+async def _settle_when_done(run: Any, attached: _Attached) -> None:
+    """A turn stopped from the sender: once it is over, keep what it took in,
+    or roll it back."""
+    with contextlib.suppress(Exception):
+        async for _event in run.follow():
+            pass
+    await attached.settle()
+
+
 @op('chat_turn')
+@op('chat_turn_media')
 async def _chat_turn(peer: str, args: dict[str, Any], send) -> dict[str, Any]:
     from cognitrix.agents.access import find_visible_agent
     from cognitrix.session_ownership import OwnershipError, require_active_owned
@@ -452,12 +652,47 @@ async def _chat_turn(peer: str, args: dict[str, Any], send) -> dict[str, Any]:
 
             turn_llm_override.set((agent.llm.id, build_turn_llm(agent.llm, model.get('provider'), model.get('model'))))
 
+    from cognitrix.media import MediaOwnership
+    from cognitrix.tools.utils import ToolExecutionContext, signed_in_host_process_mode
+
+    # Pictures and files sent with the message, fetched from the sender and
+    # taken in as if uploaded here (only with chat_turn_media: an older device
+    # refuses that op instead of running the text alone).
+    attached = _Attached(MediaOwnership(session_id=sid, user_id=owner, agent_id=agent_id))
     try:
-        run = run_in_background(owner, agent, session, text, setup=setup, force_local=True,
-                                attended=attended, caller_limit=caller_limit, recovery_kind=recovery_kind,
-                                bypass_permissions=args.get('bypass_permissions') is True)
-    except chat_runs.RunBusy as exc:
-        raise CallError('busy', f'This chat is already running on {me}.') from exc
+        await attached.take(peer, owner, session, args, send)
+        edit_source = attached.edit_source
+        tool_context = ToolExecutionContext(
+            session_id=sid, user_id=owner, agent_id=agent_id,
+            document_capabilities=await attached.capabilities(),
+            selected_image_artifact_id=edit_source.id if edit_source is not None else None,
+            host_process_mode=signed_in_host_process_mode(),
+        )
+    except BaseException:
+        await attached.settle()
+        raise
+    base_setup = setup
+
+    def setup() -> Any:
+        from cognitrix.media.context import MediaTurnContext, set_media_turn_context
+
+        result = base_setup()
+        set_media_turn_context(MediaTurnContext(
+            ownership=attached.ownership, current_images=[*attached.images, *attached.kept_images],
+            selected_image=attached.edit_source, vision_data_uri_cache={},
+        ))
+        return result
+
+    try:
+        run = run_in_background(owner, agent, session, text, setup=setup, tool_context=tool_context,
+                                force_local=True, attended=attended, caller_limit=caller_limit,
+                                recovery_kind=recovery_kind, bypass_permissions=args.get('bypass_permissions') is True,
+                                attachments=attached.attachments())
+    except BaseException as exc:
+        await attached.settle()
+        if isinstance(exc, chat_runs.RunBusy):
+            raise CallError('busy', f'This chat is already running on {me}.') from exc
+        raise
     run.expected_history_revision = args['history_revision']
     # The sender owns follow-up delivery. For an agent chat it starts the
     # next turn with its original report-back callback and caller limit.
@@ -465,6 +700,7 @@ async def _chat_turn(peer: str, args: dict[str, Any], send) -> dict[str, Any]:
     sender_run = args.get('steering_run_id')
     if isinstance(sender_run, str) and 0 < len(sender_run) <= 64:
         run.forwarded_from = (peer, sender_run)
+    followed = False
     try:
         async for event in run.follow():
             if event is chat_runs.IDLE:
@@ -473,12 +709,24 @@ async def _chat_turn(peer: str, args: dict[str, Any], send) -> dict[str, Any]:
             if not run.running and run.events and event is run.events[-1]:
                 break  # the turn's last event: the answer to this call
             await send(event)
+        followed = True
     finally:
         # The executor is a separate background task. A failed write to a
         # disconnected peer must stop it just as an explicit cancel does.
         if run.running and run.stop is not None:
             run.stop()
+        if not followed and (attached.staged is not None or attached.promoted is not None):
+            # Stopped from the sender: settled once the turn is over.
+            task = asyncio.create_task(_settle_when_done(run, attached))
+            _SETTLING.add(task)
+            task.add_done_callback(_SETTLING.discard)
     terminal = dict(run.events[-1]) if run.events else {'type': 'turn_complete', 'content': ''}
+    # What the turn took in is kept (or rolled back) before the sender hears
+    # it is done, as for a message sent there (utils/sse.py).
+    if await attached.settle() is not None:
+        from cognitrix.utils.sse import _ATTACHMENT_UNAVAILABLE
+
+        return {'type': 'error', 'content': _ATTACHMENT_UNAVAILABLE}
     if run.status == 'complete':
         from cognitrix.sessions.agent_chats import last_reply
 

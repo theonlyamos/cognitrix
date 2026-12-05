@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import time
+import weakref
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -147,9 +148,33 @@ async def _origin(row: ProducedFile) -> Any:
     return SimpleNamespace(user_id=row.owner_id, project_id='', task_id=row.task_id or None)
 
 
+_COPYING: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+
+
 async def local_path(row: ProducedFile) -> Path:
     """A local copy to serve: the stored copy, the file itself on this
-    machine, or a copy fetched now from the sandbox or PC."""
+    machine, or a copy fetched now from the sandbox, the PC or the device of
+    the person's group it was made on. One copy is made at a time per file,
+    so a failed one never removes another's."""
+    stored = _stored_path(row)
+    if stored is not None:
+        return stored
+    file_id = str(row.id)
+    lock = _COPYING.get(file_id)
+    if lock is None:
+        lock = _COPYING[file_id] = asyncio.Lock()
+    async with lock:
+        fresh = await ProducedFile.get(file_id)
+        if fresh is not None:
+            for name in ('stored', 'storage_key', 'thumb_key', 'info_json', 'made_on', 'path'):
+                setattr(row, name, getattr(fresh, name))
+        stored = _stored_path(row)
+        if stored is not None:
+            return stored
+        return await _copy_in(row)
+
+
+def _stored_path(row: ProducedFile) -> Path | None:
     if row.stored and row.storage_key:
         try:
             path = storage.resolve(row.storage_key)
@@ -157,6 +182,20 @@ async def local_path(row: ProducedFile) -> Path:
                 return path
         except ValueError:
             pass
+    return None
+
+
+async def _copy_in(row: ProducedFile) -> Path:
+    # Made on another of the person's devices: copied in from there
+    # (devices/files.py). Its path means nothing here.
+    from cognitrix.devices import files as group_files
+
+    made_on = group_files.made_elsewhere(row)
+    if made_on:
+        await _store_from(row, group_files.produced_fetcher(row, made_on))
+        return storage.resolve(row.storage_key)
+    if group_files.is_elsewhere(row):
+        raise SourceError(f'{row.name} was made on another device, and this one can\'t reach it.')
     if row.source == SERVER and not row.path:
         raise SourceError(f'{row.name} is no longer kept (older files are removed to save space).')
     if row.source == SERVER:
@@ -168,6 +207,13 @@ async def local_path(row: ProducedFile) -> Path:
         raise SourceError(f'{row.name} was moved or deleted.')
     await _store_from(row, _fetcher(row, row.path))
     return storage.resolve(row.storage_key)
+
+
+def made_elsewhere(row: ProducedFile) -> bool:
+    """Made on another device: its bytes are fetched only when opened."""
+    from cognitrix.devices import files as group_files
+
+    return group_files.is_elsewhere(row)
 
 
 async def _describe_in_place(row: ProducedFile, path: Path) -> None:
