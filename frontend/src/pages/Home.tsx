@@ -27,7 +27,8 @@ import { ChangesPanel } from '@/components/changes/ChangesPanel';
 import { FileViewer } from '@/components/files/FileViewer';
 import { listFiles, onOpenFile, parseFileRefs, type ProducedFileDetails } from '@/lib/producedFiles';
 import { PanelButton, PanelCard } from '@/components/cards/PanelCard';
-import { AccessRequestCard, type AccessGrant, type AccessRequest } from '@/components/AccessRequestCard';
+import { ChatApprovalCard } from '@/components/ChatApprovalCard';
+import { AccessRequestCard } from '@/components/AccessRequestCard';
 import { announceArtifactUpdate, onArtifactUpdate, onOpenArtifact, parseStamp, publishedFrom, type ArtifactList } from '@/lib/artifactPages';
 import { desktopName, getChatSandbox, sandboxStatus, setChatSandbox, type ChatSandbox, type SandboxDesktop } from '@/lib/sandbox';
 import { ChatSidebar, loadSidebarOpen, saveSidebarOpen, type SidebarActivity, type SidebarDesktop, type SidebarWaiting } from '@/components/ChatSidebar';
@@ -60,13 +61,14 @@ import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { CHATS_EDITED, chatHref, chatsStale, newChatHref, setChatNav, type ChatsEditedDetail } from '@/lib/chatNav';
 import { getSpeechPrefs, speakText, stopSpeaking } from '@/lib/speech';
 import { setViewingChat } from '@/lib/chatPresence';
+import { useApprovalResponse, type ApprovalRequest } from '@/hooks/useApprovalResponse';
 import { useApprovalSeen } from '@/hooks/useApprovalSeen';
 import { useIsPhone } from '@/hooks/useIsPhone';
 import { ACCEPT_ATTR, DOC_EXT, MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES, type Attachment } from '@/lib/chatAttachments';
 import { tr, dateLocale } from '@/lib/i18n';
 import ComputerChip from '@/components/ComputerChip';
 import { PcScreenPanel } from '@/components/PcScreen';
-import { getChatComputer, listBrowsers, listDevices, setChatComputer, type PairedDevice } from '@/lib/devices';
+import { getChatComputer, listBrowsers, listDevices, pendingChatComputerSave, setChatComputer, type PairedDevice } from '@/lib/devices';
 import { getChatTeam, getProject, listProjects, projectSwatch, setChatTeam, type Project } from '@/lib/projects';
 import { ChillScreen, ModeSwitch, type ChillRailItem } from '@/components/chill/ChillScreen';
 import { repliesOf, splitTurns, type ChillTurn } from '@/lib/chillTurns';
@@ -148,27 +150,6 @@ interface Skill {
 }
 
 const humanizeToolName = (name: string) => name.replace(/_/g, ' ');
-
-interface ApprovalRequest {
-  request_id: string;
-  tool_name: string;
-  params?: Record<string, unknown>;
-  risk_level: string;
-  categories?: string[];
-  details?: string;
-  /** A full-shell command: the card offers "allow all commands in this chat". */
-  full_shell?: boolean;
-  /** A background action in an app window: the card offers to stop asking about that app. */
-  app?: { key: string; label: string };
-  /** Takes over the screen: asked every time, so nothing to remember. */
-  always_ask?: boolean;
-  /** "Always allow": the tool for this agent, or commands starting like this one on this computer. */
-  always?: { kind: 'tool' | 'command'; label: string; computer?: string };
-  /** Request Access: the agent asks for a tool or connected app it doesn't have. */
-  access?: AccessRequest & { agent?: string };
-  /** The agent asks you to take over its computer (Ask To Take Over). */
-  takeover?: { desktop: string; reason: string };
-}
 
 export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const chillRef = useRef(chill);
@@ -311,6 +292,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
 
   // Web tool-approval prompts + the account's auto-approve everything switch.
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
+  const respondApproval = useApprovalResponse(setApprovals);
+  useApprovalSeen(approvals);
   const [question, setQuestion] = useState<QuestionRequest | null>(null);
   // Auto-approve everything: saved on the account, so the server answers
   // every card itself (browser, desktop app, chat apps, tasks).
@@ -333,17 +316,6 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setReasoning(value);
     try { localStorage.setItem('chatReasoningEffort', value); } catch { /* not persisted */ }
   };
-
-  useApprovalSeen(approvals);
-
-  const respondApproval = useCallback(async (requestId: string, approved: boolean, remember = false, rememberShell = false, rememberApp?: 'chat' | 'always', always = false, grant?: AccessGrant) => {
-    setApprovals((prev) => prev.filter((a) => a.request_id !== requestId));
-    try {
-      await api.post('/agents/approval', { request_id: requestId, approved, remember, ...(rememberShell ? { remember_shell: true } : {}), ...(rememberApp ? { remember_app: rememberApp } : {}), ...(always ? { always: true } : {}), ...(grant ? { grant } : {}) });
-    } catch {
-      /* best-effort — the turn times out server-side if this never lands */
-    }
-  }, []);
 
   const postQuestionAction = useCallback(async (
     current: QuestionRequest,
@@ -937,6 +909,14 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   }, []);
   useEffect(() => { refreshPcs(); }, [refreshPcs]);
   const [chatComputer, setChatComputerState] = useState<string | null>(null);
+  // Ignore an outstanding read if the user switches chats or makes another choice.
+  const computerSeq = useRef(0);
+  const refreshComputer = useCallback((sid: string) => {
+    const seq = ++computerSeq.current;
+    getChatComputer(sid).then(({ computer }) => {
+      if (activeRef.current === sid && computerSeq.current === seq) setChatComputerState(computer);
+    }).catch(() => {});
+  }, []);
   const [draftComputer, setDraftComputer] = useState<string | null>(null);
   const draftComputerRef = useRef<string | null>(null);
   draftComputerRef.current = draftComputer;
@@ -945,23 +925,13 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   }, [activeSessionId]);
   useEffect(() => {
     setChatComputerState(null);
-    if (!activeSessionId) return;
-    let cancelled = false;
-    getChatComputer(activeSessionId)
-      .then((v) => { if (!cancelled) setChatComputerState(v.computer); })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, [activeSessionId]);
+    if (activeSessionId) refreshComputer(activeSessionId);
+  }, [activeSessionId, refreshComputer]);
   // An agent can move the chat to another computer from its next turn (Manage Paired
   // Computers 'use'): read it again when a turn ends, so the chip shows where the next one runs.
   useEffect(() => {
-    if (busy || !activeSessionId) return;
-    let cancelled = false;
-    getChatComputer(activeSessionId)
-      .then((v) => { if (!cancelled) setChatComputerState(v.computer); })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, [busy, activeSessionId]);
+    if (!busy && activeSessionId) refreshComputer(activeSessionId);
+  }, [busy, activeSessionId, refreshComputer]);
   const chatComputerId = activeSessionId ? chatComputer : draftComputer;
   // A chat in a browser keeps the agent's usual computer and folders: only
   // the tabs are the person's own.
@@ -1123,13 +1093,17 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const changeComputer = useCallback(async (id: string | null) => {
     const sid = activeRef.current;
     if (sid) {
+      ++computerSeq.current;
       try {
-        setChatComputerState((await setChatComputer(sid, id)).computer);
-      } catch { /* keep the old pick */ }
+        const saved = (await setChatComputer(sid, id)).computer;
+        if (activeRef.current === sid) setChatComputerState(saved);
+      } catch {
+        if (activeRef.current === sid) refreshComputer(sid);
+      }
     } else {
       setDraftComputer(id);
     }
-  }, []);
+  }, [refreshComputer]);
 
   // Default to the first agent once the list loads (or if the saved one is gone).
   useEffect(() => {
@@ -1915,6 +1889,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           ...((activeRef.current || draftProjectRef.current) && teamAvailableRef.current
             && teamPickedRef.current !== null ? { project_team: teamPickedRef.current } : {}),
         };
+        // The next turn reads the saved computer on the server.
+        // A failed save keeps the old computer: send anyway (the chip already shows it).
+        if (activeSessionId) await pendingChatComputerSave(activeSessionId)?.catch(() => {});
         if (pending.length) {
           const form = new FormData();
           form.append('payload', new Blob([JSON.stringify(payload)], { type: 'application/json' }));
@@ -3239,15 +3216,15 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             />
           );
   const approvalCards = approvals.map((a) => a.access ? (
-            <div key={a.request_id} role="alert" className="mx-auto my-4 w-[calc(100%-3rem)] max-w-[720px]">
+            <ChatApprovalCard key={a.request_id} approval={a}>
               <AccessRequestCard
                 access={a.access}
                 agentName={a.access.agent || currentAgent?.name}
                 onAnswer={(grant) => void respondApproval(a.request_id, !!grant, false, false, undefined, false, grant ?? undefined)}
               />
-            </div>
+            </ChatApprovalCard>
           ) : a.takeover ? (
-            <div key={a.request_id} role="alert" className="mx-auto my-4 w-[calc(100%-3rem)] max-w-[720px]">
+            <ChatApprovalCard key={a.request_id} approval={a}>
               <PanelCard
                 tag={<>{tr('ui.takeover.tag')}</>}
                 title={tr('ui.takeover.title', { name: currentAgent?.name || tr('ui.takeover.anAgent') })}
@@ -3273,9 +3250,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               >
                 <p className="text-[12.5px] leading-relaxed text-fg-dim">{tr('ui.takeover.hint')}</p>
               </PanelCard>
-            </div>
+            </ChatApprovalCard>
           ) : (
-            <div key={a.request_id} role="alert" className="mx-auto my-4 w-[calc(100%-3rem)] max-w-[720px]">
+            <ChatApprovalCard key={a.request_id} approval={a}>
               <PanelCard
                 tone="danger"
                 tag={<>{tr('ui.home.approval')}</>}
@@ -3314,7 +3291,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                   <pre className="max-h-40 overflow-auto rounded border border-line bg-panel-2 p-2 font-mono text-[11px] text-fg-dim">{JSON.stringify(a.params, null, 2)}</pre>
                 ) : undefined}
               </PanelCard>
-            </div>
+            </ChatApprovalCard>
           ));
 
   const chillPlans = chatSwarms.swarms.filter((s) => s.status === 'planned');

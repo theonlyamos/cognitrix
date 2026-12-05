@@ -12,7 +12,7 @@ args:
     default: not named yet (ask which provider and Linux distribution)
 tags: [tailscale, tailnet, vps, cloud, vm, pair, computer, connect, ssh]
 category: setup
-version: "1.2.0"
+version: "1.3.0"
 author: cognitrix
 safety:
   risk-level: low
@@ -60,7 +60,10 @@ In **Settings › Tailscale**:
    press **Sign in to Tailscale** (or paste a join key).
 2. Turn on the **Private address**. It looks like `https://<server>.<tailnet>.ts.net`. If the page says
    the tailnet hasn't turned on HTTPS addresses, or MagicDNS is off, follow its link first.
-3. Optional: **Only reachable through Tailscale** (applies after a restart; leave it off on Fly).
+3. Optional: **Only reachable through Tailscale** (applies after a restart; leave it off on Fly). With
+   Docker Compose this works with the shipped `docker-compose.yml`, whose worker uses the web container's
+   relay-only port. A custom setup with a separate worker needs the same: `COGNITRIX_RELAY_PORT` on the
+   web process and `COGNITRIX_INTERNAL_URL` pointing the worker at it.
 
 The public address (Funnel) is not needed for any of this.
 
@@ -128,7 +131,8 @@ in a file the service below can read (see "The token"). Either:
 The connector shows what it will share and asks **Allow?**. What agents get there:
 
 - **By default, with only `--folder`:** they can read and change files in those folders and run
-  commands there. Each command asks the person in the chat first.
+  commands there. Each command asks the person in the chat first, unless they saved an answer for it
+  (Always allow for commands that start the same way on that machine, or Auto-approve everything).
 - `--read-only`: they can only look, no changes. `--no-commands`: no commands. For a look-only machine
   use both: `--folder ~/work --read-only --no-commands`.
 - Off unless given: `--apps` (app windows on its screen, see below) and `--terminal` (the person can
@@ -178,7 +182,9 @@ The person picks the machine with the computer chip in the chat box; the sandbox
 Tasks can run on it too (the task's **Computer** field). Agents can use it by themselves too: Start Chat
 with `computer` set to the machine's name starts a chat that works there and reports back, and Manage
 Paired Computers `use` switches the current chat to it from the next turn. The machine's own folders and
-switches still apply, and each command asks the person.
+switches still apply. Starting a chat there and moving a chat there ask the person first, and so does
+each command, unless they saved an Always allow for it. Approving a computer asking to pair is different:
+it always needs the person's own card in the app or website.
 
 To check the new machine works, start a chat on it that runs something harmless, like `uname -a` and
 `df -h` in a shared folder.

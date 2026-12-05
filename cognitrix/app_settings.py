@@ -461,7 +461,8 @@ ENV_ONLY: dict[str, str] = {
     'COGNITRIX_SANDBOX_* inside the computer image, COGNITRIX_API_URL / COGNITRIX_API_KEY, '
     'COGNITRIX_SANDBOX_CLI with the model key placeholders for the CLI there':
         'Set by the engine when it starts a sandbox computer.',
-    'COGNITRIX_INTERNAL_URL / FLY_APP_NAME / FLY_PRIVATE_IP / FLY_REGION': 'Set by the hosting platform.',
+    'COGNITRIX_INTERNAL_URL / COGNITRIX_RELAY_PORT / FLY_APP_NAME / FLY_PRIVATE_IP / FLY_REGION':
+        'Set by the hosting platform.',
     'COGNITRIX_PAIRED_CONFIG / COGNITRIX_PAIRED_KEYCHAIN / COGNITRIX_PAIRED_ALLOW_HTTP': 'The pairing helper on a paired PC.',
     'COGNITRIX_<CLI>_PATH': 'Developer override for where a coding agent CLI is installed.',
     'COGNITRIX_FLY_API_URL / COGNITRIX_TELEGRAM_API_BASE / COGNITRIX_TWILIO_API_BASE / COGNITRIX_APPS_API_URL / COMPOSIO_BASE_URL':

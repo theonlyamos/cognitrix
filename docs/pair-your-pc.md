@@ -17,7 +17,8 @@ box.
    - a terminal: `cognitrix connect https://your-server --code XXXX-XXXX
      --folder ~/code` (repeat `--folder`; `--status` and `--unpair` later).
      With only `--folder`, agents can read and change files there and run
-     commands (each command asks first). `--read-only` stops changes and
+     commands (each command asks first, unless you saved an Always allow
+     for it). `--read-only` stops changes and
      `--no-commands` stops commands (both for a look-only PC); `--apps` and
      `--terminal` are off unless given; `--pc-name` sets its name.
 
@@ -44,11 +45,11 @@ A Linux VM (a VPS, a Fly Sprite) pairs the same way, best over Tailscale so neit
 
 ## Agents managing paired computers
 
-Agents can work on a paired computer by themselves: **Start Chat** takes a `computer` (a paired computer's name or id), and that new chat works there and reports back, like a chat the person set to that computer with the chip. The computer's own folders and switches apply, and each command asks the person as usual. **Manage Paired Computers** `use` switches the agent's current chat to a computer from its next turn.
+Agents can work on a paired computer by themselves: **Start Chat** takes a `computer` (a paired computer's name or id), and that new chat works there and reports back, like a chat the person set to that computer with the chip. The computer's own folders and switches apply, and commands ask the person as usual (or run on an answer they saved, such as Always allow). **Manage Paired Computers** `use` switches the agent's current chat to a computer from its next turn.
 
-Start Chat on a computer and `use` ask the person first. Start Chat keeps the new chat in the starting chat's project, so the project's folder limits apply there too. A linked browser isn't a computer for either: it has tabs, not folders or a shell.
+Start Chat on a computer and `use` ask the person first, unless they saved an Always allow for that tool on that agent: then they run without a card. In a team group chat, use Start Chat with the chosen computer to have an agent work there. Start Chat keeps the new chat in the starting chat's project, so the project's folder limits apply there too. A linked browser isn't a computer for either: it has tabs, not folders or a shell.
 
-The **Manage Paired Computers** tool also lets an agent list the person's paired computers (online or not, folders, what each allows, pairing requests from the tailnet) and this server's addresses, give the steps for pairing a new one with the ready `cognitrix connect` command (the person makes the code in Settings › Computers; it never passes through a chat), rename a computer, unpair one (asks first), and decline or approve a pairing request from the tailnet. The card for an approval names the computer asking: its name, tailnet machine and Tailscale login. Approving asks the person on a card every time, with no remembered answer, reviewer or auto-approve standing in, and only an answer given in the Cognitrix app or website counts: like the button in Settings › Computers, it is tied to that signed-in device, so a device that signed in with a code less than a day ago can't give it. A yes from a notification, chat app or email is refused, and task runs, the terminal and editors send the person to Settings › Computers instead of asking. Only the person's own chats can use the tool: a call made with an API key, or from a chat app, email, a shared chat or a public link, is refused. Add the tool to an agent on its page.
+The **Manage Paired Computers** tool also lets an agent list the person's paired computers (online or not, folders, what each allows, pairing requests from the tailnet) and this server's addresses, give the steps for pairing a new one with the ready `cognitrix connect` command (the person makes the code in Settings › Computers; it never passes through a chat), rename a computer, unpair one (asks first), and decline or approve a pairing request from the tailnet. The card for an approval names the computer asking: its name, tailnet machine and Tailscale login. Approving asks the person on a card every time, with no remembered answer, reviewer or auto-approve standing in, and only an answer given in the Cognitrix app or website counts: like the button in Settings › Computers, it is tied to that signed-in device, so a device that signed in with a code less than a day ago can't give it. On Windows, **Review** opens the pairing card in the Inbox. A web push notification opens the same card when tapped and also offers **Deny**. Linked chat apps offer **Deny** and direct the person to the Inbox to approve. Email cannot approve a pairing request. Task runs, the terminal and editors direct the person to Settings › Computers. Only the person's own chats can use the tool: a call made with an API key, or from a chat app, email, a shared chat or a public link, is refused. Add the tool to an agent on its page.
 
 ## How it works
 
@@ -57,7 +58,7 @@ ports are opened on the PC. When a chat works on a PC, Bash, Bash Output, Kill
 Shell, Read, Write, Edit, Glob and Grep are sent to it and run there, inside
 the shared folders only. The PC enforces its own folder list, read-only
 folders, the files/commands switches and pause, whatever the server asks.
-Each command asks the person in the chat first. Commands start only in folders shared read & write and run as the person's own user, so a command can reach whatever that user can: the approval is the guard, not the folder list. Helper agents a chat calls can only Read, Glob and Grep on the PC. The PC also keeps a local log
+Each command asks the person in the chat first, unless they saved an answer for it (Always allow for commands that start the same way on that PC, or Auto-approve everything). Commands start only in folders shared read & write and run as the person's own user, so a command can reach whatever that user can: the approval is the guard, not the folder list. Helper agents a chat calls can only Read, Glob and Grep on the PC. The PC also keeps a local log
 of what ran in `~/.cognitrix/paired-log.jsonl`.
 
 ## What a PC can allow
@@ -78,7 +79,13 @@ of what ran in `~/.cognitrix/paired-log.jsonl`.
 
 Scheduled tasks can run on a PC too (the **Computer** field on the task). The
 task worker reaches the PC through the web process (`paired-relay.json` in the
-work folder, or `COGNITRIX_INTERNAL_URL`). If the PC is offline, the task waits
+work folder, or `COGNITRIX_INTERNAL_URL`). Docker Compose sets
+`COGNITRIX_RELAY_PORT=8001` on the web container and points the worker at
+`http://web:8001`. This keeps the worker connected when **Only reachable
+through Tailscale** makes the main app listen on loopback. The relay starts
+and stops with the web app, whether launched with `cognitrix --ui web` or
+`uvicorn cognitrix.api.main:app` with app lifespan enabled.
+If the PC is offline, the task waits
 up to 30 minutes (`COGNITRIX_PAIRED_TASK_WAIT_S`), then fails and notifies the
 person.
 

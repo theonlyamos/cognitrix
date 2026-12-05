@@ -28,6 +28,14 @@ describe('ComputerChip', () => {
     expect(onChange).toHaveBeenCalledWith(null);
   });
 
+  it('sends an explicit choice even when a pending read or save could change the displayed value', () => {
+    const onChange = vi.fn();
+    render(<ComputerChip devices={[pc()]} value={null} onChange={onChange} usualIsSandbox onPair={() => {}} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Computer: Sandbox' }));
+    fireEvent.click(screen.getByRole('menuitemradio', { name: /Sandbox/ }));
+    expect(onChange).toHaveBeenCalledWith(null);
+  });
+
   it('offers pairing a computer', () => {
     const onPair = vi.fn();
     render(<ComputerChip devices={[pc()]} value={null} onChange={() => {}} usualIsSandbox={false} onPair={onPair} />);

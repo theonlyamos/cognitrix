@@ -90,6 +90,8 @@ class SwarmRun(Model):
     """Principal key of the person the swarm works for."""
     session_id: str = ''
     """The lead's chat. Empty for a swarm inside a task run."""
+    caller_limit: str | None = None
+    """The initiating turn's restriction, including '' for an unrestricted turn. Older runs have NULL."""
     agent_id: str = ''
     agent_name: str = ''
     title: str = ''

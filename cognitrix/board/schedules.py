@@ -115,9 +115,10 @@ async def list_schedules(user_key: str, board: str = '') -> list[BoardSchedule]:
 async def save_schedule(user_key: str, *, board: str, text: str, to: str = '', kind: str = 'request',
                         when: str = '', days: list[int] | None = None, time: str = '', tz: str = '',
                         thread: str = '', enabled: bool = True, created_by: str = '',
-                        schedule_id: str = '') -> BoardSchedule:
+                        schedule_id: str = '', author: Any = None) -> BoardSchedule:
     service = _service()
     board = service.clean_board(board)
+    await service.swarm_write_limit(user_key, board, author or service.PERSON)
     kind = service.clean_kind(kind or 'request')
     text = str(text or '').strip()
     if not text:

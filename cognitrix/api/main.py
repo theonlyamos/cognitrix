@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from ..app_settings import get as app_setting
+from ..computer.paired.relay import relay_listener
 from ..config import FRONTEND_BUILD_DIR, initialize_database, settings
 from ..media.staging import (
     start_attachment_maintenance,
@@ -167,7 +168,8 @@ async def lifespan(app: FastAPI):
         except Exception:
             import logging
             logging.getLogger('cognitrix.log').exception('Tailscale did not start')
-        yield
+        async with relay_listener(app):
+            yield
     finally:
         try:
             from ..tailscale import service as tailscale_service

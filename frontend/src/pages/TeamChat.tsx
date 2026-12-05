@@ -17,34 +17,19 @@ import { parseChatEntries, toChatMessages, type BackendChatEntry } from '@/lib/t
 import { cn } from '@/lib/utils';
 import { getSendKey, isSendKey } from '@/lib/preferences';
 import { SendKeyHint } from '@/components/SendKeyHint';
+import { useApprovalResponse, type ApprovalRequest } from '@/hooks/useApprovalResponse';
 import { useApprovalSeen } from '@/hooks/useApprovalSeen';
 import { setViewingChat } from '@/lib/chatPresence';
 import { CHATS_EDITED, chatsStale, setChatNav, type ChatsEditedDetail } from '@/lib/chatNav';
 import { tr } from '@/lib/i18n';
-import { AccessRequestCard, type AccessGrant, type AccessRequest } from '@/components/AccessRequestCard';
+import { ChatApprovalCard } from '@/components/ChatApprovalCard';
+import { AccessRequestCard } from '@/components/AccessRequestCard';
 
 interface Member { id: string; name: string; handle: string; lead: boolean; provider?: string | null; model?: string | null }
 interface ChatSummary { id: string; title: string; updated_at?: string | null; running: boolean }
 interface RunSummary { run_id: string; history_len?: number; prompt?: string }
 interface ChatsResponse { team: { id: string; name: string; leader_id?: string | null }; members: Member[]; chats: ChatSummary[] }
 interface ChatDetail extends ChatSummary { messages: BackendChatEntry[]; run?: RunSummary | null }
-
-interface ApprovalRequest {
-  request_id: string;
-  tool_name: string;
-  params?: Record<string, unknown>;
-  risk_level: string;
-  details?: string;
-  /** A full-shell command: the card offers "allow all commands in this chat". */
-  full_shell?: boolean;
-  /** A background action in an app window: the card offers to stop asking about that app. */
-  app?: { key: string; label: string };
-  /** Takes over the screen: asked every time, so nothing to remember. */
-  always_ask?: boolean;
-  always?: { kind: 'tool' | 'command'; label: string; computer?: string };
-  /** Request Access: the agent asks for a tool or connected app it doesn't have. */
-  access?: AccessRequest & { agent?: string };
-}
 
 interface RunEvent {
   type: string;
@@ -134,8 +119,9 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
   const [status, setStatus] = useState<string | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
-  const [question, setQuestion] = useState<QuestionRequest | null>(null);
+  const respondApproval = useApprovalResponse(setApprovals);
   useApprovalSeen(approvals);
+  const [question, setQuestion] = useState<QuestionRequest | null>(null);
   useEffect(() => {
     setViewingChat(chatId);
     setChatNav({ activeChatId: chatId });
@@ -436,15 +422,6 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     window.addEventListener(CHATS_EDITED, onEdited);
     return () => window.removeEventListener(CHATS_EDITED, onEdited);
   }, [loadInfo, setParams]);
-
-  const respondApproval = useCallback(async (requestId: string, approved: boolean, remember = false, rememberShell = false, rememberApp?: 'chat' | 'always', always = false, grant?: AccessGrant) => {
-    setApprovals((prev) => prev.filter((a) => a.request_id !== requestId));
-    try {
-      await api.post('/agents/approval', { request_id: requestId, approved, remember, ...(rememberShell ? { remember_shell: true } : {}), ...(rememberApp ? { remember_app: rememberApp } : {}), ...(always ? { always: true } : {}), ...(grant ? { grant } : {}) });
-    } catch {
-      /* the turn times out server-side if this never lands */
-    }
-  }, []);
 
   const questionAction = useCallback(async (
     current: QuestionRequest,
@@ -767,15 +744,15 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
           )}
 
           {approvals.map((a) => a.access ? (
-            <div key={a.request_id} role="alert" className="mx-auto my-4 w-[calc(100%-3rem)] max-w-[720px]">
+            <ChatApprovalCard key={a.request_id} approval={a}>
               <AccessRequestCard
                 access={a.access}
                 agentName={a.access.agent || undefined}
                 onAnswer={(grant) => void respondApproval(a.request_id, !!grant, false, false, undefined, false, grant ?? undefined)}
               />
-            </div>
+            </ChatApprovalCard>
           ) : (
-            <div key={a.request_id} role="alert" className="mx-auto my-4 w-[calc(100%-3rem)] max-w-[720px]">
+            <ChatApprovalCard key={a.request_id} approval={a}>
               <PanelCard
                 tone="danger"
                 tag={<>{tr('ui.home.approval')}</>}
@@ -815,7 +792,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
                   <pre className="max-h-40 overflow-auto rounded border border-line bg-panel-2 p-2 font-mono text-[11px] text-fg-dim">{JSON.stringify(a.params, null, 2)}</pre>
                 ) : undefined}
               </PanelCard>
-            </div>
+            </ChatApprovalCard>
           ))}
         </div>
 

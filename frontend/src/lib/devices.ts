@@ -107,12 +107,31 @@ export interface ChatComputer {
   device: PairedDevice | null;
 }
 
+// Keep choices in click order for each chat, including across navigation.
+const computerSaves = new Map<string, Promise<ChatComputer>>();
+
+export function pendingChatComputerSave(sessionId: string) {
+  return computerSaves.get(sessionId);
+}
+
 export async function getChatComputer(sessionId: string): Promise<ChatComputer> {
+  // Read the saved choice even if the most recent attempt failed.
+  await pendingChatComputerSave(sessionId)?.catch(() => {});
   return (await api.get<ChatComputer>(`/computer/devices/chats/${encodeURIComponent(sessionId)}`)).data;
 }
 
 export async function setChatComputer(sessionId: string, computer: string | null): Promise<ChatComputer> {
-  return (await api.put<ChatComputer>(`/computer/devices/chats/${encodeURIComponent(sessionId)}`, { computer })).data;
+  const save = async () => (await api.put<ChatComputer>(
+    `/computer/devices/chats/${encodeURIComponent(sessionId)}`, { computer },
+  )).data;
+  const previous = pendingChatComputerSave(sessionId);
+  const pending = previous ? previous.then(save, save) : save();
+  computerSaves.set(sessionId, pending);
+  try {
+    return await pending;
+  } finally {
+    if (pending === pendingChatComputerSave(sessionId)) computerSaves.delete(sessionId);
+  }
 }
 
 export const platformLabel = (platform: string) => {

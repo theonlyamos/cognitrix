@@ -190,6 +190,25 @@ async def test_live_and_finished_turns_are_left_alone(db, world):
     assert (await resume.ChatTurnLease.get(done_lease.id)).status == 'ended'
 
 
+async def test_recovery_keeps_a_follow_up_senders_limit(db, world, monkeypatch):
+    from cognitrix.safety.caller_limits import of_turn
+    from cognitrix.sessions import agent_chats
+    from cognitrix.sessions.base import Session
+
+    chat = await _session([{'role': 'User', 'type': 'text', 'content': 'summarize'}])
+    await agent_chats.bump_exchanges(chat, caller_limit='channel:c1')
+    await _lease(chat, kind='agent')
+    seen = []
+
+    async def record(self, message, agent, **kwargs):
+        seen.append(of_turn())
+
+    monkeypatch.setattr(Session, '__call__', record)
+    assert await resume.recover_pass() == 1
+    await _settle()
+    assert seen == ['channel:c1']
+
+
 async def test_the_desktop_engine_picks_up_its_previous_run_at_once(db, world, monkeypatch):
     monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
     session = await _session([{'role': 'User', 'type': 'text', 'content': 'go'}])
