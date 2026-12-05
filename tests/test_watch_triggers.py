@@ -35,7 +35,8 @@ async def _trigger(kind, target='', **kw):
 
 
 async def _events(trigger):
-    rows = await TriggerEvent.find({'trigger_id': str(trigger.id), 'status': PENDING}) or []
+    # Oldest first: without a sort a server database returns rows in any order.
+    rows = await TriggerEvent.find({'trigger_id': str(trigger.id), 'status': PENDING}, sort='created_at') or []
     return [json.loads(row.payload) for row in rows]
 
 
