@@ -7,7 +7,7 @@ import sys
 
 from cognitrix.common.encoding import ensure_utf8_stdio
 
-from .args import get_arguments
+from .args import get_arguments, serves_web_ui
 
 WARNING = """\
 !! --dangerously-skip-permissions: nothing will ask for approval in this run.
@@ -27,8 +27,7 @@ def _skip_permissions(args) -> None:
     queues for a worker carry the same answer. Never for the web server:
     other people's chats would get it too.
     """
-    if str(getattr(args, 'ui', '') or '').lower() == 'web' and not (
-            getattr(args, 'prompt', '') or getattr(args, 'prompt_file', '')):
+    if serves_web_ui(args):
         print('--dangerously-skip-permissions is ignored with --ui web: it would answer '
               "approvals for everyone's chats on the server.", file=sys.stderr)
         return

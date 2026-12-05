@@ -210,3 +210,10 @@ def get_arguments():
     parser.set_defaults(func=start)
 
     return parser.parse_args()
+
+
+def serves_web_ui(args) -> bool:
+    """True when this run starts the web server: `--ui web` with no one-shot
+    prompt (-p / --prompt-file), which always wins and runs headless."""
+    one_shot = bool(getattr(args, 'prompt', '') or getattr(args, 'prompt_file', ''))
+    return str(getattr(args, 'ui', '') or '').lower() == 'web' and not one_shot

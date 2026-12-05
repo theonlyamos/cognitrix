@@ -2,6 +2,7 @@
 User interface components and initialization.
 """
 import logging
+import sys
 
 logger = logging.getLogger('cognitrix.log')
 
@@ -23,8 +24,12 @@ async def dispatch_verified_websocket(manager, websocket, token, verify_token):
     await websocket.close(code=4003, reason='Unauthorized')
 
 
-async def start_web_ui(agent):
-    """Initialize and start the web UI."""
+async def start_web_ui(agent, first_run: bool = False):
+    """Initialize and start the web UI.
+
+    first_run: no provider key yet; once the server is listening, say where
+    to finish setting up.
+    """
     import uvicorn
     from dotenv import load_dotenv
     from fastapi import Query, WebSocket
@@ -68,7 +73,17 @@ async def start_web_ui(agent):
     host = "127.0.0.1" if get_bool('COGNITRIX_LISTEN_LOCAL', False) else "0.0.0.0"  # noqa: S104
     config = uvicorn.Config(app, host=host, port=8000, log_level="info")
     server = uvicorn.Server(config)
-    await server.serve()
+    if not first_run:
+        await server.serve()
+        return
+    import asyncio
+    serving = asyncio.create_task(server.serve())
+    while not server.started and not serving.done():
+        await asyncio.sleep(0.1)
+    if server.started:
+        print(f"Open http://localhost:{config.port} to create your account and set up your assistant.",
+              file=sys.stderr, flush=True)
+    await serving
 
 
 async def prompt_agent(assistant, prompt):

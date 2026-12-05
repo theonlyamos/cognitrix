@@ -14,8 +14,8 @@ on:
       - scripts/bundle_webui.py
       - scripts/check_installed_webui.py
       - cognitrix/config.py
-      - cognitrix/cli/core.py
-      - cognitrix/cli/ui.py
+      - cognitrix/cli/**
+      - cognitrix/api/routes/sessions.py
       - cognitrix/api/main.py
       - frontend/**
       - .github/workflows/python-publish.yml
