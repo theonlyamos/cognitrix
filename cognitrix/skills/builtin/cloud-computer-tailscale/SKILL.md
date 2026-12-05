@@ -70,7 +70,17 @@ The public address (Funnel) is not needed for any of this.
    curl -fsSL https://tailscale.com/install.sh | sh
    sudo tailscale up
    ```
-   Open the login link it prints. Then `tailscale status` should list the server, and
+   Two ways to sign it in to the person's tailnet:
+   - **Login link** (easiest for one machine): `tailscale up` prints a link. The person opens it in any
+     browser where they are signed in to Tailscale and approves the machine.
+   - **Auth key** (for scripts or machines that get rebuilt): the person makes a one-time key in
+     Tailscale's admin page (Settings › Keys) and runs `sudo tailscale up --auth-key=tskey-...` on the
+     machine. They should type it there, not paste it in the chat.
+
+   Joining the tailnet only puts the machine on the person's private network. It is not the same as
+   adding it under "Devices agents may use" in Cognitrix (the optional extra below).
+
+   Then `tailscale status` should list the server, and
    `curl -sI https://<server>.<tailnet>.ts.net` should answer.
    - A machine signed in as a person has a key that expires (180 days by default). For a server, either
      turn off key expiry for it in Tailscale's admin page, or join it with a tag
