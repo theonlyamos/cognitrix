@@ -5919,6 +5919,9 @@ const uiEn = {
   "ui.whatsNew.versionVersion_bd01": "VERSION {version}",
   "ui.whatsNew.whatSNew": "WHAT'S NEW",
   "ui.whatsNew.whatSNewInCognitrix": "What's new in Cognitrix",
+  "ui.taskDetail.deviceOffline": "{name} (offline)",
+  "ui.taskDetail.runsOn": "Runs on",
+  "ui.taskDetail.runsOnTitle": "The device that runs this task. If it's offline for 10 minutes when a run is due, another of your devices runs it.",
 } as const;
 
 export default uiEn;

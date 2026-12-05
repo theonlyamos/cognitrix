@@ -33,6 +33,7 @@ import {
   type TaskRunEvent,
 } from '@/lib/task-run-events';
 import { tr, dateLocale } from '@/lib/i18n';
+import { devicesApi, type SyncDevice } from '@/lib/syncDevices';
 
 interface TaskData {
   id?: string;
@@ -53,6 +54,8 @@ interface TaskData {
   report_only_on?: string | null;
   report_to_effective?: string;
   result_artifact?: string | null;
+  /** The device of the person's group that runs it (devices/homes.py). */
+  home_device?: string | null;
 }
 
 const TRIGGER_LABEL: Record<string, string> = {
@@ -854,6 +857,23 @@ export default function TaskDetail() {
   };
 
   const hasSchedule = !!(task?.schedule_at || task?.schedule_interval || task?.schedule_cron);
+  // The person's device group: a task runs on its home device (shown once there's another device).
+  const [groupDevices, setGroupDevices] = useState<SyncDevice[]>([]);
+  useEffect(() => {
+    devicesApi.status()
+      .then((s) => setGroupDevices(s.grouped && s.mine ? s.devices.filter((d) => !d.removed_at) : []))
+      .catch(() => {});
+  }, []);
+  const [homeError, setHomeError] = useState('');
+  const changeHome = async (device: string) => {
+    setHomeError('');
+    try {
+      await api.post(`/tasks/${taskId}/home`, { device });
+      refetch();
+    } catch (err) {
+      setHomeError(errorMessage(err));
+    }
+  };
 
   const toggleSchedule = async () => {
     if (!taskId) return;
@@ -1182,6 +1202,25 @@ export default function TaskDetail() {
             >
               {tr('ui.taskDetail.madeByAgent', { agent: task.created_by.agent_name || tr('ui.taskDetail.anAgent') })}
             </span>
+          )}
+          {groupDevices.length > 1 && task && (
+            <label
+              className="sr-only items-center gap-1 font-mono text-[10.5px] text-fg-dim md:not-sr-only md:flex"
+              title={homeError || tr('ui.taskDetail.runsOnTitle')}
+            >
+              {tr('ui.taskDetail.runsOn')}
+              <select
+                value={task.home_device || groupDevices.find((d) => d.this)?.id || ''}
+                onChange={(e) => void changeHome(e.target.value)}
+                className={cn('rounded border border-line bg-transparent px-1 py-0.5 text-fg', homeError && 'border-warn-ink')}
+              >
+                {groupDevices.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.this || d.online ? d.name : tr('ui.taskDetail.deviceOffline', { name: d.name })}
+                  </option>
+                ))}
+              </select>
+            </label>
           )}
           {hasSchedule && (
             <span className="sr-only font-mono text-[10.5px] text-fg-dim md:not-sr-only" title={tr('ui.taskDetail.schedule')}>

@@ -60,6 +60,9 @@ class Rule:
     ownerless: bool = False
     match_key: Callable[[dict[str, Any]], str] | None = None
     skip_if: tuple[str, ...] = ()
+    # A column naming the row's home device (the one that runs it, see
+    # devices/homes.py): set to the device that first sends the row.
+    home: str = ''
 
 
 @cache
@@ -217,6 +220,12 @@ RULES: dict[str, Rule] = {r.table: r for r in (
     Rule('memory_profiles', owner='user_id', singleton=True),
     Rule('memory_settings', owner='user_id', singleton=True),
     Rule('theme_settings', owner='user_id', singleton=True),
+    # Tasks and their triggers: every device lists them; the task's home
+    # device runs it (devices/homes.py). Its paired PC and its process are
+    # this install's; an API key it reports with is too.
+    Rule('tasks', owner='owner_id', local=frozenset({'pid', 'computer', 'callback_key_id'}), home='home_device'),
+    # A webhook's new secret is shown once, on the device that made it.
+    Rule('task_triggers', owner='owner_id', local=frozenset({'pending_secret', 'pending_secret_until'})),
 )}
 
 

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -290,10 +290,15 @@ async def poll_mail_triggers(now: datetime | None = None) -> int:
         if not trigger.enabled or (trigger.checked_at and trigger.checked_at > due_before):
             continue
         task = await Task.get(trigger.task_id)
+        from cognitrix.devices import homes
+        if task is None and homes.grouped():
+            continue  # its task may not have reached this device yet
         if task is None or task.deleted_at:
             # Its task is gone: stop reading the owner's mail for it.
             await TaskTrigger.update_one({'id': trigger.id}, {'enabled': False})
             continue
+        if not homes.runs_here(task, trigger.checked_at, now.replace(tzinfo=UTC).timestamp()):
+            continue  # the task's home device checks it (devices/homes.py)
         from cognitrix.tasks.trigger_service import still_allowed
 
         if not await still_allowed(trigger, task):

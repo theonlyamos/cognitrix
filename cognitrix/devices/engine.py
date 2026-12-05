@@ -501,8 +501,19 @@ class Engine:
             conn.close()
         return out
 
+    def _stamp_homes(self, conn, tables: set[str]) -> None:
+        """A row going out for the first time without a home device gets this
+        one: the device that made it runs it (devices/homes.py)."""
+        for rule in RULES.values():
+            if not rule.home or rule.table not in tables or rule.home not in self.columns(conn, rule.table):
+                continue
+            conn.execute(f'UPDATE {_q(rule.table)} SET {_q(rule.home)} = ? '
+                         f'WHERE ({_q(rule.home)} IS NULL OR {_q(rule.home)} = \'\') '
+                         'AND id IN (SELECT row_id FROM syncdirty WHERE tbl = ?)', (self.me, rule.table))
+
     def _capture_locked(self, conn, limit: int | None = None) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
+        self._stamp_homes(conn, self._tables(conn))
         sql = 'SELECT tbl, row_id FROM syncdirty' + (' LIMIT ?' if limit else '')
         dirty = conn.execute(sql, (limit,) if limit else ()).fetchall()
         if not dirty:

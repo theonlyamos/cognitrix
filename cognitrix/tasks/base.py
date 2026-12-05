@@ -149,6 +149,11 @@ class Task(Model):
     """One of the owner's paired PCs the run works on (its shell, files and
     apps), or None for the agent's usual computer. See computer/paired."""
 
+    home_device: str | None = None
+    """The device of the person's device group that runs this task: the one
+    it was made on (cognitrix/devices/homes.py). Another device takes a due
+    run over when this one has been offline for 10 minutes."""
+
     standing_agent_id: str | None = None
     """Set on the home task of a standing assistant (tasks/standing.py): the
     agent whose brief this task checks in on. Its runs are read-only."""

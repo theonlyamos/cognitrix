@@ -5920,6 +5920,9 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.terminal.terminals": "Terminales",
   "ui.terminal.whereNewTerminalsOpen": "Dónde se abren las nuevas terminales",
   "ui.terminal.yourOwnShell": "Tu propio shell, en la carpeta de este chat",
+  "ui.taskDetail.deviceOffline": "{name} (sin conexión)",
+  "ui.taskDetail.runsOn": "Se ejecuta en",
+  "ui.taskDetail.runsOnTitle": "El dispositivo que ejecuta esta tarea. Si lleva 10 minutos sin conexión cuando toca una ejecución, la ejecuta otro de tus dispositivos.",
 };
 
 export default ui;

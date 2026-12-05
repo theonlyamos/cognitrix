@@ -97,9 +97,28 @@ keeps what it had. **Leave group** does the same from the device itself; the
 devices that were offline then are named, so you can remove it on each of them
 (they would otherwise keep listing it).
 
+## Tasks run on their home device
+
+Your tasks and their triggers are on every device. Each one runs on its home
+device: the device it was made on, shown as **Runs on** at the top of the
+task's page, where you can pick another. Its schedule, its agent's wake-ups
+and its mail, page, feed, folder and calendar checks run there. A webhook
+runs the task on whichever device it was sent to.
+
+If the home device has been offline for 10 minutes when a run is due, the
+first of your other devices that's around runs it instead (once it has been
+due for 10 minutes), so a run isn't lost to a device that's switched off.
+Two devices that can't reach each other may both run it then.
+
+The morning brief, the nightly chat review and memory tidy run on one device:
+the first device of the group that's around.
+
+A task's run history stays on the device that ran it for now.
+
 ## Not yet
 
-Coming in the next phases: choosing which device runs a chat turn, task home
-devices with take-over, files, keys and saved sign-ins sealed for the group,
-using a paired device as a computer, and moving today's paired PCs over. Until
-then [Pair your PC](pair-your-pc.md) still works as before.
+Coming in the next phases: keys and saved sign-ins sealed for the group, a
+chat's own files (attachments and files its agent makes) fetched from the
+device that has them, using a paired device as a computer, and moving today's
+paired PCs over. Until then [Pair your PC](pair-your-pc.md) still works as
+before.

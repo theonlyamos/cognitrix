@@ -5920,6 +5920,9 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.terminal.terminals": "Terminaux",
   "ui.terminal.whereNewTerminalsOpen": "Où s'ouvrent les nouveaux terminaux",
   "ui.terminal.yourOwnShell": "Votre propre shell, dans le dossier de cette discussion",
+  "ui.taskDetail.deviceOffline": "{name} (hors ligne)",
+  "ui.taskDetail.runsOn": "S’exécute sur",
+  "ui.taskDetail.runsOnTitle": "L’appareil qui exécute cette tâche. S’il est hors ligne depuis 10 minutes quand une exécution est prévue, un autre de vos appareils l’exécute.",
 };
 
 export default ui;

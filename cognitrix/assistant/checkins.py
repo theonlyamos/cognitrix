@@ -269,6 +269,9 @@ async def proactive_tick(now: datetime | None = None) -> None:
     if time.monotonic() - _last_tick < TICK_EVERY_S:
         return
     _last_tick = time.monotonic()
+    from cognitrix.devices import homes
+    if not homes.jobs_here():
+        return  # another device of the person's group runs these (devices/homes.py)
     try:
         assistants = await main_assistants()
     except Exception:

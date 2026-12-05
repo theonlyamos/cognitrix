@@ -30,7 +30,7 @@ import logging
 import os
 import re
 import uuid
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -542,9 +542,14 @@ async def poll_watch_triggers(now: datetime | None = None) -> int:
             if not trigger.enabled or (trigger.checked_at and trigger.checked_at > due_before):
                 continue
             task = await Task.get(trigger.task_id)
+            from cognitrix.devices import homes
+            if task is None and homes.grouped():
+                continue  # its task may not have reached this device yet
             if task is None or task.deleted_at:
                 await TaskTrigger.update_many({'id': trigger.id}, {'enabled': False})
                 continue
+            if not homes.runs_here(task, trigger.checked_at, now.replace(tzinfo=UTC).timestamp()):
+                continue  # the task's home device checks it (devices/homes.py)
             from cognitrix.tasks.trigger_service import still_allowed
 
             if not await still_allowed(trigger, task):

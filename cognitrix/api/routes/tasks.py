@@ -6,7 +6,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
 from cognitrix.agents.access import can_edit, can_view, is_admin
@@ -749,7 +749,7 @@ async def save_task(request: Request, task: Task, background_tasks: BackgroundTa
         # carry them over instead of silently wiping them.
         for field in ('callback_url', 'callback_key_id', 'notes', 'max_runs_per_day', 'swarm', 'read_memory',
                       'report_to', 'report_only_on', 'result_artifact', 'computer', 'project_id',
-                      'done_when'):
+                      'done_when', 'home_device'):
             if field not in task.model_fields_set:
                 setattr(task, field, getattr(stored, field))
         if not respecified:
@@ -761,6 +761,11 @@ async def save_task(request: Request, task: Task, background_tasks: BackgroundTa
             if toggling:
                 task.schedule_enabled = desired_enabled
                 task.next_run_at = compute_next_run(task) if desired_enabled else None
+    if 'home_device' in task.model_fields_set and task.home_device:
+        # Another device of the person's group runs it (devices/homes.py).
+        from cognitrix.devices import homes
+        if not homes.is_member(task.home_device):
+            raise HTTPException(status_code=400, detail="That device isn't in your device group.")
 
     # Scheduling executes the orchestrator later — same rule as autostart:
     # 'run' scope + allowlists for API keys. Covers (re)defining a schedule,
@@ -1168,6 +1173,24 @@ async def cancel_task(task_id: str, ctx: AuthContext = Depends(get_auth_context)
 
 class ScheduleToggle(BaseModel):
     enabled: bool
+
+
+class HomeDeviceBody(BaseModel):
+    device: str = Field(max_length=64)
+
+
+@tasks_api.post('/{task_id}/home')
+async def set_home_device(task_id: str, body: HomeDeviceBody, ctx: AuthContext = Depends(get_auth_context)):
+    """Pick the device of the person's group that runs this task (devices/homes.py)."""
+    from cognitrix.devices import homes
+
+    task = await _require_task_edit(await _visible_task(task_id), ctx)
+    if ctx.api_key is not None:
+        raise HTTPException(status_code=403, detail="Only the person can move a task to another device")
+    if not homes.is_member(body.device):
+        raise HTTPException(status_code=400, detail="That device isn't in your device group.")
+    await Task.update_one({'id': task.id}, {'home_device': body.device})
+    return {'home_device': body.device, 'home_device_name': homes.name(body.device)}
 
 
 @tasks_api.post('/{task_id}/schedule')

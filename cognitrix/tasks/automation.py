@@ -419,6 +419,9 @@ async def fire_due_wakes(now: datetime | None = None) -> int:
                 continue
             if datetime.fromisoformat(task.wake_at) > now:
                 continue
+            from cognitrix.devices import homes
+            if not homes.runs_here(task, task.wake_at, now.replace(tzinfo=UTC).timestamp()):
+                continue  # its home device wakes it (devices/homes.py)
             cleared = {field: None for field in WAKE_FIELDS}
             cleared['wake_pending'] = False
             claimed = await Task.update_one(
