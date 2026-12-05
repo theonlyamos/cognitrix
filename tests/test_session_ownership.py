@@ -151,6 +151,7 @@ async def test_rest_create_rejects_server_authored_execution_fields(
     assert saved == []
 
 
+@pytest.mark.relational
 async def test_sqlite_schema_migrates_session_owner_column(tmp_path):
     from odbms import DBMS
 
@@ -700,40 +701,17 @@ async def test_mongodb_startup_creates_all_ownership_indexes():
 
     calls = []
 
-    class Collection:
-        async def create_index(self, keys, **options):
-            calls.append((keys, options))
-            return options['name']
+    async def create_index(table, columns, unique=False, name=None):
+        calls.append((table, columns, unique, name))
 
-    collection = Collection()
-    database = SimpleNamespace(
-        dbms='mongodb',
-        db={'session_ownerships': collection},
-    )
+    database = SimpleNamespace(dbms='mongodb', create_index=create_index)
 
     await _ensure_critical_indexes(database, 'session_ownerships')
 
     assert calls == [
-        (
-            [('session_id', 1)],
-            {
-                'name': 'ux_session_ownerships_session_id',
-                'unique': True,
-            },
-        ),
-        (
-            [('user_id', 1), ('agent_id', 1)],
-            {'name': 'ix_session_ownerships_owner_agent'},
-        ),
-        (
-            [('updated_at', 1)],
-            {
-                'name': 'ix_session_ownerships_reconciliation',
-                'partialFilterExpression': {
-                    'reservations.0': {'$exists': True},
-                },
-            },
-        ),
+        ('session_ownerships', ['session_id'], True, 'ux_session_ownerships_session_id'),
+        ('session_ownerships', ['user_id', 'agent_id'], False, 'ix_session_ownerships_owner_agent'),
+        ('session_ownerships', ['updated_at'], False, 'ix_session_ownerships_reconciliation'),
     ]
 
 

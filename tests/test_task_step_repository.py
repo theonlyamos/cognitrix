@@ -32,6 +32,9 @@ from cognitrix.tasks.run import TaskRun, TaskRunHead, TaskRunStatus
 from cognitrix.tasks.runtime import AgentRuntimeSnapshot, LLMRuntimeSnapshot
 from cognitrix.tasks.step import TaskRunStep, TaskRunStepStatus
 
+# Task runs need a relational database: the run repository refuses MongoDB.
+pytestmark = pytest.mark.relational
+
 FUTURE_LEASE = datetime(2999, 1, 1, tzinfo=UTC).replace(
     tzinfo=None
 ).strftime("%Y-%m-%d %H:%M:%S")

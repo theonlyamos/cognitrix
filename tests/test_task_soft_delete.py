@@ -13,6 +13,9 @@ from cognitrix.tasks.events import TaskRunEvent
 from cognitrix.tasks.repository import RunRepository, _insert_with_explicit_id
 from cognitrix.tasks.run import TaskRun, TaskRunHead, TaskRunStatus
 
+# Task runs need a relational database: the run repository refuses MongoDB.
+pytestmark = pytest.mark.relational
+
 _CTX = AuthContext(user=SimpleNamespace(id='user-1'), api_key=None)
 
 

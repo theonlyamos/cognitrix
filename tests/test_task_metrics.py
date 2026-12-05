@@ -234,6 +234,7 @@ async def test_phase_metric_cost_round_trips_through_sqlite(tmp_path):
     assert restored.cost_usd == Decimal("0.0042")
 
 
+@pytest.mark.relational
 @pytest.mark.asyncio
 async def test_repository_records_metric_only_with_live_lease(metric_repository_db):
     from cognitrix.tasks.metrics import TaskRunPhaseMetric
@@ -269,6 +270,7 @@ async def test_repository_records_metric_only_with_live_lease(metric_repository_
     assert stored.cost_usd == Decimal("0.0042")
 
 
+@pytest.mark.relational
 @pytest.mark.asyncio
 async def test_recovery_fences_metric_insert_after_worker_preflight(
     metric_repository_db,

@@ -20,6 +20,7 @@ def _no_base_table(monkeypatch, created=None):
     monkeypatch.setattr(Model, 'create_table_async', classmethod(create_base))
 
 
+@pytest.mark.relational
 async def test_ensure_schema_creates_the_document_and_artifact_tables(tmp_path):
     from cognitrix import config
     from cognitrix.artifacts import Artifact, DocumentArtifact
@@ -103,35 +104,21 @@ async def test_document_schema_creates_mongodb_indexes(monkeypatch):
 
     created = []
 
-    class Collection:
-        async def create_index(self, keys, **kwargs):
-            created.append((keys, kwargs))
-
-    class MongoDatabase:
-        def __getitem__(self, _table):
-            return Collection()
+    async def create_index(table, columns, unique=False, name=None):
+        created.append((table, columns, unique, name))
 
     _no_base_table(monkeypatch, created)
-    monkeypatch.setattr(DBMS, 'Database', SimpleNamespace(dbms='mongodb', db=MongoDatabase()))
+    monkeypatch.setattr(DBMS, 'Database', SimpleNamespace(dbms='mongodb', create_index=create_index))
 
     await DocumentArtifact.create_table_async()
 
     table = DocumentArtifact.table_name()
     assert created == [
         ('base', DocumentArtifact),
-        ([('storage_key', 1)], {
-            'name': f'ux_{table}_storage_key',
-            'unique': True,
-        }),
-        ([('session_id', 1), ('user_id', 1), ('agent_id', 1)], {
-            'name': f'ix_{table}_owner',
-        }),
-        ([('status', 1), ('expires_at', 1)], {
-            'name': f'ix_{table}_reconcile',
-        }),
-        ([('promotion_token', 1)], {
-            'name': f'ix_{table}_promotion_token',
-        }),
+        (table, ['storage_key'], True, f'ux_{table}_storage_key'),
+        (table, ['session_id', 'user_id', 'agent_id'], False, f'ix_{table}_owner'),
+        (table, ['status', 'expires_at'], False, f'ix_{table}_reconcile'),
+        (table, ['promotion_token'], False, f'ix_{table}_promotion_token'),
     ]
 
 

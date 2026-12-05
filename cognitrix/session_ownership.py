@@ -101,28 +101,9 @@ async def _ensure_critical_indexes(database, table: str) -> None:
         return
 
     if dbms == 'mongodb':
-        mongo_database = getattr(database, 'db', None)
-        if mongo_database is None:
-            raise RuntimeError(
-                'cannot guarantee SessionOwnership indexes: MongoDB is unavailable'
-            )
-        collection = mongo_database[table]
-        await collection.create_index(
-            [('session_id', 1)],
-            name=unique_name,
-            unique=True,
-        )
-        await collection.create_index(
-            [('user_id', 1), ('agent_id', 1)],
-            name=owner_name,
-        )
-        await collection.create_index(
-            [('updated_at', 1)],
-            name=reconciliation_name,
-            partialFilterExpression={
-                'reservations.0': {'$exists': True},
-            },
-        )
+        await database.create_index(table, ['session_id'], unique=True, name=unique_name)
+        await database.create_index(table, ['user_id', 'agent_id'], name=owner_name)
+        await database.create_index(table, ['updated_at'], name=reconciliation_name)
         return
 
     if dbms == 'mysql':

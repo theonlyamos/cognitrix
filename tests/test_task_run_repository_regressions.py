@@ -19,6 +19,9 @@ from cognitrix.tasks.repository import (
 )
 from cognitrix.tasks.run import TaskRun, TaskRunHead, TaskRunStatus
 
+# Task runs need a relational database: the run repository refuses MongoDB.
+pytestmark = pytest.mark.relational
+
 
 EXPIRED_LEASE = datetime(2000, 1, 1, tzinfo=timezone.utc).replace(
     tzinfo=None

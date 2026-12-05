@@ -47,15 +47,23 @@ _SERVER_DATABASE_URL = _os.environ.get('COGNITRIX_TEST_DATABASE_URL', '')
 
 def pytest_configure(config):
     config.addinivalue_line('markers', 'sqlite_only: reads the SQLite file directly; skipped on a server database')
+    config.addinivalue_line(
+        'markers',
+        'relational: needs SQL or a feature that refuses MongoDB (task runs); skipped on MongoDB',
+    )
 
 
 def pytest_collection_modifyitems(config, items):
     if not _SERVER_DATABASE_URL:
         return
     skip = pytest.mark.skip(reason='reads the SQLite file directly')
+    relational = pytest.mark.skip(reason='needs a relational database')
+    mongodb = _SERVER_DATABASE_URL.startswith('mongodb')
     for item in items:
         if item.get_closest_marker('sqlite_only'):
             item.add_marker(skip)
+        elif mongodb and item.get_closest_marker('relational'):
+            item.add_marker(relational)
 
 
 if _SERVER_DATABASE_URL:

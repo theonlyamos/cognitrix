@@ -112,27 +112,10 @@ class DocumentArtifact(Model):
             )
             return
         if dbms == 'mongodb':
-            mongo_database = getattr(database, 'db', None)
-            if mongo_database is None:
-                raise RuntimeError('MongoDB document metadata is unavailable')
-            collection = mongo_database[table]
-            await collection.create_index(
-                [('storage_key', 1)],
-                name=f'ux_{table}_storage_key',
-                unique=True,
-            )
-            await collection.create_index(
-                [('session_id', 1), ('user_id', 1), ('agent_id', 1)],
-                name=f'ix_{table}_owner',
-            )
-            await collection.create_index(
-                [('status', 1), ('expires_at', 1)],
-                name=f'ix_{table}_reconcile',
-            )
-            await collection.create_index(
-                [('promotion_token', 1)],
-                name=f'ix_{table}_promotion_token',
-            )
+            await database.create_index(table, ['storage_key'], unique=True, name=f'ux_{table}_storage_key')
+            await database.create_index(table, ['session_id', 'user_id', 'agent_id'], name=f'ix_{table}_owner')
+            await database.create_index(table, ['status', 'expires_at'], name=f'ix_{table}_reconcile')
+            await database.create_index(table, ['promotion_token'], name=f'ix_{table}_promotion_token')
             return
         if dbms == 'mysql':
             await cls._create_mysql_indexes(database, table)

@@ -9,6 +9,9 @@ import pytest
 from cognitrix.tasks.events import TaskRunEvent
 from cognitrix.tasks.run import TaskRun, TaskRunHead, TaskRunStatus
 
+# Task runs need a relational database: the run repository refuses MongoDB.
+pytestmark = pytest.mark.relational
+
 
 def _repository_api():
     """Import inside each test so the missing Task 2 module is a RED failure,

@@ -18,6 +18,9 @@ from cognitrix.tasks.run import TaskRun, TaskRunHead, TaskRunStatus
 from cognitrix.tasks.runtime import build_runtime_snapshot
 from cognitrix.tasks.step import TaskRunStep, TaskRunStepStatus
 
+# Task runs need a relational database: the run repository refuses MongoDB.
+pytestmark = pytest.mark.relational
+
 
 @pytest.fixture
 async def orchestration_db(tmp_path):

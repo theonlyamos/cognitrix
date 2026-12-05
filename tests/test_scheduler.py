@@ -495,6 +495,7 @@ async def test_toggle_enable_write_key_403(sched_db):
     assert exc.value.status_code == 403
 
 
+@pytest.mark.relational
 async def test_enqueue_partial_write_preserves_concurrent_claim(sched_db, monkeypatch):
     """_enqueue_task_start must not full-row-save: a concurrent scheduler
     claim (next_run_at advance) written between fetch and start survives."""
@@ -518,6 +519,7 @@ async def test_enqueue_partial_write_preserves_concurrent_claim(sched_db, monkey
     assert fresh.next_run_at == '2030-06-01 12:05:00'  # claim survived
 
 
+@pytest.mark.relational
 async def test_enqueue_persists_queued_run_before_publish_and_records_job_id(
     sched_db,
     monkeypatch,
@@ -581,6 +583,7 @@ async def test_enqueue_persists_queued_run_before_publish_and_records_job_id(
     assert fresh_task.pid == 'celery-run-1'
 
 
+@pytest.mark.relational
 async def test_enqueue_failure_terminalizes_precreated_run_without_starting_task(
     sched_db,
     monkeypatch,

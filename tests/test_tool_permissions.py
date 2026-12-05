@@ -251,6 +251,7 @@ async def test_levels_survive_a_save(db):
     assert loaded.tool_permissions == {"Bash": "deny", "Read": "ask"}
 
 
+@pytest.mark.relational
 @pytest.mark.asyncio
 async def test_old_agents_default_to_auto(db, tmp_path):
     from odbms import DBMS

@@ -13,6 +13,9 @@ from cognitrix.tasks.run import (
     TaskRunStatus,
 )
 
+# Task runs need a relational database: the run repository refuses MongoDB.
+pytestmark = pytest.mark.relational
+
 
 @pytest.fixture
 async def repository_db(tmp_path):

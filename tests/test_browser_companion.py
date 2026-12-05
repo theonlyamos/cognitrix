@@ -1604,6 +1604,7 @@ async def test_stop_still_cancels_the_run_after_the_server_restarted_and_the_tas
     assert await routes._stop_task_run(device, 'r1') is False
 
 
+@pytest.mark.relational
 async def test_a_run_works_where_it_was_let_in_whatever_the_task_is_changed_to(db, monkeypatch):
     """The computer is chosen once, at admission, written on the run, and used for the
     run's copy of the task and for Stop: an edit while the run goes on moves the next run."""

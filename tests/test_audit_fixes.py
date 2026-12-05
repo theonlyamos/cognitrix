@@ -160,6 +160,7 @@ async def test_memories_are_tagged_and_retrieved_per_user(monkeypatch):
 
 # --- Fresh database ------------------------------------------------------------
 
+@pytest.mark.relational
 @pytest.mark.asyncio
 async def test_fresh_database_gets_core_tables(tmp_path):
     from odbms import DBMS

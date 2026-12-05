@@ -127,6 +127,9 @@ async def ensure_schema() -> None:
     from odbms import DBMS
 
     database = DBMS.Database
+    if getattr(database, 'dbms', '') == 'mongodb':
+        await database.create_index(TaskReportClaim.table_name(), ['run_id'], unique=True, name=CLAIM_INDEX)
+        return
     if getattr(database, 'dbms', '') not in ('sqlite', 'postgresql', 'mysql'):
         return
     table = TaskReportClaim.table_name()

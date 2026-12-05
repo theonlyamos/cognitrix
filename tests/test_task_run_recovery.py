@@ -9,6 +9,9 @@ from cognitrix.tasks.events import TaskRunEvent
 from cognitrix.tasks.repository import LeaseClaim, LeaseLost, RunRepository
 from cognitrix.tasks.run import RUN_TIMESTAMP_FORMAT, TaskRun, TaskRunHead, TaskRunStatus
 
+# Task runs need a relational database: the run repository refuses MongoDB.
+pytestmark = pytest.mark.relational
+
 
 NOW = datetime(2030, 1, 1, 12, 0, tzinfo=timezone.utc)
 
