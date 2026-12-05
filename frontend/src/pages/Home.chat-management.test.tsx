@@ -1,6 +1,6 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
+import { Link, MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChatMessage, ToolArtifact } from '@/context/SessionContext';
 import Home from './Home';
@@ -27,9 +27,11 @@ const CHATS = vi.hoisted(() => [
 ]);
 const apiPost = vi.hoisted(() => vi.fn());
 const apiGet = vi.hoisted(() => vi.fn());
+const apiPut = vi.hoisted(() => vi.fn());
 
-vi.mock('@/lib/api', () => ({
-  api: { get: apiGet, post: apiPost, patch: vi.fn(), delete: vi.fn().mockResolvedValue({ data: {} }) },
+vi.mock('@/lib/api', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/api')>(),
+  api: { get: apiGet, post: apiPost, put: apiPut, patch: vi.fn(), delete: vi.fn().mockResolvedValue({ data: {} }) },
 }));
 vi.mock('@/context/SessionContext', () => ({ useSession: () => ({ ...harness }) }));
 vi.mock('@/hooks/useResource', () => ({
@@ -51,6 +53,7 @@ vi.mock('@/hooks/useSSE', () => ({
 function renderHome() {
   return render(
     <MemoryRouter initialEntries={['/home']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+      <Link to="/home?new=1">Start a fresh chat</Link>
       <Home />
     </MemoryRouter>,
   );
@@ -113,5 +116,107 @@ describe('Home edit and regenerate', () => {
     await waitFor(() => expect(apiPost).toHaveBeenCalledWith(
       '/agents/chat', expect.objectContaining({ message: 'A better question' }),
     ));
+  });
+});
+
+describe('Home chat device selection', () => {
+  const route = '/devices/chats/c1/runs-on';
+  const devices = [
+    { id: 'laptop', name: 'Laptop', this: true, online: true },
+    { id: 'remote', name: 'Remote', this: false, online: true },
+  ];
+
+  function openWithTarget(target: string | null, members = devices) {
+    apiGet.mockImplementation(async (path: string) => {
+      if (path === '/devices') return { data: { grouped: true, mine: true, devices: members } };
+      if (path === route) return { data: { runs_on: target, running_on: null } };
+      return { data: [] };
+    });
+    renderHome();
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    localStorage.setItem('selectedAgentId', 'agent-1');
+    localStorage.setItem('chatSession:agent-1', 'c1');
+    apiGet.mockReset();
+    apiPut.mockReset();
+    apiPost.mockReset().mockResolvedValue({ data: {} });
+    harness.messages = [];
+  });
+
+  it('starts a fresh chat on the sending device after viewing a remote chat', async () => {
+    openWithTarget('remote');
+    await screen.findByRole('button', { name: 'Runs on: Remote' });
+    await userEvent.click(screen.getByRole('link', { name: 'Start a fresh chat' }));
+    await screen.findByRole('button', { name: 'Runs on: This device' });
+    await userEvent.type(screen.getByLabelText('Message the agent'), 'fresh draft{enter}');
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/agents/chat', expect.objectContaining({ message: 'fresh draft' })));
+    const payload = apiPost.mock.calls.find(([path]) => path === '/agents/chat')![1];
+    expect(payload).not.toHaveProperty('session_id');
+    expect(payload).not.toHaveProperty('runs_on');
+  });
+
+  it('keeps the explicitly pinned device when sending from it', async () => {
+    openWithTarget('laptop');
+    await screen.findByRole('button', { name: 'Runs on: Laptop' });
+    await userEvent.type(screen.getByLabelText('Message the agent'), 'continue{enter}');
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/agents/chat', expect.objectContaining({ session_id: 'c1' })));
+    expect(apiPost.mock.calls.find(([path]) => path === '/agents/chat')![1]).not.toHaveProperty('runs_on');
+    expect(apiPut).not.toHaveBeenCalled();
+  });
+
+  it('clears a removed pin even when only this device remains in the group', async () => {
+    apiPut.mockResolvedValue({ data: { runs_on: null, running_on: null } });
+    openWithTarget('removed', [devices[0]]);
+    await userEvent.click(await screen.findByRole('button', { name: 'Runs on: Removed device' }));
+    await userEvent.click(screen.getByRole('menuitemradio', { name: /This device/ }));
+    expect(apiPut).toHaveBeenCalledWith(route, { device: null });
+    await waitFor(() => expect(screen.queryByRole('button', { name: /^Runs on/ })).not.toBeInTheDocument());
+    await userEvent.type(screen.getByLabelText('Message the agent'), 'continue locally{enter}');
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/agents/chat', expect.objectContaining({ session_id: 'c1' })));
+  });
+
+  it('keeps the draft when a send is waiting for a device choice that fails to save', async () => {
+    let fail!: (error: Error) => void;
+    apiPut.mockImplementation(() => new Promise((_resolve, reject) => { fail = reject; }));
+    openWithTarget('laptop');
+    await userEvent.click(await screen.findByRole('button', { name: 'Runs on: Laptop' }));
+    await userEvent.click(screen.getByRole('menuitemradio', { name: /Remote/ }));
+    expect(apiPut).toHaveBeenCalledWith(route, { device: 'remote' });
+    const composer = screen.getByLabelText('Message the agent');
+    await userEvent.type(composer, 'keep this{enter}');
+    expect(apiPost).not.toHaveBeenCalledWith('/agents/chat', expect.anything());
+    await act(async () => fail(new Error('offline')));
+    expect(await screen.findByRole('alert')).toBeVisible();
+    await userEvent.type(composer, '{enter}');
+    expect(composer).toHaveValue('keep this');
+    expect(apiPost).not.toHaveBeenCalledWith('/agents/chat', expect.anything());
+  });
+
+  it('abandons a waiting send when the person switches to a new chat', async () => {
+    let saved!: (response: unknown) => void;
+    apiPut.mockImplementation(() => new Promise((resolve) => { saved = resolve; }));
+    openWithTarget('laptop');
+    await userEvent.click(await screen.findByRole('button', { name: 'Runs on: Laptop' }));
+    await userEvent.click(screen.getByRole('menuitemradio', { name: /Remote/ }));
+    await userEvent.type(screen.getByLabelText('Message the agent'), 'old chat only{enter}');
+    await userEvent.click(screen.getByRole('link', { name: 'Start a fresh chat' }));
+    await act(async () => saved({ data: { runs_on: 'remote', running_on: null } }));
+    expect(screen.getByRole('button', { name: 'Runs on: This device' })).toBeEnabled();
+    expect(apiPost).not.toHaveBeenCalledWith('/agents/chat', expect.anything());
+  });
+
+  it('drops a draft device choice when enabling incognito', async () => {
+    localStorage.setItem('chatSession:agent-1', '');
+    openWithTarget(null);
+    await userEvent.click(await screen.findByRole('button', { name: 'Runs on: This device' }));
+    await userEvent.click(screen.getByRole('menuitemradio', { name: /Remote/ }));
+    await userEvent.click(screen.getByRole('button', { name: 'More options' }));
+    await userEvent.click(screen.getByRole('menuitemcheckbox', { name: 'Incognito' }));
+    expect(screen.queryByRole('button', { name: /Runs on:/ })).not.toBeInTheDocument();
+    await userEvent.type(screen.getByLabelText('Message the agent'), 'private{enter}');
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/agents/chat', expect.objectContaining({ incognito: true })));
+    expect(apiPost.mock.calls.find(([path]) => path === '/agents/chat')![1]).not.toHaveProperty('runs_on');
   });
 });

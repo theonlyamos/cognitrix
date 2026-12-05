@@ -26,6 +26,8 @@ export interface QuestionItem {
 }
 
 export interface QuestionRequest {
+  /** A local sign-in must be saved in the chat on the device running it. */
+  answer_on_device?: string;
   request_id: string;
   session_id?: string;
   prompt: string;
@@ -402,9 +404,11 @@ function SignInCard({ question, onAnswer, onCancel }: QuestionCardProps) {
         role="group"
         labelledBy={headingId}
         titleId={headingId}
-        tag="sign-in"
+        tag={tr('ui.questionCard.signIn')}
         title={question.prompt}
-        subtitle={question.details || undefined}
+        subtitle={question.answer_on_device
+          ? tr('ui.home.answerOnRunner', { device: question.answer_on_device })
+          : question.details || undefined}
         footer={(
           <>
             <div aria-live="polite" className="text-[12px] text-danger-ink">{error}</div>
@@ -413,11 +417,11 @@ function SignInCard({ question, onAnswer, onCancel }: QuestionCardProps) {
           </>
         )}
       >
-        <SecretForm
+        {!question.answer_on_device && <SecretForm
           question={question}
           disabled={submitting}
           onSaved={() => void run(() => onAnswer({ option_id: 'saved' }), tr('ui.questionCard.couldNotSendYourAnswer'))}
-        />
+        />}
       </PanelCard>
     </div>
   );
