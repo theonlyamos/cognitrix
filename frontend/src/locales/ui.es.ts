@@ -4071,6 +4071,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.settings.devices.couldNotStartJoining": "No se pudo empezar a unirse.",
   "ui.settings.devices.deny": "Denegar",
   "ui.settings.devices.findNearbyDevices": "Buscar dispositivos cercanos",
+  "ui.settings.devices.finishingJoin": "Permitido. Uniéndose al grupo; ya no se puede cancelar…",
   "ui.settings.devices.freshDeletes": "Tus agentes, equipos, proyectos, habilidades personales, chats y memoria de este dispositivo se borran y se sustituyen por los del grupo, cuando el otro dispositivo permita este.",
   "ui.settings.devices.hoursAgo": "hace {n} h",
   "ui.settings.devices.join": "Unirse",

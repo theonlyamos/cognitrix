@@ -68,6 +68,14 @@ describe('DevicesSettings while joining', () => {
     expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
   });
 
+  it('offers no Cancel once the other device has allowed the join', async () => {
+    get.mockResolvedValue({ data: { ...base, grouped: false, devices: [], requests: [], code_open: false,
+      join: { state: 'finalizing', address: '192.168.1.30', fresh: true } } });
+    render(<DevicesSettings />);
+    expect(await screen.findByText(/can’t be canceled now/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
+  });
+
   it('offers Leave for a group with only this device in it', async () => {
     get.mockResolvedValue({ data: { ...base, devices: [base.devices[0]], requests: [], code_open: false } });
     render(<DevicesSettings />);

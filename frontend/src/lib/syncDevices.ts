@@ -31,7 +31,7 @@ export interface PairRequest {
 }
 
 export interface JoinState {
-  state?: 'connecting' | 'waiting' | 'joined' | 'denied' | 'failed' | 'canceled';
+  state?: 'connecting' | 'waiting' | 'finalizing' | 'joined' | 'denied' | 'failed' | 'canceled';
   address?: string;
   check?: string;
   name?: string;

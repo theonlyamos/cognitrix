@@ -4071,6 +4071,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.settings.devices.couldNotStartJoining": "Impossible de commencer à rejoindre.",
   "ui.settings.devices.deny": "Refuser",
   "ui.settings.devices.findNearbyDevices": "Trouver des appareils proches",
+  "ui.settings.devices.finishingJoin": "Autorisé. Ajout au groupe en cours ; impossible d’annuler maintenant…",
   "ui.settings.devices.freshDeletes": "Vos agents, équipes, projets, compétences personnelles, discussions et mémoire sur cet appareil sont supprimés et remplacés par ceux du groupe, une fois que l'autre appareil a autorisé celui-ci.",
   "ui.settings.devices.hoursAgo": "il y a {n} h",
   "ui.settings.devices.join": "Rejoindre",

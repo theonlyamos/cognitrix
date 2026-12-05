@@ -27,6 +27,7 @@ send it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
@@ -52,9 +53,10 @@ class WireError(Exception):
     """The other side isn't who it should be, or broke the protocol. ``code``
     is for the program, the message for the person."""
 
-    def __init__(self, code: str, message: str = ''):
+    def __init__(self, code: str, message: str = '', detail: Any = None):
         super().__init__(message or code)
         self.code = code
+        self.detail = detail
 
 
 def _canon(obj: Any) -> bytes:
@@ -137,7 +139,11 @@ async def _recv_json(ws, refusals: bool = True) -> dict[str, Any]:
     if not isinstance(obj, dict):
         raise WireError('protocol', 'Unexpected message.')
     if refusals and obj.get('t') == 'refused':
-        raise WireError(str(obj.get('code') or 'refused'), str(obj.get('message') or 'The other device said no.'))
+        code = str(obj.get('code') or 'refused')
+        # Removal is only ever believed signed (dial_sync); an unsigned one
+        # is just a refusal.
+        raise WireError('refused' if code == 'removed' else code,
+                        str(obj.get('message') or 'The other device said no.'))
     return obj
 
 
@@ -178,10 +184,15 @@ async def accept_sync(ws, me: Identity, group_id: str, members: dict[str, dict[s
         await _refuse(ws, 'signature', 'Bad signature.')
         raise WireError('signature', "The other device couldn't prove who it is.")
     if member.get('removed_at'):
-        # Signed over this exchange (and so this group): the removed device
-        # can trust it, and nobody else can make it stop syncing.
-        await _refuse(ws, 'removed', 'This device was removed from the group.',
-                      sig=me.sign(b'r' + transcript))
+        # Signed over this exchange (and so this group) and the removal time:
+        # the removed device can trust it, nobody else can make it stop
+        # syncing, and it can tell a removal older than its latest admission.
+        removed_at = str(member['removed_at'])
+        await ws.send_str(json.dumps({'t': 'refused', 'code': 'removed', 'removed_at': removed_at,
+                                      'message': 'This device was removed from the group.',
+                                      'sig': me.sign(b'r' + transcript + removed_at.encode('utf-8'))}))
+        with contextlib.suppress(Exception):
+            await ws.close()
         raise WireError('removed', 'A removed device tried to sync.')
     await ws.send_str(json.dumps({'t': 'ok', 'sig': me.sign(b's' + transcript)}))
     c2s, s2c = _keys(_shared(key, theirs['eph']), hashlib.sha256(transcript).digest())
@@ -201,8 +212,10 @@ async def dial_sync(ws, me: Identity, group_id: str, expect: dict[str, Any]) -> 
     await ws.send_str(json.dumps({**hello, 'sig': me.sign(b'c' + transcript)}))
     ok = await _recv_json(ws, refusals=False)
     if ok.get('t') == 'refused':
-        if ok.get('code') == 'removed' and verify(theirs['pub'], b'r' + transcript, str(ok.get('sig') or '')):
-            raise WireError('removed', 'This device was removed from the group.')
+        removed_at = str(ok.get('removed_at') or '')
+        if ok.get('code') == 'removed' and removed_at and verify(
+                theirs['pub'], b'r' + transcript + removed_at.encode('utf-8'), str(ok.get('sig') or '')):
+            raise WireError('removed', 'This device was removed from the group.', detail=removed_at)
         raise WireError('refused', str(ok.get('message') or 'The other device said no.'))
     if ok.get('t') != 'ok' or not verify(theirs['pub'], b's' + transcript, str(ok.get('sig') or '')):
         raise WireError('signature', "The other device couldn't prove who it is.")

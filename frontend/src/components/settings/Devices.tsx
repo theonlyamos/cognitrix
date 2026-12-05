@@ -169,7 +169,8 @@ function JoinDevice({ join, onChange }: { join: JoinState; onChange: () => void 
   const [found, setFound] = useState<FoundDevice[] | null>(null);
   const [finding, setFinding] = useState(false);
   const [error, setError] = useState('');
-  const busy = join.state === 'connecting' || join.state === 'waiting';
+  const finishing = join.state === 'finalizing';
+  const busy = join.state === 'connecting' || join.state === 'waiting' || finishing;
 
   const find = async () => {
     setFinding(true);
@@ -249,7 +250,7 @@ function JoinDevice({ join, onChange }: { join: JoinState; onChange: () => void 
             ]}
           />
         )}
-        {busy ? (
+        {finishing ? null : busy ? (
           <button type="button" className={buttonClass} onClick={cancel}>{tr('ui.settings.devices.cancel')}</button>
         ) : (
           <button type="button" className={primaryButtonClass} disabled={!address.trim() || !code.trim()} onClick={start}>{tr('ui.settings.devices.join')}</button>
@@ -259,6 +260,7 @@ function JoinDevice({ join, onChange }: { join: JoinState; onChange: () => void 
         <p className="text-[12px] text-warn-ink">{tr('ui.settings.devices.freshDeletes')}</p>
       )}
       {join.state === 'connecting' && <p className="text-[12.5px] text-fg-dim">{tr('ui.settings.devices.reachingAddress', { address: join.address })}</p>}
+      {finishing && <p className="text-[12.5px] text-fg-dim">{tr('ui.settings.devices.finishingJoin')}</p>}
       {join.state === 'waiting' && (
         <div className="rounded-lg border border-accent/40 bg-panel-2 p-3">
           <div className="flex flex-wrap items-center gap-3">
@@ -339,7 +341,7 @@ export function DevicesSettings() {
   }, []);
 
   const quick = !!status && (status.code_open || status.requests.length > 0
-    || status.join.state === 'connecting' || status.join.state === 'waiting');
+    || status.join.state === 'connecting' || status.join.state === 'waiting' || status.join.state === 'finalizing');
   useEffect(() => {
     alive.current = true;
     void load();

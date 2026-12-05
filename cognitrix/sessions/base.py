@@ -466,9 +466,33 @@ class Session(Model):
     """Tokens this chat's turns used, by model, for the chat's side panel:
     {models, last_turn, context}. See cognitrix/usage/chat.py."""
 
+    def model_post_init(self, context: Any, /) -> None:
+        super().model_post_init(context)
+        from cognitrix.devices import chat_merge
+
+        if chat_merge.active():
+            # The messages this copy started from (devices/chat_merge.py):
+            # a save keeps stored messages it never saw. Kept outside the
+            # model's fields (odbms routes unknown attributes elsewhere).
+            object.__setattr__(self, '_chat_seen', chat_merge.seen_hashes(self.chat))
+
     async def save(self) -> Self:
         """Save, then refresh this chat's row in the chat-list index."""
+        from cognitrix.devices import chat_merge
+
+        seen = self.__dict__.get('_chat_seen')
+        if chat_merge.active() and seen is not None and getattr(self, 'id', None):
+            try:
+                stored = await type(self).get(str(self.id))
+            except Exception:  # noqa: BLE001 - save as before
+                stored = None
+            if stored is not None:
+                merged = chat_merge.keep_arrived(stored.chat, list(self.chat or []), seen)
+                if merged is not None:
+                    self.chat = merged
         result = await super().save()
+        if chat_merge.active():
+            object.__setattr__(self, '_chat_seen', chat_merge.seen_hashes(self.chat))
         from cognitrix.sessions import index as chat_index
 
         await chat_index.record(self)

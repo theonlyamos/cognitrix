@@ -365,10 +365,9 @@ class Engine:
 
     def _writable(self, rule: Rule, row: sqlite3.Row, single: bool, fields: dict) -> bool:
         """Another device's change may touch this row here: it is the group
-        owner's (or a row sync itself brought back and is still filling in)."""
-        if self._ours(rule, row, single):
-            return True
-        return bool(fields and rule.owner and rule.owner in row.keys() and not row[rule.owner])
+        owner's by the rules as they are now (an ownerless row only while
+        this install has one person), and not one kept on this device."""
+        return self._syncs(rule, row, single)
 
     def _outgoing(self, rule: Rule, column: str, value: Any) -> Any:
         if column == rule.owner and value == self.owner:
@@ -425,6 +424,14 @@ class Engine:
                 old = {}
             if whole or (old and 'del' not in old and set(old) <= replaced):
                 conn.execute('DELETE FROM synclog WHERE origin=? AND seq=?', (row[0], row[1]))
+
+    def was_deleted(self, table: str, row_id: str) -> bool:
+        """Sync recorded this row as deleted (here or on another device)."""
+        conn = self._conn()
+        try:
+            return bool(self._state(conn, table, row_id)['deleted'])
+        finally:
+            conn.close()
 
     def vector(self) -> dict[str, int]:
         conn = self._conn()
@@ -686,6 +693,8 @@ class Engine:
             return
         if state['deleted'] and state['deleted'] >= stamp:
             return
+        if row is None and any(isinstance(body.get(c), dict) and body[c].get('v') for c in rule.skip_if):
+            return  # kept on its own device (an older version sent it)
         columns = self.columns(conn, table)
         # Deleted here, but another device changed it later: the change wins
         # and the row comes back. The entry holds only what changed, so every
@@ -707,6 +716,10 @@ class Engine:
                 if keep == other:
                     conn.execute('INSERT OR REPLACE INTO syncalias (tbl, old_id, new_id) VALUES (?, ?, ?)',
                                  (table, row_id, other))
+                    if table == 'agents':
+                        # Chats or teams that arrived first point at the
+                        # other device's id: point them here.
+                        self._repoint(conn, row_id, other)
                     row_id = other
                 else:
                     self._rename(conn, table, other, row_id)
@@ -732,8 +745,16 @@ class Engine:
                     continue
                 value, items, keys, moved, replaced = merged
                 if not moved:
+                    if row is None:
+                        changes[column] = value  # a new row still gets its (empty) list
                     if prev:
                         fields[column] = [*(list(prev[:5]) + [None] * 5)[:5], keys, vhash(items), replaced]
+                    elif replaced:
+                        # A clear that reached an empty (or missing) chat
+                        # first: nothing to change, but it must still win
+                        # over the messages it cleared when they arrive.
+                        fields[column] = [vhash(value), stamp, entry['o'], len(items),
+                                          ihash(items[-1]) if items else '', keys, vhash(items), replaced]
                     continue
                 fields[column] = [vhash(value), max(stamp, prev_stamp), entry['o'], len(items),
                                   ihash(items[-1]) if items else '', keys, vhash(items), replaced]
@@ -746,6 +767,7 @@ class Engine:
             value = self._incoming(rule, column, change['v'], single)
             if value is SKIP:
                 continue
+            value = self._agent_ref(conn, column, value)
             fields[column] = [vhash(change['v']), stamp, entry['o'], None, '']
             changes[column] = value
         if changes:
@@ -753,6 +775,16 @@ class Engine:
                 if rule.owner and rule.owner in columns and rule.owner not in changes:
                     # A new row is always the group owner's here.
                     changes[rule.owner] = self.owner
+                if not revive:
+                    # The first entry seen for this row holds only what last
+                    # changed (older entries were replaced by a delete that
+                    # lost): ask for the rest whole.
+                    for column in columns:
+                        if column in SKIP_ALWAYS or column in rule.local or column in body or column == rule.owner:
+                            continue
+                        needs.append((table, row_id, column))
+                        conn.execute('INSERT OR IGNORE INTO syncneeds (tbl, row_id, col) VALUES (?, ?, ?)',
+                                     (table, row_id, column))
                 names = ['id', *changes]
                 marks = ', '.join('?' for _ in names)
                 conn.execute(f'INSERT INTO {_q(table)} ({", ".join(_q(n) for n in names)}) VALUES ({marks})',
@@ -873,26 +905,42 @@ class Engine:
         device (tasks and other local ones included); free text is left be."""
         conn.execute(f'UPDATE {_q(table)} SET id=? WHERE id=?', (new, old))
         if table == 'agents':
-            for other in self._tables(conn):
-                if other.startswith('sync') or other == 'sqlite_sequence':
-                    continue
-                for column in self.columns(conn, other):
-                    if column in AGENT_REF_COLUMNS:
-                        conn.execute(f'UPDATE {_q(other)} SET {_q(column)} = ? WHERE {_q(column)} = ?', (new, old))
-                    elif column in AGENT_REF_LISTS:
-                        for ref in conn.execute(f'SELECT rowid, {_q(column)} FROM {_q(other)} '
-                                                f'WHERE typeof({_q(column)}) = \'text\' AND instr({_q(column)}, ?) > 0',
-                                                (old,)).fetchall():
-                            value = rewrite_ref_list(ref[1], old, new)
-                            if value != ref[1]:
-                                conn.execute(f'UPDATE {_q(other)} SET {_q(column)} = ? WHERE rowid = ?',
-                                             (value, ref[0]))
+            self._repoint(conn, old, new)
         state = self._state(conn, table, old)
         conn.execute('DELETE FROM syncstate WHERE tbl=? AND row_id=?', (table, old))
         if not state['new']:
             self._save_state(conn, table, new, state)
         conn.execute('INSERT OR REPLACE INTO syncalias (tbl, old_id, new_id) VALUES (?, ?, ?)', (table, old, new))
         conn.execute('DELETE FROM syncdirty WHERE tbl=? AND row_id=?', (table, old))
+
+    def _agent_ref(self, conn, column: str, value: Any) -> Any:
+        """An agent id (or JSON list of them) from another device, through
+        the ids this device merged into one."""
+        if column in AGENT_REF_COLUMNS and isinstance(value, str) and value:
+            return self._alias(conn, 'agents', value)
+        if column in AGENT_REF_LISTS and isinstance(value, str) and value.startswith('['):
+            for old, new in conn.execute('SELECT old_id, new_id FROM syncalias WHERE tbl=?', ('agents',)).fetchall():
+                value = rewrite_ref_list(value, old, self._alias(conn, 'agents', new))
+        return value
+
+    def _repoint(self, conn, old: str, new: str) -> None:
+        """Point every column that holds an agent id at ``new`` instead of
+        ``old``, in every table on this device (tasks, queued runs and other
+        local ones included); free text is left be."""
+        for other in self._tables(conn):
+            if other.startswith('sync') or other == 'sqlite_sequence':
+                continue
+            for column in self.columns(conn, other):
+                if column in AGENT_REF_COLUMNS:
+                    conn.execute(f'UPDATE {_q(other)} SET {_q(column)} = ? WHERE {_q(column)} = ?', (new, old))
+                elif column in AGENT_REF_LISTS:
+                    for ref in conn.execute(f'SELECT rowid, {_q(column)} FROM {_q(other)} '
+                                            f'WHERE typeof({_q(column)}) = \'text\' AND instr({_q(column)}, ?) > 0',
+                                            (old,)).fetchall():
+                        value = rewrite_ref_list(ref[1], old, new)
+                        if value != ref[1]:
+                            conn.execute(f'UPDATE {_q(other)} SET {_q(column)} = ? WHERE rowid = ?',
+                                         (value, ref[0]))
 
     # -- devices -------------------------------------------------------------
 

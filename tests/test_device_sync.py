@@ -809,3 +809,311 @@ def test_pairing_code_exchange_is_spake2():
     assert wrong[0] != wrong[1]
     with pytest.raises(wire.WireError):
         wire._pake_key(wire._pake(SPAKE2_A, 'x')[0], 'not hex')  # noqa: SLF001
+
+
+# ---------------------------------------------------------------------------
+# Second review round
+
+def test_a_running_chat_keeps_a_message_that_arrived_while_it_ran():
+    from cognitrix.devices.chat_merge import keep_arrived, seen_hashes
+
+    start = [{'role': 'user', 'content': 'q'}]
+    seen = seen_hashes(start)
+    stored = [*start, {'role': 'user', 'content': 'from the laptop'}]
+    mine = [*start, {'role': 'assistant', 'content': 'answer'}]
+    assert keep_arrived(stored, mine, seen) == [start[0], stored[1], mine[1]]
+    # Something this copy saw and left out (a rewind) stays out.
+    assert keep_arrived(stored, [], seen_hashes(stored)) is None
+
+
+async def test_a_session_save_keeps_messages_stored_meanwhile(pair):
+    from odbms import DBMS
+
+    from cognitrix.config import _patch_odbms_sqlite
+    from cognitrix.devices import chat_merge
+    from cognitrix.sessions.base import Session
+
+    _, b = pair
+    agent_id = b.add_agent('Helper')
+    chat_id = str(uuid.uuid4())
+    _session(b, chat_id, [{'role': 'user', 'content': 'q'}], agent_id=agent_id, datetime='2026-12-05 09:00')
+    await DBMS.initialize_async('sqlite', database=str(b.path))
+    _patch_odbms_sqlite()
+    chat_merge.set_active(True)
+    try:
+        running = await Session.get(chat_id)  # a turn holds this copy
+        b.run('UPDATE sessions SET chat=? WHERE id=?',
+              json.dumps([{'role': 'user', 'content': 'q'}, {'role': 'user', 'content': 'synced in'}]), chat_id)
+        running.chat = [*running.chat, {'role': 'assistant', 'content': 'reply'}]
+        await running.save()
+        assert _chat(b, chat_id) == ['q', 'synced in', 'reply']
+        running.chat = running.chat[:1]  # a rewind by the same copy
+        await running.save()
+        assert _chat(b, chat_id) == ['q']
+    finally:
+        chat_merge.set_active(False)
+
+
+def test_a_new_device_gets_the_whole_row_when_its_first_entry_is_partial(tmp_path, template):
+    a = Device(tmp_path, template, 'aaaa', 'user-a')
+    b = Device(tmp_path, template, 'bbbb', 'user-b')
+    c = Device(tmp_path, template, 'cccc', 'user-c')
+    agent_id = a.add_agent('Writer', 'Write well.')
+    sync(a, b)
+    a.run('DELETE FROM agents WHERE id=?', agent_id)  # offline
+    a.engine.capture()
+    time.sleep(0.01)
+    b.run('UPDATE agents SET description=? WHERE id=?', 'Edited later', agent_id)
+    sync(a, b)
+    assert a.one('SELECT name FROM agents WHERE id=?', agent_id)['name'] == 'Writer'
+    sync(b, c, rounds=4)
+    row = c.one('SELECT name, system_prompt, description FROM agents WHERE id=?', agent_id)
+    assert (row['name'], row['system_prompt'], row['description']) == ('Writer', 'Write well.', 'Edited later')
+
+
+def test_a_clear_that_arrives_before_the_chat_still_wins(pair):
+    a, b = pair
+    chat_id = str(uuid.uuid4())
+    _session(a, chat_id, [{'role': 'user', 'content': 'm0'}, {'role': 'user', 'content': 'm1'}])
+    a.engine.capture()
+    first = a.engine.entries_after({}, limit=100)
+    time.sleep(0.01)
+    a.run('UPDATE sessions SET chat=? WHERE id=?', '[]', chat_id)
+    a.engine.capture()
+    clear = [e for e in a.engine.entries_after({}, limit=100) if e not in first and e['t'] == 'sessions']
+    b.engine.apply(clear)  # the clear first
+    b.engine.apply(first)
+    b.engine.apply([], upto=a.engine.vector())
+    assert _chat(b, chat_id) == [] if b.one('SELECT id FROM sessions WHERE id=?', chat_id) else True
+    sync(a, b)
+    assert _chat(a, chat_id) == [] == _chat(b, chat_id)
+
+
+def test_retired_and_sub_agent_server_keys_never_leave(pair, monkeypatch):
+    from cognitrix.devices import tables
+    from cognitrix.providers import saved_keys
+
+    monkeypatch.setattr(saved_keys, '_load', lambda: ({'openai': 'sk-now'}, {'openai': {'sk-old'}}))
+    monkeypatch.setattr(saved_keys, 'get_saved_key', lambda p: 'sk-now')
+    assert {'sk-now', 'sk-old'} <= tables._server_keys('openai')  # noqa: SLF001
+    a, b = pair
+    old = a.add_agent('Old key', llm=json.dumps({'provider': 'openai', 'api_key': 'sk-old'}))
+    nested = a.add_agent('Team lead', sub_agents=json.dumps([
+        {'name': 'Helper', 'llm': {'provider': 'openai', 'api_key': 'sk-now'}},
+        {'name': 'Mine', 'llm': {'provider': 'openai', 'api_key': 'sk-typed'}}]))
+    sync(a, b)
+    assert 'api_key' not in json.loads(b.one('SELECT llm FROM agents WHERE id=?', old)['llm'])
+    subs = json.loads(b.one('SELECT sub_agents FROM agents WHERE id=?', nested)['sub_agents'])
+    assert 'api_key' not in subs[0]['llm'] and subs[1]['llm']['api_key'] == 'sk-typed'
+
+
+def test_public_link_chats_and_chat_grants_stay_on_their_device(pair):
+    a, b = pair
+    agent_id = a.add_agent('Front desk')
+    visitor = str(uuid.uuid4())
+    _session(a, visitor, [{'role': 'user', 'content': 'hello from a visitor'}], agent_id=agent_id,
+             public_link_id='link-1', visitor_key='v')
+    mine = str(uuid.uuid4())
+    _session(a, mine, [], agent_id=agent_id, granted_access=json.dumps({'sites': ['bank.example']}))
+    sync(a, b)
+    assert b.one('SELECT id FROM sessions WHERE id=?', visitor) is None
+    assert b.one('SELECT granted_access FROM sessions WHERE id=?', mine)['granted_access'] in (None, '', '{}', '[]')
+
+
+def test_ownerless_rows_stop_syncing_once_another_person_has_an_account(pair):
+    a, b = pair
+    agent_id = str(uuid.uuid4())
+    b.run("INSERT INTO agents (id, name, system_prompt, owner_id) VALUES (?, 'Old', 'x', '')", agent_id)
+    a.run("INSERT INTO agents (id, name, system_prompt, owner_id) VALUES (?, 'Old', 'x', '')", agent_id)
+    b.engine.snapshot()
+    sync(a, b)
+    b.run("INSERT INTO users (id, name, email) VALUES ('other', 'Kofi', 'kofi@example.com')")
+    a.run("UPDATE agents SET name='Changed on A' WHERE id=?", agent_id)
+    sync(a, b)
+    assert b.one('SELECT name FROM agents WHERE id=?', agent_id)['name'] == 'Old'
+
+
+def test_starter_agents_with_different_descriptions_stay_two(pair):
+    from cognitrix.agents.starter_team import RESEARCHER
+
+    a, b = pair
+    on_a = a.add_agent('Researcher', RESEARCHER.render('Ama'), description='Finds things')
+    on_b = b.add_agent('Researcher', RESEARCHER.render('Ama'), description='My own words')
+    sync(a, b)
+    for d in (a, b):
+        ids = sorted(r['id'] for r in d.run("SELECT id FROM agents WHERE name='Researcher'").fetchall())
+        assert ids == sorted([on_a, on_b])
+
+
+def test_a_chat_that_arrived_before_its_merged_agent_points_at_the_kept_one(pair):
+    from cognitrix.agents.starter_team import RESEARCHER
+
+    a, b = pair
+    on_a = a.add_agent('Researcher', RESEARCHER.render('Ama'))
+    on_b = b.add_agent('Researcher', RESEARCHER.render('Ama'))
+    keep, other = sorted([on_a, on_b])
+    src, dst = (a, b) if other == on_a else (b, a)  # the device whose copy loses sends a chat first
+    chat_id = str(uuid.uuid4())
+    _session(src, chat_id, [{'role': 'user', 'content': 'hi'}], agent_id=other)
+    for d, mine in ((a, on_a), (b, on_b)):
+        d.run('CREATE TABLE localruns (id TEXT PRIMARY KEY, acl_agent_ids TEXT)')
+        d.run('INSERT INTO localruns VALUES (?, ?)', 'run', json.dumps([mine]))
+    src.engine.capture()
+    chat_entries = [e for e in src.engine.entries_after({}, limit=100) if e['t'] == 'sessions']
+    dst.engine.apply(chat_entries)
+    sync(a, b)
+    for d in (a, b):
+        assert d.one('SELECT agent_id FROM sessions WHERE id=?', chat_id)['agent_id'] == keep
+        assert json.loads(d.one("SELECT acl_agent_ids FROM localruns WHERE id='run'")['acl_agent_ids']) == [keep]
+
+
+async def test_synced_chats_are_repaired_repointed_and_cleaned_up(pair):
+    from odbms import DBMS
+
+    from cognitrix.config import _patch_odbms_sqlite
+    from cognitrix.devices.chats import reconcile_chats
+    from cognitrix.session_ownership import SessionOwnership, owned_session_ids
+
+    a, b = pair
+    agent_id = a.add_agent('Helper')
+    chat_id = str(uuid.uuid4())
+    _session(a, chat_id, [{'role': 'user', 'content': 'hi'}], agent_id=agent_id, datetime='2026-12-05 09:00')
+    sync(a, b)
+    await DBMS.initialize_async('sqlite', database=str(b.path))
+    _patch_odbms_sqlite()
+    await SessionOwnership.create_table()
+    # A crash after the chat arrived: the full repair at start makes its record.
+    assert await reconcile_chats('user-b', None, b.engine) == 1
+    assert await owned_session_ids('user-b') == [chat_id]
+    # Its agent became another id here: the record follows.
+    b.run('UPDATE sessions SET agent_id=? WHERE id=?', 'other-agent', chat_id)
+    assert await reconcile_chats('user-b', [chat_id], b.engine) == 1
+    assert (await SessionOwnership.find_one({'session_id': chat_id})).agent_id == 'other-agent'
+    b.run('UPDATE sessions SET agent_id=? WHERE id=?', agent_id, chat_id)
+    await reconcile_chats('user-b', [chat_id], b.engine)
+    b.engine.capture()
+    # Deleted on the other device: this install's record goes too.
+    a.run('DELETE FROM sessions WHERE id=?', chat_id)
+    sync(a, b)
+    assert b.one('SELECT id FROM sessions WHERE id=?', chat_id) is None
+    assert await reconcile_chats('user-b', [chat_id], b.engine) == 1
+    assert await SessionOwnership.find_one({'session_id': chat_id}) is None
+
+
+def test_an_unsigned_refusal_never_reads_as_removed():
+    import asyncio
+
+    import aiohttp
+
+    from cognitrix.devices import wire
+
+    class FakeWS:
+        async def receive(self):
+            return aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps({'t': 'refused', 'code': 'removed'}), None)
+
+    with pytest.raises(wire.WireError) as caught:
+        asyncio.run(wire._recv_json(FakeWS()))  # noqa: SLF001
+    assert caught.value.code == 'refused'
+
+
+async def test_a_removal_older_than_this_devices_admission_is_ignored(two):
+    _, _, sa, sb = two
+    await _pair(sa, sb)
+    mine = next(d for d in await __import__('asyncio').to_thread(sb.engine.devices)
+                if d['id'] == sb.home.identity().id)
+    assert not await sb._removal_stands('2000-01-01T00:00:00')  # noqa: SLF001
+    assert await sb._removal_stands(mine['added_at'] + 'z')  # noqa: SLF001
+
+
+async def test_a_removed_device_cant_register_a_handshake_it_started_before(two):
+    _, _, sa, sb = two
+    await _pair(sa, sb)
+    await _until(lambda: len(sa.channels) == 1)
+    b_id = sb.home.identity().id
+    await sa.remove('user-a', b_id)
+    sa.next_try.clear()
+    sb.next_try.clear()
+    await sb.dial_all(force=True)
+    await __import__('asyncio').sleep(1)
+    assert b_id not in sa.channels
+
+
+async def test_canceling_after_approval_finishes_the_join(two):
+    a, b, sa, sb = two
+    kept = b.add_agent('On the VPS')
+    made = await sa.make_code('user-a')
+    await sb.start_join('user-b', f'127.0.0.1:{sa.port}', made['code'], fresh=True)
+    request = await _until(lambda: sa.pending_requests())
+    sb.join['state'] = 'finalizing'  # as it is between approval and the group being saved
+    from cognitrix.devices.service import DeviceError
+
+    with pytest.raises(DeviceError):
+        sb.cancel_join('user-b')
+    sb.join['state'] = 'waiting'
+    sa.decide(request[0]['id'], True)
+    await _until(lambda: sb.join_status().get('state') == 'joined')
+    assert sb.home.group() and not sb.home.group().get('fresh_pending')
+    assert b.one('SELECT id FROM agents WHERE id=?', kept) is None
+
+
+async def test_an_interrupted_start_fresh_finishes_at_the_next_start(tmp_path, template):
+    from cognitrix.devices.identity import Home
+    from cognitrix.devices.service import DeviceSync
+
+    b = Device(tmp_path, template, 'vps', 'user-b')
+    kept = b.add_agent('Mine')
+    home = Home(tmp_path / 'home-b')
+    home.save_group({'id': 'g1', 'owner': 'user-b', 'joined_at': 1, 'fresh_pending': True})
+    sb = DeviceSync(str(b.path), host='127.0.0.1', port=0, home=home)
+    await sb.start()
+    try:
+        assert b.one('SELECT id FROM agents WHERE id=?', kept) is None
+        assert not home.group().get('fresh_pending')
+    finally:
+        await sb.stop()
+
+
+async def test_another_person_sees_nothing_of_a_removed_devices_old_group(two):
+    _, _, sa, sb = two
+    await _pair(sa, sb)
+    await sa.remove('user-a', sb.home.identity().id)
+    await _until(lambda: sb.home.group().get('removed'))
+    other = await sb.status('someone-else')
+    assert not other['mine'] and other['devices'] == []
+    assert (await sb.status('user-b'))['devices']
+
+
+async def test_a_code_on_an_unsupported_database_makes_no_group(tmp_path):
+    from cognitrix.devices.identity import Home
+    from cognitrix.devices.service import DeviceError, DeviceSync
+
+    s = DeviceSync(None, host='127.0.0.1', port=0, home=Home(tmp_path / 'home-x'))
+
+    def unsupported():
+        raise DeviceError('Device sync needs the built-in SQLite database for now.', 409)
+
+    s.db_path = unsupported
+    with pytest.raises(DeviceError):
+        await s.make_code('user-x')
+    assert not s.home.group()
+    assert await s.leave('user-x') == []
+
+
+async def test_leaving_counts_a_device_that_acknowledged_as_told(two):
+    _, _, sa, sb = two
+    await _pair(sa, sb)
+    await _until(lambda: len(sa.channels) == 1 and len(sb.channels) == 1)
+    assert await sb.leave('user-b') == []
+    await _until(lambda: any(d.get('removed_at') for d in sa.engine.devices() if d['id'] != sa.home.identity().id))
+
+
+def test_an_http_tailnet_address_goes_through_the_tailscale_helper(monkeypatch):
+    from cognitrix.devices import routes
+    from cognitrix.tailscale import outbound
+
+    monkeypatch.setattr(outbound, 'reach', lambda host, port: ('127.0.0.1', 40001))
+    assert routes.via('laptop.tail1.ts.net:48215') == '127.0.0.1:40001'
+    assert routes.url('http://laptop.tail1.ts.net:48215', '/sync') == 'ws://127.0.0.1:40001/sync'
+    assert routes.url('https://laptop.tail1.ts.net', '/sync') == 'wss://127.0.0.1:40001/sync'
+    assert routes.dial_options('https://laptop.tail1.ts.net')['server_hostname'] == 'laptop.tail1.ts.net'
+    assert routes.dial_options('http://192.168.1.4:48215') == {}

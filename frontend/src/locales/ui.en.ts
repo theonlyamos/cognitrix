@@ -4156,6 +4156,7 @@ const uiEn = {
   "ui.settings.devices.couldNotStartJoining": "Could not start joining.",
   "ui.settings.devices.deny": "Deny",
   "ui.settings.devices.findNearbyDevices": "Find nearby devices",
+  "ui.settings.devices.finishingJoin": "Allowed. Joining the group; this can’t be canceled now…",
   "ui.settings.devices.freshDeletes": "Your agents, teams, projects, personal skills, chats and memory on this device are deleted and replaced by the group's, once the other device allows this one.",
   "ui.settings.devices.hoursAgo": "{n} h ago",
   "ui.settings.devices.join": "Join",

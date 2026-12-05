@@ -22,7 +22,7 @@ A rule says:
   agents every install makes, unchanged from the template, become one; an
   agent somebody wrote or edited never does.
 - ``skip_if``: rows with a truthy value here never leave the device
-  (incognito chats).
+  (incognito chats, a public link's visitor chats).
 
 Sharing grants (an agent shared with everyone on a server, a memory shared
 with the team) are about the people on one install, so they stay local: the
@@ -34,6 +34,7 @@ apps, artifacts, files and keys come in later phases.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Callable
@@ -77,8 +78,10 @@ def _starter_patterns() -> tuple[tuple[str, re.Pattern], ...]:
 
 
 def starter_key(row: dict[str, Any]) -> str:
-    """'<starter>:<name>' for an agent still exactly as a starter template
-    made it, else ''."""
+    """'<starter>:<name>:<description>' for an agent whose prompt is still
+    exactly as a starter template made it, else ''. Two such agents are one
+    only when their name and description match too: an edited one never
+    merges with an unedited one."""
     prompt, name = row.get('system_prompt'), row.get('name')
     if not isinstance(prompt, str) or not isinstance(name, str) or not name:
         return ''
@@ -88,7 +91,9 @@ def starter_key(row: dict[str, Any]) -> str:
         return ''
     for key, pattern in patterns:
         if pattern.fullmatch(prompt):
-            return f'{key}:{name}'
+            description = row.get('description')
+            digest = hashlib.sha256(str(description or '').encode('utf-8')).hexdigest()[:16]
+            return f'{key}:{name}:{digest}'
     return ''
 
 
@@ -96,7 +101,7 @@ def starter_key(row: dict[str, Any]) -> str:
 # id: a single id, or a JSON list of ids. When the starter agents of two
 # devices become one, these are pointed at the kept id; free text never is.
 AGENT_REF_COLUMNS = frozenset({'agent_id', 'leader_id', 'standing_agent_id'})
-AGENT_REF_LISTS = frozenset({'assigned_agents', 'agents', 'allowed_agents'})
+AGENT_REF_LISTS = frozenset({'assigned_agents', 'agents', 'allowed_agents', 'acl_agent_ids'})
 
 
 def rewrite_ref_list(value: Any, old: str, new: str) -> Any:
@@ -120,25 +125,47 @@ def rewrite_ref_list(value: Any, old: str, new: str) -> Any:
 
 def strip_server_keys(table: str, column: str, value: Any) -> Any:
     """An agent's model settings as they go to another device: without a key
-    this install's server holds (Settings › Models and keys, a saved key): that
-    key belongs to whoever runs this install, and the other device uses its
-    own. A key the person typed for the agent goes along."""
-    if table != 'agents' or column != 'llm' or not isinstance(value, str) or 'api_key' not in value:
+    this install's server holds or held (Settings › Models and keys, a saved
+    key, one it has since replaced): that key belongs to whoever runs this
+    install, and the other device uses its own. The same for the model
+    settings of the agent's sub-agents. A key the person typed for the agent
+    goes along."""
+    if table != 'agents' or column not in ('llm', 'sub_agents') or not isinstance(value, str) \
+            or 'api_key' not in value:
         return value
     try:
-        llm = json.loads(value)
+        parsed = json.loads(value)
     except ValueError:
         return value
+    if column == 'llm':
+        return json.dumps(parsed) if _strip_llm(parsed) else value
+    changed = False
+    for sub in parsed if isinstance(parsed, list) else []:
+        changed = _strip_agent(sub) or changed
+    return json.dumps(parsed) if changed else value
+
+
+def _strip_llm(llm: Any) -> bool:
     if not isinstance(llm, dict) or not llm.get('api_key'):
-        return value
-    key = str(llm['api_key'])
-    if key in _server_keys(str(llm.get('provider') or '')):
+        return False
+    if str(llm['api_key']) in _server_keys(str(llm.get('provider') or '')):
         llm.pop('api_key')
-        return json.dumps(llm)
-    return value
+        return True
+    return False
+
+
+def _strip_agent(agent: Any, depth: int = 0) -> bool:
+    if not isinstance(agent, dict) or depth > 8:
+        return False
+    changed = _strip_llm(agent.get('llm'))
+    for sub in agent.get('sub_agents') or []:
+        changed = _strip_agent(sub, depth + 1) or changed
+    return changed
 
 
 def _server_keys(provider: str) -> set[str]:
+    """Every key this install's server holds or held, for any provider (a
+    key pasted under the wrong provider is still the server's)."""
     keys: set[str] = set()
     try:
         from cognitrix.config import settings
@@ -147,9 +174,13 @@ def _server_keys(provider: str) -> set[str]:
     except Exception:  # noqa: BLE001
         pass
     try:
-        from cognitrix.providers.saved_keys import get_saved_key
+        from cognitrix.providers import saved_keys
 
-        keys.add(get_saved_key(provider))
+        saved, retired = saved_keys._load()  # noqa: SLF001
+        keys.update(saved.values())
+        for old in retired.values():
+            keys.update(old)
+        keys.add(saved_keys.get_saved_key(provider))
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -175,8 +206,11 @@ RULES: dict[str, Rule] = {r.table: r for r in (
     Rule('teams', owner='owner_id', ownerless=True),
     Rule('projects', owner='user_id', local=frozenset({'folders', 'pc_folders', 'computer'})),
     Rule('personalskills', owner='user_id'),
-    Rule('sessions', owner='user_id', local=frozenset({'folders', 'pid', 'computer'}),
-         lists=frozenset({'chat'}), skip_if=('incognito',)),
+    # A chat's grants (sites allowed in its linked browser, tools allowed for
+    # it) are about this install's computers and approvals: they stay. A
+    # public link's visitor chats belong to the link on this install.
+    Rule('sessions', owner='user_id', local=frozenset({'folders', 'pid', 'computer', 'granted_access'}),
+         lists=frozenset({'chat'}), skip_if=('incognito', 'public_link_id', 'visitor_key')),
     Rule('chatindexes', owner='user_id', match=('session_id',), skip_if=('incognito',)),
     Rule('memories', owner='user_id', local=frozenset({'shared'})),
     Rule('memorycards', owner='user_id'),

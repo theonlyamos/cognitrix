@@ -69,19 +69,42 @@ def clean(address: Any, port: int = DEFAULT_PORT) -> str:
 def via(address: str) -> str:
     """Where to dial ``address`` from here. A tailnet address on a server whose
     Tailscale is the built-in one (Docker, Fly) can't be dialled straight:
-    it goes through the local listener that leads into the tailnet."""
+    it goes through the local listener that leads into the tailnet. An
+    http(s) URL keeps its scheme and path; only where it connects changes."""
     address = clean(address)
-    if not address or address.startswith(('http://', 'https://')) or rank(address) != 1:
+    if not address or rank(address) != 1:
         return address
+    if address.startswith(('http://', 'https://')):
+        parsed = urlparse(address)
+        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+        local = _local(parsed.hostname or '', port)
+        if not local:
+            return address
+        return parsed._replace(netloc=local).geturl()
     host, _, port = address.rpartition(':')
-    host = host.strip('[]')
+    return _local(host.strip('[]'), int(port)) or address
+
+
+def _local(host: str, port: int) -> str:
     try:
         from cognitrix.tailscale import outbound
 
         local_host, local_port = outbound.reach(host, int(port))
     except Exception:  # noqa: BLE001 - no Tailscale here: dial as is
-        return address
+        return ''
     return f'{local_host}:{local_port}'
+
+
+def dial_options(address: str) -> dict[str, Any]:
+    """Extra connection options when ``via`` changed where an https URL
+    connects: the certificate is still checked for, and the request still
+    addressed to, the name that was typed."""
+    address = clean(address)
+    if not address.startswith('https://') or via(address) == address:
+        return {}
+    parsed = urlparse(address)
+    host = parsed.hostname or ''
+    return {'server_hostname': host, 'headers': {'Host': parsed.netloc}}
 
 
 def url(address: str, path: str) -> str:
