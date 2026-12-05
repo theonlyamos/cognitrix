@@ -39,7 +39,8 @@ async def test_list_rename_and_unpair(server, tmp_path, as_u1, monkeypatch):  # 
     try:
         listed = _text(await _run(action='list'))
         assert 'Kofi desktop' in listed and 'online' in listed and str(shared) in listed
-        assert 'Tailscale private address' in listed and 'https://studio.tail1234.ts.net' in listed
+        assert ('Server Tailscale private address (only machines on your tailnet): https://studio.tail1234.ts.net'
+                in listed.splitlines())
 
         assert 'Renamed' in _text(await _run(action='rename', computer='kofi desktop', name='Studio PC'))
         assert 'Studio PC' in _text(await _run(action='list'))
