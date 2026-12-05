@@ -18,8 +18,10 @@ and catches up when it is back.
      `laptop.your-tailnet.ts.net:48215`;
    - type the code;
    - choose **Keep and merge what is here** (the default) or **Start fresh from
-     the group** (deletes this device's agents, chats, projects and memory and
-     takes the group's).
+     the group** (deletes this device's agents, chats, projects, memory and
+     saved sign-ins and takes the group's; sign-ins and provider keys kept on
+     this device only stay, and its other provider keys wait for the group's
+     instead of going out).
 3. Both devices show a four-digit **check number**. If they match, choose
    **Allow** on the first device.
 
@@ -84,16 +86,33 @@ away) any other way than sealed for the group.
 To keep one on a single device, choose **Keep on this device only** on the
 sign-in, or **Keep here only** next to the provider key. It then doesn't go
 to your other devices, and theirs doesn't replace it. A sign-in kept here
-wins over one of the same name from another device. Turning it on later stops
-sharing its changes; a copy already on another device stays there until you
-remove it there.
+wins over one of the same name from another device: agents, sandbox
+commands and Http Request all use the one kept here, and the values of both are
+hidden in what agents see. Turning it on later stops sharing its changes; a
+copy already on another device stays there until you remove it there, and
+removing the one kept here doesn't remove theirs. Turning it off again sends
+this device's value to the others. **Keep here only** works before a key is
+saved and before the device joins a group, so a key meant to stay never goes
+out first.
+
+Only the model providers' keys of Models and keys are shared: the Connected
+Apps OAuth clients and other services' keys in the same file stay where they
+are. A key changed with `cognitrix keys` while the app runs goes out too.
+
+A sign-in or key this device can't open (its data folder was restored without
+its secrets key) is never sent as empty or taken for a removal: the group's
+copy mends it here when there is one.
+
+Updating a device that already syncs sends the sign-ins saved before the
+update, and applies the ones the other devices sent while it couldn't yet.
 
 When two devices have a different key for the same provider, the newest
 change wins on both, as with anything else. Removing a key on one device
 removes it on the others, unless they keep their own.
 
 Provider keys are shared only where they are your own: on an install with
-just you, or one where you are an admin. On a team server they belong to
+just you, or one where you are an admin (and your account is still there and
+enabled). On a team server they belong to
 whoever runs it, so they stay there.
 
 Removing a device makes a new group key that the removed device never gets,

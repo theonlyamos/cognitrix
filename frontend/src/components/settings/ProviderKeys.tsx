@@ -88,11 +88,11 @@ function ProviderRow({ row, canEdit, shared, onChange }: {
     <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
       <Status row={row} />
       {row.source === 'saved' && row.hint && <span className="font-mono text-[11.5px]">{row.hint}</span>}
-      {shared && row.source === 'saved' && (
-        <span className="text-[11.5px] text-fg-dim">
-          {row.device_only ? tr('ui.settings.providerKeys.onThisDeviceOnly') : tr('ui.settings.providerKeys.sharedWithYourDevices')}
-        </span>
-      )}
+      {row.device_only ? (
+        <span className="text-[11.5px] text-fg-dim">{tr('ui.settings.providerKeys.onThisDeviceOnly')}</span>
+      ) : shared && row.source === 'saved' ? (
+        <span className="text-[11.5px] text-fg-dim">{tr('ui.settings.providerKeys.sharedWithYourDevices')}</span>
+      ) : null}
       {row.source === 'local' && <span className="font-mono text-[11.5px]">{row.base_url.replace(/^https?:\/\//, '').replace(/\/v1\/?$/, '')}</span>}
     </span>
   );
@@ -111,14 +111,16 @@ function ProviderRow({ row, canEdit, shared, onChange }: {
             {busy === 'test' ? tr('ui.settings.providerKeys.testing') : row.source === 'local' ? tr('ui.settings.providerKeys.check') : tr('ui.settings.providerKeys.test')}
           </button>
         )}
+        {/* Before a key is saved and before pairing too, so a key meant to
+            stay here never goes out first. */}
+        {editable && row.source !== 'local' && !adding && (
+          <button type="button" onClick={() => void keepHere(!row.device_only)} disabled={!!busy} className={quietButtonClass}
+            title={tr('ui.settings.providerKeys.keepHereTitle')}>
+            {row.device_only ? tr('ui.settings.providerKeys.shareWithMyDevices') : tr('ui.settings.providerKeys.keepOnThisDevice')}
+          </button>
+        )}
         {editable && row.source === 'saved' && !adding && (
           <>
-            {shared && (
-              <button type="button" onClick={() => void keepHere(!row.device_only)} disabled={!!busy} className={quietButtonClass}
-                title={tr('ui.settings.providerKeys.keepHereTitle')}>
-                {row.device_only ? tr('ui.settings.providerKeys.shareWithMyDevices') : tr('ui.settings.providerKeys.keepOnThisDevice')}
-              </button>
-            )}
             <button type="button" onClick={() => setAdding(true)} disabled={!!busy} className={quietButtonClass}>{tr('ui.settings.providerKeys.replace')}</button>
             <button type="button" onClick={remove} disabled={!!busy} className={quietButtonClass}>
               {busy === 'remove' ? tr('ui.settings.providerKeys.removing') : tr('ui.settings.providerKeys.remove')}

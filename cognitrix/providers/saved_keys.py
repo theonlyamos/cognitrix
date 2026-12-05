@@ -210,24 +210,69 @@ def set_device_only(provider: str, on: bool) -> None:
         _write(raw)
 
 
+def unreadable_providers() -> set[str]:
+    """Providers with a key saved here that this install can't open (the
+    data folder came back without its secrets key, say): not the same as
+    no key (devices/provider_keys.py never shares that as a removal)."""
+    from cognitrix.common.secret_box import SecretBoxError, unseal
+
+    out = set()
+    for name, value in _read_file().items():
+        if isinstance(value, str) and value and not name.startswith('_'):
+            try:
+                unseal(value)
+            except SecretBoxError:
+                out.add(str(name))
+    return out
+
+
+# provider -> the key as it was at a fresh join: it waits for the group's.
+HELD = '_held'
+
+
+def held_marks() -> dict[str, str]:
+    raw = _read_file().get(HELD)
+    return {str(k): str(v) for k, v in raw.items() if isinstance(v, str)} if isinstance(raw, dict) else {}
+
+
+def set_held(provider: str, mark: str | None) -> None:
+    _set_mark(HELD, provider, mark)
+
+
+def reset_group_marks(held: dict[str, str] | None = None) -> None:
+    """Forget what this device last agreed with a group about; ``held``:
+    keys that wait for the group's (a fresh join)."""
+    with _lock:
+        raw = _read_file()
+        raw.pop(SHARED, None)
+        raw.pop(HELD, None)
+        if held:
+            raw[HELD] = dict(held)
+        _write(raw)
+
+
 def shared_marks() -> dict[str, str]:
     raw = _read_file().get(SHARED)
     return {str(k): str(v) for k, v in raw.items() if isinstance(v, str)} if isinstance(raw, dict) else {}
 
 
 def set_shared_mark(provider: str, mark: str | None) -> None:
+    _set_mark(SHARED, provider, mark)
+
+
+def _set_mark(section: str, provider: str, mark: str | None) -> None:
     provider = provider.strip().lower()
     with _lock:
         raw = _read_file()
-        marks = raw.get(SHARED) if isinstance(raw.get(SHARED), dict) else {}
+        marks = raw.get(section) if isinstance(raw.get(section), dict) else {}
         if mark:
             marks[provider] = mark
         else:
             marks.pop(provider, None)
         if marks:
-            raw[SHARED] = marks
+            raw[section] = marks
         else:
-            raw.pop(SHARED, None)
+            raw.pop(section, None)
         _write(raw)
 
 

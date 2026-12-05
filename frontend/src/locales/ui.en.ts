@@ -4161,7 +4161,7 @@ const uiEn = {
   "ui.settings.devices.deny": "Deny",
   "ui.settings.devices.findNearbyDevices": "Find nearby devices",
   "ui.settings.devices.finishingJoin": "Allowed. Joining the group; this can’t be canceled now…",
-  "ui.settings.devices.freshDeletes": "Your agents, teams, projects, personal skills, chats and memory on this device are deleted and replaced by the group's, once the other device allows this one.",
+  "ui.settings.devices.freshDeletes": "Your agents, teams, projects, personal skills, chats, memory and saved sign-ins on this device are deleted and replaced by the group's, once the other device allows this one. Sign-ins and provider keys kept on this device only stay as they are. Your other provider keys are replaced by the group's where it has one.",
   "ui.settings.devices.hoursAgo": "{n} h ago",
   "ui.settings.devices.join": "Join",
   "ui.settings.devices.joinADevice": "JOIN A DEVICE",

@@ -232,3 +232,17 @@ RULES: dict[str, Rule] = {r.table: r for r in (
 
 def rule(table: str) -> Rule | None:
     return RULES.get(table)
+
+
+# The tables phase 1 synced. A database that synced before the engine kept
+# its own record of them (syncmeta 'tables') synced these: the others were
+# added since, and an upgrade catches them up (Engine._catch_up_new_tables).
+PHASE1_TABLES = frozenset({
+    DEVICES_TABLE, 'agents', 'teams', 'projects', 'personal_skills', 'sessions', 'chat_indexes', 'memories',
+    'memory_cards', 'memory_changes', 'memory_profiles', 'memory_settings', 'theme_settings',
+})
+
+# Tables that only carry things to the current group (provider keys, whose
+# real home is provider_keys.json): emptied when the device leaves it, so
+# nothing of one group's reaches the next.
+GROUP_ONLY_TABLES = ('shared_provider_keys',)

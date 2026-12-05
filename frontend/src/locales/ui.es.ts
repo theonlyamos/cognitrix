@@ -4076,7 +4076,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.settings.devices.deny": "Denegar",
   "ui.settings.devices.findNearbyDevices": "Buscar dispositivos cercanos",
   "ui.settings.devices.finishingJoin": "Permitido. Uniéndose al grupo; ya no se puede cancelar…",
-  "ui.settings.devices.freshDeletes": "Tus agentes, equipos, proyectos, habilidades personales, chats y memoria de este dispositivo se borran y se sustituyen por los del grupo, cuando el otro dispositivo permita este.",
+  "ui.settings.devices.freshDeletes": "Tus agentes, equipos, proyectos, habilidades personales, chats, memoria e inicios de sesión guardados de este dispositivo se borran y se sustituyen por los del grupo, cuando el otro dispositivo permita este. Los inicios de sesión y las claves de proveedor guardados solo en este dispositivo se quedan como están. Tus otras claves de proveedor se sustituyen por las del grupo cuando este tiene una.",
   "ui.settings.devices.hoursAgo": "hace {n} h",
   "ui.settings.devices.join": "Unirse",
   "ui.settings.devices.joinADevice": "UNIRSE A UN DISPOSITIVO",

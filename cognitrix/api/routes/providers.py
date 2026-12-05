@@ -97,6 +97,9 @@ async def chat_model_options(ctx: AuthContext = Depends(jwt_only)) -> dict[str, 
 
 class KeyBody(BaseModel):
     api_key: str
+    # Keep it on this device only (not shared with the person's other
+    # devices): saved before the key, so it never goes out first.
+    device_only: bool | None = None
 
 
 @providers_api.put('/keys/{provider}')
@@ -110,6 +113,10 @@ async def save_provider_key(provider: str, body: KeyBody, ctx: AuthContext = Dep
         raise HTTPException(status_code=400, detail=f'{provider} runs locally and needs no key.')
     if not body.api_key.strip():
         raise HTTPException(status_code=400, detail='Paste a key first.')
+    if body.device_only is not None:
+        from cognitrix.providers.saved_keys import set_device_only
+
+        set_device_only(provider, body.device_only)
     try:
         set_saved_key(provider, body.api_key)
     except ValueError as exc:
@@ -146,7 +153,8 @@ class DeviceOnlyBody(BaseModel):
 @providers_api.put('/keys/{provider}/device-only')
 async def keep_provider_key_here(provider: str, body: DeviceOnlyBody,
                                  ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
-    """Keep this provider's key on this device only, or share it again."""
+    """Keep this provider's key on this device only, or share it again. May be
+    set before a key is saved, or before the device joins a group."""
     from cognitrix.providers.saved_keys import set_device_only, set_shared_mark
 
     provider = _known(provider)

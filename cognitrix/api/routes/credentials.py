@@ -207,7 +207,22 @@ async def update_credential(credential_id: str, body: CredentialUpdate, ctx: Aut
     if changes:
         await Credential.update_one({'id': row.id}, changes)
         forget_cached(owner_key(ctx.user))
+    if body.device_only and not getattr(row, 'device_only', False):
+        await _stop_sharing(str(row.id))
     return _project(await Credential.get(row.id))
+
+
+async def _stop_sharing(row_id: str) -> None:
+    """Kept on this device from now on: the row stops being the one the
+    person's other devices share (devices/engine.py Engine.detach), so
+    deleting it here doesn't delete theirs."""
+    import asyncio
+
+    from cognitrix.devices import service as device_service
+
+    svc = device_service._service  # noqa: SLF001 - never start one from here
+    if svc is not None and svc.engine is not None:
+        await asyncio.to_thread(svc.engine.detach, 'credentials', row_id)
 
 
 @credentials_api.delete('/{credential_id}')

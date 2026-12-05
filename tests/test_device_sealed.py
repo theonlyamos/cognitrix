@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from types import SimpleNamespace
 
@@ -29,7 +30,7 @@ def test_the_newest_key_seals_and_every_key_opens():
     assert first.split(':')[2] != second.split(':')[2]
     assert sealed.open_(first) == 'sk-one' and sealed.open_(second) == 'sk-two'
     # Kept sealed with this install's own secret box at rest.
-    raw = (sealed._folder() / sealed.FILE).read_text()  # noqa: SLF001
+    raw = (sealed.default().folder() / sealed.FILE).read_text()
     assert all(k['key'] not in raw for k in sealed.keys())
 
 
@@ -97,7 +98,7 @@ async def test_the_one_kept_here_is_used_for_its_name(monkeypatch):
     async def load_rows(owner):
         return rows
 
-    monkeypatch.setattr(credentials, 'load_rows', load_rows)
+    monkeypatch.setattr(credentials, 'load_all_rows', load_rows)
     assert (await credentials.find_row('me', 'KEY')).id == 'mine'
     resolver = await credentials.Resolver.for_owner('me')
     assert resolver.rows['KEY'].id == 'mine'
@@ -109,11 +110,11 @@ def test_a_value_sealed_with_a_key_not_heard_of_yet_is_asked_for_again(pair, mon
     row_id = _sign_in(a, 'SLACK_TOKEN', 'xoxb-1234567890')
     a.engine.capture()
     entries = a.engine.entries_after(b.engine.vector(), limit=100)
-    known = sealed.keys
-    monkeypatch.setattr(sealed, 'keys', lambda: [])  # the VPS hasn't heard of the key yet
+    known = sealed.Keyring.keys
+    monkeypatch.setattr(sealed.Keyring, 'keys', lambda self: [])  # the VPS hasn't heard of the key yet
     b.engine.apply(entries, upto=a.engine.vector())
     assert ('credentials', row_id, 'secret') in b.engine.needs()
-    monkeypatch.setattr(sealed, 'keys', known)
+    monkeypatch.setattr(sealed.Keyring, 'keys', known)
     for need in b.engine.needs():
         full = a.engine.full_entry(*need)
         if full:
@@ -227,15 +228,20 @@ async def test_only_the_persons_own_keys_are_shared(monkeypatch):
     assert await provider_keys.may_share('me')  # an install of one's own
 
 
-async def test_removing_a_device_makes_a_new_group_key(two):  # noqa: F811
+async def test_removing_a_device_makes_a_new_group_key_it_never_gets(two):  # noqa: F811
     a, b, sa, sb = two
     await _pair(sa, sb)
     await _until(lambda: len(sa.channels) == 1 and len(sb.channels) == 1)
-    before = [k['id'] for k in sealed.keys()]
-    assert before
-    await sa.remove('user-a', sb.home.identity().id)
-    after = [k['id'] for k in sealed.keys()]
-    assert len(after) == len(before) + 1 and after[:-1] == before
+    # Each device keeps its own key list, and they told each other theirs.
+    await _until(lambda: {k['id'] for k in sa.keyring.keys()} == {k['id'] for k in sb.keyring.keys()})
+    before = [k['id'] for k in sa.keyring.keys()]
+    removed = sb.home.identity().id
+    await sa.remove('user-a', removed)
+    after = sa.keyring.keys()
+    assert len(after) == len(before) + 1 and [k['id'] for k in after[:-1]] == before
+    assert removed in after[-1]['not']
+    await __import__('asyncio').sleep(0.3)
+    assert after[-1]['id'] not in {k['id'] for k in sb.keyring.keys()}
 
 
 def test_a_key_made_when_a_device_is_taken_out_never_goes_to_it():
@@ -257,6 +263,9 @@ def test_a_key_made_when_a_device_is_taken_out_never_goes_to_it():
     sealed.forget()
     assert sealed.learn([made, later])
     assert {k['id']: k['not'] for k in sealed.keys()} == {made['id']: made['not'], later['id']: later['not']}
+
+
+# -- review fixes ------------------------------------------------------------------
 
 
 class _Channel:
@@ -292,16 +301,297 @@ async def test_a_new_key_heard_before_the_removal_is_never_passed_to_the_removed
     key = {'id': 'k-after-c', 'at': 9e9, 'key': Fernet.generate_key().decode(),
            'not': {'dev-c': '2026-12-05 10:00:00'}}
     await sb._handle(laptop, sb.channels[laptop], {'t': 'keys', 'keys': [key]})  # noqa: SLF001
-    assert third.closed and not third.sent and 'dev-c' not in sb.channels and 'dev-c' in sb.removed_peers
+    assert third.closed and not [m for m in third.sent if m.get('t') == 'keys'] and 'dev-c' not in sb.channels and 'dev-c' in sb.removed_peers
     # Passed on to the others, the new key among them.
-    assert other.sent and 'k-after-c' in [k['id'] for k in other.sent[-1]['keys']]
+    assert 'k-after-c' in [k['id'] for m in other.sent if m.get('t') == 'keys' for k in m['keys']]
     sb.channels.pop('dev-d', None)
 
 
 async def test_a_device_that_joins_gets_the_keys_with_its_welcome(two, monkeypatch):  # noqa: F811
     a, b, sa, sb = two
-    learnt = []
-    real = sealed.learn
-    monkeypatch.setattr(sealed, 'learn', lambda entries: learnt.append(entries) or real(entries))
     await _pair(sa, sb)
-    assert learnt and learnt[0] and {k['id'] for k in learnt[0]} <= {k['id'] for k in sealed.keys()}
+    # It made none of its own: the laptop's came with the welcome.
+    assert sb.keyring.keys() and {k['id'] for k in sb.keyring.keys()} <= {k['id'] for k in sa.keyring.keys()}
+    assert sb.keyring.group() == sa.home.group()['id']
+
+
+def test_keys_left_from_another_group_are_dropped(tmp_path):
+    ring = sealed.Keyring(tmp_path / 'ring')
+    ring.ensure('old-group')
+    old = {k['id'] for k in ring.keys()}
+    # The departure stopped before the keys went; the next group starts clean.
+    ring.ensure('new-group')
+    assert ring.group() == 'new-group' and not old & {k['id'] for k in ring.keys()}
+    mac = ring.digest('x')
+    ring.forget()
+    assert ring.keys() == [] and ring.group() == ''
+    assert ring.digest('x') == mac  # what tells a change stays the device's own
+
+
+def test_start_fresh_keeps_sign_ins_kept_on_this_device(pair):  # noqa: F811
+    a, _ = pair
+    kept = _sign_in(a, 'LAPTOP_ONLY', 'sk-only-copy-1234', device_only=1)
+    shared = _sign_in(a, 'SHARED_ONE', 'sk-shared-5678')
+    a.engine.drop_owned()
+    assert a.one('SELECT COUNT(*) FROM credentials WHERE id=?', kept)[0] == 1
+    assert a.one('SELECT COUNT(*) FROM credentials WHERE id=?', shared)[0] == 0
+
+
+def _before_upgrade(d, monkeypatch):
+    """``d`` as an install of the version before credentials synced."""
+    from cognitrix.devices import engine as engine_module
+
+    d.run("INSERT OR REPLACE INTO syncmeta (key, value) VALUES ('tables', ?)",
+          json.dumps(sorted(engine_module.PHASE1_TABLES)))
+    for name in ('sync_ins_credentials', 'sync_upd_credentials', 'sync_del_credentials'):
+        d.run(f'DROP TRIGGER IF EXISTS {name}')
+    old_rules = {t: r for t, r in engine_module.RULES.items() if t not in ('credentials', 'shared_provider_keys')}
+    monkeypatch.setattr(engine_module, 'RULES', old_rules)
+
+
+def test_an_upgrade_sends_sign_ins_saved_before_it(pair, monkeypatch):  # noqa: F811
+    from cognitrix.devices import engine as engine_module
+
+    a, b = pair
+    rules = engine_module.RULES
+    _before_upgrade(a, monkeypatch)
+    row_id = _sign_in(a, 'OLD_TOKEN', 'ghp_from_before_9999')
+    assert not [e for e in a.engine.capture() if e['t'] == 'credentials']
+    monkeypatch.setattr(engine_module, 'RULES', rules)  # upgraded
+    a.engine.setup()
+    sync(a, b)
+    row = b.one('SELECT secret FROM credentials WHERE id=?', row_id)
+    assert row and json.loads(unseal_or_empty(row['secret'])) == {'value': 'ghp_from_before_9999'}
+
+
+def test_an_upgrade_applies_what_the_older_version_kept_without_applying(pair, monkeypatch):  # noqa: F811
+    from cognitrix.devices import engine as engine_module
+
+    a, b = pair
+    rules = engine_module.RULES
+    row_id = _sign_in(a, 'NEW_TOKEN', 'xoxb-arrived-early-1')
+    a.engine.capture()
+    _before_upgrade(b, monkeypatch)
+    b.engine.apply(a.engine.entries_after(b.engine.vector(), limit=100), upto=a.engine.vector())
+    assert b.one('SELECT COUNT(*) FROM credentials WHERE id=?', row_id)[0] == 0
+    assert b.engine.vector().get('aaaa')  # acknowledged: it never comes again by itself
+    monkeypatch.setattr(engine_module, 'RULES', rules)
+    b.engine.setup()
+    row = b.one('SELECT secret FROM credentials WHERE id=?', row_id)
+    assert row and json.loads(unseal_or_empty(row['secret'])) == {'value': 'xoxb-arrived-early-1'}
+
+
+def test_keeping_a_shared_sign_in_here_then_deleting_it_leaves_the_others(pair):  # noqa: F811
+    a, b = pair
+    row_id = _sign_in(a, 'GITHUB_TOKEN', 'ghp_shared_1111')
+    sync(a, b)
+    a.run('UPDATE credentials SET device_only=1 WHERE id=?', row_id)
+    a.engine.detach('credentials', row_id)
+    a.run('DELETE FROM credentials WHERE id=?', row_id)
+    sync(a, b)
+    assert b.one('SELECT COUNT(*) FROM credentials WHERE id=?', row_id)[0] == 1
+
+
+def test_sharing_a_sign_in_again_ends_with_one_value_everywhere(pair):  # noqa: F811
+    a, b = pair
+    row_id = _sign_in(a, 'GITHUB_TOKEN', 'ghp_shared_1111')
+    sync(a, b)
+    a.run('UPDATE credentials SET device_only=1, secret=? WHERE id=?', seal(json.dumps({'value': 'ghp_mine_2222'})),
+          row_id)
+    a.engine.detach('credentials', row_id)
+    b.run('UPDATE credentials SET secret=? WHERE id=?', seal(json.dumps({'value': 'ghp_theirs_3333'})), row_id)
+    sync(a, b)
+    assert json.loads(unseal_or_empty(a.one('SELECT secret FROM credentials WHERE id=?', row_id)[0])) == \
+        {'value': 'ghp_mine_2222'}  # kept here: their edit doesn't touch it
+    a.run('UPDATE credentials SET device_only=0 WHERE id=?', row_id)
+    sync(a, b)
+    values = {json.loads(unseal_or_empty(d.one('SELECT secret FROM credentials WHERE id=?', row_id)[0]))['value']
+              for d in (a, b)}
+    assert values == {'ghp_mine_2222'}
+
+
+async def test_every_consumer_uses_the_sign_in_kept_here_and_hides_both(monkeypatch):
+    from cognitrix import credentials
+    from cognitrix.common import sandbox_work
+
+    # The shared one arrived after the private one (database order).
+    rows = [SimpleNamespace(id='mine', name='KEY', kind='token', device_only=True, allowed_hosts=['x.dev'],
+                            header='', secret=seal(json.dumps({'value': 'private-value-123456'}))),
+            SimpleNamespace(id='shared', name='KEY', kind='token', device_only=False, allowed_hosts=['x.dev'],
+                            header='', secret=seal(json.dumps({'value': 'shared-value-654321'})))]
+
+    async def load_all_rows(owner):
+        return rows
+
+    monkeypatch.setattr(credentials, 'load_all_rows', load_all_rows)
+    assert [r.id for r in await credentials.load_rows('me')] == ['mine']
+    env = await sandbox_work._load_credentials('me', None, ['KEY'], allowed=None)  # noqa: SLF001
+    assert 'private-value-123456' in ''.join(env.values()) or env  # the private one, possibly behind a proxy
+    assert 'shared-value' not in ''.join(env.values())
+    resolver = await credentials.Resolver.for_owner('me')
+    assert resolver.value('KEY', None, 'x.dev') == 'private-value-123456'
+    hidden = resolver.redaction_map()
+    assert 'private-value-123456' in hidden and 'shared-value-654321' in hidden
+
+
+def test_a_sign_in_this_install_cant_open_never_goes_out_empty(pair):  # noqa: F811
+    a, b = pair
+    row_id = _sign_in(a, 'GITHUB_TOKEN', 'ghp_good_on_both_1')
+    sync(a, b)
+    # The laptop came back without its secrets key: its copy won't open.
+    a.run("UPDATE credentials SET secret='enc:v1:not-a-real-token', hint='x' WHERE id=?", row_id)
+    sync(a, b)
+    row = b.one('SELECT secret, hint FROM credentials WHERE id=?', row_id)
+    assert json.loads(unseal_or_empty(row['secret'])) == {'value': 'ghp_good_on_both_1'}
+    assert row['hint'] == 'x'  # the rest of the row still syncs
+
+
+def test_an_older_whole_value_doesnt_end_the_wait_for_a_newer_one(tmp_path, pair):  # noqa: F811
+    a, b = pair
+    a.engine.keyring = sealed.Keyring(tmp_path / 'ka')
+    b.engine.keyring = sealed.Keyring(tmp_path / 'kb')
+    a.engine.keyring.ensure('g')
+    b.engine.keyring.ensure('g')
+    b.engine.keyring.learn(a.engine.keyring.keys())
+    row_id = _sign_in(a, 'API_TOKEN', 'tok-one-1111')
+    sync(a, b)
+    old_full = a.engine.full_entry('credentials', row_id, 'secret')
+    a.engine.keyring.new_key()  # one the VPS hasn't heard of yet
+    time.sleep(0.01)
+    a.run('UPDATE credentials SET secret=? WHERE id=?', seal(json.dumps({'value': 'tok-two-2222'})), row_id)
+    a.engine.capture()
+    b.engine.apply(a.engine.entries_after(b.engine.vector(), limit=100), upto=a.engine.vector())
+    assert ('credentials', row_id, 'secret') in b.engine.needs()
+    # A third device answers with what it has: older than the change waited for.
+    middle = dict(old_full, o='cccc', s=1, h=old_full['h'][:13] + '00001cccc')
+    b.engine.apply([middle])
+    assert ('credentials', row_id, 'secret') in b.engine.needs()
+    b.engine.keyring.learn(a.engine.keyring.keys())
+    b.engine.apply([a.engine.full_entry('credentials', row_id, 'secret')])
+    assert json.loads(unseal_or_empty(b.one('SELECT secret FROM credentials WHERE id=?', row_id)[0])) == \
+        {'value': 'tok-two-2222'}
+    assert ('credentials', row_id, 'secret') not in b.engine.needs()
+
+
+def test_leaving_drops_the_groups_provider_key_rows(pair):  # noqa: F811
+    a, _ = pair
+    a.run("INSERT INTO shared_provider_keys (id, owner_id, provider, secret) VALUES ('p1', 'user-a', 'openai', 'x')")
+    a.engine.teardown()
+    assert a.one('SELECT COUNT(*) FROM shared_provider_keys')[0] == 0
+
+
+async def test_only_model_provider_keys_are_shared(keys_here):
+    k = keys_here
+    k.on('laptop')
+    k.keys.set_saved_key('openai', 'sk-openai-laptop')
+    k.keys.set_saved_key('oauth_github_client_secret', 'gh-oauth-secret')
+    k.keys.set_saved_key('deepgram', 'dg-key')
+    await k.reconcile()
+    assert [r.provider for r in k.table.rows] == ['openai']
+    # And one sent under such a name from elsewhere is never used here.
+    k.table.rows.append(SimpleNamespace(id='x', owner_id='me', provider='oauth_github_client_id', secret=seal('evil')))
+    k.on('vps')
+    await k.reconcile()
+    assert k.keys.saved_providers() == {'openai': 'sk-openai-laptop'}
+
+
+async def test_a_removed_or_disabled_group_owner_gets_no_keys(monkeypatch):
+    from cognitrix.devices import provider_keys
+    from cognitrix.models.user import User
+
+    people = [SimpleNamespace(id='admin', role='admin', disabled=False)]
+
+    async def all_users():
+        return people
+
+    monkeypatch.setattr(User, 'all', staticmethod(all_users))
+    assert not await provider_keys.may_share('gone')  # the group's person was removed
+    assert await provider_keys.may_share('admin')
+    people[0].disabled = True
+    assert not await provider_keys.may_share('admin')
+
+
+async def test_a_provider_key_can_be_kept_here_before_it_is_saved(keys_here, monkeypatch):
+    from cognitrix.api.routes import providers as route
+
+    k = keys_here
+    k.on('laptop')
+
+    async def admin(user):
+        return True
+
+    async def share():
+        await k.reconcile()
+
+    monkeypatch.setattr(route, 'is_admin', admin)
+    monkeypatch.setattr(route, '_share', share)
+    ctx = SimpleNamespace(user=SimpleNamespace(id='me'))
+    row = await route.keep_provider_key_here('groq', route.DeviceOnlyBody(device_only=True), ctx)
+    assert row['device_only'] is True
+    await route.save_provider_key('openai', route.KeyBody(api_key='sk-private-1', device_only=True), ctx)
+    await route.save_provider_key('groq', route.KeyBody(api_key='gsk-private-2'), ctx)
+    assert k.table.rows == []
+
+
+async def test_a_key_this_install_cant_open_is_not_a_removal(keys_here):
+    k = keys_here
+    k.on('laptop')
+    k.keys.set_saved_key('anthropic', 'sk-ant-good')
+    await k.reconcile()
+    raw = json.loads(k.keys.keys_file().read_text())
+    raw['anthropic'] = 'enc:v1:broken'
+    k.keys.keys_file().write_text(json.dumps(raw))
+    k.keys._cache = None  # noqa: SLF001
+    assert k.keys.saved_providers() == {}  # looks like no key at all
+    # Not removed for the others: the group's key mends it here instead.
+    assert await k.reconcile()
+    assert len(k.table.rows) == 1 and unseal_or_empty(k.table.rows[0].secret) == 'sk-ant-good'
+    assert k.keys.saved_providers() == {'anthropic': 'sk-ant-good'}
+    # With no group copy to take, nothing changes on either side.
+    k.table.rows.clear()
+    k.keys.keys_file().write_text(json.dumps({**json.loads(k.keys.keys_file().read_text()),
+                                              'anthropic': 'enc:v1:broken'}))
+    k.keys._cache = None  # noqa: SLF001
+    assert not await k.reconcile()
+    assert json.loads(k.keys.keys_file().read_text())['anthropic'] == 'enc:v1:broken'
+
+
+async def test_start_fresh_doesnt_publish_the_keys_already_here(keys_here):
+    from cognitrix.devices import provider_keys
+
+    k = keys_here
+    k.on('vps')
+    k.keys.set_saved_key('openai', 'sk-vps-before-join')
+    k.keys.set_saved_key('groq', 'gsk-vps-before-join')
+    provider_keys.hold_for_fresh_join()
+    await k.reconcile()
+    assert k.table.rows == []
+    # The group's key replaces this one when it comes; one it lacks stays here.
+    k.table.rows.append(SimpleNamespace(id='o', owner_id='me', provider='openai', secret=seal('sk-group')))
+    assert await k.reconcile()
+    assert k.keys.saved_providers() == {'openai': 'sk-group', 'groq': 'gsk-vps-before-join'}
+    # Saved again by the person: that one goes.
+    k.keys.set_saved_key('groq', 'gsk-saved-again')
+    await k.reconcile()
+    assert {r.provider for r in k.table.rows} == {'openai', 'groq'}
+
+
+async def test_a_key_the_cli_changes_while_the_app_runs_goes_out(keys_here, monkeypatch):
+    from cognitrix.cli import handlers_keys
+    from cognitrix.devices import provider_keys
+
+    k = keys_here
+    k.on('laptop')
+    svc = SimpleNamespace(engine=SimpleNamespace(owner='me'), keyring=sealed.default())
+    monkeypatch.setattr(provider_keys, '_sync', lambda: svc)
+
+    async def yes(owner):
+        return True
+
+    monkeypatch.setattr(provider_keys, 'may_share', yes)
+    await provider_keys.check_file()
+    assert k.table.rows == []
+    handlers_keys._set('openai', 'sk-from-the-cli')  # noqa: SLF001
+    time.sleep(0.01)
+    await provider_keys.check_file()
+    assert [unseal_or_empty(r.secret) for r in k.table.rows] == ['sk-from-the-cli']

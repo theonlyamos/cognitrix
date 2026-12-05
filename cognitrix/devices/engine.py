@@ -54,6 +54,8 @@ from cognitrix.devices.tables import (
     AGENT_REF_COLUMNS,
     AGENT_REF_LISTS,
     DEVICES_TABLE,
+    GROUP_ONLY_TABLES,
+    PHASE1_TABLES,
     RULES,
     SKIP_ALWAYS,
     Rule,
@@ -166,10 +168,12 @@ class Engine:
     """Sync bookkeeping for one database file. Thread-safe per call (each call
     opens its own connection); callers serialise calls that write."""
 
-    def __init__(self, db_path: str, device_id: str, owner: str):
+    def __init__(self, db_path: str, device_id: str, owner: str, keyring: sealed.Keyring | None = None):
         self.db_path = str(db_path)
         self.me = str(device_id)
         self.owner = str(owner)
+        # The device's group keys, for saved sign-ins and provider keys.
+        self.keyring = keyring or sealed.default()
         self._columns: dict[str, list[str]] = {}
         self._last_ms = 0
         self._counter = 0
@@ -240,12 +244,57 @@ class Engine:
         try:
             for statement in SCHEMA:
                 conn.execute(statement)
+            if 'at' not in [r[1] for r in conn.execute('PRAGMA table_info(syncneeds)')]:
+                # The stamp of the change a whole value is asked for: an
+                # older reply mustn't end the wait (see _apply_one).
+                conn.execute("ALTER TABLE syncneeds ADD COLUMN at TEXT NOT NULL DEFAULT ''")
             tables = self._tables(conn)
             for table in RULES:
                 if table in tables:
                     self._triggers(conn, table)
+            self._catch_up_new_tables(conn, tables)
         finally:
             conn.close()
+
+    def _catch_up_new_tables(self, conn, tables: set[str]) -> None:
+        """Tables this version syncs and the one before didn't (an upgrade
+        in a group that already syncs). Two things were missed: the rows
+        saved here before the upgrade, which no trigger saw, and the entries
+        other devices sent for them, which the older version kept to pass on
+        and acknowledged without applying. The first go out now; the second
+        are applied now, from the log, oldest first."""
+        known_text = self._meta(conn, 'tables')
+        try:
+            known = set(json.loads(known_text)) if known_text else None
+        except ValueError:
+            known = None
+        if known is None:
+            # Recorded since phase 2: a database without the record synced
+            # the phase 1 tables only (or nothing yet: then there is no log).
+            known = set(PHASE1_TABLES)
+        new = [t for t in RULES if t not in known and t in tables]
+        if new:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                single = self._single_person(conn)
+                needs: list[tuple[str, str, str]] = []
+                marks = ','.join('?' for _ in new)
+                for row in conn.execute(f'SELECT origin, seq, hlc, tbl, row_id, body FROM synclog '
+                                        f'WHERE tbl IN ({marks}) AND origin != ? ORDER BY hlc', (*new, self.me)
+                                        ).fetchall():
+                    entry = _entry(row)
+                    if _valid(entry):
+                        self._apply_one(conn, RULES[entry['t']], entry, single, needs)
+                for table in new:
+                    conn.execute(f'INSERT OR IGNORE INTO syncdirty (tbl, row_id) SELECT ?, id FROM {_q(table)} '
+                                 'WHERE id IS NOT NULL', (table,))
+                self._set_meta(conn, 'tables', json.dumps(sorted({*known, *(t for t in RULES if t in tables)})))
+                conn.execute('COMMIT')
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+        elif known_text is None or not known >= {t for t in RULES if t in tables}:
+            self._set_meta(conn, 'tables', json.dumps(sorted({*known, *(t for t in RULES if t in tables)})))
 
     def _triggers(self, conn, table: str) -> None:
         t = _q(table)
@@ -292,6 +341,13 @@ class Engine:
                 cond = f'{_q(rule.owner)} = ?'
                 if rule.ownerless and single:
                     cond = f"({cond} OR {_q(rule.owner)} IS NULL OR {_q(rule.owner)} = '')"
+                # What is kept on this device only (a sign-in marked so, an
+                # incognito chat) has no copy elsewhere to come back from: it
+                # stays.
+                cols = set(self.columns(conn, table))
+                for column in rule.skip_if:
+                    if column in cols:
+                        cond += f" AND ({_q(column)} IS NULL OR {_q(column)} = 0 OR {_q(column)} = '')"
                 cur = conn.execute(f'DELETE FROM {_q(table)} WHERE {cond}', (self.owner,))
                 removed += cur.rowcount or 0
             conn.execute('DELETE FROM syncdirty')
@@ -313,13 +369,14 @@ class Engine:
                                         ).fetchall():
                 conn.execute(f'DROP TRIGGER IF EXISTS {_q(name)}')
             tables = self._tables(conn)
-            for table in ('syncdirty', 'syncstate', 'synclog', 'syncseen', 'syncneeds', 'syncalias', DEVICES_TABLE):
+            for table in ('syncdirty', 'syncstate', 'synclog', 'syncseen', 'syncneeds', 'syncalias', DEVICES_TABLE,
+                          *GROUP_ONLY_TABLES):
                 if table in tables:
-                    conn.execute(f'DELETE FROM {table}')
+                    conn.execute(f'DELETE FROM {_q(table)}')
             # The sequence counter and clock carry on: a device that rejoins
             # under the same id must never reuse numbers its old peers saw.
             if 'syncmeta' in tables:
-                conn.execute("DELETE FROM syncmeta WHERE key NOT IN ('seq', 'hlc')")
+                conn.execute("DELETE FROM syncmeta WHERE key NOT IN ('seq', 'hlc', 'tables')")
         finally:
             conn.close()
 
@@ -374,7 +431,7 @@ class Engine:
         if column == rule.owner and value == self.owner:
             return ME
         if column in rule.sealed:
-            return sealed.outgoing(value)
+            return self.keyring.outgoing(value)
         return strip_server_keys(rule.table, column, value)
 
     def _digest(self, rule: Rule, column: str, stored: Any) -> str:
@@ -382,7 +439,7 @@ class Engine:
         A sealed column is sealed afresh each time it goes: its plain value
         decides (keyed, see devices/sealed.py)."""
         if column in rule.sealed:
-            return sealed.stored_digest(stored)
+            return self.keyring.stored_digest(stored)
         return vhash(self._outgoing(rule, column, stored))
 
     def _incoming(self, rule: Rule, column: str, value: Any, single: bool) -> Any:
@@ -542,6 +599,11 @@ class Engine:
             self._save_state(conn, table, row_id, state)
             return self._append(conn, table, row_id, stamp, {'del': True})
         if not self._syncs(rule, row, single):
+            if not state['new'] and self._ours(rule, row, single):
+                # It went out before and is now kept here only: it stops
+                # being the shared row, so deleting it here later deletes
+                # nothing elsewhere.
+                conn.execute('DELETE FROM syncstate WHERE tbl=? AND row_id=?', (table, row_id))
             return None
         body: dict[str, Any] = {}
         stamp = ''
@@ -549,11 +611,16 @@ class Engine:
         for column in row.keys():
             if column in SKIP_ALWAYS or column in rule.local:
                 continue
-            digest = self._digest(rule, column, row[column])
-            prev = fields.get(column)
-            if prev and prev[0] == digest:
+            try:
+                digest = self._digest(rule, column, row[column])
+                prev = fields.get(column)
+                if prev and prev[0] == digest:
+                    continue
+                value = self._outgoing(rule, column, row[column])
+            except sealed.LocalUnreadable:
+                # This install can't open its own copy: say nothing about it
+                # rather than send it as empty over the others' good ones.
                 continue
-            value = self._outgoing(rule, column, row[column])
             stamp = stamp or self.tick(conn)
             size, tail = None, ''
             change: dict[str, Any] = {'v': value}
@@ -592,6 +659,24 @@ class Engine:
         self._save_state(conn, table, row_id, state)
         return self._append(conn, table, row_id, stamp, body)
 
+    def detach(self, table: str, row_id: str) -> None:
+        """A row that went out before is now kept on this device only (a saved
+        sign-in marked so): it stops being the shared row here. Deleting it
+        later deletes nothing elsewhere; sharing it again later sends it whole,
+        newer than anything the others did to their copy meanwhile."""
+        conn = self._conn()
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            conn.execute('DELETE FROM syncstate WHERE tbl=? AND row_id=?', (table, row_id))
+            conn.execute('DELETE FROM syncdirty WHERE tbl=? AND row_id=?', (table, row_id))
+            conn.execute('DELETE FROM syncneeds WHERE tbl=? AND row_id=?', (table, row_id))
+            conn.execute('COMMIT')
+        except BaseException:
+            conn.execute('ROLLBACK')
+            raise
+        finally:
+            conn.close()
+
     def full_entry(self, table: str, row_id: str, column: str) -> dict[str, Any] | None:
         """A whole-value entry for one column, when another device couldn't
         apply an append (it was missing the start). Keeps the column's own
@@ -610,7 +695,11 @@ class Engine:
             state = self._state(conn, table, row_id)
             prev = state['fields'].get(column) or []
             stamp = prev[1] if len(prev) > 1 and prev[1] and prev[1] != '0' else self.tick(conn)
-            change: dict[str, Any] = {'v': self._outgoing(rule, column, row[column])}
+            try:
+                change: dict[str, Any] = {'v': self._outgoing(rule, column, row[column])}
+            except sealed.LocalUnreadable:
+                conn.execute('COMMIT')
+                return None
             if column in rule.lists and len(prev) > 5 and prev[5]:
                 change['q'] = prev[5]
                 if len(prev) > 7 and prev[7]:
@@ -771,23 +860,30 @@ class Engine:
                                   ihash(items[-1]) if items else '', keys, vhash(items), replaced]
                 changes[column] = value
                 continue
-            if 'v' in change:
-                conn.execute('DELETE FROM syncneeds WHERE tbl=? AND row_id=? AND col=?', (table, row_id, column))
-            if 'v' not in change or prev_stamp >= stamp:
+            if 'v' not in change:
                 continue
             if column in rule.sealed:
+                if prev_stamp >= stamp:
+                    self._need_met(conn, table, row_id, column, prev_stamp)
+                    continue
                 try:
-                    value, digest = sealed.incoming(change['v']), sealed.wire_digest(change['v'])
+                    value = self.keyring.incoming(change['v'])
+                    digest = self.keyring.wire_digest(change['v'])
                 except sealed.Unreadable:
                     # Sealed with a group key this device hasn't heard of
                     # yet: ask for it whole again (sealed with a key both
-                    # have by then).
+                    # have by then), and for nothing older than this.
                     needs.append((table, row_id, column))
-                    conn.execute('INSERT OR IGNORE INTO syncneeds (tbl, row_id, col) VALUES (?, ?, ?)',
-                                 (table, row_id, column))
+                    conn.execute('INSERT INTO syncneeds (tbl, row_id, col, at) VALUES (?, ?, ?, ?) '
+                                 'ON CONFLICT (tbl, row_id, col) DO UPDATE SET at = MAX(at, excluded.at)',
+                                 (table, row_id, column, stamp))
                     continue
+                self._need_met(conn, table, row_id, column, stamp)
                 fields[column] = [digest, stamp, entry['o'], None, '']
                 changes[column] = value
+                continue
+            conn.execute('DELETE FROM syncneeds WHERE tbl=? AND row_id=? AND col=?', (table, row_id, column))
+            if prev_stamp >= stamp:
                 continue
             value = self._incoming(rule, column, change['v'], single)
             if value is SKIP:
@@ -825,7 +921,10 @@ class Engine:
                 if column in SKIP_ALWAYS or column in rule.local or column in fields:
                     continue
                 if column in rule.sealed:
-                    fields[column] = [self._digest(rule, column, current[column]), '0', '', None, '']
+                    try:
+                        fields[column] = [self._digest(rule, column, current[column]), '0', '', None, '']
+                    except sealed.LocalUnreadable:
+                        pass
                     continue
                 value = self._outgoing(rule, column, current[column])
                 items = parse_list(value) if column in rule.lists else None
@@ -836,6 +935,12 @@ class Engine:
                     fields[column] = [vhash(value), '0', '', None, '']
             state['deleted'] = ''
         self._save_state(conn, table, row_id, state)
+
+    def _need_met(self, conn, table: str, row_id: str, column: str, stamp: str) -> None:
+        """A whole value at ``stamp`` is here now: a wait for one that old or
+        older is over (a newer one is still waited for)."""
+        conn.execute('DELETE FROM syncneeds WHERE tbl=? AND row_id=? AND col=? AND at <= ?',
+                     (table, row_id, column, stamp))
 
     def _merge_list(self, current: Any, change: dict[str, Any], prev: list, entry: dict[str, Any]):
         """Merge another device's list change (a chat's messages) into this
