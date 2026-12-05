@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 import time
+import uuid
 from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -73,6 +75,10 @@ class ProactivitySettings(Model):
     """JSON list of recent {verdict, text, at} from briefs and offers, newest last."""
     last_brief_day: str = ''
     """Local date of the last morning brief started."""
+    last_review_start: str = ''
+    finished_review_start: str = ''
+    last_dream_start: str = ''
+    """UTC markers shared with the next device to run the nightly jobs."""
     backoff: int = 1
     """1, 2 or 4: check-ins run this many times less often after repeated dismissals."""
     last_fingerprint: str = ''
@@ -86,7 +92,8 @@ class ProactivitySettings(Model):
         return value if value in LEVELS else DEFAULT_LEVEL
 
     @field_validator('quiet_start', 'quiet_end', 'brief_time', 'timezone', 'last_seen_at', 'last_brief_day',
-                     'last_fingerprint', 'mail_cursor', mode='before')
+                     'last_fingerprint', 'mail_cursor', 'last_review_start', 'finished_review_start', 'last_dream_start',
+                     mode='before')
     @classmethod
     def _texts(cls, value):
         return _text(value)
@@ -111,6 +118,8 @@ class ProactivityDay(Model):
     """What proactive work did on one day (UTC), for limits and the cost line in Settings."""
     user_id: str
     day: str
+    device_id: str | None = None
+    """Set by device sync before this install's counters first leave it."""
     pushes: int = 0
     held: int = 0
     """Alerts kept in the Inbox instead of pushed (quiet hours or the limit)."""
@@ -138,6 +147,25 @@ class ProactivityDay(Model):
 MODELS = (ProactivitySettings, ProactivityDay)
 
 
+def pause_copied_jobs(conn: sqlite3.Connection, owner: str, tables: set[str]) -> None:
+    """Pause the departing owner's background jobs in the same transaction as its schedules."""
+    for table, changes in (
+        ('proactivity_settings', {'level': 'off'}),
+        ('memory_settings', {'review_enabled': False, 'dream_enabled': False}),
+    ):
+        if table not in tables:
+            continue
+        columns = ', '.join(changes)
+        assignments = ', '.join(f'{key} = ?' for key in changes)
+        values = tuple(changes.values())
+        if not conn.execute(f'UPDATE {table} SET {assignments} WHERE user_id = ?', (*values, owner)).rowcount:
+            # Both models default to running these jobs even without a row.
+            marks = ', '.join('?' for _ in changes)
+            conn.execute(f'INSERT INTO {table} (id, user_id, {columns}, created_at, updated_at) '
+                         f'VALUES (?, ?, {marks}, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)',
+                         (str(uuid.uuid4()), owner, *values))
+
+
 def _loads(text: str) -> list:
     try:
         value = json.loads(text or '[]')
@@ -152,6 +180,11 @@ def utc_day(now: datetime | None = None) -> str:
 
 def utc_stamp(now: datetime | None = None) -> str:
     return (now or datetime.now(UTC)).strftime('%Y-%m-%d %H:%M:%S')
+
+
+def recently_started(stamp: str, now: datetime, within: timedelta) -> bool:
+    """Job markers are stored as sortable UTC timestamps."""
+    return bool(stamp) and stamp > utc_stamp(now.astimezone(UTC) - within)
 
 
 # --- settings -------------------------------------------------------------------
@@ -209,7 +242,8 @@ async def save_settings(user_id: str, **fields: Any) -> ProactivitySettings:
     if fields.get('muted') is not None:
         muted = [str(m).strip()[:120] for m in fields['muted'] if str(m).strip()][:MUTED_MAX]
         changes['muted'] = json.dumps(muted)
-    for key in ('last_brief_day', 'last_fingerprint', 'last_seen_at', 'mail_cursor'):
+    for key in ('last_brief_day', 'last_fingerprint', 'last_seen_at', 'mail_cursor',
+                'last_review_start', 'finished_review_start', 'last_dream_start'):
         if fields.get(key) is not None:
             changes[key] = str(fields[key])
     if fields.get('backoff') is not None:
@@ -344,26 +378,52 @@ async def touch(user_id: str, timezone_name: str = '') -> None:
 
 # --- the day's counters ---------------------------------------------------------
 
-async def today_row(user_id: str, now: datetime | None = None) -> ProactivityDay:
-    day = utc_day(now)
+DAY_COUNTERS = ('tokens', 'pushes', 'held', 'runs', 'skipped')
+
+
+async def _day_rows(user_id: str, now: datetime | None) -> list[ProactivityDay]:
     try:
-        row = await ProactivityDay.find_one({'user_id': str(user_id), 'day': day})
+        return list(await ProactivityDay.find({'user_id': str(user_id), 'day': utc_day(now)}) or [])
     except Exception as exc:
         if 'no such table' not in str(exc).lower():
             raise
-        return ProactivityDay(user_id=str(user_id), day=day)
-    if row is None:
-        row = ProactivityDay(user_id=str(user_id), day=day)
-        await row.save()
-        row = await ProactivityDay.find_one({'user_id': str(user_id), 'day': day}) or row
+        return []
+
+
+async def today_row(user_id: str, now: datetime | None = None) -> ProactivityDay:
+    """The total across every device's contribution, including pre-sync rows."""
+    rows = await _day_rows(user_id, now)
+    keys = sorted({key for row in rows for key in _loads(row.alerted) if isinstance(key, str)})
+    totals = {key: sum(getattr(row, key) for row in rows) for key in DAY_COUNTERS}
+    return ProactivityDay(user_id=str(user_id), day=utc_day(now), alerted=json.dumps(keys), **totals)
+
+
+async def _local_day(user_id: str, now: datetime | None) -> ProactivityDay:
+    rows = await _day_rows(user_id, now)
+    for row in rows:
+        if not row.device_id:
+            return row  # not yet sent by this installation
+    if rows:
+        # Token accounting also runs in workers without a device sync service.
+        from cognitrix.devices.identity import home
+
+        me = home().identity().id
+        for row in rows:
+            if row.device_id == me:
+                return row
+    row = ProactivityDay(user_id=str(user_id), day=utc_day(now))
+    await row.save()
     return row
 
 
 async def bump(user_id: str, field: str, by: int = 1, now: datetime | None = None) -> None:
     try:
-        row = await today_row(user_id, now)
-        if row.id:
-            await ProactivityDay.update_one({'id': row.id}, {field: int(getattr(row, field, 0) or 0) + by})
+        row = await _local_day(user_id, now)
+        before = getattr(row, field)
+        if not await ProactivityDay.update_one({'id': row.id, field: before}, {field: before + by}):
+            # A worker updated the same counter. Its increment and ours both
+            # contribute to the total, even when several workers finish together.
+            await ProactivityDay(user_id=str(user_id), day=row.day, **{field: by}).save()
     except Exception:
         logger.debug('Could not count %s for %s', field, user_id, exc_info=True)
 
@@ -428,7 +488,7 @@ async def week(user_id: str, now: datetime | None = None) -> dict[str, int]:
     except Exception:
         rows = []
     return {key: sum(int(getattr(r, key, 0) or 0) for r in rows)
-            for key in ('tokens', 'pushes', 'held', 'runs', 'skipped')}
+            for key in DAY_COUNTERS}
 
 
 async def already_alerted(user_id: str, key: str, now: datetime | None = None) -> bool:
@@ -437,11 +497,14 @@ async def already_alerted(user_id: str, key: str, now: datetime | None = None) -
 
 
 async def mark_alerted(user_id: str, key: str, now: datetime | None = None) -> None:
-    row = await today_row(user_id, now)
+    row = await _local_day(user_id, now)
     keys = _loads(row.alerted)
-    if key not in keys and row.id:
-        keys.append(key)
-        await ProactivityDay.update_one({'id': row.id}, {'alerted': json.dumps(keys[-200:])})
+    if key in keys:
+        return
+    keys.append(key)
+    if not await ProactivityDay.update_one({'id': row.id, 'alerted': row.alerted},
+                                          {'alerted': json.dumps(keys[-200:])}):
+        await ProactivityDay(user_id=str(user_id), day=row.day, alerted=json.dumps([key])).save()
 
 
 # --- learning from feedback ------------------------------------------------------

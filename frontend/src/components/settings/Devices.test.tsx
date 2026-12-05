@@ -64,8 +64,16 @@ describe('DevicesSettings while joining', () => {
     render(<DevicesSettings />);
     expect(await screen.findByText('Start fresh from the group')).toBeInTheDocument();
     expect(screen.queryByRole('radio', { name: 'Keep and merge what is here' })).not.toBeInTheDocument();
-    expect(screen.getByText(/teams, projects, personal skills/)).toBeInTheDocument();
+    expect(screen.getByText(/chats, memory, tasks and task triggers on this device are deleted/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
+  });
+
+  it('explains when a fresh join is waiting for an admitted local task run', async () => {
+    get.mockResolvedValue({ data: { ...base, grouped: true, devices: [], requests: [], code_open: false,
+      join: { state: 'finalizing', fresh: true, waiting_for_runs: true } } });
+    render(<DevicesSettings />);
+    expect(await screen.findByText(/Finish or cancel the active task runs/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Leave group' })).not.toBeInTheDocument();
   });
 
   it('offers no Cancel once the other device has allowed the join', async () => {

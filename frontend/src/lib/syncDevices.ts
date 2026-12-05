@@ -38,6 +38,7 @@ export interface JoinState {
   message?: string;
   /** The mode the join was started with (start fresh or keep and merge). */
   fresh?: boolean;
+  waiting_for_runs?: boolean;
 }
 
 export interface DevicesStatus {

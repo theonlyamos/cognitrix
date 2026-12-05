@@ -4072,8 +4072,9 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.settings.devices.couldNotStartJoining": "No se pudo empezar a unirse.",
   "ui.settings.devices.deny": "Denegar",
   "ui.settings.devices.findNearbyDevices": "Buscar dispositivos cercanos",
+  "ui.settings.devices.waitingForTaskRuns": "Termina o cancela las ejecuciones de tareas activas en este dispositivo. La sustitución de los datos continuará automáticamente.",
   "ui.settings.devices.finishingJoin": "Permitido. Uniéndose al grupo; ya no se puede cancelar…",
-  "ui.settings.devices.freshDeletes": "Tus agentes, equipos, proyectos, habilidades personales, chats y memoria de este dispositivo se borran y se sustituyen por los del grupo, cuando el otro dispositivo permita este.",
+  "ui.settings.devices.freshDeletes": "Tus agentes, equipos, proyectos, habilidades personales, chats, memoria, tareas y activadores de tareas de este dispositivo se borran y se sustituyen por los del grupo, cuando el otro dispositivo permita este.",
   "ui.settings.devices.hoursAgo": "hace {n} h",
   "ui.settings.devices.join": "Unirse",
   "ui.settings.devices.joinADevice": "UNIRSE A UN DISPOSITIVO",
@@ -5921,8 +5922,10 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.terminal.whereNewTerminalsOpen": "Dónde se abren las nuevas terminales",
   "ui.terminal.yourOwnShell": "Tu propio shell, en la carpeta de este chat",
   "ui.taskDetail.deviceOffline": "{name} (sin conexión)",
+  "ui.taskDetail.chooseHome": "Elige un dispositivo de ejecución",
+  "ui.taskDetail.removedHome": "{name} (el dispositivo anterior salió del grupo)",
   "ui.taskDetail.runsOn": "Se ejecuta en",
-  "ui.taskDetail.runsOnTitle": "El dispositivo que ejecuta esta tarea. Si lleva 10 minutos sin conexión cuando toca una ejecución, la ejecuta otro de tus dispositivos.",
+  "ui.taskDetail.runsOnTitle": "Las ejecuciones programadas usan este dispositivo. Otro puede hacerse cargo cuando el dispositivo asignado lleva 10 minutos sin conexión y la ejecución lleva 10 minutos de retraso. Las comprobaciones que necesitan una cuenta o carpeta local y las ejecuciones autorizadas con una clave API permanecen en el dispositivo de origen.",
 };
 
 export default ui;

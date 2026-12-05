@@ -511,6 +511,7 @@ async def _ensure_schema():
     from cognitrix.tasks.approvals import TaskApproval
     from cognitrix.tasks.automation import AgentNotification, TaskTrigger, TriggerEvent
     from cognitrix.tasks.base import Task
+    from cognitrix.devices.callbacks import TaskCallbackReceipt
     from cognitrix.tasks.events import TaskRunEvent
     from cognitrix.tasks.metrics import TaskRunPhaseMetric
     from cognitrix.tasks.pr_watch import MODELS as PR_WATCH_MODELS
@@ -570,6 +571,7 @@ async def _ensure_schema():
         TriggerEvent,
         TaskReport,
         TaskReportClaim,
+        TaskCallbackReceipt,
         AgentNotification,
         MCPServer,
         ChatChannel,

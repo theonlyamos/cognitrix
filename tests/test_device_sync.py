@@ -589,7 +589,9 @@ async def test_a_wrong_code_is_refused_and_too_many_close_the_code(two):
     sa.bad_tries = [__import__('time').time()] * 9
     await sb.start_join('user-b', f'127.0.0.1:{sa.port}', 'ZZZZ-ZZZY')
     await _until(lambda: sb.join_status().get('state') == 'failed')
-    assert sa._open_codes() == []
+    # The client receives the refusal before the server finishes accounting
+    # for the failed handshake and closes the pairing code.
+    await _until(lambda: not sa._open_codes())
 
 
 async def test_saying_no_keeps_the_device_out(two):

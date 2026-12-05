@@ -184,7 +184,11 @@ async def deliver_completion_notification(
     # agent that created it leaves telling the person to that agent.
     if int(getattr(claimed, 'completion_notification_attempts', 0) or 0) <= 1 and not agent_only:
         _push_completion(task, claimed)
-    delivered = await notify_completion(task, claimed)
+    if claimed.callback_binding:
+        from cognitrix.devices.callbacks import queue_receipt
+        delivered = await queue_receipt(task, claimed)
+    else:
+        delivered = await notify_completion(task, claimed)
     await repository.finish_completion_notification(
         run_id,
         owner=owner,
@@ -212,4 +216,9 @@ async def recover_completion_notifications(
                 "Completion notification recovery failed for run %s",
                 run.id,
             )
+    from cognitrix.devices.callbacks import deliver_receipts
+    try:
+        await deliver_receipts()
+    except Exception:
+        logger.exception("Could not recover device callback receipts")
     return delivered

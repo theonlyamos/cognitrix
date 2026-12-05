@@ -72,6 +72,9 @@ class Task(Model):
     """Webhook POSTed on run completion (API-started tasks only). Stripped
     from API projections — callback URLs routinely embed capability tokens."""
 
+    callback_binding: str | None = None
+    """Opaque reference to the immutable callback registration on its originating device."""
+
     callback_key_id: str | None = None
     """APIKey that registered the callback; its webhook_secret signs the
     payload. Revoked/expired keys stop deliveries."""
@@ -153,6 +156,9 @@ class Task(Model):
     """The device of the person's device group that runs this task: the one
     it was made on (cognitrix/devices/homes.py). Another device takes a due
     run over when this one has been offline for 10 minutes."""
+
+    automation_budget_device: str | None = None
+    """Device that serializes automation admissions, independent of where this task runs."""
 
     standing_agent_id: str | None = None
     """Set on the home task of a standing assistant (tasks/standing.py): the

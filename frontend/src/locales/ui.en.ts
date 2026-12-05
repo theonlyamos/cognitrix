@@ -4157,8 +4157,9 @@ const uiEn = {
   "ui.settings.devices.couldNotStartJoining": "Could not start joining.",
   "ui.settings.devices.deny": "Deny",
   "ui.settings.devices.findNearbyDevices": "Find nearby devices",
+  "ui.settings.devices.waitingForTaskRuns": "Finish or cancel the active task runs on this device. The fresh join will continue automatically.",
   "ui.settings.devices.finishingJoin": "Allowed. Joining the group; this can’t be canceled now…",
-  "ui.settings.devices.freshDeletes": "Your agents, teams, projects, personal skills, chats and memory on this device are deleted and replaced by the group's, once the other device allows this one.",
+  "ui.settings.devices.freshDeletes": "Your agents, teams, projects, personal skills, chats, memory, tasks and task triggers on this device are deleted and replaced by the group's, once the other device allows this one.",
   "ui.settings.devices.hoursAgo": "{n} h ago",
   "ui.settings.devices.join": "Join",
   "ui.settings.devices.joinADevice": "JOIN A DEVICE",
@@ -5920,8 +5921,10 @@ const uiEn = {
   "ui.whatsNew.whatSNew": "WHAT'S NEW",
   "ui.whatsNew.whatSNewInCognitrix": "What's new in Cognitrix",
   "ui.taskDetail.deviceOffline": "{name} (offline)",
+  "ui.taskDetail.chooseHome": "Choose a home device",
+  "ui.taskDetail.removedHome": "{name} (previous home left the group)",
   "ui.taskDetail.runsOn": "Runs on",
-  "ui.taskDetail.runsOnTitle": "The device that runs this task. If it's offline for 10 minutes when a run is due, another of your devices runs it.",
+  "ui.taskDetail.runsOnTitle": "Scheduled runs use this device. Another device can take over after the home has been offline and the run overdue for 10 minutes. Checks that need a local account or folder and runs authorized by an API key stay on their source device.",
 } as const;
 
 export default uiEn;

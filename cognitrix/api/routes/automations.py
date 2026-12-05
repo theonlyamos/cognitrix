@@ -250,8 +250,10 @@ async def receive_hook(trigger_id: str, token: str, request: Request, background
     """Anyone holding the secret URL may queue one run of the task."""
     trigger = await TaskTrigger.get(trigger_id)
     # One answer for unknown, wrong-secret and disabled, so the URL can't be probed.
+    from cognitrix.tasks.trigger_service import authority_here
+
     if (trigger is None or trigger.kind != 'webhook' or not token_matches(trigger, token)
-            or not trigger.enabled):
+            or not trigger.enabled or not authority_here(trigger)):
         raise HTTPException(status_code=404, detail='Not Found')
     task = await _visible_task(trigger.task_id)
     if task is None:

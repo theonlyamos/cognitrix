@@ -19,6 +19,7 @@ from typing import Any
 
 from cognitrix.devices import identity as ident
 from cognitrix.devices import routes, wire
+from cognitrix.devices.automation_budget import BudgetRequests, BudgetUnavailable, handoff, prepare_group
 from cognitrix.devices.engine import Engine
 from cognitrix.devices.tables import DEVICES_TABLE
 
@@ -35,6 +36,10 @@ BATCH = 200
 CAPTURE_EVERY_S = 1.0
 DIAL_EVERY_S = 10.0
 CONNECT_TIMEOUT_S = 5.0
+# Give peers a chance to deliver schedule claims made while we were down.
+# A disconnected installation must still be able to work offline.
+SCHEDULER_CATCHUP_S = 30.0
+MAX_ACTIVE_CATCHUP_S = 600.0
 
 
 def _now() -> str:
@@ -72,6 +77,7 @@ class DeviceSync:
         self.peer_vectors: dict[str, dict[str, int]] = {}
         # Peers whose connection has had everything from before it opened.
         self.greeted: set[str] = set()
+        self.budgets = BudgetRequests()
         self.routes_used: dict[str, str] = {}
         self.next_try: dict[str, float] = {}
         self.fails: dict[str, int] = {}
@@ -90,6 +96,12 @@ class DeviceSync:
         # removal never registers afterwards.
         self.removed_peers: set[str] = set()
         self._leaving = False
+        self.group_removed = False
+        self._preparing_group = False
+        self._fresh_worker: asyncio.Task | None = None
+        self._catchup_peers: set[str] = set()
+        self._catchup_deadline = 0.0
+        self._catchup_limit = 0.0
         self._runner = None
         self._udp = None
         self._wake = asyncio.Event()
@@ -121,22 +133,68 @@ class DeviceSync:
             self.unavailable = str(exc)
             return
         group = self.home.group()
-        if group and not group.get('removed'):
-            if group.get('fresh_pending'):
-                await self._finish_fresh(group)
+        self._preparing_group = bool(group)
+        if group.get('leave_announced'):
+            await self._teardown()
+        elif group.get('leaving'):
+            # The process may have stopped before publishing its departure.
+            # Give reachable peers a bounded opportunity to hear it first.
+            self._leaving = True
             await self._enable(group)
+            deadline = time.monotonic() + LEAVE_ACK_WAIT_S
+            while self._catchup_peers and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            await self.leave(str(group['owner']))
+        elif group.get('removed'):
+            self.group_removed = True
+            await self._pause_removed_tasks(group)
+        elif group:
+            if group.get('fresh_pending') and not await self._finish_fresh(group, resume=True):
+                return
+            await self._enable(self.home.group())
 
-    async def _finish_fresh(self, group: dict[str, Any]) -> None:
-        """Start fresh, after this device was admitted: its own rows go, then
-        the mark that says they still have to. A restart in between does it
-        again before any syncing."""
-        engine = Engine(self.db_path(), self.home.identity().id, str(group.get('owner') or ''))
+    def scheduling_ready(self) -> bool:
+        """Start automatic runs after the first inbound catch-up, or the offline timeout."""
+        return (not self._preparing_group and not self._leaving
+                and (not self._catchup_peers or time.monotonic() >= self._catchup_deadline))
+
+    async def _finish_fresh(self, group: dict[str, Any], *, resume: bool = False) -> bool:
+        """Drain admitted runs before replacing the data their workers still use."""
+        from cognitrix.devices import fresh_join
+
+        owner = str(group['owner'])
+        operation = str(group.get('fresh_operation') or f"{group['id']}:{group.get('joined_at', '')}")
+        path = self.db_path()
+        engine = Engine(path, self.home.identity().id, owner)
         await asyncio.to_thread(engine.setup)
-        await asyncio.to_thread(engine.drop_owned)
-        group = {k: v for k, v in group.items() if k != 'fresh_pending'}
-        self.home.save_group(group)
+        if await asyncio.to_thread(fresh_join.pause_starts, path, owner, operation):
+            self._preparing_group = True
+            if await asyncio.to_thread(fresh_join.busy, path, owner):
+                self.join.update(state='finalizing', fresh=True, user=owner, waiting_for_runs=True)
+                if resume:
+                    # Serve the API while the person approves or cancels a run.
+                    self._fresh_worker = asyncio.create_task(self._resume_fresh(group))
+                    return False
+                self._fresh_worker = asyncio.current_task()
+                while await asyncio.to_thread(fresh_join.busy, path, owner):
+                    await asyncio.sleep(0.5)
+            await asyncio.to_thread(engine.drop_owned, operation)
+        self.join.pop('waiting_for_runs', None)
+        self.home.save_group({k: v for k, v in group.items() if k not in ('fresh_pending', 'fresh_operation')})
+        return True
+
+    async def _resume_fresh(self, group: dict[str, Any]) -> None:
+        async with self._group_lock:
+            await self._finish_fresh(group)
+            await self._enable(self.home.group())
+            self.join.update(state='joined', message='')
 
     async def stop(self) -> None:
+        if self._fresh_worker is not None and not self._fresh_worker.done():
+            worker = self._fresh_worker
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker
         for request in self.requests.values():
             if not request['future'].done():
                 request['future'].set_result(False)
@@ -173,17 +231,32 @@ class DeviceSync:
 
     async def _enable(self, group: dict[str, Any]) -> None:
         me = self.home.identity()
+        self.group_removed = False
+        self._preparing_group = True
         self.engine = Engine(self.db_path(), me.id, str(group.get('owner') or ''))
         await asyncio.to_thread(self.engine.setup)
+        await asyncio.to_thread(self.engine.resume_group, group['id'])
+        await asyncio.to_thread(prepare_group, self.engine, group['id'])
+        members = await asyncio.to_thread(self.engine.devices)
+        if not group.get('leaving') and any(d['id'] == me.id and d.get('removed_at') for d in members):
+            await self._removed()
+            return
+        starting = not any(t for t in self._tasks if not t.done())
+        if starting:
+            self._catchup_peers = {d['id'] for d in members if d['id'] != me.id and not d.get('removed_at')}
+            self._catchup_deadline = time.monotonic() + SCHEDULER_CATCHUP_S
+            self._catchup_limit = time.monotonic() + MAX_ACTIVE_CATCHUP_S
+            self.next_try.clear()
         await self._start_listener()
         await self._publish_self()
         if self._db_path is None:
             from cognitrix.devices import chat_merge
 
             chat_merge.set_active(True)
-        if not any(t for t in self._tasks if not t.done()):
+        if starting:
             self._tasks = [asyncio.create_task(self._capture_loop()), asyncio.create_task(self._dial_loop()),
                            asyncio.create_task(self._repair_chats())]
+        self._preparing_group = False
 
     async def _publish_self(self) -> None:
         me = self.home.identity()
@@ -337,6 +410,8 @@ class DeviceSync:
             if self.channels.get(peer) is channel:
                 self.channels.pop(peer, None)
                 self.greeted.discard(peer)
+                if self._current(group_id, generation):
+                    self._remember(peer, synced=False)
             await channel.close()
             replacement = self.channels.get(peer)
             if replacement is not None and replacement is not channel and self._current(group_id, generation):
@@ -356,7 +431,13 @@ class DeviceSync:
             # newer than this go out live. The other side may then count
             # itself caught up to this point, gaps included (they were
             # replaced by later entries), and no further.
-            upto = await asyncio.to_thread(self.engine.vector)
+            # Include local writes that the periodic capture has yet to log.
+            # The peer releases its scheduler on our caught_up reply.
+            async with self.lock:
+                pending = await asyncio.to_thread(self.engine.capture, None)
+                upto = await asyncio.to_thread(self.engine.vector)
+            if pending:
+                await self._push(pending)
             await self._send_missing(peer, channel, vector)
             await self._send_full(channel, msg.get('needs'))
             await channel.send({'t': 'caught_up', 'v': upto})
@@ -365,7 +446,13 @@ class DeviceSync:
         elif kind == 'entries':
             items = msg.get('items') if isinstance(msg.get('items'), list) else []
             async with self.lock:
+                if self.group_removed:
+                    return
                 fresh, needs = await asyncio.to_thread(self.engine.apply, items)
+            if items and peer in self._catchup_peers:
+                # A reachable peer may be streaming a large backlog. Give it
+                # time while progress continues, with an absolute upper bound.
+                self._catchup_deadline = min(self._catchup_limit, time.monotonic() + SCHEDULER_CATCHUP_S)
             if needs:
                 await channel.send({'t': 'need', 'items': [list(n) for n in needs]})
             # Synced chats open to their owner here before the sender hears
@@ -376,13 +463,18 @@ class DeviceSync:
             if fresh:
                 await self._push(fresh)
                 await self._after_apply(fresh)
+        elif kind in ('budget_request', 'budget_reply', 'budget_retire'):
+            await self.budgets.handle(self, peer, channel, msg)
         elif kind == 'need':
             await self._send_full(channel, msg.get('items'))
         elif kind == 'caught_up':
             async with self.lock:
+                if self.group_removed:
+                    return
                 # Applying first collects this device's own pending changes:
                 # they go out like any other.
                 fresh, _ = await asyncio.to_thread(self.engine.apply, [], _vector(msg.get('v')))
+            self._catchup_peers.discard(peer)
             self._remember(peer, synced=True)
             if fresh:
                 await self._push(fresh)
@@ -475,11 +567,31 @@ class DeviceSync:
     async def _removed(self) -> None:
         group = self.home.group()
         if group and not group.get('removed'):
+            self.group_removed = True
+            self._preparing_group = True
             group['removed'] = int(time.time())
             self.home.save_group(group)
             logger.warning('This device was removed from its device group; it no longer syncs.')
         for channel in list(self.channels.values()):
             await channel.close()
+        if group:
+            await self._pause_removed_tasks(group)
+
+    async def _pause_removed_tasks(self, group: dict[str, Any]) -> None:
+        # A restart after persisting the removal but before pausing finishes
+        # this step. Later restarts retain anything the user explicitly re-arms.
+        if not group.get('tasks_paused'):
+            self._preparing_group = True
+            engine = self.engine or Engine(self.db_path(), self.home.identity().id, str(group['owner']))
+            async with self.lock:
+                current = self.home.group()
+                if current.get('id') != group.get('id') or not current.get('removed'):
+                    return
+                if not current.get('tasks_paused'):
+                    await asyncio.to_thread(engine.pause_departed_tasks, group['id'])
+                    self.home.save_group({**current, 'tasks_paused': True})
+        self._catchup_peers.clear()
+        self._preparing_group = False
 
     def _remember(self, peer: str, synced: bool) -> None:
         settings = self._settings()
@@ -497,6 +609,8 @@ class DeviceSync:
         while True:
             try:
                 async with self.lock:
+                    if self.group_removed:
+                        return
                     entries = await asyncio.to_thread(self.engine.capture)
                 if entries:
                     await self._push(entries)
@@ -756,6 +870,11 @@ class DeviceSync:
             self._check_owner(user_id)
             if self.join.get('state') in ('connecting', 'waiting', 'finalizing'):
                 raise DeviceError('A pairing is already under way.', 409)
+            if fresh:
+                from cognitrix.devices import fresh_join
+
+                if await asyncio.to_thread(fresh_join.busy, self.db_path(), str(user_id)):
+                    raise DeviceError('Finish or cancel active task runs before starting fresh.', 409)
             group = self.home.group()
             if group and not group.get('removed'):
                 if not await self._solo_group():
@@ -870,7 +989,7 @@ class DeviceSync:
         if fresh:
             # Admitted first, then this device's own things go: a restart in
             # between finishes the clearing before any syncing (start()).
-            self.home.save_group({**group, 'fresh_pending': True})
+            self.home.save_group({**group, 'fresh_pending': True, 'fresh_operation': secrets.token_hex(16)})
             await self._finish_fresh(self.home.group())
         else:
             self.home.save_group(group)
@@ -895,6 +1014,9 @@ class DeviceSync:
         rows = {d['id']: d for d in await asyncio.to_thread(self.engine.devices)}
         if device_id not in rows:
             raise DeviceError('No such device in the group.', 404)
+        if device_id in self.channels:
+            with contextlib.suppress(BudgetUnavailable):
+                await self.budgets.request(self, device_id, {'t': 'budget_retire'})
         self.removed_peers.add(device_id)
         await asyncio.to_thread(self.engine.put_device, device_id, removed_at=_now(), removed_by=me)
         channel = self.channels.pop(device_id, None)
@@ -906,6 +1028,8 @@ class DeviceSync:
         """Leave the group. Returns the names of devices that weren't online to
         hear it: they keep listing this one until it is removed there."""
         self._check_owner(user_id)
+        if self.home.group().get('fresh_pending'):
+            raise DeviceError('This device is finishing its fresh join.', 409)
         untold: list[str] = []
         if self.engine is not None:
             me = self.home.identity().id
@@ -916,6 +1040,13 @@ class DeviceSync:
             while set(self.channels) - self.greeted and time.monotonic() < deadline:
                 await asyncio.sleep(0.05)
             self._leaving = True
+            self.home.save_group({**self.home.group(), 'leaving': True})
+            members = [row for row in await asyncio.to_thread(self.engine.devices)
+                       if row['id'] != me and not row.get('removed_at')]
+            if members:
+                successor = min(members, key=lambda row: (row['id'] not in self.channels,
+                                                          row.get('added_at') or '', row['id']))
+                await asyncio.to_thread(handoff, self.engine, successor['id'], time.time())
             await asyncio.to_thread(self.engine.put_device, me, removed_at=_now(), removed_by=me)
             async with self.lock:
                 entries = await asyncio.to_thread(self.engine.capture)
@@ -939,6 +1070,7 @@ class DeviceSync:
                     await asyncio.sleep(0.05)
             untold = [str(d.get('name') or d['id']) for d in await asyncio.to_thread(self.engine.devices)
                       if d['id'] != me and not d.get('removed_at') and d['id'] not in told]
+            self.home.save_group({**self.home.group(), 'leave_announced': True})
         await self._teardown()
         return untold
 
@@ -948,8 +1080,8 @@ class DeviceSync:
         self._leaving = False
 
     async def _forget_group(self) -> None:
-        """Stop syncing and drop every trace of the current (or removed) group's
-        bookkeeping: its log, device rows, routes. The data itself stays."""
+        """Disconnect this group and clear its active sync state and routes.
+        Retained task copies remember their former group for a merge rejoin."""
         self.generation += 1
         self.codes.clear()
         if self._db_path is None:
@@ -968,17 +1100,24 @@ class DeviceSync:
         for channel in list(self.channels.values()):
             await channel.close()
         self.channels.clear()
-        if self.engine is not None:
-            await asyncio.to_thread(self.engine.teardown)
-        else:
+        group = self.home.group()
+        engine = self.engine
+        if engine is None:
             try:
                 path = self.db_path()
             except DeviceError:
                 path = ''  # sync never ran on this database: nothing of it to clear
             if path:
-                await asyncio.to_thread(Engine(path, self.home.identity().id, '').teardown)
+                engine = Engine(path, self.home.identity().id, str(group.get('owner') or ''))
+        if engine is not None:
+            async with self.lock:
+                await asyncio.to_thread(engine.teardown, pause_tasks=bool(group and not group.get('tasks_paused')),
+                                        group_id=group.get('id'))
         self.engine = None
         self.home.leave_group()
+        self.group_removed = False
+        self._catchup_peers.clear()
+        self._preparing_group = False
         settings = self._settings()
         settings.pop('routes', None)
         settings.pop('peers', None)

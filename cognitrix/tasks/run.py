@@ -162,8 +162,14 @@ class TaskRun(Model):
     acl_agent_ids: list[str] = Field(default_factory=list)
     """Agent resources authorized when the run was queued."""
 
+    callback_owner_id: str | None = None
+    """Task owner at admission for relaying a completion after a fresh join."""
+
     callback_url: str | None = None
     """Per-run webhook destination snapshot; never exposed by API projections."""
+
+    callback_binding: str | None = None
+    """Origin device registration for a run whose callback must be delivered there."""
 
     callback_key_id: str | None = None
     """Per-run signing-key snapshot; never exposed by API projections."""

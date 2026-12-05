@@ -208,3 +208,56 @@ def test_worker_refuses_to_run_another_users_agent():
     _check_roster_ownership(SimpleNamespace(owner_id='alice'), unattended, [agent('alice')])
     with pytest.raises(TaskAuthorityError):
         _check_roster_ownership(SimpleNamespace(owner_id=None), unattended, [agent('alice')])
+
+
+@pytest.mark.asyncio
+async def test_home_assignment_requires_group_and_task_ownership_on_both_routes(db, monkeypatch):
+    import cognitrix.api.routes.tasks as routes
+    from cognitrix.common.security import AuthContext
+    from cognitrix.devices import homes
+    from cognitrix.tasks import Task
+
+    alice, bob = await _users()
+    alice_task = await _create_task(alice)
+    bob_task = await _create_task(bob)
+    monkeypatch.setattr(homes, 'owns_group', lambda owner: owner == str(alice.user.id))
+    monkeypatch.setattr(homes, 'is_member', lambda device: device in {'laptop', 'desktop'})
+    key = AuthContext(user=alice.user, api_key=SimpleNamespace(id='key'))
+    for task_id, caller in ((alice_task, key), (bob_task, bob)):
+        with pytest.raises(HTTPException) as move_error:
+            await routes.set_home_device(task_id, routes.HomeDeviceBody(device='laptop'), caller)
+        assert move_error.value.status_code == 403
+        with pytest.raises(HTTPException) as save_error:
+            await _create_task(caller, id=task_id, home_device='laptop')
+        assert save_error.value.status_code == 403
+        assert (await Task.get(task_id)).home_device is None
+
+    await _create_task(alice, id=alice_task, home_device='laptop')
+    with pytest.raises(HTTPException) as exc:
+        await _create_task(key, id=alice_task, home_device=None)
+    assert exc.value.status_code == 403
+    await routes.set_home_device(alice_task, routes.HomeDeviceBody(device='desktop'), alice)
+    assert (await Task.get(alice_task)).home_device == 'desktop'
+
+
+@pytest.mark.asyncio
+async def test_edit_keeps_a_removed_or_concurrently_moved_home(db, monkeypatch):
+    import cognitrix.api.routes.tasks as routes
+    from cognitrix.tasks import Task
+
+    alice, _ = await _users()
+    task_id = await _create_task(alice)
+    await Task.update_one({'id': task_id}, {'home_device': 'removed'})
+    for fields in ({}, {'home_device': 'removed'}):
+        await _create_task(alice, id=task_id, title='renamed', **fields)
+        assert (await Task.get(task_id)).home_device == 'removed'
+
+    update = routes._update_existing_task_if_live
+
+    async def move_before_edit(task, **kwargs):
+        await Task.update_one({'id': task.id}, {'home_device': 'new-home'})
+        return await update(task, **kwargs)
+
+    monkeypatch.setattr(routes, '_update_existing_task_if_live', move_before_edit)
+    await _create_task(alice, id=task_id, title='renamed again')
+    assert (await Task.get(task_id)).home_device == 'new-home'

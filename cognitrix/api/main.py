@@ -36,6 +36,14 @@ async def lifespan(app: FastAPI):
     held_sender = None
     maintenance_started = False
     try:
+        try:
+            # Settings > Devices: this device syncs with the person's other
+            # devices directly, when it is in a device group.
+            from ..devices.service import service as device_sync
+            await device_sync().start()
+        except Exception:
+            import logging
+            logging.getLogger('cognitrix.log').exception('Device sync did not start')
         scheduler = asyncio.create_task(scheduler_loop())
         recovery = asyncio.create_task(
             recovery_loop(
@@ -125,14 +133,6 @@ async def lifespan(app: FastAPI):
         except Exception:
             import logging
             logging.getLogger('cognitrix.log').exception('Could not start sending held messages')
-        try:
-            # Settings > Devices: this device syncs with the person's other
-            # devices directly, when it is in a device group.
-            from ..devices.service import service as device_sync
-            await device_sync().start()
-        except Exception:
-            import logging
-            logging.getLogger('cognitrix.log').exception('Device sync did not start')
         try:
             # Settings > Tailscale: the two extra ways in, and the private
             # and public addresses pointed at them.

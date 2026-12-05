@@ -681,6 +681,9 @@ async def start(user_id: str, trigger: str = 'manual') -> ReviewRun:
     row = ReviewRun(user_id=str(user_id), trigger=trigger, status=RUNNING, started=now_str())
     await row.save()
     row = await ReviewRun.find_one({'user_id': str(user_id), 'started': row.started, 'status': RUNNING}) or row
+    from cognitrix.assistant import proactivity
+
+    await proactivity.save_settings(user_id, last_review_start=row.started)
     task = asyncio.get_running_loop().create_task(run_review(user_id, trigger, run=row))
     _background.add(task)
     task.add_done_callback(_background.discard)
@@ -733,6 +736,7 @@ async def run_review(user_id: str, trigger: str = 'manual', *, run: ReviewRun | 
         await ReviewRun.update_one({'id': run.id}, {
             'status': status, 'finished': now_str(), 'summary': summary[:600], 'stats': json.dumps(stats or {}),
             'error': error[:500]})
+        await proactivity.save_settings(user_id, finished_review_start=run.started)
         return await ReviewRun.get(run.id) or run
 
     async with _lock(user_id):
@@ -945,6 +949,8 @@ async def review_due(user_id: str, now: datetime) -> bool:
     local = p.local_now(psettings, now)
     if not DREAM_HOUR <= local.hour < DREAM_HOUR + DREAM_WINDOW_HOURS:
         return False
+    if p.recently_started(psettings.last_review_start, now, timedelta(hours=MIN_HOURS_BETWEEN)):
+        return False
     for row in await runs_for(user_id, 3):
         if row.status == RUNNING and not _stale(row):
             return False
@@ -965,7 +971,6 @@ async def review_tick(now: datetime | None = None) -> int:
     now = now or datetime.now(UTC)
     if now.tzinfo is None:
         now = now.replace(tzinfo=UTC)
-    from cognitrix.devices import homes
     from cognitrix.models.agent import Agent
 
     try:
@@ -973,11 +978,11 @@ async def review_tick(now: datetime | None = None) -> int:
     except Exception:
         return 0
     started = 0
+    from cognitrix.devices import homes
+
     for user_id in sorted(people):
-        if not homes.jobs_here_for(user_id):
-            continue  # another device of their group runs it (devices/homes.py)
         try:
-            if await review_due(user_id, now):
+            if homes.jobs_here(owner=user_id) and await review_due(user_id, now):
                 await start(user_id, 'night')
                 started += 1
         except Exception:

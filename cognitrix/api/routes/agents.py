@@ -1406,13 +1406,19 @@ async def delete_agent(agent_id: str, ctx: AuthContext = Depends(get_auth_contex
     # delete_many avoids the odbms sqlite `delete_one` bug (emits DELETE … LIMIT,
     # which SQLite rejects); an id filter still deletes exactly one row.
     # A standing assistant's check-ins end with the agent.
+    from cognitrix.api.routes.tasks import TaskHomeRequired, soft_delete_task
+    from cognitrix.tasks.repository import ActiveRunExists
+
     try:
-        from cognitrix.api.routes.tasks import soft_delete_task
         from cognitrix.tasks import standing
 
         home = await standing.home_task(agent)
         if home is not None:
             await soft_delete_task(home)
+    except TaskHomeRequired as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ActiveRunExists as exc:
+        raise HTTPException(status_code=409, detail="Stop the assistant's active task run first.") from exc
     except Exception:
         logger.exception('Could not remove the check-ins of agent %s', agent_id)
     # Its public link and visitors' chats go with it.

@@ -18,8 +18,12 @@ and catches up when it is back.
      `laptop.your-tailnet.ts.net:48215`;
    - type the code;
    - choose **Keep and merge what is here** (the default) or **Start fresh from
-     the group** (deletes this device's agents, chats, projects and memory and
-     takes the group's).
+     the group**. A fresh join replaces your local agents, teams, projects,
+     personal skills, chats, memories, tasks and triggers with the group's
+     copies. Finish or cancel active task runs before starting fresh. If a run
+     starts while the other device is approving the join, the join waits for
+     it to finish and pauses new starts for your tasks. Previous run details
+     remain accessible on the device that ran them.
 3. Both devices show a four-digit **check number**. If they match, choose
    **Allow** on the first device.
 
@@ -63,7 +67,8 @@ pairing and syncing over the tailnet work there too.
 ## What syncs and what stays on each device
 
 Syncs: agents, teams, projects, personal skills, chats and their messages,
-chat search, memories and memory cards, memory and theme settings.
+chat search, memories and memory cards, tasks and their triggers, and personal
+memory, proactivity and theme settings.
 
 Stays on each device: working folders and their paths, the sandbox, coding
 agent CLI sign-ins, running processes, which computer a chat runs on and the
@@ -99,24 +104,38 @@ devices that were offline then are named, so you can remove it on each of them
 
 ## Tasks run on their home device
 
-Your tasks and their triggers are on every device. Each one runs on its home
-device: the device it was made on, shown as **Runs on** at the top of the
-task's page, where you can pick another. Its schedule, its agent's wake-ups
-and its mail, page, feed, folder and calendar checks run there. A webhook
-runs the task on whichever device it was sent to.
+Open a task and use **Runs on** to choose its home device. The device where
+you created it is its initial home. Its schedule, agent wake-ups, and page
+and feed checks follow that assignment. If its home has been away for ten
+minutes and an occurrence is ten minutes overdue, an available peer can take
+over. Devices that lose contact with each other can both act on an occurrence.
+On restart, a device first gives its peers time to send any claims it missed.
 
-If the home device has been offline for 10 minutes when a run is due, the
-first of your other devices that's around runs it instead (once it has been
-due for 10 minutes), so a run isn't lost to a device that's switched off.
-Two devices that can't reach each other may both run it then. A task or
-trigger set up through an API key runs only on its home device, because the
-key stays on the install it was made on.
+Mail and calendar checks, local folders and GitHub pull request watches stay
+with the device where their source was connected. API-key automation uses
+the device that issued the key. A webhook created by the group owner can
+start work on the device that receives it.
 
-The morning brief, the nightly chat review and memory tidy run on one device:
-the first device of the group that's around. On a team install, other
-people's briefs, reviews and tidies keep running there as before.
+The device that first shared the task keeps its rolling automation run count.
+Other devices reserve a slot with it before executing capped work. Webhook
+deliveries and overdue wake-ups wait when they cannot reach it, including
+during a home-device takeover. On a clean departure or an online removal,
+the device names a successor. Once the handoff reaches the group, the
+successor can authorize runs after the previous 24-hour window expires.
+Removing an offline budget device leaves capped work waiting for that device
+to rejoin the group. User-defined schedules are outside this cap.
 
-A task's run history stays on the device that ran it for now.
+Run history and live run controls stay on the device that ran the task.
+Delete a task on its home device. A peer with an active run keeps its controls
+available until the run finishes. If a run owes a completion webhook to
+another device, its completion payload syncs back for delivery. The callback
+URL and signing credentials stay on the device that registered them.
+
+The group's elected device handles the owner's morning brief, nightly chat
+review and memory tidy. Meeting prep, follow-ups and stuck-work alerts run
+where their inputs live. Other people on a shared server keep their local
+jobs. When a device leaves, its copies of the group's shared schedules are
+paused if another member remains.
 
 ## Not yet
 

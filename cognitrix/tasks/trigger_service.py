@@ -21,8 +21,9 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
 from cognitrix.tasks.automation import (
     FMT,
@@ -34,6 +35,7 @@ from cognitrix.tasks.automation import (
     TaskTrigger,
     TriggerEvent,
     new_trigger_token,
+    token_matches,
     utcnow,
     utcnow_str,
 )
@@ -43,6 +45,7 @@ logger = logging.getLogger('cognitrix.log')
 WEBHOOK = 'webhook'
 SECRET_WAIT_HOURS = 24
 APP_KINDS = (MAIL_KIND, 'calendar')
+LOCAL_SOURCE_KINDS = (*APP_KINDS, 'folder', GITHUB_KIND)
 
 
 class TriggerError(ValueError):
@@ -287,13 +290,14 @@ async def reveal(trigger: TaskTrigger) -> str:
         await TaskTrigger.update_one({'id': trigger.id}, {'pending_secret': None, 'pending_secret_until': None})
         raise TriggerError('The URL waited more than a day and was not kept. Make a new one to get one.')
     # Claim it, so two clicks can't both see it.
-    if await TaskTrigger.update_one({'id': trigger.id, 'pending_secret': trigger.pending_secret},
+    if await TaskTrigger.update_one({'id': trigger.id, 'pending_secret': trigger.pending_secret,
+                                     'token_hash': trigger.token_hash},
                                     {'pending_secret': None, 'pending_secret_until': None}) != 1:
         raise TriggerError('The URL was already copied. Make a new one to get one.')
     token = unseal_or_empty(trigger.pending_secret)
     trigger.pending_secret = trigger.pending_secret_until = None
-    if not token:
-        raise TriggerError("The URL couldn't be read. Make a new one to get one.")
+    if not token or not token_matches(trigger, token):
+        raise TriggerError("The URL is no longer current. Make a new one to get one.")
     return token
 
 
@@ -352,6 +356,20 @@ def _credential_name(trigger: TaskTrigger, taken: set[str]) -> str:
     return name[:64]
 
 
+def _saved_hook(row: Any, trigger: TaskTrigger) -> bool:
+    """A reused local vault name must never edit or delete another credential."""
+    from cognitrix.credentials import open_secret
+
+    if not row or row.kind != 'token' or not trigger.id or row.name != trigger.credential_name:
+        return False
+    value = open_secret(row).get('value', '')
+    try:
+        path = urlsplit(value).path.rsplit('/', 3)
+    except ValueError:
+        return False
+    return len(path) == 4 and path[-3:-1] == ['hooks', str(trigger.id)] and bool(path[-1])
+
+
 async def share_url(trigger: TaskTrigger, token: str, hosts: list[str], owner: str, agent: Any = None,
                     task: Any = None) -> str:
     """Save the webhook URL as one of the owner's saved sign-ins, so an agent can
@@ -371,7 +389,7 @@ async def share_url(trigger: TaskTrigger, token: str, hosts: list[str], owner: s
     url, _reachable = full_hook_url(str(trigger.id), token)
     values = {'value': url}
     rows = await load_rows(owner)
-    row = next((r for r in rows if trigger.credential_name and r.name == trigger.credential_name), None)
+    row = next((r for r in rows if _saved_hook(r, trigger)), None)
     what = f"task '{getattr(task, 'title', '') or trigger.task_id}'"
     description = (f'Webhook URL that starts a run of {what} (trigger "{trigger.name}"). '
                    'Put {{secret:NAME}} where a service asks for the webhook or payload URL.')
@@ -379,7 +397,8 @@ async def share_url(trigger: TaskTrigger, token: str, hosts: list[str], owner: s
         changes: dict[str, Any] = {'secret': seal_secret(values), 'hint': hint_for(values)}
         if hosts:
             changes['allowed_hosts'] = hosts
-        await Credential.update_one({'id': row.id}, changes)
+        if await Credential.update_one({'id': row.id, 'secret': row.secret}, changes) != 1:
+            raise TriggerError('The saved sign-in changed while updating the webhook URL.')
         name = row.name
     else:
         name = _credential_name(trigger, {r.name for r in rows})
@@ -409,15 +428,18 @@ async def _let_agent_use(agent: Any, name: str) -> None:
         logger.exception('Could not let agent %s use %s', getattr(agent, 'id', ''), name)
 
 
-async def _drop_saved_url(owner: str, name: str) -> None:
-    from cognitrix.credentials import forget_cached
+async def _drop_saved_url(trigger: TaskTrigger) -> None:
+    from cognitrix.credentials import find_row, forget_cached
     from cognitrix.models.credential import Credential
 
     try:
-        await Credential.delete_many({'owner_id': owner, 'name': name})
-        forget_cached(owner)
+        owner = str(trigger.owner_id)
+        row = await find_row(owner, trigger.credential_name)
+        if _saved_hook(row, trigger):
+            await Credential.delete_many({'id': row.id, 'owner_id': owner, 'secret': row.secret})
+            forget_cached(owner)
     except Exception:
-        logger.exception('Could not remove the saved webhook URL %s', name)
+        logger.exception('Could not remove the saved webhook URL %s', trigger.credential_name)
 
 
 async def saved_url_hosts(trigger: TaskTrigger) -> list[str]:
@@ -426,7 +448,7 @@ async def saved_url_hosts(trigger: TaskTrigger) -> list[str]:
     from cognitrix.credentials import find_row
 
     row = await find_row(str(trigger.owner_id), trigger.credential_name)
-    return list(getattr(row, 'allowed_hosts', None) or []) if row is not None else []
+    return list(row.allowed_hosts or []) if _saved_hook(row, trigger) else []
 
 
 # --- update ---------------------------------------------------------------------
@@ -451,6 +473,16 @@ async def update(trigger: TaskTrigger, who: TriggerAuthority, *, name: str | Non
     if hosts and not who.owner:
         raise TriggerError('Saving the URL for other services needs a signed-in person')
     was_enabled = bool(trigger.enabled)
+    if trigger.kind in LOCAL_SOURCE_KINDS:
+        from cognitrix.devices import homes
+
+        # The source device validates app grants and updates its private cursor.
+        # Renames and pauses by the owner can travel between devices.
+        source_settings = any(v is not None for v in (match, every_minutes, lead_minutes))
+        arms_with_key = who.authority_kind == 'api_key' and was_enabled and enabled is not False
+        if (source_settings or (enabled and not was_enabled) or arms_with_key) and not homes.is_source_device(
+                trigger.source_device):
+            raise TriggerError('Change this trigger on the device that owns its source.')
     if enabled and not was_enabled and trigger.kind == GITHUB_KIND:
         await _require_live_pr_watch(trigger)
     if enabled and not was_enabled and trigger.kind in APP_KINDS and trigger.created_by_agent:
@@ -482,7 +514,7 @@ async def update(trigger: TaskTrigger, who: TriggerAuthority, *, name: str | Non
     token = None
     if new_secret:
         token, token_hash = new_trigger_token()
-        updates.update(token_hash=token_hash, token_hint=token[-4:])
+        updates.update(token_hash=token_hash, token_hint=token[-4:], pending_secret=None, pending_secret_until=None)
         if agent is not None:
             from cognitrix.common.secret_box import seal
 
@@ -515,6 +547,10 @@ async def pr_watch_state(trigger: TaskTrigger) -> str | None:
     """For a pull request trigger: "watching", or why it stopped. None for other kinds."""
     if trigger.kind != GITHUB_KIND:
         return None
+    from cognitrix.devices import homes
+
+    if not homes.is_source_device(trigger.source_device):
+        return None  # the watch and its status are on its source device
     if not trigger.source_id:
         return 'not watching'
     from cognitrix.tasks import pr_watch
@@ -538,7 +574,7 @@ async def delete(trigger: TaskTrigger) -> None:
                 await pr_watch.stop(watch, 'Its trigger was deleted from the task.')
             await pr_watch.PullRequestWatch.delete_many({'id': watch.id})
     if trigger.credential_name and trigger.owner_id:
-        await _drop_saved_url(str(trigger.owner_id), trigger.credential_name)
+        await _drop_saved_url(trigger)
     await TaskTrigger.delete_many({'id': trigger.id})
     for event in await TriggerEvent.find({'trigger_id': trigger.id, 'status': PENDING}) or []:
         await TriggerEvent.update_one({'id': event.id, 'status': PENDING},
@@ -558,6 +594,37 @@ async def for_task(task: Any) -> list[TaskTrigger]:
 
 
 # --- before each look -------------------------------------------------------------
+
+def authority_here(trigger: TaskTrigger) -> bool:
+    """Device-local authorities can only be revalidated where they were issued."""
+    from cognitrix.devices.tables import is_foreign_principal
+
+    return not (is_foreign_principal(trigger.authority_id) or is_foreign_principal(trigger.requested_by))
+
+
+def poll_due_at(trigger: TaskTrigger, interval: timedelta) -> datetime:
+    """UTC time the next poll is due. A missing or malformed last check starts from creation."""
+    due = trigger.created_at
+    if trigger.checked_at:
+        try:
+            due = datetime.fromisoformat(trigger.checked_at) + interval
+        except (ValueError, OverflowError):
+            pass
+    return due.astimezone(UTC).replace(tzinfo=None) if due.tzinfo else due
+
+
+def poll_here(trigger: TaskTrigger, task: Any, due: datetime, now: datetime) -> bool:
+    """Only one device polls portable sources; local resources stay on their device."""
+    from cognitrix.devices import homes
+
+    if not authority_here(trigger):
+        return False
+    if trigger.kind in LOCAL_SOURCE_KINDS:
+        return homes.is_source_device(trigger.source_device)
+    return homes.runs_here(task, due, now.replace(tzinfo=UTC).timestamp(),
+                           authority_kind=trigger.authority_kind, authority_id=trigger.authority_id,
+                           requested_by=trigger.requested_by)
+
 
 async def _authority_reason(trigger: TaskTrigger) -> str | None:
     kind = str(trigger.authority_kind or 'system')
@@ -605,6 +672,8 @@ async def still_allowed(trigger: TaskTrigger, task: Any = None) -> bool:
     """Check before a poller reads anything for ``trigger``. A trigger whose
     authority is gone (or whose agents lost the app) is paused, with the
     reason as its error, and False comes back."""
+    if not authority_here(trigger):
+        return False
     reason = await _authority_reason(trigger)
     if reason is None and trigger.created_by_agent and trigger.kind in APP_KINDS:
         reason = await _app_reason(trigger, task)
