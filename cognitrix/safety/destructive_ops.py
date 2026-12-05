@@ -98,7 +98,7 @@ _KNOWN_LOW = frozenset({
     # an offer or a skill draft only waits in the person's Inbox for a yes
     'offer_help', 'propose_skill',
     # chats agents start: their own risky tool calls still ask in that chat
-    'start_chat', 'check_chat', 'message_chat',
+    'start_chat', 'check_chat', 'message_chat', 'run_on_device',
     # saved memories: each change shows in the chat with Undo
     'memory', 'search_chats', 'read_chat',
     # coming back to this same chat later; the follow-up turn's own risky calls still ask

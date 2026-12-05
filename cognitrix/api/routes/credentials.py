@@ -250,6 +250,11 @@ async def answer_sign_in_request(request_id: str, body: SignInAnswer, ctx: AuthC
     user_key = str(getattr(ctx.user, 'id', None) or getattr(ctx.user, 'email', 'anon'))
     wanted = pending_secret(request_id, user_key)
     if wanted is None:
+        from cognitrix.devices.turns import pending_remote
+
+        prompt = pending_remote(user_key, 'question', request_id)
+        if prompt and prompt.answer_on_device:
+            raise HTTPException(status_code=409, detail=f'Open this chat on {prompt.answer_on_device} to save the sign-in.')
         raise HTTPException(status_code=404, detail='That request is no longer open.')
     owner = owner_key(ctx.user)
     try:
