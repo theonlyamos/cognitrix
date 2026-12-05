@@ -516,8 +516,10 @@ _block_cache: OrderedDict[tuple[str, str, str, int], tuple[str, str]] = OrderedD
 def _fingerprint(rows: list[Memory]) -> str:
     # The text itself, not its timestamp: a correction made within the same
     # second as the last save must still replace the old fact.
+    # Ordered by id: a database may hand the same rows back in another order
+    # (PostgreSQL does after an update), and that is not a change.
     digest = hashlib.sha256()
-    for r in rows:
+    for r in sorted(rows, key=lambda row: str(row.id)):
         digest.update(f"{r.id}\x1f{int(bool(r.pinned))}\x1f{r.scope}\x1f{r.content}\x1e".encode('utf-8', 'replace'))
     return digest.hexdigest()
 

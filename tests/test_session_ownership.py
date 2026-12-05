@@ -659,6 +659,7 @@ async def test_exact_binding_delete_settles_before_cancellation(tmp_path, monkey
     assert await SessionOwnership.find_one({'session_id': 'session-1'}) is None
 
 
+@pytest.mark.sqlite_only
 async def test_reconciliation_query_is_indexed_filtered_and_hard_bounded(tmp_path):
     from odbms import DBMS
 

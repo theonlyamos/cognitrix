@@ -136,6 +136,7 @@ def database_file(tmp_path, monkeypatch):
     return path
 
 
+@pytest.mark.sqlite_only
 async def test_fresh_database_starts_with_every_table(database_file):
     from odbms import DBMS
 
@@ -165,6 +166,7 @@ async def test_fresh_database_starts_with_every_table(database_file):
     assert isinstance(user.id, str) and len(user.id) >= 32
 
 
+@pytest.mark.sqlite_only
 async def test_database_from_an_earlier_version_is_set_aside(database_file, caplog):
     from odbms import DBMS
 

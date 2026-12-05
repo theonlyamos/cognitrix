@@ -23,6 +23,9 @@ import pytest
 
 from cognitrix.devices.engine import Engine
 
+# Sync reads and writes the SQLite file itself.
+pytestmark = pytest.mark.sqlite_only
+
 
 @pytest.fixture(scope='module')
 def template(tmp_path_factory):

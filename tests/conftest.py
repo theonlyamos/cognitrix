@@ -75,11 +75,13 @@ if _SERVER_DATABASE_URL:
         }
         real = DBMS.initialize_async
         opened: set[str] = set()
+        servers: list = []
 
         async def initialize_async(dbms, *args, **kwargs):
             if dbms != 'sqlite':
                 return await real(dbms, *args, **kwargs)
             await real(url.scheme, **where)
+            servers.append(DBMS.Database)
             name = str(kwargs.get('database') or (args[4] if len(args) > 4 else ''))
             if name not in opened:  # a second open of the same file is a restart: keep its rows
                 opened.add(name)
@@ -88,7 +90,8 @@ if _SERVER_DATABASE_URL:
 
         monkeypatch.setattr(DBMS, 'initialize_async', initialize_async)
         yield
-        await DBMS.disconnect_async()
+        for server in servers:  # a test may have put a stand-in in DBMS.Database since
+            await server.disconnect()
 
 
 @pytest.fixture(autouse=True)
@@ -100,6 +103,24 @@ def _tailscale_per_test():
         if path.is_file():
             path.unlink()
     addresses._cache = None
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _locks_per_test(monkeypatch):
+    """Each test runs in its own event loop, and a lock that tasks once waited
+    on belongs to the loop it was in. The app has one loop per process."""
+    import asyncio
+    import importlib
+
+    for module, name in (
+        ('cognitrix.usage', '_lock'),
+        ('cognitrix.usage.pricing', '_lock'),
+        ('cognitrix.public_agents.service', '_DAY_LOCK'),
+        ('cognitrix.api.routes.auth', '_INVITE_CLAIMS'),
+        ('cognitrix.payments.service', '_card_lock'),
+    ):
+        monkeypatch.setattr(importlib.import_module(module), name, asyncio.Lock())
     yield
 
 

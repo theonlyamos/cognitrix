@@ -214,6 +214,7 @@ async def test_recovery_fences_step_insert_after_worker_preflight(task_step_db):
     assert await _steps(run.id) == []
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.asyncio
 async def test_transition_step_updates_only_the_target_row(task_step_db):
     from odbms import DBMS

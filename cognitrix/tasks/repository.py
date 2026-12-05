@@ -1246,12 +1246,20 @@ class RunRepository:
         )
 
     async def _outbox_candidates(self) -> list[TaskRun]:
+        from odbms import DBMS
+
+        # The outbox is a JSON list: text on SQLite, a JSON column elsewhere.
+        pending = {
+            "postgresql": "jsonb_typeof(event_outbox) = 'array' "
+                          "AND jsonb_array_length(event_outbox) > 0",
+            "mysql": "JSON_LENGTH(event_outbox) > 0",
+        }.get(
+            getattr(DBMS.Database, "dbms", ""),
+            "TRIM(event_outbox) NOT IN ('', '[]', 'null')",
+        )
         return await _recovery_model_query(
             TaskRun,
-            relational_where=(
-                "event_outbox IS NOT NULL "
-                "AND TRIM(event_outbox) NOT IN ('', '[]', 'null')"
-            ),
+            relational_where=f"event_outbox IS NOT NULL AND {pending}",
             mongo_conditions={
                 "event_outbox": {"$exists": True, "$nin": [None, []]}
             },
@@ -2117,7 +2125,7 @@ class RunRepository:
 
         candidate.id = candidate.id or str(uuid.uuid4())
         values = TaskRunStep.normalise(
-            candidate.model_dump(mode="json"),
+            candidate.model_dump(),
             "params",
         )
         marker = (
@@ -2380,7 +2388,7 @@ class RunRepository:
 
         metric.id = metric.id or str(uuid.uuid4())
         values = TaskRunPhaseMetric.normalise(
-            metric.model_dump(mode="json"),
+            metric.model_dump(),
             "params",
         )
         marker = (

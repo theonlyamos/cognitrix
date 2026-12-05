@@ -253,15 +253,12 @@ async def test_levels_survive_a_save(db):
 
 @pytest.mark.asyncio
 async def test_old_agents_default_to_auto(db, tmp_path):
-    import sqlite3
+    from odbms import DBMS
 
     agent = _agent([_tool("Read")])
     await agent.save()
-    # Agents saved before the columns existed have NULLs there.
-    conn = sqlite3.connect(str(tmp_path / 'permissions.db'))
-    conn.execute("UPDATE agents SET permission_level = NULL, tool_permissions = NULL")
-    conn.commit()
-    conn.close()
+    # A row with nothing in these columns reads as the defaults.
+    await DBMS.Database.query("UPDATE agents SET permission_level = NULL, tool_permissions = NULL")
     loaded = await Agent.find_one({"id": agent.id})
     assert loaded.permission_level == "auto"
     assert loaded.tool_permissions == {}

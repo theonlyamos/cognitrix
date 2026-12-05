@@ -1,4 +1,5 @@
 """Tasks and teams belong to the user who created them through the web API."""
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -35,8 +36,8 @@ async def _users():
     alice_row = await User.find_one({'email': 'alice@example.com'})
     bob_row = await User.find_one({'email': 'bob@example.com'})
     # Make the signup order explicit regardless of timestamp resolution.
-    await User.update_one({'id': alice_row.id}, {'created_at': '2020-01-01 00:00:00'})
-    await User.update_one({'id': bob_row.id}, {'created_at': '2021-01-01 00:00:00'})
+    await User.update_one({'id': alice_row.id}, {'created_at': datetime(2020, 1, 1)})
+    await User.update_one({'id': bob_row.id}, {'created_at': datetime(2021, 1, 1)})
     return AuthContext(user=alice_row), AuthContext(user=bob_row)
 
 

@@ -3,6 +3,7 @@ import sqlite3
 import pytest
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.asyncio
 async def test_existing_sqlite_db_gets_new_model_columns(monkeypatch, tmp_path):
     """An upgraded app adds model fields its old database lacks.

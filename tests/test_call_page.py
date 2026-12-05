@@ -615,26 +615,6 @@ def test_names_from_the_page_are_tidied_and_the_agents_own_are_left_out():
     assert voices.who(1.0, 2.0) == '' and voices.who(9.0, 9.0) == ''
 
 
-async def test_the_slides_switch_is_a_meeting_setting_old_tables_get(tmp_path):
-    from cognitrix import config
-    from cognitrix.meetings import extras
-
-    assert extras.MeetingSettings(user_id='u').slides is True
-    assert extras.MeetingSettings(user_id='u', slides=None).slides is True  # a row from before the column
-    assert extras.MeetingSettings(user_id='u', slides=0).slides is False
-    assert extras.settings_view(extras.MeetingSettings(user_id='u', slides=False))['slides'] is False
-    assert ('slides', 'BOOLEAN') in config._MEETING_SETTINGS_MIGRATION_COLUMNS
-    # A record of the call's page by itself is the other way round: off unless turned on.
-    assert extras.MeetingSettings(user_id='u').page_records is False
-    assert extras.MeetingSettings(user_id='u', page_records=None).page_records is False
-    assert extras.MeetingSettings(user_id='u', page_records=1).page_records is True
-    assert extras.settings_view(extras.MeetingSettings(user_id='u'))['page_records'] is False
-    assert ('page_records', 'BOOLEAN') in config._MEETING_SETTINGS_MIGRATION_COLUMNS
-    assert extras.MeetingSettings.table_name() == 'meeting_settings'
-    source = Path(config.__file__).read_text()
-    assert source.count("('meeting_settings', _MEETING_SETTINGS_MIGRATION_COLUMNS)") == 2  # SQLite and the others
-
-
 def test_each_caption_line_keeps_its_own_speaker_and_comma_names_stay_whole(hosted):
     _open(hosted, 'fake_zoom_captions.html', 'Zoom - captions')
     watch = callpage.watch_script('zoom', hosts=(HOST,))

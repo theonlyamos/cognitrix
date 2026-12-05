@@ -434,6 +434,23 @@ _INDEXES = (
 )
 
 
+async def _create_mysql_index(database, model, name: str, columns, unique: bool) -> None:
+    """MySQL indexes a TEXT column only by a prefix; 191 characters covers
+    every id, status and time these indexes hold."""
+    parts = []
+    for column in columns:
+        info = model.model_fields[column]
+        text = model.get_column_type(info.annotation, 'mysql', model._fields.get(column)) == 'TEXT'
+        parts.append(f'`{column}`(191)' if text else f'`{column}`')
+    try:
+        await database.query(
+            f"CREATE {'UNIQUE ' if unique else ''}INDEX `{name}` ON `{model.table_name()}` ({', '.join(parts)})"
+        )
+    except Exception as exc:
+        if 'duplicate key name' not in str(exc).lower():
+            raise
+
+
 async def _ensure_schema():
     """Create every table, add the column of any field a model gained since,
     and create the indexes task runs rely on.
@@ -596,9 +613,13 @@ async def _ensure_schema():
         return
     for name, path, columns, unique in _INDEXES:
         module, _, attr = path.partition(':')
-        table = getattr(importlib.import_module(module), attr).table_name()
+        model = getattr(importlib.import_module(module), attr)
+        table = model.table_name()
         try:
-            await database.create_index(table, list(columns), unique=unique, name=name)
+            if database.dbms == 'mysql':
+                await _create_mysql_index(database, model, name, columns, unique)
+            else:
+                await database.create_index(table, list(columns), unique=unique, name=name)
         except Exception as exc:
             if unique or table == TaskRun.table_name():
                 raise RuntimeError(f'Could not create index {name}') from exc

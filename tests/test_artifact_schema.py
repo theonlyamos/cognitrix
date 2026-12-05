@@ -46,6 +46,7 @@ async def test_ensure_schema_fails_startup_when_document_journal_is_unavailable(
         await config._ensure_schema()
 
 
+@pytest.mark.sqlite_only
 async def test_ensure_schema_adds_columns_a_model_gained(tmp_path):
     from cognitrix import config
     from cognitrix.artifacts import Artifact
@@ -60,6 +61,7 @@ async def test_ensure_schema_adds_columns_a_model_gained(tmp_path):
     assert set(Artifact.model_fields) <= columns
 
 
+@pytest.mark.sqlite_only
 async def test_document_schema_creates_unique_storage_and_recovery_indexes(tmp_path):
     from cognitrix.artifacts import DocumentArtifact
 

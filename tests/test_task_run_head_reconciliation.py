@@ -44,8 +44,9 @@ async def _legacy_run(
         _id=run_id,
         task_id=task_id,
         status=status,
-        created_at=created_at,
-        updated_at=created_at,
+        # Stored without an offset, like the rows odbms writes.
+        created_at=created_at.replace(tzinfo=None),
+        updated_at=created_at.replace(tzinfo=None),
     )
     run.id = run_id
     await _insert_with_explicit_id(TaskRun, run)
@@ -145,6 +146,7 @@ async def test_head_reconciliation_is_idempotent(repository_db):
     assert first.version == second.version
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.asyncio
 async def test_concurrent_startup_reconciliation_and_enqueue_serialize_on_sqlite(
     repository_db,

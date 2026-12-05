@@ -82,7 +82,9 @@ async def _existing(lookup):
     try:
         return await lookup
     except Exception as exc:
-        if 'no such table' in str(exc).lower():
+        text = str(exc).lower()
+        # How SQLite, PostgreSQL and MySQL each say the table is not there.
+        if 'no such table' in text or 'does not exist' in text or "doesn't exist" in text:
             return None
         raise
 
