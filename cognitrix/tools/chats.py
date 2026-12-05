@@ -115,8 +115,8 @@ def _message(text: Any) -> str:
 
 
 @tool(category=CHAT_TOOL_CATEGORY, retryable=False, max_attempts=1, supported_interfaces=['web'])
-async def start_chat(message: str, agent: str = '', report_back: bool = True, computer: str = '', *,
-                     parent=None) -> ToolOutcome:
+async def start_chat(message: str, agent: str = '', report_back: bool = True, computer: str = '',
+                     device: str = '', *, parent=None) -> ToolOutcome:
     """Start a new chat that works on its own in the background, with yourself or another agent.
     Use it to hand off a separate piece of work, or to talk with another agent.
     The person sees the chat in their chat list and can open it.
@@ -127,7 +127,14 @@ async def start_chat(message: str, agent: str = '', report_back: bool = True, co
     :param computer: One of the person's paired computers (name or id, see Manage Paired Computers) for the new
         chat to work on: its shell and file tools run there, within the folders and permissions that computer
         allows, and its commands ask the person. Leave empty for the usual computer.
+    :param device: Another of the person's own devices (name or id, see Run On Device) to run the new chat
+        on, for work that needs that device's folders, apps or keys. Leave empty to run it here.
     """
+    return await _start(message, agent, report_back, computer, device, parent)
+
+
+async def _start(message: str, agent: str, report_back: bool, computer: str, device_ref: str,
+                 parent: Any) -> ToolOutcome:
     from cognitrix.agents.access import find_visible_agent
     from cognitrix.sessions.base import Session
 
@@ -166,6 +173,9 @@ async def start_chat(message: str, agent: str = '', report_back: bool = True, co
             device, why = await pick_computer(user_key, computer)
             if device is None:
                 raise AgentChatError('computer_not_found', why)
+        runs_on = None
+        if str(device_ref or '').strip():
+            runs_on = _group_device(user_key, device_ref)
         if current is None or current.group_chat or current.task_id:
             report_back = False
         started_by = {
@@ -178,13 +188,18 @@ async def start_chat(message: str, agent: str = '', report_back: bool = True, co
         }
         session = await agent_chats.create_chat(
             user_key, target, started_by, folders=_shared_folders(current, ctx),
-            computer=str(device.id) if device is not None else '', project_id=_project_of(current))
+            computer=str(device.id) if device is not None else '', project_id=_project_of(current),
+            runs_on=runs_on)
     except AgentChatError as exc:
         return _failure(exc)
 
     who = 'yourself' if str(target.id) == str(getattr(parent, 'id', '')) else target.name
     if device is not None:
         who += f' on {device.name}'
+    if runs_on:
+        from cognitrix.devices import turns
+
+        who += f' running on {turns.name_of(runs_on)}'
     agent_chats.send_turn(user_key, target, session,
                           f'{_agent_name(parent)} (agent) started this chat:\n\n{text}')
     after = ('Its reply will be sent to you here when it is ready.' if report_back
@@ -192,6 +207,57 @@ async def start_chat(message: str, agent: str = '', report_back: bool = True, co
     return ToolOutcome.success(
         f'Started a chat with {who} (chat id {session.id}). It is working in the background. {after}',
         entities=[EntityRef(type='session', id=str(session.id), name=target.name)])
+
+
+def _group_device(user_key: str, ref: str) -> str:
+    """Another device of the person's device group, by name or id."""
+    from cognitrix.devices import turns
+
+    svc = turns.sync()
+    if svc is None or str(svc.engine.owner) != str(user_key):
+        raise AgentChatError('no_devices', 'This install isn\'t in a device group, so there\'s no other device '
+                                           'to run on. The person pairs devices in Settings, Devices.')
+    ref = str(ref or '').strip()
+    found = turns.members().get(ref) or next(
+        (d for d in turns.members().values() if str(d.get('name') or '').strip().lower() == ref.lower()), None)
+    if found is None:
+        names = ', '.join(str(d.get('name') or d['id']) for d in turns.members().values())
+        raise AgentChatError('device_not_found', f'No device called "{ref}". The devices are: {names}.')
+    if found['id'] == turns.this_device():
+        return ''
+    return str(found['id'])
+
+
+@tool(category=CHAT_TOOL_CATEGORY, retryable=False, max_attempts=1, supported_interfaces=['web'])
+async def run_on_device(task: str = '', device: str = '', agent: str = '', report_back: bool = True, *,
+                        parent=None) -> ToolOutcome:
+    """Run a piece of work on another of the person's own devices (their device group: for example their home
+    PC, laptop or a cloud VM), for work that needs that device's folders, apps or keys. It starts a chat there
+    that works in the background; the person sees it in their chat list. Call it with no task to list the
+    devices and which are online.
+
+    :param task: What to do there, with everything the chat needs to know. Leave empty to list the devices.
+    :param device: The device's name or id.
+    :param agent: Name or id of the agent to do it. Leave empty to do it yourself.
+    :param report_back: Send the result back to this chat when it is ready (default true).
+    """
+    from cognitrix.devices import turns
+
+    if not str(task or '').strip() or not str(device or '').strip():
+        try:
+            user_key = _who()
+        except AgentChatError as exc:
+            return _failure(exc)
+        svc = turns.sync()
+        if svc is None or str(svc.engine.owner) != user_key:
+            return ToolOutcome.success('This install isn\'t in a device group: there are no other devices. '
+                                       'The person pairs devices in Settings, Devices.')
+        me = turns.this_device()
+        lines = [f"- {d.get('name') or d['id']} (id {d['id']}): "
+                 + ('this device' if d['id'] == me else 'online' if svc.online(d['id']) else 'offline')
+                 for d in turns.members().values()]
+        return ToolOutcome.success('The person\'s devices:\n' + '\n'.join(lines))
+    return await _start(task, agent, report_back, '', device, parent)
 
 
 @tool(category=CHAT_TOOL_CATEGORY, retryable=False, max_attempts=1, supported_interfaces=['web'])

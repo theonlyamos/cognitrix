@@ -5920,6 +5920,16 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.terminal.terminals": "Terminales",
   "ui.terminal.whereNewTerminalsOpen": "Dónde se abren las nuevas terminales",
   "ui.terminal.yourOwnShell": "Tu propio shell, en la carpeta de este chat",
+  "ui.runsOn.here": "Se ejecuta donde envías",
+  "ui.runsOn.offline": "Sin conexión",
+  "ui.runsOn.offlineWillFail": "{name} está sin conexión: los mensajes de aquí no se ejecutarán hasta que vuelva. Haz clic para cambiar.",
+  "ui.runsOn.online": "En línea",
+  "ui.runsOn.runningOnNow": "Un turno de este chat se está ejecutando ahora en {name}.",
+  "ui.runsOn.runsOn": "Se ejecuta en",
+  "ui.runsOn.runsOnLabel": "Se ejecuta en: {label}",
+  "ui.runsOn.thisDevice": "Este dispositivo",
+  "ui.runsOn.turnsRunOn": "Los turnos de este chat se ejecutan en {name}. Haz clic para cambiar.",
+  "ui.runsOn.whichDeviceRuns": "Cuál de tus dispositivos ejecuta este chat",
 };
 
 export default ui;

@@ -5919,6 +5919,16 @@ const uiEn = {
   "ui.whatsNew.versionVersion_bd01": "VERSION {version}",
   "ui.whatsNew.whatSNew": "WHAT'S NEW",
   "ui.whatsNew.whatSNewInCognitrix": "What's new in Cognitrix",
+  "ui.runsOn.here": "Runs where you send from",
+  "ui.runsOn.offline": "Offline",
+  "ui.runsOn.offlineWillFail": "{name} is offline: messages here won't run until it's back. Click to change.",
+  "ui.runsOn.online": "Online",
+  "ui.runsOn.runningOnNow": "A turn of this chat is running on {name} right now.",
+  "ui.runsOn.runsOn": "Runs on",
+  "ui.runsOn.runsOnLabel": "Runs on: {label}",
+  "ui.runsOn.thisDevice": "This device",
+  "ui.runsOn.turnsRunOn": "This chat's turns run on {name}. Click to change.",
+  "ui.runsOn.whichDeviceRuns": "Which of your devices runs this chat",
 } as const;
 
 export default uiEn;

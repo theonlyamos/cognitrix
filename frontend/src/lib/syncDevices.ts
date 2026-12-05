@@ -88,4 +88,14 @@ export const devicesApi = {
   /** ``untold``: devices that weren't online to hear it (remove this one there). */
   leave: async () => (await api.post<DevicesStatus & { untold?: string[] }>('/devices/leave')).data,
   remove: async (id: string) => (await api.delete<DevicesStatus>(`/devices/${encodeURIComponent(id)}`)).data,
+  /** Which device runs a chat's turns ("Runs on"), and one running a turn of it now. */
+  runsOn: async (sessionId: string) =>
+    (await api.get<RunsOn>(`/devices/chats/${encodeURIComponent(sessionId)}/runs-on`)).data,
 };
+
+export interface RunsOn {
+  /** Another device of the group, or null: where each message is sent from. */
+  runs_on: string | null;
+  running_on: string | null;
+  running_on_name: string | null;
+}

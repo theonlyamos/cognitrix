@@ -67,6 +67,8 @@ import { useIsPhone } from '@/hooks/useIsPhone';
 import { ACCEPT_ATTR, DOC_EXT, MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES, type Attachment } from '@/lib/chatAttachments';
 import { tr, dateLocale } from '@/lib/i18n';
 import ComputerChip from '@/components/ComputerChip';
+import RunsOnChip from '@/components/RunsOnChip';
+import { devicesApi, type SyncDevice } from '@/lib/syncDevices';
 import { PcScreenPanel } from '@/components/PcScreen';
 import { getChatComputer, listBrowsers, listDevices, pendingChatComputerSave, setChatComputer, type PairedDevice } from '@/lib/devices';
 import { getChatTeam, getProject, listProjects, projectSwatch, setChatTeam, type Project } from '@/lib/projects';
@@ -933,6 +935,35 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     if (!busy && activeSessionId) refreshComputer(activeSessionId);
   }, [busy, activeSessionId, refreshComputer]);
   const chatComputerId = activeSessionId ? chatComputer : draftComputer;
+
+  // ── Runs on: which of the person's devices runs this chat's turns ──
+  // Shown once they have another device in their group. The pick goes with
+  // every message (the server keeps it on the chat).
+  const [groupDevices, setGroupDevices] = useState<SyncDevice[]>([]);
+  const refreshGroup = useCallback(() => {
+    devicesApi.status()
+      .then((s) => setGroupDevices(s.grouped && s.mine ? s.devices.filter((d) => !d.removed_at) : []))
+      .catch(() => {});
+  }, []);
+  useEffect(() => { refreshGroup(); }, [refreshGroup]);
+  const hasOtherDevices = groupDevices.some((d) => !d.this);
+  const [runsOn, setRunsOn] = useState<string | null>(null);
+  const [runningOn, setRunningOn] = useState<string | null>(null);
+  const runsOnRef = useRef<string | null>(null);
+  runsOnRef.current = runsOn;
+  const hasOtherDevicesRef = useRef(false);
+  hasOtherDevicesRef.current = hasOtherDevices;
+  const runsOnSeq = useRef(0);
+  useEffect(() => {
+    const seq = ++runsOnSeq.current;
+    if (!activeSessionId) { setRunningOn(null); return; }
+    if (!hasOtherDevices) return;
+    devicesApi.runsOn(activeSessionId).then((r) => {
+      if (runsOnSeq.current !== seq || activeRef.current !== activeSessionId) return;
+      setRunsOn(r.runs_on);
+      setRunningOn(r.running_on);
+    }).catch(() => {});
+  }, [activeSessionId, hasOtherDevices, busy]);
   // A chat in a browser keeps the agent's usual computer and folders: only
   // the tabs are the person's own.
   const inBrowser = !!chatComputerId && browsers.some((b) => b.id === chatComputerId);
@@ -1883,6 +1914,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           ...(!activeRef.current && draftSandboxRef.current !== null ? { run_in_sandbox: draftSandboxRef.current } : {}),
           ...(!activeRef.current && draftComputerRef.current ? { computer: draftComputerRef.current } : {}),
           ...(!activeRef.current && draftProjectRef.current ? { project_id: draftProjectRef.current } : {}),
+          // Runs on: '' runs it on the device it's sent from.
+          ...(hasOtherDevicesRef.current ? { runs_on: runsOnRef.current ?? '' } : {}),
           // Only a switch the person set goes with the message (a new chat's
           // first one included), so a turn never runs on a setting still being
           // saved, and an untouched default stays a default on the server.
@@ -2786,6 +2819,16 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             )}
             settings={(
               <>
+                {hasOtherDevices && (
+                  <RunsOnChip
+                    devices={groupDevices}
+                    value={runsOn}
+                    onChange={setRunsOn}
+                    runningOn={runningOn}
+                    onOpen={refreshGroup}
+                    disabled={busy}
+                  />
+                )}
                 {(pcs.length > 0 || actBrowsers.length > 0 || chatComputerId) && (
                   <ComputerChip
                     devices={pcs}

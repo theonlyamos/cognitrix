@@ -386,6 +386,16 @@ class Session(Model):
     """A paired PC's id (cognitrix/computer/paired): this chat's shell and
     file tools run on the person's own PC. None: the usual computer."""
 
+    runs_on: str | None = None
+    """The device of the person's device group that runs this chat's turns
+    ("Runs on" in the chat box, cognitrix/devices/turns.py). None: the device
+    the message is sent from."""
+
+    turn_on: str | None = None
+    turn_at: float | None = None
+    """The device running a turn of this chat right now, and when it last
+    said so (epoch seconds): another device doesn't start one meanwhile."""
+
     project_id: str | None = None
     """The project this chat belongs to (cognitrix/projects): its
     instructions, folders, knowledge, memories and computer apply."""
@@ -844,8 +854,10 @@ class Session(Model):
                 self.caller_limit = limit  # saved with the chat at its checkpoints
         except Exception:
             logger.debug('Could not read the turn caller limit', exc_info=True)
+        from cognitrix.devices import turns as device_turns
         try:
-            return await self._run_turn(message, agent, *args, **kwargs)
+            async with device_turns.hold(self):
+                return await self._run_turn(message, agent, *args, **kwargs)
         finally:
             live_session.reset(live_token)
             project_context.reset(project_token)

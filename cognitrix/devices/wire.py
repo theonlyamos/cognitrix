@@ -93,12 +93,16 @@ class Channel:
         self._sent = 0
         self._got = 0
         self.peer = peer
+        # Several tasks send on one connection (sync, live changes, calls):
+        # messages go out one at a time, in the order of their numbers.
+        self._sending = asyncio.Lock()
 
     async def send(self, obj: dict[str, Any]) -> None:
         data = zlib.compress(json.dumps(obj, separators=(',', ':'), ensure_ascii=False).encode('utf-8'), 6)
-        nonce = self._sent.to_bytes(12, 'big')
-        self._sent += 1
-        await self.ws.send_bytes(self._send.encrypt(nonce, data, None))
+        async with self._sending:
+            nonce = self._sent.to_bytes(12, 'big')
+            self._sent += 1
+            await self.ws.send_bytes(self._send.encrypt(nonce, data, None))
 
     async def recv(self) -> dict[str, Any] | None:
         """The next message, or None when the connection closed."""

@@ -90,6 +90,10 @@ class DeviceSync:
         # removal never registers afterwards.
         self.removed_peers: set[str] = set()
         self._leaving = False
+        # Calls this device made to another (id -> (device, queue of what
+        # came back)) and calls it is answering ((device, id) -> task).
+        self._calls: dict[str, tuple[str, asyncio.Queue]] = {}
+        self._serving: dict[tuple[str, str], asyncio.Task] = {}
         self._runner = None
         self._udp = None
         self._wake = asyncio.Event()
@@ -336,6 +340,7 @@ class DeviceSync:
         finally:
             if self.channels.get(peer) is channel:
                 self.channels.pop(peer, None)
+                self._drop_calls(peer)
                 self.greeted.discard(peer)
             await channel.close()
             replacement = self.channels.get(peer)
@@ -387,9 +392,111 @@ class DeviceSync:
             if fresh:
                 await self._push(fresh)
                 await self._after_apply(fresh)
+        elif kind == 'call':
+            key = (peer, str(msg.get('id') or ''))
+            if key[1] and key not in self._serving:
+                task = asyncio.create_task(self._serve(peer, channel, msg))
+                self._serving[key] = task
+                task.add_done_callback(lambda _t, k=key: self._serving.pop(k, None))
+        elif kind in ('event', 'reply'):
+            waiting = self._calls.get(str(msg.get('id') or ''))
+            if waiting is not None and waiting[0] == peer:
+                waiting[1].put_nowait(msg)
+        elif kind == 'cancel':
+            task = self._serving.get((peer, str(msg.get('id') or '')))
+            if task is not None:
+                task.cancel()
         elif kind == 'ack':
             self.peer_vectors[peer] = _vector(msg.get('v'))
             self._remember(peer, synced=True)
+
+    # -- calls to other devices ------------------------------------------------
+
+    def online(self, device_id: str) -> bool:
+        return device_id in self.channels
+
+    def device_name(self, device_id: str) -> str:
+        """A device's name, as the group lists it (its id if unknown)."""
+        if self.engine is None:
+            return device_id
+        for row in self.engine.devices():
+            if row['id'] == device_id:
+                return str(row.get('name') or device_id)
+        return device_id
+
+    async def call(self, device_id: str, op: str, args: dict[str, Any] | None = None, *,
+                   on_event=None, timeout: float | None = 30.0) -> Any:
+        """Ask another device of the group to run ``op`` (devices/calls.py).
+
+        ``on_event`` gets what the call sends while it runs. ``timeout`` (None:
+        no limit) counts from the last thing heard. Cancelling this cancels
+        the call there too. Raises ``CallError``."""
+        from cognitrix.devices.calls import CallError
+
+        channel = self.channels.get(device_id)
+        if channel is None or self.engine is None:
+            raise CallError('offline', f'{self.device_name(device_id)} is offline.')
+        call_id = secrets.token_hex(8)
+        queue: asyncio.Queue = asyncio.Queue()
+        self._calls[call_id] = (device_id, queue)
+        try:
+            await channel.send({'t': 'call', 'id': call_id, 'op': op, 'a': args or {}})
+            while True:
+                try:
+                    msg = await asyncio.wait_for(queue.get(), timeout)
+                except TimeoutError:
+                    raise CallError('timeout', f'{self.device_name(device_id)} did not answer.') from None
+                if msg is None:
+                    raise CallError('offline', f'{self.device_name(device_id)} went offline.')
+                if msg.get('t') == 'event':
+                    if on_event is not None:
+                        await on_event(msg.get('e'))
+                    continue
+                if msg.get('ok'):
+                    return msg.get('r')
+                raise CallError(str(msg.get('code') or 'failed'), str(msg.get('m') or 'The call failed.'))
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception):
+                if self.channels.get(device_id) is channel:
+                    await channel.send({'t': 'cancel', 'id': call_id})
+            raise
+        finally:
+            self._calls.pop(call_id, None)
+
+    def _drop_calls(self, peer: str) -> None:
+        for device_id, queue in list(self._calls.values()):
+            if device_id == peer:
+                queue.put_nowait(None)
+        for (device_id, _), task in list(self._serving.items()):
+            if device_id == peer:
+                task.cancel()
+
+    async def _serve(self, peer: str, channel: wire.Channel, msg: dict[str, Any]) -> None:
+        from cognitrix.devices import calls
+
+        call_id = str(msg.get('id'))
+        name = str(msg.get('op') or '')
+        args = msg.get('a') if isinstance(msg.get('a'), dict) else {}
+
+        async def send_event(event: dict[str, Any]) -> None:
+            await channel.send({'t': 'event', 'id': call_id, 'e': event})
+
+        calls.load()
+        handler = calls.OPS.get(name)
+        try:
+            if handler is None:
+                raise calls.CallError('unknown', 'This device doesn\'t know that request; it may need an update.')
+            result = await handler(peer, args, send_event)
+            reply = {'t': 'reply', 'id': call_id, 'ok': True, 'r': result}
+        except asyncio.CancelledError:
+            return
+        except calls.CallError as exc:
+            reply = {'t': 'reply', 'id': call_id, 'ok': False, 'code': exc.code, 'm': exc.message}
+        except Exception as exc:  # noqa: BLE001 - told to the caller
+            logger.exception('A call from %s (%s) failed', peer, name)
+            reply = {'t': 'reply', 'id': call_id, 'ok': False, 'code': 'failed', 'm': str(exc) or 'It failed.'}
+        with contextlib.suppress(Exception):
+            await channel.send(reply)
 
     async def _send_missing(self, peer: str, channel: wire.Channel, vector: dict[str, int]) -> None:
         sent = dict(vector)
@@ -965,6 +1072,8 @@ class DeviceSync:
         for request in self.requests.values():
             if not request['future'].done():
                 request['future'].set_result(False)
+        for peer in list(self.channels):
+            self._drop_calls(peer)
         for channel in list(self.channels.values()):
             await channel.close()
         self.channels.clear()

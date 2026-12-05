@@ -97,9 +97,30 @@ keeps what it had. **Leave group** does the same from the device itself; the
 devices that were offline then are named, so you can remove it on each of them
 (they would otherwise keep listing it).
 
+## Run a chat on another device
+
+Once you have two devices, the chat box shows **Runs on**. A chat's turns run
+on the device you send the message from, unless you pick another one there:
+then the message goes to that device, which runs the turn with its own
+folders, apps and keys, and its reply shows here as it's written. The chat
+remembers the pick, on every device.
+
+- While a turn runs, that device holds the chat: sending from another device
+  meanwhile says where it's running. A device that stops answering lets go
+  after three minutes.
+- Approvals and questions the turn asks for show where you sent the message
+  from. Answer them there, as usual.
+- If the device is offline, the message isn't run, and you're told: pick
+  **This device** to run it here.
+- Pictures and files can't be sent to another device yet.
+
+Agents can do the same: **Start Chat** takes a `device`, and **Run On Device**
+lists your devices and starts work on one (for a folder, app or key only that
+device has). Neither asks first: the work stays on your own devices.
+
 ## Not yet
 
-Coming in the next phases: choosing which device runs a chat turn, task home
-devices with take-over, files, keys and saved sign-ins sealed for the group,
-using a paired device as a computer, and moving today's paired PCs over. Until
-then [Pair your PC](pair-your-pc.md) still works as before.
+Coming in the next phases: task home devices with take-over, files, keys and
+saved sign-ins sealed for the group, using a paired device as a computer, and
+moving today's paired PCs over. Until then [Pair your PC](pair-your-pc.md)
+still works as before.

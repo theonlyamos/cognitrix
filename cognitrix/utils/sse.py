@@ -752,6 +752,15 @@ class SSEManager:
                 # Project team on or off (cognitrix/projects/team.py): only in a project.
                 if apply_team_choice(session, action.get('project_team')) and requested_sid:
                     await Session.update_one({'id': str(session.id)}, {'project_team': session.project_team})
+                # The device of the person's group this chat runs on ("Runs on").
+                if session is not None and 'runs_on' in action:
+                    from cognitrix.devices import turns as device_turns
+
+                    picked = device_turns.pick(action.get('runs_on'))
+                    if picked != (session.runs_on or None):
+                        session.runs_on = picked
+                        if requested_sid:
+                            await Session.update_one({'id': str(session.id)}, {'runs_on': picked})
             except Exception:
                 logger.exception('Failed to resolve chat session')
                 await emit({
@@ -774,6 +783,20 @@ class SSEManager:
                 })
                 return
             terminal['session_id'] = session.id
+            # Another of the person's devices runs this chat's turns, or is
+            # running one right now (cognitrix/devices/turns.py).
+            from cognitrix.devices import turns as device_turns
+
+            run_on = device_turns.runs_elsewhere(session)
+            held_by = device_turns.held_elsewhere(session)
+            if held_by and held_by != run_on:
+                await emit({'type': 'error', 'content': device_turns.busy_text(held_by)})
+                return
+            if run_on and has_media:
+                await emit({'type': 'error', 'content': (
+                    f'Pictures and files can\'t be sent to {device_turns.name_of(run_on)} yet. '
+                    'Pick "This device" in Runs on to send them.')})
+                return
             # This turn takes over anything an earlier one left unread.
             session.pending_messages = None
             run = chat_runs.start_run(
@@ -786,7 +809,8 @@ class SSEManager:
             )
             # Picked up again if the engine stops mid-turn (sessions/resume.py).
             from cognitrix.sessions import resume as chat_resume
-            chat_resume.track(run, 'web', prompt=action.get('content') or '')
+            if not run_on:  # a turn run elsewhere is picked up there, if at all
+                chat_resume.track(run, 'web', prompt=action.get('content') or '')
             session_agent_id = getattr(session, 'agent_id', None)
             if session_agent_id and str(session_agent_id) != str(self.agent.id):
                 logger.warning(
@@ -799,6 +823,11 @@ class SSEManager:
                         'Could not load the conversation. Please try again.'
                     ),
                 })
+                return
+
+            if run_on:
+                terminal = await device_turns.forward(run_on, session, action.get('content') or '', emit, {
+                    k: action[k] for k in ('reasoning_effort', 'fast_mode', 'timezone', 'chat_model') if action.get(k) is not None})
                 return
 
             ownership = MediaOwnership(

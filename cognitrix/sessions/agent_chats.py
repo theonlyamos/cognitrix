@@ -98,7 +98,7 @@ def is_running(user_key: str, session_id: str) -> bool:
 
 async def create_chat(user_key: str, agent: Any, started_by: dict[str, Any],
                       folders: list[dict[str, Any]] | None = None, *, computer: str = '',
-                      project_id: str = '', caller_limit: str | None = None) -> Any:
+                      project_id: str = '', caller_limit: str | None = None, runs_on: str | None = None) -> Any:
     """Make a new chat owned by ``user_key`` with ``agent``.
 
     ``folders`` are the working folders of the chat that started this one. A
@@ -119,6 +119,8 @@ async def create_chat(user_key: str, agent: Any, started_by: dict[str, Any],
         session.computer = str(computer)
     if project_id:
         session.project_id = str(project_id)
+    if runs_on:
+        session.runs_on = str(runs_on)  # another device of the person's group runs its turns
     # Started from a chat app, email, a shared chat, a public link or an API key: the new chat keeps
     # that turn's limits, though it runs later as the owner (cognitrix/safety/caller_limits.py).
     from cognitrix.safety.caller_limits import of_turn
@@ -132,6 +134,10 @@ async def create_chat(user_key: str, agent: Any, started_by: dict[str, Any],
         await Session.delete_many({'id': str(session.id)})
         raise
     return session
+
+
+class _Forwarded(Exception):
+    """The turn ran on another device (its last event is already set)."""
 
 
 def run_in_background(
@@ -216,9 +222,19 @@ async def _turn(
     run.follows_up = True
     chat_runs.current_run.set(run)  # this task has its own context
     timeout = background_turn_timeout()
+    remote_reply: str | None = None
+    from cognitrix.devices import turns as device_turns
+
+    run_on = device_turns.runs_elsewhere(session)
     try:
         if setup is not None:
             timeout = setup() or timeout
+        if run_on:
+            # This chat runs on another of the person's devices: the turn
+            # goes there, its output comes back here as it runs.
+            terminal = await asyncio.wait_for(device_turns.forward(run_on, session, text, emit), timeout=timeout)
+            remote_reply = str(terminal.pop('reply', '') or '')
+            raise _Forwarded
         await asyncio.wait_for(
             session(text, agent, interface='web', stream=True, output=output,
                     wsquery={'type': 'generate', 'action': 'chat_message'},
@@ -233,6 +249,8 @@ async def _turn(
             # The model call failed (the turn closed with "[No answer ...]"):
             # an error, never a finished turn with that text as its reply.
             terminal = {'type': 'error', 'content': str(failed), 'session_id': sid}
+    except _Forwarded:
+        pass
     except asyncio.CancelledError:
         terminal = {'type': 'turn_stopped', 'content': '', 'session_id': sid}
     except TimeoutError:
@@ -257,7 +275,9 @@ async def _turn(
         return
     if on_done is not None:
         try:
-            await on_done(run.status, last_reply(session) if run.status == 'complete' else '')
+            reply = (remote_reply if remote_reply is not None else last_reply(session)) \
+                if run.status == 'complete' else ''
+            await on_done(run.status, reply)
         except Exception:
             logger.exception('Follow-up for chat %s failed', sid)
 

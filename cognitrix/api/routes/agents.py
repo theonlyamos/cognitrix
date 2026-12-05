@@ -791,6 +791,8 @@ async def chat_endpoint(request: Request, user=Depends(get_current_user)):
                    if data.get('project_id') and not data.get('session_id') else {}),
                 **({'project_team': data['project_team']}
                    if isinstance(data.get('project_team'), bool) else {}),
+                # Runs on: a device id of the person's group, or '' for this one.
+                **({'runs_on': str(data.get('runs_on') or '')[:64]} if 'runs_on' in data else {}),
             })
         except BaseException:
             try:
@@ -876,6 +878,11 @@ async def approval_endpoint(request: Request, user=Depends(get_current_user), ct
         sid=sid,
     )
     if not ok:
+        # Asked by a turn another of the person's devices runs for this chat.
+        from cognitrix.devices import turns as device_turns
+        ok = await device_turns.answer('approval', request_id, {
+            k: data.get(k) for k in ('approved', 'remember', 'remember_shell', 'remember_app', 'always', 'grant')})
+    if not ok:
         raise HTTPException(status_code=404, detail="Approval request not found or already resolved.")
     return {"status": "resolved"}
 
@@ -960,6 +967,10 @@ async def question_endpoint(request: Request, user=Depends(get_current_user)):
         text=text,
         answers=answers,
     )
+    if not resolved:
+        from cognitrix.devices import turns as device_turns
+        resolved = await device_turns.answer('question', request_id, {
+            'action': action.value, 'option_id': option_id, 'text': text, 'answers': answers})
     if not resolved:
         raise HTTPException(
             status_code=404,

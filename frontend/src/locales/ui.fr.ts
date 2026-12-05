@@ -5920,6 +5920,16 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.terminal.terminals": "Terminaux",
   "ui.terminal.whereNewTerminalsOpen": "Où s'ouvrent les nouveaux terminaux",
   "ui.terminal.yourOwnShell": "Votre propre shell, dans le dossier de cette discussion",
+  "ui.runsOn.here": "S’exécute là où vous envoyez",
+  "ui.runsOn.offline": "Hors ligne",
+  "ui.runsOn.offlineWillFail": "{name} est hors ligne : les messages d’ici ne s’exécuteront pas avant son retour. Cliquez pour changer.",
+  "ui.runsOn.online": "En ligne",
+  "ui.runsOn.runningOnNow": "Un tour de cette discussion s’exécute en ce moment sur {name}.",
+  "ui.runsOn.runsOn": "S’exécute sur",
+  "ui.runsOn.runsOnLabel": "S’exécute sur : {label}",
+  "ui.runsOn.thisDevice": "Cet appareil",
+  "ui.runsOn.turnsRunOn": "Les tours de cette discussion s’exécutent sur {name}. Cliquez pour changer.",
+  "ui.runsOn.whichDeviceRuns": "Lequel de vos appareils exécute cette discussion",
 };
 
 export default ui;
