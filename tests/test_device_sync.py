@@ -412,6 +412,36 @@ async def test_a_removed_device_stops_syncing(two):
     assert (await sb.status('user-b'))['removed'] is True
 
 
+async def test_a_removed_device_joins_a_new_group_without_the_old_ones_history(two, tmp_path, template):
+    from cognitrix.devices.identity import Home
+    from cognitrix.devices.service import DeviceSync
+
+    a, b, sa, sb = two
+    old = a.add_agent('From the old group')
+    await _pair(sa, sb)
+    await _until(lambda: b.one('SELECT id FROM agents WHERE id=?', old))
+    await sa.remove('user-a', sb.home.identity().id)
+    await _until(lambda: sb.home.group().get('removed'))
+
+    c = Device(tmp_path, template, 'desk', 'user-c')
+    sc = DeviceSync(str(c.path), host='127.0.0.1', port=0, home=Home(tmp_path / 'home-c'))
+    await sc.start()
+    try:
+        made = await sc.make_code('user-c')
+        await sb.start_join('user-b', f'127.0.0.1:{sc.port}', made['code'], fresh=True)
+        request = await _until(lambda: sc.pending_requests())
+        sc.decide(request[0]['id'], True)
+        await _until(lambda: sb.join_status().get('state') == 'joined')
+        await _until(lambda: len(sc.channels) == 1)
+        fresh = b.add_agent('Made after joining')
+        await _until(lambda: c.one('SELECT id FROM agents WHERE id=?', fresh))
+        assert c.one('SELECT id FROM agents WHERE id=?', old) is None
+        members = {d['id'] for d in await __import__('asyncio').to_thread(sc.engine.devices)}
+        assert sa.home.identity().id not in members
+    finally:
+        await sc.stop()
+
+
 async def test_another_person_on_the_device_cant_manage_its_group(two):
     from cognitrix.devices.service import DeviceError
 

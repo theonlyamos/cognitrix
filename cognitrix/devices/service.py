@@ -631,6 +631,10 @@ class DeviceSync:
             if not any(isinstance(d, dict) and d.get('id') == me.id for d in devices):
                 self.join.update(state='failed', message='The other device sent an unexpected answer.')
                 return
+            if self.home.group() or self.engine is not None:
+                # A removed device joining a group: nothing of the old group's
+                # log or members may reach the new one.
+                await self._forget_group()
             engine = Engine(self.db_path(), me.id, str(user_id))
             await asyncio.to_thread(engine.setup)
             if fresh:
@@ -700,6 +704,12 @@ class DeviceSync:
         await self._teardown()
 
     async def _teardown(self) -> None:
+        await self._forget_group()
+        await self._stop_listener()
+
+    async def _forget_group(self) -> None:
+        """Stop syncing and drop every trace of the current (or removed) group's
+        bookkeeping: its log, device rows, routes. The data itself stays."""
         for task in self._tasks:
             task.cancel()
         self._tasks.clear()
@@ -716,7 +726,6 @@ class DeviceSync:
         settings.pop('routes', None)
         settings.pop('peers', None)
         self.home.save_settings(settings)
-        await self._stop_listener()
 
     async def update_this(self, user_id: str, name: str | None = None, public_address: str | None = None) -> None:
         self._check_owner(user_id)
