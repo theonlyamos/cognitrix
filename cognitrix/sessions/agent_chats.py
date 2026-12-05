@@ -150,7 +150,11 @@ def run_in_background(
     setup: Callable[[], None] | None = None,
     tool_context: Any = None,
     swarm_id: str = '',
-    caller_limit: str = '',
+    caller_limit: str | None = None,
+    attended: bool = False,
+    force_local: bool = False,
+    bypass_permissions: bool = False,
+    recovery_kind: str = '',
     attachments: dict[str, Any] | None = None,
 ) -> chat_runs.ChatRun:
     """Run one turn of ``session`` as a background task the page can follow.
@@ -158,25 +162,37 @@ def run_in_background(
     ``on_done(status, reply)`` runs after the turn ends, with status
     complete / stopped / error. ``setup`` runs first inside the turn's own
     context (to set context variables for it). ``tool_context`` replaces the
-    turn's default authority. ``attachments``: pictures and files sent
-    with the message, as a chat turn takes them (sessions/base.py).
+    turn's default authority. A device receiving a turn uses ``force_local``
+    to run it here without changing the chat's saved device selection.
+    ``attachments``: pictures and files sent with the message, as a chat turn
+    takes them (sessions/base.py).
     """
     run = chat_runs.start_run(
         user_key, str(agent.id), str(session.id), prompt=text,
         history_len=len(getattr(session, 'chat', None) or []),
     )
-    run.started_by_agent = True
+    run.started_by_agent = not attended
+    run.follows_up = not attended
     run.swarm_id = swarm_id
-    run.caller_limit = caller_limit or getattr(session, 'caller_limit', None) or ''
+    run.caller_limit = (getattr(session, 'caller_limit', None) or '') if caller_limit is None else caller_limit
+
+    def stop_before_start() -> bool:
+        # Cancelling an unscheduled task would skip its terminal event and
+        # report-back callback, leaving the chat registered as running.
+        run.finish({'type': 'turn_stopped', 'content': '', 'session_id': run.session_id})
+        return True
+
+    run.stop = stop_before_start
     # A fresh context: the new chat must not inherit the starting turn's
     # approval prompt, question channel or tool authority.
     task = asyncio.get_running_loop().create_task(
-        _turn(user_key, agent, session, text, run, on_done, setup, tool_context, attachments),
+        _turn(user_key, agent, session, text, run, on_done, setup, tool_context,
+              attended=attended, force_local=force_local, bypass_permissions=bypass_permissions,
+              recovery_kind=recovery_kind, attachments=attachments),
         context=contextvars.Context(),
     )
     _TASKS.add(task)
     task.add_done_callback(_TASKS.discard)
-    run.stop = lambda: bool(task.cancel())
     return run
 
 
@@ -189,6 +205,11 @@ async def _turn(
     on_done: Callable[[str, str], Awaitable[None]] | None,
     setup: Callable[[], None] | None = None,
     tool_context: Any = None,
+    *,
+    attended: bool = False,
+    force_local: bool = False,
+    bypass_permissions: bool = False,
+    recovery_kind: str = '',
     attachments: dict[str, Any] | None = None,
 ) -> None:
     from cognitrix.questions.broker import QuestionTurnContext, question_turn_ctx
@@ -208,9 +229,10 @@ async def _turn(
 
     from cognitrix.safety.permissions import unattended_turn
 
-    unattended_turn.set(True)  # this task has its own context
+    unattended_turn.set(not attended)  # this task has its own context
     approval_token = web_turn_ctx.set({
-        'emit': emit, 'session_id': sid, 'bypass': False, 'user_key': user_key,
+        'emit': emit, 'session_id': sid, 'bypass': attended and not run.caller_limit and bypass_permissions,
+        'user_key': user_key,
         'agent_name': getattr(agent, 'name', '') or '',
         # Limits of whoever started this chat (or a turn in it), kept across turns.
         'caller_limit': run.caller_limit,
@@ -221,23 +243,51 @@ async def _turn(
     terminal: dict[str, Any] = {'type': 'turn_complete', 'content': '', 'session_id': sid}
     # Replies from chats it started, and the person's own messages, reach a
     # running turn between its tool rounds.
-    run.steerable = True
-    run.follows_up = True
     chat_runs.current_run.set(run)  # this task has its own context
     timeout = background_turn_timeout()
     remote_reply: str | None = None
+    remote_unsent: list[dict[str, Any]] = []
+    follow_up_session = session
     from cognitrix.devices import turns as device_turns
 
-    run_on = device_turns.runs_elsewhere(session)
     try:
+        if not run.running:
+            raise asyncio.CancelledError
+        run.stop = asyncio.current_task().cancel
+        run.steerable = True
+        run_on = None if force_local else device_turns.runs_elsewhere(session)
+        if run_on and (tool_context is not None or setup is not None or run.swarm_id):
+            # These carry local capabilities such as a helper's read-only folders,
+            # linked browser or worker coordination. Rebuilding owner defaults on
+            # another machine would lose those limits.
+            raise AgentChatError('device_context', 'This turn uses permissions or resources specific to this '
+                                 'device. Pick "This device" in Runs on to continue.')
         if setup is not None:
             timeout = setup() or timeout
         if run_on:
             # This chat runs on another of the person's devices: the turn
             # goes there, its output comes back here as it runs.
-            terminal = await asyncio.wait_for(device_turns.forward(run_on, session, text, emit), timeout=timeout)
+            terminal = await asyncio.wait_for(device_turns.forward(run_on, session, text, emit, {
+                'caller_limit': run.caller_limit, 'attended': attended, 'recovery_kind': recovery_kind,
+                'bypass_permissions': bypass_permissions,
+            }), timeout=timeout)
             remote_reply = str(terminal.pop('reply', '') or '')
+            if run.follows_up and terminal.get('type') != 'turn_stopped':
+                remote_unsent = terminal.pop('unsent', [])
+                if remote_unsent or run.inbox:
+                    # The executor has synced its history back. Keep this run
+                    # registered while fetching the row for its continuation.
+                    from cognitrix.sessions.base import Session
+
+                    follow_up_session = await Session.get(sid)
+                    if follow_up_session is None:
+                        terminal = {'type': 'error', 'content': 'The chat was deleted before its remaining '
+                                    'messages could run.', 'session_id': sid}
             raise _Forwarded
+        if recovery_kind:
+            from cognitrix.sessions import resume as chat_resume
+
+            chat_resume.track(run, recovery_kind, prompt=text if isinstance(text, str) else '')
         await asyncio.wait_for(
             session(text, agent, interface='web', stream=True, output=output,
                     wsquery={'type': 'generate', 'action': 'chat_message'},
@@ -270,12 +320,21 @@ async def _turn(
         web_turn_ctx.reset(approval_token)
         question_turn_ctx.reset(question_token)
         run.finish(terminal)
-    if run.unsent and run.status != 'stopped':
+    if run.forwarded_from and run.unsent and not run.follows_up:
+        # A disconnected browser can recover its unread steering on reopen.
+        # Only update this field; the executor has saved the actual history.
+        from cognitrix.sessions.base import Session
+
+        await Session.update_one({'id': sid}, {'pending_messages': list(run.unsent)})
+    unread = [*run.unsent, *remote_unsent]
+    if run.follows_up and unread and run.status != 'stopped' and follow_up_session is not None:
         # Arrived too late for this turn: they start the next one, which
         # then reports back in this one's place.
-        follow_up = '\n\n'.join(str(m.get('content') or '') for m in run.unsent)
-        run_in_background(user_key, agent, session, follow_up, on_done=on_done, setup=setup,
-                          tool_context=tool_context, swarm_id=run.swarm_id, caller_limit=run.caller_limit)
+        follow_up = '\n\n'.join(str(m.get('content') or '') for m in unread)
+        run_in_background(user_key, agent, follow_up_session, follow_up, on_done=on_done, setup=setup,
+                          tool_context=tool_context, swarm_id=run.swarm_id, caller_limit=run.caller_limit,
+                          attended=attended, force_local=force_local, bypass_permissions=bypass_permissions,
+                          recovery_kind=recovery_kind)
         return
     if on_done is not None:
         try:
@@ -360,12 +419,7 @@ def send_turn(
             await _alert_once(user_key, str(session.id), f'{agent.name} finished a chat',
                               reply[:300] or 'The chat finished.')
 
-    run = run_in_background(user_key, agent, session, text, on_done=done)
-    # Picked up again if the engine stops mid-turn (sessions/resume.py).
-    from cognitrix.sessions import resume as chat_resume
-
-    chat_resume.track(run, 'agent', prompt=text if isinstance(text, str) else '')
-    return run
+    return run_in_background(user_key, agent, session, text, on_done=done, recovery_kind='agent')
 
 
 async def report_back(user_key: str, agent: Any, session: Any, status: str, reply: str) -> None:
@@ -461,7 +515,7 @@ def _deliver(user_key: str, agent: Any, parent_agent: Any, parent: Any, session:
                           parent_reply[:300] or 'Open the chat to see the reply.')
 
     run_in_background(user_key, parent_agent, parent, text, on_done=told,
-                      caller_limit=getattr(session, 'caller_limit', None) or '')
+                      caller_limit=getattr(session, 'caller_limit', None) or None)
 
 
 async def deliver_report(user_key: str, parent_agent_id: str, parent_id: str, text: str, *,
@@ -526,5 +580,5 @@ async def deliver_report(user_key: str, parent_agent_id: str, parent_id: str, te
             added = [t for t in extra_tools if str(getattr(t, 'name', '')).lower() not in names]
             if added:
                 parent_agent = parent_agent.model_copy(update={'tools': [*(parent_agent.tools or []), *added]})
-        run_in_background(user_key, parent_agent, parent, text, on_done=on_done or told, caller_limit=caller_limit)
+        run_in_background(user_key, parent_agent, parent, text, on_done=on_done or told, caller_limit=caller_limit or None)
         return 'started'

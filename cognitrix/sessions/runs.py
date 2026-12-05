@@ -81,6 +81,10 @@ class InboxFull(Exception):
     pass
 
 
+class RunBusy(Exception):
+    """Another turn already owns this session on this device."""
+
+
 @dataclass
 class ChatRun:
     user_key: str
@@ -104,6 +108,12 @@ class ChatRun:
     # itself (chat apps, agent-started chats), so pages must not resend them.
     follows_up: bool = False
     caller_limit: str = ''
+    # The sender's mirror routes browser inbox actions to the executor. On
+    # the executor, bind those actions to the peer and the exact sending run.
+    remote_device: str = ''
+    forwarded_from: tuple[str, str] | None = None
+    # Rechecked on the executor after all peers have granted the turn.
+    expected_history_revision: str | None = None
     run_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     started_at: str = field(
         default_factory=lambda: datetime.now(UTC).isoformat().replace('+00:00', 'Z')
@@ -264,7 +274,7 @@ class ChatRun:
                 index += 1
                 sent = 0
                 progressed = True
-                if not _still_relevant(event):
+                if not _still_relevant(event, self.user_key):
                     continue
                 yield event
             if not self.running and index >= len(self.events):
@@ -278,7 +288,7 @@ class ChatRun:
                 yield IDLE
 
 
-def _still_relevant(event: dict[str, Any]) -> bool:
+def _still_relevant(event: dict[str, Any], user_key: str) -> bool:
     """Skip prompts that were already answered when replaying history."""
     request_id = event.get('request_id')
     if not request_id:
@@ -286,7 +296,7 @@ def _still_relevant(event: dict[str, Any]) -> bool:
     if event.get('type') in ('question_request', 'approval_request'):
         from cognitrix.devices.turns import pending_remote
 
-        if pending_remote(str(request_id)):
+        if pending_remote(user_key, event['type'].removesuffix('_request'), str(request_id)):
             return True  # asked by a turn running on another device
     if event.get('type') == 'question_request':
         from cognitrix.questions import broker
@@ -332,10 +342,7 @@ def start_run(
     key = (str(user_key), str(session_id))
     existing = _RUNS.get(key)
     if existing is not None and existing.running:
-        # Same session started again while a turn is in flight (e.g. from a
-        # second tab). The newer turn takes over the record; the older turn
-        # keeps running and still saves its own result.
-        existing.finish({'type': 'turn_stopped', 'content': '', 'session_id': session_id})
+        raise RunBusy('This chat is already running on this device.')
     run = ChatRun(
         user_key=str(user_key),
         agent_id=str(agent_id),

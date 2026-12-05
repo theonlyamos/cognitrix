@@ -142,17 +142,19 @@ async def test_pictures_sent_with_a_message_go_with_it(tmp_path):
 
 
 async def test_the_device_that_runs_it_takes_them_in_and_settles_after(two, monkeypatch):  # noqa: F811
-    from cognitrix.agents import Agent
+    from unittest.mock import AsyncMock
+
+    from cognitrix import session_ownership
+    from cognitrix.agents import access
     from cognitrix.sessions import agent_chats
-    from cognitrix.sessions import runs as chat_runs
+    from cognitrix.sessions.base import Session
 
     a, b, sa, sb = two
-    monkeypatch.setattr(service_module, '_service', sb)
-    chat = SimpleNamespace(id='chat-1', user_id=sb.engine.owner if sb.engine else 'user-b', agent_id='agent-1',
-                           incognito=False, public_link_id=None, visitor_key=None, runs_on=None, turn_on=None,
-                           turn_at=None)
     await _pair(sa, sb)
-    chat.user_id = sb.engine.owner
+    monkeypatch.setattr(service_module, '_service', sb)
+    chat = SimpleNamespace(id='chat-1', user_id=sb.engine.owner, agent_id='agent-1', chat=[], incognito=False,
+                           public_link_id=None, visitor_key=None, runs_on=None, turn_on=None, turn_at=None,
+                           granted_access=None)
     taken, settled, passed = [], [], {}
 
     async def take(self, owner, sid, files_, args):
@@ -165,40 +167,32 @@ async def test_the_device_that_runs_it_takes_them_in_and_settles_after(two, monk
     async def capabilities(self):
         return None
 
-    async def arrived(session_id):
-        return chat
-
-    async def get_agent(agent_id):
-        return SimpleNamespace(id=agent_id, llm=None)
-
     class Run:
         running = False
         status = 'complete'
         stop = None
         events = [{'type': 'turn_complete', 'content': ''}]
-        started_by_agent = True
 
         async def follow(self):
             yield self.events[-1]
 
-    def run_in_background(owner, agent, session, text, setup=None, tool_context=None, attachments=None):
-        passed.update(attachments=attachments)
+    def run_in_background(owner, agent, session, text, **options):
+        passed.update(options)
         return Run()
 
     monkeypatch.setattr(turns._Attached, 'take', take)  # noqa: SLF001
     monkeypatch.setattr(turns._Attached, 'settle', settle)  # noqa: SLF001
     monkeypatch.setattr(turns._Attached, 'capabilities', capabilities)  # noqa: SLF001
-    monkeypatch.setattr(turns, '_arrived', arrived)
-    monkeypatch.setattr(Agent, 'get', staticmethod(get_agent))
-    monkeypatch.setattr(chat_runs, 'get_run', lambda owner, sid: None)
+    monkeypatch.setattr(Session, 'get', AsyncMock(return_value=chat))
+    monkeypatch.setattr(session_ownership, 'require_active_owned', AsyncMock())
+    monkeypatch.setattr(access, 'find_visible_agent', AsyncMock(return_value=SimpleNamespace(id='agent-1', llm=None)))
     monkeypatch.setattr(agent_chats, 'run_in_background', run_in_background)
     monkeypatch.setattr(agent_chats, 'last_reply', lambda session: 'done')
 
-    async def send(event):
-        return None
-
     files_ = [{'name': 'a.png', 'mime': 'image/png', 'data': 'iVBO'}]
-    await calls.OPS['chat_turn'](sa.home.identity().id, {'session_id': 'chat-1', 'text': 'look', 'files': files_},
-                                 send)
-    assert taken == [['a.png']]
+    terminal = await calls.OPS['chat_turn'](sa.home.identity().id, {
+        'session_id': 'chat-1', 'agent_id': 'agent-1', 'history_revision': turns._history_revision(chat),  # noqa: SLF001
+        'text': 'look', 'attended': True, 'caller_limit': '', 'files': files_}, AsyncMock())
+    assert terminal['type'] == 'turn_complete'
+    assert taken == [['a.png']] and passed['force_local'] and passed['tool_context'] is not None
     await _until(lambda: settled)

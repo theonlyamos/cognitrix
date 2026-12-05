@@ -118,6 +118,8 @@ class ChatTurnLease(Model):
     resumes: int = 0
     prompt: str = ''
     """The request being answered, for the action reviewer on resume."""
+    caller_limit: str | None = None
+    """Effective permissions for this turn. Older leases use the chat's saved limit."""
 
 
 MODELS = (ChatTurnLease,)
@@ -202,6 +204,7 @@ async def _create(state: _Tracked) -> None:
             user_id=run.user_key, agent_id=run.agent_id, session_id=run.session_id,
             run_id=run.run_id, kind=state.kind, owner=OWNER, heartbeat_at=now,
             started_at=state.started_at or now, resumes=state.resumes, prompt=state.prompt,
+            caller_limit=run.caller_limit,
         )
         await lease.save()
         state.lease_id = str(lease.id)
@@ -384,7 +387,11 @@ async def resume(lease: ChatTurnLease) -> bool:
     await session.save()
 
     on_done = await _on_done_for(lease, agent, session)
-    run = agent_chats.run_in_background(user, agent, session, ContinueTurn(goal=lease.prompt), on_done=on_done)
+    # A lease is recorded on the executing device. A changed device pick
+    # applies to the next message, not to this interrupted turn.
+    # Recovery is unattended even if a person originally sent the message.
+    run = agent_chats.run_in_background(user, agent, session, ContinueTurn(goal=lease.prompt), on_done=on_done,
+                                        force_local=True, caller_limit=lease.caller_limit)
     run.started_by_agent = lease.kind == 'agent'
     track(run, lease.kind, prompt=lease.prompt, resumes=lease.resumes + 1, started_at=lease.started_at)
     await ChatTurnLease.update_one({'id': lease.id}, {'status': 'resumed'})

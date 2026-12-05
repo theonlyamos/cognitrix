@@ -92,31 +92,33 @@ async def handle_multi_step_task(
     streaming callers surface the run link immediately, before the run blocks
     them for its duration.
     """
+    from cognitrix.devices.turns import hold
     from cognitrix.tasks import orchestrator
     from cognitrix.tasks.base import Task
 
-    title = (query.strip().splitlines() or ['Multi-step task'])[0][:60]
-    task = Task(title=title or 'Multi-step task', description=query, assigned_agents=[agent.id])
-    await task.save()
+    async with hold(session):
+        title = (query.strip().splitlines() or ['Multi-step task'])[0][:60]
+        task = Task(title=title or 'Multi-step task', description=query, assigned_agents=[agent.id])
+        await task.save()
 
-    if on_task_created is not None:
+        if on_task_created is not None:
+            try:
+                await on_task_created(task.id)
+            except Exception:
+                logger.exception("on_task_created callback failed")
+
+        # CLI-ish callers keep console approval prompts; web/ws deny risky tools
+        # by policy (clear error, no stdin hazard in server processes).
+        step_interface = 'task' if interface in ('cli', 'task') else 'web'
+        link = f"[View task run](/tasks/{task.id})"
         try:
-            await on_task_created(task.id)
-        except Exception:
-            logger.exception("on_task_created callback failed")
+            run = await orchestrator.run(task, interface=step_interface)
+            result = (run.result or '').strip() if run else ''
+            text = f"{result}\n\n{link}" if result else f"Task finished.\n\n{link}"
+        except Exception as exc:
+            logger.exception("Multi-step task %s failed", task.id)
+            text = f"Multi-step task failed: {exc}\n\n{link}"
 
-    # CLI-ish callers keep console approval prompts; web/ws deny risky tools
-    # by policy (clear error, no stdin hazard in server processes).
-    step_interface = 'task' if interface in ('cli', 'task') else 'web'
-    link = f"[View task run](/tasks/{task.id})"
-    try:
-        run = await orchestrator.run(task, interface=step_interface)
-        result = (run.result or '').strip() if run else ''
-        text = f"{result}\n\n{link}" if result else f"Task finished.\n\n{link}"
-    except Exception as exc:
-        logger.exception("Multi-step task %s failed", task.id)
-        text = f"Multi-step task failed: {exc}\n\n{link}"
-
-    session.update_history({'role': 'assistant', 'name': agent.name, 'type': 'text', 'content': text})
-    await session.save()
-    return text
+        session.update_history({'role': 'assistant', 'name': agent.name, 'type': 'text', 'content': text})
+        await session.save()
+        return text

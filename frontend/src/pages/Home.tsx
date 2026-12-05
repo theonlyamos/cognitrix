@@ -68,7 +68,7 @@ import { ACCEPT_ATTR, DOC_EXT, MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES, type 
 import { tr, dateLocale } from '@/lib/i18n';
 import ComputerChip from '@/components/ComputerChip';
 import RunsOnChip from '@/components/RunsOnChip';
-import { devicesApi, type SyncDevice } from '@/lib/syncDevices';
+import { devicesApi, pendingRunsOnSave, type RunsOn, type SyncDevice } from '@/lib/syncDevices';
 import { PcScreenPanel } from '@/components/PcScreen';
 import { getChatComputer, listBrowsers, listDevices, pendingChatComputerSave, setChatComputer, type PairedDevice } from '@/lib/devices';
 import { getChatTeam, getProject, listProjects, projectSwatch, setChatTeam, type Project } from '@/lib/projects';
@@ -937,8 +937,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const chatComputerId = activeSessionId ? chatComputer : draftComputer;
 
   // ── Runs on: which of the person's devices runs this chat's turns ──
-  // Shown once they have another device in their group. The pick goes with
-  // every message (the server keeps it on the chat).
+  // An existing chat keeps its choice on the server. Only a new draft sends
+  // the choice with its message.
   const [groupDevices, setGroupDevices] = useState<SyncDevice[]>([]);
   const refreshGroup = useCallback(() => {
     devicesApi.status()
@@ -946,24 +946,46 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       .catch(() => {});
   }, []);
   useEffect(() => { refreshGroup(); }, [refreshGroup]);
-  const hasOtherDevices = groupDevices.some((d) => !d.this);
-  const [runsOn, setRunsOn] = useState<string | null>(null);
-  const [runningOn, setRunningOn] = useState<string | null>(null);
-  const runsOnRef = useRef<string | null>(null);
-  runsOnRef.current = runsOn;
-  const hasOtherDevicesRef = useRef(false);
-  hasOtherDevicesRef.current = hasOtherDevices;
+  const inDeviceGroup = groupDevices.length > 0;
+  const [draftRunsOn, setDraftRunsOn] = useState<string | null>(null);
+  const [savedRunsOn, setSavedRunsOn] = useState<{ sid: string; view: RunsOn } | null>(null);
+  const [savingRunsOn, setSavingRunsOn] = useState<string | null>(null);
+  const failedRunsOnSave = useRef<string | null>(null);
   const runsOnSeq = useRef(0);
+  const chatRunsOn = savedRunsOn?.sid === activeSessionId ? savedRunsOn?.view : null;
+  const runsOn = activeSessionId ? chatRunsOn?.runs_on : draftRunsOn;
+  const savingChatDevice = !!activeSessionId && savingRunsOn === activeSessionId;
+  const runsRemotely = !incognito && inDeviceGroup && !!runsOn && !groupDevices.some((d) => d.this && d.id === runsOn);
+  useEffect(() => {
+    if (activeSessionId || incognito) setDraftRunsOn(null);
+  }, [activeSessionId, incognito]);
   useEffect(() => {
     const seq = ++runsOnSeq.current;
-    if (!activeSessionId) { setRunningOn(null); return; }
-    if (!hasOtherDevices) return;
+    if (!activeSessionId || !inDeviceGroup || incognito || busy) return;
     devicesApi.runsOn(activeSessionId).then((r) => {
       if (runsOnSeq.current !== seq || activeRef.current !== activeSessionId) return;
-      setRunsOn(r.runs_on);
-      setRunningOn(r.running_on);
+      setSavedRunsOn({ sid: activeSessionId, view: r });
     }).catch(() => {});
-  }, [activeSessionId, hasOtherDevices, busy]);
+  }, [activeSessionId, inDeviceGroup, busy, incognito]);
+  const changeRunsOn = async (id: string | null) => {
+    const sid = activeRef.current;
+    if (!sid) { setDraftRunsOn(id); return; }
+    const seq = ++runsOnSeq.current;
+    setSavingRunsOn(sid);
+    failedRunsOnSave.current = null;
+    setSteerError(null);
+    try {
+      const view = await devicesApi.setRunsOn(sid, id);
+      if (activeRef.current === sid && runsOnSeq.current === seq) setSavedRunsOn({ sid, view });
+    } catch (error) {
+      if (activeRef.current === sid) {
+        failedRunsOnSave.current = sid;
+        setSteerError(errorMessage(error, tr('ui.runsOn.saveFailed')));
+      }
+    } finally {
+      setSavingRunsOn((current) => current === sid ? null : current);
+    }
+  };
   // A chat in a browser keeps the agent's usual computer and folders: only
   // the tabs are the person's own.
   const inBrowser = !!chatComputerId && browsers.some((b) => b.id === chatComputerId);
@@ -1233,6 +1255,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
 
   const resetThreadState = useCallback(() => {
     clearStopFallback();
+    setDraftRunsOn(null);
+    failedRunsOnSave.current = null;
     setQuotes([]);
     turnGenerationRef.current += 1;
     clearMessages();
@@ -1429,7 +1453,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // status). A long quiet stretch shows "Still working…" (see below).
   const lastActivityRef = useRef(Date.now());
   const handleSSEEvent = useCallback(
-    (event: { type: string; content?: string; action?: string; session_id?: string; tool_name?: string; status?: string; tool_call_id?: string; params?: string; result?: string; artifacts?: ToolArtifact[] }) => {
+    (event: { type: string; content?: string; action?: string; request_id?: string; session_id?: string; tool_name?: string; status?: string; tool_call_id?: string; params?: string; result?: string; artifacts?: ToolArtifact[] }) => {
       const sid = event.session_id;
       lastActivityRef.current = Date.now();
       // Drop only events that CARRY a mismatched id — untagged events (status,
@@ -1569,7 +1593,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         }
         case 'approval_resolved': {
           // Answered here, from a notification, the Inbox or a chat app.
-          const rid = (event as { request_id?: string }).request_id;
+          const rid = event.request_id;
           if (rid) setApprovals((prev) => prev.filter((a) => a.request_id !== rid));
           break;
         }
@@ -1585,6 +1609,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             setWaiting(false);
             setStreaming(false);
           }
+          break;
+        }
+        case 'question_resolved': {
+          setQuestion((pending) => pending?.request_id === event.request_id ? null : pending);
           break;
         }
         default:
@@ -1827,6 +1855,19 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       }
       if (!isConnected || uploadError || (!msg && pending.length === 0) || busy) return false;
       if (executionMode === 'task' && (pending.length > 0 || pendingEditSource !== null)) return false;
+      if (activeSessionId) {
+        if (failedRunsOnSave.current === activeSessionId) return false;
+        const saving = pendingRunsOnSave(activeSessionId);
+        if (saving) {
+          const generation = turnGenerationRef.current;
+          try {
+            await saving;
+          } catch {
+            return false; // The picker reports the failure and the draft stays in the box.
+          }
+          if (generation !== turnGenerationRef.current || activeRef.current !== activeSessionId) return false;
+        }
+      }
       if (replace) {
         // Take the old message and everything after it out of the saved chat
         // before the new wording goes in.
@@ -1914,8 +1955,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           ...(!activeRef.current && draftSandboxRef.current !== null ? { run_in_sandbox: draftSandboxRef.current } : {}),
           ...(!activeRef.current && draftComputerRef.current ? { computer: draftComputerRef.current } : {}),
           ...(!activeRef.current && draftProjectRef.current ? { project_id: draftProjectRef.current } : {}),
-          // Runs on: '' runs it on the device it's sent from.
-          ...(hasOtherDevicesRef.current ? { runs_on: runsOnRef.current ?? '' } : {}),
+          ...(!activeSessionId && !incognitoRef.current && draftRunsOn ? { runs_on: draftRunsOn } : {}),
           // Only a switch the person set goes with the message (a new chat's
           // first one included), so a turn never runs on a setting still being
           // saved, and an untouched default stays a default on the server.
@@ -1950,7 +1990,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         return false;
       }
     },
-    [busy, question, postQuestionAction, steer, addMessage, clearStopFallback, editSource, finishTurn, isConnected, setIsStreaming, setMessages, rework, agentId, activeSessionId, streamId, refreshRuns, revokePreviewUrl, uploadError],
+    [busy, question, postQuestionAction, steer, addMessage, clearStopFallback, editSource, finishTurn, isConnected, setIsStreaming, setMessages, rework, agentId, activeSessionId, streamId, refreshRuns, revokePreviewUrl, uploadError, draftRunsOn],
   );
 
   // A button on an agent's card was pressed: tell the agent, as a message.
@@ -2509,8 +2549,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const liveOptions: LiveVoiceOptions = {
     enabled: liveVoice,
     busy,
-    approvals,
-    question,
+    approvals: approvals.filter((approval) => !approval.answer_on_device),
+    question: question?.answer_on_device ? null : question,
     agentName: currentAgent?.name || '',
     lastReply,
     onSend: (text) => (busy ? steer(text, { keepComposer: true }) : send(text, 'chat', null, { keepComposer: true })),
@@ -2789,8 +2829,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           <ComposerMenu
             onAttach={() => fileInputRef.current?.click()}
             onRunTask={() => void send(input, 'task')}
-            runTaskDisabled={busy || !!uploadError || !isConnected || !input.trim() || attachments.length > 0 || editSource !== null}
-            runTaskTitle={attachments.length > 0 || editSource !== null
+            runTaskDisabled={busy || !!uploadError || !isConnected || !input.trim() || attachments.length > 0 || editSource !== null || runsRemotely || savingChatDevice}
+            runTaskTitle={runsRemotely ? tr('ui.runsOn.tasksLocal') : attachments.length > 0 || editSource !== null
               ? tr('ui.home.taskModeDoesNotSupport')
               : tr('ui.home.createAPersistedTaskAnd')}
             bypass={bypass}
@@ -2819,14 +2859,14 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             )}
             settings={(
               <>
-                {hasOtherDevices && (
+                {inDeviceGroup && !incognito && (
                   <RunsOnChip
                     devices={groupDevices}
                     value={runsOn}
-                    onChange={setRunsOn}
-                    runningOn={runningOn}
+                    onChange={(id) => void changeRunsOn(id)}
+                    runningOn={chatRunsOn?.running_on}
                     onOpen={refreshGroup}
-                    disabled={busy}
+                    disabled={busy || savingChatDevice}
                   />
                 )}
                 {(pcs.length > 0 || actBrowsers.length > 0 || chatComputerId) && (
@@ -3258,7 +3298,13 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               onUndoAll={(src) => void chatChanges.act({ action: 'reject', source: src.key })}
             />
           );
-  const approvalCards = approvals.map((a) => a.access ? (
+  const approvalCards = approvals.map((a) => a.answer_on_device ? (
+            <ChatApprovalCard key={a.request_id} approval={a}>
+              <PanelCard tag={tr('ui.home.approval')} title={humanizeToolName(a.tool_name)}
+                subtitle={tr('ui.home.answerOnRunner', { device: a.answer_on_device })}
+                footer={<PanelButton kind="danger" onClick={() => respondApproval(a.request_id, false)}>{tr('ui.home.deny')}</PanelButton>} />
+            </ChatApprovalCard>
+          ) : a.access ? (
             <ChatApprovalCard key={a.request_id} approval={a}>
               <AccessRequestCard
                 access={a.access}

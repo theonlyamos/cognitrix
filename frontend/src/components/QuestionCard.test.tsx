@@ -24,6 +24,15 @@ const question = (overrides: Partial<QuestionRequest> = {}): QuestionRequest => 
 describe('QuestionCard', () => {
   afterEach(() => vi.useRealTimers());
 
+  it('directs a remote sign-in to its device without presenting a password field', () => {
+    render(<QuestionCard question={question({
+      answer_on_device: 'Laptop', secret: { name: 'account token', kind: 'token' },
+    })} onAnswer={vi.fn()} onCancel={vi.fn()} onStopTimer={vi.fn()} />);
+    expect(screen.getByText('Open this chat on Laptop to answer this request.')).toBeVisible();
+    expect(screen.queryByLabelText('account token')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument();
+  });
+
   it('starts on the recommendation and sends the picked option', async () => {
     const onAnswer = vi.fn().mockResolvedValue(undefined);
     render(
