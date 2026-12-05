@@ -47,6 +47,7 @@ import json
 import sqlite3
 import time
 from collections.abc import Iterable
+from contextlib import closing
 from typing import Any
 
 from cognitrix.devices.tables import (
@@ -63,6 +64,7 @@ from cognitrix.devices.tables import (
 ME = '@me'
 NEED = object()
 SKIP = object()
+CAPTURE_BATCH = 500
 
 SCHEMA = (
     'CREATE TABLE IF NOT EXISTS syncmeta (key TEXT PRIMARY KEY, value TEXT)',
@@ -487,7 +489,7 @@ class Engine:
 
     # -- capture -------------------------------------------------------------
 
-    def capture(self, limit: int = 500) -> list[dict[str, Any]]:
+    def capture(self, limit: int = CAPTURE_BATCH) -> list[dict[str, Any]]:
         """Turn dirty rows into this device's change entries."""
         conn = self._conn()
         try:
@@ -500,6 +502,13 @@ class Engine:
         finally:
             conn.close()
         return out
+
+    def journal_pending(self) -> None:
+        """Journal the dirty rows present when Leave starts, one batch at a time."""
+        with closing(self._conn()) as conn, conn:
+            conn.execute('BEGIN IMMEDIATE')
+            while conn.execute('SELECT 1 FROM syncdirty LIMIT 1').fetchone():
+                self._capture_locked(conn, CAPTURE_BATCH)
 
     def capture_row(self, table: str, row_id: str) -> dict[str, Any] | None:
         """Turn one row's pending change into an entry now, whatever else is
@@ -962,6 +971,23 @@ class Engine:
                                          (value, ref[0]))
 
     # -- devices -------------------------------------------------------------
+
+    def departure(self, removed_at: str) -> dict[str, Any] | None:
+        """Journal this device's removal, reusing it if an earlier Leave was interrupted."""
+        with closing(self._conn()) as conn:
+            old = conn.execute(f'SELECT removed_at FROM {DEVICES_TABLE} WHERE id=? AND removed_by=?',
+                               (self.me, self.me)).fetchone()
+            if old and old[0]:
+                rows = conn.execute('SELECT origin, seq, hlc, tbl, row_id, body FROM synclog '
+                                    'WHERE origin=? AND tbl=? AND row_id=? ORDER BY seq DESC',
+                                    (self.me, DEVICES_TABLE, self.me))
+                for row in rows:
+                    entry = _entry(row)
+                    if entry['b'].get('removed_at', {}).get('v') == old[0]:
+                        return entry
+        self.put_device(self.me, removed_at=removed_at, removed_by=self.me)
+        return (self.capture_row(DEVICES_TABLE, self.me)
+                or self.full_entry(DEVICES_TABLE, self.me, 'removed_at'))
 
     def devices(self) -> list[dict[str, Any]]:
         conn = self._conn()

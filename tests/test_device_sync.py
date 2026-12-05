@@ -1095,6 +1095,48 @@ async def test_a_code_on_an_unsupported_database_makes_no_group(tmp_path):
     assert await s.leave('user-x') == []
 
 
+async def test_leave_survives_a_cancelled_request_and_joins_overlapping_calls(two, monkeypatch):
+    import asyncio
+
+    from cognitrix.devices.service import DeviceError
+
+    a, _, sa, sb = two
+    await _pair(sa, sb)
+    await _until(lambda: len(sa.channels) == 1 and len(sb.channels) == 1)
+    delivering, resume = asyncio.Event(), asyncio.Event()
+    deliver = sb._tell_leaving
+    attempts = []
+
+    async def pause_delivery(peer, channel, exchange, departure):
+        attempts.append(departure['s'])
+        delivering.set()
+        await resume.wait()
+        await deliver(peer, channel, exchange, departure)
+
+    monkeypatch.setattr(sb, '_tell_leaving', pause_delivery)
+    first = asyncio.create_task(sb.leave('user-b'))
+    try:
+        await asyncio.wait_for(delivering.wait(), 5)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        with pytest.raises(DeviceError) as denied:
+            await sb.leave('another-user')
+        assert denied.value.status == 403
+        other = asyncio.create_task(sb.leave('user-b'))
+        retry = asyncio.create_task(sb.leave('user-b'))
+        stopping = asyncio.create_task(sb.stop())
+        await asyncio.sleep(0)
+        assert not stopping.done()
+    finally:
+        resume.set()
+    assert await asyncio.wait_for(asyncio.gather(other, retry), 5) == [[], []]
+    await asyncio.wait_for(stopping, 5)
+    assert len(attempts) == 1
+    assert _removed_on(a, sa, sb.home.identity().id)
+    assert not sb.home.group()
+
+
 async def test_leaving_counts_a_device_that_acknowledged_as_told(two):
     _, _, sa, sb = two
     await _pair(sa, sb)
@@ -1107,7 +1149,8 @@ def _removed_on(device, sync_service, leaver_id: str) -> bool:
     return any(d['id'] == leaver_id and d.get('removed_at') for d in sync_service.engine.devices())
 
 
-async def test_leaving_behind_a_backlog_is_told_only_once_the_departure_landed(two):
+@pytest.mark.parametrize('skipped_rows', [0, 500], ids=['owned-only', 'skipped-first-page'])
+async def test_leaving_behind_a_backlog_is_told_only_once_the_departure_landed(two, skipped_rows):
     a, b, sa, sb = two
     await _pair(sa, sb)
     await _until(lambda: len(sa.channels) == 1 and len(sb.channels) == 1)
@@ -1115,21 +1158,26 @@ async def test_leaving_behind_a_backlog_is_told_only_once_the_departure_landed(t
     await _until(lambda: sb.engine.dirty_count() == 0)
     async with sb.lock:
         sb._tasks[0].cancel()  # the capture loop: everything below stays waiting, ahead of the departure
+    # Other people's rows dirty the database too, but produce no journal entries.
+    b.db.executemany('INSERT INTO agents (id, owner_id, name) VALUES (?, ?, ?)',
+                     [(f'!other-{i}', 'another-owner', 'Private agent') for i in range(skipped_rows)])
     for i in range(510):  # more than one capture takes
         b.add_agent(f'Imported {i}')
     real = sb._handle
 
-    async def acks_only(peer, channel, msg):
+    async def skip_incoming_changes(peer, channel, msg):
         # Only leave() itself may journal the departure (applying incoming
         # changes would collect it too, and hide a miss).
-        if msg.get('t') == 'ack':
+        if msg.get('t') not in ('entries', 'caught_up'):
             await real(peer, channel, msg)
 
-    sb._handle = acks_only
+    sb._handle = skip_incoming_changes
     untold = await sb.leave('user-b')
     assert untold == []
     # Told means the departure is recorded there already.
     assert _removed_on(a, sa, me)
+    assert a.one("SELECT COUNT(*) FROM agents WHERE name LIKE 'Imported %'")[0] == 510
+    assert a.one("SELECT COUNT(*) FROM agents WHERE name = 'Private agent'")[0] == 0
 
 
 async def test_the_departure_has_its_own_sequence_number(two):
@@ -1161,7 +1209,33 @@ async def test_the_departure_has_its_own_sequence_number(two):
     assert _removed_on(a, sa, me)
 
 
-async def test_a_device_that_applied_the_departure_past_a_gap_counts_as_told(two):
+def _use_legacy_wire(receiver, peer_id, monkeypatch):
+    """The previous protocol ignored unknown messages and used a vector-only ACK for entries."""
+    from cognitrix.devices.wire import Channel
+
+    fields = {'entries': ('items',), 'need': ('items',), 'have': ('v', 'needs'), 'caught_up': ('v',), 'ack': ('v',)}
+    handle = receiver._handle
+    send = Channel.send
+
+    def legacy_message(msg):
+        return {k: v for k, v in msg.items() if k == 't' or k in fields[msg['t']]}
+
+    async def receive(peer, channel, msg):
+        if msg['t'] in fields:
+            await handle(peer, channel, legacy_message(msg))
+
+    async def reply(channel, msg):
+        if channel.peer.get('device') != peer_id:
+            await send(channel, msg)
+        elif msg['t'] in fields:
+            await send(channel, legacy_message(msg))
+
+    monkeypatch.setattr(receiver, '_handle', receive)
+    monkeypatch.setattr(Channel, 'send', reply)
+
+
+@pytest.mark.parametrize('legacy_peer', [False, True], ids=['current', 'vector-only'])
+async def test_a_device_that_applied_the_departure_past_a_gap_counts_as_told(two, legacy_peer, monkeypatch):
     import asyncio
 
     a, b, sa, sb = two
@@ -1172,6 +1246,8 @@ async def test_a_device_that_applied_the_departure_past_a_gap_counts_as_told(two
     await _until(lambda: sb.peer_vectors.get(sa.home.identity().id, {}).get(sb.home.identity().id, 0)
                  >= sb.engine.vector()[sb.home.identity().id])
     me = sb.home.identity().id
+    if legacy_peer:
+        _use_legacy_wire(sa, me, monkeypatch)
 
     async def hold(entries):  # the laptop misses both edits
         return None
@@ -1192,22 +1268,69 @@ async def test_a_device_that_applied_the_departure_past_a_gap_counts_as_told(two
     assert a.one('SELECT description FROM agents WHERE id=?', agent_id)[0] == 'second'
 
 
+async def test_leave_finishes_a_requested_chat_repair_before_the_peer_disconnects(two):
+    import asyncio
+
+    a, b, sa, sb = two
+    await _pair(sa, sb)
+    chat_id = str(uuid.uuid4())
+    initial = [{'role': 'user', 'content': 'original'}]
+    _session(b, chat_id, initial)
+    await _until(lambda: a.one('SELECT id FROM sessions WHERE id=?', chat_id))
+    peer, me = sa.home.identity().id, sb.home.identity().id
+    await _until(lambda: sb.peer_vectors.get(peer, {}).get(me, 0) >= sb.engine.vector()[me])
+
+    # Journal divergent changes before sending either one. The recipient has
+    # rewritten the base of the append and must request the whole chat at Leave.
+    async with sa.lock, sb.lock:
+        a.run('UPDATE sessions SET chat=? WHERE id=?', json.dumps([{'role': 'user', 'content': 'rewrite'}]), chat_id)
+        sa.engine.capture()
+        # Give the append a strictly later timestamp than the replacement.
+        await asyncio.sleep(0.01)
+        final = {'role': 'user', 'content': 'last message'}
+        b.run('UPDATE sessions SET chat=? WHERE id=?', json.dumps([*initial, final]), chat_id)
+        entries = sb.engine.capture()
+        assert any(e['r'] == chat_id and e['b']['chat'].get('a') == [final] for e in entries)
+
+    assert await sb.leave('user-b') == []
+    assert _removed_on(a, sa, me)
+    assert sa.engine.needs() == []
+    assert _chat(a, chat_id) == ['rewrite', 'last message']
+
+
 class _StalledChannel:
-    def __init__(self):
-        self.peer = {'device': 'stalled'}
+    def __init__(self, departing_device):
+        import asyncio
+
+        self.peer = {'device': 'stalled', 'pub': 'x'}
+        self.departing_device = departing_device
+        self.incoming = asyncio.Queue()
+        self.greeted = asyncio.Event()
+        self.blocked = asyncio.Event()
+        self.closed = asyncio.Event()
 
     async def send(self, msg):
-        await __import__('asyncio').Event().wait()
+        if msg['t'] == 'have':
+            self.incoming.put_nowait({'t': 'have', 'v': msg['v']})
+        elif msg['t'] == 'caught_up':
+            self.greeted.set()
+        elif msg['t'] == 'entries':
+            if any(e['r'] == self.departing_device and e['b'].get('removed_at', {}).get('v') for e in msg['items']):
+                self.blocked.set()
+                await self.closed.wait()
+            else:
+                self.incoming.put_nowait({'t': 'ack', 'v': {}})
 
     async def recv(self):
-        await __import__('asyncio').Event().wait()
+        return await self.incoming.get()
 
     async def close(self):
-        return None
+        self.closed.set()
+        self.incoming.put_nowait(None)
 
 
 async def test_one_stalled_device_doesnt_hold_up_telling_the_others(two, monkeypatch):
-    import time as _time
+    import asyncio
 
     from cognitrix.devices import service
 
@@ -1215,17 +1338,25 @@ async def test_one_stalled_device_doesnt_hold_up_telling_the_others(two, monkeyp
     a, b, sa, sb = two
     await _pair(sa, sb)
     await _until(lambda: len(sa.channels) == 1 and len(sb.channels) == 1)
-    for i in range(410):
-        b.add_agent(f'Pending {i}')
     sb.engine.put_device('stalled', name='Stalled', public_key='x', added_at='2026-01-01 00:00:00')
-    healthy = dict(sb.channels)
-    sb.channels.clear()
-    sb.channels.update({'stalled': _StalledChannel(), **healthy})  # the stalled one goes first
-    started = _time.monotonic()
-    untold = await sb.leave('user-b')
-    assert _time.monotonic() - started < 5 + 1.0
-    assert untold == ['Stalled']
-    assert _removed_on(a, sa, sb.home.identity().id)
+    stalled = _StalledChannel(sb.home.identity().id)
+    session = asyncio.create_task(sb._session(stalled, False, sb.home.group()['id'], sb.generation))
+    try:
+        await asyncio.wait_for(stalled.greeted.wait(), 5)
+        for i in range(410):
+            b.add_agent(f'Pending {i}')
+        # Exercise the worst order for a serial sender: the blocked peer first.
+        healthy_id = sa.home.identity().id
+        sb.channels[healthy_id] = sb.channels.pop(healthy_id)
+        async with asyncio.timeout(6), asyncio.TaskGroup() as tasks:
+            leave = tasks.create_task(sb.leave('user-b'))
+            await stalled.blocked.wait()
+            await _until(lambda: _removed_on(a, sa, sb.home.identity().id))
+            assert not stalled.closed.is_set()
+        assert leave.result() == ['Stalled']
+    finally:
+        await stalled.close()
+        await session
 
 
 def test_an_http_tailnet_address_goes_through_the_tailscale_helper(monkeypatch):
