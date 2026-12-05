@@ -12,7 +12,7 @@ args:
     default: not named yet (ask which provider and Linux distribution)
 tags: [tailscale, tailnet, vps, cloud, vm, pair, computer, connect, ssh]
 category: setup
-version: "1.1.0"
+version: "1.2.0"
 author: cognitrix
 safety:
   risk-level: low
@@ -23,8 +23,8 @@ safety:
 The machine: $(arg machine).
 
 The main path is **pairing**: the machine runs `cognitrix connect`, which dials out to this Cognitrix
-server over the tailnet. Agents then use it from the chat box like a paired PC, with the folders and
-switches chosen on the machine itself, and everything off until the person turns it on. Neither the
+server over the tailnet. Agents then use it from the chat box like a paired PC, in the folders and with
+the switches chosen on the machine itself, and nothing is shared until the person allows it there. Neither the
 server nor the machine needs a public address or an open port.
 
 The optional extra is **adding it as a tailnet device** (Settings › Tailscale › Devices agents may use):
@@ -39,12 +39,15 @@ instead of assuming it worked.
 - Most steps run on the person's machine or in Tailscale's admin page, which you can't reach. Give them
   one step at a time with the exact command, ask what it printed, and fix problems from the output.
 - If the machine is already a tailnet device you may use (List Tailnet Devices shows it), you can run
-  the setup commands yourself with Run On Tailnet Device. Each one asks the person first. Never ask for
-  passwords, Tailscale keys or pairing codes in the chat when they can type them on the machine instead.
+  the non-interactive setup commands yourself with Run On Tailnet Device. Each one asks the person
+  first, and it can't answer a prompt, so the pairing step (which asks **Allow?**) is always the
+  person's to run in a terminal on the machine. Never ask for passwords, Tailscale keys or pairing codes
+  in the chat: the person types them on the machine.
 - Use **Manage Paired Computers** for the server side: `list` gives this server's addresses (the
   Tailscale private address first, empty while it is off) and the computers already paired;
-  `pair_code` makes a one-time code and the exact `cognitrix connect` command to give the person. After
-  pairing, `list` shows whether the new machine is online. If the tool isn't among your tools, ask the
+  `pair_steps` gives the `cognitrix connect` command with the right address. The code itself is made by
+  the person in Settings › Computers and never comes to you. After pairing, `list` shows whether the new
+  machine is online. If the tool isn't among your tools, ask the
   person to add it on your agent page, or to copy the address from Settings › Tailscale.
 - Ask only what changes the steps: which Linux distribution, whether the server already has its
   Tailscale private address on, and whether agents should use apps on its screen.
@@ -97,19 +100,24 @@ The public address (Funnel) is not needed for any of this.
 
 ## 3. Pair it
 
-Pick the folders agents may use first. `--folder` is required (repeat it for more). Then, as the
-agents' user, either:
+Pick the folders agents may use first. `--folder` is required (repeat it for more), and the folder
+must exist: as the agents' user, `mkdir -p ~/work` (or pick a folder that is already there).
 
-- **With a code** (works for every machine): make one with Manage Paired Computers (`pair_code`), or the
-  person opens **Settings › Computers › Pair a computer** (the code lasts 10 minutes and works once), then
+The person runs this step themselves, in a terminal on the machine as the agents' user (`sudo -iu
+cognitrix`), because it asks **Allow?** before anything is shared. `--yes` skips that question; only the
+person should use it, never an agent. Pair with `COGNITRIX_PAIRED_KEYCHAIN=0` in front, so the token goes
+in a file the service below can read (see "The token"). Either:
+
+- **With a code** (works for every machine): the person opens **Settings › Computers › Pair a computer**
+  (the code lasts 10 minutes and works once) and types it in:
   ```
-  cognitrix connect https://<server>.<tailnet>.ts.net --code XXXX-XXXX --folder ~/work
+  COGNITRIX_PAIRED_KEYCHAIN=0 cognitrix connect https://<server>.<tailnet>.ts.net --code XXXX-XXXX --folder ~/work
   ```
 - **Without a code**: if the person's Tailscale login is linked to their account (Settings › Sign-ins,
   with "Sign in from the tailnet" turned on by an admin) and the machine is signed in as that login,
   not tagged:
   ```
-  cognitrix connect https://<server>.<tailnet>.ts.net --ask --folder ~/work
+  COGNITRIX_PAIRED_KEYCHAIN=0 cognitrix connect https://<server>.<tailnet>.ts.net --ask --folder ~/work
   ```
   The request waits on the web in **Settings › Computers** for **Approve** (10 minutes). If the person
   asks you to, approve it with Manage Paired Computers (`approve_request`, the id from `list`): they
@@ -117,15 +125,21 @@ agents' user, either:
 
 `cognitrix connect --find` lists the Cognitrix servers it can see on the tailnet.
 
-The connector shows what it will share and asks **Allow?**. Choices, all off unless given:
-`--read-only` (no changes), `--no-commands` (files only), `--apps` (app windows on its screen, see
-below), `--terminal` (the person can open a full shell there from the web app), `--pc-name <name>`
-(the name on the web). Agents' commands each ask the person in the chat first.
+The connector shows what it will share and asks **Allow?**. What agents get there:
 
-The token goes in the system keychain when there is one (Secret Service through `secret-tool`, with a
-D-Bus session). A plain VM has none, so it goes in `~/.cognitrix/paired.json` with mode 600. Anyone who
-can read that file can act as this machine, so keep the machine locked down: SSH keys only, no other
-people on it.
+- **By default, with only `--folder`:** they can read and change files in those folders and run
+  commands there. Each command asks the person in the chat first.
+- `--read-only`: they can only look, no changes. `--no-commands`: no commands. For a look-only machine
+  use both: `--folder ~/work --read-only --no-commands`.
+- Off unless given: `--apps` (app windows on its screen, see below) and `--terminal` (the person can
+  open a full shell there from the web app). `--pc-name <name>` sets the name on the web.
+
+**The token.** Without `COGNITRIX_PAIRED_KEYCHAIN=0` the connector puts its token in the system keychain
+when it finds one (Secret Service through `secret-tool`, with a D-Bus session). A system service has no
+such session, so it couldn't read the token back. With `COGNITRIX_PAIRED_KEYCHAIN=0` (when pairing and
+in the service) the token goes in `~/.cognitrix/paired.json` with mode 600, which a plain VM uses
+anyway. Anyone who can read that file can act as this machine, so keep the machine locked down: SSH
+keys only, no other people on it.
 
 ## 4. Keep it running
 
@@ -141,6 +155,7 @@ Wants=network-online.target
 
 [Service]
 User=cognitrix
+Environment=COGNITRIX_PAIRED_KEYCHAIN=0
 ExecStart=/home/cognitrix/.local/bin/cognitrix connect
 Restart=always
 RestartSec=15
@@ -202,4 +217,6 @@ agent's settings; **Always allow** only remembers the start of a command for tha
   tailnet policy, and that the server's private address is still on.
 - The name doesn't resolve: MagicDNS must be on for the tailnet, and the machine must accept DNS
   (`tailscale up` does by default on Linux).
-- The code is refused: it expired or was used. Make a new one.
+- The code is refused: it expired or was used. The person makes a new one in Settings › Computers.
+- The service says it isn't paired, but pairing worked: the token went in a keychain the service can't
+  reach. Pair again with `COGNITRIX_PAIRED_KEYCHAIN=0` in front, as the same user.

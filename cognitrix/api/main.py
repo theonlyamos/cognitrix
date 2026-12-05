@@ -308,6 +308,33 @@ class ClientTimezone:
 
 app.add_middleware(ClientTimezone)
 
+
+class RelayAddress:
+    """Say where this (web) process listens, on its first direct request, so a task
+    worker can reach it (cognitrix/computer/paired/relay.py) before any PC has connected."""
+
+    def __init__(self, app):
+        self.app = app
+        self.noted: int | None = None
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] == 'http' and self.noted is None:
+            try:
+                from ..tailscale.doors import DIRECT, SCOPE_KEY
+
+                server = scope.get('server') or ()
+                if (scope.get(SCOPE_KEY) or DIRECT) == DIRECT and len(server) > 1 and server[1]:
+                    from ..computer.paired.relay import remember_address
+
+                    remember_address(int(server[1]))
+                    self.noted = int(server[1])
+            except Exception:  # noqa: BLE001 - only a convenience for workers
+                pass
+        return await self.app(scope, receive, send)
+
+
+app.add_middleware(RelayAddress)
+
 # Outermost: Tailscale's "who is this" headers only count on a request that
 # came through the tailnet door (cognitrix/tailscale/doors.py).
 from ..tailscale.doors import DoorGuard  # noqa: E402

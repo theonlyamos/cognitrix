@@ -406,6 +406,16 @@ class DestructiveOpDetector:
         params = params if isinstance(params, dict) else {}
         name = _normalise(tool_name)
 
+        if name == 'start_chat' and str(params.get('computer') or '').strip():
+            # A chat on one of the person's own computers reads and changes files there: theirs to OK.
+            from cognitrix.tools.paired import RISK_CATEGORY as PAIRED_RISK
+            from cognitrix.tools.paired import refusal
+            if refusal('start_chat') is not None:
+                return _low('Refused by the tool')
+            where = str(params.get('computer') or '')[:80]
+            return RiskAssessment(RiskLevel.MEDIUM, [PAIRED_RISK],
+                                  f'Starts a chat that works on your computer {where}: it can read and change files '
+                                  'in the folders shared there, and reports back')
         if name in _KNOWN_LOW:
             return _low()
         if name == 'copy_back_from_sandbox':
@@ -413,13 +423,18 @@ class DestructiveOpDetector:
             from cognitrix.tools.sandbox_work import copy_back_details
             return RiskAssessment(RiskLevel.HIGH, ['sandbox_copy_back', 'file_overwrite'], copy_back_details(params))
         if name == 'manage_paired_computers':
-            # Listing, a pairing code (shared only by the computer itself), renaming and declining a
-            # request run; unpairing takes a computer away from the person's agents, so it asks;
-            # approving a pairing request is the person's own answer every time.
+            # Listing, pairing steps, renaming and declining a request run. Moving the chat onto a computer
+            # lets the agent into its files and unpairing takes a computer away, so those ask; approving a
+            # pairing request is the person's own answer every time. A call the tool refuses outright (an
+            # API key, a chat app, a task run approving) shows no card.
             from cognitrix.tools.paired import RISK_CATEGORY as PAIRED_RISK
+            from cognitrix.tools.paired import SANDBOX, refusal
             from cognitrix.tools.paired import risk_details as paired_details
             action = str(params.get('action') or '').strip().lower()
-            if action == 'unpair':
+            if refusal(action) is not None:
+                return _low('Refused by the tool')
+            if action == 'unpair' or (
+                    action == 'use' and str(params.get('computer') or '').strip().lower() not in SANDBOX):
                 return RiskAssessment(RiskLevel.MEDIUM, [PAIRED_RISK], paired_details(params))
             if action == 'approve_request':
                 # A new computer joins the person's account: asked every time, answered on their own device.

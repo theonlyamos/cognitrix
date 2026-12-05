@@ -58,6 +58,18 @@ def _failure(exc: AgentChatError) -> ToolOutcome:
     return ToolOutcome.failure(exc.code, exc.message)
 
 
+def _project_of(current: Any) -> str:
+    """The project the starting chat (or its task run) is in: the new chat keeps to it."""
+    try:
+        from cognitrix.projects.context import get as turn_project
+        project = turn_project()
+    except Exception:
+        project = None
+    if project is not None:
+        return str(project.id)
+    return str(getattr(current, 'project_id', None) or '')
+
+
 def _shared_folders(current: Any, ctx: Any) -> list[dict[str, Any]] | None:
     """The starting chat's real working folders (not its private scratch folder).
 
@@ -147,7 +159,10 @@ async def start_chat(message: str, agent: str = '', report_back: bool = True, co
             raise AgentChatError('agent_required', 'Name the agent to start the chat with.')
         device = None
         if str(computer or '').strip():
-            from cognitrix.tools.paired import pick_computer
+            from cognitrix.tools.paired import pick_computer, refusal
+            refused = refusal('start_chat')
+            if refused is not None:
+                raise AgentChatError(refused['code'], refused['text'])
             device, why = await pick_computer(user_key, computer)
             if device is None:
                 raise AgentChatError('computer_not_found', why)
@@ -162,10 +177,8 @@ async def start_chat(message: str, agent: str = '', report_back: bool = True, co
             'exchanges': 1,
         }
         session = await agent_chats.create_chat(
-            user_key, target, started_by, folders=_shared_folders(current, ctx))
-        if device is not None:
-            session.computer = str(device.id)
-            await session.save()
+            user_key, target, started_by, folders=_shared_folders(current, ctx),
+            computer=str(device.id) if device is not None else '', project_id=_project_of(current))
     except AgentChatError as exc:
         return _failure(exc)
 

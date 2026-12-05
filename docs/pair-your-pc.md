@@ -15,8 +15,11 @@ box.
      the code), check the account it shows, pick folders and what agents may
      do, then **Allow**; or
    - a terminal: `cognitrix connect https://your-server --code XXXX-XXXX
-     --folder ~/code` (repeat `--folder`; `--read-only`, `--no-commands`,
-     `--apps`, `--terminal`, `--pc-name`; `--status` and `--unpair` later).
+     --folder ~/code` (repeat `--folder`; `--status` and `--unpair` later).
+     With only `--folder`, agents can read and change files there and run
+     commands (each command asks first). `--read-only` stops changes and
+     `--no-commands` stops commands (both for a look-only PC); `--apps` and
+     `--terminal` are off unless given; `--pc-name` sets its name.
 
 The PC keeps its token in the system keychain: Windows Credential Manager, the
 macOS Keychain, or the Secret Service on Linux (when `secret-tool` is
@@ -37,13 +40,15 @@ When the server has a Tailscale private address ([Tailscale](tailscale.md)) and 
 
 ## A cloud machine
 
-A Linux VM (a VPS, a Fly Sprite) pairs the same way, best over Tailscale so neither side needs a public address. The built-in **cloud-computer-tailscale** skill walks an agent and the person through it: joining the tailnet, a separate user for the agents, `cognitrix connect` at the server's private address, a systemd service, Xvfb for apps, and optionally adding the machine as a tailnet device for approved admin commands.
+A Linux VM (a VPS, a Fly Sprite) pairs the same way, best over Tailscale so neither side needs a public address. The built-in **cloud-computer-tailscale** skill walks an agent and the person through it: joining the tailnet, a separate user for the agents, `cognitrix connect` at the server's private address (run by the person, since it asks **Allow?**), a systemd service with `COGNITRIX_PAIRED_KEYCHAIN=0` so it can read its token, Xvfb for apps, and optionally adding the machine as a tailnet device for approved admin commands.
 
 ## Agents managing paired computers
 
 Agents can work on a paired computer by themselves: **Start Chat** takes a `computer` (a paired computer's name or id), and that new chat works there and reports back, like a chat the person set to that computer with the chip. The computer's own folders and switches apply, and each command asks the person as usual. **Manage Paired Computers** `use` switches the agent's current chat to a computer from its next turn.
 
-The **Manage Paired Computers** tool also lets an agent list the person's paired computers (online or not, folders, what each allows, pairing requests from the tailnet) and this server's addresses, make a pairing code with the ready `cognitrix connect` command, rename a computer, unpair one (asks first), and decline or approve a pairing request from the tailnet. Approving asks the person on a card every time, with no remembered answer, reviewer or auto-approve standing in, and only an answer given in the Cognitrix app or website counts: like the button in Settings › Computers, it is tied to that signed-in device, so a device that signed in with a code less than a day ago can't give it. A yes from a notification, chat app or email is refused. Add the tool to an agent on its page.
+Start Chat on a computer and `use` ask the person first. Start Chat keeps the new chat in the starting chat's project, so the project's folder limits apply there too. A linked browser isn't a computer for either: it has tabs, not folders or a shell.
+
+The **Manage Paired Computers** tool also lets an agent list the person's paired computers (online or not, folders, what each allows, pairing requests from the tailnet) and this server's addresses, give the steps for pairing a new one with the ready `cognitrix connect` command (the person makes the code in Settings › Computers; it never passes through a chat), rename a computer, unpair one (asks first), and decline or approve a pairing request from the tailnet. The card for an approval names the computer asking: its name, tailnet machine and Tailscale login. Approving asks the person on a card every time, with no remembered answer, reviewer or auto-approve standing in, and only an answer given in the Cognitrix app or website counts: like the button in Settings › Computers, it is tied to that signed-in device, so a device that signed in with a code less than a day ago can't give it. A yes from a notification, chat app or email is refused, and task runs, the terminal and editors send the person to Settings › Computers instead of asking. Only the person's own chats can use the tool: a call made with an API key, or from a chat app, email, a shared chat or a public link, is refused. Add the tool to an agent on its page.
 
 ## How it works
 

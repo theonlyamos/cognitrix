@@ -7,9 +7,9 @@ One tool, one ``action``:
   pairing requests from the tailnet waiting for the person, and this server's
   addresses (its Tailscale private address first), so an agent setting up a
   new computer knows what to tell ``cognitrix connect``.
-- ``pair_code``: a one-time pairing code (10 minutes, used once) and the
-  ready ``cognitrix connect`` command for it. What a new computer shares is
-  still chosen on that computer, all off until its owner turns it on.
+- ``pair_steps``: how to pair a new computer: the person makes the code in
+  Settings > Computers > Pair a computer (the agent never sees it), and the
+  ``cognitrix connect`` command to type it into, with this server's address.
 - ``rename``: a new name for one computer.
 - ``unpair``: forget a computer; it is told and forgets its token. The
   approval policy asks first (``destructive_ops``).
@@ -27,12 +27,17 @@ One tool, one ``action``:
   out before the computer finishes pairing. A notification, chat app or email
   answer carries no device, so the call is refused.
 
+Who may: the person themselves, in their own chats. A call made with an API
+key (which can be limited to less than the whole account), or from a chat
+app, email, a shared chat or a public link, is refused before anything runs
+(``refusal``). Task runs, the terminal and editors can't approve a request,
+and task runs can't move a chat (``use``).
+
 The pairing codes, requests and live connections live in the web process. A
 task worker sends the call there over the signed relay (``serve``).
 """
 from __future__ import annotations
 
-import time
 from typing import Any
 
 from cognitrix.tools.tool import tool
@@ -40,7 +45,10 @@ from cognitrix.tools.utils import ToolOutcome
 
 PAIRED_TOOL_CATEGORY = 'computers'
 TOOL_NAME = 'manage_paired_computers'
-ACTIONS = ('list', 'pair_code', 'rename', 'unpair', 'use', 'deny_request', 'approve_request')
+ACTIONS = ('list', 'pair_steps', 'rename', 'unpair', 'use', 'deny_request', 'approve_request')
+SETTINGS_LINK = '/settings/computers'
+# Turns started from outside the person's own app: what they say isn't the person managing their computers.
+_OUTSIDE_ORIGINS = ('channel:', 'email:', 'shared-chat:', 'public:')
 SANDBOX = ('', 'sandbox', 'none', 'default')
 RISK_CATEGORY = 'paired_computer'
 
@@ -119,34 +127,56 @@ async def _find(user_id: str, which: str):
 
 
 async def pick_computer(user_id: str, which: str):
-    """A computer a chat can work on: (device, '') or (None, why not)."""
+    """A computer a chat can work on with shell and file tools: (device, '') or (None, why not).
+
+    A linked browser isn't one: it has tabs, not folders or a shell."""
     from cognitrix.computer.paired import is_browser
 
     device, why = await _find(user_id, which)
     if device is None:
         return None, why
     if is_browser(device):
-        from cognitrix.browser import companion_on
-        if not companion_on():
-            return None, 'Linked browsers are switched off on this server.'
+        return None, (f'{device.name} is a linked browser, not a computer: it has no folders or shell. Work in its '
+                      'tabs with the browser tools instead (the person picks it in the chat box).')
     return device, ''
 
 
-async def _account(user_id: str) -> str:
-    try:
-        from cognitrix.models import User
+def refusal(action: str) -> dict[str, Any] | None:
+    """Why this call may not manage the person's computers at all, or None.
 
-        user = await User.find_one({'id': str(user_id)})
+    Checked before anything runs, here or over the relay, and by the approval
+    policy so a refused call shows no card."""
+    from cognitrix.tools.utils import current_execution_context
+
+    def no(code: str, text: str) -> dict[str, Any]:
+        return {'ok': False, 'code': code, 'text': text, 'denied': True}
+
+    action = str(action or '').strip().lower()
+    ctx = current_execution_context()
+    if getattr(ctx, 'api_key_id', None):
+        return no('api_key', "Paired computers can't be managed with an API key: a key can be limited to part of the "
+                             'account, and this reaches every computer on it. The person can do it in the Cognitrix '
+                             'app or website.')
+    try:
+        from cognitrix.safety.approval_gate import web_turn_ctx
+        origin = str((web_turn_ctx.get(None) or {}).get('origin') or '')
     except Exception:
-        user = None
-    name = str(getattr(user, 'name', '') or '').strip()
-    email = str(getattr(user, 'email', '') or '').strip()
-    return ' · '.join(p for p in (name, email) if p)[:160] or 'your account'
+        origin = ''
+    if origin.startswith(_OUTSIDE_ORIGINS):
+        return no('outside', "Paired computers can only be managed from the person's own chats in the Cognitrix app "
+                             'or website, not from a chat app, email, a shared chat or a public link.')
+    if action == 'approve_request' and (origin in ('editor', 'terminal') or _in_task_run()):
+        return no('approve_in_settings', "A computer asking to pair can't be let in from here: the yes has to come "
+                                         'from the person on a signed-in device. Ask them to approve it in Settings, '
+                                         f'Computers ({SETTINGS_LINK}).')
+    if action == 'use' and _in_task_run():
+        return no('task_run', "A task run's computer can't be changed. Start Chat with a computer instead.")
+    return None
 
 
 async def perform(user_id: str, action: str, computer: str = '', name: str = '',
                   request_id: str = '', approved: bool = False, approval_sid: str = '',
-                  session_id: str = '') -> dict[str, Any]:
+                  session_id: str = '', in_task_run: bool = False) -> dict[str, Any]:
     """Do it in this (web) process: {ok, code, text}."""
     from cognitrix.computer.paired import store
 
@@ -169,18 +199,8 @@ async def perform(user_id: str, action: str, computer: str = '', name: str = '',
         lines += _address_lines()
         return {'ok': True, 'code': '', 'text': '\n'.join(lines)}
 
-    if action == 'pair_code':
-        item = store.make_code(user_id, await _account(user_id))
-        minutes = max(1, round((item.expires - time.time()) / 60))
-        found = server_addresses()
-        url = found[0][1] if found else '<your Cognitrix address>'
-        lines = [f'Pairing code: {item.code} (works once, for {minutes} minutes).',
-                 'On the new computer, as the user agents should work as, run:',
-                 f'  cognitrix connect {url} --code {item.code} --folder <folder to share>',
-                 'Add --folder for each folder; --read-only, --no-commands, --apps and --terminal choose what '
-                 'agents may do there (all off unless given). The computer asks "Allow?" before anything is shared.']
-        lines += _address_lines()
-        return {'ok': True, 'code': '', 'text': '\n'.join(lines)}
+    if action == 'pair_steps':
+        return {'ok': True, 'code': '', 'text': pair_steps()}
 
     if action == 'rename':
         device, why = await _find(user_id, computer)
@@ -212,15 +232,24 @@ async def perform(user_id: str, action: str, computer: str = '', name: str = '',
         return {'ok': True, 'code': '', 'text': f"Declined {item.get('name')} asking to pair."}
 
     if action == 'approve_request':
+        if in_task_run:
+            return {**fail('approve_in_settings', "A task run can't approve a computer asking to pair: its approvals "
+                                                  "don't say which signed-in device gave them. Ask the person to "
+                                                  f'approve it in Settings, Computers ({SETTINGS_LINK}).'),
+                    'denied': True}
         if not approved:
             return {**fail('approval_required', 'Letting a computer pair only happens after the person approves this '
                                                  "exact call on its card (remembered and automatic approvals don't "
                                                  'count). Ask them.'), 'denied': True}
         if not approval_sid:
-            return {**fail('approve_on_device', 'That yes came from somewhere that is not signed in to Cognitrix (a '
-                                                 'notification, chat app or email). Ask the person to approve it on '
-                                                 'the card in the Cognitrix app or website, or in Settings, '
-                                                 'Computers.'), 'denied': True}
+            return {**fail('approve_on_device', "That yes didn't say which signed-in device gave it, so it can't let "
+                                                 'a computer in. That happens when it was answered outside a chat '
+                                                 'card on the Cognitrix app or website (a notification, chat app, '
+                                                 'email, the terminal or an editor), or on a sign-in from before '
+                                                 'this check existed. Ask the person to approve it in Settings, '
+                                                 f'Computers ({SETTINGS_LINK}), or to sign in again and approve '
+                                                 'the card.'),
+                    'denied': True}
         try:
             item = await store.decide_request(user_id, str(request_id or '').strip(), True, approval_sid)
         except store.PairingError as exc:
@@ -229,6 +258,27 @@ async def perform(user_id: str, action: str, computer: str = '', name: str = '',
                                                  'It now picks its folders and finishes pairing by itself.'}
 
     return fail('bad_action', f"Unknown action {action!r}. Use one of: {', '.join(ACTIONS)}.")
+
+
+def pair_steps() -> str:
+    """How the person pairs a new computer. The code itself stays with them: it lets a
+    computer into their account, so it never passes through a chat."""
+    found = server_addresses()
+    url = found[0][1] if found else '<your Cognitrix address>'
+    lines = [
+        f'1. The person opens Settings, Computers ({SETTINGS_LINK}) and presses Pair a computer. It shows a one-time '
+        'code (10 minutes, used once). They keep it to themselves: you never need it.',
+        '2. On the new computer, as the user agents should work as, make the folder to share if it is new '
+        '(mkdir -p ~/work), then the person runs, typing in their code:',
+        f'   cognitrix connect {url} --code <CODE> --folder ~/work',
+        '   It asks "Allow?" in the terminal before anything is shared, so the person runs it there themselves.',
+        '3. What agents may do there: with only --folder, files can be read and changed and commands run (each '
+        'command asks the person first). Add --read-only to only let them look, --no-commands to stop commands, '
+        'and --apps or --terminal for those. For a look-only computer: --folder ~/work --read-only --no-commands.',
+        '4. After it pairs, plain `cognitrix connect` reconnects (fits a service). The list action then shows it.',
+    ]
+    lines += _address_lines()
+    return '\n'.join(lines)
 
 
 async def _use(user_id: str, session_id: str, computer: str) -> dict[str, Any]:
@@ -241,7 +291,7 @@ async def _use(user_id: str, session_id: str, computer: str) -> dict[str, Any]:
     session = await Session.get(session_id) if session_id else None
     if session is None or str(getattr(session, 'user_id', '')) != str(user_id):
         return fail('no_chat', 'This only works inside a saved chat of the person.')
-    if getattr(session, 'run_id', None):
+    if getattr(session, 'run_id', None) or getattr(session, 'task_id', None):
         return fail('task_run', "A task run's computer can't be changed. Start Chat with a computer instead.")
     device = None
     if str(computer or '').strip().lower() not in SANDBOX:
@@ -249,11 +299,19 @@ async def _use(user_id: str, session_id: str, computer: str) -> dict[str, Any]:
         if device is None:
             return fail('not_found', why)
     new = str(device.id) if device is not None else None
+    fields: dict[str, Any] = {'computer': new}
     if str(session.computer or '') != str(new or ''):
+        # Sites allowed in a linked browser were for that browser: they don't follow the chat to another.
         from cognitrix.browser.act import without_sites
-        session.granted_access = without_sites(getattr(session, 'granted_access', None))
-    session.computer = new
-    await session.save()
+        fields['granted_access'] = without_sites(getattr(session, 'granted_access', None))
+    # Only these fields, and on the running turn's own copy too: the turn saves that copy whole when it
+    # ends, which would otherwise put the old computer back.
+    await Session.update_one({'id': str(session.id)}, fields)
+    from cognitrix.sessions.base import live_session
+    live = live_session.get()
+    if live is not None and str(getattr(live, 'id', '')) == str(session.id):
+        for key, value in fields.items():
+            setattr(live, key, value)
     if device is None:
         return {'ok': True, 'code': '', 'text': 'This chat works on its usual computer again from its next turn.'}
     return {'ok': True, 'code': '', 'text': (
@@ -267,15 +325,56 @@ async def serve(data: dict[str, Any]) -> dict[str, Any]:
     return await perform(str(data.get('user_id') or ''), str(data.get('action') or ''),
                          str(data.get('computer') or ''), str(data.get('name') or ''),
                          str(data.get('request_id') or ''), bool(data.get('approved')),
-                         str(data.get('approval_sid') or ''), str(data.get('session_id') or ''))
+                         str(data.get('approval_sid') or ''), str(data.get('session_id') or ''),
+                         bool(data.get('in_task_run')))
+
+
+async def _without_web(user_id: str, action: str, computer: str, name: str) -> dict[str, Any]:
+    """A worker that can't reach the web process: what the database alone can answer."""
+    action = str(action or '').strip().lower()
+    if action in ('list', 'rename', 'pair_steps'):
+        out = await perform(user_id, action, computer, name)
+        if action == 'list' and out.get('ok'):
+            out['text'] += ("\n(Couldn't reach the web app just now, so online state and computers asking to pair "
+                            'are not shown.)')
+        return out
+    return {'ok': False, 'code': 'no_web', 'text': "Couldn't reach the web app, where paired computers are connected. "
+                                                   'Try again in a moment.'}
+
+
+def _in_task_run() -> bool:
+    """This call is part of a task run (its approvals carry no signed-in device)."""
+    from cognitrix.tools.utils import current_execution_context
+
+    return bool(getattr(current_execution_context(), 'task_id', None))
+
+
+def _request_identity(request_id: str) -> str:
+    """The computer asking to pair, as the person can check it: its name, tailnet machine and login."""
+    try:
+        from cognitrix.computer.paired import store
+        item = store._requests.get(str(request_id or '').strip())
+    except Exception:
+        item = None
+    if item is None:
+        return f'request {str(request_id or "?")[:40]}'
+    parts = [f'"{str(getattr(item, "name", "") or "?")[:80]}"']
+    if getattr(item, 'node', ''):
+        parts.append(f'tailnet machine {str(item.node)[:120]}')
+    if getattr(item, 'login', ''):
+        parts.append(f'Tailscale login {str(item.login)[:120]}')
+    return ', '.join(parts)
 
 
 def risk_details(params: dict) -> str:
     """The approval card's text when a call asks."""
     action = str((params or {}).get('action') or '').strip().lower()
     computer = str((params or {}).get('computer') or '?')[:80]
+    if action == 'use':
+        return (f'Moves this chat onto your computer {computer}: from its next turn the agent works in the folders '
+                'shared there')
     if action == 'approve_request':
-        return (f"Lets the computer asking to pair (request {str((params or {}).get('request_id') or '?')[:40]}) into "
+        return (f"Lets the computer asking to pair ({_request_identity((params or {}).get('request_id'))}) into "
                 'your account. Approve only if you started this from that computer yourself')
     if action == 'unpair':
         return (f'Unpairs your computer {computer}: agents can no longer use it, and it has to pair again with a '
@@ -293,20 +392,20 @@ async def manage_paired_computers(action: str, computer: str = '', name: str = '
     - list: every paired computer, online or offline, with its folders and what it allows; computers asking to
       pair over the tailnet; and this server's addresses (its Tailscale private address first). Use the address
       for `cognitrix connect` when helping set up a new computer.
-    - pair_code: a one-time pairing code (10 minutes, used once) plus the exact `cognitrix connect` command to run
-      on the new computer. Give the code to the person; what the computer shares is chosen on that computer.
+    - pair_steps: how the person pairs a new computer: they make the one-time code in Settings, Computers (you
+      never see it) and type it into the `cognitrix connect` command given here with this server's address.
     - rename: give `computer` the new `name`.
     - unpair: forget `computer`; agents lose it and it must pair again with a new code.
     - use: work on `computer` in this chat from your next turn, like the person's computer chip ('sandbox' goes
-      back). To do work on a computer right now, use Start Chat with its `computer` instead: that chat works there
-      with the shell and file tools (the computer's own folder limits apply, commands ask the person) and reports
+      back). The person approves moving the chat onto a computer. To do work on a computer right now, use Start
+      Chat with its `computer` instead: that chat works there with the shell and file tools (the computer's own folder limits apply, commands ask the person) and reports
       back to you.
     - deny_request: decline a computer asking to pair over the tailnet (`request_id` from list).
     - approve_request: let that computer pair (`request_id` from list). The person approves this on a card every
       time, in the Cognitrix app or website; only ask when they say they started it from that computer.
 
     Args:
-        action (str): list, pair_code, rename, unpair, use, deny_request or approve_request.
+        action (str): list, pair_steps, rename, unpair, use, deny_request or approve_request.
         computer (str, optional): The computer's name or id from list (rename, unpair, use).
         name (str, optional): The new name (rename).
         request_id (str, optional): The pairing request's id from list (deny_request, approve_request).
@@ -318,18 +417,23 @@ async def manage_paired_computers(action: str, computer: str = '', name: str = '
     from cognitrix.computer.paired.hub import hub
     from cognitrix.tools.utils import current_execution_context
 
+    refused = refusal(action)
+    if refused is not None:
+        return ToolOutcome.failure(refused['code'], refused['text'], denied=True)
     user_id = _person(parent) or ''
-    session_id = str(getattr(current_execution_context(), 'session_id', '') or '')
+    ctx = current_execution_context()
+    session_id = str(getattr(ctx, 'session_id', '') or '')
+    in_task_run = _in_task_run()
     if hub.serving:
-        out = await perform(user_id, action, computer, name, request_id, approved, approval_sid, session_id)
+        out = await perform(user_id, action, computer, name, request_id, approved, approval_sid, session_id,
+                            in_task_run)
     else:
         out = await relay.send('paired_manage', {'user_id': user_id, 'action': action, 'computer': computer,
                                                  'name': name, 'request_id': request_id, 'approved': approved,
-                                                 'approval_sid': approval_sid, 'session_id': session_id},
-                               timeout=30)
+                                                 'approval_sid': approval_sid, 'session_id': session_id,
+                                                 'in_task_run': in_task_run}, timeout=30)
         if not isinstance(out, dict) or 'ok' not in out:
-            out = {'ok': False, 'code': 'no_web', 'text': "Couldn't reach the web app, where paired computers are "
-                                                          'kept. Try again in a moment.'}
+            out = await _without_web(user_id, action, computer, name)
     if out.get('ok'):
         return ToolOutcome.success(str(out.get('text') or ''))
     return ToolOutcome.failure(str(out.get('code') or 'failed'), str(out.get('text') or ''),

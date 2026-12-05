@@ -952,6 +952,16 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       .catch(() => {});
     return () => { cancelled = true; };
   }, [activeSessionId]);
+  // An agent can move the chat to another computer from its next turn (Manage Paired
+  // Computers 'use'): read it again when a turn ends, so the chip shows where the next one runs.
+  useEffect(() => {
+    if (busy || !activeSessionId) return;
+    let cancelled = false;
+    getChatComputer(activeSessionId)
+      .then((v) => { if (!cancelled) setChatComputerState(v.computer); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [busy, activeSessionId]);
   const chatComputerId = activeSessionId ? chatComputer : draftComputer;
   // A chat in a browser keeps the agent's usual computer and folders: only
   // the tabs are the person's own.
