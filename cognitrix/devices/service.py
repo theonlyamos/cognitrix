@@ -310,8 +310,10 @@ class DeviceSync:
         rows = {d['id']: d for d in await asyncio.to_thread(self.engine.devices)}
         member = rows.get(peer)
         if (peer in self.removed_peers or not member or member.get('removed_at')
-                or member.get('public_key') != channel.peer.get('pub') or not self._current(group_id, generation)):
-            # Removed (or the group changed) while this handshake ran.
+                or member.get('public_key') != channel.peer.get('pub') or not self._current(group_id, generation)
+                or await asyncio.to_thread(sealed.barred, peer, str(member.get('added_at') or ''))):
+            # Removed (or the group changed) while this handshake ran, or a
+            # group key says it was taken out before the removal got here.
             await channel.close()
             return
         current = self.channels.get(peer)
@@ -329,7 +331,7 @@ class DeviceSync:
         self._remember(peer, synced=False)
         try:
             # Every group key first, so whatever comes next opens there.
-            await channel.send({'t': 'keys', 'keys': await asyncio.to_thread(sealed.keys)})
+            await channel.send({'t': 'keys', 'keys': await self._keys_for(peer)})
             await channel.send({'t': 'have', 'v': await asyncio.to_thread(self.engine.vector),
                                 'needs': await asyncio.to_thread(self.engine.needs)})
             while True:
@@ -400,6 +402,9 @@ class DeviceSync:
             self._remember(peer, synced=True)
         elif kind == 'keys':
             if await asyncio.to_thread(sealed.learn, msg.get('keys')):
+                # A new key may say a device was taken out before its removal
+                # reaches this one: stop syncing with it from now.
+                await self._drop_barred()
                 await self._share_keys(but=peer)
                 # Values that couldn't be opened before: ask for them again.
                 needs = await asyncio.to_thread(self.engine.needs)
@@ -407,13 +412,33 @@ class DeviceSync:
                     await channel.send({'t': 'need', 'items': [list(n) for n in needs]})
 
     async def _share_keys(self, but: str | None = None) -> None:
-        """Tell the connected devices every group key, before anything sealed
-        with a new one goes to them."""
-        keys = await asyncio.to_thread(sealed.keys)
+        """Tell the connected devices every group key they may have, before
+        anything sealed with a new one goes to them."""
         for peer, channel in list(self.channels.items()):
             if peer != but:
                 with contextlib.suppress(Exception):
-                    await channel.send({'t': 'keys', 'keys': keys})
+                    await channel.send({'t': 'keys', 'keys': await self._keys_for(peer)})
+
+    async def _keys_for(self, peer: str) -> list[dict[str, Any]]:
+        """The group keys that may go to ``peer``: none to a removed device,
+        and never one made when it was taken out."""
+        row = next((d for d in await asyncio.to_thread(self.engine.devices) if d['id'] == peer), None) \
+            if self.engine is not None else None
+        if row is None or row.get('removed_at') or peer in self.removed_peers:
+            return []
+        return await asyncio.to_thread(sealed.keys_for, peer, str(row.get('added_at') or ''))
+
+    async def _drop_barred(self) -> None:
+        if self.engine is None:
+            return
+        rows = {d['id']: d for d in await asyncio.to_thread(self.engine.devices)}
+        for peer in list(self.channels):
+            added = str((rows.get(peer) or {}).get('added_at') or '')
+            if await asyncio.to_thread(sealed.barred, peer, added):
+                self.removed_peers.add(peer)
+                channel = self.channels.pop(peer, None)
+                if channel is not None:
+                    await channel.close()
 
     async def _send_missing(self, peer: str, channel: wire.Channel, vector: dict[str, int]) -> None:
         sent = dict(vector)
@@ -749,7 +774,8 @@ class DeviceSync:
             await pairing.channel.send({'t': 'denied'})
             return
         await pairing.channel.send({'t': 'welcome', 'group': group_id,
-                                    'devices': await asyncio.to_thread(self.engine.devices)})
+                                    'devices': await asyncio.to_thread(self.engine.devices),
+                                    'keys': await self._keys_for(str(peer['device']))})
         with contextlib.suppress(Exception):
             await asyncio.wait_for(pairing.channel.recv(), 30)
         self._wake.set()
@@ -899,6 +925,8 @@ class DeviceSync:
         else:
             self.home.save_group(group)
         await asyncio.to_thread(engine.snapshot)
+        # The group's keys come with the welcome, so this device makes none.
+        await asyncio.to_thread(sealed.learn, answer.get('keys'))
         with contextlib.suppress(Exception):
             await pairing.channel.send({'t': 'joined'})
         await pairing.channel.close()
@@ -924,9 +952,14 @@ class DeviceSync:
         channel = self.channels.pop(device_id, None)
         if channel:
             await channel.close()
-        # A new group key the removed device never gets: what's saved from
-        # now on is out of its reach.
-        await asyncio.to_thread(sealed.new_key)
+        # The removal goes out first, then a new group key the removed device
+        # never gets: what's saved from now on is out of its reach. The key
+        # itself says so too, for a device that hears of it before the removal.
+        async with self.lock:
+            captured = await asyncio.to_thread(self.engine.capture)
+        if captured:
+            await self._push(captured)
+        await asyncio.to_thread(sealed.new_key, await asyncio.to_thread(self.engine.devices))
         await self._share_keys()
         self._wake.set()
 

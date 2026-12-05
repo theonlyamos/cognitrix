@@ -19,6 +19,12 @@ first key; removing a device makes a new one that the removed device never
 gets (it is refused from then on), so what is saved or changed after that
 is out of its reach. What it had before, it keeps.
 
+A new key names the devices it must never go to (``not``: device id -> when
+it was removed), so a device that hears of the key before it hears of the
+removal still never passes it on to the removed one. A device that joins
+gets the keys with its welcome; one added back after it was removed (a later
+``added_at``) may have keys again.
+
 Values travel as ``grp:v1:<key id>:<Fernet token>``.
 """
 from __future__ import annotations
@@ -37,6 +43,7 @@ from cryptography.fernet import Fernet, InvalidToken
 PREFIX = 'grp:v1:'
 FILE = 'group_keys.json'
 MAX_KEYS = 64
+MAX_BARRED = 256
 
 _lock = threading.Lock()
 
@@ -88,12 +95,14 @@ def _clean(entry: Any) -> dict[str, Any] | None:
         return None
     if not key_id or len(key_id) > 32 or len(raw) != 32:
         return None
-    return {'id': key_id, 'at': at, 'key': key}
+    barred = entry.get('not') if isinstance(entry.get('not'), dict) else {}
+    barred = {str(d)[:64]: str(t)[:32] for d, t in list(barred.items())[:MAX_BARRED] if d and isinstance(t, str)}
+    return {'id': key_id, 'at': at, 'key': key, 'not': barred}
 
 
 def keys() -> list[dict[str, Any]]:
-    """Every group key this device has, oldest first: [{id, at, key}], ``key``
-    a urlsafe base64 Fernet key."""
+    """Every group key this device has, oldest first: [{id, at, key, not}],
+    ``key`` a urlsafe base64 Fernet key, ``not`` the devices it never goes to."""
     out = []
     for entry in _read().get('keys') or []:
         if not isinstance(entry, dict):
@@ -106,18 +115,47 @@ def keys() -> list[dict[str, Any]]:
 
 def _save(entries: list[dict[str, Any]]) -> None:
     data = _read()
-    data['keys'] = [{'id': k['id'], 'at': k['at'], 'key': _seal_local(k['key'])}
+    data['keys'] = [{'id': k['id'], 'at': k['at'], 'key': _seal_local(k['key']), 'not': k.get('not') or {}}
                     for k in sorted(entries, key=lambda k: (k['at'], k['id']))[-MAX_KEYS:]]
     _write(data)
 
 
-def new_key() -> dict[str, Any]:
-    """Add a fresh key: it seals from now on. Returns it."""
+def _barred(key: dict[str, Any], device: str, added_at: str) -> bool:
+    """Whether ``key`` never goes to ``device`` (added to the group at
+    ``added_at`` as far as this device knows): it was removed after that."""
+    removed = (key.get('not') or {}).get(device)
+    return removed is not None and (not added_at or removed >= added_at)
+
+
+def keys_for(device: str, added_at: str) -> list[dict[str, Any]]:
+    """The keys that may go to ``device``."""
+    return [k for k in keys() if not _barred(k, device, added_at)]
+
+
+def barred(device: str, added_at: str) -> bool:
+    """Whether some key says ``device`` was taken out of the group."""
+    return any(_barred(k, device, added_at) for k in keys())
+
+
+def new_key(devices: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Add a fresh key: it seals from now on. Returns it. It never goes to the
+    devices ``devices`` (the group's device rows) list as removed, nor to any
+    an earlier key bars that weren't added back since."""
     with _lock:
         have = keys()
         last = have[-1]['at'] if have else 0
+        rows = {str(d.get('id')): d for d in devices or [] if isinstance(d, dict) and d.get('id')}
+        barred_: dict[str, str] = {}
+        for key in have:
+            for device, removed in (key.get('not') or {}).items():
+                if _barred(key, device, str((rows.get(device) or {}).get('added_at') or '')):
+                    barred_[device] = max(removed, barred_.get(device, ''))
+        for device, row in rows.items():
+            if row.get('removed_at'):
+                barred_[device] = max(str(row['removed_at']), barred_.get(device, ''))
         entry = {'id': secrets.token_hex(6), 'at': max(time.time(), last + 0.001),
-                 'key': Fernet.generate_key().decode('ascii')}
+                 'key': Fernet.generate_key().decode('ascii'),
+                 'not': dict(sorted(barred_.items(), key=lambda kv: kv[1])[-MAX_BARRED:])}
         _save([*have, entry])
         return entry
 

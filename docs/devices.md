@@ -99,6 +99,10 @@ whoever runs it, so they stay there.
 Removing a device makes a new group key that the removed device never gets,
 so what you save or change after that is out of its reach. What it already
 had, it keeps: replace any key you don't want it to have.
+The new key names the device it must never reach, so another device that hears
+of the key before it hears of the removal stops syncing with that device and
+never passes the key on. A device that joins gets the group's keys with its
+welcome.
 
 When two devices change the same thing while apart, each field keeps the newest
 change. Chat messages from both devices are all kept, in the same order on

@@ -236,3 +236,72 @@ async def test_removing_a_device_makes_a_new_group_key(two):  # noqa: F811
     await sa.remove('user-a', sb.home.identity().id)
     after = [k['id'] for k in sealed.keys()]
     assert len(after) == len(before) + 1 and after[:-1] == before
+
+
+def test_a_key_made_when_a_device_is_taken_out_never_goes_to_it():
+    sealed.ensure()
+    devices = [{'id': 'b', 'added_at': '2026-12-01 10:00:00'},
+               {'id': 'c', 'added_at': '2026-12-01 10:00:00', 'removed_at': '2026-12-05 10:00:00'}]
+    made = sealed.new_key(devices)
+    assert made['not'] == {'c': '2026-12-05 10:00:00'}
+    assert made['id'] in [k['id'] for k in sealed.keys_for('b', '2026-12-01 10:00:00')]
+    assert made['id'] not in [k['id'] for k in sealed.keys_for('c', '2026-12-01 10:00:00')]
+    assert sealed.barred('c', '2026-12-01 10:00:00') and not sealed.barred('b', '2026-12-01 10:00:00')
+    # Added back after that: keys may go to it again.
+    assert not sealed.barred('c', '2026-12-06 09:00:00')
+    # A device that hears of the key before the removal: a key it makes next
+    # still bars the removed device.
+    later = sealed.new_key([{'id': 'c', 'added_at': '2026-12-01 10:00:00'}])
+    assert later['not'] == {'c': '2026-12-05 10:00:00'}
+    # The list travels with the key and is kept.
+    sealed.forget()
+    assert sealed.learn([made, later])
+    assert {k['id']: k['not'] for k in sealed.keys()} == {made['id']: made['not'], later['id']: later['not']}
+
+
+class _Channel:
+    def __init__(self):
+        self.sent, self.closed = [], False
+
+    async def send(self, msg):
+        self.sent.append(msg)
+
+    async def close(self):
+        self.closed = True
+
+
+async def test_a_new_key_heard_before_the_removal_is_never_passed_to_the_removed_device(two):  # noqa: F811
+    import asyncio
+
+    from cryptography.fernet import Fernet
+
+    a, b, sa, sb = two
+    await _pair(sa, sb)
+    await _until(lambda: len(sa.channels) == 1 and len(sb.channels) == 1)
+    laptop = sa.home.identity().id
+    # A third device the VPS still syncs with: taken out on the laptop, and
+    # the VPS hasn't heard yet.
+    await asyncio.to_thread(sb.engine.put_device, 'dev-c', name='Old PC', public_key='pk-c',
+                            added_at='2026-12-01 10:00:00')
+    third = _Channel()
+    sb.channels['dev-c'] = third
+    other = _Channel()
+    sb.channels['dev-d'] = other
+    await asyncio.to_thread(sb.engine.put_device, 'dev-d', name='Phone', public_key='pk-d',
+                            added_at='2026-12-01 10:00:00')
+    key = {'id': 'k-after-c', 'at': 9e9, 'key': Fernet.generate_key().decode(),
+           'not': {'dev-c': '2026-12-05 10:00:00'}}
+    await sb._handle(laptop, sb.channels[laptop], {'t': 'keys', 'keys': [key]})  # noqa: SLF001
+    assert third.closed and not third.sent and 'dev-c' not in sb.channels and 'dev-c' in sb.removed_peers
+    # Passed on to the others, the new key among them.
+    assert other.sent and 'k-after-c' in [k['id'] for k in other.sent[-1]['keys']]
+    sb.channels.pop('dev-d', None)
+
+
+async def test_a_device_that_joins_gets_the_keys_with_its_welcome(two, monkeypatch):  # noqa: F811
+    a, b, sa, sb = two
+    learnt = []
+    real = sealed.learn
+    monkeypatch.setattr(sealed, 'learn', lambda entries: learnt.append(entries) or real(entries))
+    await _pair(sa, sb)
+    assert learnt and learnt[0] and {k['id'] for k in learnt[0]} <= {k['id'] for k in sealed.keys()}
