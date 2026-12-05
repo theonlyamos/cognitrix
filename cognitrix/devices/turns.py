@@ -17,29 +17,40 @@ import asyncio
 import contextlib
 import logging
 import time
+import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
-from cognitrix.devices.calls import CallError, op
+from cognitrix.devices.calls import CallError, op, serving_device
 
 logger = logging.getLogger('cognitrix.devices')
 
 HOLD_S = 180  # a turn's hold lapses this long after the device last said so
 BEAT_S = 60
-ARRIVE_WAIT_S = 20  # how long a device waits for a chat sent to it to arrive by sync
 IDLE = '_idle'
 RESOLVED = ('approval_resolved', 'question_resolved', 'question_answered')
 
-# Approvals and questions shown here for a turn another device runs:
-# request id -> that device.
-REMOTE_REQUESTS: dict[str, str] = {}
+@dataclass(frozen=True)
+class RemotePrompt:
+    device: str
+    answer_on_device: str | None
+
+    def requires_runner(self, kind: str, args: dict[str, Any]) -> bool:
+        # A denial or cancellation needs neither a device identity nor a secret.
+        declined = args.get('approved') is False if kind == 'approval' else args.get('action') == 'cancel'
+        return bool(self.answer_on_device) and not declined
+
+
+# A browser on a shared install may only answer its own requests of the given kind.
+REMOTE_REQUESTS: dict[tuple[str, str, str], RemotePrompt] = {}
 
 
 def sync():
     """The running device sync, when this install is in a device group."""
     from cognitrix.devices import service as service_module
 
-    svc = service_module._service  # noqa: SLF001 - never start one from here
+    svc = serving_device.get() or service_module._service  # noqa: SLF001 - never start one from here
     if svc is None or svc.engine is None:
         return None
     return svc
@@ -57,7 +68,7 @@ def members() -> dict[str, dict[str, Any]]:
     return {d['id']: d for d in svc.engine.devices() if not d.get('removed_at')}
 
 
-def _synced(session: Any) -> bool:
+def can_run_on_device(session: Any) -> bool:
     from cognitrix.devices.chats import _personal
 
     svc = sync()
@@ -67,29 +78,42 @@ def _synced(session: Any) -> bool:
 def runs_elsewhere(session: Any) -> str | None:
     """The other device this chat's turns run on, or None for this one."""
     target = str(getattr(session, 'runs_on', '') or '')
-    if not target or not _synced(session) or target == this_device():
+    if not target or not can_run_on_device(session) or target == this_device():
         return None
-    return target if target in members() else None
+    # A removed member is still a saved pin until the owner clears it.
+    # Forwarding reports that condition before attempting any work.
+    return target
 
 
-def held_elsewhere(session: Any) -> str | None:
-    """Another device running a turn of this chat right now, or None."""
+def _recent_holder(session: Any) -> str | None:
     holder = str(getattr(session, 'turn_on', '') or '')
     try:
         at = float(getattr(session, 'turn_at', None) or 0)
     except (TypeError, ValueError):
         at = 0
-    if not holder or holder == this_device() or time.time() - at >= HOLD_S or not _synced(session):
+    if not holder or time.time() - at >= HOLD_S or not can_run_on_device(session):
         return None
     return holder if holder in members() else None
 
 
-def pick(value: Any) -> str | None:
-    """A "Runs on" pick: another device of the group, or None for the device
-    a message is sent from."""
-    value = str(value or '')
-    if not value or value == this_device() or value not in members():
+def held_elsewhere(session: Any) -> str | None:
+    """Another device running a turn of this chat right now, or None."""
+    holder = _recent_holder(session)
+    return holder if holder != this_device() else None
+
+
+def validate_pick(session: Any, value: Any) -> str | None:
+    """Check an explicit selection before saving it or dispatching a turn."""
+    if value is None or value == '':
         return None
+    if not isinstance(value, str) or len(value) > 64:
+        raise ValueError('Invalid device selection.')
+    if not can_run_on_device(session):
+        raise ValueError('Only a personal, synced chat can be pinned to a device.')
+    if value not in members():
+        raise ValueError('That device is no longer in your device group. Choose another device.')
+    if getattr(session, 'computer', None) and value != this_device():
+        raise ValueError('Clear the paired computer before pinning this chat to another device.')
     return value
 
 
@@ -98,7 +122,7 @@ def name_of(device_id: str) -> str:
     return str(row.get('name') or 'another device')
 
 
-async def _mark(session: Any, device: str | None) -> None:
+async def _mark(session: Any, device: str | None, *, releasing: str | None = None) -> None:
     from cognitrix.sessions.base import Session
 
     at = time.time() if device else None
@@ -106,34 +130,139 @@ async def _mark(session: Any, device: str | None) -> None:
     object.__setattr__(session, 'turn_on', device)
     object.__setattr__(session, 'turn_at', at)
     if getattr(session, 'id', None):
-        await Session.update_one({'id': str(session.id)}, {'turn_on': device, 'turn_at': at})
+        query = {'id': str(session.id)}
+        if releasing:
+            query['turn_on'] = releasing
+        await Session.update_one(query, {'turn_on': device, 'turn_at': at})
+
+
+def _reserve(svc, sid: str, holder: str, token: str, *, local: bool = False) -> str | None:
+    now = time.monotonic()
+    # Expire abandoned remote reservations, even if their chat is never opened again.
+    for key, (_, _, until) in list(svc.turn_claims.items()):
+        if until <= now:
+            del svc.turn_claims[key]
+    current = svc.turn_claims.get(sid)
+    if current and current[:2] != (holder, token):
+        # Only one task on a device may acquire votes. If that device
+        # restarted, its new turn can replace its own abandoned peer vote.
+        if local or current[0] != holder:
+            return current[0]
+    svc.turn_claims[sid] = (holder, token, float('inf') if local else now + HOLD_S)
+    return None
+
+
+def _release(svc, sid: str, holder: str, token: str) -> None:
+    current = svc.turn_claims.get(sid)
+    if current and current[:2] == (holder, token):
+        del svc.turn_claims[sid]
+
+
+@op('turn_claim')
+async def _turn_claim(peer: str, args: dict[str, Any], send) -> str | None:
+    svc = sync()
+    sid, token = args.get('session_id'), args.get('token')
+    if svc is None or not isinstance(sid, str) or not 0 < len(sid) <= 128 \
+            or not isinstance(token, str) or len(token) != 32:
+        raise CallError('refused', 'Invalid turn reservation.')
+    if args.get('release') is True:
+        _release(svc, sid, peer, token)
+        return None
+    return _reserve(svc, sid, peer, token)
 
 
 @contextlib.asynccontextmanager
 async def hold(session: Any):
-    """Mark this device as running a turn of ``session`` while it runs."""
-    if not _synced(session):
+    """Reserve a chat on the connected devices before executing its turn.
+
+    All contenders acquire the same devices in device-id order. A disconnected
+    device can work offline once its last observed foreign hold expires.
+    """
+    from cognitrix.sessions import runs as chat_runs
+
+    run = chat_runs.current_run.get()
+    expected = run.expected_history_revision if run and run.session_id == str(session.id) else None
+    if not can_run_on_device(session):
+        if expected is not None:
+            raise CallError('refused', 'This chat can no longer run on this device.')
         yield
         return
-    me = this_device()
-    try:
-        await _mark(session, me)
-    except Exception:  # noqa: BLE001 - a turn never fails for this
-        logger.debug('Could not mark chat %s as running here', getattr(session, 'id', ''), exc_info=True)
+    from cognitrix.sessions.base import Session
+
+    svc = sync()
+    sid, me = str(session.id), svc.home.identity().id
+    stored = await Session.get(sid)
+    holder = held_elsewhere(stored if stored is not None else session)
+    if holder:
+        raise CallError('busy', busy_text(holder))
+
+    token = uuid.uuid4().hex
+    args = {'session_id': sid, 'token': token}
+    contacted: set[str] = set()
+    marked = False
+    heartbeat = None
+    owner_task = asyncio.current_task()
+
+    def online_peers() -> set[str]:
+        return {peer for peer, channel in svc.channels.items() if channel.supports_calls}
+
+    async def claim(peer: str) -> str | None:
+        if peer == me:
+            return _reserve(svc, sid, me, token, local=True)
+        contacted.add(peer)
+        return await svc.call(peer, 'turn_claim', args, timeout=5)
 
     async def beat() -> None:
         while True:
             await asyncio.sleep(BEAT_S)
-            with contextlib.suppress(Exception):
+            for peer in sorted(online_peers()):
+                try:
+                    conflict = await claim(peer)
+                    if conflict and conflict < me:
+                        # Two offline turns met. Both sides choose the same
+                        # survivor; the higher device id gives up its turn.
+                        if owner_task is not None:
+                            owner_task.cancel()
+                        return
+                except CallError:
+                    logger.debug('Could not renew turn reservation on %s', peer, exc_info=True)
+            try:
                 await _mark(session, me)
+            except Exception:
+                logger.warning('Could not refresh the turn hold for %s', sid, exc_info=True)
 
-    task = asyncio.create_task(beat())
+    if sid in svc.local_turns:
+        raise CallError('busy', busy_text(me))
+    svc.local_turns.add(sid)
     try:
+        for peer in sorted({me, *online_peers()}):
+            conflict = await claim(peer)
+            if conflict:
+                raise CallError('busy', busy_text(conflict))
+        marked = True
+        await _mark(session, me)
+        if expected is not None:
+            # Another turn can finish during agent lookup or peer admission.
+            # Check the committed history while we own every reservation.
+            latest = await Session.get(sid)
+            if not can_run_on_device(latest) or latest.agent_id != session.agent_id or _history_revision(latest) != expected:
+                raise CallError('refused', 'The chat changed while waiting to run. Reopen it before sending.')
+        heartbeat = asyncio.create_task(beat())
         yield
     finally:
-        task.cancel()
-        with contextlib.suppress(Exception):
-            await _mark(session, None)
+        try:
+            if heartbeat is not None:
+                heartbeat.cancel()
+                await asyncio.gather(heartbeat, return_exceptions=True)
+            if marked:
+                await _mark(session, None, releasing=me)
+        finally:
+            svc.local_turns.discard(sid)
+            _release(svc, sid, me, token)
+            # A timed-out acquire may still have reached the other device.
+            # Release this token only; a lost release expires on that peer.
+            await asyncio.gather(*(svc.call(peer, 'turn_claim', {**args, 'release': True}, timeout=5)
+                                   for peer in contacted if peer in svc.channels), return_exceptions=True)
 
 
 def busy_text(device: str) -> str:
@@ -150,29 +279,51 @@ async def forward(device: str, session: Any, text: str, emit: Callable[[dict[str
     sid = str(session.id)
     if svc is None:
         return {'type': 'error', 'content': 'This device is no longer in a device group.', 'session_id': sid}
+    if device not in members():
+        return {'type': 'error', 'content': 'The device pinned to this chat is no longer in your group. '
+                'Choose "This device" or another member in Runs on.', 'session_id': sid}
+    from cognitrix.sessions import runs as chat_runs
+
+    mirror = chat_runs.get_run(str(session.user_id), sid)
+    steering = {}
+    if mirror is not None and mirror.running:
+        mirror.remote_device = device
+        steering['steering_run_id'] = mirror.run_id
     name = name_of(device)
-    # Saved here first, so the other device can find it (it waits for it).
+    # The sync barrier sends this save and waits for the destination to apply it.
     await session.save()
 
-    asked: set[str] = set()
+    owner = str(session.user_id)
+    asked: dict[tuple[str, str, str], RemotePrompt] = {}
 
     async def on_event(event: Any) -> None:
         if not isinstance(event, dict) or event.get('type') == IDLE:
             return
         request_id = str(event.get('request_id') or '')
-        if request_id and event.get('type') in ('approval_request', 'question_request'):
-            REMOTE_REQUESTS[request_id] = device
-            asked.add(request_id)
-        elif request_id and event.get('type') in RESOLVED:
-            REMOTE_REQUESTS.pop(request_id, None)
+        event_type = event.get('type')
+        if request_id and event_type in ('approval_request', 'question_request'):
+            from cognitrix.safety.approval_gate import DEVICE_BOUND_CATEGORY
+
+            # Sign-ins and signed-device approvals belong to the runner's installation.
+            runner_only = bool(event.get('secret') or DEVICE_BOUND_CATEGORY in (event.get('categories') or ()))
+            prompt = RemotePrompt(device, name if runner_only else None)
+            key = (owner, event_type.removesuffix('_request'), request_id)
+            REMOTE_REQUESTS[key] = asked[key] = prompt
+            if runner_only:
+                event = {**event, 'answer_on_device': name}
+        elif request_id and event_type in RESOLVED:
+            key = (owner, event_type.partition('_')[0], request_id)
+            prompt = asked.pop(key, None)
+            if prompt is not None and REMOTE_REQUESTS.get(key) is prompt:
+                REMOTE_REQUESTS.pop(key)
         await emit(event)
 
     try:
         terminal = await svc.call(device, 'chat_turn', {
-            'session_id': sid, 'agent_id': str(session.agent_id), 'text': text, **(options or {}),
-        }, on_event=on_event, timeout=120)
+            **(options or {}), **steering, 'session_id': sid, 'agent_id': str(session.agent_id),
+            'history_revision': _history_revision(session), 'text': text,
+        }, on_event=on_event, timeout=120, sync_first=True)
     except CallError as exc:
-        _forget(asked)
         if exc.code == 'offline':
             content = (f'{name} is offline, so this message wasn\'t run. Pick "This device" in Runs on '
                        f'to run it here, or send it again once {name} is back.')
@@ -181,61 +332,66 @@ async def forward(device: str, session: Any, text: str, emit: Callable[[dict[str
         else:
             content = exc.message
         return {'type': 'error', 'content': content, 'session_id': sid}
-    except BaseException:
-        _forget(asked)
-        raise
-    # The turn is over there: whatever it still asked for is moot.
-    _forget(asked)
+    finally:
+        for key, prompt in asked.items():
+            if REMOTE_REQUESTS.get(key) is prompt:
+                REMOTE_REQUESTS.pop(key)
     if not isinstance(terminal, dict) or not terminal.get('type'):
         terminal = {'type': 'turn_complete', 'content': ''}
     return {**terminal, 'session_id': sid}
 
 
-def _forget(request_ids: set[str]) -> None:
-    for request_id in request_ids:
-        REMOTE_REQUESTS.pop(request_id, None)
+def pending_remote(owner: str, kind: str, request_id: str) -> RemotePrompt | None:
+    """The remote request visible to this locally authenticated user."""
+    return REMOTE_REQUESTS.get((owner, kind, request_id))
 
 
-def pending_remote(request_id: str) -> bool:
-    """An approval or question another device's turn asked for, still unanswered."""
-    return request_id in REMOTE_REQUESTS
-
-
-async def answer(kind: str, request_id: str, args: dict[str, Any]) -> bool:
+async def answer(owner: str, kind: str, request_id: str, args: dict[str, Any]) -> bool:
     """Send an answer to an approval or question that another device's turn
     asked for. False when it isn't one, or that device is gone."""
-    device = REMOTE_REQUESTS.get(request_id)
+    prompt = pending_remote(owner, kind, request_id)
     svc = sync()
-    if not device or svc is None:
+    if not prompt or prompt.requires_runner(kind, args) or svc is None or owner != str(svc.engine.owner):
         return False
     try:
-        ok = bool(await svc.call(device, kind, {'request_id': request_id, **args}))
+        ok = bool(await svc.call(prompt.device, kind, {**args, 'request_id': request_id}))
     except CallError:
         return False
-    if ok:
-        REMOTE_REQUESTS.pop(request_id, None)
+    if ok and (kind != 'question' or args.get('action') != 'stop_timer'):
+        if pending_remote(owner, kind, request_id) is prompt:
+            REMOTE_REQUESTS.pop((owner, kind, request_id))
     return ok
+
+
+async def mark_approval_seen(owner: str, request_id: str) -> bool:
+    prompt = pending_remote(owner, 'approval', request_id)
+    svc = sync()
+    if not prompt or svc is None or owner != str(svc.engine.owner):
+        return False
+    if prompt.answer_on_device:
+        return True  # keep notifying the runner where this card must be answered
+    try:
+        return bool(await svc.call(prompt.device, 'approval_seen', {'request_id': request_id}))
+    except CallError:
+        return False
 
 
 # -- on the device that runs it ------------------------------------------------
 
 
-async def _arrived(session_id: str):
-    from cognitrix.sessions.base import Session
+def _history_revision(session: Any) -> str:
+    from cognitrix.devices.chat_merge import item_hash
 
-    deadline = time.monotonic() + ARRIVE_WAIT_S
-    while True:
-        session = await Session.get(session_id)
-        if session is not None or time.monotonic() >= deadline:
-            return session
-        await asyncio.sleep(0.25)
+    return item_hash(getattr(session, 'chat', None) or [])
 
 
 @op('chat_turn')
 async def _chat_turn(peer: str, args: dict[str, Any], send) -> dict[str, Any]:
-    from cognitrix.agents import Agent
+    from cognitrix.agents.access import find_visible_agent
+    from cognitrix.session_ownership import OwnershipError, require_active_owned
     from cognitrix.sessions import runs as chat_runs
     from cognitrix.sessions.agent_chats import run_in_background
+    from cognitrix.sessions.base import Session
 
     svc = sync()
     if svc is None:
@@ -245,23 +401,36 @@ async def _chat_turn(peer: str, args: dict[str, Any], send) -> dict[str, Any]:
     text = args.get('text')
     if not sid or not isinstance(text, str):
         raise CallError('refused', 'Nothing to run.')
-    session = await _arrived(sid)
+    session = await Session.get(sid)
     me = svc.home.identity().name
     if session is None:
         raise CallError('missing', f'This chat hasn\'t reached {me} yet. Send the message again in a moment.')
-    if str(getattr(session, 'user_id', '') or '') != owner or not _synced(session):
+    if not can_run_on_device(session):
         raise CallError('refused', 'This chat can\'t run on another device.')
-    running = chat_runs.get_run(owner, sid)
-    if running is not None and running.running:
-        raise CallError('busy', f'This chat is already running on {me}.')
-    agent = await Agent.get(str(session.agent_id))
+    requested_agent = str(args.get('agent_id') or '')
+    agent_id = str(session.agent_id)
+    if requested_agent != agent_id and (
+            not requested_agent or await asyncio.to_thread(svc.engine.agent_id, requested_agent) != agent_id):
+        raise CallError('refused', f'The agent for this chat differs on {me}. Reopen the chat and try again.')
+    if _history_revision(session) != args.get('history_revision'):
+        raise CallError('refused', f'The chat history changed during sync with {me}. Reopen it before sending.')
+    try:
+        await require_active_owned(sid, owner, agent_id)
+    except OwnershipError as exc:
+        raise CallError('refused', f'This chat is no longer available on {me}.') from exc
+    agent = await find_visible_agent(owner, agent_id=agent_id)
     if agent is None:
-        raise CallError('missing', f'This chat\'s agent hasn\'t reached {me} yet.')
+        raise CallError('refused', f'This chat\'s agent is unavailable to you on {me}.')
 
     effort = args.get('reasoning_effort')
     fast = args.get('fast_mode')
     timezone = args.get('timezone')
     model = args.get('chat_model') if isinstance(args.get('chat_model'), dict) else None
+    attended = args.get('attended')
+    caller_limit = args.get('caller_limit')
+    if not isinstance(attended, bool) or not isinstance(caller_limit, str) or (attended and caller_limit):
+        raise CallError('refused', 'The device did not send a valid turn origin and caller permissions.')
+    recovery_kind = 'web' if attended else 'agent' if args.get('recovery_kind') == 'agent' else ''
 
     def setup() -> None:
         from cognitrix.common.clock import clean_timezone, client_timezone
@@ -273,17 +442,29 @@ async def _chat_turn(peer: str, args: dict[str, Any], send) -> dict[str, Any]:
             turn_fast_mode.set(fast)
         if timezone:
             client_timezone.set(clean_timezone(timezone) or client_timezone.get())
+        if attended and args.get('swarm') in (True, 'default'):
+            from cognitrix.tools.swarm import swarm_requested
+
+            swarm_requested.set(args['swarm'])
         if model and agent.llm is not None:
             # A model picked in the chat box for this message.
             from cognitrix.providers.base import build_turn_llm, turn_llm_override
 
             turn_llm_override.set((agent.llm.id, build_turn_llm(agent.llm, model.get('provider'), model.get('model'))))
 
-    # Sent here to run here: never routed again from a "Runs on" that the
-    # sender changed and sync hasn't brought yet.
-    object.__setattr__(session, 'runs_on', svc.home.identity().id)
-    run = run_in_background(owner, agent, session, text, setup=setup)
-    run.started_by_agent = False  # the person's own turn, sent from another device
+    try:
+        run = run_in_background(owner, agent, session, text, setup=setup, force_local=True,
+                                attended=attended, caller_limit=caller_limit, recovery_kind=recovery_kind,
+                                bypass_permissions=args.get('bypass_permissions') is True)
+    except chat_runs.RunBusy as exc:
+        raise CallError('busy', f'This chat is already running on {me}.') from exc
+    run.expected_history_revision = args['history_revision']
+    # The sender owns follow-up delivery. For an agent chat it starts the
+    # next turn with its original report-back callback and caller limit.
+    run.follows_up = False
+    sender_run = args.get('steering_run_id')
+    if isinstance(sender_run, str) and 0 < len(sender_run) <= 64:
+        run.forwarded_from = (peer, sender_run)
     try:
         async for event in run.follow():
             if event is chat_runs.IDLE:
@@ -292,10 +473,11 @@ async def _chat_turn(peer: str, args: dict[str, Any], send) -> dict[str, Any]:
             if not run.running and run.events and event is run.events[-1]:
                 break  # the turn's last event: the answer to this call
             await send(event)
-    except asyncio.CancelledError:
-        if run.stop is not None:
+    finally:
+        # The executor is a separate background task. A failed write to a
+        # disconnected peer must stop it just as an explicit cancel does.
+        if run.running and run.stop is not None:
             run.stop()
-        raise
     terminal = dict(run.events[-1]) if run.events else {'type': 'turn_complete', 'content': ''}
     if run.status == 'complete':
         from cognitrix.sessions.agent_chats import last_reply
@@ -321,9 +503,17 @@ async def _approval(peer: str, args: dict[str, Any], send) -> bool:
     ))
 
 
+@op('approval_seen')
+async def _approval_seen(peer: str, args: dict[str, Any], send) -> bool:
+    from cognitrix.safety.approval_alerts import mark_seen
+
+    svc = sync()
+    return bool(svc and mark_seen(str(args.get('request_id') or ''), str(svc.engine.owner)))
+
+
 @op('question')
 async def _question(peer: str, args: dict[str, Any], send) -> bool:
-    from cognitrix.questions.broker import resolve_question
+    from cognitrix.questions.broker import pending_secret, resolve_question
     from cognitrix.questions.models import QuestionAction
 
     svc = sync()
@@ -332,6 +522,8 @@ async def _question(peer: str, args: dict[str, Any], send) -> bool:
     try:
         action = QuestionAction(args.get('action'))
     except (TypeError, ValueError):
+        return False
+    if action != QuestionAction.CANCEL and pending_secret(str(args.get('request_id') or ''), str(svc.engine.owner)):
         return False
     return bool(await resolve_question(
         str(args.get('request_id') or ''), str(svc.engine.owner), action,

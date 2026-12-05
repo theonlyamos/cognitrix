@@ -665,6 +665,14 @@ class Engine:
             conn.close()
         return fresh, needs
 
+    def agent_id(self, row_id: str) -> str:
+        """This database's id for an agent, including merged starter agents."""
+        conn = self._conn()
+        try:
+            return self._alias(conn, 'agents', row_id)
+        finally:
+            conn.close()
+
     def _alias(self, conn, table: str, row_id: str) -> str:
         for _ in range(8):
             row = conn.execute('SELECT new_id FROM syncalias WHERE tbl=? AND old_id=?', (table, row_id)).fetchone()

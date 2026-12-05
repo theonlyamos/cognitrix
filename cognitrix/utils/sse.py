@@ -14,6 +14,7 @@ from cognitrix.sessions.access import (
     visible_sessions,
 )
 from cognitrix.artifacts import delete_owned_session_artifacts
+from cognitrix.devices.calls import CallError
 from cognitrix.media import MediaOwnership, MediaValidationError, media_assets
 from cognitrix.media.document_capabilities import (
     load_turn_document_capabilities,
@@ -52,6 +53,8 @@ logger = logging.getLogger('cognitrix.log')
 # and the per-turn output queue (_emit uses `await put`) block when full.
 _SSE_QUEUE_MAXSIZE = 512
 _SSE_RECONNECT_GRACE_SECONDS = 30.0
+# Allow the executor to stop, save its history and return the unread inbox.
+_REMOTE_STOP_TIMEOUT_S = 35.0
 _QUEUE_TIMEOUT = object()
 _CONSUMER_GONE = object()
 _TURN_TERMINAL = object()
@@ -232,6 +235,8 @@ class SSEManager:
         if not self.turn_pending:
             logger.info("Stop ignored: no pending turn for user=%s", self.user_key)
             return False
+        if self.stop_requested:
+            return True
         self.stop_requested = True
         cancel_questions_for_stream(
             str(self.user_key or ''), str(self.stream_id or 'default'),
@@ -249,6 +254,32 @@ class SSEManager:
         ):
             self.active_task.cancel()
         return True
+
+    async def _wait_for_remote_turn(self, run: chat_runs.ChatRun, forward) -> dict:
+        from cognitrix.devices import inbox
+
+        # An explicit Stop cancels this SSE action. Keep its RPC alive until
+        # the executor tells us which messages were still unread.
+        task = asyncio.create_task(forward)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if not self.stop_requested or not run.remote_device:
+                raise
+            try:
+                async with asyncio.timeout(_REMOTE_STOP_TIMEOUT_S):
+                    if task.done() or await inbox.stop(run):
+                        return await asyncio.shield(task)
+            except (CallError, TimeoutError):
+                pass
+            if task.done() and not task.cancelled():
+                return task.result()
+            return {'type': 'error', 'session_id': run.session_id, 'content':
+                    'Could not confirm the stop on the other device. Check the chat there before resending.'}
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     def finish_turn(self, task: asyncio.Task | None = None) -> None:
         """Release the browser stream after its terminal event is emitted."""
@@ -660,6 +691,7 @@ class SSEManager:
             'session_id': requested_sid,
         }
         run: chat_runs.ChatRun | None = None
+        got_remote_terminal = False
         model_token = None
         swarm_token = None
 
@@ -756,11 +788,13 @@ class SSEManager:
                 if session is not None and 'runs_on' in action:
                     from cognitrix.devices import turns as device_turns
 
-                    picked = device_turns.pick(action.get('runs_on'))
+                    try:
+                        picked = device_turns.validate_pick(session, action['runs_on'])
+                    except ValueError as exc:
+                        terminal = {'type': 'error', 'content': str(exc), 'session_id': session.id}
+                        return
                     if picked != (session.runs_on or None):
-                        session.runs_on = picked
-                        if requested_sid:
-                            await Session.update_one({'id': str(session.id)}, {'runs_on': picked})
+                        await session.set_runs_on(picked)
             except Exception:
                 logger.exception('Failed to resolve chat session')
                 await emit({
@@ -790,12 +824,20 @@ class SSEManager:
             run_on = device_turns.runs_elsewhere(session)
             held_by = device_turns.held_elsewhere(session)
             if held_by and held_by != run_on:
-                await emit({'type': 'error', 'content': device_turns.busy_text(held_by)})
+                terminal = {'type': 'error', 'content': device_turns.busy_text(held_by), 'session_id': session.id}
                 return
             if run_on and has_media:
-                await emit({'type': 'error', 'content': (
+                terminal = {'type': 'error', 'session_id': session.id, 'content': (
                     f'Pictures and files can\'t be sent to {device_turns.name_of(run_on)} yet. '
-                    'Pick "This device" in Runs on to send them.')})
+                    'Pick "This device" in Runs on to send them.')}
+                return
+            if run_on and action.get('execution_mode') == 'task':
+                terminal = {'type': 'error', 'session_id': session.id, 'content': (
+                    'Tasks are created on this device. Pick "This device" in Runs on to start a task.')}
+                return
+            if run_on and getattr(session, 'computer', None):
+                terminal = {'type': 'error', 'session_id': session.id, 'content': (
+                    'The paired computer is set on this device. Clear it or pick "This device" in Runs on.')}
                 return
             # This turn takes over anything an earlier one left unread.
             session.pending_messages = None
@@ -809,7 +851,7 @@ class SSEManager:
             )
             # Picked up again if the engine stops mid-turn (sessions/resume.py).
             from cognitrix.sessions import resume as chat_resume
-            if not run_on:  # a turn run elsewhere is picked up there, if at all
+            if not run_on:  # The executor registers its own recovery lease.
                 chat_resume.track(run, 'web', prompt=action.get('content') or '')
             session_agent_id = getattr(session, 'agent_id', None)
             if session_agent_id and str(session_agent_id) != str(self.agent.id):
@@ -826,8 +868,12 @@ class SSEManager:
                 return
 
             if run_on:
-                terminal = await device_turns.forward(run_on, session, action.get('content') or '', emit, {
-                    k: action[k] for k in ('reasoning_effort', 'fast_mode', 'timezone', 'chat_model') if action.get(k) is not None})
+                options = {k: action[k] for k in ('reasoning_effort', 'fast_mode', 'timezone', 'chat_model', 'swarm')
+                           if action.get(k) is not None}
+                options.update(attended=True, caller_limit='', bypass_permissions=bool(action.get('bypass_permissions')))
+                terminal = await self._wait_for_remote_turn(run, device_turns.forward(
+                    run_on, session, action.get('content') or '', emit, options))
+                got_remote_terminal = True
                 return
 
             ownership = MediaOwnership(
@@ -1031,6 +1077,8 @@ class SSEManager:
                     turn_reasoning_effort.reset(effort_token)
                     turn_fast_mode.reset(fast_token)
                     client_timezone.reset(timezone_token)
+        except (chat_runs.RunBusy, CallError) as exc:
+            terminal = {'type': 'error', 'content': str(exc), 'session_id': session.id if session else requested_sid}
         except asyncio.CancelledError:
             terminal = {
                 'type': 'turn_stopped',
@@ -1083,7 +1131,7 @@ class SSEManager:
                     'content': _ATTACHMENT_UNAVAILABLE,
                     'session_id': terminal.get('session_id'),
                 }
-            elif self.stop_requested:
+            elif self.stop_requested and not got_remote_terminal:
                 terminal = {
                     'type': 'turn_stopped',
                     'content': '',

@@ -165,7 +165,8 @@ async def _runs_on_view(session) -> dict[str, Any]:
     from cognitrix.devices import turns
 
     held = turns.held_elsewhere(session)
-    return {'runs_on': turns.runs_elsewhere(session), 'running_on': held,
+    target = session.runs_on if turns.can_run_on_device(session) else None
+    return {'runs_on': target, 'running_on': held,
             'running_on_name': turns.name_of(held) if held else None}
 
 
@@ -183,14 +184,14 @@ async def put_runs_on(session_id: str, body: RunsOnBody, ctx: AuthContext = Depe
     its next message), or null to run them where each message is sent from."""
     from cognitrix.api.routes.sessions import _load_authorized_session
     from cognitrix.devices import turns
-    from cognitrix.sessions.base import Session
 
     _, session = await _load_authorized_session(session_id, ctx)
-    picked = turns.pick(body.device)
-    if body.device and picked is None and body.device != turns.this_device():
-        raise HTTPException(status_code=404, detail='That device isn\'t in your device group.')
     if str(getattr(session, 'user_id', '') or '') != _user(ctx):
         raise HTTPException(status_code=403, detail='Only the chat\'s owner can move it to another device.')
-    session.runs_on = picked
-    await Session.update_one({'id': str(session.id)}, {'runs_on': picked})
+    try:
+        picked = turns.validate_pick(session, body.device)
+    except ValueError as exc:
+        status = 404 if turns.can_run_on_device(session) and body.device not in turns.members() else 400
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+    await session.set_runs_on(picked)
     return await _runs_on_view(session)

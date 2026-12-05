@@ -176,6 +176,9 @@ async def _start(message: str, agent: str, report_back: bool, computer: str, dev
         runs_on = None
         if str(device_ref or '').strip():
             runs_on = _group_device(user_key, device_ref)
+        if runs_on and device is not None:
+            raise AgentChatError('conflicting_devices', 'Choose either a device to run the chat on or a paired '
+                                 'computer for its tools. Paired computers belong to this device.')
         if current is None or current.group_chat or current.task_id:
             report_back = False
         started_by = {

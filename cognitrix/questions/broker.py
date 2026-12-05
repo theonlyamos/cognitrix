@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import uuid
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -149,6 +150,11 @@ async def ask_question(spec: QuestionSpec) -> QuestionAnswer:
         _PENDING.pop(request_id, None)
         if _PENDING_BY_STREAM.get(key) == request_id:
             _PENDING_BY_STREAM.pop(key, None)
+        # The answer may have come from the runner itself or the timer while
+        # another device still displays the card for this turn.
+        with contextlib.suppress(Exception):
+            await context.emit({'type': 'question_resolved', 'request_id': request_id,
+                                'session_id': context.session_id})
 
 
 async def resolve_question(
