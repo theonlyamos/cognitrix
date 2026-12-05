@@ -133,7 +133,10 @@ def secret_strings(row: Any, values: dict[str, str] | None = None) -> list[str]:
     return [v for v in found if len(v) >= MIN_REDACT_LENGTH]
 
 
-async def load_rows(owner: str | None) -> list[Any]:
+async def load_all_rows(owner: str | None) -> list[Any]:
+    """Every stored row of ``owner``'s, two of one name included (see
+    ``in_use``). For redaction and sync bookkeeping; everything else uses
+    ``load_rows``."""
     if not owner:
         return []
     from cognitrix.models.credential import Credential
@@ -145,13 +148,28 @@ async def load_rows(owner: str | None) -> list[Any]:
         return []
 
 
+def in_use(rows: list[Any]) -> list[Any]:
+    """One row per name, the one this device uses. A sign-in kept on this
+    device wins over the shared one of the same name from the person's other
+    devices (devices/sealed.py), which stays stored and keeps syncing but
+    isn't used, listed or offered here while the private one exists."""
+    chosen: dict[str, Any] = {}
+    for row in rows:
+        have = chosen.get(row.name)
+        if have is None or (getattr(row, 'device_only', False) and not getattr(have, 'device_only', False)):
+            chosen[row.name] = row
+    return list(chosen.values())
+
+
+async def load_rows(owner: str | None) -> list[Any]:
+    """``owner``'s saved sign-ins as this device uses them: one per name."""
+    return in_use(await load_all_rows(owner))
+
+
 async def find_row(owner: str | None, name: str) -> Any | None:
     if not owner:
         return None
-    for row in await load_rows(owner):
-        if row.name == name:
-            return row
-    return None
+    return next((row for row in await load_rows(owner) if row.name == name), None)
 
 
 def browser_sites(row: Any) -> list[str]:
@@ -197,12 +215,18 @@ class Resolver:
     owner: str | None
     rows: dict[str, Any]
     used: set[str] = field(default_factory=set)
+    # Rows of a name another row wins here (devices/sealed.py): never used,
+    # but their values are hidden in output like any other.
+    shadowed: list[Any] = field(default_factory=list)
     _values: dict[str, dict[str, str]] = field(default_factory=dict)
 
     @classmethod
     async def for_owner(cls, owner: str | None, allowed: list[str] | None = None) -> Resolver:
-        rows = only_allowed(await load_rows(owner), allowed)
-        return cls(owner=owner, rows={row.name: row for row in rows})
+        every = only_allowed(await load_all_rows(owner), allowed)
+        rows = in_use(every)
+        chosen = {id(row) for row in rows}
+        return cls(owner=owner, rows={row.name: row for row in rows},
+                   shadowed=[row for row in every if id(row) not in chosen])
 
     def _row(self, name: str, host: str | None) -> Any:
         row = self.rows.get(name) or self.rows.get(name.upper())
@@ -218,9 +242,11 @@ class Resolver:
         return row
 
     def _open(self, row: Any) -> dict[str, str]:
-        if row.name not in self._values:
-            self._values[row.name] = open_secret(row)
-        return self._values[row.name]
+        # By row, not name: a shadowed row shares its name with the used one.
+        key = str(id(row))
+        if key not in self._values:
+            self._values[key] = open_secret(row)
+        return self._values[key]
 
     def value(self, name: str, part: str | None, host: str | None) -> str:
         row = self._row(name, host)
@@ -266,7 +292,7 @@ class Resolver:
 
     def redaction_map(self) -> dict[str, str]:
         found: dict[str, str] = {}
-        for row in self.rows.values():
+        for row in [*self.shadowed, *self.rows.values()]:
             for text in secret_strings(row, self._open(row)):
                 found[text] = row.name
         return found
