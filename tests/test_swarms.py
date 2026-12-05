@@ -935,6 +935,80 @@ async def test_the_swarm_board_reaches_workers_new_briefs_and_the_report(db, wor
     assert any('Still open on the swarm board' in r and 'Is Globex monthly' in r for r in reports)
 
 
+async def test_swarm_board_checks_the_writer_before_saving_worker_instructions(db, world):
+    from cognitrix.board import schedules, service as board
+    from cognitrix.safety.approval_gate import web_turn_ctx
+    from cognitrix.tools.board import board as board_tool
+    from cognitrix.tools.swarm import spawn_workers
+
+    await _lead()
+    world.gate = asyncio.Event()
+    sid = _swarm_id(await _call(spawn_workers, workers=[
+        {'name': 'first', 'brief': 'read the notes'},
+        {'name': 'next', 'brief': 'summarize the notes', 'depends_on': ['first']},
+    ]))
+    key = board.swarm_board(sid)
+    await _call(board_tool, board='swarm', action='post', kind='question', text='Which date?')
+    post, = await board.posts_on('u1', key)
+    token = web_turn_ctx.set({'origin': 'channel:linked'})
+    try:
+        assert (await _call(board_tool, board='swarm', action='read')).status == 'success'
+        assert (await _call(board_tool, board='agents', action='post', text='Meeting notes.')).status == 'success'
+        for args in [
+            {'action': 'post', 'kind': 'decision', 'text': 'Use the weekly summary.'},
+            {'action': 'post', 'kind': 'question', 'text': 'Which week?', 'to': 'next'},
+            {'action': 'schedule', 'text': 'Send the weekly summary.', 'when': 'daily 9am'},
+            {'action': 'edit', 'post_id': str(post.id), 'text': 'Which week?'},
+            {'action': 'pin', 'post_id': str(post.id)},
+            {'action': 'answer', 'post_id': str(post.id), 'text': 'This week.'},
+        ]:
+            outcome = await _call(board_tool, board='swarm', **args)
+            assert outcome.error.code == 'caller_limit'
+    finally:
+        web_turn_ctx.reset(token)
+        world.gate.set()
+    await _settle()
+    assert await schedules.list_schedules('u1', key) == []
+    assert await board.swarm_decisions('u1', sid) == []
+    only_post, = await board.posts_on('u1', key)
+    assert only_post.text == 'Which date?' and not only_post.replies
+
+
+async def test_scheduled_swarm_board_commands_use_the_swarms_limit(db, world):
+    from datetime import UTC, datetime
+
+    from cognitrix.board import commands, schedules, service as board
+    from cognitrix.board.models import BoardSchedule
+    from cognitrix.safety.approval_gate import web_turn_ctx
+    from cognitrix.sessions.base import Session
+    from cognitrix.tools.board import board as board_tool
+    from cognitrix.tools.swarm import spawn_workers
+
+    await _lead()
+    await commands.save_command('u1', 'summarize', BOSS.id, 'Summarize the notes.')
+    world.gate = asyncio.Event()
+    limit = 'channel:linked'
+    token = web_turn_ctx.set({'origin': limit})
+    try:
+        sid = _swarm_id(await _call(spawn_workers, workers=[{'brief': 'gather notes'}]))
+        result = await _call(board_tool, board='swarm', action='schedule', text='/summarize notes',
+                             when='daily 9am')
+        assert result.status == 'success'
+    finally:
+        web_turn_ctx.reset(token)
+    try:
+        # The scheduler has no active caller when it creates the post and runs its command.
+        row, = await schedules.list_schedules('u1', board.swarm_board(sid))
+        now = datetime.now(UTC)
+        await BoardSchedule.update_one({'id': row.id}, {'next_at': int(now.timestamp() * 1000)})
+        assert await schedules.run_due(now, force=True) == 1
+        post, = await board.posts_on('u1', board.swarm_board(sid))
+        assert (await Session.get(post.wake['chat_id'])).caller_limit == limit
+    finally:
+        world.gate.set()
+        await _settle()
+
+
 async def test_a_dependent_editor_starts_with_the_code_it_waited_for(db, world, monkeypatch):
     import re
     from pathlib import Path

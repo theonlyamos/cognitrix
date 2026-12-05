@@ -721,12 +721,14 @@ async def _caller_limit(swarm: SwarmRun) -> str:
     return swarm.caller_limit
 
 
-async def _check_work_sender(swarm: SwarmRun) -> None:
+async def check_work_sender(swarm: SwarmRun, *, outside: bool = False) -> str:
     # Briefs, replies and new jobs circulate among running workers. They all need
     # to have the sender's restriction before any of them can take its instructions.
-    if of_turn() and not await _caller_limit(swarm):
+    limit = await _caller_limit(swarm)
+    if (outside or of_turn()) and not limit:
         raise SwarmError('caller_limit', 'This swarm is already working with the owner’s permissions. '
                          'Start a new swarm from this turn, or send a follow-up after it finishes.')
+    return limit
 
 
 async def drop_plan(user_key: str, swarm_id: str) -> SwarmRun:
@@ -877,7 +879,7 @@ async def add_workers(user_key: str, swarm_id: str, specs: list[WorkerSpec], *, 
     live = _LIVE.get(str(swarm_id))
     if swarm is None or live is None or swarm.status != 'running':
         raise SwarmError('not_running', 'That swarm is not running any more.')
-    await _check_work_sender(swarm)
+    await check_work_sender(swarm)
     if added_by:
         used = live.added.get(added_by, 0)
         if used + len(specs) > MAX_ADDED_PER_WORKER:
@@ -2224,7 +2226,7 @@ async def _send_message(user_key: str, swarm_id: str, to: str, text: str, *, sen
     if str(to or '').strip().lower() in ('lead', 'leader', swarm.agent_name.lower()) and sender:
         if live is None or swarm.status != 'running' or not swarm.session_id:
             raise SwarmError('not_running', 'The swarm has ended; put it in your result instead.')
-        await _check_work_sender(swarm)
+        await check_work_sender(swarm)
         key = (sender, 'lead')
         if live.pairs.get(key, 0) >= MAX_MESSAGES_PER_PAIR:
             raise SwarmError('too_many_messages', 'You have messaged the lead enough. Put the rest in your result.')
@@ -2244,7 +2246,7 @@ async def _send_message(user_key: str, swarm_id: str, to: str, text: str, *, sen
         live = await _revive(swarm)
     if live is None or swarm.status != 'running':
         raise SwarmError('not_running', 'That swarm is not running any more. Start a new one for more work.')
-    await _check_work_sender(swarm)
+    await check_work_sender(swarm)
     if sender:
         key = (sender, worker.name)
         if live.pairs.get(key, 0) >= MAX_MESSAGES_PER_PAIR:

@@ -450,8 +450,10 @@ export default function Inbox() {
   }, [wanted, inboxLoaded]);
 
   const done = () => {
-    setSelectedId(null);
-    setOpened(null);
+    // The user may have opened another request while this answer was being saved.
+    const completedId = selected?.id;
+    setSelectedId((current) => current === completedId ? null : current);
+    setOpened((current) => current?.item.id === completedId ? null : current);
     void refreshInbox();
   };
 

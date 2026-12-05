@@ -150,7 +150,7 @@ async def board_caller(request: Request, ctx: AuthContext = Depends(get_auth_con
 
 def _fail(exc: service.BoardError) -> HTTPException:
     missing = exc.code in ('post_not_found', 'board_not_found', 'not_found')
-    forbidden = exc.code in ('not_granted', 'not_yours')
+    forbidden = exc.code in ('not_granted', 'not_yours', 'caller_limit')
     return HTTPException(status_code=404 if missing else 403 if forbidden else 400, detail=exc.message)
 
 
@@ -286,7 +286,7 @@ async def _owned_post(caller: Caller, post_id: str) -> str:
 async def set_status(post_id: str, body: Status, caller: Caller = Depends(board_caller)):
     try:
         owner = await _owned_post(caller, post_id)
-        return _show(caller, await service.set_status(owner, post_id, body.status))
+        return _show(caller, await service.set_status(owner, post_id, body.status, caller.author))
     except service.BoardError as exc:
         raise _fail(exc) from None
 
@@ -466,7 +466,7 @@ async def _save_schedule(caller: Caller, body: Schedule, schedule_id: str = '') 
         row = await schedules.save_schedule(
             owner, board=key, text=body.text, to=body.to, kind=body.kind, when=body.when, days=body.days,
             time=body.time, tz=body.tz, thread=body.thread, enabled=body.enabled,
-            created_by=caller.author.name, schedule_id=schedule_id)
+            created_by=caller.author.name, schedule_id=schedule_id, author=caller.author)
     except service.BoardError as exc:
         raise _fail(exc) from None
     return schedules.public(row)

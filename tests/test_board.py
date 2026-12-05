@@ -59,10 +59,10 @@ def started(monkeypatch):
 
     calls = []
 
-    async def create_chat(user_key, agent, started_by, folders=None):
+    async def create_chat(user_key, agent, started_by, folders=None, *, caller_limit=None):
         from cognitrix.sessions.base import Session
 
-        session = Session(agent_id=str(agent.id), user_id=user_key, started_by=started_by)
+        session = Session(agent_id=str(agent.id), user_id=user_key, started_by=started_by, caller_limit=caller_limit)
         await session.save()
         return session
 
