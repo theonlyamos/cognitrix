@@ -289,7 +289,12 @@ async def test_a_burst_cannot_get_past_the_limits(db, fake_turn, monkeypatch):
     codes = await asyncio.gather(*(send(c['chat_id'], c['visitor_token'], f'2.2.2.{i}') for i, c in enumerate(chats)))
     assert codes.count(200) == 1 and codes.count(503) == 4
     fake_turn['hold'].set()
-    await asyncio.sleep(0.05)
+    # The held turns release their slots as they finish; a slow CI runner can
+    # take longer than a fixed short sleep, so wait for it (up to 5 s).
+    for _ in range(100):
+        if not service._RUNNING_BY_LINK and not service._RESERVED:
+            break
+        await asyncio.sleep(0.05)
     assert not service._RUNNING_BY_LINK and not service._RESERVED
 
 
