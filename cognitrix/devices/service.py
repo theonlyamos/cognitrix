@@ -28,7 +28,8 @@ HELLO_APP = 'cognitrix-devices'
 DISCOVER_ASK = b'cognitrix-devices?'
 CODE_TTL_S = 600
 APPROVE_WAIT_S = 600
-LEAVE_ACK_WAIT_S = 3
+LEAVE_ACK_WAIT_S = 10
+LEAVE_RECONNECT_S = 2
 BAD_TRIES = 10
 BAD_WINDOW_S = 600
 BATCH = 200
@@ -906,21 +907,34 @@ class DeviceSync:
             self._leaving = True
             await asyncio.to_thread(self.engine.put_device, me, removed_at=_now(), removed_by=me)
             async with self.lock:
-                entries = await asyncio.to_thread(self.engine.capture)
-            if entries:
-                await self._push(entries)
+                await asyncio.to_thread(self.engine.capture)
+            # Send each connected device everything it lacks, not just the
+            # departure: a gap left by a dropped connection would keep it from
+            # counting the departure as received.
+            for peer, channel in list(self.channels.items()):
+                with contextlib.suppress(Exception):
+                    await self._send_missing(peer, channel, self.peer_vectors.get(peer, {}))
             # (The capture loop may have sent it already.) A device that
             # acknowledged everything up to the departure heard it, even if
             # it then closed the connection.
             seq = (await asyncio.to_thread(self.engine.vector)).get(me, 0)
+            peers = {d['id'] for d in await asyncio.to_thread(self.engine.devices)
+                     if d['id'] != me and not d.get('removed_at')}
             told: set[str] = set()
-            deadline = time.monotonic() + LEAVE_ACK_WAIT_S
-            waiting = set(self.channels)
-            while waiting and time.monotonic() < deadline:
-                told |= {p for p in waiting if self.peer_vectors.get(p, {}).get(me, 0) >= seq}
-                waiting = {p for p in waiting - told if p in self.channels}
-                if waiting:
-                    await asyncio.sleep(0.05)
+            start = time.monotonic()
+            while True:
+                told |= {p for p in peers if self.peer_vectors.get(p, {}).get(me, 0) >= seq}
+                waiting = peers - told
+                if not waiting:
+                    break
+                elapsed = time.monotonic() - start
+                # A device with a connection gets the full wait; one without
+                # gets a moment, in case its connection is being replaced (two
+                # devices dialing each other at once).
+                if elapsed >= LEAVE_ACK_WAIT_S or (
+                        elapsed >= LEAVE_RECONNECT_S and not waiting & set(self.channels)):
+                    break
+                await asyncio.sleep(0.05)
             untold = [str(d.get('name') or d['id']) for d in await asyncio.to_thread(self.engine.devices)
                       if d['id'] != me and not d.get('removed_at') and d['id'] not in told]
         await self._teardown()
