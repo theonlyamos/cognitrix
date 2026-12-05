@@ -28,6 +28,7 @@ HOLD_S = 180  # a turn's hold lapses this long after the device last said so
 BEAT_S = 60
 ARRIVE_WAIT_S = 20  # how long a device waits for a chat sent to it to arrive by sync
 IDLE = '_idle'
+RESOLVED = ('approval_resolved', 'question_resolved', 'question_answered')
 
 # Approvals and questions shown here for a turn another device runs:
 # request id -> that device.
@@ -153,11 +154,17 @@ async def forward(device: str, session: Any, text: str, emit: Callable[[dict[str
     # Saved here first, so the other device can find it (it waits for it).
     await session.save()
 
+    asked: set[str] = set()
+
     async def on_event(event: Any) -> None:
         if not isinstance(event, dict) or event.get('type') == IDLE:
             return
-        if event.get('type') in ('approval_request', 'question_request') and event.get('request_id'):
-            REMOTE_REQUESTS[str(event['request_id'])] = device
+        request_id = str(event.get('request_id') or '')
+        if request_id and event.get('type') in ('approval_request', 'question_request'):
+            REMOTE_REQUESTS[request_id] = device
+            asked.add(request_id)
+        elif request_id and event.get('type') in RESOLVED:
+            REMOTE_REQUESTS.pop(request_id, None)
         await emit(event)
 
     try:
@@ -165,6 +172,7 @@ async def forward(device: str, session: Any, text: str, emit: Callable[[dict[str
             'session_id': sid, 'agent_id': str(session.agent_id), 'text': text, **(options or {}),
         }, on_event=on_event, timeout=120)
     except CallError as exc:
+        _forget(asked)
         if exc.code == 'offline':
             content = (f'{name} is offline, so this message wasn\'t run. Pick "This device" in Runs on '
                        f'to run it here, or send it again once {name} is back.')
@@ -173,9 +181,24 @@ async def forward(device: str, session: Any, text: str, emit: Callable[[dict[str
         else:
             content = exc.message
         return {'type': 'error', 'content': content, 'session_id': sid}
+    except BaseException:
+        _forget(asked)
+        raise
+    # The turn is over there: whatever it still asked for is moot.
+    _forget(asked)
     if not isinstance(terminal, dict) or not terminal.get('type'):
         terminal = {'type': 'turn_complete', 'content': ''}
     return {**terminal, 'session_id': sid}
+
+
+def _forget(request_ids: set[str]) -> None:
+    for request_id in request_ids:
+        REMOTE_REQUESTS.pop(request_id, None)
+
+
+def pending_remote(request_id: str) -> bool:
+    """An approval or question another device's turn asked for, still unanswered."""
+    return request_id in REMOTE_REQUESTS
 
 
 async def answer(kind: str, request_id: str, args: dict[str, Any]) -> bool:
@@ -256,6 +279,9 @@ async def _chat_turn(peer: str, args: dict[str, Any], send) -> dict[str, Any]:
 
             turn_llm_override.set((agent.llm.id, build_turn_llm(agent.llm, model.get('provider'), model.get('model'))))
 
+    # Sent here to run here: never routed again from a "Runs on" that the
+    # sender changed and sync hasn't brought yet.
+    object.__setattr__(session, 'runs_on', svc.home.identity().id)
     run = run_in_background(owner, agent, session, text, setup=setup)
     run.started_by_agent = False  # the person's own turn, sent from another device
     try:

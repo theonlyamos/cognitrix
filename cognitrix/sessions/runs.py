@@ -283,6 +283,11 @@ def _still_relevant(event: dict[str, Any]) -> bool:
     request_id = event.get('request_id')
     if not request_id:
         return True
+    if event.get('type') in ('question_request', 'approval_request'):
+        from cognitrix.devices.turns import pending_remote
+
+        if pending_remote(str(request_id)):
+            return True  # asked by a turn running on another device
     if event.get('type') == 'question_request':
         from cognitrix.questions import broker
 

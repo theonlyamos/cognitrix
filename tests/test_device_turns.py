@@ -116,37 +116,111 @@ async def test_a_chat_turn_runs_on_the_picked_device_and_streams_back(paired, mo
     assert turns.runs_elsewhere(chat) == sb.home.identity().id
     asked = []
 
+    approved = asyncio.Event()
+    answered = []
+
     async def chat_turn(peer, args, send):
         asked.append(args)
         await send({'type': turns.IDLE})
         await send({'type': 'approval_request', 'request_id': 'ap-1'})
+        await approved.wait()
         await send({'type': 'text', 'content': 'Hello from the VPS'})
         return {'type': 'turn_complete', 'content': '', 'reply': 'Hello from the VPS'}
 
+    async def approval(peer, args, send):
+        answered.append(args)
+        approved.set()
+        return True
+
     monkeypatch.setitem(calls.OPS, 'chat_turn', chat_turn)
+    monkeypatch.setitem(calls.OPS, 'approval', approval)
     shown = []
 
     async def emit(event):
         shown.append(event)
 
-    terminal = await turns.forward(sb.home.identity().id, chat, 'hi', emit, {'reasoning_effort': 'high'})
+    turn = asyncio.create_task(
+        turns.forward(sb.home.identity().id, chat, 'hi', emit, {'reasoning_effort': 'high'}))
+    await _until(lambda: shown)
+    # The approval it asked for is answered on the device that asked, and a
+    # replay of this chat still shows it until then.
+    assert turns.REMOTE_REQUESTS['ap-1'] == sb.home.identity().id
+    from cognitrix.sessions.runs import _still_relevant
+
+    assert _still_relevant({'type': 'approval_request', 'request_id': 'ap-1'})
+    assert await turns.answer('approval', 'ap-1', {'approved': True})
+    assert answered == [{'request_id': 'ap-1', 'approved': True}]
+    assert 'ap-1' not in turns.REMOTE_REQUESTS
+    assert not _still_relevant({'type': 'approval_request', 'request_id': 'ap-1'})
+    terminal = await turn
     assert asked[0]['session_id'] == 'chat-1' and asked[0]['text'] == 'hi' and asked[0]['reasoning_effort'] == 'high'
     # Idle pings stay between the devices; the rest shows here as it came.
     assert [e['type'] for e in shown] == ['approval_request', 'text']
     assert terminal['type'] == 'turn_complete' and terminal['session_id'] == 'chat-1'
-    # The approval it asked for is answered on the device that asked.
-    assert turns.REMOTE_REQUESTS['ap-1'] == sb.home.identity().id
 
-    answered = []
 
-    async def approval(peer, args, send):
-        answered.append(args)
-        return True
+async def test_prompts_a_finished_remote_turn_left_unanswered_are_dropped(paired, monkeypatch):
+    sa, sb = paired
+    monkeypatch.setattr(service_module, '_service', sa)
 
-    monkeypatch.setitem(calls.OPS, 'approval', approval)
-    assert await turns.answer('approval', 'ap-1', {'approved': True})
-    assert answered == [{'request_id': 'ap-1', 'approved': True}]
-    assert 'ap-1' not in turns.REMOTE_REQUESTS
+    async def chat_turn(peer, args, send):
+        await send({'type': 'question_request', 'request_id': 'q-1'})
+        return {'type': 'turn_stopped', 'content': ''}
+
+    monkeypatch.setitem(calls.OPS, 'chat_turn', chat_turn)
+
+    async def emit(event):
+        return None
+
+    await turns.forward(sb.home.identity().id, _chat(sa.engine.owner), 'hi', emit)
+    assert 'q-1' not in turns.REMOTE_REQUESTS
+
+
+async def test_a_turn_sent_here_runs_here_even_if_runs_on_is_not_synced_yet(paired, monkeypatch):
+    from cognitrix.agents import Agent
+    from cognitrix.sessions import agent_chats
+    from cognitrix.sessions import runs as chat_runs
+
+    sa, sb = paired
+    monkeypatch.setattr(service_module, '_service', sb)
+    # Sent to the VPS, but the VPS still has the chat's old pick: the laptop.
+    chat = _chat(sb.engine.owner, runs_on=sa.home.identity().id)
+    assert turns.runs_elsewhere(chat) == sa.home.identity().id
+
+    async def arrived(session_id):
+        return chat
+
+    async def get_agent(agent_id):
+        return SimpleNamespace(id=agent_id, llm=None)
+
+    seen = []
+
+    class Run:
+        running = False
+        status = 'complete'
+        stop = None
+        events = [{'type': 'turn_complete', 'content': ''}]
+        started_by_agent = True
+
+        async def follow(self):
+            yield self.events[-1]
+
+    def run_in_background(owner, agent, session, text, setup=None):
+        seen.append(turns.runs_elsewhere(session))
+        return Run()
+
+    monkeypatch.setattr(turns, '_arrived', arrived)
+    monkeypatch.setattr(Agent, 'get', staticmethod(get_agent))
+    monkeypatch.setattr(chat_runs, 'get_run', lambda owner, sid: None)
+    monkeypatch.setattr(agent_chats, 'run_in_background', run_in_background)
+    monkeypatch.setattr(agent_chats, 'last_reply', lambda session: 'done')
+
+    async def send(event):
+        return None
+
+    terminal = await calls.OPS['chat_turn'](sa.home.identity().id, {'session_id': 'chat-1', 'text': 'hi'}, send)
+    assert seen == [None]  # runs on the VPS, not sent back to the laptop
+    assert terminal['type'] == 'turn_complete' and terminal['reply'] == 'done'
 
 
 async def test_an_offline_device_says_so_instead_of_running(paired, monkeypatch):
