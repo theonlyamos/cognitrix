@@ -671,6 +671,9 @@ async def start(user_id: str, trigger: str = 'manual') -> DreamRun:
     row = DreamRun(user_id=str(user_id), trigger=trigger, status=RUNNING, started=now_str())
     await row.save()
     row = await DreamRun.find_one({'user_id': str(user_id), 'started': row.started, 'status': RUNNING}) or row
+    from cognitrix.assistant import proactivity
+
+    await proactivity.save_settings(user_id, last_dream_start=row.started)
     task = asyncio.get_running_loop().create_task(run_dream(user_id, trigger, run=row))
     _background.add(task)
     task.add_done_callback(_background.discard)
@@ -922,6 +925,11 @@ async def dream_due(user_id: str, now: datetime) -> bool:
         return False
     from cognitrix.memory import review
 
+    if p.recently_started(psettings.last_dream_start, now, timedelta(hours=MIN_HOURS_BETWEEN)):
+        return False
+    if (psettings.finished_review_start < psettings.last_review_start and
+            p.recently_started(psettings.last_review_start, now, timedelta(minutes=review.NIGHT_MAX_MINUTES))):
+        return False
     if await review.running(user_id):
         return False  # the chat review runs first; tidy what it added once it's done
     for row in runs:
@@ -952,9 +960,11 @@ async def dream_tick(now: datetime | None = None) -> int:
     except Exception:
         return 0
     started = 0
+    from cognitrix.devices import homes
+
     for user_id in sorted(people):
         try:
-            if await dream_due(user_id, now):
+            if homes.jobs_here(owner=user_id) and await dream_due(user_id, now):
                 await start(user_id, 'night')
                 started += 1
         except Exception:

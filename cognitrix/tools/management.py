@@ -478,9 +478,11 @@ async def delete_task(task_ref: str) -> ToolOutcome:
     _require_scope('write')
     try:
         task = await _task(task_ref)
-        from cognitrix.api.routes.tasks import soft_delete_task
+        from cognitrix.api.routes.tasks import TaskHomeRequired, soft_delete_task
         try:
             await soft_delete_task(task)
+        except TaskHomeRequired as exc:
+            return ToolOutcome.failure('task_home_required', str(exc))
         except ActiveRunExists:
             return ToolOutcome.failure('task_running',
                                        'The task has a run in progress. Cancel it before deleting the task.')

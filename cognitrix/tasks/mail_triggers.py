@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -275,7 +275,9 @@ async def _check(trigger: TaskTrigger, now: datetime) -> bool:
 async def poll_mail_triggers(now: datetime | None = None) -> int:
     """Check every new-mail trigger that is due. Returns how many queued an event."""
     now = now or utcnow()
-    due_before = (now - timedelta(seconds=check_seconds())).strftime(FMT)
+    if now.tzinfo:
+        now = now.astimezone(UTC).replace(tzinfo=None)
+    interval = timedelta(seconds=check_seconds())
     stamp = now.strftime(FMT)
     queued = 0
     try:
@@ -284,18 +286,25 @@ async def poll_mail_triggers(now: datetime | None = None) -> int:
         if 'no such table' in str(exc).lower():
             return 0
         raise
+    from cognitrix.devices import homes
     from cognitrix.tasks.base import Task
+    from cognitrix.tasks.trigger_service import poll_due_at, poll_here, still_allowed
 
     for trigger in triggers:
-        if not trigger.enabled or (trigger.checked_at and trigger.checked_at > due_before):
+        if not trigger.enabled or not homes.ready(owner=trigger.owner_id or ''):
+            continue
+        due = poll_due_at(trigger, interval)
+        if trigger.checked_at and due > now:
             continue
         task = await Task.get(trigger.task_id)
+        if task is None and homes.owns_group(trigger.owner_id):
+            continue  # its task may not have reached this device yet
         if task is None or task.deleted_at:
             # Its task is gone: stop reading the owner's mail for it.
             await TaskTrigger.update_one({'id': trigger.id}, {'enabled': False})
             continue
-        from cognitrix.tasks.trigger_service import still_allowed
-
+        if not poll_here(trigger, task, due, now):
+            continue
         if not await still_allowed(trigger, task):
             continue  # paused: whoever set it up may not read this mail any more
         # Claim the check, so two processes never read the same mail twice.

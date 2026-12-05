@@ -341,9 +341,9 @@ def _before_upgrade(d, monkeypatch):
     """``d`` as an install of the version before credentials synced."""
     from cognitrix.devices import engine as engine_module
 
-    d.run("INSERT OR REPLACE INTO syncmeta (key, value) VALUES ('tables', ?)",
-          json.dumps(sorted(engine_module.PHASE1_TABLES)))
-    for name in ('sync_ins_credentials', 'sync_upd_credentials', 'sync_del_credentials'):
+    d.run("DELETE FROM syncmeta WHERE key IN ('initialized:credentials', 'initialized:shared_provider_keys')")
+    for name in ('sync_ins_credentials', 'sync_upd_credentials', 'sync_del_credentials',
+                 'sync_ins_sharedproviderkeys', 'sync_upd_sharedproviderkeys', 'sync_del_sharedproviderkeys'):
         d.run(f'DROP TRIGGER IF EXISTS {name}')
     old_rules = {t: r for t, r in engine_module.RULES.items() if t not in ('credentials', 'shared_provider_keys')}
     monkeypatch.setattr(engine_module, 'RULES', old_rules)

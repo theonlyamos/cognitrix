@@ -6,7 +6,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
 from cognitrix.agents.access import can_edit, can_view, is_admin
@@ -22,6 +22,7 @@ from cognitrix.tasks.budget import TaskBudget, stable_actor_key
 from cognitrix.tasks.events import event_payload, events_after, step_tool_calls
 from cognitrix.tasks.repository import (
     ActiveRunExists,
+    FreshJoinInProgress,
     RunRepository,
     TaskDeleted,
     UnsupportedDurableTaskBackend,
@@ -135,6 +136,7 @@ def _task_json(task: Task) -> dict:
     if isinstance(data, dict):
         data.pop('callback_url', None)
         data.pop('callback_key_id', None)
+        data.pop('callback_binding', None)
         data.pop('schedule_requested_by', None)
         data.pop('schedule_authority_kind', None)
         data.pop('schedule_authority_id', None)
@@ -161,7 +163,7 @@ async def _visible_task(task_id: str, ctx: AuthContext | None = None) -> Task | 
     return task
 
 
-async def _update_existing_task_if_live(task: Task) -> int:
+async def _update_existing_task_if_live(task: Task, *, move_home: bool = False, change_callback: bool = False) -> int:
     """Full-row edit fenced by both durable task deletion markers.
 
     ``Model.save`` updates by id only. A DELETE can therefore commit after
@@ -188,6 +190,14 @@ async def _update_existing_task_if_live(task: Task) -> int:
     # update data (MongoDB rejects attempts to $set its immutable ``_id``).
     data.pop("id", None)
     data.pop("_id", None)
+    if not change_callback:
+        for field in ('callback_url', 'callback_key_id', 'callback_binding'):
+            data.pop(field, None)
+    # Sync can stamp these while the edit is in flight. Only an explicit,
+    # authorized move may update the home and the budget origin is immutable.
+    data.pop("automation_budget_device", None)
+    if not move_home:
+        data.pop("home_device", None)
 
     dbms = getattr(database, "dbms", "")
     if dbms == "mongodb":
@@ -577,13 +587,31 @@ async def _run_references_artifact(run: TaskRun, artifact_id: str) -> bool:
     )
 
 
+async def _archived_task(task_id: str) -> Task | None:
+    if sql.backend() != 'sqlite':
+        return None
+    if not await sql.fetch("SELECT 1 FROM sqlite_master WHERE type='table' AND name='device_task_history'"):
+        return None
+    rows = await sql.fetch('SELECT owner_id, title FROM device_task_history WHERE id=:id', {'id': task_id})
+    if rows:
+        return Task(id=task_id, owner_id=rows[0]['owner_id'], title=rows[0]['title'] or '', description='')
+    return None
+
+
+async def _task_for_history(task_id: str) -> Task | None:
+    task, archived = await asyncio.gather(Task.get(task_id), _archived_task(task_id))
+    if task and archived and task.owner_id != archived.owner_id:
+        return None  # a conflicting live identity cannot claim the old runs
+    return task or archived
+
+
 async def _authorized_task_run(
     task_id: str,
     run_id: str,
     ctx: AuthContext,
 ) -> tuple[Task, TaskRun]:
     """Load and authorize a run before exposing execution metadata/results."""
-    task, run = await asyncio.gather(Task.get(task_id), TaskRun.get(run_id))
+    task, run = await asyncio.gather(_task_for_history(task_id), TaskRun.get(run_id))
     if task is None or run is None or run.task_id != task_id:
         raise HTTPException(status_code=404, detail='Task run not found')
     if not can_view(task, _user_key(ctx)):
@@ -688,8 +716,17 @@ async def save_task(request: Request, task: Task, background_tasks: BackgroundTa
         await _require_task_edit(stored, ctx)
         task.owner_id = stored.owner_id
     else:
-        # Ownership is server-owned: a new web task belongs to its creator.
+        # A removed definition's local history keeps its identity through fresh joins.
+        if task.id and await _archived_task(task.id):
+            raise HTTPException(status_code=409, detail="This task ID is reserved for local run history.")
         task.owner_id = _user_key(ctx)
+    task.automation_budget_device = stored.automation_budget_device if stored else None
+    move_home = ('home_device' in task.model_fields_set
+                 and task.home_device != (stored.home_device if stored else None))
+    if move_home:
+        _check_home_assignment(task, task.home_device, ctx)
+    elif stored:
+        task.home_device = stored.home_device
     await _check_task_references(ctx, task)
     if task.computer:
         # Only one of the owner's own paired PCs, or one of their linked browsers that lets agents
@@ -719,6 +756,21 @@ async def save_task(request: Request, task: Task, background_tasks: BackgroundTa
     # Tombstones are server-owned. Full-row creates/edits cannot hide or
     # resurrect a task by supplying this field themselves.
     task.deleted_at = None
+    # The signing key comes from the authenticated registration. A replica
+    # may still supply its own one-off callback to the run endpoint.
+    change_callback = 'callback_url' in task.model_fields_set
+    task.callback_binding = stored.callback_binding if stored else None
+    task.callback_key_id = stored.callback_key_id if stored else None
+    if change_callback:
+        if stored and stored.callback_binding and not stored.callback_key_id:
+            raise HTTPException(status_code=409, detail="Change this callback on the device that registered it.")
+        if task.callback_url:
+            await _set_callback(task, task.callback_url, ctx)
+        else:
+            task.callback_key_id = None
+        task.callback_binding = None
+    else:
+        task.callback_url = stored.callback_url if stored else None
     # Agent wake-ups are armed only by the Schedule Next Check tool (and
     # cleared by pausing the schedule); an edit never sets or drops one.
     for field in WAKE_FIELDS:
@@ -747,7 +799,7 @@ async def save_task(request: Request, task: Task, background_tasks: BackgroundTa
         # resets to default. Callback fields never round-trip (stripped from
         # projections) and schedule fields may be omitted by API clients —
         # carry them over instead of silently wiping them.
-        for field in ('callback_url', 'callback_key_id', 'notes', 'max_runs_per_day', 'swarm', 'read_memory',
+        for field in ('notes', 'max_runs_per_day', 'swarm', 'read_memory',
                       'report_to', 'report_only_on', 'result_artifact', 'computer', 'project_id',
                       'done_when'):
             if field not in task.model_fields_set:
@@ -818,8 +870,15 @@ async def save_task(request: Request, task: Task, background_tasks: BackgroundTa
             'Edit it while signed in.'))
 
     if stored is None:
-        await task.save()
-    elif await _update_existing_task_if_live(task) != 1:
+        try:
+            await task.save()
+        except Exception as exc:
+            from cognitrix.devices.fresh_join import ARCHIVED
+
+            if ARCHIVED in str(exc):
+                raise HTTPException(status_code=409, detail=ARCHIVED) from exc
+            raise
+    elif await _update_existing_task_if_live(task, move_home=move_home, change_callback=change_callback) != 1:
         # Either deletion marker may have won after the initial live read.
         # Do not autostart or return a projection for a stale edit.
         raise HTTPException(status_code=404, detail="Task not found")
@@ -950,6 +1009,8 @@ async def _enqueue_task_start(
             authority_id=authority_id,
             acl_team_id=task.team_id,
             acl_agent_ids=list(task.assigned_agents or []),
+            callback_binding=task.callback_binding if not task.callback_key_id else None,
+            callback_owner_id=task.owner_id if task.callback_binding and not task.callback_key_id else None,
             callback_url=task.callback_url,
             callback_key_id=task.callback_key_id,
             resume_from_run_id=resume_from_run_id,
@@ -973,6 +1034,8 @@ async def _enqueue_task_start(
             status_code=409,
             detail="Task already has an active run. Cancel it first.",
         )
+    except FreshJoinInProgress as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except TaskDeleted:
         raise HTTPException(status_code=404, detail="Task not found")
     except UnsupportedDurableTaskBackend as exc:
@@ -1170,6 +1233,40 @@ class ScheduleToggle(BaseModel):
     enabled: bool
 
 
+def _check_home_assignment(task: Task, device: str | None, ctx: AuthContext) -> None:
+    from cognitrix.devices import homes
+
+    if ctx.api_key is not None:
+        raise HTTPException(status_code=403, detail="Only the person can move a task to another device")
+    if task.owner_id != _user_key(ctx) or not homes.owns_group(task.owner_id):
+        raise HTTPException(status_code=403, detail="Only the group owner can move their own tasks")
+    if not device or not homes.is_member(device):
+        raise HTTPException(status_code=400, detail="Choose a device in your device group.")
+
+
+class HomeDeviceBody(BaseModel):
+    device: str = Field(min_length=1, max_length=64)
+
+
+@tasks_api.post('/{task_id}/home')
+async def set_home_device(task_id: str, body: HomeDeviceBody, ctx: AuthContext = Depends(get_auth_context)):
+    """Pick the device of the person's group that runs this task (devices/homes.py)."""
+    from cognitrix.devices import homes
+
+    task = await _require_task_edit(await _visible_task(task_id), ctx)
+    _check_home_assignment(task, body.device, ctx)
+    mark = sql.marker(sql.backend())
+    changed = await sql.run(
+        f"UPDATE tasks SET home_device = {mark('device')}, updated_at = {mark('now')} "
+        f"WHERE id = {mark('id')} AND deleted_at IS NULL "
+        f"AND NOT EXISTS (SELECT 1 FROM task_run_heads WHERE id = {mark('id')} AND deleted_at IS NOT NULL)",
+        {'device': body.device, 'now': datetime.now(), 'id': task.id},
+    )
+    if changed != 1:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return {'home_device': body.device, 'home_device_name': homes.name(body.device)}
+
+
 @tasks_api.post('/{task_id}/schedule')
 async def toggle_schedule(task_id: str, body: ScheduleToggle,
                           ctx: AuthContext = Depends(get_auth_context)):
@@ -1221,7 +1318,7 @@ async def list_task_runs(
 ):
     # The Task row is retained specifically so authorized historical runs
     # remain addressable after the authoring task is hidden.
-    task = _require_task_view(await Task.get(task_id), ctx)
+    task = _require_task_view(await _task_for_history(task_id), ctx)
     page = await _authorized_task_run_page(
         task_id,
         ctx,
@@ -1371,13 +1468,29 @@ async def stream_task_run_events(
 
 @tasks_api.get('/{task_id}')
 async def load_task(task_id: str, ctx: AuthContext = Depends(get_auth_context)):
+    from cognitrix.devices import homes
+
     task = await _visible_task(task_id, ctx)
-    return await _task_projection(task) if task else {}
+    if not task:
+        return {}
+    data = await _task_projection(task)
+    if ctx.api_key is None and task.owner_id == _user_key(ctx) and homes.owns_group(task.owner_id):
+        data['effective_home_device'] = homes.effective_home(task)
+    return data
+
+
+class TaskHomeRequired(ValueError):
+    """A synced task must be deleted on its current home device."""
+
 
 async def soft_delete_task(task: Task) -> None:
     """Tombstone a task and stop its schedule. Raises ActiveRunExists while a
     run is queued or running. Safe to repeat: a second call repairs a crash
     between the authoritative head tombstone and the Task row update."""
+    from cognitrix.devices import homes
+
+    if not homes.is_home(task):
+        raise TaskHomeRequired("Delete this task on its home device.")
     requested_deleted_at = task.deleted_at or datetime.now(UTC).replace(
         tzinfo=None
     ).strftime('%Y-%m-%d %H:%M:%S')
@@ -1405,6 +1518,8 @@ async def delete_task(task_id: str, ctx: AuthContext = Depends(get_auth_context)
     task = await _require_task_edit(await Task.get(task_id), ctx)
     try:
         await soft_delete_task(task)
+    except TaskHomeRequired as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ActiveRunExists:
         raise HTTPException(
             status_code=409,

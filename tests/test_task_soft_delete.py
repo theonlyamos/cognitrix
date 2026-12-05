@@ -390,3 +390,16 @@ async def test_head_tombstone_blocks_enqueue_and_delete_repairs_task_row(
     assert stored.deleted_at == "2030-01-01 00:00:00"
 
 
+
+
+async def test_task_delete_requires_the_effective_home(task_delete_db, monkeypatch):
+    from cognitrix.api.routes import tasks as routes
+    from cognitrix.devices import homes
+
+    task = Task(title='remote task', description='active on another device', owner_id='user-1')
+    await task.save()
+    monkeypatch.setattr(homes, 'is_home', lambda task: False)
+    with pytest.raises(HTTPException, match='home device') as exc:
+        await routes.delete_task(task.id, _CTX)
+    assert exc.value.status_code == 409
+    assert not (await Task.get(task.id)).deleted_at
