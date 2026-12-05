@@ -489,7 +489,7 @@ async def test_server_step_fence_locks_run_row_in_same_statement(monkeypatch, db
     if dbms == "postgresql":
         assert "lease_expires_at > TO_CHAR(CURRENT_TIMESTAMP" in statement
     else:
-        assert "lease_expires_at > CAST(UTC_TIMESTAMP() AS CHAR)" in statement
+        assert "lease_expires_at > CAST(UTC_TIMESTAMP() AS BINARY)" in statement
 
 
 @pytest.mark.asyncio

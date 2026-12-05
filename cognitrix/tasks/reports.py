@@ -130,7 +130,7 @@ async def ensure_schema() -> None:
     if getattr(database, 'dbms', '') not in ('sqlite', 'postgresql', 'mysql'):
         return
     table = TaskReportClaim.table_name()
-    statement = (f'CREATE UNIQUE INDEX {CLAIM_INDEX} ON {table} (run_id)'
+    statement = (f'CREATE UNIQUE INDEX {CLAIM_INDEX} ON {table} (run_id(191))'
                  if database.dbms == 'mysql' else
                  f'CREATE UNIQUE INDEX IF NOT EXISTS {CLAIM_INDEX} ON {table} (run_id)')
     try:

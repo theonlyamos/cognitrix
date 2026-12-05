@@ -2837,8 +2837,10 @@ description = "Async ORM/ODM for SQLite, PostgreSQL, MySQL and MongoDB"
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
-files = []
-develop = false
+files = [
+    {file = "odbms-0.6.3-py3-none-any.whl", hash = "sha256:8acf1e20c751f26f4f193ba1601600e9cebaabb5d4bcd0e5005eb47c87ed01ef"},
+    {file = "odbms-0.6.3.tar.gz", hash = "sha256:c96a4edc1be5dde5af8c3eb126e9ab48e3a0a26e4a452c5dcf2df87fb694b295"},
+]
 
 [package.dependencies]
 aiomysql = ">=0.2.0"
@@ -2850,12 +2852,6 @@ PyMySQL = {version = ">=1.1", extras = ["rsa"]}
 
 [package.extras]
 test = ["pytest (>=8)", "pytest-asyncio (>=1.0)"]
-
-[package.source]
-type = "git"
-url = "https://github.com/theonlyamos/odbms.git"
-reference = "4c49581a8f142ec0b335f0a866b6b03389b3765b"
-resolved_reference = "4c49581a8f142ec0b335f0a866b6b03389b3765b"
 
 [[package]]
 name = "onnxruntime"
@@ -5910,4 +5906,4 @@ propcache = ">=0.2.1"
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11,<3.14"
-content-hash = "05744f0930a115304cee852be7e360122122e6d27500310cc6d1f2bfab36a222"
+content-hash = "2b67f8d7f57c120c584e76d76a368f7fca4a3577537b42103ac60acffb2f8c0f"

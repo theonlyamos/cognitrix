@@ -30,6 +30,12 @@ def marker(dbms: str) -> Callable[[str], str]:
     return lambda name: f'%({name})s'
 
 
+def column(dbms: str, name: str) -> str:
+    """A column name as ``dbms`` wants it written. MySQL reserves words that
+    are ordinary column names here (``usage``), so its names are quoted."""
+    return f'`{name}`' if dbms == 'mysql' else name
+
+
 def _database(database=None):
     if database is not None:
         return database

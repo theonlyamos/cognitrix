@@ -40,7 +40,7 @@ EXPIRED_LEASE = datetime(2000, 1, 1, tzinfo=timezone.utc).replace(
         ),
         (
             "mysql",
-            "DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-%d %H:%i:%s')",
+            "CAST(UTC_TIMESTAMP() AS BINARY)",
             "TIMESTAMPADD(SECOND, %(lease_seconds)s, UTC_TIMESTAMP())",
         ),
     ],
@@ -118,7 +118,7 @@ async def test_relational_claim_sets_lease_from_database_clock_in_one_update(
         ),
         (
             "mysql",
-            "DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-%d %H:%i:%s')",
+            "CAST(UTC_TIMESTAMP() AS BINARY)",
             "TIMESTAMPADD(SECOND, %(lease_seconds)s, UTC_TIMESTAMP())",
         ),
     ],

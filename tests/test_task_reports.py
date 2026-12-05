@@ -376,7 +376,7 @@ async def test_one_claim_per_run_even_when_racing(db):
     assert len(rows) == 1 and rows[0].run_ids == [run.id]
     assert len(await TaskReportClaim.find({'run_id': run.id})) == 1
     # The unique index refuses a second claim row outright.
-    with pytest.raises(Exception, match='(?i)unique'):
+    with pytest.raises(Exception, match='(?i)unique|duplicate'):
         await TaskReportClaim(run_id=run.id, task_id=task.id).save()
 
 

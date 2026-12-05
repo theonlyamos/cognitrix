@@ -162,7 +162,7 @@ async def test_sqlite_schema_migrates_session_owner_column(tmp_path):
     else:
         DBMS.initialize("sqlite", database=db_file)
     await DBMS.Database.query(
-        "CREATE TABLE sessions (id TEXT PRIMARY KEY, agent_id TEXT, chat TEXT)"
+        "CREATE TABLE sessions (id VARCHAR(64) PRIMARY KEY, agent_id TEXT, chat TEXT)"
     )
 
     await _ensure_schema()

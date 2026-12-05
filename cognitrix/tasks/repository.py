@@ -328,10 +328,23 @@ def _lease_expiry_predicate(dbms: str, column: str) -> str:
             "'YYYY-MM-DD HH24:MI:SS')"
         )
     if dbms == "mysql":
-        return f"{column} > CAST(UTC_TIMESTAMP() AS CHAR)"
+        return f"{column} > {_mysql_text('UTC_TIMESTAMP()')}"
     raise RunStateConflict(
         f"Atomic lease expiry fencing requires a relational database, got {dbms!r}"
     )
+
+
+def _mysql_text(expression: str) -> str:
+    """A MySQL time as text ('YYYY-MM-DD HH:MM:SS'), safe to compare with a
+    stored column.
+
+    Text a function returns takes the connection's collation, a column has its
+    table's, and MySQL refuses to compare the two when they differ ("Illegal
+    mix of collations"). These are plain ASCII times, so they are compared
+    byte by byte, which needs no collation. (No DATE_FORMAT: its '%' codes
+    would be read as parameters by the driver.)
+    """
+    return f"CAST({expression} AS BINARY)"
 
 
 def _database_time_expression(dbms: str) -> str:
@@ -344,7 +357,7 @@ def _database_time_expression(dbms: str) -> str:
             "'YYYY-MM-DD HH24:MI:SS')"
         )
     if dbms == "mysql":
-        return "DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-%d %H:%i:%s')"
+        return _mysql_text("UTC_TIMESTAMP()")
     raise RunStateConflict(
         "Database-clock task timestamps require a relational database, "
         f"got {dbms!r}"
@@ -365,9 +378,8 @@ def _database_lease_expiry_expression(dbms: str, lease_marker: str) -> str:
             "'YYYY-MM-DD HH24:MI:SS')"
         )
     if dbms == "mysql":
-        return (
-            "DATE_FORMAT(TIMESTAMPADD(SECOND, "
-            f"{lease_marker}, UTC_TIMESTAMP()), '%Y-%m-%d %H:%i:%s')"
+        return _mysql_text(
+            f"TIMESTAMPADD(SECOND, {lease_marker}, UTC_TIMESTAMP())"
         )
     raise RunStateConflict(
         f"Database-clock task leases require a relational database, got {dbms!r}"
@@ -404,7 +416,7 @@ def _recovery_stale_predicate(
                 "'YYYY-MM-DD HH24:MI:SS')"
             )
         elif dbms == "mysql":
-            now = "DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-%d %H:%i:%s')"
+            now = _mysql_text("UTC_TIMESTAMP()")
         else:
             raise RunStateConflict(
                 "Atomic recovery lease fencing requires a relational database"
@@ -428,9 +440,8 @@ def _recovery_stale_predicate(
             "'YYYY-MM-DD HH24:MI:SS')"
         )
     elif dbms == "mysql":
-        cutoff = (
-            "DATE_FORMAT(TIMESTAMPADD(SECOND, "
-            f"-{timeout}, UTC_TIMESTAMP()), '%Y-%m-%d %H:%i:%s')"
+        cutoff = _mysql_text(
+            f"TIMESTAMPADD(SECOND, -{timeout}, UTC_TIMESTAMP())"
         )
     else:
         raise RunStateConflict(
@@ -683,11 +694,13 @@ async def _database_timestamp() -> str:
         return _timestamp()
     records = await _relational_records(
         database,
-        f"SELECT {_database_time_expression(dbms)} AS current_time",
+        f"SELECT {_database_time_expression(dbms)} AS db_now",
     )
-    if not records or records[0].get("current_time") is None:
+    if not records or records[0].get("db_now") is None:
         raise RunStateConflict("Could not read the database clock")
-    value = records[0]["current_time"]
+    value = records[0]["db_now"]
+    if isinstance(value, bytes | bytearray):
+        value = bytes(value).decode()
     if isinstance(value, datetime):
         if value.tzinfo is None:
             value = value.replace(tzinfo=timezone.utc)
@@ -783,6 +796,15 @@ class RunRepository:
                 "ux_task_run_steps_run_step "
                 f"ON {TaskRunStep.table_name()} (run_id, step_index)",
             ]
+            if dbms == "mysql":
+                # MySQL indexes a text column by a prefix and has no
+                # IF NOT EXISTS; an index that is already there is fine.
+                statements = [
+                    "CREATE UNIQUE INDEX ux_task_run_events_run_sequence "
+                    f"ON {TaskRunEvent.table_name()} (run_id(191), sequence)",
+                    "CREATE UNIQUE INDEX ux_task_run_steps_run_step "
+                    f"ON {TaskRunStep.table_name()} (run_id(191), step_index)",
+                ]
             if dbms in ("sqlite", "postgresql"):
                 statements.append(
                     "CREATE UNIQUE INDEX IF NOT EXISTS ux_task_runs_one_active "
@@ -1871,7 +1893,7 @@ class RunRepository:
             lease_generation=claim.generation,
         )
         assignments = ", ".join(
-            f"{column} = {marker(f'set_{column}')}" for column in values
+            f"{sql.column(dbms, column)} = {marker(f'set_{column}')}" for column in values
         )
         changed = await sql.run(
             f"UPDATE {TaskRun.table_name()} SET {assignments} "
@@ -2141,7 +2163,7 @@ class RunRepository:
             running_status=TaskRunStatus.RUNNING.value,
             cancelling_status=TaskRunStatus.CANCELLING.value,
         )
-        columns = ", ".join(values)
+        columns = ", ".join(sql.column(dbms, column) for column in values)
         selected = ", ".join(marker(f"step_{column}") for column in values)
         lock_clause = "" if dbms == "sqlite" else " FOR UPDATE"
         changed = await sql.run(
@@ -2338,7 +2360,7 @@ class RunRepository:
             cancelling_status=TaskRunStatus.CANCELLING.value,
         )
         assignments = ", ".join(
-            f"{column} = {marker(f'set_{column}')}" for column in values
+            f"{sql.column(dbms, column)} = {marker(f'set_{column}')}" for column in values
         )
         runtime_snapshot_clause = (
             "AND runtime_snapshot IS NULL "
@@ -2404,7 +2426,7 @@ class RunRepository:
             running_status=TaskRunStatus.RUNNING.value,
             cancelling_status=TaskRunStatus.CANCELLING.value,
         )
-        columns = ", ".join(values)
+        columns = ", ".join(sql.column(dbms, column) for column in values)
         selected = ", ".join(marker(f"metric_{column}") for column in values)
         lock_clause = "" if dbms == "sqlite" else " FOR UPDATE"
         changed = await sql.run(
@@ -2758,7 +2780,7 @@ class RunRepository:
             queue_timeout_seconds=queue_timeout_seconds,
         )
         assignments = ", ".join(
-            f"{column} = {marker(f'set_{column}')}" for column in values
+            f"{sql.column(dbms, column)} = {marker(f'set_{column}')}" for column in values
         )
         predicates = [
             f"id = {marker('run_id')}",
