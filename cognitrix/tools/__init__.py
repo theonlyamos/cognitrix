@@ -66,6 +66,7 @@ from cognitrix.tools.memory import memory
 from cognitrix.tools.payments import cancel_payment, pay, request_payment
 from cognitrix.tools.tailnet import list_tailnet_devices, run_on_tailnet_device
 from cognitrix.tools.plan_limits import check_plan_limits
+from cognitrix.tools.paired import manage_paired_computers
 from cognitrix.tools.sandbox_work import (
     ask_for_sign_in,
     copy_back_from_sandbox,
@@ -149,7 +150,7 @@ __all__ = [
     'join_meeting', 'meeting_transcript', 'say_in_meeting', 'leave_meeting', 'upcoming_calls',
     'steer_meeting', 'search_meetings',
     'request_payment', 'pay', 'cancel_payment',
-    'list_tailnet_devices', 'run_on_tailnet_device', 'check_plan_limits',
+    'list_tailnet_devices', 'run_on_tailnet_device', 'check_plan_limits', 'manage_paired_computers',
     'take_screenshot', 'text_input', 'key_press', 'hot_key',
     'mouse_click', 'mouse_double_click', 'mouse_right_click', 'mouse_scroll',
     'list_windows', 'open_app', 'look_at_window', 'show_screenshot', 'click_element', 'set_text',

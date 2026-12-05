@@ -549,3 +549,42 @@ def _sites(device: Any, conn: Any) -> list[str]:
         return []
     from cognitrix.browser.act import sites_of
     return list(conn.sites) if conn is not None else sites_of(device)
+
+
+async def rename_device(user_id: Any, device_id: Any, name: str):
+    """Give the person's own PC a new name; None when it isn't theirs."""
+    from cognitrix.computer.paired.hub import hub
+    from cognitrix.models.paired_device import PairedDevice
+
+    device = await device_of(user_id, device_id)
+    if device is None:
+        return None
+    name = str(name or '').strip()[:80]
+    if not name:
+        raise PairingError('no_name', 'Give the new name.', 400)
+    await PairedDevice.update_one({'id': device.id}, {'name': name})
+    device.name = name
+    conn = hub.get(device.id)
+    if conn is not None:
+        conn.name = name
+    return device
+
+
+async def unpair_device(user_id: Any, device_id: Any, actor: str = ''):
+    """Forget the person's own PC (or linked browser): the PC is told and forgets its token.
+    None when it isn't theirs."""
+    from cognitrix import audit
+    from cognitrix.computer.paired.hub import hub
+    from cognitrix.models.paired_device import PairedDevice
+
+    device = await device_of(user_id, device_id)
+    if device is None:
+        return None
+    await PairedDevice.delete_many({'id': device.id})
+    await hub.drop(device.id, {'type': 'unpaired'}, code=4401)
+    if getattr(device, 'sign_in_sid', ''):
+        from cognitrix import signins
+        await signins.end(str(user_id), device.sign_in_sid)
+    what = 'Unlinked the browser' if is_browser(device) else 'Unpaired the PC'
+    audit.record('settings', f'{what} {device.name}', user_id=str(user_id), actor=actor, outcome='ok')
+    return device

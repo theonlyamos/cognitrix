@@ -412,6 +412,14 @@ class DestructiveOpDetector:
             # Lands the sandbox's changes on the person's computer: always theirs to approve.
             from cognitrix.tools.sandbox_work import copy_back_details
             return RiskAssessment(RiskLevel.HIGH, ['sandbox_copy_back', 'file_overwrite'], copy_back_details(params))
+        if name == 'manage_paired_computers':
+            # Listing, a pairing code (shared only by the computer itself), renaming and declining a
+            # request run; unpairing takes a computer away from the person's agents, so it asks.
+            from cognitrix.tools.paired import RISK_CATEGORY as PAIRED_RISK
+            from cognitrix.tools.paired import risk_details as paired_details
+            if str(params.get('action') or '').strip().lower() == 'unpair':
+                return RiskAssessment(RiskLevel.MEDIUM, [PAIRED_RISK], paired_details(params))
+            return _low()
         if name == 'run_on_tailnet_device':
             # A command on a real machine on the person's tailnet: theirs to approve, every one.
             from cognitrix.tools.tailnet import RISK_CATEGORY, run_details

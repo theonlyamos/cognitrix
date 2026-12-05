@@ -39,6 +39,10 @@ When the server has a Tailscale private address ([Tailscale](tailscale.md)) and 
 
 A Linux VM (a VPS, a Fly Sprite) pairs the same way, best over Tailscale so neither side needs a public address. The built-in **cloud-computer-tailscale** skill walks an agent and the person through it: joining the tailnet, a separate user for the agents, `cognitrix connect` at the server's private address, a systemd service, Xvfb for apps, and optionally adding the machine as a tailnet device for approved admin commands.
 
+## Agents managing paired computers
+
+The **Manage Paired Computers** tool lets an agent list the person's paired computers (online or not, folders, what each allows, pairing requests from the tailnet) and this server's addresses, make a pairing code with the ready `cognitrix connect` command, rename a computer, unpair one (asks first) and decline a pairing request. Approving a request stays with the person in Settings › Computers, because that yes is tied to the device they're signed in on. Add the tool to an agent on its page.
+
 ## How it works
 
 The PC dials out over a WebSocket to `/api/v1/computer/devices/connect`; no

@@ -12,7 +12,7 @@ args:
     default: not named yet (ask which provider and Linux distribution)
 tags: [tailscale, tailnet, vps, cloud, vm, pair, computer, connect, ssh]
 category: setup
-version: "1.0.0"
+version: "1.1.0"
 author: cognitrix
 safety:
   risk-level: low
@@ -41,6 +41,11 @@ instead of assuming it worked.
 - If the machine is already a tailnet device you may use (List Tailnet Devices shows it), you can run
   the setup commands yourself with Run On Tailnet Device. Each one asks the person first. Never ask for
   passwords, Tailscale keys or pairing codes in the chat when they can type them on the machine instead.
+- Use **Manage Paired Computers** for the server side: `list` gives this server's addresses (the
+  Tailscale private address first, empty while it is off) and the computers already paired;
+  `pair_code` makes a one-time code and the exact `cognitrix connect` command to give the person. After
+  pairing, `list` shows whether the new machine is online. If the tool isn't among your tools, ask the
+  person to add it on your agent page, or to copy the address from Settings › Tailscale.
 - Ask only what changes the steps: which Linux distribution, whether the server already has its
   Tailscale private address on, and whether agents should use apps on its screen.
 
@@ -95,8 +100,8 @@ The public address (Funnel) is not needed for any of this.
 Pick the folders agents may use first. `--folder` is required (repeat it for more). Then, as the
 agents' user, either:
 
-- **With a code** (works for every machine): on the web open **Settings › Computers › Pair a computer**
-  (the code lasts 10 minutes and works once), then
+- **With a code** (works for every machine): make one with Manage Paired Computers (`pair_code`), or the
+  person opens **Settings › Computers › Pair a computer** (the code lasts 10 minutes and works once), then
   ```
   cognitrix connect https://<server>.<tailnet>.ts.net --code XXXX-XXXX --folder ~/work
   ```
