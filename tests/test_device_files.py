@@ -156,10 +156,21 @@ async def test_deleting_a_picture_or_file_elsewhere_removes_the_copies_kept_here
     assert not original.exists() and removed == [('user-b', fid)]
 
 
+def _before_files_synced(dev):
+    """Make a device's database look like one from the version before chat
+    files synced: no triggers on those tables, never initialized."""
+    for table in ('artifacts', 'produced_files'):
+        name = ''.join(c for c in table if c.isalnum())
+        for kind in ('ins', 'upd', 'del'):
+            dev.run(f'DROP TRIGGER IF EXISTS sync_{kind}_{name}')
+        dev.run('DELETE FROM syncmeta WHERE key=?', f'initialized:{table}')
+
+
 def test_an_upgraded_device_sends_its_chats_older_pictures(pair, monkeypatch):  # noqa: F811
     from cognitrix.devices import tables
 
     a, b = pair
+    _before_files_synced(a)
     for name in ('artifacts', 'produced_files'):
         monkeypatch.delitem(tables.RULES, name)  # the version before
     sid = _session(a)
@@ -167,7 +178,6 @@ def test_an_upgraded_device_sends_its_chats_older_pictures(pair, monkeypatch):  
     sync(a, b)
     assert b.one('SELECT COUNT(*) FROM artifacts WHERE id=?', aid)[0] == 0
     monkeypatch.undo()
-    a.run("DELETE FROM syncmeta WHERE key='tables'")  # recorded since phase 2
     a.engine.setup()  # the upgrade
     sync(a, b)
     assert b.one('SELECT COUNT(*) FROM artifacts WHERE id=?', aid)[0] == 1
@@ -189,7 +199,7 @@ def test_an_upgraded_device_applies_what_it_acknowledged_before(pair, monkeypatc
     finally:
         tables.RULES.update(saved)
     assert b.one('SELECT COUNT(*) FROM artifacts WHERE id=?', aid)[0] == 0
-    b.run("DELETE FROM syncmeta WHERE key='tables'")  # recorded since phase 2
+    _before_files_synced(b)
     b.engine.setup()  # the upgrade
     assert b.one('SELECT user_id FROM artifacts WHERE id=?', aid)[0] == 'user-b'
 

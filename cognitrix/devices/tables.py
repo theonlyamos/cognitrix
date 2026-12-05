@@ -28,9 +28,9 @@ Sharing grants (an agent shared with everyone on a server, a memory shared
 with the team) are about the people on one install, so they stay local: the
 same flag would mean a different audience on another install.
 
-Tables not listed here stay on their device. Phase 1 covers agents, teams,
-projects, personal skills, chats, memory and the settings below; tasks,
-apps, artifacts, files and keys come in later phases.
+Tables not listed here stay on their device. Task definitions and triggers
+sync alongside the person's agents, chats and settings. Task run history,
+applications, artifacts, files and keys stay on their install.
 """
 from __future__ import annotations
 
@@ -60,9 +60,6 @@ class Rule:
     ownerless: bool = False
     match_key: Callable[[dict[str, Any]], str] | None = None
     skip_if: tuple[str, ...] = ()
-    # A column naming the row's home device (the one that runs it, see
-    # devices/homes.py): set to the device that first sends the row.
-    home: str = ''
     # (table, column): the row goes only with the row it belongs to (a chat's
     # pictures go only where the chat does, never an incognito chat's). A row
     # with no parent at all (a task run's file) stays on its device.
@@ -75,6 +72,15 @@ class Rule:
     # file was made again), this device's own copy is out of date: its local
     # columns are reset and the copy removed, so it is fetched again.
     refresh: tuple[tuple[str, ...], tuple[tuple[str, Any], ...]] | None = None
+    # Set these only when first exporting an existing local row.
+    device_defaults: tuple[str, ...] = ()
+    # A change to any member publishes the entire tuple with the same clock.
+    atomic: tuple[frozenset[str], ...] = ()
+
+    def local_columns(self, kind: str | None = None) -> frozenset[str]:
+        if self.table == 'task_triggers' and kind in ('gmail', 'folder', 'calendar', 'github'):
+            return self.local | {'source_id', 'cursor'}
+        return self.local
 
 
 @cache
@@ -210,9 +216,71 @@ def _server_keys(provider: str) -> set[str]:
 
 DEVICES_TABLE = 'syncdevices'
 
+# Schedules and their authority are one decision. An offline cron edit must
+# replace an interval, and can never borrow the authority of another edit.
+SCHEDULE = frozenset({'schedule_at', 'schedule_interval', 'schedule_cron', 'schedule_tz',
+                      'next_run_at', 'schedule_enabled', 'schedule_requested_by',
+                      'schedule_authority_kind', 'schedule_authority_id'})
+WAKE = frozenset({'wake_at', 'wake_reason', 'wake_pending', 'wake_requested_by',
+                  'wake_authority_kind', 'wake_authority_id'})
+TRIGGER_AUTHORITY = frozenset({'authority_kind', 'authority_id', 'requested_by'})
+
+# An install-local principal stays distinguishable from a local UUID while
+# visiting another device. A round trip restores the original reference.
+_PRINCIPAL_PREFIX = '@device:'
+ME = '@me'
+UNKNOWN_DEVICE = '@unknown'
+
+
+def is_foreign_principal(value: Any) -> bool:
+    return isinstance(value, str) and value.startswith(_PRINCIPAL_PREFIX)
+
+
+def _principal(value: Any, owner: str, device: str, *, outgoing: bool, portable: bool,
+               origin: str) -> Any:
+    if not isinstance(value, str) or not value:
+        return value
+    if outgoing:
+        if portable and value == owner:
+            return ME
+        return value if is_foreign_principal(value) else f'{_PRINCIPAL_PREFIX}{device}:{value}'
+    if value == ME:
+        return owner
+    if not is_foreign_principal(value):
+        # Legacy entries have no trustworthy binding to a user on this install.
+        return f'{_PRINCIPAL_PREFIX}{origin}:{value}'
+    prefix = f'{_PRINCIPAL_PREFIX}{device}:'
+    return value[len(prefix):] if value.startswith(prefix) else value
+
+
+def task_principal(table: str, column: str, value: Any, owner: str, device: str,
+                   *, outgoing: bool, origin: str = '', kind: str = '') -> Any:
+    """Translate only the group owner's identity. Keys remain device-bound."""
+    if table not in ('tasks', 'task_triggers') or value is None:
+        return value
+    if column == 'created_by' and table == 'tasks' and isinstance(value, str):
+        try:
+            creator = json.loads(value)
+        except ValueError:
+            return value
+        if isinstance(creator, dict):
+            for field in ('user_id', 'requested_by', 'authority_id'):
+                if field in creator:
+                    creator[field] = _principal(creator[field], owner, device, outgoing=outgoing,
+                                                portable=field != 'authority_id' or creator.get('authority_kind') == 'jwt',
+                                                origin=origin)
+            return json.dumps(creator, sort_keys=True)
+    if column in ('schedule_requested_by', 'wake_requested_by', 'requested_by',
+                  'schedule_authority_id', 'wake_authority_id', 'authority_id'):
+        return _principal(value, owner, device, outgoing=outgoing, origin=origin,
+                          portable=not column.endswith('authority_id') or kind == 'jwt')
+    return value
+
+
 RULES: dict[str, Rule] = {r.table: r for r in (
     # The group's devices themselves: who may connect, and how to reach them.
     Rule(DEVICES_TABLE),
+    Rule('automation_budget_handoffs', owner='owner_id'),
     Rule('agents', owner='owner_id', ownerless=True,
          local=frozenset({'folders', 'websocket', 'inbox', 'notification_callbacks', 'response_list',
                           'shared_with'}),
@@ -244,9 +312,21 @@ RULES: dict[str, Rule] = {r.table: r for r in (
     # device only ever fetches it from there. A task run's files stay put.
     Rule('produced_files', owner='owner_id',
          local=frozenset({'stored', 'storage_key', 'thumb_key', 'device_id', 'info_json', 'path'}),
-         home='made_on', parent=('sessions', 'session_id'), skip_if=('task_id',), copies=True,
+         device_defaults=('made_on',), parent=('sessions', 'session_id'), skip_if=('task_id',), copies=True,
          refresh=(('mtime', 'size_bytes', 'made_on'),
                   (('stored', 0), ('storage_key', ''), ('thumb_key', ''), ('info_json', '')))),
+    # Tasks and their triggers: every device lists them; the task's home
+    # device runs it (devices/homes.py). Its paired PC and its process are
+    # this install's; an API key it reports with is too.
+    Rule('tasks', owner='owner_id', local=frozenset({'pid', 'computer', 'status', 'results', 'callback_url', 'callback_key_id'}),
+         device_defaults=('home_device', 'automation_budget_device'), atomic=(SCHEDULE, WAKE)),
+    Rule('task_triggers', owner='owner_id', local=frozenset({'pending_secret', 'pending_secret_until', 'credential_name'}),
+         device_defaults=('source_device',), atomic=(TRIGGER_AUTHORITY,)),
+    Rule('task_callback_receipts', owner='owner_id', local=frozenset({'lease_token', 'retry_at', 'attempts'})),
+    Rule('proactivity_settings', owner='user_id', singleton=True, local=frozenset({'mail_cursor'})),
+    Rule('proactivity_days', owner='user_id', device_defaults=('device_id',)),
+    Rule('reviewed_sources', owner='user_id', match=('source_kind', 'source_id'),
+         local=frozenset({'title', 'outcome', 'run_id'})),
 )}
 
 
@@ -254,10 +334,3 @@ def rule(table: str) -> Rule | None:
     return RULES.get(table)
 
 
-# The tables phase 1 synced. A database that synced before the engine kept
-# its own record of them (syncmeta 'tables') synced these: the others were
-# added since, and an upgrade catches them up (Engine._catch_up_new_tables).
-PHASE1_TABLES = frozenset({
-    DEVICES_TABLE, 'agents', 'teams', 'projects', 'personal_skills', 'sessions', 'chat_indexes', 'memories',
-    'memory_cards', 'memory_changes', 'memory_profiles', 'memory_settings', 'theme_settings',
-})

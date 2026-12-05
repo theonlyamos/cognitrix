@@ -603,3 +603,93 @@ def test_agents_that_manage_tasks_get_the_trigger_tools():
     assert with_trigger_tools(plain) is plain
     restricted = with_trigger_tools(Agent(tools=[create], tool_permissions={'Add Task Trigger': 'deny'}))
     assert 'Add Task Trigger' not in {t.name for t in restricted.tools}
+
+
+@pytest.mark.asyncio
+async def test_source_bound_trigger_does_not_check_or_disable_on_a_peer(db, monkeypatch):
+    from cognitrix.devices import homes
+    from cognitrix.tasks import mail_triggers, watch_triggers
+
+    task = await _task()
+    for kind in ('gmail', 'folder', 'calendar'):
+        await TaskTrigger(task_id=str(task.id), owner_id='u1', kind=kind, token_hash='unused',
+                          source_device='origin', authority_kind='jwt', authority_id='u1',
+                          requested_by='u1').save()
+    monkeypatch.setattr(homes, 'is_source_device', lambda device: device == 'peer')
+
+    assert await mail_triggers.poll_mail_triggers(datetime(2030, 6, 1)) == 0
+    assert await watch_triggers.poll_watch_triggers(datetime(2030, 6, 1)) == 0
+    for trigger in await TaskTrigger.find({'task_id': str(task.id)}):
+        assert trigger.enabled and trigger.checked_at is None and trigger.error is None
+
+
+@pytest.mark.asyncio
+async def test_foreign_key_leaves_trigger_enabled_and_unclaimed(db):
+    from cognitrix.tasks import watch_triggers
+
+    task = await _task()
+    trigger = TaskTrigger(task_id=str(task.id), owner_id='u1', kind='feed', token_hash='unused',
+                          authority_kind='api_key', authority_id='@device:origin:key', requested_by='u1')
+    await trigger.save()
+    await watch_triggers.poll_watch_triggers(datetime(2030, 6, 1))
+    stored = await TaskTrigger.get(trigger.id)
+    assert stored.enabled and stored.checked_at is None and stored.error is None
+
+
+@pytest.mark.asyncio
+async def test_webhook_management_preserves_a_reused_vault_name(db):
+    from cognitrix.credentials import find_row, open_secret, seal_secret
+    from cognitrix.models.credential import Credential
+    from cognitrix.tasks import trigger_service
+
+    task = await _task()
+    trigger = TaskTrigger(task_id=str(task.id), owner_id='u1', token_hash='hash',
+                          name='Deploy', credential_name='WEBHOOK_DEPLOY')
+    await trigger.save()
+    values = {'value': 'https://example.test/api/v1/hooks/a-different-trigger/token'}
+    cred = Credential(owner_id='u1', kind='token', name='WEBHOOK_DEPLOY', secret=seal_secret(values),
+                      allowed_hosts=['example.test'])
+    await cred.save()
+
+    assert not await trigger_service.saved_url_hosts(trigger)
+    new_name = await trigger_service.share_url(trigger, 'new-token', ['deploy.example'], 'u1')
+    assert new_name == 'WEBHOOK_DEPLOY_2'
+    assert open_secret(await find_row('u1', cred.name)) == values
+    # The old, stale binding could also be left on an older copy of the trigger.
+    trigger.credential_name = cred.name
+    await trigger_service.delete(trigger)
+    assert open_secret(await find_row('u1', cred.name)) == values
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('initialized', [False, True])
+async def test_join_waits_only_for_group_owners_triggers(db, monkeypatch, initialized):
+    from unittest.mock import AsyncMock
+
+    from cognitrix.devices import service
+    from cognitrix.tasks import mail_triggers, watch_triggers
+
+    waiting = SimpleNamespace(engine=SimpleNamespace(owner='group-owner') if initialized else None,
+                              scheduling_ready=lambda: False, group_removed=False,
+                              home=SimpleNamespace(group=lambda: {'owner': 'group-owner', 'fresh_pending': True}))
+    monkeypatch.setattr(service, '_service', waiting)
+    mail = AsyncMock(return_value=False)
+    page = AsyncMock(return_value=False)
+    monkeypatch.setattr(mail_triggers, '_check', mail)
+    monkeypatch.setattr(watch_triggers, 'check_now', page)
+    local_task = await _task(owner_id='local-user')
+    for kind in ('gmail', 'page'):
+        # The group task may arrive after its trigger during catch-up.
+        await TaskTrigger(task_id='still-syncing', owner_id='group-owner', kind=kind, token_hash='x').save()
+        await TaskTrigger(task_id=str(local_task.id), owner_id='local-user', kind=kind, token_hash='x',
+                          checked_at='0000-legacy-time').save()
+
+    now = datetime(2030, 6, 1)
+    await mail_triggers.poll_mail_triggers(now)
+    await watch_triggers.poll_watch_triggers(now)
+    mail.assert_awaited_once()
+    page.assert_awaited_once()
+    for trigger in await TaskTrigger.find({'owner_id': 'group-owner'}):
+        assert trigger.enabled and trigger.checked_at is None
+    for trigger in await TaskTrigger.find({'owner_id': 'local-user'}):
+        assert trigger.checked_at == '2030-06-01 00:00:00'

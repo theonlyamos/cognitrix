@@ -260,7 +260,8 @@ function JoinDevice({ join, onChange }: { join: JoinState; onChange: () => void 
         <p className="text-[12px] text-warn-ink">{tr('ui.settings.devices.freshDeletes')}</p>
       )}
       {join.state === 'connecting' && <p className="text-[12.5px] text-fg-dim">{tr('ui.settings.devices.reachingAddress', { address: join.address })}</p>}
-      {finishing && <p className="text-[12.5px] text-fg-dim">{tr('ui.settings.devices.finishingJoin')}</p>}
+      {finishing && <p className="text-[12.5px] text-fg-dim">{join.waiting_for_runs
+        ? tr('ui.settings.devices.waitingForTaskRuns') : tr('ui.settings.devices.finishingJoin')}</p>}
       {join.state === 'waiting' && (
         <div className="rounded-lg border border-accent/40 bg-panel-2 p-3">
           <div className="flex flex-wrap items-center gap-3">
@@ -419,7 +420,7 @@ export function DevicesSettings() {
         </>
       )}
 
-      {status.mine && (
+      {status.mine && !status.join.waiting_for_runs && (
         <>
           <SubHeading>{tr('ui.settings.devices.addADevice')}</SubHeading>
           <Group><ShowCode status={status} onChange={load} /></Group>
@@ -439,7 +440,7 @@ export function DevicesSettings() {
         </p>
       )}
 
-      {status.grouped && status.mine && (
+      {status.grouped && status.mine && !status.join.waiting_for_runs && (
         <>
           <SubHeading>{tr('ui.settings.devices.leave')}</SubHeading>
           <Group danger>
