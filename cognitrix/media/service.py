@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import logging
 import os
@@ -336,19 +337,43 @@ async def _discard_committed_artifact(artifact: Artifact) -> None:
         raise CommittedArtifactCleanupError(artifact_ref, exc) from exc
 
 
+_FETCH_LOCKS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+
+
 async def _fetch_from_group(artifact: Artifact, variant: ImageVariant) -> None:
+    """A picture of a chat synced from another of the person's devices: its
+    file is fetched from there the first time it is opened (devices/files.py),
+    one fetch at a time per file, and kept only within the chat's retained
+    image limit, like a picture made here."""
     try:
         path = variant_path(artifact, variant)
     except ValueError:
         return
     if await asyncio.to_thread(path.is_file):
         return
-    try:
-        from cognitrix.devices import files as group_files
+    from cognitrix.devices import files as group_files
 
-        await group_files.fetch_artifact(artifact, variant, path)
-    except Exception:  # noqa: BLE001 - shown as missing, as before
-        logger.debug('Could not fetch picture %s from another device', artifact.id, exc_info=True)
+    async with _shared_lock(_FETCH_LOCKS, f'{artifact.id}:{variant}'):
+        if await asyncio.to_thread(path.is_file):
+            return  # another view fetched it meanwhile
+        temp = path.with_name(f'.{path.name}.{uuid.uuid4().hex}.fetched')
+        try:
+            try:
+                if not await group_files.fetch_artifact(artifact, variant, temp):
+                    return
+            except Exception:  # noqa: BLE001 - shown as missing, as before
+                logger.debug('Could not fetch picture %s from another device', artifact.id, exc_info=True)
+                return
+            async with _shared_lock(_SESSION_LOCKS, artifact.session_id):
+                retained = await Artifact.find({'session_id': artifact.session_id}) or []
+                retained_bytes = await asyncio.to_thread(_retained_physical_bytes, retained)
+                size = await asyncio.to_thread(lambda: temp.stat().st_size)
+                if retained_bytes + size > MAX_SESSION_BYTES:
+                    raise MediaQuotaError('This session has reached its retained image storage limit')
+                await asyncio.to_thread(os.replace, temp, path)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                await asyncio.to_thread(temp.unlink)
 
 
 class MediaAssetService:

@@ -175,3 +175,35 @@ async def test_unconfirmed_stop_cancels_proxy_without_resending(manager, monkeyp
         assert manager.turn_terminal['type'] == 'error'
         assert 'confirm the stop' in manager.turn_terminal['content']
         stop.assert_awaited_once()
+
+
+async def test_regenerating_with_kept_files_elsewhere_asks_to_attach_them_again(manager, monkeypatch):
+    from cognitrix.utils import sse
+
+    forward = AsyncMock()
+    monkeypatch.setattr(turns, 'forward', forward)
+    monkeypatch.setattr(turns, 'name_of', lambda device: 'VPS')
+    monkeypatch.setattr(sse, '_kept_turn_document_ids', AsyncMock(return_value=('doc-1',)))
+    await manager._start_chat_action({'session_id': 'web-chat', 'content': 'again'}, *manager._open_turn_output())
+    assert manager.turn_terminal['type'] == 'error' and 'Attach them again' in manager.turn_terminal['content']
+    forward.assert_not_called()
+
+
+async def test_regenerating_with_kept_pictures_elsewhere_needs_a_device_that_takes_them(manager, monkeypatch):
+    from cognitrix.utils import sse
+
+    forward = AsyncMock(return_value={'type': 'turn_complete', 'session_id': 'web-chat'})
+    monkeypatch.setattr(turns, 'forward', forward)
+    monkeypatch.setattr(sse, '_kept_turn_document_ids', AsyncMock(return_value=()))
+    monkeypatch.setattr(sse, '_kept_turn_image_ids', lambda session: (('pic-1',), None))
+    await manager._start_chat_action({'session_id': 'web-chat', 'content': 'again'}, *manager._open_turn_output())
+    assert manager.turn_terminal['type'] == 'turn_complete'
+    assert forward.await_args.kwargs == {'media': True}
+
+
+async def test_two_edit_sources_are_refused_before_sending(manager, monkeypatch):
+    forward = AsyncMock()
+    monkeypatch.setattr(turns, 'forward', forward)
+    await manager._start_chat_action({'session_id': 'web-chat', 'content': 'edit', 'edit_source_artifact_id': 'p1',
+                                      'edit_source_image_index': 0}, *manager._open_turn_output())
+    forward.assert_not_called()  # shown as an error, as for a local turn

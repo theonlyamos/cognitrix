@@ -50,6 +50,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from cognitrix.devices.tables import (
+    ADDED_LATER,
     AGENT_REF_COLUMNS,
     AGENT_REF_LISTS,
     DEVICES_TABLE,
@@ -170,6 +171,9 @@ class Engine:
         self.me = str(device_id)
         self.owner = str(owner)
         self._columns: dict[str, list[str]] = {}
+        # Rows whose files kept on this device must go (deleted or made again
+        # on another device): (table, row as it was). See take_dropped().
+        self.dropped: list[tuple[str, dict[str, Any]]] = []
         self._last_ms = 0
         self._counter = 0
 
@@ -243,8 +247,64 @@ class Engine:
             for table in RULES:
                 if table in tables:
                     self._triggers(conn, table)
+            self._adopt_new_tables(conn, tables)
         finally:
             conn.close()
+
+    def row_syncs(self, table: str, row_id: str) -> bool:
+        """This row goes to the other devices of the group (and so may be
+        served to them): the owner's, not kept here (an incognito chat's, a
+        task run's), and the row it belongs to goes too."""
+        rule = RULES.get(table)
+        if rule is None:
+            return False
+        conn = self._conn()
+        try:
+            if table not in self._tables(conn):
+                return False
+            row = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (str(row_id),)).fetchone()
+            return row is not None and self._syncs(rule, row, self._single_person(conn), conn)
+        finally:
+            conn.close()
+
+    def take_dropped(self) -> list[tuple[str, dict[str, Any]]]:
+        """Rows whose local files are to be removed, since the last call."""
+        out, self.dropped = self.dropped, []
+        return out
+
+    def _adopt_new_tables(self, conn, tables: set[str]) -> None:
+        """A table this version syncs that an earlier version didn't (an
+        upgrade): its rows already here go out, and the entries other devices
+        sent for it before (kept, never applied) are applied now."""
+        known = self._meta(conn, 'tables')
+        current = sorted(t for t in RULES if t in tables)
+        if not known:
+            # First start of the sync tables (a snapshot follows on joining),
+            # or a version from before this record: only the tables added
+            # since the first release of device sync are new to it.
+            added = [t for t in current if t in ADDED_LATER]
+        else:
+            had = set(known.split(','))
+            added = [t for t in current if t not in had]
+        if added:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                single = self._single_person(conn)
+                for table in added:
+                    conn.execute(f'INSERT OR IGNORE INTO syncdirty (tbl, row_id) SELECT ?, id FROM {_q(table)} '
+                                 'WHERE id IS NOT NULL', (table,))
+                    entries = [_entry(r) for r in conn.execute(
+                        'SELECT origin, seq, hlc, tbl, row_id, body FROM synclog WHERE tbl=? AND origin<>? '
+                        'ORDER BY hlc', (table, self.me))]
+                    for entry in entries:
+                        self._apply_one(conn, RULES[table], entry, single, [])
+                self._set_meta(conn, 'tables', ','.join(current))
+                conn.execute('COMMIT')
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+        elif known != ','.join(current):
+            self._set_meta(conn, 'tables', ','.join(current))
 
     def _triggers(self, conn, table: str) -> None:
         t = _q(table)
@@ -364,8 +424,12 @@ class Engine:
         keys = row.keys()
         if any(column in keys and row[column] for column in rule.skip_if):
             return False
-        if rule.parent and conn is not None and rule.parent[1] in keys and row[rule.parent[1]]:
+        if rule.parent:
             table, column = rule.parent
+            if column not in keys or not row[column]:
+                return False  # nothing it goes with (a task run's file)
+            if conn is None:
+                return True  # checked when it was sent
             parent_rule = RULES.get(table)
             if parent_rule is None or table not in self._tables(conn):
                 return False
@@ -729,6 +793,8 @@ class Engine:
                 return
             if any(len(f) > 1 and f[1] > stamp for f in fields.values()):
                 return  # edited here after that delete
+            if row is not None and rule.copies:
+                self.dropped.append((table, dict(row)))  # its files here go too
             conn.execute(f'DELETE FROM {_q(table)} WHERE id=?', (row_id,))
             state['deleted'] = stamp
             self._save_state(conn, table, row_id, state)
@@ -832,6 +898,13 @@ class Engine:
                 conn.execute(f'INSERT INTO {_q(table)} ({", ".join(_q(n) for n in names)}) VALUES ({marks})',
                              [row_id, *changes.values()])
             else:
+                if rule.refresh and any(c in changes and c in row.keys() and changes[c] != row[c]
+                                        for c in rule.refresh[0]):
+                    # Made again elsewhere: this device's copy is out of date.
+                    self.dropped.append((table, dict(row)))
+                    for column, reset in rule.refresh[1]:
+                        if column in columns:
+                            changes[column] = reset
                 sets = ', '.join(f'{_q(c)} = ?' for c in changes)
                 conn.execute(f'UPDATE {_q(table)} SET {sets} WHERE id=?', [*changes.values(), row_id])
         # Columns this device has that the entry didn't name: remember them as

@@ -71,6 +71,194 @@ def test_a_file_an_agent_made_says_which_device_it_was_made_on(pair):  # noqa: F
     assert a.one('SELECT made_on FROM produced_files WHERE id=?', fid)[0] == 'aaaa'
 
 
+def _file(d, session_id: str, **extra) -> str:
+    fid = str(uuid.uuid4())
+    cols = {'id': fid, 'owner_id': d.owner, 'session_id': session_id, 'name': 'report.pdf',
+            'path': '/work/report.pdf', 'source': 'sandbox', 'mtime': 1.0, 'size_bytes': 10, **extra}
+    d.run(f'INSERT INTO produced_files ({", ".join(cols)}) VALUES ({", ".join("?" for _ in cols)})', *cols.values())
+    return fid
+
+
+def test_a_task_runs_files_and_an_incognito_chats_stay_on_their_device(pair):  # noqa: F811
+    a, b = pair
+    task_file = _file(a, '', task_id='task-1')
+    secret = _file(a, _session(a, incognito=1))
+    shared = _file(a, _session(a))
+    sync(a, b)
+    assert b.one('SELECT COUNT(*) FROM produced_files WHERE id IN (?, ?)', task_file, secret)[0] == 0
+    assert b.one('SELECT COUNT(*) FROM produced_files WHERE id=?', shared)[0] == 1
+    # And they are never served by id.
+    assert a.engine.row_syncs('produced_files', shared)
+    assert not a.engine.row_syncs('produced_files', task_file) and not a.engine.row_syncs('produced_files', secret)
+
+
+def test_a_files_path_stays_on_the_device_that_made_it(pair):  # noqa: F811
+    a, b = pair
+    fid = _file(a, _session(a))
+    sync(a, b)
+    assert b.one('SELECT path FROM produced_files WHERE id=?', fid)[0] in ('', None)
+    assert files.is_elsewhere(SimpleNamespace(made_on='aaaa', path=''))
+    assert not files.is_elsewhere(SimpleNamespace(made_on='aaaa', path='/work/report.pdf'))
+
+
+async def test_a_file_made_elsewhere_is_never_read_from_the_same_path_here(monkeypatch):
+    from cognitrix.produced_files import service as produced
+    from cognitrix.produced_files.models import ProducedFile
+    from cognitrix.produced_files.sources import SourceError
+
+    row = SimpleNamespace(id='f1', name='report.pdf', stored=False, storage_key='', thumb_key='', info_json='',
+                          made_on='laptop', path='', source='server', owner_id='u')
+
+    async def get(file_id):
+        return None
+
+    monkeypatch.setattr(ProducedFile, 'get', staticmethod(get))
+    monkeypatch.setattr(service_module, '_service', None)  # left the group
+    with pytest.raises(SourceError, match='another device'):
+        await produced.local_path(row)
+
+
+def test_a_file_made_again_elsewhere_drops_the_copy_kept_here(pair):  # noqa: F811
+    a, b = pair
+    fid = _file(a, _session(a))
+    sync(a, b)
+    b.engine.take_dropped()
+    b.run("UPDATE produced_files SET stored=1, storage_key='k/file/report.pdf', info_json='{}' WHERE id=?", fid)
+    b.engine.capture()
+    a.run('UPDATE produced_files SET mtime=2.0, size_bytes=20 WHERE id=?', fid)
+    sync(a, b)
+    row = b.one('SELECT * FROM produced_files WHERE id=?', fid)
+    assert row['mtime'] == 2.0 and not row['stored'] and not row['storage_key'] and not row['info_json']
+    dropped = b.engine.take_dropped()
+    assert [(t, r['id'], r['storage_key']) for t, r in dropped] == [('produced_files', fid, 'k/file/report.pdf')]
+
+
+async def test_deleting_a_picture_or_file_elsewhere_removes_the_copies_kept_here(pair, tmp_path, monkeypatch):  # noqa: F811
+    from cognitrix import artifacts as artifact_store
+    from cognitrix.produced_files import storage
+
+    a, b = pair
+    sid = _session(a)
+    aid, fid = _picture(a, sid), _file(a, sid)
+    sync(a, b)
+    b.engine.take_dropped()
+    root = tmp_path / 'pictures'
+    monkeypatch.setattr(artifact_store, '_root', lambda: root)
+    original = root / sid / f'{aid}.png'
+    original.parent.mkdir(parents=True)
+    original.write_bytes(b'png')
+    removed = []
+    monkeypatch.setattr(storage, 'remove_folder', lambda owner, file_id: removed.append((owner, file_id)))
+    a.run('DELETE FROM artifacts WHERE id=?', aid)
+    a.run('DELETE FROM produced_files WHERE id=?', fid)
+    sync(a, b)
+    await files.drop_copies(b.engine.take_dropped())
+    assert not original.exists() and removed == [('user-b', fid)]
+
+
+def test_an_upgraded_device_sends_its_chats_older_pictures(pair, monkeypatch):  # noqa: F811
+    from cognitrix.devices import tables
+
+    a, b = pair
+    for name in tables.ADDED_LATER:
+        monkeypatch.delitem(tables.RULES, name)  # the version before
+    sid = _session(a)
+    aid, fid = _picture(a, sid), _file(a, sid)
+    sync(a, b)
+    assert b.one('SELECT COUNT(*) FROM artifacts WHERE id=?', aid)[0] == 0
+    monkeypatch.undo()
+    a.run("INSERT OR REPLACE INTO syncmeta (key, value) VALUES ('tables', ?)",
+          ','.join(t for t in tables.RULES if t not in tables.ADDED_LATER))
+    a.engine.setup()  # the upgrade
+    sync(a, b)
+    assert b.one('SELECT COUNT(*) FROM artifacts WHERE id=?', aid)[0] == 1
+    assert b.one('SELECT COUNT(*) FROM produced_files WHERE id=?', fid)[0] == 1
+
+
+def test_an_upgraded_device_applies_what_it_acknowledged_before(pair, monkeypatch):  # noqa: F811
+    from cognitrix.devices import tables
+
+    a, b = pair
+    sid = _session(a)
+    aid = _picture(a, sid)
+    a.engine.capture()
+    entries = a.engine.entries_after(b.engine.vector(), limit=10_000)
+    assert any(e['t'] == 'artifacts' for e in entries)
+    saved = {name: tables.RULES.pop(name) for name in tables.ADDED_LATER}  # b is the older version
+    try:
+        b.engine.apply(entries, upto=a.engine.vector())
+    finally:
+        tables.RULES.update(saved)
+    assert b.one('SELECT COUNT(*) FROM artifacts WHERE id=?', aid)[0] == 0
+    b.run("INSERT OR REPLACE INTO syncmeta (key, value) VALUES ('tables', ?)",
+          ','.join(t for t in tables.RULES if t not in tables.ADDED_LATER))
+    b.engine.setup()  # the upgrade
+    assert b.one('SELECT user_id FROM artifacts WHERE id=?', aid)[0] == 'user-b'
+
+
+async def test_serving_a_file_checks_its_chat_syncs(two, monkeypatch):  # noqa: F811
+    from cognitrix.produced_files.models import ProducedFile
+
+    a, b, sa, sb = two
+    await _pair(sa, sb)
+    await _until(lambda: len(sa.channels) == 1 and len(sb.channels) == 1)
+    secret = _file(a, _session(a, incognito=1))
+    row = SimpleNamespace(id=secret, owner_id=sa.engine.owner, name='report.pdf')
+
+    async def get(file_id):
+        return row if file_id == secret else None
+
+    monkeypatch.setattr(ProducedFile, 'get', staticmethod(get))
+    monkeypatch.setattr(service_module, '_service', sb)
+    with pytest.raises(calls.CallError, match='No such file'):
+        await files.receive_bytes(sa.home.identity().id, 'produced_file', {'id': secret}, 1000)
+
+
+async def test_an_empty_file_comes_over(two, tmp_path, monkeypatch):  # noqa: F811
+    a, b, sa, sb = two
+    await _pair(sa, sb)
+    await _until(lambda: len(sa.channels) == 1 and len(sb.channels) == 1)
+    source = tmp_path / 'empty.txt'
+    source.write_bytes(b'')
+
+    async def serve(peer, args, send):
+        return await files._send_file(source, send, 10)  # noqa: SLF001
+
+    monkeypatch.setitem(calls.OPS, 'test_file', serve)
+    monkeypatch.setattr(service_module, '_service', sa)
+    dest = tmp_path / 'here' / 'empty.txt'
+    assert await files._receive(sb.home.identity().id, 'test_file', {}, dest, 10) == 0  # noqa: SLF001
+    assert dest.read_bytes() == b''
+
+
+async def test_two_opens_of_one_file_copy_it_once(monkeypatch, tmp_path):
+    import asyncio
+
+    from cognitrix.produced_files import service as produced
+    from cognitrix.produced_files.models import ProducedFile
+
+    row = SimpleNamespace(id='f1', name='report.pdf', stored=False, storage_key='', thumb_key='', info_json='',
+                          made_on='', path='/work/report.pdf', source='sandbox', owner_id='u')
+    copies = []
+    kept = tmp_path / 'report.pdf'
+
+    async def copy_in(r):
+        copies.append(r.id)
+        await asyncio.sleep(0.05)
+        kept.write_bytes(b'pdf')
+        r.stored, r.storage_key = True, 'k'
+        return kept
+
+    async def get(file_id):
+        return SimpleNamespace(**vars(row))
+
+    monkeypatch.setattr(produced, '_copy_in', copy_in)
+    monkeypatch.setattr(ProducedFile, 'get', staticmethod(get))
+    monkeypatch.setattr(produced, '_stored_path', lambda r: kept if r.stored else None)
+    first, second = await asyncio.gather(produced.local_path(row), produced.local_path(row))
+    assert first == second == kept and copies == ['f1']
+
+
 async def test_a_file_comes_over_in_pieces_and_is_kept_whole_or_not_at_all(two, tmp_path, monkeypatch):  # noqa: F811
     a, b, sa, sb = two
     await _pair(sa, sb)
@@ -128,20 +316,48 @@ async def test_files_made_elsewhere_are_fetched_from_their_device(two, monkeypat
         await fetch(__import__('pathlib').Path('/tmp/never-written'))
 
 
-async def test_pictures_sent_with_a_message_go_with_it(tmp_path):
-    one, two_ = tmp_path / 'a.png', tmp_path / 'notes.txt'
-    one.write_bytes(b'\x89PNG...')
-    two_.write_bytes(b'remember the milk')
-    staged = SimpleNamespace(entries=[
-        SimpleNamespace(path=one, filename='a.png', declared_mime='image/png', size_bytes=7),
-        SimpleNamespace(path=two_, filename='notes.txt', declared_mime='text/plain', size_bytes=17),
-    ])
-    sent = await turns.attached_files(staged)
-    assert [f['name'] for f in sent] == ['a.png', 'notes.txt']
-    assert base64.b64decode(sent[1]['data']) == b'remember the milk' and sent[0]['mime'] == 'image/png'
+async def test_attachments_are_fetched_in_pieces_by_the_device_they_were_offered_to(two, monkeypatch):  # noqa: F811
+    a, b, sa, sb = two
+    await _pair(sa, sb)
+    await _until(lambda: len(sa.channels) == 1 and len(sb.channels) == 1)
+    monkeypatch.setattr(files, 'CHUNK', 4)
+    laptop, vps = sa.home.identity().id, sb.home.identity().id
+    beats = []
+
+    async def beat():
+        beats.append(True)
+
+    with files.offer(vps, [b'remember the milk', b'']) as token:
+        # The VPS (running the turn) asks the laptop (which sent it).
+        monkeypatch.setattr(service_module, '_service', sb)
+        got = await files.receive_bytes(laptop, 'attachment_file', {'token': token, 'index': 0}, 100, beat)
+        assert got == b'remember the milk' and len(beats) == 5
+        assert await files.receive_bytes(laptop, 'attachment_file', {'token': token, 'index': 1}, 100) == b''
+        with pytest.raises(calls.CallError):  # more than it said
+            await files.receive_bytes(laptop, 'attachment_file', {'token': token, 'index': 0}, 5)
+        # Only the device it was offered to, only while offered.
+        monkeypatch.setattr(service_module, '_service', sa)
+        with pytest.raises(calls.CallError, match='no longer offered'):
+            await files.receive_bytes(vps, 'attachment_file', {'token': token, 'index': 0}, 100)
+    monkeypatch.setattr(service_module, '_service', sb)
+    with pytest.raises(calls.CallError, match='no longer offered'):
+        await files.receive_bytes(laptop, 'attachment_file', {'token': token, 'index': 0}, 100)
 
 
-async def test_the_device_that_runs_it_takes_them_in_and_settles_after(two, monkeypatch):  # noqa: F811
+async def test_an_edit_source_that_isnt_there_is_refused():
+    from cognitrix.media import MediaOwnership
+
+    attached = turns._Attached(MediaOwnership(session_id='c', user_id='u', agent_id='a'))  # noqa: SLF001
+    chat = SimpleNamespace(id='c', chat=[])
+    with pytest.raises(calls.CallError, match='unavailable'):
+        await attached.take('peer', 'u', chat, {'edit_source_image_index': 0}, None)
+    with pytest.raises(calls.CallError, match='exactly one'):
+        await attached.take('peer', 'u', chat, {'edit_source_image_index': 0, 'edit_source_artifact_id': 'x'}, None)
+    with pytest.raises(calls.CallError, match='over the upload limits'):
+        await attached.take('peer', 'u', chat, {'files': [{'name': 'a', 'size': 1 << 40}], 'files_token': 't'}, None)
+
+
+def _chat_turn_fakes(monkeypatch, sb, settle_result=None):
     from unittest.mock import AsyncMock
 
     from cognitrix import session_ownership
@@ -149,20 +365,18 @@ async def test_the_device_that_runs_it_takes_them_in_and_settles_after(two, monk
     from cognitrix.sessions import agent_chats
     from cognitrix.sessions.base import Session
 
-    a, b, sa, sb = two
-    await _pair(sa, sb)
-    monkeypatch.setattr(service_module, '_service', sb)
     chat = SimpleNamespace(id='chat-1', user_id=sb.engine.owner, agent_id='agent-1', chat=[], incognito=False,
                            public_link_id=None, visitor_key=None, runs_on=None, turn_on=None, turn_at=None,
                            granted_access=None)
-    taken, settled, passed = [], [], {}
+    seen = {'taken': [], 'settled': [], 'passed': {}}
 
-    async def take(self, owner, sid, files_, args):
-        taken.append([f['name'] for f in files_])
+    async def take(self, peer, owner, session, args, send):
+        seen['taken'].append([f['name'] for f in args.get('files') or []])
         self.staged = object()
 
     async def settle(self):
-        settled.append(True)
+        seen['settled'].append(True)
+        return settle_result
 
     async def capabilities(self):
         return None
@@ -177,7 +391,7 @@ async def test_the_device_that_runs_it_takes_them_in_and_settles_after(two, monk
             yield self.events[-1]
 
     def run_in_background(owner, agent, session, text, **options):
-        passed.update(options)
+        seen['passed'].update(options)
         return Run()
 
     monkeypatch.setattr(turns._Attached, 'take', take)  # noqa: SLF001
@@ -188,11 +402,96 @@ async def test_the_device_that_runs_it_takes_them_in_and_settles_after(two, monk
     monkeypatch.setattr(access, 'find_visible_agent', AsyncMock(return_value=SimpleNamespace(id='agent-1', llm=None)))
     monkeypatch.setattr(agent_chats, 'run_in_background', run_in_background)
     monkeypatch.setattr(agent_chats, 'last_reply', lambda session: 'done')
+    args = {'session_id': 'chat-1', 'agent_id': 'agent-1', 'history_revision': turns._history_revision(chat),  # noqa: SLF001
+            'text': 'look', 'attended': True, 'caller_limit': '',
+            'files': [{'name': 'a.png', 'mime': 'image/png', 'size': 4}], 'files_token': 't'}
+    return seen, args
 
-    files_ = [{'name': 'a.png', 'mime': 'image/png', 'data': 'iVBO'}]
-    terminal = await calls.OPS['chat_turn'](sa.home.identity().id, {
-        'session_id': 'chat-1', 'agent_id': 'agent-1', 'history_revision': turns._history_revision(chat),  # noqa: SLF001
-        'text': 'look', 'attended': True, 'caller_limit': '', 'files': files_}, AsyncMock())
+
+async def test_the_device_that_runs_it_takes_them_in_and_settles_before_answering(two, monkeypatch):  # noqa: F811
+    from unittest.mock import AsyncMock
+
+    a, b, sa, sb = two
+    await _pair(sa, sb)
+    monkeypatch.setattr(service_module, '_service', sb)
+    seen, args = _chat_turn_fakes(monkeypatch, sb)
+    assert calls.OPS['chat_turn_media'] is calls.OPS['chat_turn']
+    terminal = await calls.OPS['chat_turn_media'](sa.home.identity().id, args, AsyncMock())
     assert terminal['type'] == 'turn_complete'
-    assert taken == [['a.png']] and passed['force_local'] and passed['tool_context'] is not None
-    await _until(lambda: settled)
+    assert seen['taken'] == [['a.png']] and seen['passed']['force_local'] and seen['passed']['tool_context']
+    assert seen['settled'] == [True]  # before the answer, not after
+
+
+async def test_a_failed_adoption_makes_the_turn_an_error(two, monkeypatch):  # noqa: F811
+    from unittest.mock import AsyncMock
+
+    a, b, sa, sb = two
+    await _pair(sa, sb)
+    monkeypatch.setattr(service_module, '_service', sb)
+    seen, args = _chat_turn_fakes(monkeypatch, sb, settle_result=RuntimeError('disk'))
+    terminal = await calls.OPS['chat_turn_media'](sa.home.identity().id, args, AsyncMock())
+    assert terminal['type'] == 'error'
+
+
+async def test_a_device_too_old_for_attachments_says_so_instead_of_running_the_text(two, monkeypatch):  # noqa: F811
+    a, b, sa, sb = two
+    await _pair(sa, sb)
+    await _until(lambda: len(sa.channels) == 1 and len(sb.channels) == 1)
+    monkeypatch.setattr(service_module, '_service', sa)
+    monkeypatch.delitem(calls.OPS, 'chat_turn_media')
+    monkeypatch.setattr(calls, 'load', lambda: None)
+    chat = SimpleNamespace(id='chat-1', user_id=sa.engine.owner, agent_id='agent-1', chat=[], incognito=False,
+                           public_link_id=None, visitor_key=None, runs_on=None, turn_on=None, turn_at=None,
+                           granted_access=None)
+
+    async def save():
+        return None
+
+    chat.save = save
+    monkeypatch.setattr(turns, 'members', lambda: {sb.home.identity().id: {'name': 'VPS'}})
+    terminal = await turns.forward(sb.home.identity().id, chat, 'look', lambda e: None, {}, media=True)
+    assert terminal['type'] == 'error' and 'pictures and files' in terminal['content']
+
+
+async def test_a_fetched_picture_counts_toward_the_chats_image_limit(monkeypatch, tmp_path):
+    from cognitrix.artifacts import Artifact
+    from cognitrix.media import service as media
+    from cognitrix.media.types import MediaQuotaError
+
+    picture = SimpleNamespace(id='p1', session_id='chat-1')
+    dest = tmp_path / 'chat-1' / 'p1.png'
+    monkeypatch.setattr(media, 'variant_path', lambda artifact, variant: dest)
+
+    async def fetch(artifact, variant, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'x' * 10)
+        return True
+
+    async def find(query):
+        return []
+
+    monkeypatch.setattr(files, 'fetch_artifact', fetch)
+    monkeypatch.setattr(Artifact, 'find', staticmethod(find))
+    monkeypatch.setattr(media, '_retained_physical_bytes', lambda artifacts: media.MAX_SESSION_BYTES - 5)
+    with pytest.raises(MediaQuotaError):
+        await media._fetch_from_group(picture, 'original')  # noqa: SLF001
+    assert not dest.exists() and not list(dest.parent.iterdir())
+    monkeypatch.setattr(media, '_retained_physical_bytes', lambda artifacts: 0)
+    await media._fetch_from_group(picture, 'original')  # noqa: SLF001
+    assert dest.read_bytes() == b'x' * 10
+
+
+async def test_a_picture_no_device_has_isnt_asked_for_on_every_view(monkeypatch):
+    asked = []
+
+    async def candidates(session_id):
+        asked.append(session_id)
+        return []
+
+    monkeypatch.setattr(files, '_candidates', candidates)
+    monkeypatch.setattr(files, '_sync', lambda: object())
+    monkeypatch.setattr(files, '_MISSES', {})
+    picture = SimpleNamespace(id='p1', session_id='chat-1', size_bytes=1)
+    assert not await files.fetch_artifact(picture, 'original', None)
+    assert not await files.fetch_artifact(picture, 'original', None)
+    assert asked == ['chat-1']

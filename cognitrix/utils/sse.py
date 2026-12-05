@@ -826,6 +826,10 @@ class SSEManager:
             if held_by and held_by != run_on:
                 terminal = {'type': 'error', 'content': device_turns.busy_text(held_by), 'session_id': session.id}
                 return
+            if run_on and staged is None and not adopted_document_ids:
+                # Editing or regenerating a message: its files come back from
+                # this device's own record, and stay on this device.
+                adopted_document_ids = await _kept_turn_document_ids(session)
             if run_on and adopted_document_ids:
                 # Files kept from an earlier message are on this device only.
                 terminal = {'type': 'error', 'session_id': session.id, 'content': (
@@ -872,15 +876,29 @@ class SSEManager:
                 options = {k: action[k] for k in ('reasoning_effort', 'fast_mode', 'timezone', 'chat_model', 'swarm')
                            if action.get(k) is not None}
                 options.update(attended=True, caller_limit='', bypass_permissions=bool(action.get('bypass_permissions')))
-                # Pictures and files sent with the message go with it.
-                if staged is not None:
-                    options['files'] = await device_turns.attached_files(staged)
+                # Pictures and files sent with the message go with it: the
+                # bytes checked when they were uploaded, fetched by that
+                # device a piece at a time (devices/files.py).
+                from cognitrix.devices import files as device_files
+                from cognitrix.media.staging import _preflight_staged_entries
+
+                if selected_id and selected_image_index is not None:
+                    raise MediaValidationError('Select exactly one image edit source')
+                pinned = await asyncio.to_thread(_preflight_staged_entries, staged) if staged is not None else []
+                if pinned:
+                    options['files'] = [{'name': p.staged.filename, 'mime': p.staged.declared_mime,
+                                         'size': len(p.snapshot)} for p in pinned]
                 if selected_image_index is not None:
                     options['edit_source_image_index'] = selected_image_index
                 if selected_id:
                     options['edit_source_artifact_id'] = str(selected_id)
-                terminal = await self._wait_for_remote_turn(run, device_turns.forward(
-                    run_on, session, action.get('content') or '', emit, options))
+                kept_ids, kept_selected = _kept_turn_image_ids(session) if staged is None else ((), None)
+                media = bool(pinned or selected_id or selected_image_index is not None or kept_ids or kept_selected)
+                with device_files.offer(run_on, [p.snapshot for p in pinned]) as token:
+                    if pinned:
+                        options['files_token'] = token
+                    terminal = await self._wait_for_remote_turn(run, device_turns.forward(
+                        run_on, session, action.get('content') or '', emit, options, **({'media': True} if media else {})))
                 got_remote_terminal = True
                 return
 

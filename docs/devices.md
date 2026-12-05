@@ -117,8 +117,10 @@ remembers the pick, on every device.
   wait for it to reconnect. If a connection breaks during a turn, check the
   chat history and any work already done before retrying.
 - Pictures and files you attach go with the message to that device, and the
-  agent there works with them as usual. Files kept from an earlier message
-  stay on the device they were sent from: attach them again.
+  agent there works with them as usual. That device needs this version or
+  later: an older one says it needs an update instead of running the text
+  alone. Editing or regenerating a message brings its pictures back; its
+  other files stay on the device they were sent from: attach them again.
 - Use **This device** for task creation.
   Incognito chats run where you open them. Choose either a paired computer
   or a remote execution device for a chat.
@@ -126,6 +128,28 @@ remembers the pick, on every device.
 Agents can do the same: **Start Chat** takes a `device`, and **Run On Device**
 lists your devices and starts work on one (for a folder, app or key only that
 device has). Neither asks first: the work stays on your own devices.
+
+## A chat's files
+
+Folders and files don't sync. A chat's own files do, when you open them:
+
+- the pictures in a chat (ones you sent, ones its agent drew) come from the
+  device the chat runs on, or another of your devices that's online and has
+  them, the first time you open them. Each device makes its own thumbnails,
+  and fetched pictures count toward the chat's image limit there.
+- a file an agent made (shown as a card in its reply, or under Files) comes
+  from the device it was made on, which gets it from its own sandbox or
+  paired PC if need be. Only opening, previewing or downloading it fetches
+  it; seeing its card doesn't. If that device is offline, opening it says
+  so: try again once it's back. Where a file sits on that device stays there.
+
+Once fetched, a file is kept on the device you opened it on, like one made
+there. When the agent makes it again, or you delete it (or its chat) on any
+device, the copies kept on your other devices go too. Files of incognito
+chats and of task runs stay where they are, and are never sent.
+
+A device updating to this version sends the pictures and files of chats it
+had already synced, and takes in the ones it was sent before.
 
 ## Not yet
 

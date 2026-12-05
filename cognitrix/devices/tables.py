@@ -64,8 +64,17 @@ class Rule:
     # devices/homes.py): set to the device that first sends the row.
     home: str = ''
     # (table, column): the row goes only with the row it belongs to (a chat's
-    # pictures go only where the chat does, never an incognito chat's).
+    # pictures go only where the chat does, never an incognito chat's). A row
+    # with no parent at all (a task run's file) stays on its device.
     parent: tuple[str, str] | None = None
+    # The row names files this device keeps for it (a fetched copy, a
+    # thumbnail): when another device deletes the row, they are removed here
+    # too (devices/files.py drop_copies).
+    copies: bool = False
+    # (columns, resets): when another device changes one of these columns (the
+    # file was made again), this device's own copy is out of date: its local
+    # columns are reset and the copy removed, so it is fetched again.
+    refresh: tuple[tuple[str, ...], tuple[tuple[str, Any], ...]] | None = None
 
 
 @cache
@@ -228,13 +237,23 @@ RULES: dict[str, Rule] = {r.table: r for r in (
     # that has them when they are opened (devices/files.py). A thumbnail is
     # made by each device for itself. A task run's pictures stay with the run.
     Rule('artifacts', owner='user_id', local=frozenset({'thumbnail_storage_key'}), skip_if=('run_id',),
-         parent=('sessions', 'session_id')),
+         parent=('sessions', 'session_id'), copies=True),
     # Each device keeps its own copy (stored, storage_key, thumb_key); a
-    # paired PC's id is this install's. ``made_on``: the device it was made on.
+    # paired PC's id is this install's. ``path`` is where the file is on the
+    # device that made it (``made_on``), meaningless anywhere else: another
+    # device only ever fetches it from there. A task run's files stay put.
     Rule('produced_files', owner='owner_id',
-         local=frozenset({'stored', 'storage_key', 'thumb_key', 'device_id', 'info_json'}),
-         home='made_on', parent=('sessions', 'session_id')),
+         local=frozenset({'stored', 'storage_key', 'thumb_key', 'device_id', 'info_json', 'path'}),
+         home='made_on', parent=('sessions', 'session_id'), skip_if=('task_id',), copies=True,
+         refresh=(('mtime', 'size_bytes', 'made_on'),
+                  (('stored', 0), ('storage_key', ''), ('thumb_key', ''), ('info_json', '')))),
 )}
+
+
+# Tables synced since a later version than the first: a device that upgrades
+# sends its rows of them and applies what other devices sent before
+# (Engine._adopt_new_tables). Add each newly synced table here.
+ADDED_LATER = frozenset({'artifacts', 'produced_files'})
 
 
 def rule(table: str) -> Rule | None:

@@ -184,6 +184,7 @@ class DeviceSync:
         me = self.home.identity()
         self.engine = Engine(self.db_path(), me.id, str(group.get('owner') or ''))
         await asyncio.to_thread(self.engine.setup)
+        await self._drop_copies()
         await self._start_listener()
         await self._publish_self()
         if self._db_path is None:
@@ -589,7 +590,7 @@ class DeviceSync:
                     result = await handler(peer, args, send_event)
                 finally:
                     calls.serving_device.reset(token)
-            if name == 'chat_turn' and isinstance(result, dict):
+            if name in ('chat_turn', 'chat_turn_media') and isinstance(result, dict):
                 # Another message may be sent as soon as this reply arrives.
                 # Deliver the executor's saved history before its terminal event.
                 try:
@@ -663,7 +664,20 @@ class DeviceSync:
             await asyncio.sleep(2)
             await self._claim_chats(None)
 
+    async def _drop_copies(self) -> None:
+        """Files kept here for rows another device deleted or made again."""
+        dropped = self.engine.take_dropped() if self.engine is not None else []
+        if not dropped:
+            return
+        from cognitrix.devices import files
+
+        try:
+            await files.drop_copies(dropped)
+        except Exception:  # noqa: BLE001 - left for the next delete or the quota
+            logger.exception('Could not remove local copies of synced files')
+
     async def _after_apply(self, entries: list[dict[str, Any]]) -> None:
+        await self._drop_copies()
         tables = {e['t'] for e in entries}
         if DEVICES_TABLE in tables:
             await self._check_still_member()
