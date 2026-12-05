@@ -24,6 +24,9 @@ and catches up when it is back.
      starts while the other device is approving the join, the join waits for
      it to finish and pauses new starts for your tasks. Previous run details
      remain accessible on the device that ran them.
+     Saved sign-ins are replaced too, except ones kept on this device only;
+     provider keys kept here stay, and the other provider keys here wait for
+     the group's instead of going out.
 3. Both devices show a four-digit **check number**. If they match, choose
    **Allow** on the first device.
 
@@ -67,17 +70,64 @@ pairing and syncing over the tailnet work there too.
 ## What syncs and what stays on each device
 
 Syncs: agents, teams, projects, personal skills, chats and their messages,
-chat search, memories and memory cards, tasks and their triggers, and personal
-memory, proactivity and theme settings.
+chat search, memories and memory cards, tasks and their triggers, personal
+memory, proactivity and theme settings, saved sign-ins, and the provider keys
+of **Settings › Models and keys**.
 
 Stays on each device: working folders and their paths, the sandbox, coding
 agent CLI sign-ins, running processes, which computer a chat runs on and the
 sites and tools allowed for that chat, incognito chats, a public link's
 visitor chats, and sharing on a server (an agent shared with everyone there,
 memory shared with the team): those mean other people on that install. A
-provider key the server holds or held (Settings › Models and keys, including
-one since replaced) stays too, in sub-agents as well; each device uses its
-own. A key you typed for an agent goes with the agent.
+key you typed for an agent goes with the agent.
+
+## Keys and saved sign-ins
+
+Saved sign-ins and provider keys go to your other devices sealed with the
+group key: a key only the devices of your group hold, made when the group is.
+On each device they are kept sealed with that install's own key as before,
+and they never sit in the sync log (which keeps changes for devices that are
+away) any other way than sealed for the group.
+
+To keep one on a single device, choose **Keep on this device only** on the
+sign-in, or **Keep here only** next to the provider key. It then doesn't go
+to your other devices, and theirs doesn't replace it. A sign-in kept here
+wins over one of the same name from another device: agents, sandbox
+commands and Http Request all use the one kept here, and the values of both are
+hidden in what agents see. Turning it on later stops sharing its changes; a
+copy already on another device stays there until you remove it there, and
+removing the one kept here doesn't remove theirs. Turning it off again sends
+this device's value to the others. **Keep here only** works before a key is
+saved and before the device joins a group, so a key meant to stay never goes
+out first.
+
+Only the model providers' keys of Models and keys are shared: the Connected
+Apps OAuth clients and other services' keys in the same file stay where they
+are. A key changed with `cognitrix keys` while the app runs goes out too.
+
+A sign-in or key this device can't open (its data folder was restored without
+its secrets key) is never sent as empty or taken for a removal: the group's
+copy mends it here when there is one.
+
+Updating a device that already syncs sends the sign-ins saved before the
+update, and applies the ones the other devices sent while it couldn't yet.
+
+When two devices have a different key for the same provider, the newest
+change wins on both, as with anything else. Removing a key on one device
+removes it on the others, unless they keep their own.
+
+Provider keys are shared only where they are your own: on an install with
+just you, or one where you are an admin (and your account is still there and
+enabled). On a team server they belong to
+whoever runs it, so they stay there.
+
+Removing a device makes a new group key that the removed device never gets,
+so what you save or change after that is out of its reach. What it already
+had, it keeps: replace any key you don't want it to have.
+The new key names the device it must never reach, so another device that hears
+of the key before it hears of the removal stops syncing with that device and
+never passes the key on. A device that joins gets the group's keys with its
+welcome.
 
 When two devices change the same thing while apart, each field keeps the newest
 change. Chat messages from both devices are all kept, in the same order on
@@ -192,8 +242,7 @@ had already synced, and takes in the ones it was sent before.
 
 ## Not yet
 
-Coming in the next phases: keys and saved sign-ins sealed for the group, a
-chat's own files (attachments and files its agent makes) fetched from the
-device that has them, using a paired device as a computer, and moving today's
-paired PCs over. Until then [Pair your PC](pair-your-pc.md) still works as
-before.
+Coming in the next phases: task home devices with take-over, a chat's own
+files fetched from the device that has them, using a paired device as a
+computer, and moving today's paired PCs over. Until then
+[Pair your PC](pair-your-pc.md) still works as before.

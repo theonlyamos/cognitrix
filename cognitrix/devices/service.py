@@ -17,7 +17,7 @@ import secrets
 import time
 from typing import Any
 
-from cognitrix.devices import calls, routes, wire
+from cognitrix.devices import calls, routes, sealed, wire
 from cognitrix.devices import identity as ident
 from cognitrix.devices.automation_budget import BudgetRequests, BudgetUnavailable, handoff, prepare_group
 from cognitrix.devices.engine import Engine
@@ -80,6 +80,8 @@ class DeviceSync:
                  home: ident.Home | None = None):
         self._db_path = db_path
         self.home = home or ident.home()
+        # This device's group keys (devices/sealed.py), beside its identity.
+        self.keyring = sealed.Keyring(self.home.folder())
         self.host = host if host is not None else os.environ.get('COGNITRIX_DEVICES_HOST', '0.0.0.0')
         self.port_wanted = port
         self.port = 0
@@ -193,7 +195,7 @@ class DeviceSync:
         owner = str(group['owner'])
         operation = str(group.get('fresh_operation') or f"{group['id']}:{group.get('joined_at', '')}")
         path = self.db_path()
-        engine = Engine(path, self.home.identity().id, owner)
+        engine = Engine(path, self.home.identity().id, owner, self.keyring)
         await asyncio.to_thread(engine.setup)
         if await asyncio.to_thread(fresh_join.pause_starts, path, owner, operation):
             self._preparing_group = True
@@ -207,6 +209,12 @@ class DeviceSync:
                 while await asyncio.to_thread(fresh_join.busy, path, owner):
                     await asyncio.sleep(0.5)
             await asyncio.to_thread(engine.drop_owned, operation)
+            if self._db_path is None:
+                # Provider keys live in a file, not in the rows just cleared:
+                # the ones here wait for the group's instead of going out.
+                from cognitrix.devices import provider_keys
+
+                await asyncio.to_thread(provider_keys.hold_for_fresh_join)
         self.join.pop('waiting_for_runs', None)
         self.home.save_group({k: v for k, v in group.items() if k not in ('fresh_pending', 'fresh_operation')})
         return True
@@ -265,7 +273,9 @@ class DeviceSync:
         me = self.home.identity()
         self.group_removed = False
         self._preparing_group = True
-        self.engine = Engine(self.db_path(), me.id, str(group.get('owner') or ''))
+        self.engine = Engine(self.db_path(), me.id, str(group.get('owner') or ''), self.keyring)
+        # Saved sign-ins and provider keys travel sealed with the group key.
+        await asyncio.to_thread(self.keyring.ensure, str(group.get('id') or ''))
         await asyncio.to_thread(self.engine.setup)
         await asyncio.to_thread(self.engine.resume_group, group['id'])
         await asyncio.to_thread(prepare_group, self.engine, group['id'])
@@ -281,6 +291,9 @@ class DeviceSync:
             self.next_try.clear()
         await self._drop_copies()
         self._closing = False
+        from cognitrix.devices import provider_keys
+
+        provider_keys.install()
         await self._start_listener()
         await self._publish_self()
         if self._db_path is None:
@@ -289,7 +302,8 @@ class DeviceSync:
             chat_merge.set_active(True)
         if starting:
             self._tasks = [asyncio.create_task(self._capture_loop()), asyncio.create_task(self._dial_loop()),
-                           asyncio.create_task(self._repair_chats())]
+                           asyncio.create_task(self._repair_chats()),
+                           asyncio.create_task(provider_keys.changed_here())]
         self._preparing_group = False
 
     async def _publish_self(self) -> None:
@@ -411,8 +425,10 @@ class DeviceSync:
         rows = {d['id']: d for d in await asyncio.to_thread(self.engine.devices)}
         member = rows.get(peer)
         if (peer in self.removed_peers or not member or member.get('removed_at')
-                or member.get('public_key') != channel.peer.get('pub') or not self._current(group_id, generation)):
-            # Removed (or the group changed) while this handshake ran.
+                or member.get('public_key') != channel.peer.get('pub') or not self._current(group_id, generation)
+                or await asyncio.to_thread(self.keyring.barred, peer, str(member.get('added_at') or ''))):
+            # Removed (or the group changed) while this handshake ran, or a
+            # group key says it was taken out before the removal got here.
             await channel.close()
             return
         current = self.channels.get(peer)
@@ -431,6 +447,8 @@ class DeviceSync:
         try:
             if current is not None:
                 await self._close_channel(peer, current)
+            # Every group key first, so whatever comes next opens there.
+            await channel.send({'t': 'keys', 'keys': await self._keys_for(peer)})
             await channel.send({'t': 'have', 'v': await asyncio.to_thread(self.engine.vector),
                                 'needs': await asyncio.to_thread(self.engine.needs)})
             while True:
@@ -571,6 +589,45 @@ class DeviceSync:
                     if msg.get('left') is True or vector.get(origin, 0) >= seq:
                         self._saw_leave.add(peer)
             self._remember(peer, synced=True)
+        elif kind == 'keys':
+            if await asyncio.to_thread(self.keyring.learn, msg.get('keys')):
+                # A new key may say a device was taken out before its removal
+                # reaches this one: stop syncing with it from now.
+                await self._drop_barred()
+                await self._share_keys(but=peer)
+                # Values that couldn't be opened before: ask for them again.
+                needs = await asyncio.to_thread(self.engine.needs)
+                if needs:
+                    await channel.send({'t': 'need', 'items': [list(n) for n in needs]})
+
+    async def _share_keys(self, but: str | None = None) -> None:
+        """Tell the connected devices every group key they may have, before
+        anything sealed with a new one goes to them."""
+        for peer, channel in list(self.channels.items()):
+            if peer != but:
+                with contextlib.suppress(Exception):
+                    await channel.send({'t': 'keys', 'keys': await self._keys_for(peer)})
+
+    async def _keys_for(self, peer: str) -> list[dict[str, Any]]:
+        """The group keys that may go to ``peer``: none to a removed device,
+        and never one made when it was taken out."""
+        row = next((d for d in await asyncio.to_thread(self.engine.devices) if d['id'] == peer), None) \
+            if self.engine is not None else None
+        if row is None or row.get('removed_at') or peer in self.removed_peers:
+            return []
+        return await asyncio.to_thread(self.keyring.keys_for, peer, str(row.get('added_at') or ''))
+
+    async def _drop_barred(self) -> None:
+        if self.engine is None:
+            return
+        rows = {d['id']: d for d in await asyncio.to_thread(self.engine.devices)}
+        for peer in list(self.channels):
+            added = str((rows.get(peer) or {}).get('added_at') or '')
+            if await asyncio.to_thread(self.keyring.barred, peer, added):
+                self.removed_peers.add(peer)
+                channel = self.channels.get(peer)
+                if channel is not None:
+                    await self._close_channel(peer, channel)
 
     # -- calls to other devices ------------------------------------------------
 
@@ -947,7 +1004,13 @@ class DeviceSync:
         self.home.save_settings(settings)
 
     async def _capture_loop(self) -> None:
+        from cognitrix.devices import provider_keys
+
         while True:
+            if self._db_path is None:
+                # `cognitrix keys` writes the key file while the app runs.
+                with contextlib.suppress(Exception):
+                    await provider_keys.check_file()
             try:
                 async with self.lock:
                     if self.group_removed:
@@ -1189,7 +1252,8 @@ class DeviceSync:
             await pairing.channel.send({'t': 'denied'})
             return
         await pairing.channel.send({'t': 'welcome', 'group': group_id,
-                                    'devices': await asyncio.to_thread(self.engine.devices)})
+                                    'devices': await asyncio.to_thread(self.engine.devices),
+                                    'keys': await self._keys_for(str(peer['device']))})
         with contextlib.suppress(Exception):
             await asyncio.wait_for(pairing.channel.recv(), 30)
         self._wake.set()
@@ -1322,7 +1386,7 @@ class DeviceSync:
             # A removed device joining a group: nothing of the old group's
             # log or members may reach the new one.
             await self._forget_group()
-        engine = Engine(self.db_path(), me.id, str(user_id))
+        engine = Engine(self.db_path(), me.id, str(user_id), self.keyring)
         await asyncio.to_thread(engine.setup)
         for row in devices:
             if not isinstance(row, dict) or not row.get('id') or not row.get('public_key'):
@@ -1344,6 +1408,8 @@ class DeviceSync:
         else:
             self.home.save_group(group)
         await asyncio.to_thread(engine.snapshot)
+        # The group's keys come with the welcome, so this device makes none.
+        await asyncio.to_thread(self.keyring.join, str(answer.get('group')), answer.get('keys'))
         with contextlib.suppress(Exception):
             await pairing.channel.send({'t': 'joined'})
         await pairing.channel.close()
@@ -1372,6 +1438,18 @@ class DeviceSync:
         channel = self.channels.get(device_id)
         if channel:
             await self._close_channel(device_id, channel)
+        # The removal goes out first, then a new group key the removed device
+        # never gets: what's saved from now on is out of its reach. The key
+        # itself says so too, for a device that hears of it before the removal.
+        async with self.lock:
+            captured = await asyncio.to_thread(self.engine.capture)
+        if captured:
+            await self._push(captured)
+            for channel in list(self.channels.values()):
+                with contextlib.suppress(Exception):
+                    await self._finish_live_send(channel)
+        await asyncio.to_thread(self.keyring.new_key, await asyncio.to_thread(self.engine.devices))
+        await self._share_keys()
         self._wake.set()
 
     async def leave(self, user_id: str) -> list[str]:
@@ -1536,12 +1614,20 @@ class DeviceSync:
             except DeviceError:
                 path = ''  # sync never ran on this database: nothing of it to clear
             if path:
-                engine = Engine(path, self.home.identity().id, str(group.get('owner') or ''))
+                engine = Engine(path, self.home.identity().id, str(group.get('owner') or ''), self.keyring)
         if engine is not None:
             async with self.lock:
                 await asyncio.to_thread(engine.teardown, pause_tasks=bool(group and not group.get('tasks_paused')),
                                         group_id=group.get('id'))
         self.engine = None
+        # The keys first: a device stopped between the two finds no group
+        # with keys left of it (and keys of another group are dropped at
+        # the next start anyway, see Keyring.ensure).
+        await asyncio.to_thread(self.keyring.forget)
+        if self._db_path is None:
+            from cognitrix.devices import provider_keys
+
+            await asyncio.to_thread(provider_keys.forget_group)
         self.home.leave_group()
         self.group_removed = False
         self._catchup_peers.clear()

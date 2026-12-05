@@ -29,8 +29,9 @@ with the team) are about the people on one install, so they stay local: the
 same flag would mean a different audience on another install.
 
 Tables not listed here stay on their device. Task definitions and triggers
-sync alongside the person's agents, chats and settings. Task run history,
-applications, artifacts, files and keys stay on their install.
+sync alongside the person's agents, chats and settings, and so do saved
+sign-ins and provider keys (sealed for the group). Task run history,
+applications, artifacts and files stay on their install.
 """
 from __future__ import annotations
 
@@ -72,6 +73,9 @@ class Rule:
     # file was made again), this device's own copy is out of date: its local
     # columns are reset and the copy removed, so it is fetched again.
     refresh: tuple[tuple[str, ...], tuple[tuple[str, Any], ...]] | None = None
+    # Columns holding a value sealed with this install's secret box (a saved
+    # sign-in): they travel sealed with the group key (devices/sealed.py).
+    sealed: frozenset[str] = field(default_factory=frozenset)
     # Set these only when first exporting an existing local row.
     device_defaults: tuple[str, ...] = ()
     # A change to any member publishes the entire tuple with the same clock.
@@ -327,6 +331,13 @@ RULES: dict[str, Rule] = {r.table: r for r in (
     Rule('proactivity_days', owner='user_id', device_defaults=('device_id',)),
     Rule('reviewed_sources', owner='user_id', match=('source_kind', 'source_id'),
          local=frozenset({'title', 'outcome', 'run_id'})),
+    # Saved sign-ins, sealed for the group on the way (devices/sealed.py). One
+    # kept on this device only never leaves it; when it was used last is the
+    # device's own. Two devices that saved one by the same name end with one.
+    Rule('credentials', owner='owner_id', sealed=frozenset({'secret'}), local=frozenset({'last_used_at'}),
+         match=('name',), skip_if=('device_only',)),
+    # Provider keys of Settings › Models and keys (devices/provider_keys.py).
+    Rule('shared_provider_keys', owner='owner_id', sealed=frozenset({'secret'}), match=('provider',)),
 )}
 
 
@@ -334,3 +345,7 @@ def rule(table: str) -> Rule | None:
     return RULES.get(table)
 
 
+# Tables that only carry things to the current group (provider keys, whose
+# real home is provider_keys.json): emptied when the device leaves it, so
+# nothing of one group's reaches the next.
+GROUP_ONLY_TABLES = ('shared_provider_keys',)

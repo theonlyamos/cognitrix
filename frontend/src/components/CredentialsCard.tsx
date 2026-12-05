@@ -26,12 +26,17 @@ interface Draft {
   /** As it was when the form opened: an edit sends it only when it changed,
    *  so saving a new password doesn't widen where it may be typed. */
   wasInBrowser: boolean;
+  /** Kept on this device: it doesn't go to the person's other devices. */
+  deviceOnly: boolean;
+  wasDeviceOnly: boolean;
 }
 
 const EMPTY: Draft = {
   id: null, name: '', kind: 'token', description: '', hosts: '', header: '', value: '', username: '', password: '',
   useInBrowser: false,
   wasInBrowser: false,
+  deviceOnly: false,
+  wasDeviceOnly: false,
 };
 
 function draftFrom(c: Credential): Draft {
@@ -47,6 +52,8 @@ function draftFrom(c: Credential): Draft {
     password: '',
     useInBrowser: Boolean(c.use_in_browser),
     wasInBrowser: Boolean(c.use_in_browser),
+    deviceOnly: Boolean(c.device_only),
+    wasDeviceOnly: Boolean(c.device_only),
   };
 }
 
@@ -85,6 +92,7 @@ export function CredentialsCard() {
         await updateCredential(draft.id, {
           ...common,
           ...(draft.useInBrowser !== draft.wasInBrowser ? { use_in_browser: draft.useInBrowser } : {}),
+          ...(draft.deviceOnly !== draft.wasDeviceOnly ? { device_only: draft.deviceOnly } : {}),
           ...(draft.kind === 'token'
             ? (draft.value ? { value: draft.value } : {})
             : { username: draft.username, ...(draft.password ? { password: draft.password } : {}) }),
@@ -95,6 +103,7 @@ export function CredentialsCard() {
           kind: draft.kind,
           ...common,
           use_in_browser: draft.useInBrowser,
+          ...(draft.deviceOnly ? { device_only: true } : {}),
           ...(draft.kind === 'token' ? { value: draft.value } : { username: draft.username, password: draft.password }),
         });
       }
@@ -155,6 +164,7 @@ export function CredentialsCard() {
                 {c.use_in_browser
                   ? tr('ui.credentialsCard.typedOnSites', { sites: (c.browser_hosts ?? []).join(', ') })
                   : ''}
+                {c.device_only ? tr('ui.credentialsCard.onThisDeviceOnly') : ''}
                 {c.last_used_at ? tr('ui.credentialsCard.lastUsedLastUsedAt', { last_used_at: c.last_used_at }) : tr('ui.credentialsCard.notUsedYet')}
               </p>
               {c.description && <p className="mt-0.5 text-[12px] text-fg-dim">{c.description}</p>}
@@ -239,6 +249,20 @@ function CredentialForm({ draft, setDraft, busy, onSave, onCancel }: {
           <span className="block text-[13px] font-medium">{tr('ui.credentialsCard.agentsMayTypeItInto')}</span>
           <span className="mt-0.5 block text-[12px] leading-relaxed text-fg-dim">
             {tr('ui.credentialsCard.theyTypeItIntoThe')}
+          </span>
+        </span>
+      </label>
+      <label className="flex cursor-pointer items-start gap-2.5 rounded border border-line bg-panel-2 px-3 py-2.5">
+        <input
+          type="checkbox"
+          checked={draft.deviceOnly}
+          onChange={(e) => set({ deviceOnly: e.target.checked })}
+          className="mt-[3px] accent-[var(--accent)]"
+        />
+        <span className="min-w-0">
+          <span className="block text-[13px] font-medium">{tr('ui.credentialsCard.keepOnThisDevice')}</span>
+          <span className="mt-0.5 block text-[12px] leading-relaxed text-fg-dim">
+            {tr('ui.credentialsCard.keepOnThisDeviceHint')}
           </span>
         </span>
       </label>

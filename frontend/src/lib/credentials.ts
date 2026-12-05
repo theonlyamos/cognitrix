@@ -19,6 +19,8 @@ export interface Credential {
   use_in_browser?: boolean;
   /** ...on these sites only (some of allowed_hosts). */
   browser_hosts?: string[];
+  /** Kept on this device: not shared with the person's other devices. */
+  device_only?: boolean;
   /** What an agent writes to use it, e.g. {{secret:GITHUB_TOKEN}}. */
   placeholder: string;
 }
@@ -33,6 +35,7 @@ export interface CredentialInput {
   username?: string;
   password?: string;
   use_in_browser?: boolean;
+  device_only?: boolean;
 }
 
 export type CredentialUpdate = Partial<Omit<CredentialInput, 'name' | 'kind'>>;
