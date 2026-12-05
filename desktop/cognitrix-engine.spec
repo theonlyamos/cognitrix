@@ -5,6 +5,7 @@
 # --onedir rather than --onefile: a one-file build unpacks itself to a temp
 # folder on every start, and the task worker re-runs this same executable, so
 # that cost would be paid twice per task run.
+import sys
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules, copy_metadata
@@ -56,6 +57,35 @@ a = Analysis(
     # which reads their source; ship the .py files next to the bytecode.
     module_collection_mode={'inflect': 'pyz+py', 'typeguard': 'pyz+py'},
 )
+
+
+def _openssl_cryptography_links(found):
+    """One OpenSSL in the bundle: the one cryptography was built against.
+
+    Where cryptography has no ready-made wheel (Intel Macs) it is built
+    against the machine's OpenSSL, which is newer than the copy Python's own
+    ssl module brings. Both are called libssl.3.dylib and only one fits in the
+    folder; the older one lacks functions cryptography needs, while Python's
+    ssl module runs on either. Which one PyInstaller kept depended on the
+    order it met them in.
+    """
+    if sys.platform != 'darwin':
+        return found
+    try:
+        from PyInstaller.depend import bindepend
+        from cryptography.hazmat.bindings import _rust
+
+        linked = {
+            Path(path).name: str(path)
+            for _, path in bindepend.get_imports(_rust.__file__)
+            if path and Path(path).name.startswith(('libssl.', 'libcrypto.'))
+        }
+    except Exception:
+        return found
+    return [(dest, linked.get(Path(dest).name, source), kind) for dest, source, kind in found]
+
+
+a.binaries = _openssl_cryptography_links(a.binaries)
 pyz = PYZ(a.pure)
 exe = EXE(
     pyz,

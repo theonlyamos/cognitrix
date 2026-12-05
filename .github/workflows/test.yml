@@ -76,6 +76,7 @@ jobs:
   # SQLite files; COGNITRIX_TEST_DATABASE_URL points those at the server
   # instead (tests/conftest.py).
   databases:
+    name: databases (${{ matrix.database }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
