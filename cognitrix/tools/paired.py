@@ -13,6 +13,10 @@ One tool, one ``action``:
 - ``rename``: a new name for one computer.
 - ``unpair``: forget a computer; it is told and forgets its token. The
   approval policy asks first (``destructive_ops``).
+- ``use``: work on a computer in this chat from its next turn, like the
+  computer chip in the chat box (``computer='sandbox'`` goes back). To work on a
+  computer straight away, Start Chat takes a ``computer`` too: that chat works
+  there with the usual shell and file tools, and reports back.
 - ``deny_request``: turn down a computer asking to pair over the tailnet.
 - ``approve_request``: let one in. The person approves this exact call on its
   card every time (no remembered answer, reviewer or auto-approve stands in,
@@ -36,7 +40,8 @@ from cognitrix.tools.utils import ToolOutcome
 
 PAIRED_TOOL_CATEGORY = 'computers'
 TOOL_NAME = 'manage_paired_computers'
-ACTIONS = ('list', 'pair_code', 'rename', 'unpair', 'deny_request', 'approve_request')
+ACTIONS = ('list', 'pair_code', 'rename', 'unpair', 'use', 'deny_request', 'approve_request')
+SANDBOX = ('', 'sandbox', 'none', 'default')
 RISK_CATEGORY = 'paired_computer'
 
 
@@ -113,6 +118,20 @@ async def _find(user_id: str, which: str):
     return None, f'No paired computer called {which}. The list action shows them.'
 
 
+async def pick_computer(user_id: str, which: str):
+    """A computer a chat can work on: (device, '') or (None, why not)."""
+    from cognitrix.computer.paired import is_browser
+
+    device, why = await _find(user_id, which)
+    if device is None:
+        return None, why
+    if is_browser(device):
+        from cognitrix.browser import companion_on
+        if not companion_on():
+            return None, 'Linked browsers are switched off on this server.'
+    return device, ''
+
+
 async def _account(user_id: str) -> str:
     try:
         from cognitrix.models import User
@@ -126,7 +145,8 @@ async def _account(user_id: str) -> str:
 
 
 async def perform(user_id: str, action: str, computer: str = '', name: str = '',
-                  request_id: str = '', approved: bool = False, approval_sid: str = '') -> dict[str, Any]:
+                  request_id: str = '', approved: bool = False, approval_sid: str = '',
+                  session_id: str = '') -> dict[str, Any]:
     """Do it in this (web) process: {ok, code, text}."""
     from cognitrix.computer.paired import store
 
@@ -181,6 +201,9 @@ async def perform(user_id: str, action: str, computer: str = '', name: str = '',
         return {'ok': True, 'code': '', 'text': f'Unpaired {device.name}. It was told and forgot its token; '
                                                  'pairing it again needs a new code.'}
 
+    if action == 'use':
+        return await _use(user_id, session_id, computer)
+
     if action == 'deny_request':
         try:
             item = await store.decide_request(user_id, str(request_id or '').strip(), False)
@@ -208,12 +231,43 @@ async def perform(user_id: str, action: str, computer: str = '', name: str = '',
     return fail('bad_action', f"Unknown action {action!r}. Use one of: {', '.join(ACTIONS)}.")
 
 
+async def _use(user_id: str, session_id: str, computer: str) -> dict[str, Any]:
+    """Switch this chat's computer, like the person's computer chip (from the next turn)."""
+    from cognitrix.sessions.base import Session
+
+    def fail(code: str, text: str) -> dict[str, Any]:
+        return {'ok': False, 'code': code, 'text': text}
+
+    session = await Session.get(session_id) if session_id else None
+    if session is None or str(getattr(session, 'user_id', '')) != str(user_id):
+        return fail('no_chat', 'This only works inside a saved chat of the person.')
+    if getattr(session, 'run_id', None):
+        return fail('task_run', "A task run's computer can't be changed. Start Chat with a computer instead.")
+    device = None
+    if str(computer or '').strip().lower() not in SANDBOX:
+        device, why = await pick_computer(user_id, computer)
+        if device is None:
+            return fail('not_found', why)
+    new = str(device.id) if device is not None else None
+    if str(session.computer or '') != str(new or ''):
+        from cognitrix.browser.act import without_sites
+        session.granted_access = without_sites(getattr(session, 'granted_access', None))
+    session.computer = new
+    await session.save()
+    if device is None:
+        return {'ok': True, 'code': '', 'text': 'This chat works on its usual computer again from its next turn.'}
+    return {'ok': True, 'code': '', 'text': (
+        f'This chat works on {device.name} from its next turn (the chat box shows it). This turn stays where it '
+        f"is. To work on {device.name} right now, use Start Chat with computer='{device.name}', or tell the "
+        'person to send the next message.')}
+
+
 async def serve(data: dict[str, Any]) -> dict[str, Any]:
     """The web process answering a task worker (the relay route checked the signature)."""
     return await perform(str(data.get('user_id') or ''), str(data.get('action') or ''),
                          str(data.get('computer') or ''), str(data.get('name') or ''),
                          str(data.get('request_id') or ''), bool(data.get('approved')),
-                         str(data.get('approval_sid') or ''))
+                         str(data.get('approval_sid') or ''), str(data.get('session_id') or ''))
 
 
 def risk_details(params: dict) -> str:
@@ -243,13 +297,17 @@ async def manage_paired_computers(action: str, computer: str = '', name: str = '
       on the new computer. Give the code to the person; what the computer shares is chosen on that computer.
     - rename: give `computer` the new `name`.
     - unpair: forget `computer`; agents lose it and it must pair again with a new code.
+    - use: work on `computer` in this chat from your next turn, like the person's computer chip ('sandbox' goes
+      back). To do work on a computer right now, use Start Chat with its `computer` instead: that chat works there
+      with the shell and file tools (the computer's own folder limits apply, commands ask the person) and reports
+      back to you.
     - deny_request: decline a computer asking to pair over the tailnet (`request_id` from list).
     - approve_request: let that computer pair (`request_id` from list). The person approves this on a card every
       time, in the Cognitrix app or website; only ask when they say they started it from that computer.
 
     Args:
-        action (str): list, pair_code, rename, unpair, deny_request or approve_request.
-        computer (str, optional): The computer's name or id from list (rename, unpair).
+        action (str): list, pair_code, rename, unpair, use, deny_request or approve_request.
+        computer (str, optional): The computer's name or id from list (rename, unpair, use).
         name (str, optional): The new name (rename).
         request_id (str, optional): The pairing request's id from list (deny_request, approve_request).
 
@@ -258,14 +316,17 @@ async def manage_paired_computers(action: str, computer: str = '', name: str = '
     """
     from cognitrix.computer.paired import relay
     from cognitrix.computer.paired.hub import hub
+    from cognitrix.tools.utils import current_execution_context
 
     user_id = _person(parent) or ''
+    session_id = str(getattr(current_execution_context(), 'session_id', '') or '')
     if hub.serving:
-        out = await perform(user_id, action, computer, name, request_id, approved, approval_sid)
+        out = await perform(user_id, action, computer, name, request_id, approved, approval_sid, session_id)
     else:
         out = await relay.send('paired_manage', {'user_id': user_id, 'action': action, 'computer': computer,
                                                  'name': name, 'request_id': request_id, 'approved': approved,
-                                                 'approval_sid': approval_sid}, timeout=30)
+                                                 'approval_sid': approval_sid, 'session_id': session_id},
+                               timeout=30)
         if not isinstance(out, dict) or 'ok' not in out:
             out = {'ok': False, 'code': 'no_web', 'text': "Couldn't reach the web app, where paired computers are "
                                                           'kept. Try again in a moment.'}

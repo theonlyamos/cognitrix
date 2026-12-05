@@ -178,3 +178,56 @@ async def test_a_card_answer_carries_the_device():
         assert (await future).sid == 'sid-1'
     finally:
         approval_gate._WEB_PENDING.pop('r1', None)
+
+
+async def _chat(user='u1'):
+    from cognitrix.sessions.base import Session
+
+    session = Session(agent_id='a1', user_id=user)
+    await session.save()
+    return session
+
+
+async def test_use_switches_this_chat_like_the_chip(db, as_u1):  # noqa: F811
+    from cognitrix.models.paired_device import PairedDevice
+    from cognitrix.sessions.base import Session
+    from cognitrix.tools.utils import ToolExecutionContext, set_execution_context
+
+    device = PairedDevice(user_id='u1', name='Hetzner VM', platform='linux', token_hash='h')
+    await device.save()
+    chat = await _chat()
+    set_execution_context(ToolExecutionContext(session_id=str(chat.id), user_id='u1'))
+    out = _text(await _run(action='use', computer='hetzner vm'))
+    assert 'works on Hetzner VM from its next turn' in out
+    assert (await Session.get(str(chat.id))).computer == str(device.id)
+    assert 'usual computer again' in _text(await _run(action='use', computer='sandbox'))
+    assert (await Session.get(str(chat.id))).computer is None
+    assert 'No paired computer' in _text(await _run(action='use', computer='Nope'))
+
+
+async def test_start_chat_on_a_paired_computer(db, as_u1, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+
+    from cognitrix.models.paired_device import PairedDevice
+    from cognitrix.sessions import agent_chats
+    from cognitrix.sessions.base import Session
+    from cognitrix.tools import chats
+    from cognitrix.tools.utils import ToolExecutionContext, set_execution_context
+
+    device = PairedDevice(user_id='u1', name='Hetzner VM', platform='linux', token_hash='h')
+    await device.save()
+    chat = await _chat()
+    set_execution_context(ToolExecutionContext(session_id=str(chat.id), user_id='u1'))
+    monkeypatch.setattr(chats, '_who', lambda: 'u1')
+    sent = []
+    monkeypatch.setattr(agent_chats, 'send_turn', lambda *a, **k: sent.append(a))
+    me = SimpleNamespace(id='a1', name='Assistant')
+    fn = getattr(chats.start_chat, 'run', None) or chats.start_chat
+
+    out = _text(await fn(message='Check disk space', computer='Hetzner VM', parent=me))
+    assert 'on Hetzner VM' in out and sent
+    started = sent[0][2]
+    assert (await Session.get(str(started.id))).computer == str(device.id)
+
+    bad = _text(await fn(message='x', computer='Nope', parent=me))
+    assert 'No paired computer called Nope' in bad and len(sent) == 1

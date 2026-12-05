@@ -41,7 +41,9 @@ A Linux VM (a VPS, a Fly Sprite) pairs the same way, best over Tailscale so neit
 
 ## Agents managing paired computers
 
-The **Manage Paired Computers** tool lets an agent list the person's paired computers (online or not, folders, what each allows, pairing requests from the tailnet) and this server's addresses, make a pairing code with the ready `cognitrix connect` command, rename a computer, unpair one (asks first), and decline or approve a pairing request from the tailnet. Approving asks the person on a card every time, with no remembered answer, reviewer or auto-approve standing in, and only an answer given in the Cognitrix app or website counts: like the button in Settings › Computers, it is tied to that signed-in device, so a device that signed in with a code less than a day ago can't give it. A yes from a notification, chat app or email is refused. Add the tool to an agent on its page.
+Agents can work on a paired computer by themselves: **Start Chat** takes a `computer` (a paired computer's name or id), and that new chat works there and reports back, like a chat the person set to that computer with the chip. The computer's own folders and switches apply, and each command asks the person as usual. **Manage Paired Computers** `use` switches the agent's current chat to a computer from its next turn.
+
+The **Manage Paired Computers** tool also lets an agent list the person's paired computers (online or not, folders, what each allows, pairing requests from the tailnet) and this server's addresses, make a pairing code with the ready `cognitrix connect` command, rename a computer, unpair one (asks first), and decline or approve a pairing request from the tailnet. Approving asks the person on a card every time, with no remembered answer, reviewer or auto-approve standing in, and only an answer given in the Cognitrix app or website counts: like the button in Settings › Computers, it is tied to that signed-in device, so a device that signed in with a code less than a day ago can't give it. A yes from a notification, chat app or email is refused. Add the tool to an agent on its page.
 
 ## How it works
 

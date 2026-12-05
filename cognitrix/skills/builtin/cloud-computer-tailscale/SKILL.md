@@ -160,7 +160,13 @@ the service first). It can also be removed on the web in Settings › Computers.
 ## 5. Use it
 
 The person picks the machine with the computer chip in the chat box; the sandbox stays the default.
-Tasks can run on it too (the task's **Computer** field).
+Tasks can run on it too (the task's **Computer** field). Agents can use it by themselves too: Start Chat
+with `computer` set to the machine's name starts a chat that works there and reports back, and Manage
+Paired Computers `use` switches the current chat to it from the next turn. The machine's own folders and
+switches still apply, and each command asks the person.
+
+To check the new machine works, start a chat on it that runs something harmless, like `uname -a` and
+`df -h` in a shared folder.
 
 - **Offline:** a chat's tool fails right away and says the computer is offline; a task waits up to
   30 minutes, then fails and notifies the person. A machine that sleeps when idle (a Fly Sprite and
