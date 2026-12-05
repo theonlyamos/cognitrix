@@ -205,7 +205,7 @@ async def test_a_turn_sent_here_runs_here_even_if_runs_on_is_not_synced_yet(pair
         async def follow(self):
             yield self.events[-1]
 
-    def run_in_background(owner, agent, session, text, setup=None):
+    def run_in_background(owner, agent, session, text, setup=None, **extra):
         seen.append(turns.runs_elsewhere(session))
         return Run()
 

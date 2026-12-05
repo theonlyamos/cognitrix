@@ -18,6 +18,7 @@ import contextlib
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
 from cognitrix.devices.calls import CallError, op
@@ -201,6 +202,20 @@ def pending_remote(request_id: str) -> bool:
     return request_id in REMOTE_REQUESTS
 
 
+async def attached_files(staged: Any) -> list[dict[str, Any]]:
+    """Pictures and files sent with a message, to go with it to the device
+    that runs it: [{name, mime, data (base64)}]. They are within the upload
+    limits already (media/staging.py)."""
+    import base64
+
+    out = []
+    for entry in getattr(staged, 'entries', None) or []:
+        data = await asyncio.to_thread(Path(entry.path).read_bytes)
+        out.append({'name': entry.filename, 'mime': entry.declared_mime,
+                    'data': base64.b64encode(data).decode('ascii')})
+    return out
+
+
 async def answer(kind: str, request_id: str, args: dict[str, Any]) -> bool:
     """Send an answer to an approval or question that another device's turn
     asked for. False when it isn't one, or that device is gone."""
@@ -220,6 +235,86 @@ async def answer(kind: str, request_id: str, args: dict[str, Any]) -> bool:
 # -- on the device that runs it ------------------------------------------------
 
 
+class _Attached:
+    """Pictures and files that came with a message from another device,
+    taken in as if they were uploaded here (media/staging.py), with the same
+    adopt-or-roll-back care as a message sent here (utils/sse.py)."""
+
+    def __init__(self, ownership: Any):
+        self.ownership = ownership
+        self.staged = None
+        self.promoted = None
+        self.adopted = False
+        self.adoption = None
+        self.images: list = []
+        self.selected = None
+
+    async def take(self, owner: str, sid: str, files: list, args: dict[str, Any]) -> None:
+        from fastapi import HTTPException
+
+        from cognitrix.media import MediaError, media_assets
+        from cognitrix.media.staging import promote_staged_attachments, stage_legacy_data_urls
+
+        try:
+            if files:
+                values = [{'name': str(f.get('name') or 'file'),
+                           'dataUrl': f"data:{f.get('mime') or 'application/octet-stream'};base64,{f.get('data') or ''}"}
+                          for f in files if isinstance(f, dict)]
+                self.staged = await stage_legacy_data_urls(values, user_key=owner, stream_id=f'device-{sid}')
+                self.promoted = await promote_staged_attachments(self.staged, self.ownership)
+                self.images = list(self.promoted.image_refs)
+            index = args.get('edit_source_image_index')
+            if args.get('edit_source_artifact_id'):
+                self.selected = await media_assets.resolve_ref(str(args['edit_source_artifact_id']), self.ownership)
+            elif isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(self.images):
+                self.selected = self.images[index]
+        except HTTPException as exc:
+            raise CallError('refused', str(exc.detail)) from exc
+        except MediaError as exc:
+            raise CallError('refused', f'The pictures or files sent with it couldn\'t be taken in: {exc}') from exc
+
+    def mark_adopted(self) -> None:
+        from cognitrix.media.documents import document_assets
+        from cognitrix.media.staging import release_promoted_attachment_reservation
+
+        if self.adopted or self.promoted is None:
+            return
+        self.adopted = True
+        release_promoted_attachment_reservation(self.promoted)
+        ids = [str(item['id']) for item in self.promoted.document_paths if item.get('id')]
+        if ids:
+            self.adoption = asyncio.create_task(document_assets.mark_documents_adopted(ids, self.ownership))
+
+    def attachments(self) -> dict[str, Any] | None:
+        documents = list(self.promoted.document_paths) if self.promoted else []
+        if not self.images and not documents and self.selected is None:
+            return None
+        return {'images': [item.model_dump() for item in self.images], 'files': documents,
+                'image_selection': self.selected.model_dump() if self.selected is not None else None,
+                '_on_adopted': self.mark_adopted}
+
+    async def capabilities(self):
+        from cognitrix.media.document_capabilities import load_turn_document_capabilities
+
+        documents = list(self.promoted.document_paths) if self.promoted else []
+        return await load_turn_document_capabilities(
+            self.ownership, fresh_document_ids=tuple(str(d['id']) for d in documents if d.get('id')),
+            adopted_document_ids=())
+
+    async def settle(self) -> None:
+        from cognitrix.media.staging import cleanup_staged_attachments, rollback_promoted_attachments
+
+        if self.adoption is not None:
+            with contextlib.suppress(BaseException):
+                await self.adoption
+        if self.promoted is not None and not self.adopted:
+            with contextlib.suppress(Exception):
+                await rollback_promoted_attachments(self.promoted, self.ownership)
+        if self.staged is not None:
+            with contextlib.suppress(Exception):
+                await cleanup_staged_attachments(self.staged)
+
+
 async def _arrived(session_id: str):
     from cognitrix.sessions.base import Session
 
@@ -229,6 +324,17 @@ async def _arrived(session_id: str):
         if session is not None or time.monotonic() >= deadline:
             return session
         await asyncio.sleep(0.25)
+
+
+_SETTLING: set[asyncio.Task] = set()
+
+
+async def _settle_when_done(run: Any, attached: _Attached) -> None:
+    """Once the turn is over: keep what it took in, or roll it back."""
+    with contextlib.suppress(Exception):
+        async for _event in run.follow():
+            pass
+    await attached.settle()
 
 
 @op('chat_turn')
@@ -282,7 +388,35 @@ async def _chat_turn(peer: str, args: dict[str, Any], send) -> dict[str, Any]:
     # Sent here to run here: never routed again from a "Runs on" that the
     # sender changed and sync hasn't brought yet.
     object.__setattr__(session, 'runs_on', svc.home.identity().id)
-    run = run_in_background(owner, agent, session, text, setup=setup)
+    from cognitrix.media import MediaOwnership
+    from cognitrix.tools.utils import ToolExecutionContext, signed_in_host_process_mode
+
+    attached = _Attached(MediaOwnership(session_id=sid, user_id=owner, agent_id=str(agent.id)))
+    files = args.get('files') if isinstance(args.get('files'), list) else []
+    try:
+        await attached.take(owner, sid, files, args)
+        tool_context = ToolExecutionContext(
+            session_id=sid, user_id=owner, agent_id=str(agent.id),
+            document_capabilities=await attached.capabilities(),
+            selected_image_artifact_id=attached.selected.id if attached.selected is not None else None,
+            host_process_mode=signed_in_host_process_mode(),
+        )
+    except BaseException:
+        await attached.settle()
+        raise
+    base_setup = setup
+
+    def setup() -> None:
+        from cognitrix.media.context import MediaTurnContext, set_media_turn_context
+
+        base_setup()
+        set_media_turn_context(MediaTurnContext(
+            ownership=attached.ownership, current_images=list(attached.images),
+            selected_image=attached.selected, vision_data_uri_cache={},
+        ))
+
+    run = run_in_background(owner, agent, session, text, setup=setup, tool_context=tool_context,
+                            attachments=attached.attachments())
     run.started_by_agent = False  # the person's own turn, sent from another device
     try:
         async for event in run.follow():
@@ -296,6 +430,11 @@ async def _chat_turn(peer: str, args: dict[str, Any], send) -> dict[str, Any]:
         if run.stop is not None:
             run.stop()
         raise
+    finally:
+        if attached.staged is not None or attached.promoted is not None:
+            task = asyncio.create_task(_settle_when_done(run, attached))
+            _SETTLING.add(task)
+            task.add_done_callback(_SETTLING.discard)
     terminal = dict(run.events[-1]) if run.events else {'type': 'turn_complete', 'content': ''}
     if run.status == 'complete':
         from cognitrix.sessions.agent_chats import last_reply

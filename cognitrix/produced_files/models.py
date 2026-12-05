@@ -54,9 +54,12 @@ class ProducedFile(Model):
     turn_at: float = 0.0
     """When the turn that made it started (epoch seconds)."""
     created: str = ''
+    made_on: str = ''
+    """The device of the person's group it was made on; another device fetches
+    it from there when it is opened (devices/files.py). '' outside a group."""
 
     @field_validator('agent_id', 'session_id', 'task_id', 'run_id', 'path', 'device_id', 'caption',
-                     'storage_key', 'thumb_key', 'info_json', 'created', mode='before')
+                     'storage_key', 'thumb_key', 'info_json', 'created', 'made_on', mode='before')
     @classmethod
     def _text_default(cls, value):
         return _text(value)

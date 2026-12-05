@@ -157,6 +157,13 @@ async def local_path(row: ProducedFile) -> Path:
                 return path
         except ValueError:
             pass
+    # Made on another of the person's devices: copied in from there (devices/files.py).
+    from cognitrix.devices import files as group_files
+
+    made_on = group_files.made_elsewhere(row)
+    if made_on:
+        await _store_from(row, group_files.produced_fetcher(row, made_on))
+        return storage.resolve(row.storage_key)
     if row.source == SERVER and not row.path:
         raise SourceError(f'{row.name} is no longer kept (older files are removed to save space).')
     if row.source == SERVER:

@@ -151,13 +151,15 @@ def run_in_background(
     tool_context: Any = None,
     swarm_id: str = '',
     caller_limit: str = '',
+    attachments: dict[str, Any] | None = None,
 ) -> chat_runs.ChatRun:
     """Run one turn of ``session`` as a background task the page can follow.
 
     ``on_done(status, reply)`` runs after the turn ends, with status
     complete / stopped / error. ``setup`` runs first inside the turn's own
     context (to set context variables for it). ``tool_context`` replaces the
-    turn's default authority.
+    turn's default authority. ``attachments``: pictures and files sent
+    with the message, as a chat turn takes them (sessions/base.py).
     """
     run = chat_runs.start_run(
         user_key, str(agent.id), str(session.id), prompt=text,
@@ -169,7 +171,7 @@ def run_in_background(
     # A fresh context: the new chat must not inherit the starting turn's
     # approval prompt, question channel or tool authority.
     task = asyncio.get_running_loop().create_task(
-        _turn(user_key, agent, session, text, run, on_done, setup, tool_context),
+        _turn(user_key, agent, session, text, run, on_done, setup, tool_context, attachments),
         context=contextvars.Context(),
     )
     _TASKS.add(task)
@@ -187,6 +189,7 @@ async def _turn(
     on_done: Callable[[str, str], Awaitable[None]] | None,
     setup: Callable[[], None] | None = None,
     tool_context: Any = None,
+    attachments: dict[str, Any] | None = None,
 ) -> None:
     from cognitrix.questions.broker import QuestionTurnContext, question_turn_ctx
     from cognitrix.safety.approval_gate import web_turn_ctx
@@ -238,6 +241,7 @@ async def _turn(
         await asyncio.wait_for(
             session(text, agent, interface='web', stream=True, output=output,
                     wsquery={'type': 'generate', 'action': 'chat_message'},
+                    **({'attachments': attachments} if attachments else {}),
                     tool_context=tool_context or ToolExecutionContext(
                         session_id=sid, user_id=user_key, agent_id=str(agent.id),
                         host_process_mode=signed_in_host_process_mode(),

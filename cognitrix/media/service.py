@@ -336,6 +336,21 @@ async def _discard_committed_artifact(artifact: Artifact) -> None:
         raise CommittedArtifactCleanupError(artifact_ref, exc) from exc
 
 
+async def _fetch_from_group(artifact: Artifact, variant: ImageVariant) -> None:
+    try:
+        path = variant_path(artifact, variant)
+    except ValueError:
+        return
+    if await asyncio.to_thread(path.is_file):
+        return
+    try:
+        from cognitrix.devices import files as group_files
+
+        await group_files.fetch_artifact(artifact, variant, path)
+    except Exception:  # noqa: BLE001 - shown as missing, as before
+        logger.debug('Could not fetch picture %s from another device', artifact.id, exc_info=True)
+
+
 class MediaAssetService:
     async def ingest_staged_image(
         self,
@@ -720,6 +735,10 @@ class MediaAssetService:
         if variant not in _VALID_VARIANTS:
             raise MediaValidationError('Invalid media variant')
         artifact = await self._authorized_artifact(artifact_id, ownership)
+        # A picture of a chat that came from another of the person's devices:
+        # its file is fetched from there the first time (devices/files.py). A
+        # thumbnail is made here from the picture.
+        await _fetch_from_group(artifact, 'original' if variant == 'thumbnail' else variant)
         if variant == 'thumbnail':
             artifact = await self._ensure_thumbnail(artifact, ownership)
         try:

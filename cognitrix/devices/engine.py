@@ -355,13 +355,24 @@ class Engine:
             return True
         return bool(rule.ownerless and single and not value)
 
-    def _syncs(self, rule: Rule, row: sqlite3.Row, single: bool) -> bool:
+    def _syncs(self, rule: Rule, row: sqlite3.Row, single: bool, conn=None) -> bool:
         """This row goes to the other devices: it is the group owner's and
-        not kept on this device (an incognito chat)."""
+        not kept on this device (an incognito chat), and the row it belongs
+        to goes too."""
         if not self._ours(rule, row, single):
             return False
         keys = row.keys()
-        return not any(column in keys and row[column] for column in rule.skip_if)
+        if any(column in keys and row[column] for column in rule.skip_if):
+            return False
+        if rule.parent and conn is not None and rule.parent[1] in keys and row[rule.parent[1]]:
+            table, column = rule.parent
+            parent_rule = RULES.get(table)
+            if parent_rule is None or table not in self._tables(conn):
+                return False
+            parent = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (row[column],)).fetchone()
+            if parent is None or not self._syncs(parent_rule, parent, single, conn):
+                return False
+        return True
 
     def _writable(self, rule: Rule, row: sqlite3.Row, single: bool, fields: dict) -> bool:
         """Another device's change may touch this row here: it is the group
@@ -501,8 +512,19 @@ class Engine:
             conn.close()
         return out
 
+    def _stamp_homes(self, conn, tables: set[str]) -> None:
+        """A row going out for the first time without a home device gets this
+        one: the device that made it runs it (devices/homes.py)."""
+        for rule in RULES.values():
+            if not rule.home or rule.table not in tables or rule.home not in self.columns(conn, rule.table):
+                continue
+            conn.execute(f'UPDATE {_q(rule.table)} SET {_q(rule.home)} = ? '
+                         f'WHERE ({_q(rule.home)} IS NULL OR {_q(rule.home)} = \'\') '
+                         'AND id IN (SELECT row_id FROM syncdirty WHERE tbl = ?)', (self.me, rule.table))
+
     def _capture_locked(self, conn, limit: int | None = None) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
+        self._stamp_homes(conn, self._tables(conn))
         sql = 'SELECT tbl, row_id FROM syncdirty' + (' LIMIT ?' if limit else '')
         dirty = conn.execute(sql, (limit,) if limit else ()).fetchall()
         if not dirty:
@@ -530,7 +552,7 @@ class Engine:
             state['deleted'] = stamp
             self._save_state(conn, table, row_id, state)
             return self._append(conn, table, row_id, stamp, {'del': True})
-        if not self._syncs(rule, row, single):
+        if not self._syncs(rule, row, single, conn):
             return None
         body: dict[str, Any] = {}
         stamp = ''
@@ -577,9 +599,21 @@ class Engine:
             fields[column] = [digest, stamp, self.me, size, tail]
         if not body:
             return None
+        if state['new']:
+            self._dirty_children(conn, table, row_id)
         state['deleted'] = ''
         self._save_state(conn, table, row_id, state)
         return self._append(conn, table, row_id, stamp, body)
+
+    def _dirty_children(self, conn, table: str, row_id: str) -> None:
+        """A row going out for the first time: rows that belong to it (a
+        chat's pictures, made before the chat was first saved) go next."""
+        tables = self._tables(conn)
+        for child in RULES.values():
+            if child.parent and child.parent[0] == table and child.table in tables \
+                    and child.parent[1] in self.columns(conn, child.table):
+                conn.execute(f'INSERT OR IGNORE INTO syncdirty (tbl, row_id) SELECT ?, id FROM {_q(child.table)} '
+                             f'WHERE {_q(child.parent[1])} = ?', (child.table, row_id))
 
     def full_entry(self, table: str, row_id: str, column: str) -> dict[str, Any] | None:
         """A whole-value entry for one column, when another device couldn't
@@ -593,7 +627,7 @@ class Engine:
             conn.execute('BEGIN IMMEDIATE')
             row = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (row_id,)).fetchone()
             if row is None or column not in row.keys() or column in rule.local or column in SKIP_ALWAYS \
-                    or not self._syncs(rule, row, self._single_person(conn)):
+                    or not self._syncs(rule, row, self._single_person(conn), conn):
                 conn.execute('COMMIT')
                 return None
             state = self._state(conn, table, row_id)

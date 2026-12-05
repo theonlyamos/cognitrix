@@ -792,10 +792,11 @@ class SSEManager:
             if held_by and held_by != run_on:
                 await emit({'type': 'error', 'content': device_turns.busy_text(held_by)})
                 return
-            if run_on and has_media:
+            if run_on and adopted_document_ids:
+                # Files kept from an earlier message are on this device only.
                 await emit({'type': 'error', 'content': (
-                    f'Pictures and files can\'t be sent to {device_turns.name_of(run_on)} yet. '
-                    'Pick "This device" in Runs on to send them.')})
+                    f'Files from an earlier message can\'t be sent to {device_turns.name_of(run_on)}. '
+                    'Attach them again, or pick "This device" in Runs on.')})
                 return
             # This turn takes over anything an earlier one left unread.
             session.pending_messages = None
@@ -826,8 +827,16 @@ class SSEManager:
                 return
 
             if run_on:
-                terminal = await device_turns.forward(run_on, session, action.get('content') or '', emit, {
-                    k: action[k] for k in ('reasoning_effort', 'fast_mode', 'timezone', 'chat_model') if action.get(k) is not None})
+                options = {k: action[k] for k in ('reasoning_effort', 'fast_mode', 'timezone', 'chat_model')
+                           if action.get(k) is not None}
+                # Pictures and files sent with the message go with it.
+                if staged is not None:
+                    options['files'] = await device_turns.attached_files(staged)
+                if selected_image_index is not None:
+                    options['edit_source_image_index'] = selected_image_index
+                if selected_id:
+                    options['edit_source_artifact_id'] = str(selected_id)
+                terminal = await device_turns.forward(run_on, session, action.get('content') or '', emit, options)
                 return
 
             ownership = MediaOwnership(

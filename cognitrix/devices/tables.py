@@ -60,6 +60,12 @@ class Rule:
     ownerless: bool = False
     match_key: Callable[[dict[str, Any]], str] | None = None
     skip_if: tuple[str, ...] = ()
+    # A column naming the row's home device (the one that runs it, see
+    # devices/homes.py): set to the device that first sends the row.
+    home: str = ''
+    # (table, column): the row goes only with the row it belongs to (a chat's
+    # pictures go only where the chat does, never an incognito chat's).
+    parent: tuple[str, str] | None = None
 
 
 @cache
@@ -217,6 +223,17 @@ RULES: dict[str, Rule] = {r.table: r for r in (
     Rule('memory_profiles', owner='user_id', singleton=True),
     Rule('memory_settings', owner='user_id', singleton=True),
     Rule('theme_settings', owner='user_id', singleton=True),
+    # A chat's pictures and the files its agents made: what they are goes
+    # everywhere the chat does; the files themselves are fetched from a device
+    # that has them when they are opened (devices/files.py). A thumbnail is
+    # made by each device for itself. A task run's pictures stay with the run.
+    Rule('artifacts', owner='user_id', local=frozenset({'thumbnail_storage_key'}), skip_if=('run_id',),
+         parent=('sessions', 'session_id')),
+    # Each device keeps its own copy (stored, storage_key, thumb_key); a
+    # paired PC's id is this install's. ``made_on``: the device it was made on.
+    Rule('produced_files', owner='owner_id',
+         local=frozenset({'stored', 'storage_key', 'thumb_key', 'device_id', 'info_json'}),
+         home='made_on', parent=('sessions', 'session_id')),
 )}
 
 

@@ -112,15 +112,32 @@ remembers the pick, on every device.
   from. Answer them there, as usual.
 - If the device is offline, the message isn't run, and you're told: pick
   **This device** to run it here.
-- Pictures and files can't be sent to another device yet.
+- Pictures and files you attach go with the message to that device, and the
+  agent there works with them as usual. Files kept from an earlier message
+  stay on the device they were sent from: attach them again.
 
 Agents can do the same: **Start Chat** takes a `device`, and **Run On Device**
 lists your devices and starts work on one (for a folder, app or key only that
 device has). Neither asks first: the work stays on your own devices.
 
+## A chat's files
+
+Folders and files don't sync. A chat's own files do, when you open them:
+
+- the pictures in a chat (ones you sent, ones its agent drew) come from the
+  device the chat runs on, or another of your devices that's online and has
+  them, the first time you open them. Each device makes its own thumbnails.
+- a file an agent made (shown as a card in its reply, or under Files) comes
+  from the device it was made on, which gets it from its own sandbox or
+  paired PC if need be. If that device is offline, opening it says so: try
+  again once it's back.
+
+Once fetched, a file is kept on the device you opened it on, like one made
+there. Files of incognito chats and of task runs stay where they are.
+
 ## Not yet
 
-Coming in the next phases: task home devices with take-over, files, keys and
-saved sign-ins sealed for the group, using a paired device as a computer, and
+Coming in the next phases: task home devices with take-over, keys and saved
+sign-ins sealed for the group, using a paired device as a computer, and
 moving today's paired PCs over. Until then [Pair your PC](pair-your-pc.md)
 still works as before.
