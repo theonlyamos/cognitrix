@@ -1,0 +1,182 @@
+---
+name: cloud-computer-tailscale
+description: >
+  Set up a cloud machine (a KVM VPS, a Fly Sprite, any Linux VM) as a paired computer for agents over
+  Tailscale: join it to the tailnet, install Cognitrix, pair it with `cognitrix connect` at the server's
+  private address, keep the connector running as a service, and optionally also add it as a tailnet device
+  for approved admin commands. Use when the person wants their agents to work on a cloud computer or VPS.
+args:
+  - name: machine
+    description: The machine to set up (provider, plan, OS), in the person's words
+    required: false
+    default: not named yet (ask which provider and Linux distribution)
+tags: [tailscale, tailnet, vps, cloud, vm, pair, computer, connect, ssh]
+category: setup
+version: "1.0.0"
+author: cognitrix
+safety:
+  risk-level: low
+---
+
+# A cloud computer for agents, over Tailscale
+
+The machine: $(arg machine).
+
+The main path is **pairing**: the machine runs `cognitrix connect`, which dials out to this Cognitrix
+server over the tailnet. Agents then use it from the chat box like a paired PC, with the folders and
+switches chosen on the machine itself, and everything off until the person turns it on. Neither the
+server nor the machine needs a public address or an open port.
+
+The optional extra is **adding it as a tailnet device** (Settings › Tailscale › Devices agents may use):
+agents run single shell commands on it over SSH, and the person approves every one. That suits rare
+admin jobs, not everyday work. Both can be set up on the same machine.
+
+This has not been tried on a real tailnet or a real cloud VM yet. Say so, and check each step's result
+instead of assuming it worked.
+
+## How to help
+
+- Most steps run on the person's machine or in Tailscale's admin page, which you can't reach. Give them
+  one step at a time with the exact command, ask what it printed, and fix problems from the output.
+- If the machine is already a tailnet device you may use (List Tailnet Devices shows it), you can run
+  the setup commands yourself with Run On Tailnet Device. Each one asks the person first. Never ask for
+  passwords, Tailscale keys or pairing codes in the chat when they can type them on the machine instead.
+- Ask only what changes the steps: which Linux distribution, whether the server already has its
+  Tailscale private address on, and whether agents should use apps on its screen.
+
+## 1. The server: private address on
+
+In **Settings › Tailscale**:
+
+1. **Use Tailscale.** On a computer that already runs Tailscale, Cognitrix uses it. In Docker or on Fly,
+   press **Sign in to Tailscale** (or paste a join key).
+2. Turn on the **Private address**. It looks like `https://<server>.<tailnet>.ts.net`. If the page says
+   the tailnet hasn't turned on HTTPS addresses, or MagicDNS is off, follow its link first.
+3. Optional: **Only reachable through Tailscale** (applies after a restart; leave it off on Fly).
+
+The public address (Funnel) is not needed for any of this.
+
+## 2. The machine
+
+1. **Make the machine.** A Linux VM that stays running, with Python 3.11 to 3.13, git and the tools the
+   agents will need. Tailscale must be able to make its network device: check that `/dev/net/tun`
+   exists. If Tailscale can only run in userspace networking mode (common inside containers), the
+   connector can't reach the tailnet, because it doesn't use Tailscale's proxy.
+2. **Make a user for the agents**, for example `sudo adduser --disabled-password cognitrix`. Agents'
+   commands run as the user the connector runs as and can reach whatever that user can, so don't run it
+   as root and don't give this user sudo.
+3. **Install Tailscale and join the tailnet:**
+   ```
+   curl -fsSL https://tailscale.com/install.sh | sh
+   sudo tailscale up
+   ```
+   Open the login link it prints. Then `tailscale status` should list the server, and
+   `curl -sI https://<server>.<tailnet>.ts.net` should answer.
+   - A machine signed in as a person has a key that expires (180 days by default). For a server, either
+     turn off key expiry for it in Tailscale's admin page, or join it with a tag
+     (`--advertise-tags=tag:cognitrix-vm`, with the tag owned in the tailnet policy). A tagged machine
+     can't pair without a code (it has no login), so use a code below.
+   - If your tailnet policy is not "allow all", it must let this machine reach the server on port 443.
+4. **Install Cognitrix** as the agents' user: `pip install --user cognitrix` or
+   `uv tool install cognitrix`. Only the engine is used here.
+
+## 3. Pair it
+
+Pick the folders agents may use first. `--folder` is required (repeat it for more). Then, as the
+agents' user, either:
+
+- **With a code** (works for every machine): on the web open **Settings › Computers › Pair a computer**
+  (the code lasts 10 minutes and works once), then
+  ```
+  cognitrix connect https://<server>.<tailnet>.ts.net --code XXXX-XXXX --folder ~/work
+  ```
+- **Without a code**: if the person's Tailscale login is linked to their account (Settings › Sign-ins,
+  with "Sign in from the tailnet" turned on by an admin) and the machine is signed in as that login,
+  not tagged:
+  ```
+  cognitrix connect https://<server>.<tailnet>.ts.net --ask --folder ~/work
+  ```
+  The request waits on the web in **Settings › Computers** for **Approve** (10 minutes).
+
+`cognitrix connect --find` lists the Cognitrix servers it can see on the tailnet.
+
+The connector shows what it will share and asks **Allow?**. Choices, all off unless given:
+`--read-only` (no changes), `--no-commands` (files only), `--apps` (app windows on its screen, see
+below), `--terminal` (the person can open a full shell there from the web app), `--pc-name <name>`
+(the name on the web). Agents' commands each ask the person in the chat first.
+
+The token goes in the system keychain when there is one (Secret Service through `secret-tool`, with a
+D-Bus session). A plain VM has none, so it goes in `~/.cognitrix/paired.json` with mode 600. Anyone who
+can read that file can act as this machine, so keep the machine locked down: SSH keys only, no other
+people on it.
+
+## 4. Keep it running
+
+After pairing, plain `cognitrix connect` reconnects with the saved link, and it retries by itself when
+the network drops. Run it as a service so it survives reboots. With systemd, as root, write
+`/etc/systemd/system/cognitrix-connect.service` (use the path `which cognitrix` prints for that user):
+
+```
+[Unit]
+Description=Cognitrix paired computer
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+User=cognitrix
+ExecStart=/home/cognitrix/.local/bin/cognitrix connect
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Then `sudo systemctl daemon-reload && sudo systemctl enable --now cognitrix-connect` and check with
+`journalctl -u cognitrix-connect -f` that it says `connected`. Tailscale's installer already runs
+`tailscaled` as a service. Without systemd, run `cognitrix connect` in tmux.
+
+`cognitrix connect --status` shows the link; `cognitrix connect --unpair` removes it on both sides (stop
+the service first). It can also be removed on the web in Settings › Computers. A machine not seen for
+30 days must pair again.
+
+## 5. Use it
+
+The person picks the machine with the computer chip in the chat box; the sandbox stays the default.
+Tasks can run on it too (the task's **Computer** field).
+
+- **Offline:** a chat's tool fails right away and says the computer is offline; a task waits up to
+  30 minutes, then fails and notifies the person. A machine that sleeps when idle (a Fly Sprite and
+  similar) shows as offline while it sleeps, and nothing from Cognitrix wakes it.
+- **Headless is fine** for files and commands. Apps (`--apps`) need an X11 desktop session with
+  `DISPLAY` set; Wayland doesn't work. On a VM without a screen, run a virtual one, for example Xvfb with
+  a small window manager, and start the connector with `DISPLAY=:99` in the service. Apps on a virtual
+  screen are untested.
+- Write and Edit by agents can be undone from the chat's side panel; changes made by commands can't.
+
+## Optional: also a tailnet device
+
+For occasional admin jobs (updates, restarts, looking at logs), the same machine can be added under
+**Settings › Tailscale › Devices agents may use**. An admin picks whose agents may use devices, presses
+**Allow** on the machine and types the login names agents may use, then adds List Tailnet Devices and
+Run On Tailnet Device to the agents that need them. Every command is approved by a person, whatever the
+agent's settings; **Always allow** only remembers the start of a command for that login on that machine.
+
+- Sign-in is either **Tailscale SSH** (`sudo tailscale set --ssh` on the machine, plus an `ssh` rule in
+  the tailnet policy letting the server in as that login; a tagged server can only reach tagged
+  machines this way) or **this server's SSH key** (copy the key from Settings into that login's
+  `~/.ssh/authorized_keys`).
+- When both are set up, give SSH its own login, not the connector's user, with only the rights those
+  admin jobs need, and limit it in the tailnet policy to this server as source and this machine as
+  destination. Never let it log in as root.
+- Agents get no folder limits, file tools, screen or undo this way, only single commands.
+
+## When it doesn't work
+
+- `connect` says plain http is refused: use the https private address, or a tailnet address Tailscale
+  on this machine lists.
+- `Connection refused` / timeouts: `tailscale status` on both sides, `tailscale ping <server>`, the
+  tailnet policy, and that the server's private address is still on.
+- The name doesn't resolve: MagicDNS must be on for the tailnet, and the machine must accept DNS
+  (`tailscale up` does by default on Linux).
+- The code is refused: it expired or was used. Make a new one.

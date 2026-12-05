@@ -35,6 +35,10 @@ When the server has a Tailscale private address ([Tailscale](tailscale.md)) and 
 - **Plain http inside the tailnet.** `http://` addresses are refused, except for a machine that Tailscale on the PC lists in its own tailnet (by its tailnet IP, or a name that resolves only to one). Tailscale already encrypts that path. This is checked every time the PC connects.
 - **Two addresses, one link.** At pairing the server tells the PC where else it answers (its Tailscale address and its public address). The PC keeps them all and tries the Tailscale one first, so the link survives one of them going away. Before the PC uses an address the server named, that address has to show it is the same server (`POST /api/v1/computer/devices/prove`: it answers a fresh question with something only the paired server can work out, and only for addresses it answers at today). An address that can't is skipped: it never receives the PC's token and never gets to send the PC work. The address you paired at needs no such check.
 
+## A cloud machine
+
+A Linux VM (a VPS, a Fly Sprite) pairs the same way, best over Tailscale so neither side needs a public address. The built-in **cloud-computer-tailscale** skill walks an agent and the person through it: joining the tailnet, a separate user for the agents, `cognitrix connect` at the server's private address, a systemd service, Xvfb for apps, and optionally adding the machine as a tailnet device for approved admin commands.
+
 ## How it works
 
 The PC dials out over a WebSocket to `/api/v1/computer/devices/connect`; no
