@@ -204,6 +204,58 @@ def test_deletes_reach_the_other_device_but_not_over_a_newer_edit(pair):
     assert b.one('SELECT description FROM agents WHERE id=?', kept)['description'] == 'still needed'
 
 
+def test_a_newer_edit_brings_a_deleted_row_back_whole_on_the_deleting_device(pair):
+    a, b = pair
+    kept = a.add_agent('Kept', 'Plan the week.', description='old')
+    sync(a, b)
+    a.run('DELETE FROM agents WHERE id=?', kept)
+    a.engine.capture()
+    time.sleep(0.01)
+    b.run('UPDATE agents SET description=? WHERE id=?', 'still needed', kept)
+    sync(a, b)
+    row = a.one('SELECT name, system_prompt, description, owner_id FROM agents WHERE id=?', kept)
+    assert row is not None and row[:] == ('Kept', 'Plan the week.', 'still needed', 'user-a')
+    assert a.engine.needs() == []
+
+
+def test_chats_added_to_on_three_devices_end_in_the_same_order_everywhere(tmp_path, template):
+    devices = [Device(tmp_path, template, n, f'u{n}') for n in ('aaaa', 'bbbb', 'cccc')]
+    a = devices[0]
+    chat_id = str(uuid.uuid4())
+    base = [{'role': 'user', 'content': 'base'}]
+    a.run('INSERT INTO sessions (id, user_id, chat) VALUES (?, ?, ?)', chat_id, 'uaaaa', json.dumps(base))
+    for d in devices:
+        if d is not a:
+            sync(a, d)
+    captured = []
+    for d in devices:
+        d.run('UPDATE sessions SET chat=? WHERE id=?',
+              json.dumps(base + [{'role': 'user', 'content': d.engine.me}]), chat_id)
+        captured.append(d.engine.capture())
+        time.sleep(0.01)
+    # Every device gets every other device's change, each in its own order.
+    for d in devices:
+        for i in (2, 0, 1) if d is a else (0, 1, 2):
+            if devices[i] is not d:
+                d.engine.apply(captured[i])
+    orders = {tuple(_chat(d, chat_id)) for d in devices}
+    assert orders == {('base', 'aaaa', 'bbbb', 'cccc')}
+
+
+def test_a_device_never_hands_out_or_takes_in_another_persons_rows(tmp_path, template):
+    a = Device(tmp_path, template, 'aaaa', 'ua')
+    b = Device(tmp_path, template, 'bbbb', 'ub')
+    a.run("INSERT INTO users (id, name, email) VALUES ('someone', 'Kojo', 'k@example.com')")
+    a.run("INSERT INTO agents (id, name, owner_id, llm) VALUES ('theirs', 'Theirs', 'someone', '{\"api_key\": \"x\"}')")
+    assert a.engine.full_entry('agents', 'theirs', 'llm') is None
+    assert a.engine.full_entry('agents', 'theirs', 'name') is None
+    b.add_agent('Mine')
+    entry = b.engine.capture()[0]
+    forged = {**entry, 'r': 'theirs', 'h': entry['h'], 'b': {'name': {'v': 'Taken'}}}
+    a.engine.apply([forged])
+    assert a.one("SELECT name, owner_id FROM agents WHERE id='theirs'")[:] == ('Theirs', 'someone')
+
+
 def test_changes_pass_through_a_third_device(tmp_path, template):
     a = Device(tmp_path, template, 'aaaa', 'ua')
     v = Device(tmp_path, template, 'vvvv', 'uv')

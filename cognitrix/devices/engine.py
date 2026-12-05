@@ -91,6 +91,22 @@ def parse_list(value: Any) -> list | None:
     return None
 
 
+KEEP_KEYS = 500  # order keys kept for the newest items of a list column
+
+
+def item_key(stamp: str, index: int) -> str:
+    """Where an appended item sorts among items other devices added at the
+    same time: the change's clock, then its place in that change."""
+    return f'{stamp}{index:05d}'
+
+
+def tail_keys(count: int, keys: Any) -> list[str]:
+    """Order keys lined up with a list's items (older items without one get '')."""
+    keys = [str(k) for k in keys] if isinstance(keys, list) else []
+    keys = keys[-count:] if count else []
+    return [''] * (count - len(keys)) + keys
+
+
 def _q(name: str) -> str:
     return '"' + str(name).replace('"', '""') + '"'
 
@@ -444,6 +460,7 @@ class Engine:
             stamp = stamp or self.tick(conn)
             size, tail = None, ''
             change: dict[str, Any] = {'v': value}
+            keys: list[str] = []
             if column in rule.lists:
                 items = parse_list(value)
                 if items is not None:
@@ -452,8 +469,13 @@ class Engine:
                     if base is not None and base <= len(items) and (
                             base == 0 or ihash(items[base - 1]) == prev[4]):
                         change = {'a': items[base:], 'n': base, 'k': prev[4]}
+                        keys = tail_keys(base, prev[5] if len(prev) > 5 else [])
+                        keys += [item_key(stamp, i) for i in range(len(items) - base)]
+                    else:
+                        keys = [item_key(stamp, i) for i in range(len(items))]
+                        change['q'] = keys[-KEEP_KEYS:]
             body[column] = change
-            fields[column] = [digest, stamp, self.me, size, tail]
+            fields[column] = [digest, stamp, self.me, size, tail, keys[-KEEP_KEYS:]]
         if not body:
             return None
         state['deleted'] = ''
@@ -471,14 +493,17 @@ class Engine:
         try:
             conn.execute('BEGIN IMMEDIATE')
             row = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (row_id,)).fetchone()
-            if row is None or column not in row.keys() or column in rule.local:
+            if row is None or column not in row.keys() or column in rule.local or column in SKIP_ALWAYS \
+                    or not self._ours(rule, row, self._single_person(conn)):
                 conn.execute('COMMIT')
                 return None
             state = self._state(conn, table, row_id)
             prev = state['fields'].get(column) or []
-            stamp = prev[1] if len(prev) > 1 and prev[1] else self.tick(conn)
-            entry = self._append(conn, table, row_id, stamp,
-                                 {column: {'v': self._outgoing(rule, column, row[column])}})
+            stamp = prev[1] if len(prev) > 1 and prev[1] and prev[1] != '0' else self.tick(conn)
+            change: dict[str, Any] = {'v': self._outgoing(rule, column, row[column])}
+            if column in rule.lists and len(prev) > 5 and prev[5]:
+                change['q'] = prev[5]
+            entry = self._append(conn, table, row_id, stamp, {column: change})
             conn.execute('COMMIT')
             return entry
         except BaseException:
@@ -551,7 +576,17 @@ class Engine:
             return
         columns = self.columns(conn, table)
         row = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (row_id,)).fetchone()
-        if row is None:
+        if row is not None and not self._ours(rule, row, single) and not (
+                fields and rule.owner and rule.owner in row.keys() and not row[rule.owner]):
+            return  # someone else's row on this install: never written from a device group
+        # Deleted here, but another device edited it later: the edit wins and
+        # the row comes back. The entry holds only the changed columns, so ask
+        # for the rest whole.
+        revive = row is None and bool(state['deleted'])
+        if revive:
+            for column in [c for c in fields if c not in body]:
+                fields.pop(column)
+        if row is None and not revive:
             other = self._same_thing(conn, rule, row_id, body, single)
             if other:
                 keep = min(other, row_id)
@@ -571,7 +606,8 @@ class Engine:
             prev = fields.get(column) or []
             prev_stamp = prev[1] if len(prev) > 1 else ''
             if column in rule.lists:
-                merged = self._merge_list(row[column] if row is not None else None, change, prev_stamp, entry)
+                merged = self._merge_list(row[column] if row is not None else None, change,
+                                          prev[5] if len(prev) > 5 else [], prev_stamp, entry)
                 if merged is NEED:
                     needs.append((table, row_id, column))
                     conn.execute('INSERT OR IGNORE INTO syncneeds (tbl, row_id, col) VALUES (?, ?, ?)',
@@ -581,11 +617,17 @@ class Engine:
                     conn.execute('DELETE FROM syncneeds WHERE tbl=? AND row_id=? AND col=?', (table, row_id, column))
                 if merged is None:
                     continue
-                value, items = merged
+                value, items, keys, moved = merged
+                if not moved:
+                    if prev:
+                        fields[column] = [*prev[:5], keys[-KEEP_KEYS:]]
+                    continue
                 fields[column] = [vhash(value), max(stamp, prev_stamp), entry['o'], len(items),
-                                  ihash(items[-1]) if items else '']
+                                  ihash(items[-1]) if items else '', keys[-KEEP_KEYS:]]
                 changes[column] = value
                 continue
+            if 'v' in change:
+                conn.execute('DELETE FROM syncneeds WHERE tbl=? AND row_id=? AND col=?', (table, row_id, column))
             if 'v' not in change or prev_stamp >= stamp:
                 continue
             value = change['v']
@@ -600,6 +642,13 @@ class Engine:
             else:
                 sets = ', '.join(f'{_q(c)} = ?' for c in changes)
                 conn.execute(f'UPDATE {_q(table)} SET {sets} WHERE id=?', [*changes.values(), row_id])
+        if revive and changes:
+            for column in columns:
+                if column in SKIP_ALWAYS or column in rule.local or column in body or column == 'id':
+                    continue
+                needs.append((table, row_id, column))
+                conn.execute('INSERT OR IGNORE INTO syncneeds (tbl, row_id, col) VALUES (?, ?, ?)',
+                             (table, row_id, column))
         # Columns this device has that the entry didn't name: remember them as
         # known and oldest, so they don't go out as fresh edits.
         current = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (row_id,)).fetchone()
@@ -610,27 +659,37 @@ class Engine:
                 value = self._outgoing(rule, column, current[column])
                 items = parse_list(value) if column in rule.lists else None
                 fields[column] = [vhash(value), '0', '', len(items) if items is not None else None,
-                                  ihash(items[-1]) if items else '']
+                                  ihash(items[-1]) if items else '', []]
         state['deleted'] = ''
         self._save_state(conn, table, row_id, state)
 
-    def _merge_list(self, current: Any, change: dict[str, Any], prev_stamp: str, entry: dict[str, Any]):
+    def _merge_list(self, current: Any, change: dict[str, Any], prev_keys: Any, prev_stamp: str,
+                    entry: dict[str, Any]):
+        """Merge another device's list change (a chat's messages) into this
+        device's list. Items both sides added since they last agreed are all
+        kept, ordered by their order keys (the clock of the change that added
+        them), so every device ends with the same order whichever way the
+        changes reached it. Returns NEED, None, or (value, items, keys, moved)."""
         here = parse_list(current)
         if here is None:
             here = []
+        here_k = tail_keys(len(here), prev_keys)
         if 'a' in change:
             base = int(change.get('n') or 0)
             if base and (len(here) < base or ihash(here[base - 1]) != change.get('k')):
                 return NEED
             items = change.get('a')
-            there = here[:base] + (items if isinstance(items, list) else [])
+            items = items if isinstance(items, list) else []
+            there = here[:base] + items
+            there_k = here_k[:base] + [item_key(entry['h'], i) for i in range(len(items))]
         else:
             there = parse_list(change.get('v'))
             if there is None:
                 if prev_stamp >= entry['h']:
                     return None
                 value = change.get('v')
-                return value, []
+                return value, [], [], True
+            there_k = tail_keys(len(there), change.get('q'))
         common = 0
         for a, b in zip(here, there, strict=False):
             if ihash(a) != ihash(b):
@@ -640,17 +699,25 @@ class Engine:
             # A rewritten list (a compacted chat): the later one wins.
             if prev_stamp >= entry['h']:
                 return None
-            return json.dumps(there, ensure_ascii=False), there
-        mine, theirs = here[common:], there[common:]
-        if entry['o'] < self.me:
-            have = {ihash(x) for x in theirs}
-            merged = here[:common] + theirs + [x for x in mine if ihash(x) not in have]
-        else:
-            have = {ihash(x) for x in mine}
-            merged = here[:common] + mine + [x for x in theirs if ihash(x) not in have]
+            return json.dumps(there, ensure_ascii=False), there, there_k, True
+        prefix_k = [h or t for h, t in zip(here_k[:common], there_k[:common], strict=False)]
+        tail = list(zip(here[common:], here_k[common:], strict=False)) \
+            + list(zip(there[common:], there_k[common:], strict=False))
+        keyed_items = {ihash(x) for x, k in tail if k}
+        seen: set[str] = set()
+        union: list[tuple[Any, str]] = []
+        for item, key in tail:
+            mark = key or ('#' + ihash(item))
+            if mark in seen or (not key and ihash(item) in keyed_items):
+                continue
+            seen.add(mark)
+            union.append((item, key))
+        union.sort(key=lambda pair: pair[1])  # stable: items without a key keep their place, first
+        merged = here[:common] + [x for x, _ in union]
+        keys = prefix_k + [k for _, k in union]
         if [ihash(x) for x in merged] == [ihash(x) for x in here]:
-            return None
-        return json.dumps(merged, ensure_ascii=False), merged
+            return json.dumps(here, ensure_ascii=False), here, keys, False
+        return json.dumps(merged, ensure_ascii=False), merged, keys, True
 
     def _same_thing(self, conn, rule: Rule, row_id: str, body: dict[str, Any], single: bool) -> str:
         """A row here that the incoming new row is really the same as."""
