@@ -13,6 +13,13 @@ has two jobs, picked by its first argument:
         frozen app has no ``python -m celery`` to call, so it re-runs its own
         executable with ``worker`` instead.
 
+    cognitrix-engine connect SERVER --code CODE --folder ~/work
+        Pairs this machine with a Cognitrix server as a paired computer and
+        stays connected: the same as ``cognitrix connect`` from the Python
+        package (cognitrix/computer/paired/cli.py). It needs no screen, so a
+        cloud VM can install the desktop app's .deb or .rpm and run it as a
+        service: /usr/lib/Cognitrix/engine/cognitrix-engine connect.
+
     cognitrix-engine acp [--agent NAME]
         Runs the Agent Client Protocol server on stdin/stdout, so a code editor
         (Zed, JetBrains, ...) can chat with the app's agents. Same agents,
@@ -195,6 +202,17 @@ def run_acp(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_connect(args: argparse.Namespace) -> int:
+    """``cognitrix connect`` from the frozen engine: no desktop environment, no server of its own."""
+    import asyncio
+
+    try:
+        asyncio.run(args.func(args))
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog='cognitrix-engine', description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest='command', required=True)
@@ -209,6 +227,10 @@ def build_parser() -> argparse.ArgumentParser:
     engine.add_argument('--log-level', default='info')
 
     sub.add_parser('worker', help='Run the background task worker', add_help=False)
+
+    # `cognitrix connect`, for a machine with the desktop app but no screen (a cloud VM).
+    from cognitrix.computer.paired.cli import add_parser as add_connect_parser
+    add_connect_parser(sub)
 
     acp = sub.add_parser('acp', help='Run the Agent Client Protocol server for code editors')
     acp.add_argument('--agent', default='', help='Agent to start with (default Assistant)')
@@ -236,6 +258,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_engine(args)
     if args.command == 'acp':
         return run_acp(args)
+    if args.command == 'connect':
+        return run_connect(args)
     return 2
 
 

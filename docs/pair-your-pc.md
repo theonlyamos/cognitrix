@@ -41,7 +41,7 @@ When the server has a Tailscale private address ([Tailscale](tailscale.md)) and 
 
 ## A cloud machine
 
-A Linux VM (a VPS, a Fly Sprite) pairs the same way, best over Tailscale so neither side needs a public address. The built-in **cloud-computer-tailscale** skill walks an agent and the person through it: joining the tailnet, a separate user for the agents, `cognitrix connect` at the server's private address (run by the person, since it asks **Allow?**), a systemd service with `COGNITRIX_PAIRED_KEYCHAIN=0` so it can read its token, Xvfb for apps, and optionally adding the machine as a tailnet device for approved admin commands.
+A Linux VM (a VPS, a Fly Sprite) pairs the same way, best over Tailscale so neither side needs a public address. The machine needs no Python: install the desktop app's Linux package (`.deb` or `.rpm` from the release, or the AppImage) and use the engine inside it, `/usr/lib/Cognitrix/engine/cognitrix-engine connect`, which takes the same flags as `cognitrix connect` and needs no screen. The built-in **cloud-computer-tailscale** skill walks an agent and the person through it: joining the tailnet, a separate user for the agents, installing the package, `cognitrix-engine connect` at the server's private address (run by the person, since it asks **Allow?**), a systemd service with `COGNITRIX_PAIRED_KEYCHAIN=0` so it can read its token, Xvfb for apps, and optionally adding the machine as a tailnet device for approved admin commands.
 
 ## Agents managing paired computers
 
