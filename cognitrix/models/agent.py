@@ -3,9 +3,9 @@ from collections.abc import Callable
 from enum import Enum
 from typing import Any
 
-from odbms import Model
 from pydantic import Field, field_validator
 
+from cognitrix.db import Model
 from cognitrix.models.tool import Tool
 from cognitrix.providers.base import LLM
 from cognitrix.sessions.context import BaseContextManager

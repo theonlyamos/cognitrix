@@ -39,18 +39,13 @@ def test_sound_is_resampled_for_the_live_voice_model():
 async def voice_db(tmp_path):
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
     from cognitrix.meetings.extras import MeetingSettings
     from cognitrix.models.voice_settings import FishVoice, VoiceSettings
 
     db_file = str(tmp_path / 'v.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
+    await DBMS.initialize_async('sqlite', database=db_file)
     for model in (FishVoice, VoiceSettings, MeetingSettings):
-        create = getattr(model, '_create_table_async', None) or model.create_table
+        create = model.create_table_async
         await create()
 
 

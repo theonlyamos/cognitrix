@@ -4,8 +4,9 @@ Persistence rule: ``save()`` once at creation, ``update_one`` after.
 """
 from typing import Any
 
-from odbms import Model
 from pydantic import Field, field_validator
+
+from cognitrix.db import Model
 
 COMPUTERS = ('', 'sandbox')
 """'' follows each agent's own setting; 'sandbox' is the shared project

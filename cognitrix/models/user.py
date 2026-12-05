@@ -1,4 +1,4 @@
-from odbms import Model
+from cognitrix.db import Model
 
 
 class User(Model):

@@ -7,13 +7,18 @@ import ChatScreen, { TeamChatLink } from './ChatScreen';
 
 const apiGet = vi.hoisted(() => vi.fn());
 const apiPost = vi.hoisted(() => vi.fn());
-vi.mock('@/lib/api', () => ({
+vi.mock('@/lib/api', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/api')>(),
   api: { get: apiGet, post: apiPost, delete: vi.fn().mockResolvedValue({ data: {} }) },
-  errorMessage: (_e: unknown, fallback = 'error') => fallback,
 }));
 vi.mock('@/pages/Home', () => ({ default: () => <div>one-agent chat</div> }));
+type EmitFrame = (frame: { data: Record<string, unknown> }) => void;
+const stream = vi.hoisted((): { emit: EmitFrame } => ({ emit: () => {} }));
 vi.mock('@/hooks/useEventStream', () => ({
-  useEventStream: () => ({ isConnected: true, isConnecting: false, error: null, reconnect: vi.fn() }),
+  useEventStream: ({ onEvent }: { onEvent: typeof stream.emit }) => {
+    stream.emit = onEvent;
+    return { isConnected: true, isConnecting: false, error: null, reconnect: vi.fn() };
+  },
 }));
 
 function Where() {
@@ -40,6 +45,29 @@ describe('TeamChat and the app sidebar', () => {
         ? { team: { id: 'team-1', name: 'Launch crew' }, members: [{ id: 'a1', name: 'Writer', handle: 'writer', lead: true }], chats: [{ id: 'tc1', title: 'Plan', message_count: 2 }] }
         : { id: 'tc1', title: 'Plan', message_count: 2, messages: [{ role: 'user', type: 'text', content: 'Draft the launch post' }] },
     }));
+  });
+
+  it('shows a rejected approval on its team-chat card until it is resolved', async () => {
+    renderTeamChat();
+    await screen.findByText('Draft the launch post');
+    act(() => stream.emit({ data: {
+      type: 'approval_request', request_id: 'pair', tool_name: 'manage_paired_computers',
+      risk_level: 'high', always_ask: true,
+    } }));
+    const detail = 'Sign out and in again on this device, then approve it.';
+    apiPost.mockRejectedValueOnce({ isAxiosError: true, response: { status: 409, data: { detail } } });
+    const approve = screen.getByRole('button', { name: /^approve$/i });
+    fireEvent.click(approve);
+    expect(await screen.findByText(detail)).toBeVisible();
+    expect(approve).toBeEnabled();
+
+    let rejectApproval!: (reason: unknown) => void;
+    apiPost.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectApproval = reject; }));
+    fireEvent.click(approve);
+    act(() => stream.emit({ data: { type: 'approval_resolved', request_id: 'pair' } }));
+    await act(async () => rejectApproval({ isAxiosError: true, response: { status: 409, data: { detail } } }));
+    expect(approve).not.toBeInTheDocument();
+    expect(screen.queryByText(detail)).not.toBeInTheDocument();
   });
 
   it('leaves the chat on screen when the sidebar deletes it', async () => {

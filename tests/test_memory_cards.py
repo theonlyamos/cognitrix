@@ -12,7 +12,7 @@ from tests.test_session_ownership_routes import _initialize_routes_db
 async def _db(tmp_path):
     await _initialize_routes_db(tmp_path)
     for model in (Memory, MemoryChange, MemoryProfile, MemorySettings, cards.MemoryCard):
-        await model._create_table_async()
+        await model.create_table_async()
 
 
 def _llm(reply):

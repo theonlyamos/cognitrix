@@ -10,14 +10,10 @@ from cognitrix.tools.utils import ToolExecutionContext, set_execution_context
 async def db(tmp_path, monkeypatch):
     from odbms import DBMS
 
-    from cognitrix.config import _ensure_schema, _patch_odbms_sqlite, settings
+    from cognitrix.config import _ensure_schema, settings
 
     db_file = str(tmp_path / 'board.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
+    await DBMS.initialize_async('sqlite', database=db_file)
     await _ensure_schema()
     monkeypatch.setattr(settings, 'workdir', tmp_path / 'data')
     (tmp_path / 'data').mkdir()
@@ -59,10 +55,10 @@ def started(monkeypatch):
 
     calls = []
 
-    async def create_chat(user_key, agent, started_by, folders=None):
+    async def create_chat(user_key, agent, started_by, folders=None, *, caller_limit=None):
         from cognitrix.sessions.base import Session
 
-        session = Session(agent_id=str(agent.id), user_id=user_key, started_by=started_by)
+        session = Session(agent_id=str(agent.id), user_id=user_key, started_by=started_by, caller_limit=caller_limit)
         await session.save()
         return session
 

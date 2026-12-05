@@ -7,11 +7,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from odbms import Model
 from PIL import Image
 from pydantic import BaseModel, Field, model_serializer
 
 from cognitrix.common.process_security import HostProcessMode
+from cognitrix.db import Model
 
 
 @dataclass(frozen=True)

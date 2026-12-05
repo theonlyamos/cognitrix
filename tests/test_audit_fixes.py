@@ -160,26 +160,19 @@ async def test_memories_are_tagged_and_retrieved_per_user(monkeypatch):
 
 # --- Fresh database ------------------------------------------------------------
 
+@pytest.mark.relational
 @pytest.mark.asyncio
 async def test_fresh_database_gets_core_tables(tmp_path):
     from odbms import DBMS
 
-    from cognitrix.config import _ensure_schema, _patch_odbms_sqlite
+    from cognitrix.config import _ensure_schema
 
     db_file = str(tmp_path / 'fresh.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
+    await DBMS.initialize_async('sqlite', database=db_file)
     await _ensure_schema()
 
-    cursor = await DBMS.Database.query("SELECT name FROM sqlite_master WHERE type='table'")
-    tables = {row[0] for row in cursor.fetchall()}
-    assert {'users', 'agents', 'sessions', 'tasks', 'teams'} <= tables
-
-    cursor = await DBMS.Database.query('PRAGMA table_info(agents)')
-    assert 'owner_id' in {row[1] for row in cursor.fetchall()}
+    assert {'users', 'agents', 'sessions', 'tasks', 'teams'} <= set(await DBMS.Database.tables())
+    assert 'owner_id' in await DBMS.Database.columns('agents')
 
 
 # --- Agent visibility ----------------------------------------------------------

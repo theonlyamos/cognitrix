@@ -20,14 +20,10 @@ def _risk():
 async def db(tmp_path, monkeypatch):
     from odbms import DBMS
 
-    from cognitrix.config import _ensure_schema, _patch_odbms_sqlite
+    from cognitrix.config import _ensure_schema
 
     db_file = str(tmp_path / 'alerts.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
+    await DBMS.initialize_async('sqlite', database=db_file)
     await _ensure_schema()
     monkeypatch.setenv('COGNITRIX_APPROVAL_ALERT_DELAY', '0')
     monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
@@ -52,14 +48,12 @@ def pushes(monkeypatch):
 async def _user(user_id='u1', **kw):
     from cognitrix.models import User
 
-    await User._create_table_async()
-    row = await User(email=f'{user_id}@example.com', password='x', name=user_id, **kw).save()
-    # Saving with an id of our own is taken as an update, so set it after.
-    await User.update_one({'id': row.id}, {'id': user_id})
+    await User.create_table_async()
+    await User(id=user_id, email=f'{user_id}@example.com', password='x', name=user_id, **kw).save()
     return await User.get(user_id)
 
 
-async def _ask(user='u1', **ctx):
+async def _ask(user='u1', *, call=None, risk=None, **ctx):
     """Start a chat approval; returns (request_id, task awaiting its result)."""
     emitted = []
 
@@ -71,7 +65,8 @@ async def _ask(user='u1', **ctx):
                                   'agent_name': 'Helper', **ctx})
         try:
             return await ApprovalGate().check_approval(
-                ToolCall('Delete File', {'path': 'notes.txt'}), _risk(), interface='web', timeout=5, scope=user)
+                call or ToolCall('Delete File', {'path': 'notes.txt'}), risk or _risk(),
+                interface='web', timeout=5, scope=user)
         finally:
             web_turn_ctx.reset(token)
 
@@ -206,6 +201,27 @@ async def test_chat_app_buttons_go_away_when_answered_elsewhere(db, pushes):
     await task
     await service.deliver_once()
     assert transport.edits[-1][2].endswith('Answered.')
+
+
+async def test_pairing_notifications_send_the_owner_to_the_card(db, pushes):
+    from cognitrix.api.routes.system import inbox
+    from cognitrix.channels.base import ButtonPress
+
+    channel = await _channel(chat_id='c1', peer_id='p1', link_code='')
+    service, transport = await _service(channel)
+    rid, task = await _ask(call=ToolCall('Manage Paired Computers', {'action': 'approve_request'}),
+                           risk=RiskAssessment(RiskLevel.HIGH, ['paired_approve'], 'Pair this computer'))
+    assert (await inbox(_ctx('u1')))['items'][0]['needs_device'] is True
+    assert pushes[0]['url'] == f'/inbox?item={rid}'
+    assert [a['action'] for a in pushes[0]['extra']['actions']] == ['deny']
+    await service.deliver_once()
+    _, text, buttons = transport.sent[-1]
+    assert 'Cognitrix Inbox' in text
+    assert [b.label for b in buttons] == ['Deny']
+    await service._on_button(channel.id, ButtonPress('c1', 'p1', f'ca:{rid}:1', '1'))
+    assert 'Inbox' in transport.acks[-1] and not task.done()
+    await service._on_button(channel.id, ButtonPress('c1', 'p1', buttons[0].data, '1'))
+    assert (await task).approved is False
 
 
 async def test_the_chat_app_that_started_the_turn_is_not_sent_it_twice(db, pushes):

@@ -1756,7 +1756,7 @@ def _start_handoff(authority, agent, saved, current, task: str, child_context, d
         text = _handoff_report(agent.name, sid, status, _strip_think(reply or '').strip())
         try:
             outcome = await agent_chats.deliver_report(
-                user_key, caller_agent_id, caller_id, text, sender=agent.name)
+                user_key, caller_agent_id, caller_id, text, sender=agent.name, caller_limit=saved.caller_limit or '')
         except Exception:
             logger.exception('Could not hand the answer of chat %s back to chat %s', sid, caller_id)
             outcome = 'dropped'

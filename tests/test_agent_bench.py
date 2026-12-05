@@ -31,7 +31,7 @@ def test_only_real_changes_are_tried():
 async def test_a_run_grades_each_request_on_both_setups(tmp_path, monkeypatch):
     await _initialize_routes_db(tmp_path)
     for model in bench.MODELS:
-        await model._create_table_async()
+        await model.create_table_async()
     agent = _agent()
     await bench.add_case('u1', 'a1', 'What is 2 + 2?', 'Says 4.')
     await bench.add_case('u1', 'a1', 'Name a colour.', '')

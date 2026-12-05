@@ -867,7 +867,7 @@ async def test_run_list_is_bounded_and_batch_hydrates_page_steps(monkeypatch):
                 "run_id": {"$in": ["allowed-1", "allowed-2"]},
             }
             assert options == {
-                "limit": 0,
+                "limit": None,
                 "sort": [("run_id", 1), ("step_index", 1)],
             }
             return [step.json() for step in steps if step.run_id in conditions["run_id"]["$in"]]

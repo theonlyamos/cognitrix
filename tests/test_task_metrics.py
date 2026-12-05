@@ -10,7 +10,6 @@ from pydantic import ValidationError
 async def metric_repository_db(tmp_path):
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
     from cognitrix.tasks.events import TaskRunEvent
     from cognitrix.tasks.metrics import TaskRunPhaseMetric
     from cognitrix.tasks.run import TaskRun, TaskRunHead
@@ -20,10 +19,9 @@ async def metric_repository_db(tmp_path):
         await DBMS.initialize_async("sqlite", database=database)
     else:
         DBMS.initialize("sqlite", database=database)
-    _patch_odbms_sqlite()
 
     for model in (TaskRun, TaskRunHead, TaskRunEvent, TaskRunPhaseMetric):
-        create = getattr(model, "_create_table_async", None) or model.create_table
+        create = model.create_table_async
         await create()
 
 
@@ -210,7 +208,6 @@ async def test_phase_recorder_reconstructs_completed_queue_duration():
 async def test_phase_metric_cost_round_trips_through_sqlite(tmp_path):
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
     from cognitrix.tasks.metrics import TaskRunPhaseMetric
 
     database = str(tmp_path / "task-metrics.db")
@@ -218,11 +215,9 @@ async def test_phase_metric_cost_round_trips_through_sqlite(tmp_path):
         await DBMS.initialize_async("sqlite", database=database)
     else:
         DBMS.initialize("sqlite", database=database)
-    _patch_odbms_sqlite()
 
     create = (
-        getattr(TaskRunPhaseMetric, "_create_table_async", None)
-        or TaskRunPhaseMetric.create_table
+        TaskRunPhaseMetric.create_table_async
     )
     await create()
 
@@ -239,6 +234,7 @@ async def test_phase_metric_cost_round_trips_through_sqlite(tmp_path):
     assert restored.cost_usd == Decimal("0.0042")
 
 
+@pytest.mark.relational
 @pytest.mark.asyncio
 async def test_repository_records_metric_only_with_live_lease(metric_repository_db):
     from cognitrix.tasks.metrics import TaskRunPhaseMetric
@@ -274,6 +270,7 @@ async def test_repository_records_metric_only_with_live_lease(metric_repository_
     assert stored.cost_usd == Decimal("0.0042")
 
 
+@pytest.mark.relational
 @pytest.mark.asyncio
 async def test_recovery_fences_metric_insert_after_worker_preflight(
     metric_repository_db,

@@ -2,7 +2,7 @@ import json
 import logging
 from typing import Any
 
-from odbms import Model
+from cognitrix.db import Model
 
 logging.basicConfig(
     format='%(asctime)s - %(levelname)s - [%(filename)s:%(lineno)d] - %(message)s',
@@ -13,6 +13,8 @@ logger = logging.getLogger('cognitrix.log')
 
 class LLMResponse(Model):
     """Class to handle llm responses (now expects JSON output)"""
+    __table_name__ = 'llm_responses'
+
 
     llm_response: str | None = None
     """LLM response (raw string)"""

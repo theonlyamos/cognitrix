@@ -120,10 +120,13 @@ async def ensure_schema() -> None:
     from cognitrix.artifact_pages.models import ArtifactResultClaim
 
     database = DBMS.Database
+    if getattr(database, 'dbms', '') == 'mongodb':
+        await database.create_index(ArtifactResultClaim.table_name(), ['run_id'], unique=True, name=CLAIM_INDEX)
+        return
     if getattr(database, 'dbms', '') not in ('sqlite', 'postgresql', 'mysql'):
         return
     table = ArtifactResultClaim.table_name()
-    statement = (f'CREATE UNIQUE INDEX {CLAIM_INDEX} ON {table} (run_id)'
+    statement = (f'CREATE UNIQUE INDEX {CLAIM_INDEX} ON {table} (run_id(191))'
                  if database.dbms == 'mysql' else
                  f'CREATE UNIQUE INDEX IF NOT EXISTS {CLAIM_INDEX} ON {table} (run_id)')
     try:

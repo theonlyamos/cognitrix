@@ -2,8 +2,9 @@ import re
 import uuid
 from typing import Any
 
-from odbms import Model
 from pydantic import Field
+
+from cognitrix.db import Model
 
 
 class Tool(Model):

@@ -151,43 +151,34 @@ async def test_rest_create_rejects_server_authored_execution_fields(
     assert saved == []
 
 
+@pytest.mark.relational
 async def test_sqlite_schema_migrates_session_owner_column(tmp_path):
     from odbms import DBMS
 
-    from cognitrix.config import _ensure_schema, _patch_odbms_sqlite
+    from cognitrix.config import _ensure_schema
 
     db_file = str(tmp_path / "session-owner.db")
     if hasattr(DBMS, "initialize_async"):
         await DBMS.initialize_async("sqlite", database=db_file)
     else:
         DBMS.initialize("sqlite", database=db_file)
-    _patch_odbms_sqlite()
     await DBMS.Database.query(
-        "CREATE TABLE sessions (id TEXT PRIMARY KEY, agent_id TEXT, chat TEXT)"
+        "CREATE TABLE sessions (id VARCHAR(64) PRIMARY KEY, agent_id TEXT, chat TEXT)"
     )
 
     await _ensure_schema()
 
-    cursor = await DBMS.Database.query("PRAGMA table_info(sessions)")
-    rows = cursor.fetchall()
-    if hasattr(rows, "__await__"):
-        rows = await rows
-    assert "user_id" in {row[1] for row in rows}
+    assert "user_id" in await DBMS.Database.columns("sessions")
 
 
 async def _initialize_ownership_db(tmp_path):
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
     from cognitrix.session_ownership import SessionOwnership
 
     db_file = str(tmp_path / 'session-ownership.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
-    await SessionOwnership.create_table()
+    await DBMS.initialize_async('sqlite', database=db_file)
+    await SessionOwnership.create_table_async()
 
 
 async def test_concurrent_claim_is_unique_and_legacy_sessions_are_denied(tmp_path):
@@ -510,7 +501,7 @@ async def test_reconciliation_only_expires_pending_and_delete_binding_is_last_st
 def test_schema_preferred_async_entrypoint_is_owned_by_binding_model():
     from cognitrix.session_ownership import SessionOwnership
 
-    assert '_create_table_async' in SessionOwnership.__dict__
+    assert 'create_table_async' in SessionOwnership.__dict__
 
 
 async def test_claim_save_settles_before_cancellation_propagates(tmp_path, monkeypatch):
@@ -669,6 +660,7 @@ async def test_exact_binding_delete_settles_before_cancellation(tmp_path, monkey
     assert await SessionOwnership.find_one({'session_id': 'session-1'}) is None
 
 
+@pytest.mark.sqlite_only
 async def test_reconciliation_query_is_indexed_filtered_and_hard_bounded(tmp_path):
     from odbms import DBMS
 
@@ -698,11 +690,10 @@ async def test_reconciliation_query_is_indexed_filtered_and_hard_bounded(tmp_pat
     assert len(await session_ownerships.reconciliation_bindings(limit=0)) == 1
     assert len(await reconciliation_bindings(limit=MAX_RECONCILIATION_BINDINGS + 999)) == 3
 
-    cursor = await DBMS.Database.query(
+    indexes = await DBMS.Database.query(
         f'PRAGMA index_list({SessionOwnership.table_name()})'
     )
-    indexes = cursor.fetchall()
-    assert any('reconciliation' in str(row[1]) for row in indexes)
+    assert any('reconciliation' in str(row['name']) for row in indexes)
 
 
 async def test_mongodb_startup_creates_all_ownership_indexes():
@@ -710,80 +701,18 @@ async def test_mongodb_startup_creates_all_ownership_indexes():
 
     calls = []
 
-    class Collection:
-        async def create_index(self, keys, **options):
-            calls.append((keys, options))
-            return options['name']
+    async def create_index(table, columns, unique=False, name=None):
+        calls.append((table, columns, unique, name))
 
-    collection = Collection()
-    database = SimpleNamespace(
-        dbms='mongodb',
-        db={'session_ownerships': collection},
-    )
+    database = SimpleNamespace(dbms='mongodb', create_index=create_index)
 
     await _ensure_critical_indexes(database, 'session_ownerships')
 
     assert calls == [
-        (
-            [('session_id', 1)],
-            {
-                'name': 'ux_session_ownerships_session_id',
-                'unique': True,
-            },
-        ),
-        (
-            [('user_id', 1), ('agent_id', 1)],
-            {'name': 'ix_session_ownerships_owner_agent'},
-        ),
-        (
-            [('updated_at', 1)],
-            {
-                'name': 'ix_session_ownerships_reconciliation',
-                'partialFilterExpression': {
-                    'reservations.0': {'$exists': True},
-                },
-            },
-        ),
+        ('session_ownerships', ['session_id'], True, 'ux_session_ownerships_session_id'),
+        ('session_ownerships', ['user_id', 'agent_id'], False, 'ix_session_ownerships_owner_agent'),
+        ('session_ownerships', ['updated_at'], False, 'ix_session_ownerships_reconciliation'),
     ]
-
-
-async def test_ownership_schema_accepts_synchronous_odbms_base(monkeypatch):
-    from odbms import DBMS, Model
-
-    from cognitrix.session_ownership import SessionOwnership
-
-    base_calls = []
-    statements = []
-
-    async def create_base_async(cls):
-        base_calls.append(cls)
-
-    def create_base(_cls):
-        raise AssertionError('ODBMS sync scheduling wrapper must be bypassed')
-
-    async def query(statement):
-        statements.append(statement)
-
-    monkeypatch.setattr(
-        Model,
-        '_create_table_async',
-        classmethod(create_base_async),
-        raising=False,
-    )
-    monkeypatch.setattr(Model, 'create_table', classmethod(create_base))
-    monkeypatch.setattr(
-        DBMS,
-        'Database',
-        SimpleNamespace(dbms='sqlite', query=query),
-    )
-
-    await SessionOwnership.create_table()
-
-    assert base_calls == [SessionOwnership]
-    assert any(
-        statement.startswith('CREATE UNIQUE INDEX IF NOT EXISTS')
-        for statement in statements
-    )
 
 
 async def test_mysql_startup_creates_indexes_once_after_information_schema_checks():
@@ -792,42 +721,16 @@ async def test_mysql_startup_creates_indexes_once_after_information_schema_check
     existing = set()
     statements = []
 
-    class AsyncContext:
-        def __init__(self, value):
-            self.value = value
+    async def query(statement, params=None):
+        statements.append((statement, params))
+        normalized = statement.strip().upper()
+        if normalized.startswith('SELECT'):
+            return [{'1': 1}] if params[1] in existing else []
+        marker = normalized.index(' INDEX ') + len(' INDEX ')
+        existing.add(statement[marker:].split(None, 1)[0].strip('`'))
+        return 0
 
-        async def __aenter__(self):
-            return self.value
-
-        async def __aexit__(self, *_args):
-            return False
-
-    class Cursor:
-        row = None
-
-        async def execute(self, statement, params=()):
-            statements.append((statement, params))
-            normalized = statement.strip().upper()
-            if normalized.startswith('SELECT'):
-                self.row = (1,) if params[1] in existing else None
-            elif normalized.startswith('CREATE'):
-                marker = normalized.index(' INDEX ') + len(' INDEX ')
-                remainder = statement[marker:]
-                index_name = remainder.split(None, 1)[0].strip('`')
-                existing.add(index_name)
-
-        async def fetchone(self):
-            return self.row
-
-    class Connection:
-        def cursor(self):
-            return AsyncContext(Cursor())
-
-    class Pool:
-        def acquire(self):
-            return AsyncContext(Connection())
-
-    database = SimpleNamespace(dbms='mysql', _pool=Pool())
+    database = SimpleNamespace(dbms='mysql', query=query)
     await _ensure_critical_indexes(database, 'session_ownerships')
     await _ensure_critical_indexes(database, 'session_ownerships')
 

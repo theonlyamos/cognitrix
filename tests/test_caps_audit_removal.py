@@ -16,7 +16,7 @@ async def setup(people, monkeypatch):  # noqa: F811
     from cognitrix.models.memory import Memory
 
     for model in (caps.SpendingCap, audit.AuditEvent, Memory):
-        await model._create_table_async()
+        await model.create_table_async()
 
     async def prices():
         return PRICES
@@ -244,8 +244,8 @@ async def test_moved_automations_are_paused_and_running_tasks_cancelled(setup, m
     from cognitrix.tasks.automation import TaskTrigger
     from cognitrix.tasks.base import Task
 
-    await Task._create_table_async()
-    await TaskTrigger._create_table_async()
+    await Task.create_table_async()
+    await TaskTrigger.create_table_async()
     bob = str(setup.bob.id)
     await Task(title='Nightly report', description='x', owner_id=bob, schedule_enabled=True,
                schedule_requested_by=bob, schedule_authority_kind='jwt', schedule_authority_id=bob,
@@ -280,7 +280,7 @@ async def test_test_requests_and_memory_cards_go_with_their_owner(setup):
     from cognitrix.memory import cards
 
     for model in (bench.BenchCase, bench.BenchRun, cards.MemoryCard):
-        await model._create_table_async()
+        await model.create_table_async()
     bob, ada = str(setup.bob.id), str(setup.ada.id)
     for owner in (bob, ada):
         await bench.add_case(owner, 'a1', 'Summarise my private notes')

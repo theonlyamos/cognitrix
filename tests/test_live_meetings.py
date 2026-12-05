@@ -387,18 +387,13 @@ class AnswerLLM:
 async def call(tmp_path, monkeypatch):
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
     from cognitrix.meetings import extras, live, notes
     from cognitrix.models.voice_settings import VoiceSettings
 
     db_file = str(tmp_path / 'm.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
+    await DBMS.initialize_async('sqlite', database=db_file)
     for model in (notes.MeetingNote, extras.MeetingSettings, VoiceSettings):
-        create = getattr(model, '_create_table_async', None) or model.create_table
+        create = model.create_table_async
         await create()
 
     said = iter(['Good morning everyone, we ship on Friday and Kofi writes the notes.',

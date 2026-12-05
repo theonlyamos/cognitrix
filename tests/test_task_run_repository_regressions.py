@@ -1,6 +1,7 @@
 """Regression contracts for durable run ownership and recovery."""
 
 import asyncio
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -17,6 +18,9 @@ from cognitrix.tasks.repository import (
     RunStateConflict,
 )
 from cognitrix.tasks.run import TaskRun, TaskRunHead, TaskRunStatus
+
+# Task runs need a relational database: the run repository refuses MongoDB.
+pytestmark = pytest.mark.relational
 
 
 EXPIRED_LEASE = datetime(2000, 1, 1, tzinfo=timezone.utc).replace(
@@ -39,7 +43,7 @@ EXPIRED_LEASE = datetime(2000, 1, 1, tzinfo=timezone.utc).replace(
         ),
         (
             "mysql",
-            "DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-%d %H:%i:%s')",
+            "CAST(UTC_TIMESTAMP() AS BINARY)",
             "TIMESTAMPADD(SECOND, %(lease_seconds)s, UTC_TIMESTAMP())",
         ),
     ],
@@ -55,13 +59,10 @@ async def test_relational_claim_sets_lease_from_database_clock_in_one_update(
 
     statements = []
 
-    class Cursor:
-        rowcount = 1
-
     class RecordingDatabase:
         async def query(self, statement, params=None):
             statements.append((statement, params or {}))
-            return Cursor()
+            return 1
 
     database = RecordingDatabase()
     database.dbms = dbms
@@ -93,11 +94,15 @@ async def test_relational_claim_sets_lease_from_database_clock_in_one_update(
     assert claim is not None and claim.generation == 4
     assert len(statements) == 1
     statement, params = statements[0]
-    assert statement.startswith("UPDATE taskruns SET ")
+    assert statement.startswith("UPDATE task_runs SET ")
     assert now_sql in statement
-    assert expiry_sql in statement
-    assert params["lease_seconds"] == 47
-    assert "set_heartbeat_at" not in params
+    if dbms == "postgresql":  # its driver takes numbered parameters
+        number = re.search(r"\$(\d+) \* INTERVAL '1 second'", statement)
+        assert number and params[int(number.group(1)) - 1] == 47
+    else:
+        assert expiry_sql in statement
+        assert params["lease_seconds"] == 47
+        assert "set_heartbeat_at" not in params
     assert "set_lease_expires_at" not in params
 
 
@@ -116,7 +121,7 @@ async def test_relational_claim_sets_lease_from_database_clock_in_one_update(
         ),
         (
             "mysql",
-            "DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-%d %H:%i:%s')",
+            "CAST(UTC_TIMESTAMP() AS BINARY)",
             "TIMESTAMPADD(SECOND, %(lease_seconds)s, UTC_TIMESTAMP())",
         ),
     ],
@@ -132,13 +137,10 @@ async def test_relational_heartbeat_renews_from_database_clock_in_one_update(
 
     statements = []
 
-    class Cursor:
-        rowcount = 1
-
     class RecordingDatabase:
         async def query(self, statement, params=None):
             statements.append((statement, params or {}))
-            return Cursor()
+            return 1
 
     database = RecordingDatabase()
     database.dbms = dbms
@@ -171,12 +173,16 @@ async def test_relational_heartbeat_renews_from_database_clock_in_one_update(
 
     assert len(statements) == 1
     statement, params = statements[0]
-    assert statement.startswith("UPDATE taskruns SET ")
+    assert statement.startswith("UPDATE task_runs SET ")
     assert now_sql in statement
-    assert expiry_sql in statement
-    assert params["lease_seconds"] == 53
-    assert "set_heartbeat_at" not in params
-    assert "set_lease_expires_at" not in params
+    if dbms == "postgresql":  # its driver takes numbered parameters
+        number = re.search(r"\$(\d+) \* INTERVAL '1 second'", statement)
+        assert number and params[int(number.group(1)) - 1] == 53
+    else:
+        assert expiry_sql in statement
+        assert params["lease_seconds"] == 53
+        assert "set_heartbeat_at" not in params
+        assert "set_lease_expires_at" not in params
 
 
 @pytest.mark.asyncio
@@ -200,31 +206,28 @@ async def test_repository_schema_setup_runs_once_per_database_instance(monkeypat
         *(RunRepository()._ensure_indexes() for _ in range(8))
     )
 
-    assert len(first_database.statements) == 4
-    assert sum("DROP TRIGGER" in sql for sql in first_database.statements) == 1
+    assert len(first_database.statements) == 3
 
     second_database = RecordingDatabase()
     monkeypatch.setattr(DBMS, "Database", second_database)
     await RunRepository()._ensure_indexes()
 
-    assert len(second_database.statements) == 4
+    assert len(second_database.statements) == 3
 
 
 @pytest.fixture
 async def repository_db(tmp_path):
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
 
     db_file = str(tmp_path / "task-run-repository-regressions.db")
     if hasattr(DBMS, "initialize_async"):
         await DBMS.initialize_async("sqlite", database=db_file)
     else:
         DBMS.initialize("sqlite", database=db_file)
-    _patch_odbms_sqlite()
 
     for model in (TaskRun, TaskRunHead, TaskRunEvent):
-        create = getattr(model, "_create_table_async", None) or model.create_table
+        create = model.create_table_async
         await create()
 
 

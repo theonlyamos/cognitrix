@@ -11,15 +11,11 @@ from cognitrix.tools.utils import ToolExecutionContext, set_execution_context
 async def db(tmp_path, monkeypatch):
     from odbms import DBMS
 
-    from cognitrix.config import _ensure_schema, _patch_odbms_sqlite, settings
+    from cognitrix.config import _ensure_schema, settings
     from cognitrix.swarms import service
 
     db_file = str(tmp_path / 'swarms.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
+    await DBMS.initialize_async('sqlite', database=db_file)
     await _ensure_schema()
     monkeypatch.setattr(settings, 'workdir', tmp_path / 'data')
     (tmp_path / 'data').mkdir()
@@ -181,6 +177,37 @@ async def test_worker_chats_are_marked_and_read_only(db, world):
     assert chat.title == 'Docs: worker'
     shared = [f for f in chat.folders if f['name'] == 'proj']
     assert shared and shared[0]['access'] == 'read'
+
+
+@pytest.mark.parametrize('origin', ['channel:linked', ''])
+async def test_dependent_workers_keep_the_initiating_turns_limit(db, world, origin):
+    from cognitrix.safety.approval_gate import web_turn_ctx
+    from cognitrix.safety.caller_limits import of_turn
+    from cognitrix.sessions.base import Session
+    from cognitrix.swarms import service
+    from cognitrix.tools.swarm import spawn_workers
+
+    # An owner can start a new swarm in a chat that previously had a restricted turn.
+    lead = await _lead(caller_limit='email:older-turn' if not origin else None)
+    seen = {}
+    world.on_turn = lambda session, text: seen.update({str(session.id): of_turn()})
+    world.gate = asyncio.Event()
+    token = web_turn_ctx.set({'origin': origin})
+    try:
+        sid = _swarm_id(await _call(spawn_workers, workers=[
+            {'name': 'first', 'brief': 'summarize the topic'},
+            {'name': 'next', 'brief': 'review the summary', 'depends_on': ['first']},
+        ]))
+    finally:
+        web_turn_ctx.reset(token)
+        world.gate.set()
+    await _settle()
+
+    assert (await service.get_swarm('u1', sid)).caller_limit == origin
+    for worker in await service.workers_of(sid):
+        assert seen[worker.chat_id] == origin
+        assert ((await Session.get(worker.chat_id)).caller_limit or '') == origin
+    assert seen[str(lead.id)] == (origin or lead.caller_limit)
 
 
 async def test_only_so_many_run_at_once(db, world):
@@ -410,6 +437,43 @@ async def test_message_reopens_a_finished_worker(db, world):
     assert len(_lead_turns(world, lead)) == 2
     assert (await service.get_swarm('u1', sid)).status == 'done'
     assert (await _call(swarm, action='message', worker='facts', message='')).error.code == 'message_required'
+
+
+async def test_restricted_followup_waits_for_owner_swarm_to_finish(db, world):
+    from cognitrix.safety.approval_gate import web_turn_ctx
+    from cognitrix.safety.caller_limits import of_turn
+    from cognitrix.swarms import service
+    from cognitrix.tools.swarm import spawn_workers, swarm, swarm_team
+
+    lead = await _lead()
+    world.gate = asyncio.Event()
+    sid = _swarm_id(await _call(spawn_workers, workers=[{'name': 'facts', 'brief': 'summarize'}]))
+    limit = 'channel:linked'
+    token = web_turn_ctx.set({'origin': limit})
+    try:
+        assert (await _call(swarm, action='status')).status == 'success'
+        result = await _call(swarm, action='message', worker='facts', message='review the summary')
+        assert result.error.code == 'caller_limit'
+        assert await service.board_note('u1', sid, 'facts', 'review the summary') == 0
+        await _as_worker(sid, 'facts')
+        assert (await _call(swarm_team, action='add_work', brief='review')).error.code == 'caller_limit'
+    finally:
+        web_turn_ctx.reset(token)
+        world.gate.set()
+    await _settle()
+
+    set_execution_context(ToolExecutionContext(user_id='u1', session_id=str(lead.id), agent_id=BOSS.id))
+    seen = []
+    world.on_turn = lambda session, text: seen.append(of_turn())
+    token = web_turn_ctx.set({'origin': limit})
+    try:
+        result = await _call(swarm, action='message', worker='facts', message='review the summary')
+    finally:
+        web_turn_ctx.reset(token)
+    assert result.status == 'success'
+    await _settle()
+    assert (await service.get_swarm('u1', sid)).caller_limit == limit
+    assert seen == [limit, limit]  # follow-up and report
 
 
 async def test_a_busy_model_is_retried(db, world, monkeypatch):
@@ -669,7 +733,10 @@ async def test_a_stuck_worker_is_flagged_once(db, world, monkeypatch):
 
 # --- phase 3: restarts, task runs, the routes --------------------------------------
 
-async def test_a_swarm_is_picked_up_after_a_restart(db, world):
+@pytest.mark.parametrize('legacy', [False, True])
+async def test_a_swarm_is_picked_up_after_a_restart(db, world, legacy):
+    from cognitrix.safety.caller_limits import of_turn
+    from cognitrix.sessions.base import Session
     from cognitrix.swarms import service
     from cognitrix.swarms.models import SwarmRun, SwarmWorker
     from cognitrix.tools.swarm import spawn_workers
@@ -680,9 +747,17 @@ async def test_a_swarm_is_picked_up_after_a_restart(db, world):
     # As the engine would find it after stopping mid-way: one done, one not started.
     two = await service.find_worker(sid, 'two')
     await SwarmWorker.update_one({'id': two.id}, {'status': 'queued', 'summary': '', 'chat_id': ''})
-    await SwarmRun.update_one({'id': sid}, {'status': 'running', 'reported': ['one']})
+    limit = 'channel:linked'
+    if legacy:
+        # Only the first worker recorded the restriction before swarm rows had a caller_limit.
+        one = await service.find_worker(sid, 'one')
+        await Session.update_one({'id': one.chat_id}, {'caller_limit': limit})
+    await SwarmRun.update_one({'id': sid}, {'status': 'running', 'reported': ['one'],
+                                            'caller_limit': None if legacy else limit})
     service._LIVE.clear()
     before = len(world.turns)
+    resumed_limits = []
+    world.on_turn = lambda session, text: resumed_limits.append(of_turn())
 
     assert await service.recover() == 1
     await _settle()
@@ -691,6 +766,8 @@ async def test_a_swarm_is_picked_up_after_a_restart(db, world):
     new = world.turns[before:]
     assert any('second' in t[2] for t in new) and not any('## Your job\nfirst' in t[2] for t in new)
     assert len(_lead_turns(world, lead)) == 2
+    assert resumed_limits == [limit, limit]  # the queued worker and its report to the lead
+    assert (await service.get_swarm('u1', sid)).caller_limit == limit
 
 
 async def test_inside_a_task_run_the_swarm_blocks_and_a_retry_reuses_results(db, world):
@@ -852,6 +929,80 @@ async def test_the_swarm_board_reaches_workers_new_briefs_and_the_report(db, wor
     assert 'message board (Board tool)' in three[2]
     reports = [t[2] for t in _lead_turns(world, lead)]
     assert any('Still open on the swarm board' in r and 'Is Globex monthly' in r for r in reports)
+
+
+async def test_swarm_board_checks_the_writer_before_saving_worker_instructions(db, world):
+    from cognitrix.board import schedules, service as board
+    from cognitrix.safety.approval_gate import web_turn_ctx
+    from cognitrix.tools.board import board as board_tool
+    from cognitrix.tools.swarm import spawn_workers
+
+    await _lead()
+    world.gate = asyncio.Event()
+    sid = _swarm_id(await _call(spawn_workers, workers=[
+        {'name': 'first', 'brief': 'read the notes'},
+        {'name': 'next', 'brief': 'summarize the notes', 'depends_on': ['first']},
+    ]))
+    key = board.swarm_board(sid)
+    await _call(board_tool, board='swarm', action='post', kind='question', text='Which date?')
+    post, = await board.posts_on('u1', key)
+    token = web_turn_ctx.set({'origin': 'channel:linked'})
+    try:
+        assert (await _call(board_tool, board='swarm', action='read')).status == 'success'
+        assert (await _call(board_tool, board='agents', action='post', text='Meeting notes.')).status == 'success'
+        for args in [
+            {'action': 'post', 'kind': 'decision', 'text': 'Use the weekly summary.'},
+            {'action': 'post', 'kind': 'question', 'text': 'Which week?', 'to': 'next'},
+            {'action': 'schedule', 'text': 'Send the weekly summary.', 'when': 'daily 9am'},
+            {'action': 'edit', 'post_id': str(post.id), 'text': 'Which week?'},
+            {'action': 'pin', 'post_id': str(post.id)},
+            {'action': 'answer', 'post_id': str(post.id), 'text': 'This week.'},
+        ]:
+            outcome = await _call(board_tool, board='swarm', **args)
+            assert outcome.error.code == 'caller_limit'
+    finally:
+        web_turn_ctx.reset(token)
+        world.gate.set()
+    await _settle()
+    assert await schedules.list_schedules('u1', key) == []
+    assert await board.swarm_decisions('u1', sid) == []
+    only_post, = await board.posts_on('u1', key)
+    assert only_post.text == 'Which date?' and not only_post.replies
+
+
+async def test_scheduled_swarm_board_commands_use_the_swarms_limit(db, world):
+    from datetime import UTC, datetime
+
+    from cognitrix.board import commands, schedules, service as board
+    from cognitrix.board.models import BoardSchedule
+    from cognitrix.safety.approval_gate import web_turn_ctx
+    from cognitrix.sessions.base import Session
+    from cognitrix.tools.board import board as board_tool
+    from cognitrix.tools.swarm import spawn_workers
+
+    await _lead()
+    await commands.save_command('u1', 'summarize', BOSS.id, 'Summarize the notes.')
+    world.gate = asyncio.Event()
+    limit = 'channel:linked'
+    token = web_turn_ctx.set({'origin': limit})
+    try:
+        sid = _swarm_id(await _call(spawn_workers, workers=[{'brief': 'gather notes'}]))
+        result = await _call(board_tool, board='swarm', action='schedule', text='/summarize notes',
+                             when='daily 9am')
+        assert result.status == 'success'
+    finally:
+        web_turn_ctx.reset(token)
+    try:
+        # The scheduler has no active caller when it creates the post and runs its command.
+        row, = await schedules.list_schedules('u1', board.swarm_board(sid))
+        now = datetime.now(UTC)
+        await BoardSchedule.update_one({'id': row.id}, {'next_at': int(now.timestamp() * 1000)})
+        assert await schedules.run_due(now, force=True) == 1
+        post, = await board.posts_on('u1', board.swarm_board(sid))
+        assert (await Session.get(post.wake['chat_id'])).caller_limit == limit
+    finally:
+        world.gate.set()
+        await _settle()
 
 
 async def test_a_dependent_editor_starts_with_the_code_it_waited_for(db, world, monkeypatch):

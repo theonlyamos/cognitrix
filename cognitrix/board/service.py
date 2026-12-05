@@ -213,6 +213,22 @@ def swarm_of(board: str) -> str:
     return board.split(':', 1)[1] if str(board or '').startswith('swarm:') else ''
 
 
+async def swarm_write_limit(user_key: str, board: str, author: Author = PERSON) -> str:
+    """Check before saving anything that may reach a worker in a later turn."""
+    swarm_id = swarm_of(board)
+    if not swarm_id:
+        return ''
+    from cognitrix.swarms import service as swarms
+
+    swarm = await swarms.get_swarm(user_key, swarm_id)
+    if swarm is None:
+        raise BoardError('board_not_found', 'That swarm no longer exists.')
+    try:
+        return await swarms.check_work_sender(swarm, outside=author.kind == 'external')
+    except swarms.SwarmError as exc:
+        raise BoardError(exc.code, exc.message) from exc
+
+
 def project_board(project_id: str) -> str:
     return f'project:{project_id}'
 
@@ -364,6 +380,12 @@ async def get_post(user_key: str, post_id: str) -> BoardPost:
     if row is None or row.user_id != str(user_key):
         raise BoardError('post_not_found', 'No such post on your boards. Read the board for post ids.')
     return row
+
+
+async def _writable_post(user_key: str, post_id: str, author: Author = PERSON) -> BoardPost:
+    post = await get_post(user_key, post_id)
+    await swarm_write_limit(user_key, post.board, author)
+    return post
 
 
 def matches(post: BoardPost, *, kind: str = '', status: str = '', tag: str = '') -> bool:
@@ -713,11 +735,7 @@ async def create_post(user_key: str, *, board: str, kind: str, text: str, tags: 
             raise BoardError('board_not_found', 'That project no longer exists.')
         if not thread_title and thread.startswith('task:'):
             thread_title = await _task_title(thread[5:])
-    if swarm_of(board):
-        from cognitrix.swarms import service as swarms
-
-        if await swarms.get_swarm(user_key, swarm_of(board)) is None:
-            raise BoardError('board_not_found', 'That swarm no longer exists.')
+    await swarm_write_limit(user_key, board, author)
     to_name, to_id = await _resolve_to(user_key, board, to, author)
     if author.kind in BOTS:
         hour_ago = _ms(datetime.now(UTC) - timedelta(hours=1))
@@ -908,7 +926,7 @@ async def reply(user_key: str, post_id: str, text: str, author: Author = PERSON,
                 close: bool = False, trusted: bool = False, via: str = '') -> BoardPost:
     """Answer a post. ``trusted``: an agent the board itself asked (a wake or
     a command), which may answer even where it isn't granted to post."""
-    board = (await get_post(user_key, post_id)).board
+    board = (await _writable_post(user_key, post_id, author)).board
     if project_of(board) and not trusted:
         from cognitrix.board import channels
 
@@ -1050,7 +1068,7 @@ def _claimer(post: BoardPost, author: Author) -> bool:
 async def claim(user_key: str, post_id: str, author: Author = PERSON) -> BoardPost:
     """Take on an open request or question so nobody else does it twice."""
     async with _lock(f'post:{post_id}'):
-        post = await get_post(user_key, post_id)
+        post = await _writable_post(user_key, post_id, author)
         if post.retracted or post.kind not in ASKS or post.status != 'open':
             raise BoardError('not_open', 'Only an open question or request can be claimed.')
         if project_of(post.board):
@@ -1106,8 +1124,8 @@ async def wait_for(user_key: str, post_id: str, *, seconds: float = 120, seen: i
         post = await get_post(user_key, post_id)
 
 
-async def set_status(user_key: str, post_id: str, status: str) -> BoardPost:
-    post = await get_post(user_key, post_id)
+async def set_status(user_key: str, post_id: str, status: str, author: Author = PERSON) -> BoardPost:
+    post = await _writable_post(user_key, post_id, author)
     status = str(status or '').strip().lower()
     if post.kind not in ASKS:
         raise BoardError('not_open', 'Only questions and requests are opened and closed.')
@@ -1120,7 +1138,7 @@ async def set_status(user_key: str, post_id: str, status: str) -> BoardPost:
 
 
 async def set_pinned(user_key: str, post_id: str, pinned: bool) -> BoardPost:
-    post = await get_post(user_key, post_id)
+    post = await _writable_post(user_key, post_id)
     await BoardPost.update_one({'id': post.id}, {'pinned': bool(pinned), 'changed_at': now_ms()})
     post.pinned = bool(pinned)
     _announce(user_key, post.board, str(post.id))
@@ -1146,7 +1164,7 @@ async def edit_post(user_key: str, post_id: str, text: str, editor: Author = PER
     if len(text) > TEXT_MAX:
         raise BoardError('too_long', f'A post holds at most {TEXT_MAX} characters.')
     async with _lock(f'post:{post_id}'):
-        post = await get_post(user_key, post_id)
+        post = await _writable_post(user_key, post_id, editor)
         _own(post, editor)
         if post.retracted:
             raise BoardError('retracted', 'You withdrew this post. Post a new one instead.')
@@ -1271,7 +1289,9 @@ async def _open_board_chat(user_key: str, post: BoardPost, agent: Any, depth: in
         'session_id': post.chat_id or None, 'depth': depth + 1, 'report_back': False, 'exchanges': 1,
         'via': 'board', 'post_id': str(post.id),
     }
-    session = await agent_chats.create_chat(user_key, agent, started_by)
+    # A scheduled board command runs outside the turn that created its schedule.
+    limit = await swarm_write_limit(user_key, post.board)
+    session = await agent_chats.create_chat(user_key, agent, started_by, caller_limit=limit or None)
     title = f'Board: {_clip(title_text, 60)}'
     changes: dict[str, Any] = {'title': title}
     if project_of(post.board):

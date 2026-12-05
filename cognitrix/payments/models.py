@@ -1,8 +1,9 @@
 """Payment settings, saved cards and payment requests."""
 from __future__ import annotations
 
-from odbms import Model
 from pydantic import validator
+
+from cognitrix.db import Model
 
 PENDING, APPROVED, PAYING, DENIED, EXPIRED, PAID, FAILED, CANCELLED, UNCONFIRMED = (
     'pending', 'approved', 'paying', 'denied', 'expired', 'paid', 'failed', 'cancelled', 'unconfirmed')
@@ -17,6 +18,7 @@ NO_AGENTS = 'none'
 
 
 class PaymentSettings(Model):
+    __table_name__ = 'payment_settings'
     user_id: str
     enabled: bool = False
     """Off until the person turns it on: agents can't even ask before then."""

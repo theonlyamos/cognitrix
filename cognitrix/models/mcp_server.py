@@ -23,11 +23,13 @@ which is never offered to agents.
 
 Persistence rule: instance ``save()`` once at creation, ``update_one`` after.
 """
-from odbms import Model
 from pydantic import validator
+
+from cognitrix.db import Model
 
 
 class MCPServer(Model):
+    __table_name__ = 'mcp_servers'
     name: str
     owner_id: str | None = None
     transport: str = 'http'

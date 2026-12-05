@@ -9,6 +9,9 @@ from cognitrix.tasks.events import TaskRunEvent
 from cognitrix.tasks.repository import LeaseClaim, LeaseLost, RunRepository
 from cognitrix.tasks.run import RUN_TIMESTAMP_FORMAT, TaskRun, TaskRunHead, TaskRunStatus
 
+# Task runs need a relational database: the run repository refuses MongoDB.
+pytestmark = pytest.mark.relational
+
 
 NOW = datetime(2030, 1, 1, 12, 0, tzinfo=timezone.utc)
 
@@ -23,17 +26,15 @@ def _timestamp(value: datetime) -> str:
 async def repository_db(tmp_path):
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
 
     db_file = str(tmp_path / "task-run-recovery.db")
     if hasattr(DBMS, "initialize_async"):
         await DBMS.initialize_async("sqlite", database=db_file)
     else:
         DBMS.initialize("sqlite", database=db_file)
-    _patch_odbms_sqlite()
 
     for model in (TaskRun, TaskRunHead, TaskRunEvent):
-        create = getattr(model, "_create_table_async", None) or model.create_table
+        create = model.create_table_async
         await create()
 
 

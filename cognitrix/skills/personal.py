@@ -13,8 +13,7 @@ from __future__ import annotations
 import contextvars
 from typing import Any
 
-from odbms import Model
-
+from cognitrix.db import Model
 from cognitrix.skills.drafts import DraftError, clean
 
 MAX_PER_PERSON = 200

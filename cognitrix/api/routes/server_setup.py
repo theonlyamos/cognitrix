@@ -93,36 +93,25 @@ def _sign_in_problem(db_type: str, host: str, port: int, name: str, user: str, p
     fails. '' when it worked (or the driver isn't installed to check)."""
     async def attempt() -> None:
         if db_type == 'postgresql':
-            import aiopg
+            import asyncpg
 
-            base = f'user={user} password={password} host={host} port={port}'
-            try:
-                conn = await aiopg.connect(f'dbname={name} {base}', timeout=5)
-            except Exception as exc:
-                if 'database' not in str(exc):
-                    raise
-                conn = await aiopg.connect(base, timeout=5)  # the app makes the database
-            conn.close()
+            conn = await asyncpg.connect(database=name, user=user, password=password, host=host, port=port,
+                                         timeout=5)
+            await conn.close()
         elif db_type == 'mysql':
             import aiomysql
 
-            try:
-                conn = await aiomysql.connect(host=host, port=port, user=user, password=password, db=name,
-                                              connect_timeout=5)
-            except Exception as exc:
-                if 'Unknown database' not in str(exc):
-                    raise
-                conn = await aiomysql.connect(host=host, port=port, user=user, password=password,
-                                              connect_timeout=5)
+            conn = await aiomysql.connect(host=host, port=port, user=user, password=password, db=name,
+                                          connect_timeout=5)
             conn.close()
         elif db_type == 'mongodb':
-            from motor.motor_asyncio import AsyncIOMotorClient
+            from pymongo import AsyncMongoClient
 
-            client = AsyncIOMotorClient(host=host, port=port, serverSelectionTimeoutMS=5000)
+            client = AsyncMongoClient(host=host, port=port, serverSelectionTimeoutMS=5000)
             try:
                 await client.admin.command('ping')
             finally:
-                client.close()
+                await client.close()
 
     try:
         asyncio.run(asyncio.wait_for(attempt(), timeout=10))

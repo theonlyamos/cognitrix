@@ -38,9 +38,9 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from odbms import Model
 from pydantic import field_validator
 
+from cognitrix.db import Model
 from cognitrix.memory import saved
 from cognitrix.providers.side import NoModel, model_error
 

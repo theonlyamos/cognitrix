@@ -7,11 +7,11 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal, Optional, Self
 
-from odbms import Model
 from pydantic import Field
 
 from cognitrix.app_settings import get as app_setting
 from cognitrix.common.encoding import status_print
+from cognitrix.db import Model
 from cognitrix.errors import ExecutionControlError
 from cognitrix.providers.base import LLMResponse
 from cognitrix.safety.approval_gate import OPERATION_BLOCKED_PREFIX
@@ -376,6 +376,11 @@ class Session(Model):
     run_in_sandbox: bool | None = None
     """Run in sandbox: this chat's shell, files and tests work in the person's
     sandboxed computer. None follows the agent's own setting."""
+
+    caller_limit: str | None = None
+    """Set when a turn here came from a chat app, email, a shared chat, a public
+    link or an API key: chats this one starts, and turns the background runner
+    runs here, keep that turn's limits (cognitrix/safety/caller_limits.py)."""
 
     computer: str | None = None
     """A paired PC's id (cognitrix/computer/paired): this chat's shell and
@@ -829,6 +834,16 @@ class Session(Model):
             turn_project = None
         project_token = project_context.set_project(turn_project)
         live_token = live_session.set(self)
+        try:
+            from cognitrix.safety.caller_limits import of_turn as _caller_limit
+            limit = _caller_limit(kwargs.get('tool_context'))
+            run = self._steering_run()
+            if run is not None:
+                run.caller_limit = limit
+            if limit and not self.caller_limit:
+                self.caller_limit = limit  # saved with the chat at its checkpoints
+        except Exception:
+            logger.debug('Could not read the turn caller limit', exc_info=True)
         try:
             return await self._run_turn(message, agent, *args, **kwargs)
         finally:

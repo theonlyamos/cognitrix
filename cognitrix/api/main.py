@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from ..app_settings import get as app_setting
+from ..computer.paired.relay import relay_listener
 from ..config import FRONTEND_BUILD_DIR, initialize_database, settings
 from ..media.staging import (
     start_attachment_maintenance,
@@ -19,33 +20,6 @@ from ..tasks.scheduler import scheduler_loop
 from .health import task_runtime_health
 from .routes import api_router
 from .routes.openai_compat import openai_api
-
-
-def _patch_odbms_json_schema() -> None:
-    """odbms' PyObjectId has a pydantic-v1 style __get_pydantic_json_schema__
-    (one argument), which made /openapi.json return 500 and /docs unusable.
-    ponytail: remove once odbms ships the two-argument signature."""
-    try:
-        from odbms import model as odbms_model
-    except Exception:
-        return
-    py_object_id = getattr(odbms_model, 'PyObjectId', None)
-    if py_object_id is None:
-        return
-
-    def _json_schema(cls, _core_schema=None, _handler=None):
-        return {'type': 'string'}
-
-    # Models built at import time already hold a reference to the original
-    # function, so swap its code in place rather than rebinding the name.
-    original = py_object_id.__dict__.get('__get_pydantic_json_schema__')
-    func = getattr(original, '__func__', None)
-    if func is not None and func.__code__.co_argcount == 2:
-        func.__code__ = _json_schema.__code__
-        func.__defaults__ = _json_schema.__defaults__
-
-
-_patch_odbms_json_schema()
 
 
 @asynccontextmanager
@@ -167,7 +141,8 @@ async def lifespan(app: FastAPI):
         except Exception:
             import logging
             logging.getLogger('cognitrix.log').exception('Tailscale did not start')
-        yield
+        async with relay_listener(app):
+            yield
     finally:
         try:
             from ..tailscale import service as tailscale_service

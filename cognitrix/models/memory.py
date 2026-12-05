@@ -8,8 +8,9 @@ docs/designs/global-memory.md.
 
 Persistence rule: instance ``save()`` once at creation, ``update_one`` after.
 """
-from odbms import Model
 from pydantic import field_validator
+
+from cognitrix.db import Model
 
 SCOPES = ('global', 'agent', 'project')
 SOURCES = ('user', 'agent', 'import', 'dream')
@@ -77,6 +78,8 @@ class Memory(Model):
 
 class MemorySettings(Model):
     """One row per person. Missing row = the defaults below."""
+    __table_name__ = 'memory_settings'
+
     user_id: str
     enabled: bool = True
     """Master switch: off means agents neither read nor save memories."""

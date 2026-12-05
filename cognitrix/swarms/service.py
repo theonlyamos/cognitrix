@@ -30,6 +30,7 @@ from typing import Any
 
 from cognitrix.app_settings import get as app_setting
 from cognitrix.common import file_turns
+from cognitrix.safety.caller_limits import of_turn
 from cognitrix.swarms import worktrees
 from cognitrix.swarms.models import (
     ENDED,
@@ -447,7 +448,7 @@ async def start_swarm(
             f'A swarm holds at most {limits["max_workers"]} workers; you asked for {len(specs)}. '
             'Split the job into fewer, larger parts.')
     swarm = SwarmRun(
-        user_id=str(user_key), session_id=str(session_id or ''),
+        user_id=str(user_key), session_id=str(session_id or ''), caller_limit=of_turn(ctx),
         agent_id=str(getattr(lead, 'id', '') or ''), agent_name=str(getattr(lead, 'name', '') or 'Lead'),
         title=(title or '').strip()[:80] or 'Swarm', mode=mode if mode in ('fanout', 'best_of') else 'fanout',
         review=bool(review), wake=_clean_wake(wake), folders=list(folders or []), sandbox=bool(sandbox),
@@ -697,6 +698,39 @@ async def _target(swarm: SwarmRun) -> dict[str, Any]:
     return target
 
 
+async def _caller_limit(swarm: SwarmRun) -> str:
+    """Use the initiating turn even when a different worker or process schedules the next turn."""
+    if swarm.caller_limit is None:
+        # Older runs did not snapshot the caller. Recover a recorded limit from the lead
+        # or an existing worker before starting new workers or resuming old ones.
+        from cognitrix.sessions.base import Session
+
+        lead = await Session.get(swarm.session_id) if swarm.session_id else None
+        limit = getattr(lead, 'caller_limit', None)
+        if not limit:
+            for worker in await workers_of(str(swarm.id)):
+                if worker.chat_id:
+                    chat = await Session.get(worker.chat_id)
+                    limit = getattr(chat, 'caller_limit', None)
+                    if limit:
+                        break
+        swarm.caller_limit = limit or ''
+        # A missing legacy limit must never overwrite one concurrently recorded on revival.
+        if limit:
+            await SwarmRun.update_one({'id': swarm.id}, {'caller_limit': limit})
+    return swarm.caller_limit
+
+
+async def check_work_sender(swarm: SwarmRun, *, outside: bool = False) -> str:
+    # Briefs, replies and new jobs circulate among running workers. They all need
+    # to have the sender's restriction before any of them can take its instructions.
+    limit = await _caller_limit(swarm)
+    if (outside or of_turn()) and not limit:
+        raise SwarmError('caller_limit', 'This swarm is already working with the owner’s permissions. '
+                         'Start a new swarm from this turn, or send a follow-up after it finishes.')
+    return limit
+
+
 async def drop_plan(user_key: str, swarm_id: str) -> SwarmRun:
     """The person dropped a plan: nothing runs."""
     swarm = await get_swarm(user_key, swarm_id)
@@ -845,6 +879,7 @@ async def add_workers(user_key: str, swarm_id: str, specs: list[WorkerSpec], *, 
     live = _LIVE.get(str(swarm_id))
     if swarm is None or live is None or swarm.status != 'running':
         raise SwarmError('not_running', 'That swarm is not running any more.')
+    await check_work_sender(swarm)
     if added_by:
         used = live.added.get(added_by, 0)
         if used + len(specs) > MAX_ADDED_PER_WORKER:
@@ -1188,7 +1223,8 @@ async def _start_worker(live: _Live, swarm: SwarmRun, worker: SwarmWorker,
         'report_back': False, 'exchanges': 1,
         'via': 'swarm', 'swarm_id': str(swarm.id), 'worker': worker.name, 'role': worker.role,
     }
-    session = await agent_chats.create_chat(swarm.user_id, agent, started_by, folders=folders)
+    session = await agent_chats.create_chat(swarm.user_id, agent, started_by, folders=folders,
+                                            caller_limit=await _caller_limit(swarm))
     changes: dict[str, Any] = {'title': f'{swarm.title}: {worker.name}'[:120]}
     # Code runs where the lead's turn ran: an explicit "this machine" stays
     # so, instead of falling back to a project's shared sandbox.
@@ -1564,6 +1600,11 @@ async def _continue_chat(live: _Live, swarm: SwarmRun, worker: SwarmWorker, text
     session = await Session.get(worker.chat_id) if worker.chat_id else None
     if agent is None or session is None:
         return False
+    # Workers created before the swarm stored its caller may already have a chat.
+    limit = await _caller_limit(swarm)
+    if limit and not session.caller_limit:
+        await Session.update_one({'id': str(session.id)}, {'caller_limit': limit})
+        session.caller_limit = limit
     async with _tidy_lock(str(swarm.id)):
         fresh = await SwarmWorker.get(str(worker.id))
         tree = dict((fresh or worker).worktree or {})
@@ -1657,6 +1698,11 @@ async def _run_inline(live: _Live, swarm: SwarmRun, worker: SwarmWorker, text: s
 
     try:
         lead = live.lead
+        if swarm.caller_limit:
+            from cognitrix.safety.approval_gate import web_turn_ctx
+
+            # Inline workers have their own task context and no saved chat to restore.
+            web_turn_ctx.set({**(web_turn_ctx.get() or {}), 'caller_limit': swarm.caller_limit})
         tools = [t for t in (getattr(lead, 'tools', None) or [])
                  if str(getattr(t, 'category', '')).lower() not in SWARM_TOOL_CATEGORIES]
         update: dict[str, Any] = {'tools': tools}
@@ -1974,7 +2020,8 @@ async def _deliver(swarm: SwarmRun, text: str) -> None:
 
     try:
         outcome = await agent_chats.deliver_report(
-            swarm.user_id, swarm.agent_id, swarm.session_id, text, sender=f'The swarm "{swarm.title}"')
+            swarm.user_id, swarm.agent_id, swarm.session_id, text, sender=f'The swarm "{swarm.title}"',
+            caller_limit=await _caller_limit(swarm))
     except Exception:
         logger.exception('Could not deliver the report of swarm %s', swarm.id)
         outcome = 'dropped'
@@ -2176,11 +2223,10 @@ async def _send_message(user_key: str, swarm_id: str, to: str, text: str, *, sen
         raise SwarmError('message_required', 'Write the message to send.')
     text = text[:BRIEF_MAX_CHARS]
     live = _LIVE.get(str(swarm_id))
-    if live is None and not sender and swarm.status == 'done' and swarm.session_id and not swarm.run_id:
-        live = await _revive(swarm)
     if str(to or '').strip().lower() in ('lead', 'leader', swarm.agent_name.lower()) and sender:
         if live is None or swarm.status != 'running' or not swarm.session_id:
             raise SwarmError('not_running', 'The swarm has ended; put it in your result instead.')
+        await check_work_sender(swarm)
         key = (sender, 'lead')
         if live.pairs.get(key, 0) >= MAX_MESSAGES_PER_PAIR:
             raise SwarmError('too_many_messages', 'You have messaged the lead enough. Put the rest in your result.')
@@ -2194,10 +2240,13 @@ async def _send_message(user_key: str, swarm_id: str, to: str, text: str, *, sen
     worker = await find_worker(swarm_id, to)
     if worker is None or worker.name == sender:
         raise SwarmError('worker_not_found', f'No teammate called "{to}". Swarm board lists who is in the swarm.')
-    if live is None or swarm.status != 'running':
-        raise SwarmError('not_running', 'That swarm is not running any more. Start a new one for more work.')
     if worker.received >= MAX_MESSAGES_PER_WORKER:
         raise SwarmError('too_many_messages', f'"{worker.name}" has been sent {MAX_MESSAGES_PER_WORKER} messages already.')
+    if live is None and not sender and swarm.status == 'done' and swarm.session_id and not swarm.run_id:
+        live = await _revive(swarm)
+    if live is None or swarm.status != 'running':
+        raise SwarmError('not_running', 'That swarm is not running any more. Start a new one for more work.')
+    await check_work_sender(swarm)
     if sender:
         key = (sender, worker.name)
         if live.pairs.get(key, 0) >= MAX_MESSAGES_PER_PAIR:
@@ -2243,7 +2292,7 @@ async def board_note(user_key: str, swarm_id: str, to: str, text: str, *, skip: 
     from cognitrix.sessions.agent_chats import REPORT_PREFIX
 
     swarm = await get_swarm(user_key, swarm_id)
-    if swarm is None:
+    if swarm is None or (of_turn() and not await _caller_limit(swarm)):
         return 0
     live = _LIVE.get(str(swarm_id))
     if to == 'lead':
@@ -2275,9 +2324,15 @@ async def _revive(swarm: SwarmRun) -> _Live | None:
     if lead is None:
         return None
     swarm_id = str(swarm.id)
+    # All workers have finished. A follow-up may restart them with the sender's
+    # restriction. Claim the run and its caller together before waking any worker.
+    limit = await _caller_limit(swarm) or of_turn()
+    if not await SwarmRun.update_one({'id': swarm.id, 'status': 'done'}, {
+            'status': 'running', 'finished_at': '', 'caller_limit': limit}):
+        raise SwarmError('swarm_busy', 'Another message restarted this swarm. Try again.')
     live = _LIVE[swarm_id] = _Live(swarm_id=swarm_id, user_key=swarm.user_id, lead=lead)
-    await SwarmRun.update_one({'id': swarm.id}, {'status': 'running', 'finished_at': ''})
     swarm.status = 'running'
+    swarm.caller_limit = limit
     live.watchdog = _spawn(_watch(swarm_id))
     live.watchdog._swarm_watchdog = True  # type: ignore[attr-defined]
     return live

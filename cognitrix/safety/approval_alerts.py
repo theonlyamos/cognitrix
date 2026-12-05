@@ -102,6 +102,7 @@ def public_item(request_id: str, entry: dict) -> dict[str, Any]:
         'params': entry.get('params') or {},
         'risk_level': entry.get('risk_level') or '',
         'details': entry.get('details') or '',
+        'needs_device': bool(entry.get('needs_device')),
         'full_shell': bool(entry.get('full_shell')),
         'app': entry.get('app') or '',
         'always': entry.get('always') or None,
@@ -139,6 +140,12 @@ def due_chat_approvals(user_key: str) -> list[tuple[str, dict]]:
 
 def still_pending(request_id: str) -> bool:
     return _open(_pending().get(request_id))
+
+
+def needs_device(request_id: str, user_key: str) -> bool:
+    """Whether this person's pending card requires a signed-in device to approve it."""
+    entry = _pending().get(request_id)
+    return bool(entry and entry.get('user_key') == user_key and entry.get('needs_device') and _open(entry))
 
 
 def mark_seen(request_id: str, user_key: str | None) -> bool:
@@ -206,6 +213,8 @@ async def answer_with_token(token: str, approved: bool) -> str:
 
         if not still_pending(data['id']):
             return 'gone'
+        if approved and needs_device(data['id'], data['user_key']):
+            return 'needs_device'  # only its card in the app or website can say yes; it stays open
         ok = resolve_web_approval(data['id'], approved=approved, user_key=data['user_key'])
     else:
         from cognitrix.tasks import approvals
@@ -219,10 +228,13 @@ async def answer_with_token(token: str, approved: bool) -> str:
     return 'approved' if approved else 'denied'
 
 
-def push_actions(kind: str, item_id: str, user_key: str, run_id: str = '') -> dict[str, Any]:
-    """The part of a push message that adds Approve and Deny buttons."""
+def push_actions(kind: str, item_id: str, user_key: str, run_id: str = '',
+                 deny_only: bool = False) -> dict[str, Any]:
+    """The part of a push message that adds Approve and Deny buttons (only Deny for an
+    approval that only a signed-in device's card can give: tapping the notification opens it)."""
+    actions = [{'action': 'approve', 'title': 'Approve'}, {'action': 'deny', 'title': 'Deny'}]
     return {
-        'actions': [{'action': 'approve', 'title': 'Approve'}, {'action': 'deny', 'title': 'Deny'}],
+        'actions': actions[1:] if deny_only else actions,
         'action_token': action_token(kind, item_id, user_key, run_id),
         'require_interaction': True,
     }
@@ -244,11 +256,13 @@ async def _push_later(request_id: str) -> None:
     from cognitrix.common import webpush
 
     user_key = str(entry.get('user_key') or '')
+    device_required = bool(entry.get('needs_device'))
+    url = f'/inbox?item={request_id}' if device_required else entry.get('href') or '/inbox'
     await webpush.send_to_user(
         user_key, f'Approval needed: {headline(entry)}',
         params_preview(entry.get('params'), 300),
-        url=entry.get('href') or '/inbox', tag=f'approval-{request_id}',
-        extra=push_actions('chat', request_id, user_key),
+        url=url, tag=f'approval-{request_id}',
+        extra=push_actions('chat', request_id, user_key, deny_only=device_required),
     )
 
 

@@ -234,14 +234,10 @@ def test_task_snapshot_carries_levels(monkeypatch):
 async def db(tmp_path):
     from odbms import DBMS
 
-    from cognitrix.config import _ensure_schema, _patch_odbms_sqlite
+    from cognitrix.config import _ensure_schema
 
     db_file = str(tmp_path / 'permissions.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
+    await DBMS.initialize_async('sqlite', database=db_file)
     await _ensure_schema()
     yield
 
@@ -255,17 +251,15 @@ async def test_levels_survive_a_save(db):
     assert loaded.tool_permissions == {"Bash": "deny", "Read": "ask"}
 
 
+@pytest.mark.relational
 @pytest.mark.asyncio
 async def test_old_agents_default_to_auto(db, tmp_path):
-    import sqlite3
+    from odbms import DBMS
 
     agent = _agent([_tool("Read")])
     await agent.save()
-    # Agents saved before the columns existed have NULLs there.
-    conn = sqlite3.connect(str(tmp_path / 'permissions.db'))
-    conn.execute("UPDATE agents SET permission_level = NULL, tool_permissions = NULL")
-    conn.commit()
-    conn.close()
+    # A row with nothing in these columns reads as the defaults.
+    await DBMS.Database.query("UPDATE agents SET permission_level = NULL, tool_permissions = NULL")
     loaded = await Agent.find_one({"id": agent.id})
     assert loaded.permission_level == "auto"
     assert loaded.tool_permissions == {}

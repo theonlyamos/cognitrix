@@ -19,10 +19,10 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
 
-from odbms import Model
 from pydantic import Field
 
 from cognitrix.app_settings import get as app_setting
+from cognitrix.db import Model
 
 logger = logging.getLogger('cognitrix.log')
 

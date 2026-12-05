@@ -537,19 +537,3 @@ async def test_the_desktop_app_asks_and_finishes(world, tmp_path, my_tailnet, mo
     assert (await routes.asked_status(me))['status'] == 'none'
 
 
-async def test_an_older_database_gets_the_tailnet_node_column(tmp_path):
-    from odbms import DBMS
-
-    from cognitrix.config import _ensure_schema, _patch_odbms_sqlite
-
-    db_file = str(tmp_path / 'old.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
-    await DBMS.Database.query('CREATE TABLE paireddevices (id TEXT PRIMARY KEY, user_id TEXT, name TEXT)')
-    await _ensure_schema()
-    cursor = await DBMS.Database.query('PRAGMA table_info(paireddevices)')
-    rows = cursor.fetchall() if hasattr(cursor, 'fetchall') else cursor
-    assert 'tailnet_node' in {r[1] for r in rows}

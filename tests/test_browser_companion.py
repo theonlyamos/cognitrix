@@ -29,14 +29,10 @@ async def db(tmp_path, monkeypatch):
     from odbms import DBMS
 
     from cognitrix import app_settings
-    from cognitrix.config import _ensure_schema, _patch_odbms_sqlite
+    from cognitrix.config import _ensure_schema
 
     db_file = str(tmp_path / 'browser.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
+    await DBMS.initialize_async('sqlite', database=db_file)
     await _ensure_schema()
     app_settings.override('COGNITRIX_BROWSER_COMPANION', None)
     yield
@@ -543,24 +539,6 @@ async def test_a_sign_in_older_than_the_cutoff_cannot_renew(db):
     with pytest.raises(HTTPException) as err:
         await routes.session_token(SimpleNamespace(headers={'authorization': f"Bearer {out['token']}"}))
     assert err.value.status_code == 401
-
-
-async def test_devices_paired_before_this_version_still_load(db):
-    """Rows added by the column migration have NULL in the new columns."""
-    from odbms import DBMS
-
-    from cognitrix.config import _backfill_paired_devices
-    from cognitrix.models.paired_device import PairedDevice
-
-    item = store.make_code('u1', 'Ada')
-    device, _ = await store.pair(item.code, '1.2.3.4', name='PC', platform='Linux', folders=[], powers=['files'])
-    await DBMS.Database.query('UPDATE paireddevices SET client = NULL, sign_in_sid = NULL, tailnet_node = NULL')
-    rows = await PairedDevice.find({'user_id': 'u1'})
-    assert rows[0].client == '' and store.view(rows[0])['client'] == 'pc'
-    await _backfill_paired_devices()
-    assert (await store.devices_of('u1'))[0].tailnet_node == ''
-    await _link()
-    assert {store.view(row)['client'] for row in await store.devices_of('u1')} == {'pc', 'browser'}
 
 
 async def test_a_page_in_a_message_counts_as_outside_content_for_memory():
@@ -1626,6 +1604,7 @@ async def test_stop_still_cancels_the_run_after_the_server_restarted_and_the_tas
     assert await routes._stop_task_run(device, 'r1') is False
 
 
+@pytest.mark.relational
 async def test_a_run_works_where_it_was_let_in_whatever_the_task_is_changed_to(db, monkeypatch):
     """The computer is chosen once, at admission, written on the run, and used for the
     run's copy of the task and for Stop: an edit while the run goes on moves the next run."""

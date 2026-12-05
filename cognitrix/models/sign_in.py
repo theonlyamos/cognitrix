@@ -8,7 +8,7 @@ another device) and typed on a new one. Only the sha256 of the code is kept.
 
 Persistence rule: ``save()`` once, later writes are partial ``update_one``.
 """
-from odbms import Model
+from cognitrix.db import Model
 
 
 class SignIn(Model):

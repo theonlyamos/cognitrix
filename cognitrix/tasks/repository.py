@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import inspect
 import logging
 import uuid
 import weakref
@@ -22,6 +21,7 @@ from typing import Any, Iterable
 
 from pydantic import BaseModel
 
+from cognitrix.db import sql
 from cognitrix.errors import ExecutionControlError
 from cognitrix.tasks.events import TaskRunEvent
 from cognitrix.tasks.metrics import TaskRunPhaseMetric
@@ -328,10 +328,23 @@ def _lease_expiry_predicate(dbms: str, column: str) -> str:
             "'YYYY-MM-DD HH24:MI:SS')"
         )
     if dbms == "mysql":
-        return f"{column} > CAST(UTC_TIMESTAMP() AS CHAR)"
+        return f"{column} > {_mysql_text('UTC_TIMESTAMP()')}"
     raise RunStateConflict(
         f"Atomic lease expiry fencing requires a relational database, got {dbms!r}"
     )
+
+
+def _mysql_text(expression: str) -> str:
+    """A MySQL time as text ('YYYY-MM-DD HH:MM:SS'), safe to compare with a
+    stored column.
+
+    Text a function returns takes the connection's collation, a column has its
+    table's, and MySQL refuses to compare the two when they differ ("Illegal
+    mix of collations"). These are plain ASCII times, so they are compared
+    byte by byte, which needs no collation. (No DATE_FORMAT: its '%' codes
+    would be read as parameters by the driver.)
+    """
+    return f"CAST({expression} AS BINARY)"
 
 
 def _database_time_expression(dbms: str) -> str:
@@ -344,7 +357,7 @@ def _database_time_expression(dbms: str) -> str:
             "'YYYY-MM-DD HH24:MI:SS')"
         )
     if dbms == "mysql":
-        return "DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-%d %H:%i:%s')"
+        return _mysql_text("UTC_TIMESTAMP()")
     raise RunStateConflict(
         "Database-clock task timestamps require a relational database, "
         f"got {dbms!r}"
@@ -365,9 +378,8 @@ def _database_lease_expiry_expression(dbms: str, lease_marker: str) -> str:
             "'YYYY-MM-DD HH24:MI:SS')"
         )
     if dbms == "mysql":
-        return (
-            "DATE_FORMAT(TIMESTAMPADD(SECOND, "
-            f"{lease_marker}, UTC_TIMESTAMP()), '%Y-%m-%d %H:%i:%s')"
+        return _mysql_text(
+            f"TIMESTAMPADD(SECOND, {lease_marker}, UTC_TIMESTAMP())"
         )
     raise RunStateConflict(
         f"Database-clock task leases require a relational database, got {dbms!r}"
@@ -404,7 +416,7 @@ def _recovery_stale_predicate(
                 "'YYYY-MM-DD HH24:MI:SS')"
             )
         elif dbms == "mysql":
-            now = "DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-%d %H:%i:%s')"
+            now = _mysql_text("UTC_TIMESTAMP()")
         else:
             raise RunStateConflict(
                 "Atomic recovery lease fencing requires a relational database"
@@ -428,9 +440,8 @@ def _recovery_stale_predicate(
             "'YYYY-MM-DD HH24:MI:SS')"
         )
     elif dbms == "mysql":
-        cutoff = (
-            "DATE_FORMAT(TIMESTAMPADD(SECOND, "
-            f"-{timeout}, UTC_TIMESTAMP()), '%Y-%m-%d %H:%i:%s')"
+        cutoff = _mysql_text(
+            f"TIMESTAMPADD(SECOND, -{timeout}, UTC_TIMESTAMP())"
         )
     else:
         raise RunStateConflict(
@@ -658,56 +669,13 @@ def _event_envelope(
 
 
 async def _insert_with_explicit_id(model, instance) -> None:
-    """Insert a model whose primary key is assigned before persistence.
-
-    odbms's SQLite adapter unconditionally drops string ids. Bypass only that
-    adapter's insert helper; other backends retain their normal parameter and
-    transaction handling.
-    """
-    from odbms import DBMS
-
-    data = instance.model_dump()
-    if getattr(DBMS.Database, "dbms", "") != "sqlite":
-        await model.insert(data)
-        return
-    params = model.normalise(data, "params")
-    columns = ", ".join(params)
-    placeholders = ", ".join(f":{name}" for name in params)
-    await DBMS.Database.query(
-        f"INSERT INTO {model.table_name()} ({columns}) VALUES ({placeholders})",
-        params,
-    )
-
-
-async def _cursor_records(cursor) -> list[dict[str, Any]]:
-    if cursor is None:
-        return []
-    description = getattr(cursor, "description", None)
-    rows = cursor.fetchall() if hasattr(cursor, "fetchall") else cursor
-    if inspect.isawaitable(rows):
-        rows = await rows
-    columns = [item[0] for item in (description or [])]
-    records: list[dict[str, Any]] = []
-    for row in rows or []:
-        if isinstance(row, Mapping):
-            records.append(dict(row))
-            continue
-        try:
-            records.append(dict(row))
-        except (TypeError, ValueError):
-            records.append(dict(zip(columns, row)))
-    return records
+    """Insert a model whose id was made before it is stored."""
+    await model.insert(instance.model_dump())
 
 
 async def _relational_records(database, statement, params=None) -> list[dict]:
-    """Fetch rows before an ODBMS pooled cursor leaves its connection."""
-    pool = getattr(database, "_pool", None)
-    if pool is None:
-        return await _cursor_records(await database.query(statement, params))
-    async with pool.acquire() as connection:
-        async with connection.cursor() as cursor:
-            await cursor.execute(statement, params or {})
-            return await _cursor_records(cursor)
+    """Rows of a raw statement, each a dict by column name."""
+    return await sql.fetch(statement, params, database=database)
 
 
 async def _database_timestamp() -> str:
@@ -726,11 +694,13 @@ async def _database_timestamp() -> str:
         return _timestamp()
     records = await _relational_records(
         database,
-        f"SELECT {_database_time_expression(dbms)} AS current_time",
+        f"SELECT {_database_time_expression(dbms)} AS db_now",
     )
-    if not records or records[0].get("current_time") is None:
+    if not records or records[0].get("db_now") is None:
         raise RunStateConflict("Could not read the database clock")
-    value = records[0]["current_time"]
+    value = records[0]["db_now"]
+    if isinstance(value, bytes | bytearray):
+        value = bytes(value).decode()
     if isinstance(value, datetime):
         if value.tzinfo is None:
             value = value.replace(tzinfo=timezone.utc)
@@ -757,7 +727,7 @@ async def _recovery_model_query(
         rows = await database.find(
             model.table_name(),
             mongo_conditions,
-            limit=0,
+            limit=None,
             sort=[("id", 1)],
         )
     elif dbms in ("sqlite", "postgresql", "mysql"):
@@ -818,37 +788,32 @@ class RunRepository:
             if setup.complete:
                 return
             dbms = getattr(database, "dbms", "")
-            if dbms == "sqlite":
-                # odbms.update_one already writes updated_at. Its generated AFTER
-                # UPDATE trigger performs a second physical UPDATE, which is both
-                # redundant and observable to audit/changefeed triggers. Step
-                # transitions must be exactly one target-row write.
-                try:
-                    await database.query(
-                        f"DROP TRIGGER IF EXISTS update_{TaskRunStep.table_name()}"
-                    )
-                except Exception:
-                    logger.debug(
-                        "Could not remove redundant task-step timestamp trigger",
-                        exc_info=True,
-                    )
             statements = [
                 "CREATE UNIQUE INDEX IF NOT EXISTS "
                 "ux_task_run_events_run_sequence "
-                "ON taskrunevents (run_id, sequence)",
+                f"ON {TaskRunEvent.table_name()} (run_id, sequence)",
                 "CREATE UNIQUE INDEX IF NOT EXISTS "
                 "ux_task_run_steps_run_step "
-                "ON taskrunsteps (run_id, step_index)",
+                f"ON {TaskRunStep.table_name()} (run_id, step_index)",
             ]
+            if dbms == "mysql":
+                # MySQL indexes a text column by a prefix and has no
+                # IF NOT EXISTS; an index that is already there is fine.
+                statements = [
+                    "CREATE UNIQUE INDEX ux_task_run_events_run_sequence "
+                    f"ON {TaskRunEvent.table_name()} (run_id(191), sequence)",
+                    "CREATE UNIQUE INDEX ux_task_run_steps_run_step "
+                    f"ON {TaskRunStep.table_name()} (run_id(191), step_index)",
+                ]
             if dbms in ("sqlite", "postgresql"):
                 statements.append(
                     "CREATE UNIQUE INDEX IF NOT EXISTS ux_task_runs_one_active "
-                    "ON taskruns (task_id) "
+                    f"ON {TaskRun.table_name()} (task_id) "
                     "WHERE status IN ('queued', 'running', 'cancelling')"
                 )
             for statement in statements:
                 try:
-                    await database.query(statement)
+                    await sql.run(statement, database=database)
                 except Exception:
                     # Full startup owns cross-database migration. Direct callers
                     # still retain CAS + process-local serialization if a backend
@@ -891,7 +856,7 @@ class RunRepository:
         }
         active_rows = await _relational_records(
             database,
-            "SELECT id FROM taskruns "
+            "SELECT id FROM task_runs "
             f"WHERE task_id = {task_marker} AND status IN ("
             f"{marker('active_queued')}, {marker('active_running')}, "
             f"{marker('active_cancelling')}) "
@@ -907,7 +872,7 @@ class RunRepository:
 
         latest_rows = await _relational_records(
             database,
-            "SELECT id FROM taskruns "
+            "SELECT id FROM task_runs "
             f"WHERE task_id = {task_marker} ORDER BY {order} LIMIT 1",
             {"task_id": task_id},
         )
@@ -1036,7 +1001,7 @@ class RunRepository:
         while True:
             rows = await _relational_records(
                 database,
-                "SELECT DISTINCT task_id FROM taskruns "
+                "SELECT DISTINCT task_id FROM task_runs "
                 "WHERE task_id IS NOT NULL AND task_id <> '' "
                 f"AND task_id > {marker} ORDER BY task_id LIMIT {int(batch_size)}",
                 {"after_task": after_task},
@@ -1303,12 +1268,20 @@ class RunRepository:
         )
 
     async def _outbox_candidates(self) -> list[TaskRun]:
+        from odbms import DBMS
+
+        # The outbox is a JSON list: text on SQLite, a JSON column elsewhere.
+        pending = {
+            "postgresql": "jsonb_typeof(event_outbox) = 'array' "
+                          "AND jsonb_array_length(event_outbox) > 0",
+            "mysql": "JSON_LENGTH(event_outbox) > 0",
+        }.get(
+            getattr(DBMS.Database, "dbms", ""),
+            "TRIM(event_outbox) NOT IN ('', '[]', 'null')",
+        )
         return await _recovery_model_query(
             TaskRun,
-            relational_where=(
-                "event_outbox IS NOT NULL "
-                "AND TRIM(event_outbox) NOT IN ('', '[]', 'null')"
-            ),
+            relational_where=f"event_outbox IS NOT NULL AND {pending}",
             mongo_conditions={
                 "event_outbox": {"$exists": True, "$nin": [None, []]}
             },
@@ -1757,7 +1730,7 @@ class RunRepository:
             "lease_generation": generation,
             "lease_seconds": lease_seconds,
         }
-        cursor = await database.query(
+        changed = await sql.run(
             f"UPDATE {TaskRun.table_name()} SET "
             f"status = {marker('running_status')}, "
             f"lease_owner = {marker('lease_owner')}, "
@@ -1772,7 +1745,7 @@ class RunRepository:
             f"AND version = {marker('run_version')}",
             params,
         )
-        return int(getattr(cursor, "rowcount", 0) or 0)
+        return changed
 
     async def heartbeat(
         self,
@@ -1867,7 +1840,7 @@ class RunRepository:
             "lease_generation": claim.generation,
             "lease_seconds": lease_seconds,
         }
-        cursor = await database.query(
+        changed = await sql.run(
             f"UPDATE {TaskRun.table_name()} SET "
             f"heartbeat_at = {now}, "
             f"lease_expires_at = {expiry}, "
@@ -1881,7 +1854,7 @@ class RunRepository:
             f"AND {_lease_expiry_predicate(dbms, 'lease_expires_at')}",
             params,
         )
-        return int(getattr(cursor, "rowcount", 0) or 0)
+        return changed
 
     async def _fenced_run_update(
         self,
@@ -1920,9 +1893,9 @@ class RunRepository:
             lease_generation=claim.generation,
         )
         assignments = ", ".join(
-            f"{column} = {marker(f'set_{column}')}" for column in values
+            f"{sql.column(dbms, column)} = {marker(f'set_{column}')}" for column in values
         )
-        cursor = await database.query(
+        changed = await sql.run(
             f"UPDATE {TaskRun.table_name()} SET {assignments} "
             f"WHERE id = {marker('run_id')} "
             f"AND status = {marker('run_status')} "
@@ -1932,7 +1905,7 @@ class RunRepository:
             f"AND {_lease_expiry_predicate(dbms, 'lease_expires_at')}",
             params,
         )
-        return int(getattr(cursor, "rowcount", 0) or 0)
+        return changed
 
     async def mutate(
         self,
@@ -2174,7 +2147,7 @@ class RunRepository:
 
         candidate.id = candidate.id or str(uuid.uuid4())
         values = TaskRunStep.normalise(
-            candidate.model_dump(mode="json"),
+            candidate.model_dump(),
             "params",
         )
         marker = (
@@ -2190,22 +2163,22 @@ class RunRepository:
             running_status=TaskRunStatus.RUNNING.value,
             cancelling_status=TaskRunStatus.CANCELLING.value,
         )
-        columns = ", ".join(values)
+        columns = ", ".join(sql.column(dbms, column) for column in values)
         selected = ", ".join(marker(f"step_{column}") for column in values)
         lock_clause = "" if dbms == "sqlite" else " FOR UPDATE"
-        cursor = await database.query(
+        changed = await sql.run(
             f"INSERT INTO {TaskRunStep.table_name()} ({columns}) "
-            f"SELECT {selected} WHERE EXISTS (SELECT 1 FROM taskruns "
-            f"WHERE taskruns.id = {marker('run_id')} "
-            f"AND taskruns.status IN ({marker('running_status')}, "
+            f"SELECT {selected} WHERE EXISTS (SELECT 1 FROM task_runs "
+            f"WHERE task_runs.id = {marker('run_id')} "
+            f"AND task_runs.status IN ({marker('running_status')}, "
             f"{marker('cancelling_status')}) "
-            f"AND taskruns.lease_owner = {marker('lease_owner')} "
-            f"AND taskruns.lease_generation = {marker('lease_generation')} "
-            f"AND {_lease_expiry_predicate(dbms, 'taskruns.lease_expires_at')}"
+            f"AND task_runs.lease_owner = {marker('lease_owner')} "
+            f"AND task_runs.lease_generation = {marker('lease_generation')} "
+            f"AND {_lease_expiry_predicate(dbms, 'task_runs.lease_expires_at')}"
             f"{lock_clause})",
             params,
         )
-        return int(getattr(cursor, "rowcount", 0) or 0)
+        return changed
 
     async def transition_step(
         self,
@@ -2387,7 +2360,7 @@ class RunRepository:
             cancelling_status=TaskRunStatus.CANCELLING.value,
         )
         assignments = ", ".join(
-            f"{column} = {marker(f'set_{column}')}" for column in values
+            f"{sql.column(dbms, column)} = {marker(f'set_{column}')}" for column in values
         )
         runtime_snapshot_clause = (
             "AND runtime_snapshot IS NULL "
@@ -2395,22 +2368,22 @@ class RunRepository:
             else ""
         )
         lock_clause = "" if dbms == "sqlite" else " FOR UPDATE"
-        cursor = await database.query(
+        changed = await sql.run(
             f"UPDATE {TaskRunStep.table_name()} SET {assignments} "
             f"WHERE id = {marker('step_id')} "
             f"AND status = {marker('step_status')} "
             f"{runtime_snapshot_clause}"
-            "AND EXISTS (SELECT 1 FROM taskruns "
-            f"WHERE taskruns.id = {marker('run_id')} "
-            f"AND taskruns.status IN ({marker('running_status')}, "
+            "AND EXISTS (SELECT 1 FROM task_runs "
+            f"WHERE task_runs.id = {marker('run_id')} "
+            f"AND task_runs.status IN ({marker('running_status')}, "
             f"{marker('cancelling_status')}) "
-            f"AND taskruns.lease_owner = {marker('lease_owner')} "
-            f"AND taskruns.lease_generation = {marker('lease_generation')} "
-            f"AND {_lease_expiry_predicate(dbms, 'taskruns.lease_expires_at')}"
+            f"AND task_runs.lease_owner = {marker('lease_owner')} "
+            f"AND task_runs.lease_generation = {marker('lease_generation')} "
+            f"AND {_lease_expiry_predicate(dbms, 'task_runs.lease_expires_at')}"
             f"{lock_clause})",
             params,
         )
-        return int(getattr(cursor, "rowcount", 0) or 0)
+        return changed
 
     async def record_metric(
         self,
@@ -2437,7 +2410,7 @@ class RunRepository:
 
         metric.id = metric.id or str(uuid.uuid4())
         values = TaskRunPhaseMetric.normalise(
-            metric.model_dump(mode="json"),
+            metric.model_dump(),
             "params",
         )
         marker = (
@@ -2453,22 +2426,22 @@ class RunRepository:
             running_status=TaskRunStatus.RUNNING.value,
             cancelling_status=TaskRunStatus.CANCELLING.value,
         )
-        columns = ", ".join(values)
+        columns = ", ".join(sql.column(dbms, column) for column in values)
         selected = ", ".join(marker(f"metric_{column}") for column in values)
         lock_clause = "" if dbms == "sqlite" else " FOR UPDATE"
-        cursor = await database.query(
+        changed = await sql.run(
             f"INSERT INTO {TaskRunPhaseMetric.table_name()} ({columns}) "
-            f"SELECT {selected} WHERE EXISTS (SELECT 1 FROM taskruns "
-            f"WHERE taskruns.id = {marker('run_id')} "
-            f"AND taskruns.status IN ({marker('running_status')}, "
+            f"SELECT {selected} WHERE EXISTS (SELECT 1 FROM task_runs "
+            f"WHERE task_runs.id = {marker('run_id')} "
+            f"AND task_runs.status IN ({marker('running_status')}, "
             f"{marker('cancelling_status')}) "
-            f"AND taskruns.lease_owner = {marker('lease_owner')} "
-            f"AND taskruns.lease_generation = {marker('lease_generation')} "
-            f"AND {_lease_expiry_predicate(dbms, 'taskruns.lease_expires_at')}"
+            f"AND task_runs.lease_owner = {marker('lease_owner')} "
+            f"AND task_runs.lease_generation = {marker('lease_generation')} "
+            f"AND {_lease_expiry_predicate(dbms, 'task_runs.lease_expires_at')}"
             f"{lock_clause})",
             params,
         )
-        inserted = int(getattr(cursor, "rowcount", 0) or 0)
+        inserted = changed
         if inserted != 1:
             await self._require_step_write(run_id, claim)
             raise RunStateConflict(f"Could not persist metric for task run {run_id}")
@@ -2807,7 +2780,7 @@ class RunRepository:
             queue_timeout_seconds=queue_timeout_seconds,
         )
         assignments = ", ".join(
-            f"{column} = {marker(f'set_{column}')}" for column in values
+            f"{sql.column(dbms, column)} = {marker(f'set_{column}')}" for column in values
         )
         predicates = [
             f"id = {marker('run_id')}",
@@ -2829,12 +2802,12 @@ class RunRepository:
                 marker=marker,
             )
         )
-        cursor = await database.query(
+        changed = await sql.run(
             f"UPDATE {TaskRun.table_name()} SET {assignments} WHERE "
             + " AND ".join(predicates),
             params,
         )
-        return int(getattr(cursor, "rowcount", 0) or 0)
+        return changed
 
     async def recover_terminal(
         self,

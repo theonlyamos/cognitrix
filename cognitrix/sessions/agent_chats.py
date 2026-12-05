@@ -98,7 +98,7 @@ def is_running(user_key: str, session_id: str) -> bool:
 
 async def create_chat(user_key: str, agent: Any, started_by: dict[str, Any],
                       folders: list[dict[str, Any]] | None = None, *, computer: str = '',
-                      project_id: str = '') -> Any:
+                      project_id: str = '', caller_limit: str | None = None) -> Any:
     """Make a new chat owned by ``user_key`` with ``agent``.
 
     ``folders`` are the working folders of the chat that started this one. A
@@ -107,6 +107,7 @@ async def create_chat(user_key: str, agent: Any, started_by: dict[str, Any],
     ``computer`` is the paired computer it works on and ``project_id`` the
     project of the chat that started it (whose limits, such as the folders of
     a paired PC it may use, apply to this one too). Both are in the first save.
+    A scheduler passes the original caller's limit when it creates the chat later.
     """
     from cognitrix.session_ownership import claim_new
     from cognitrix.sessions.base import Session
@@ -118,6 +119,12 @@ async def create_chat(user_key: str, agent: Any, started_by: dict[str, Any],
         session.computer = str(computer)
     if project_id:
         session.project_id = str(project_id)
+    # Started from a chat app, email, a shared chat, a public link or an API key: the new chat keeps
+    # that turn's limits, though it runs later as the owner (cognitrix/safety/caller_limits.py).
+    from cognitrix.safety.caller_limits import of_turn
+    limit = of_turn() if caller_limit is None else caller_limit
+    if limit:
+        session.caller_limit = limit
     await session.save()
     try:
         await claim_new(str(session.id), user_key, str(agent.id))
@@ -137,6 +144,7 @@ def run_in_background(
     setup: Callable[[], None] | None = None,
     tool_context: Any = None,
     swarm_id: str = '',
+    caller_limit: str = '',
 ) -> chat_runs.ChatRun:
     """Run one turn of ``session`` as a background task the page can follow.
 
@@ -151,6 +159,7 @@ def run_in_background(
     )
     run.started_by_agent = True
     run.swarm_id = swarm_id
+    run.caller_limit = caller_limit or getattr(session, 'caller_limit', None) or ''
     # A fresh context: the new chat must not inherit the starting turn's
     # approval prompt, question channel or tool authority.
     task = asyncio.get_running_loop().create_task(
@@ -194,6 +203,8 @@ async def _turn(
     approval_token = web_turn_ctx.set({
         'emit': emit, 'session_id': sid, 'bypass': False, 'user_key': user_key,
         'agent_name': getattr(agent, 'name', '') or '',
+        # Limits of whoever started this chat (or a turn in it), kept across turns.
+        'caller_limit': run.caller_limit,
     })
     question_token = question_turn_ctx.set(QuestionTurnContext(
         emit=emit, session_id=sid, stream_id=f'agent-chat-{sid}', user_key=user_key,
@@ -242,7 +253,7 @@ async def _turn(
         # then reports back in this one's place.
         follow_up = '\n\n'.join(str(m.get('content') or '') for m in run.unsent)
         run_in_background(user_key, agent, session, follow_up, on_done=on_done, setup=setup,
-                          tool_context=tool_context, swarm_id=run.swarm_id)
+                          tool_context=tool_context, swarm_id=run.swarm_id, caller_limit=run.caller_limit)
         return
     if on_done is not None:
         try:
@@ -287,7 +298,7 @@ async def _alert_once(user_key: str, session_id: str, title: str, message: str) 
     await create_notification(user_key, title, message, session_id=session_id)
 
 
-async def bump_exchanges(session: Any) -> int:
+async def bump_exchanges(session: Any, *, caller_limit: str = '') -> int:
     """Count one more agent message in this chat; refuse past the limit."""
     from cognitrix.sessions.base import Session
 
@@ -300,7 +311,12 @@ async def bump_exchanges(session: Any) -> int:
             'Ask the person before going further.')
     started_by['exchanges'] = count + 1
     session.started_by = started_by
-    await Session.update_one({'id': str(session.id)}, {'started_by': started_by})
+    fields: dict[str, Any] = {'started_by': started_by}
+    # Recovery needs the limit before a new turn reaches its first checkpoint.
+    if caller_limit and caller_limit != session.caller_limit:
+        fields['caller_limit'] = caller_limit
+        session.caller_limit = caller_limit
+    await Session.update_one({'id': str(session.id)}, fields)
     return count + 1
 
 
@@ -384,7 +400,7 @@ async def _steer_report(user_key: str, agent: Any, parent_agent: Any, parent_id:
     from cognitrix.sessions.base import Session
 
     run = chat_runs.get_run(user_key, parent_id)
-    if run is None or not run.running or not run.steerable:
+    if run is None or not run.can_steer_report(getattr(session, 'caller_limit', None)):
         return False
     parent = await Session.get(parent_id)
     if parent is None:
@@ -420,13 +436,14 @@ def _deliver(user_key: str, agent: Any, parent_agent: Any, parent: Any, session:
         await _alert_once(user_key, parent_id, f'{parent_agent.name} heard back from {agent.name}',
                           parent_reply[:300] or 'Open the chat to see the reply.')
 
-    run_in_background(user_key, parent_agent, parent, text, on_done=told)
+    run_in_background(user_key, parent_agent, parent, text, on_done=told,
+                      caller_limit=getattr(session, 'caller_limit', None) or '')
 
 
 async def deliver_report(user_key: str, parent_agent_id: str, parent_id: str, text: str, *,
                          sender: str, wait_seconds: float = REPORT_WAIT_SECONDS,
                          on_done: Callable[[str, str], Awaitable[None]] | None = None,
-                         extra_tools: list[Any] | None = None) -> str:
+                         extra_tools: list[Any] | None = None, caller_limit: str | None = None) -> str:
     """Hand ``text`` (which must start with REPORT_PREFIX) to a chat as news
     from agents it started: steered into its running turn when it has one,
     else as a new turn once the chat is free.
@@ -439,14 +456,17 @@ async def deliver_report(user_key: str, parent_agent_id: str, parent_id: str, te
     a row; the person was alerted instead) or 'dropped'.
     """
     from cognitrix.agents.access import find_visible_agent
+    from cognitrix.safety.caller_limits import of_turn
     from cognitrix.sessions.base import Session
 
+    if caller_limit is None:
+        caller_limit = of_turn()
     parent_agent = await find_visible_agent(user_key, agent_id=parent_agent_id)
     if parent_agent is None:
         return 'dropped'
     async with _report_lock(user_key, parent_id):
         run = chat_runs.get_run(user_key, parent_id)
-        if run is not None and run.running and run.steerable:
+        if run is not None and run.can_steer_report(caller_limit):
             parent = await Session.get(parent_id)
             if parent is not None and _reports_in_a_row(parent, run) >= MAX_EXCHANGES:
                 await _alert_once(user_key, parent_id, f'{sender} reported to {parent_agent.name}',
@@ -482,5 +502,5 @@ async def deliver_report(user_key: str, parent_agent_id: str, parent_id: str, te
             added = [t for t in extra_tools if str(getattr(t, 'name', '')).lower() not in names]
             if added:
                 parent_agent = parent_agent.model_copy(update={'tools': [*(parent_agent.tools or []), *added]})
-        run_in_background(user_key, parent_agent, parent, text, on_done=on_done or told)
+        run_in_background(user_key, parent_agent, parent, text, on_done=on_done or told, caller_limit=caller_limit)
         return 'started'

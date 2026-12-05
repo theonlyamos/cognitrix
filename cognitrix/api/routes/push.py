@@ -112,6 +112,8 @@ async def approval_action(body: ApprovalActionBody) -> dict[str, str]:
     outcome = await approval_alerts.answer_with_token(body.token, body.approved)
     if outcome == 'invalid':
         raise HTTPException(status_code=403, detail='This notification has expired. Open Cognitrix to answer.')
+    if outcome == 'needs_device':
+        raise HTTPException(status_code=409, detail='Open Cognitrix and approve this on its card there.')
     if outcome == 'gone':
         raise HTTPException(status_code=409, detail='This request was already answered or has ended.')
     return {'status': outcome}

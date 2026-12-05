@@ -46,6 +46,9 @@ services:
     # A saved Redis queue flips both processes to it (the web container then
     # treats its local-worker spawn as a no-op).
     command: ["sh", "-c", "cognitrix settings set --if-unset CELERY_BROKER_URL=redis://redis:6379/0 && exec cognitrix --ui web"]
+    environment:
+      # A relay-only port for the worker (signed calls on one path; not published to the host).
+      COGNITRIX_RELAY_PORT: "8001"
     ports:
       - "8000:8000"
       # Your other devices reach this one here to sync (Settings › Devices).
@@ -62,9 +65,10 @@ services:
   worker:
     <<: *app
     environment:
-      # Where the worker reaches the web process (paired computers, tailnet devices):
-      # the address the web container notes for itself is its own loopback.
-      COGNITRIX_INTERNAL_URL: http://web:8000
+      # Where the worker reaches the web process (paired computers, tailnet devices): the web
+      # container's relay-only port, which stays reachable on this network even when Settings >
+      # Tailscale > Only reachable through Tailscale makes the app itself listen on loopback.
+      COGNITRIX_INTERNAL_URL: http://web:8001
     command: ["sh", "-c", "cognitrix settings set --if-unset CELERY_BROKER_URL=redis://redis:6379/0 && exec celery -A cognitrix.celery_worker worker --pool=solo --loglevel=info"]
 
 volumes:

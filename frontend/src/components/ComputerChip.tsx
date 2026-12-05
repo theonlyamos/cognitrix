@@ -68,7 +68,7 @@ export default function ComputerChip({ devices, browsers = [], value, onChange, 
   const label = picked ? picked.name : value ? tr('ui.computerChip.unknownPc') : usualLabel;
   const pick = (id: string | null) => {
     setOpen(false);
-    if (id !== value) onChange(id);
+    onChange(id);
   };
   const item = 'flex min-h-11 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[14px] text-fg hover:bg-panel-2 disabled:opacity-50 disabled:hover:bg-transparent md:min-h-9 md:text-[13px]';
   const sub = 'block text-[12px] text-fg-dim md:text-[11.5px]';

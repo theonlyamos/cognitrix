@@ -24,14 +24,10 @@ async def db(tmp_path, monkeypatch):
 
     monkeypatch.setenv('COGNITRIX_ALLOWED_FOLDERS', str(tmp_path))
 
-    from cognitrix.config import _ensure_schema, _patch_odbms_sqlite
+    from cognitrix.config import _ensure_schema
 
     db_file = str(tmp_path / 'changes.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
+    await DBMS.initialize_async('sqlite', database=db_file)
     await _ensure_schema()
     yield
     set_execution_context(ToolExecutionContext())

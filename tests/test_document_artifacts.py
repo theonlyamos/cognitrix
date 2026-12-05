@@ -155,16 +155,11 @@ def _document(
 async def _initialize_document_ownership_db(tmp_path):
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
     from cognitrix.session_ownership import SessionOwnership
 
     db_file = str(tmp_path / 'document-ownership.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
-    await SessionOwnership.create_table()
+    await DBMS.initialize_async('sqlite', database=db_file)
+    await SessionOwnership.create_table_async()
 
 
 def test_document_namespace_binds_session_user_and_agent():
@@ -985,11 +980,9 @@ async def test_a_new_document_row_is_written_to_a_real_database(tmp_path):
     "already stored": the row has to be inserted all the same."""
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
 
     await DBMS.initialize_async('sqlite', database=str(tmp_path / 'documents.db'))
-    _patch_odbms_sqlite()
-    await DocumentArtifact.create_table()
+    await DocumentArtifact.create_table_async()
 
     document = DocumentArtifact(
         session_id='session-1', user_id='user-1', agent_id='agent-1',

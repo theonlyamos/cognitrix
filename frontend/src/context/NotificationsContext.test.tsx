@@ -1,5 +1,6 @@
 import { act, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { api } from '@/lib/api';
 import { NotificationsProvider, useNotifications } from './NotificationsContext';
 
 vi.mock('@/lib/api', () => ({
@@ -13,14 +14,22 @@ vi.mock('@/context/AppContext', () => ({
 
 const shell = vi.hoisted(() => ({ desktop: true, shown: true }));
 const systemNotify = vi.hoisted(() => vi.fn());
+const showMain = vi.hoisted(() => vi.fn());
+const onDesktopEvent = vi.hoisted(() => vi.fn().mockResolvedValue(() => {}));
 vi.mock('@/lib/desktop', () => ({
   isDesktop: () => shell.desktop,
   systemNotify,
-  onDesktopEvent: vi.fn().mockResolvedValue(() => {}),
-  desktop: { engineStatus: vi.fn().mockResolvedValue(null) },
+  onDesktopEvent,
+  desktop: { engineStatus: vi.fn().mockResolvedValue(null), showMain },
 }));
 
 let ctx: ReturnType<typeof useNotifications>;
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(api.get).mockResolvedValue({ data: [] });
+  vi.mocked(api.post).mockResolvedValue({ data: {} });
+});
+
 function Probe() {
   ctx = useNotifications();
   return (
@@ -64,6 +73,27 @@ describe('system notifications', () => {
     await waitFor(() => expect(screen.getByTestId('toasts').textContent).toBe('1'));
   });
 
+  it('opens the pairing card from Windows and never approves from the toast', async () => {
+    const pairing = { kind: 'approval', source: 'chat', id: 'pair1', tool_name: 'Manage Paired Computers', needs_device: true };
+    let items: unknown[] = [];
+    vi.mocked(api.get).mockImplementation(async (path: string) => ({ data: path === '/inbox' ? { items } : [] }));
+    shell.desktop = true;
+    render(<NotificationsProvider><Probe /></NotificationsProvider>);
+    await waitFor(() => expect(ctx.inboxLoaded).toBe(true));
+    items = [pairing];
+    await act(() => ctx.refreshInbox());
+
+    expect(systemNotify).toHaveBeenCalledWith(expect.objectContaining({
+      urgent: true, href: '/inbox?item=pair1', approval: undefined,
+    }));
+    const [, onAction] = onDesktopEvent.mock.calls.find(([name]) => name === 'notification-action')!;
+    act(() => onAction({ approval: 'pair1', approved: true }));
+    expect(showMain).toHaveBeenCalledWith('/inbox?item=pair1');
+    expect(api.post).not.toHaveBeenCalled();
+    await act(async () => onAction({ approval: 'pair1', approved: false }));
+    expect(api.post).toHaveBeenCalledWith('/agents/approval', { request_id: 'pair1', approved: false });
+  });
+
   it('keeps the in-app toast on the web', async () => {
     shell.desktop = false;
     shell.shown = true;
@@ -86,7 +116,6 @@ describe('system notifications', () => {
 
 describe('opening inbox items', () => {
   it('marks an alert read and drops it from the inbox, but leaves approvals', async () => {
-    const { api } = await import('@/lib/api');
     const alert = { kind: 'notification', id: 'n1', title: 'Backup finished' };
     const approval = { kind: 'approval', source: 'chat', id: 'ap1', tool_name: 'Shell' };
     let items: unknown[] = [approval, alert];
@@ -110,7 +139,6 @@ describe('opening inbox items', () => {
 
 describe('a slow poll after an alert is opened', () => {
   it('does not bring the alert back', async () => {
-    const { api } = await import('@/lib/api');
     const alert = { kind: 'notification', id: 'n2', title: 'Report ready' };
     let unread = true;
     let hold = false;

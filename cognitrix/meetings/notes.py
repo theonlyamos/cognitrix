@@ -30,9 +30,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from odbms import Model
 from pydantic import validator
 
+from cognitrix.db import Model
 from cognitrix.providers.transcription import (
     MAX_AUDIO_BYTES,
     TranscriptionError,

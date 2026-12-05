@@ -37,8 +37,8 @@ async def test_model_calls_land_in_the_owners_totals(tmp_path, monkeypatch):
     await _initialize_routes_db(tmp_path)
     from cognitrix.agents import Agent
     from cognitrix.models.usage import UsageDay
-    await UsageDay._create_table_async()
-    await Agent._create_table_async()
+    await UsageDay.create_table_async()
+    await Agent.create_table_async()
 
     async def prices():
         return PRICES
@@ -104,7 +104,7 @@ def test_plan_use_gets_an_api_list_price():
 async def test_days_split_by_model_and_agent_with_list_prices(tmp_path, monkeypatch):
     await _initialize_routes_db(tmp_path)
     from cognitrix.models.usage import UsageDay
-    await UsageDay._create_table_async()
+    await UsageDay.create_table_async()
 
     async def prices():
         return PRICES
