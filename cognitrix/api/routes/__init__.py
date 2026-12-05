@@ -24,12 +24,12 @@ from ...api.routes.computer_overlay import overlay_api
 from ...api.routes.computer_sandbox import sandbox_api
 from ...api.routes.connected_apps import apps_api
 from ...api.routes.credentials import credentials_api
+from ...api.routes.devices import my_devices_api
 from ...api.routes.folders import folders_api
 from ...api.routes.github_watches import github_hooks_api, github_watches_api
 from ...api.routes.hosted_apps import app_access_api, hosted_apps_api
 from ...api.routes.knowledge import knowledge_api
 from ...api.routes.live_voice import live_voice_api
-from ...api.routes.terminals import terminals_api
 from ...api.routes.mcp import mcp_api
 from ...api.routes.meetings import meetings_api
 from ...api.routes.memories import memories_api
@@ -54,6 +54,7 @@ from ...api.routes.tailscale import tailscale_api
 from ...api.routes.tasks import tasks_api, tasks_run_api
 from ...api.routes.team_chat import team_chat_api
 from ...api.routes.teams import teams_api, teams_run_api
+from ...api.routes.terminals import terminals_api
 from ...api.routes.themes import themes_api
 from ...api.routes.tools import tools_api
 from ...api.routes.usage import usage_api
@@ -130,6 +131,7 @@ api_router.include_router(computer_api)
 api_router.include_router(overlay_api)
 api_router.include_router(sandbox_api)
 api_router.include_router(devices_api)
+api_router.include_router(my_devices_api)
 api_router.include_router(browser_api)
 api_router.include_router(projects_api)
 api_router.include_router(link_api)

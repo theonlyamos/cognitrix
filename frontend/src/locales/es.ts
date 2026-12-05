@@ -53,6 +53,7 @@ const es: Messages = {
   'settings.section.apps': 'Conexiones',
   'settings.section.access': 'Acceso de los agentes',
   'settings.section.computers': 'Equipos',
+  'settings.section.devices': 'Dispositivos',
   'settings.section.chat-apps': 'Aplicaciones de chat',
   'settings.section.email': 'Correo de los agentes',
   'settings.section.people': 'Personas y actividad',

@@ -152,6 +152,14 @@ async def lifespan(app: FastAPI):
             import logging
             logging.getLogger('cognitrix.log').exception('Could not start sending held messages')
         try:
+            # Settings > Devices: this device syncs with the person's other
+            # devices directly, when it is in a device group.
+            from ..devices.service import service as device_sync
+            await device_sync().start()
+        except Exception:
+            import logging
+            logging.getLogger('cognitrix.log').exception('Device sync did not start')
+        try:
             # Settings > Tailscale: the two extra ways in, and the private
             # and public addresses pointed at them.
             from ..tailscale import service as tailscale_service
@@ -173,6 +181,11 @@ async def lifespan(app: FastAPI):
         except Exception:
             pass
         cleanup_errors = []
+        try:
+            from ..devices.service import service as device_sync
+            await device_sync().stop()
+        except BaseException as exc:
+            cleanup_errors.append(exc)
         try:
             from ..computer.paired.connector import get_connector
             await get_connector().stop()

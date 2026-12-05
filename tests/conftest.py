@@ -25,6 +25,11 @@ _secret_box._key_file = lambda: _KEYS_DIR / 'secrets.key'
 (_KEYS_DIR / '.keys-adopted').write_text('test')
 
 
+# This device's sync identity and group (cognitrix/devices) too.
+import os as _os  # noqa: E402
+
+_os.environ['COGNITRIX_DEVICES_DIR'] = tempfile.mkdtemp(prefix='cognitrix-devices-')
+
 # Tailscale's files (door ports, last known addresses) too.
 from cognitrix import tailscale as _tailscale  # noqa: E402
 
