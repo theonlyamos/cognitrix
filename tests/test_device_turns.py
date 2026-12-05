@@ -97,7 +97,7 @@ async def test_a_call_fails_when_the_other_device_goes_away(paired, monkeypatch)
         await channel.close()
     with pytest.raises(calls.CallError) as gone:
         await asyncio.wait_for(task, 10)
-    assert gone.value.code == 'offline'
+    assert gone.value.code == 'interrupted'
 
 
 def _chat(owner: str, **extra):
@@ -144,14 +144,15 @@ async def test_a_chat_turn_runs_on_the_picked_device_and_streams_back(paired, mo
     await _until(lambda: shown)
     # The approval it asked for is answered on the device that asked, and a
     # replay of this chat still shows it until then.
-    assert turns.REMOTE_REQUESTS['ap-1'] == sb.home.identity().id
+    owner = sa.engine.owner
+    assert turns.pending_remote(owner, 'approval', 'ap-1').device == sb.home.identity().id
     from cognitrix.sessions.runs import _still_relevant
 
-    assert _still_relevant({'type': 'approval_request', 'request_id': 'ap-1'})
-    assert await turns.answer('approval', 'ap-1', {'approved': True})
+    assert _still_relevant({'type': 'approval_request', 'request_id': 'ap-1'}, owner)
+    assert await turns.answer(owner, 'approval', 'ap-1', {'approved': True})
     assert answered == [{'request_id': 'ap-1', 'approved': True}]
-    assert 'ap-1' not in turns.REMOTE_REQUESTS
-    assert not _still_relevant({'type': 'approval_request', 'request_id': 'ap-1'})
+    assert not turns.pending_remote(owner, 'approval', 'ap-1')
+    assert not _still_relevant({'type': 'approval_request', 'request_id': 'ap-1'}, owner)
     terminal = await turn
     assert asked[0]['session_id'] == 'chat-1' and asked[0]['text'] == 'hi' and asked[0]['reasoning_effort'] == 'high'
     # Idle pings stay between the devices; the rest shows here as it came.
@@ -173,26 +174,21 @@ async def test_prompts_a_finished_remote_turn_left_unanswered_are_dropped(paired
         return None
 
     await turns.forward(sb.home.identity().id, _chat(sa.engine.owner), 'hi', emit)
-    assert 'q-1' not in turns.REMOTE_REQUESTS
+    assert not turns.pending_remote(sa.engine.owner, 'question', 'q-1')
 
 
-async def test_a_turn_sent_here_runs_here_even_if_runs_on_is_not_synced_yet(paired, monkeypatch):
-    from cognitrix.agents import Agent
+async def test_a_turn_sent_here_executes_locally_without_changing_its_pin(paired, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from cognitrix import session_ownership
+    from cognitrix.agents import access
     from cognitrix.sessions import agent_chats
-    from cognitrix.sessions import runs as chat_runs
+    from cognitrix.sessions.base import Session
 
     sa, sb = paired
     monkeypatch.setattr(service_module, '_service', sb)
-    # Sent to the VPS, but the VPS still has the chat's old pick: the laptop.
+    # A valid call runs on its destination even when the persistent pick differs.
     chat = _chat(sb.engine.owner, runs_on=sa.home.identity().id)
-    assert turns.runs_elsewhere(chat) == sa.home.identity().id
-
-    async def arrived(session_id):
-        return chat
-
-    async def get_agent(agent_id):
-        return SimpleNamespace(id=agent_id, llm=None)
-
     seen = []
 
     class Run:
@@ -200,26 +196,25 @@ async def test_a_turn_sent_here_runs_here_even_if_runs_on_is_not_synced_yet(pair
         status = 'complete'
         stop = None
         events = [{'type': 'turn_complete', 'content': ''}]
-        started_by_agent = True
 
         async def follow(self):
             yield self.events[-1]
 
-    def run_in_background(owner, agent, session, text, setup=None, **extra):
-        seen.append(turns.runs_elsewhere(session))
+    def run_in_background(owner, agent, session, text, **options):
+        seen.append((options['force_local'], session.runs_on))
         return Run()
 
-    monkeypatch.setattr(turns, '_arrived', arrived)
-    monkeypatch.setattr(Agent, 'get', staticmethod(get_agent))
-    monkeypatch.setattr(chat_runs, 'get_run', lambda owner, sid: None)
+    monkeypatch.setattr(Session, 'get', AsyncMock(return_value=chat))
+    monkeypatch.setattr(session_ownership, 'require_active_owned', AsyncMock())
+    monkeypatch.setattr(access, 'find_visible_agent', AsyncMock(return_value=SimpleNamespace(id=chat.agent_id, llm=None)))
     monkeypatch.setattr(agent_chats, 'run_in_background', run_in_background)
     monkeypatch.setattr(agent_chats, 'last_reply', lambda session: 'done')
 
-    async def send(event):
-        return None
-
-    terminal = await calls.OPS['chat_turn'](sa.home.identity().id, {'session_id': 'chat-1', 'text': 'hi'}, send)
-    assert seen == [None]  # runs on the VPS, not sent back to the laptop
+    terminal = await calls.OPS['chat_turn'](sa.home.identity().id, {
+        'session_id': chat.id, 'agent_id': chat.agent_id, 'history_revision': turns._history_revision(chat),
+        'text': 'hi', 'attended': False, 'caller_limit': '',
+    }, AsyncMock())
+    assert seen == [(True, sa.home.identity().id)]
     assert terminal['type'] == 'turn_complete' and terminal['reply'] == 'done'
 
 
@@ -236,9 +231,12 @@ async def test_only_group_devices_can_be_picked_and_a_held_chat_is_busy(paired, 
     sa, sb = paired
     monkeypatch.setattr(service_module, '_service', sa)
     vps = sb.home.identity().id
-    assert turns.pick(vps) == vps
-    assert turns.pick(sa.home.identity().id) is None  # this device: run where sent from
-    assert turns.pick('someone-else') is None
+    chat = _chat(sa.engine.owner)
+    assert turns.validate_pick(chat, vps) == vps
+    assert turns.validate_pick(chat, sa.home.identity().id) == sa.home.identity().id
+    assert turns.validate_pick(chat, '') is None
+    with pytest.raises(ValueError, match='group'):
+        turns.validate_pick(chat, 'someone-else')
     # Someone else's chat on this install, an incognito one: never sent elsewhere.
     assert turns.runs_elsewhere(_chat('another-person', runs_on=vps)) is None
     assert turns.runs_elsewhere(SimpleNamespace(**{**vars(_chat(sa.engine.owner, runs_on=vps)), 'incognito': True})) \
@@ -251,7 +249,39 @@ async def test_only_group_devices_can_be_picked_and_a_held_chat_is_busy(paired, 
     assert turns.held_elsewhere(held) is None
 
 
+async def test_runs_on_api_preserves_a_local_pin_and_rejects_incognito(paired, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from fastapi import HTTPException
+
+    from cognitrix.api.routes import devices, sessions
+    from cognitrix.sessions.base import Session
+
+    sa, sb = paired
+    monkeypatch.setattr(service_module, '_service', sa)
+    owner = sa.engine.owner
+    ctx = SimpleNamespace(user=SimpleNamespace(id=owner))
+    chat = Session(id='chat-1', user_id=owner, agent_id='agent-1')
+    monkeypatch.setattr(sessions, '_load_authorized_session', AsyncMock(return_value=(None, chat)))
+    save = AsyncMock()
+    monkeypatch.setattr(Session, 'update_one', save)
+
+    local_id = turns.this_device()
+    await devices.put_runs_on(chat.id, devices.RunsOnBody(device=local_id), ctx)
+    assert (await devices.get_runs_on(chat.id, ctx))['runs_on'] == local_id
+    assert turns.runs_elsewhere(chat) is None
+    save.assert_awaited_once_with({'id': chat.id}, {'runs_on': local_id})
+
+    chat.incognito = True
+    with pytest.raises(HTTPException) as caught:
+        await devices.put_runs_on(chat.id, devices.RunsOnBody(device=sb.home.identity().id), ctx)
+    assert caught.value.status_code == 400
+    assert save.await_count == 1
+
+
 async def test_a_running_turn_holds_its_chat_and_lets_go_after(paired, monkeypatch):
+    from unittest.mock import AsyncMock
+
     from cognitrix.sessions import base
 
     sa, sb = paired
@@ -263,6 +293,7 @@ async def test_a_running_turn_holds_its_chat_and_lets_go_after(paired, monkeypat
 
     monkeypatch.setattr(base.Session, 'update_one', staticmethod(update_one))
     chat = _chat(sa.engine.owner)
+    monkeypatch.setattr(base.Session, 'get', AsyncMock(return_value=chat))
     async with turns.hold(chat):
         assert chat.turn_on == sa.home.identity().id and chat.turn_at
     assert chat.turn_on is None and chat.turn_at is None

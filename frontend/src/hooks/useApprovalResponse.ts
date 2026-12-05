@@ -5,6 +5,7 @@ import { tr } from '@/lib/i18n';
 
 export interface ApprovalRequest {
   request_id: string;
+  answer_on_device?: string;
   tool_name: string;
   params?: Record<string, unknown>;
   risk_level: string;

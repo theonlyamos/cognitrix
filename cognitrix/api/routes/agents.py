@@ -667,6 +667,11 @@ async def chat_endpoint(request: Request, user=Depends(get_current_user)):
             or data.get('edit_source_artifact_id') is not None
             or data.get('edit_source_image_index') is not None
         )
+        target = data.get('runs_on')
+        if target is not None and (not isinstance(target, str) or len(target) > 64):
+            raise HTTPException(status_code=400, detail='Invalid device selection')
+        if target and data.get('incognito') and not data.get('session_id'):
+            raise HTTPException(status_code=400, detail='Incognito chats run on the device where they are opened.')
         if execution_mode is ExecutionMode.TASK and has_task_incompatible_input:
             raise HTTPException(
                 status_code=400,
@@ -699,14 +704,20 @@ async def chat_endpoint(request: Request, user=Depends(get_current_user)):
                 # read after its current tool round. Anything else still waits.
                 expected = data.get('expected_run_id')
                 steerable = (
-                    running.steerable
+                    (running.steerable or running.remote_device)
                     and execution_mode is ExecutionMode.CHAT
                     and not has_task_incompatible_input
                     and (not expected or expected == running.run_id)
                 )
                 if steerable:
+                    from cognitrix.devices import inbox
+                    from cognitrix.devices.calls import CallError
+
                     try:
-                        queued = running.steer(str(data.get('message') or ''), source='web')
+                        queued = await inbox.edit(running, text=str(data.get('message') or ''))
+                    except CallError as exc:
+                        status = {'inbox_full': 429, 'invalid': 400}.get(exc.code, 409)
+                        raise HTTPException(status_code=status, detail=exc.message) from None
                     except chat_runs.InboxFull as exc:
                         raise HTTPException(status_code=429, detail=str(exc)) from None
                     except ValueError as exc:
@@ -714,7 +725,7 @@ async def chat_endpoint(request: Request, user=Depends(get_current_user)):
                     if queued is not None:
                         return {
                             'status': 'queued',
-                            'message': queued.as_dict(),
+                            'message': queued,
                             'run_id': running.run_id,
                         }
                 raise HTTPException(
@@ -792,7 +803,7 @@ async def chat_endpoint(request: Request, user=Depends(get_current_user)):
                 **({'project_team': data['project_team']}
                    if isinstance(data.get('project_team'), bool) else {}),
                 # Runs on: a device id of the person's group, or '' for this one.
-                **({'runs_on': str(data.get('runs_on') or '')[:64]} if 'runs_on' in data else {}),
+                **({'runs_on': target} if 'runs_on' in data else {}),
             })
         except BaseException:
             try:
@@ -809,10 +820,16 @@ async def withdraw_chat_message(session_id: str, message_id: str, user=Depends(g
     """Take back a message sent while the turn was running, if it hasn't
     been read yet. 409 once the agent has it."""
     run = chat_runs.get_run(_user_key(user), session_id)
-    message = run.withdraw(message_id) if run is not None else None
+    from cognitrix.devices import inbox
+    from cognitrix.devices.calls import CallError
+
+    try:
+        message = await inbox.edit(run, withdraw=message_id) if run is not None else None
+    except CallError as exc:
+        raise HTTPException(status_code=409, detail=exc.message) from None
     if message is None:
         raise HTTPException(status_code=409, detail='The agent has already read this message')
-    return {'status': 'withdrawn', 'message': message.as_dict()}
+    return {'status': 'withdrawn', 'message': message}
 
 
 @agents_api.post("/stop", dependencies=[Depends(jwt_only)])
@@ -879,12 +896,20 @@ async def approval_endpoint(request: Request, user=Depends(get_current_user), ct
     )
     if not ok:
         # Asked by a turn another of the person's devices runs for this chat.
-        from cognitrix.devices import turns as device_turns
-        ok = await device_turns.answer('approval', request_id, {
+        ok = await _answer_remote(user_key, 'approval', request_id, {
             k: data.get(k) for k in ('approved', 'remember', 'remember_shell', 'remember_app', 'always', 'grant')})
     if not ok:
         raise HTTPException(status_code=404, detail="Approval request not found or already resolved.")
     return {"status": "resolved"}
+
+
+async def _answer_remote(user_key: str, kind: str, request_id: str, args: dict) -> bool:
+    from cognitrix.devices import turns
+
+    prompt = turns.pending_remote(user_key, kind, request_id)
+    if prompt and prompt.requires_runner(kind, args):
+        raise HTTPException(status_code=409, detail=f'Open this chat on {prompt.answer_on_device} to answer.')
+    return await turns.answer(user_key, kind, request_id, args)
 
 
 @agents_api.get("/approval/rules", dependencies=[Depends(jwt_only)])
@@ -911,8 +936,11 @@ async def approval_seen_endpoint(request: Request, user=Depends(get_current_user
     if not isinstance(request_id, str) or not request_id:
         raise HTTPException(status_code=400, detail="request_id is required")
     from cognitrix.safety.approval_alerts import mark_seen
-    if not mark_seen(request_id, _user_key(user)):
-        raise HTTPException(status_code=404, detail="Approval request not found or already resolved.")
+    user_key = _user_key(user)
+    if not mark_seen(request_id, user_key):
+        from cognitrix.devices.turns import mark_approval_seen
+        if not await mark_approval_seen(user_key, request_id):
+            raise HTTPException(status_code=404, detail="Approval request not found or already resolved.")
     return {"status": "seen"}
 
 
@@ -968,8 +996,7 @@ async def question_endpoint(request: Request, user=Depends(get_current_user)):
         answers=answers,
     )
     if not resolved:
-        from cognitrix.devices import turns as device_turns
-        resolved = await device_turns.answer('question', request_id, {
+        resolved = await _answer_remote(_user_key(user), 'question', request_id, {
             'action': action.value, 'option_id': option_id, 'text': text, 'answers': answers})
     if not resolved:
         raise HTTPException(

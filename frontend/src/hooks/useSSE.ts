@@ -11,6 +11,7 @@ const CHAT_EVENT_TYPES = new Set([
   'approval_request',
   'approval_resolved',
   'question_request',
+  'question_resolved',
   'tool',
   'turn_complete',
   'turn_stopped',

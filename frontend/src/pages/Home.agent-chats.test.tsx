@@ -95,6 +95,20 @@ describe('Home chats started by agents', () => {
     expect(apiPost).toHaveBeenCalledWith('/agents/approval', { request_id: 'pair', approved: false, remember: false });
   });
 
+  it('directs device-bound approvals to the runner until it resolves the card', async () => {
+    harness.messages = [{ id: 'm1', role: 'user', content: 'Pair my computer' }];
+    renderHome('/home?chat=c2');
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c2/chat'));
+    act(() => harness.onMessage!({
+      type: 'approval_request', request_id: 'pair', tool_name: 'manage_paired_computers',
+      risk_level: 'high', answer_on_device: 'Laptop',
+    }));
+    const notice = await screen.findByText('Open this chat on Laptop to answer this request.');
+    expect(screen.queryByRole('button', { name: /^approve$/i })).not.toBeInTheDocument();
+    act(() => harness.onMessage!({ type: 'approval_resolved', request_id: 'pair' }));
+    expect(notice).not.toBeInTheDocument();
+  });
+
   it('opens the chat named in the link', async () => {
     renderHome('/home?chat=c2');
     await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c2/chat'));

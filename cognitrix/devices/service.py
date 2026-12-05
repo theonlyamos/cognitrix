@@ -17,8 +17,8 @@ import secrets
 import time
 from typing import Any
 
+from cognitrix.devices import calls, routes, wire
 from cognitrix.devices import identity as ident
-from cognitrix.devices import routes, wire
 from cognitrix.devices.engine import Engine
 from cognitrix.devices.tables import DEVICES_TABLE
 
@@ -33,6 +33,7 @@ BAD_TRIES = 10
 BAD_WINDOW_S = 600
 BATCH = 200
 CAPTURE_EVERY_S = 1.0
+CALL_SYNC_TIMEOUT_S = 30.0
 DIAL_EVERY_S = 10.0
 CONNECT_TIMEOUT_S = 5.0
 
@@ -69,7 +70,11 @@ class DeviceSync:
         self.listen_error = ''
         self.lock = asyncio.Lock()
         self.channels: dict[str, wire.Channel] = {}
+        # session id -> executing device, unique turn token, monotonic expiry
+        self.turn_claims: dict[str, tuple[str, str, float]] = {}
+        self.local_turns: set[str] = set()
         self.peer_vectors: dict[str, dict[str, int]] = {}
+        self._republish: set[str] = set()
         # Peers whose connection has had everything from before it opened.
         self.greeted: set[str] = set()
         self.routes_used: dict[str, str] = {}
@@ -90,10 +95,9 @@ class DeviceSync:
         # removal never registers afterwards.
         self.removed_peers: set[str] = set()
         self._leaving = False
-        # Calls this device made to another (id -> (device, queue of what
-        # came back)) and calls it is answering ((device, id) -> task).
-        self._calls: dict[str, tuple[str, asyncio.Queue]] = {}
-        self._serving: dict[tuple[str, str], asyncio.Task] = {}
+        # A replacement connection cannot deliver or cancel its predecessor's calls.
+        self._calls: dict[tuple[wire.Channel, str], calls.PendingCall] = {}
+        self._serving: dict[tuple[wire.Channel, str], calls.ServingCall] = {}
         self._runner = None
         self._udp = None
         self._wake = asyncio.Event()
@@ -154,6 +158,7 @@ class DeviceSync:
                 await task
         self._tasks.clear()
         for channel in list(self.channels.values()):
+            self._drop_calls(channel)
             await channel.close()
         self.channels.clear()
         await self._stop_listener()
@@ -319,8 +324,10 @@ class DeviceSync:
             if not mine_wins:
                 await channel.close()
                 return
+            self._drop_calls(current)
             await current.close()
         self.channels[peer] = channel
+        self.peer_vectors.pop(peer, None)
         self.greeted.discard(peer)
         self.fails[peer] = 0
         self.last_error.pop(peer, None)
@@ -330,7 +337,7 @@ class DeviceSync:
                                 'needs': await asyncio.to_thread(self.engine.needs)})
             while True:
                 msg = await channel.recv()
-                if msg is None or not self._current(group_id, generation):
+                if msg is None or self.channels.get(peer) is not channel or not self._current(group_id, generation):
                     break
                 await self._handle(peer, channel, msg)
         except (wire.WireError, ConnectionError, asyncio.CancelledError, RuntimeError) as exc:
@@ -340,8 +347,8 @@ class DeviceSync:
         finally:
             if self.channels.get(peer) is channel:
                 self.channels.pop(peer, None)
-                self._drop_calls(peer)
                 self.greeted.discard(peer)
+            self._drop_calls(channel)
             await channel.close()
             replacement = self.channels.get(peer)
             if replacement is not None and replacement is not channel and self._current(group_id, generation):
@@ -393,19 +400,34 @@ class DeviceSync:
                 await self._push(fresh)
                 await self._after_apply(fresh)
         elif kind == 'call':
-            key = (peer, str(msg.get('id') or ''))
+            if not channel.supports_calls:
+                await channel.send({'t': 'reply', 'id': msg.get('id'), 'ok': False, 'code': 'unknown',
+                                    'm': 'Update this device to make calls.'})
+                return
+            key = (channel, str(msg.get('id') or ''))
             if key[1] and key not in self._serving:
-                task = asyncio.create_task(self._serve(peer, channel, msg))
-                self._serving[key] = task
+                credits = asyncio.BoundedSemaphore(calls.EVENT_WINDOW)
+                task = asyncio.create_task(self._serve(peer, channel, msg, credits))
+                self._serving[key] = calls.ServingCall(task, credits)
                 task.add_done_callback(lambda _t, k=key: self._serving.pop(k, None))
         elif kind in ('event', 'reply'):
-            waiting = self._calls.get(str(msg.get('id') or ''))
-            if waiting is not None and waiting[0] == peer:
-                waiting[1].put_nowait(msg)
-        elif kind == 'cancel':
-            task = self._serving.get((peer, str(msg.get('id') or '')))
-            if task is not None:
-                task.cancel()
+            waiting = self._calls.get((channel, str(msg.get('id') or '')))
+            if waiting is not None and not waiting.disconnected and not waiting.replied:
+                if kind == 'event' and waiting.messages.qsize() >= calls.EVENT_WINDOW:
+                    raise wire.WireError('protocol', 'Too many unacknowledged call events.')
+                waiting.messages.put_nowait(msg)
+                if kind == 'reply':
+                    waiting.replied = True
+        elif kind in ('cancel', 'event_ack'):
+            serving = self._serving.get((channel, str(msg.get('id') or '')))
+            if serving is not None:
+                if kind == 'cancel':
+                    serving.task.cancel()
+                else:
+                    try:
+                        serving.credits.release()
+                    except ValueError:
+                        raise wire.WireError('protocol', 'Unexpected event acknowledgement.') from None
         elif kind == 'ack':
             self.peer_vectors[peer] = _vector(msg.get('v'))
             self._remember(peer, synced=True)
@@ -425,68 +447,158 @@ class DeviceSync:
         return device_id
 
     async def call(self, device_id: str, op: str, args: dict[str, Any] | None = None, *,
-                   on_event=None, timeout: float | None = 30.0) -> Any:
-        """Ask another device of the group to run ``op`` (devices/calls.py).
-
-        ``on_event`` gets what the call sends while it runs. ``timeout`` (None:
-        no limit) counts from the last thing heard. Cancelling this cancels
-        the call there too. Raises ``CallError``."""
-        from cognitrix.devices.calls import CallError
-
+                   on_event=None, timeout: float | None = 30.0, sync_first: bool = False) -> Any:
+        """Run a registered operation on the selected connection. With
+        sync_first, pending local writes reach that connection's peer first."""
         channel = self.channels.get(device_id)
         if channel is None or self.engine is None:
-            raise CallError('offline', f'{self.device_name(device_id)} is offline.')
+            raise calls.CallError('offline', f'{self.device_name(device_id)} is offline.')
+        if not channel.supports_calls:
+            raise calls.CallError('unknown', f'{self.device_name(device_id)} needs an update to receive calls.')
+
+        if sync_first:
+            try:
+                await self._sync_before_call(device_id, channel, args or {})
+            except Exception as exc:  # includes database as well as transport failures
+                logger.warning('Could not sync before call to %s: %s', device_id, exc)
+                raise calls.CallError('sync', f'Could not finish syncing with {self.device_name(device_id)}. '
+                                      'The request was not sent.') from exc
+        return await self._call_on_channel(device_id, channel, op, args or {}, on_event, timeout)
+
+    async def _sync_before_call(self, peer: str, channel: wire.Channel, args: dict[str, Any]) -> None:
+        async with asyncio.timeout(CALL_SYNC_TIMEOUT_S):
+            await self._sync_snapshot(peer, channel, args)
+
+    async def _sync_snapshot(self, peer: str, channel: wire.Channel, args: dict[str, Any]) -> None:
+        # Capture all dirty rows as one snapshot. Other peers catch up from
+        # the durable log in the regular capture loop; their links cannot
+        # hold up this device's turn or make each pending call buffer a copy.
+        async with self.lock:
+            self._republish.update(self.channels)
+            fresh = await asyncio.to_thread(self.engine.capture, 0)
+        if any(entry['t'] == DEVICES_TABLE for entry in fresh):
+            self._wake.set()
+        # Ask this connection what actually arrived. A previous capture may have
+        # committed but still be sending, or the device may just have reconnected.
+        state = await self._call_on_channel(peer, channel, '_sync_state', {}, None, 30)
+        upto = await asyncio.to_thread(self.engine.vector)
+        await self._send_missing(peer, channel, _vector(state['v']))
+        await channel.send({'t': 'caught_up', 'v': upto})
+        await self._send_full(channel, state['needs'])
+        # The serial receiver applies all preceding entries before this reply.
+        # In particular, an append can discover a missing base and request repair.
+        state = await self._call_on_channel(peer, channel, '_sync_state', {}, None, 30)
+        if state['needs']:
+            await self._send_full(channel, state['needs'])
+            state = await self._call_on_channel(peer, channel, '_sync_state', {}, None, 30)
+            relevant = {('sessions', args.get('session_id')), ('agents', args.get('agent_id'))}
+            if any((table, row) in relevant for table, row, _ in state['needs']):
+                raise calls.CallError('sync', 'The chat or its agent is still waiting for changes.')
+
+    async def _call_on_channel(self, peer: str, channel: wire.Channel, op: str, args: dict[str, Any],
+                               on_event, timeout: float | None) -> Any:
+        if self.channels.get(peer) is not channel:
+            raise calls.CallError('offline', f'{self.device_name(peer)} disconnected before the request was sent.')
         call_id = secrets.token_hex(8)
-        queue: asyncio.Queue = asyncio.Queue()
-        self._calls[call_id] = (device_id, queue)
+        key = (channel, call_id)
+        pending = calls.PendingCall()
+        self._calls[key] = pending
+        finished = False
+
+        def interrupted() -> calls.CallError:
+            return calls.CallError('interrupted', f'Lost contact with {self.device_name(peer)}. '
+                                   'Work may already have run. Check the chat there before retrying.')
+
         try:
-            await channel.send({'t': 'call', 'id': call_id, 'op': op, 'a': args or {}})
+            try:
+                async with asyncio.timeout(timeout):
+                    await channel.send({'t': 'call', 'id': call_id, 'op': op, 'a': args})
+            except (ConnectionError, RuntimeError, TimeoutError) as exc:
+                raise interrupted() from exc
             while True:
                 try:
-                    msg = await asyncio.wait_for(queue.get(), timeout)
+                    msg = await asyncio.wait_for(pending.messages.get(), timeout)
                 except TimeoutError:
-                    raise CallError('timeout', f'{self.device_name(device_id)} did not answer.') from None
-                if msg is None:
-                    raise CallError('offline', f'{self.device_name(device_id)} went offline.')
+                    raise calls.CallError('timeout', f'{self.device_name(peer)} did not answer in time. '
+                                          'Check the result there before retrying.') from None
+                if msg is None or (pending.disconnected and not pending.replied):
+                    raise interrupted()
                 if msg.get('t') == 'event':
                     if on_event is not None:
-                        await on_event(msg.get('e'))
+                        pending.delivering = asyncio.ensure_future(on_event(msg.get('e')))
+                        try:
+                            await pending.delivering
+                        except asyncio.CancelledError:
+                            if pending.disconnected and not asyncio.current_task().cancelling():
+                                raise interrupted() from None
+                            raise
+                        finally:
+                            pending.delivering = None
+                    if not pending.replied:
+                        # Acknowledging after delivery backpressures this one call.
+                        try:
+                            await channel.send({'t': 'event_ack', 'id': call_id})
+                        except (ConnectionError, RuntimeError) as exc:
+                            if not pending.replied:
+                                raise interrupted() from exc
                     continue
+                finished = True
                 if msg.get('ok'):
                     return msg.get('r')
-                raise CallError(str(msg.get('code') or 'failed'), str(msg.get('m') or 'The call failed.'))
-        except asyncio.CancelledError:
-            with contextlib.suppress(Exception):
-                if self.channels.get(device_id) is channel:
-                    await channel.send({'t': 'cancel', 'id': call_id})
-            raise
+                raise calls.CallError(str(msg.get('code') or 'failed'), str(msg.get('m') or 'The call failed.'))
         finally:
-            self._calls.pop(call_id, None)
+            self._calls.pop(key, None)
+            if not finished and not pending.disconnected and self.channels.get(peer) is channel:
+                with contextlib.suppress(Exception):
+                    async with asyncio.timeout(2):
+                        await channel.send({'t': 'cancel', 'id': call_id})
 
-    def _drop_calls(self, peer: str) -> None:
-        for device_id, queue in list(self._calls.values()):
-            if device_id == peer:
-                queue.put_nowait(None)
-        for (device_id, _), task in list(self._serving.items()):
-            if device_id == peer:
-                task.cancel()
+    def _drop_calls(self, channel: wire.Channel) -> None:
+        for (owner, _), pending in list(self._calls.items()):
+            if owner is channel and not pending.disconnected:
+                pending.disconnected = True
+                if not pending.replied:
+                    if pending.delivering is not None:
+                        pending.delivering.cancel()
+                    pending.messages.put_nowait(None)
+        for (owner, _), serving in list(self._serving.items()):
+            if owner is channel:
+                serving.task.cancel()
 
-    async def _serve(self, peer: str, channel: wire.Channel, msg: dict[str, Any]) -> None:
-        from cognitrix.devices import calls
-
+    async def _serve(self, peer: str, channel: wire.Channel, msg: dict[str, Any],
+                     credits: asyncio.BoundedSemaphore) -> None:
         call_id = str(msg.get('id'))
         name = str(msg.get('op') or '')
         args = msg.get('a') if isinstance(msg.get('a'), dict) else {}
 
         async def send_event(event: dict[str, Any]) -> None:
+            await credits.acquire()
             await channel.send({'t': 'event', 'id': call_id, 'e': event})
 
-        calls.load()
-        handler = calls.OPS.get(name)
         try:
-            if handler is None:
-                raise calls.CallError('unknown', 'This device doesn\'t know that request; it may need an update.')
-            result = await handler(peer, args, send_event)
+            if name == '_sync_state':
+                result = {'v': await asyncio.to_thread(self.engine.vector),
+                          'needs': await asyncio.to_thread(self.engine.needs)}
+            else:
+                calls.load()
+                handler = calls.OPS.get(name)
+                if handler is None:
+                    raise calls.CallError('unknown', "This device doesn't know that request; it may need an update.")
+                token = calls.serving_device.set(self)
+                try:
+                    result = await handler(peer, args, send_event)
+                finally:
+                    calls.serving_device.reset(token)
+            if name == 'chat_turn' and isinstance(result, dict):
+                # Another message may be sent as soon as this reply arrives.
+                # Deliver the executor's saved history before its terminal event.
+                try:
+                    await self._sync_before_call(peer, channel, args)
+                except Exception as exc:  # the completed result still goes back
+                    logger.warning('Could not finish syncing call %s to %s: %s', call_id, peer, exc)
+                    # Execution has a known outcome even if its history still
+                    # needs the next sync. Subsequent turns check the revision.
+                    result = {**result, 'sync_pending': True}
             reply = {'t': 'reply', 'id': call_id, 'ok': True, 'r': result}
         except asyncio.CancelledError:
             return
@@ -557,7 +669,9 @@ class DeviceSync:
             await self._check_still_member()
             for row in await asyncio.to_thread(self.engine.devices):
                 if row.get('removed_at') and row['id'] in self.channels:
-                    await self.channels.pop(row['id']).close()
+                    removed = self.channels.pop(row['id'])
+                    self._drop_calls(removed)
+                    await removed.close()
         try:
             from cognitrix.devices import hooks
 
@@ -586,6 +700,7 @@ class DeviceSync:
             self.home.save_group(group)
             logger.warning('This device was removed from its device group; it no longer syncs.')
         for channel in list(self.channels.values()):
+            self._drop_calls(channel)
             await channel.close()
 
     def _remember(self, peer: str, synced: bool) -> None:
@@ -605,10 +720,19 @@ class DeviceSync:
             try:
                 async with self.lock:
                     entries = await asyncio.to_thread(self.engine.capture)
+                republish, self._republish = self._republish, set()
                 if entries:
                     await self._push(entries)
                     if any(e['t'] == DEVICES_TABLE for e in entries):
                         self._wake.set()
+                for peer in republish:
+                    channel = self.channels.get(peer)
+                    if channel is not None:
+                        try:
+                            await self._send_missing(peer, channel, self.peer_vectors.get(peer, {}))
+                        except (ConnectionError, RuntimeError):
+                            pass  # a reconnect catches up from the log
+                if entries:
                     continue
             except asyncio.CancelledError:
                 raise
@@ -1006,6 +1130,7 @@ class DeviceSync:
         await asyncio.to_thread(self.engine.put_device, device_id, removed_at=_now(), removed_by=me)
         channel = self.channels.pop(device_id, None)
         if channel:
+            self._drop_calls(channel)
             await channel.close()
         self._wake.set()
 
@@ -1058,6 +1183,7 @@ class DeviceSync:
         """Stop syncing and drop every trace of the current (or removed) group's
         bookkeeping: its log, device rows, routes. The data itself stays."""
         self.generation += 1
+        self._republish.clear()
         self.codes.clear()
         if self._db_path is None:
             from cognitrix.devices import chat_merge
@@ -1072,9 +1198,8 @@ class DeviceSync:
         for request in self.requests.values():
             if not request['future'].done():
                 request['future'].set_result(False)
-        for peer in list(self.channels):
-            self._drop_calls(peer)
         for channel in list(self.channels.values()):
+            self._drop_calls(channel)
             await channel.close()
         self.channels.clear()
         if self.engine is not None:
@@ -1149,7 +1274,10 @@ class DeviceSync:
             info = peers.get(row['id']) or {}
             item = {k: row.get(k) for k in ('id', 'name', 'platform', 'version', 'added_at', 'removed_at')}
             item['this'] = row['id'] == me.id
-            item['online'] = row['id'] in self.channels
+            channel = self.channels.get(row['id'])
+            item['online'] = channel is not None
+            if channel is not None:
+                item['supports_calls'] = channel.supports_calls
             item['synced_at'] = info.get('synced_at')
             item['route'] = self.routes_used.get(row['id']) or info.get('route') or ''
             item['error'] = '' if item['online'] else self.last_error.get(row['id'], '')

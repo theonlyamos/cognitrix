@@ -352,7 +352,7 @@ class Workspace:
         # Commands go before the desktops when memory runs out, and an agent
         # running several at once gets less CPU for each, so one agent's
         # build can't starve the others.
-        script = f'echo {JOB_OOM_SCORE} > /proc/self/oom_score_adj 2>/dev/null\n{script}'
+        script = f'echo {JOB_OOM_SCORE} 2>/dev/null > /proc/self/oom_score_adj\n{script}'
         niceness = min(15, 3 * mine)
         if self.terminal_opener is not None and show:
             # Starting the desktop takes a few seconds; the command doesn't wait.

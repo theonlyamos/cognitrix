@@ -105,39 +105,31 @@ then the message goes to that device, which runs the turn with its own
 folders, apps and keys, and its reply shows here as it's written. The chat
 remembers the pick, on every device.
 
-- While a turn runs, that device holds the chat: sending from another device
-  meanwhile says where it's running. A device that stops answering lets go
-  after three minutes.
-- Approvals and questions the turn asks for show where you sent the message
-  from. Answer them there, as usual.
-- If the device is offline, the message isn't run, and you're told: pick
-  **This device** to run it here.
+- Connected devices that support remote turns reserve the chat before starting
+  work. A disconnected device can work offline after its last known hold
+  expires in three minutes. Devices that stay disconnected can start
+  independent turns. When they reconnect, they settle competing reservations.
+- Approvals and questions appear where you sent the message and stay visible
+  when you reopen the chat. Sign-in forms and approvals that require a signed-in
+  device tell you which device to open. Mid-turn messages and withdrawals reach
+  the device running the turn.
+- If the target is offline before dispatch, you can choose **This device** or
+  wait for it to reconnect. If a connection breaks during a turn, check the
+  chat history and any work already done before retrying.
 - Pictures and files you attach go with the message to that device, and the
   agent there works with them as usual. Files kept from an earlier message
   stay on the device they were sent from: attach them again.
+- Use **This device** for task creation.
+  Incognito chats run where you open them. Choose either a paired computer
+  or a remote execution device for a chat.
 
 Agents can do the same: **Start Chat** takes a `device`, and **Run On Device**
 lists your devices and starts work on one (for a folder, app or key only that
 device has). Neither asks first: the work stays on your own devices.
 
-## A chat's files
-
-Folders and files don't sync. A chat's own files do, when you open them:
-
-- the pictures in a chat (ones you sent, ones its agent drew) come from the
-  device the chat runs on, or another of your devices that's online and has
-  them, the first time you open them. Each device makes its own thumbnails.
-- a file an agent made (shown as a card in its reply, or under Files) comes
-  from the device it was made on, which gets it from its own sandbox or
-  paired PC if need be. If that device is offline, opening it says so: try
-  again once it's back.
-
-Once fetched, a file is kept on the device you opened it on, like one made
-there. Files of incognito chats and of task runs stay where they are.
-
 ## Not yet
 
-Coming in the next phases: task home devices with take-over, keys and saved
-sign-ins sealed for the group, using a paired device as a computer, and
+Coming in the next phases: task home devices with take-over, files, keys and
+saved sign-ins sealed for the group, using a paired device as a computer, and
 moving today's paired PCs over. Until then [Pair your PC](pair-your-pc.md)
 still works as before.

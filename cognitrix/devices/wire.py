@@ -47,8 +47,10 @@ from cognitrix.devices.identity import Identity, b64, device_id_for, unb64, veri
 # 2: tables renamed and values stored differently (odbms 0.6), so a device on
 # 1 can't apply these changes and is told to update.
 PROTO = 'cognitrix-devices/2'
+CALLS_CAPABILITY = 'calls-v1'
 MAX_MESSAGE = 64 * 1024 * 1024
 HANDSHAKE_TIMEOUT_S = 20
+WRITE_TIMEOUT_S = 30
 
 
 class WireError(Exception):
@@ -97,12 +99,27 @@ class Channel:
         # messages go out one at a time, in the order of their numbers.
         self._sending = asyncio.Lock()
 
+    @property
+    def supports_calls(self) -> bool:
+        caps = self.peer.get('caps')
+        return isinstance(caps, list) and CALLS_CAPABILITY in caps
+
     async def send(self, obj: dict[str, Any]) -> None:
         data = zlib.compress(json.dumps(obj, separators=(',', ':'), ensure_ascii=False).encode('utf-8'), 6)
-        async with self._sending:
-            nonce = self._sent.to_bytes(12, 'big')
-            self._sent += 1
-            await self.ws.send_bytes(self._send.encrypt(nonce, data, None))
+        try:
+            async with asyncio.timeout(WRITE_TIMEOUT_S):
+                async with self._sending:
+                    nonce = self._sent.to_bytes(12, 'big')
+                    self._sent += 1
+                    try:
+                        await self.ws.send_bytes(self._send.encrypt(nonce, data, None))
+                    except asyncio.CancelledError:
+                        # The frame may have partially left the socket. The next
+                        # nonce is safe only on a freshly negotiated channel.
+                        await self.close()
+                        raise
+        except TimeoutError as exc:
+            raise ConnectionError('Timed out sending to the other device.') from exc
 
     async def recv(self) -> dict[str, Any] | None:
         """The next message, or None when the connection closed."""
@@ -127,7 +144,8 @@ class Channel:
 
     async def close(self) -> None:
         try:
-            await self.ws.close()
+            async with asyncio.timeout(5):
+                await self.ws.close()
         except Exception:  # noqa: BLE001
             pass
 
@@ -173,7 +191,7 @@ def _check_peer(hello: dict[str, Any]) -> None:
 
 async def accept_sync(ws, me: Identity, group_id: str, members: dict[str, dict[str, Any]]) -> Channel:
     """Server side. ``members``: device id -> its row in the devices list."""
-    hello, key = _hello(me, {'group': group_id, 'mode': 'sync'})
+    hello, key = _hello(me, {'group': group_id, 'mode': 'sync', 'caps': [CALLS_CAPABILITY]})
     await ws.send_str(json.dumps(hello))
     theirs = await _recv_json(ws)
     _check_peer(theirs)
@@ -213,7 +231,7 @@ async def dial_sync(ws, me: Identity, group_id: str, expect: dict[str, Any]) -> 
         raise WireError('wrong_device', 'That address answers as a different device.')
     if theirs.get('group') != group_id:
         raise WireError('unknown', 'That device is in a different group.')
-    hello, key = _hello(me, {'group': group_id, 'mode': 'sync', 'to': theirs['device']})
+    hello, key = _hello(me, {'group': group_id, 'mode': 'sync', 'caps': [CALLS_CAPABILITY], 'to': theirs['device']})
     transcript = _canon(['sync', theirs, hello])
     await ws.send_str(json.dumps({**hello, 'sig': me.sign(b'c' + transcript)}))
     ok = await _recv_json(ws, refusals=False)
