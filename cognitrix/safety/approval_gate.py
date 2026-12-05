@@ -32,7 +32,8 @@ _NEVER_AUTO_APPROVED = frozenset({'request_folder', 'copy_back_from_sandbox', 'r
 # for a tool or connected app it doesn't have (Request Access). And a step in
 # the person's own browser that sends, pays, deletes or submits
 # (cognitrix/browser/act.py): "approve for session" would stop it asking.
-ALWAYS_ASK_CATEGORIES = frozenset({'screen_takeover', 'person_takeover', 'access_request', 'browser_commit'})
+ALWAYS_ASK_CATEGORIES = frozenset({'screen_takeover', 'person_takeover', 'access_request', 'browser_commit',
+                                   'paired_approve'})
 
 # How long a request to take over the agent's computer waits for Take over or
 # Skip (other approvals wait the gate's usual timeout).
@@ -83,7 +84,7 @@ _web_request_counter = 0
 def resolve_web_approval(request_id: str, approved: bool, user_key: str | None = None,
                          remember: bool = False, remember_shell: bool = False,
                          remember_app: str | None = None, always: bool = False,
-                         grant: str | None = None) -> bool:
+                         grant: str | None = None, sid: str = '') -> bool:
     """Resolve a pending browser approval. Returns False if unknown or not the owner.
 
     `remember_app` (only for a background action in an app window) is 'chat'
@@ -100,6 +101,8 @@ def resolve_web_approval(request_id: str, approved: bool, user_key: str | None =
     'agent' (add it to the agent; only offered to its owner). For a folder
     outside the chat it is 'chat' (add the folder) or 'once'. Approving
     without one, from a notification or a chat app, allows it in the chat.
+
+    `sid` is the signed-in device that answered on its card (the app or website).
 
     `user_key` scopes the answer to the user who owns the turn — a different
     authenticated user cannot approve someone else's pending tool call.
@@ -119,6 +122,7 @@ def resolve_web_approval(request_id: str, approved: bool, user_key: str | None =
                           and remember_app in ('chat', 'always') else None),
             always=bool(approved and always and entry.get('always')),
             grant=_grant_answer(entry, approved, grant),
+            sid=str(sid or '') if approved else '',
         ))
     return True
 
@@ -198,6 +202,10 @@ class ApprovalResult:
     # Answered Yes by the person's "Auto-approve everything" setting
     # (safety/auto_approve_all.py). Counts as their answer.
     standing: bool = False
+    # The signed-in device (cognitrix/signins.py) whose card answered, when it
+    # was answered in the app or website. '' from notifications, chat apps,
+    # email and every automatic answer.
+    sid: str = ''
 
 
 @dataclass

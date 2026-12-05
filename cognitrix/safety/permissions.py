@@ -239,6 +239,9 @@ def needs_person(tools: tuple, args: dict) -> bool:
         return True  # changes land on the person's computer only when they say so
     if 'run_on_tailnet_device' in names:
         return True  # a command on a real machine on the person's tailnet is theirs to OK
+    if 'manage_paired_computers' in names:
+        # Letting a new computer into the person's account is theirs to OK, on their own signed-in device.
+        return str((args or {}).get('action') or '').strip().lower() == 'approve_request'
     try:
         from cognitrix.common.sandbox_work import turn_in_sandbox
         if turn_in_sandbox():

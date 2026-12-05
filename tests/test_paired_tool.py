@@ -88,7 +88,7 @@ async def test_a_task_worker_goes_through_the_web_process(server, tmp_path, as_u
 
 
 async def test_unknown_action(db, as_u1):  # noqa: F811
-    assert 'Unknown action' in _text(await _run(action='approve_request'))
+    assert 'Unknown action' in _text(await _run(action='approve_everything'))
 
 
 def test_only_unpair_asks():
@@ -99,3 +99,81 @@ def test_only_unpair_asks():
         == RiskLevel.MEDIUM
     for action in ('list', 'pair_code', 'rename', 'deny_request'):
         assert detector.analyze('manage_paired_computers', {'action': action}).risk_level == RiskLevel.LOW
+
+
+def _ask(name='Hetzner VM'):
+    item, _secret = store.make_request('u1', 'Kofi', login='kofi@example.com', node='vm-1', address='100.64.0.9',
+                                       name=name, platform='linux', client='cli')
+    return item
+
+
+@pytest.fixture
+def linked(monkeypatch):
+    from cognitrix import signins
+
+    async def yes(item):
+        return True
+
+    async def not_new(sid):
+        return sid == 'sid-new'
+
+    monkeypatch.setattr(store, '_still_linked', yes)
+    monkeypatch.setattr(signins, 'new_from_a_code', not_new)
+    store._requests.clear()
+    yield
+    store._requests.clear()
+
+
+async def test_approving_needs_the_person_on_a_signed_in_device(db, as_u1, linked):  # noqa: F811
+    item = _ask()
+    listed = _text(await _run(action='list'))
+    assert f'request {item.id}' in listed and 'kofi@example.com' in listed
+
+    no_card = await _run(action='approve_request', request_id=item.id)
+    assert 'approves this' in _text(no_card) and store._requests[item.id].status == 'pending'
+    no_device = await _run(action='approve_request', request_id=item.id, approved=True)
+    assert 'not signed in to Cognitrix' in _text(no_device) and store._requests[item.id].status == 'pending'
+    too_new = await _run(action='approve_request', request_id=item.id, approved=True, approval_sid='sid-new')
+    assert 'less than a day ago' in _text(too_new) and store._requests[item.id].status == 'pending'
+
+    done = await _run(action='approve_request', request_id=item.id, approved=True, approval_sid='sid-1')
+    assert 'Approved Hetzner VM' in _text(done)
+    assert store._requests[item.id].status == 'approved'
+    assert store._requests[item.id].approved_by_sid == 'sid-1'
+
+
+async def test_declining_a_request(db, as_u1, linked):  # noqa: F811
+    item = _ask()
+    assert 'Declined Hetzner VM' in _text(await _run(action='deny_request', request_id=item.id))
+    assert store.requests_of('u1') == []
+
+
+def test_approving_always_asks_a_person():
+    from types import SimpleNamespace
+
+    from cognitrix.safety.approval_gate import ALWAYS_ASK_CATEGORIES
+    from cognitrix.safety.destructive_ops import DestructiveOpDetector, RiskLevel
+    from cognitrix.safety.permissions import needs_person
+
+    tool = SimpleNamespace(name='Manage Paired Computers', internal_params=['approved', 'approval_sid', 'parent'])
+    assert needs_person((tool,), {'action': 'approve_request', 'request_id': 'x'})
+    assert not needs_person((tool,), {'action': 'list'})
+    risk = DestructiveOpDetector().analyze('manage_paired_computers', {'action': 'approve_request'})
+    assert risk.risk_level == RiskLevel.HIGH and 'paired_approve' in risk.categories
+    assert 'paired_approve' in ALWAYS_ASK_CATEGORIES
+    assert {'approved', 'approval_sid'} <= set(manage_paired_computers.internal_params)
+
+
+async def test_a_card_answer_carries_the_device():
+    import asyncio
+
+    from cognitrix.safety import approval_gate
+
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+    approval_gate._WEB_PENDING['r1'] = {'future': future, 'user_key': 'u1'}
+    try:
+        assert approval_gate.resolve_web_approval('r1', True, user_key='u1', sid='sid-1')
+        assert (await future).sid == 'sid-1'
+    finally:
+        approval_gate._WEB_PENDING.pop('r1', None)

@@ -890,6 +890,8 @@ class AgentManager:
                 person_approved = False
                 # Request Access: what the person allowed ('chat' / 'agent').
                 access_grant = None
+                # The signed-in device whose card a person answered on ('' otherwise).
+                approval_sid = ''
                 if _normal_tool_key(assigned_tool.name) == 'request_access':
                     from cognitrix.tools import access as access_mod
 
@@ -1074,6 +1076,8 @@ class AgentManager:
                         full_shell or not getattr(approval, "cached", False)
                     )
                     access_grant = getattr(approval, 'grant', None)
+                    if person_approved and not getattr(approval, 'standing', False):
+                        approval_sid = str(getattr(approval, 'sid', '') or '')
                     if 'browser_commit' in (risk.categories or []):
                         # The yes goes with this call, for the step it was asked about.
                         from cognitrix.browser import act as _browser_act
@@ -1094,6 +1098,8 @@ class AgentManager:
                     args['approved'] = person_approved
                 if 'access_grant' in internal_params:
                     args['access_grant'] = access_grant
+                if 'approval_sid' in internal_params:
+                    args['approval_sid'] = approval_sid
 
                 jobs.append(
                     (

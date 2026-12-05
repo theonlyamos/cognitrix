@@ -111,7 +111,9 @@ agents' user, either:
   ```
   cognitrix connect https://<server>.<tailnet>.ts.net --ask --folder ~/work
   ```
-  The request waits on the web in **Settings › Computers** for **Approve** (10 minutes).
+  The request waits on the web in **Settings › Computers** for **Approve** (10 minutes). If the person
+  asks you to, approve it with Manage Paired Computers (`approve_request`, the id from `list`): they
+  still confirm it on a card in the Cognitrix app or website.
 
 `cognitrix connect --find` lists the Cognitrix servers it can see on the tailnet.
 

@@ -41,7 +41,7 @@ A Linux VM (a VPS, a Fly Sprite) pairs the same way, best over Tailscale so neit
 
 ## Agents managing paired computers
 
-The **Manage Paired Computers** tool lets an agent list the person's paired computers (online or not, folders, what each allows, pairing requests from the tailnet) and this server's addresses, make a pairing code with the ready `cognitrix connect` command, rename a computer, unpair one (asks first) and decline a pairing request. Approving a request stays with the person in Settings › Computers, because that yes is tied to the device they're signed in on. Add the tool to an agent on its page.
+The **Manage Paired Computers** tool lets an agent list the person's paired computers (online or not, folders, what each allows, pairing requests from the tailnet) and this server's addresses, make a pairing code with the ready `cognitrix connect` command, rename a computer, unpair one (asks first), and decline or approve a pairing request from the tailnet. Approving asks the person on a card every time, with no remembered answer, reviewer or auto-approve standing in, and only an answer given in the Cognitrix app or website counts: like the button in Settings › Computers, it is tied to that signed-in device, so a device that signed in with a code less than a day ago can't give it. A yes from a notification, chat app or email is refused. Add the tool to an agent on its page.
 
 ## How it works
 

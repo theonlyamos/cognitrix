@@ -14,10 +14,14 @@ One tool, one ``action``:
 - ``unpair``: forget a computer; it is told and forgets its token. The
   approval policy asks first (``destructive_ops``).
 - ``deny_request``: turn down a computer asking to pair over the tailnet.
-
-Approving a pairing request is left to the person in Settings > Computers: that
-yes is tied to the device they are signed in on (a device that came in by a
-code less than a day ago can't give it), which an agent's call can't show.
+- ``approve_request``: let one in. The person approves this exact call on its
+  card every time (no remembered answer, reviewer or auto-approve stands in,
+  ``permissions.needs_person``), and only a card answered in the app or website
+  counts: the yes is tied to that signed-in device like the button in Settings >
+  Computers (``store.decide_request``), so a device that came in by a code less
+  than a day ago can't give it, and the yes stops counting if that device signs
+  out before the computer finishes pairing. A notification, chat app or email
+  answer carries no device, so the call is refused.
 
 The pairing codes, requests and live connections live in the web process. A
 task worker sends the call there over the signed relay (``serve``).
@@ -32,7 +36,7 @@ from cognitrix.tools.utils import ToolOutcome
 
 PAIRED_TOOL_CATEGORY = 'computers'
 TOOL_NAME = 'manage_paired_computers'
-ACTIONS = ('list', 'pair_code', 'rename', 'unpair', 'deny_request')
+ACTIONS = ('list', 'pair_code', 'rename', 'unpair', 'deny_request', 'approve_request')
 RISK_CATEGORY = 'paired_computer'
 
 
@@ -122,7 +126,7 @@ async def _account(user_id: str) -> str:
 
 
 async def perform(user_id: str, action: str, computer: str = '', name: str = '',
-                  request_id: str = '') -> dict[str, Any]:
+                  request_id: str = '', approved: bool = False, approval_sid: str = '') -> dict[str, Any]:
     """Do it in this (web) process: {ok, code, text}."""
     from cognitrix.computer.paired import store
 
@@ -184,6 +188,23 @@ async def perform(user_id: str, action: str, computer: str = '', name: str = '',
             return fail(exc.code, exc.message)
         return {'ok': True, 'code': '', 'text': f"Declined {item.get('name')} asking to pair."}
 
+    if action == 'approve_request':
+        if not approved:
+            return {**fail('approval_required', 'Letting a computer pair only happens after the person approves this '
+                                                 "exact call on its card (remembered and automatic approvals don't "
+                                                 'count). Ask them.'), 'denied': True}
+        if not approval_sid:
+            return {**fail('approve_on_device', 'That yes came from somewhere that is not signed in to Cognitrix (a '
+                                                 'notification, chat app or email). Ask the person to approve it on '
+                                                 'the card in the Cognitrix app or website, or in Settings, '
+                                                 'Computers.'), 'denied': True}
+        try:
+            item = await store.decide_request(user_id, str(request_id or '').strip(), True, approval_sid)
+        except store.PairingError as exc:
+            return fail(exc.code, exc.message)
+        return {'ok': True, 'code': '', 'text': f"Approved {item.get('name')} (Tailscale login {item.get('login')}). "
+                                                 'It now picks its folders and finishes pairing by itself.'}
+
     return fail('bad_action', f"Unknown action {action!r}. Use one of: {', '.join(ACTIONS)}.")
 
 
@@ -191,13 +212,17 @@ async def serve(data: dict[str, Any]) -> dict[str, Any]:
     """The web process answering a task worker (the relay route checked the signature)."""
     return await perform(str(data.get('user_id') or ''), str(data.get('action') or ''),
                          str(data.get('computer') or ''), str(data.get('name') or ''),
-                         str(data.get('request_id') or ''))
+                         str(data.get('request_id') or ''), bool(data.get('approved')),
+                         str(data.get('approval_sid') or ''))
 
 
 def risk_details(params: dict) -> str:
     """The approval card's text when a call asks."""
     action = str((params or {}).get('action') or '').strip().lower()
     computer = str((params or {}).get('computer') or '?')[:80]
+    if action == 'approve_request':
+        return (f"Lets the computer asking to pair (request {str((params or {}).get('request_id') or '?')[:40]}) into "
+                'your account. Approve only if you started this from that computer yourself')
     if action == 'unpair':
         return (f'Unpairs your computer {computer}: agents can no longer use it, and it has to pair again with a '
                 'new code')
@@ -206,7 +231,7 @@ def risk_details(params: dict) -> str:
 
 @tool(category=PAIRED_TOOL_CATEGORY)
 async def manage_paired_computers(action: str, computer: str = '', name: str = '', request_id: str = '', *,
-                                  parent: Any | None = None):
+                                  approved: bool = False, approval_sid: str = '', parent: Any | None = None):
     """See and manage the person's paired computers: their own PCs, VMs and linked browsers that agents can work
     on (the same list as Settings, Computers).
 
@@ -218,14 +243,15 @@ async def manage_paired_computers(action: str, computer: str = '', name: str = '
       on the new computer. Give the code to the person; what the computer shares is chosen on that computer.
     - rename: give `computer` the new `name`.
     - unpair: forget `computer`; agents lose it and it must pair again with a new code.
-    - deny_request: decline a computer asking to pair over the tailnet (`request_id` from list). Approving one is
-      for the person in Settings, Computers.
+    - deny_request: decline a computer asking to pair over the tailnet (`request_id` from list).
+    - approve_request: let that computer pair (`request_id` from list). The person approves this on a card every
+      time, in the Cognitrix app or website; only ask when they say they started it from that computer.
 
     Args:
-        action (str): list, pair_code, rename, unpair or deny_request.
+        action (str): list, pair_code, rename, unpair, deny_request or approve_request.
         computer (str, optional): The computer's name or id from list (rename, unpair).
         name (str, optional): The new name (rename).
-        request_id (str, optional): The pairing request's id from list (deny_request).
+        request_id (str, optional): The pairing request's id from list (deny_request, approve_request).
 
     Returns:
         str: What was found or done.
@@ -235,13 +261,15 @@ async def manage_paired_computers(action: str, computer: str = '', name: str = '
 
     user_id = _person(parent) or ''
     if hub.serving:
-        out = await perform(user_id, action, computer, name, request_id)
+        out = await perform(user_id, action, computer, name, request_id, approved, approval_sid)
     else:
         out = await relay.send('paired_manage', {'user_id': user_id, 'action': action, 'computer': computer,
-                                                 'name': name, 'request_id': request_id}, timeout=30)
+                                                 'name': name, 'request_id': request_id, 'approved': approved,
+                                                 'approval_sid': approval_sid}, timeout=30)
         if not isinstance(out, dict) or 'ok' not in out:
             out = {'ok': False, 'code': 'no_web', 'text': "Couldn't reach the web app, where paired computers are "
                                                           'kept. Try again in a moment.'}
     if out.get('ok'):
         return ToolOutcome.success(str(out.get('text') or ''))
-    return ToolOutcome.failure(str(out.get('code') or 'failed'), str(out.get('text') or ''))
+    return ToolOutcome.failure(str(out.get('code') or 'failed'), str(out.get('text') or ''),
+                               denied=bool(out.get('denied')))
