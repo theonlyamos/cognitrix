@@ -15,8 +15,14 @@ pytestmark = pytest.mark.sqlite_only
 async def connected(two):  # noqa: F811 - imported pytest fixture
     _, _, sender, receiver = two
     await _pair(sender, receiver)
-    await _until(lambda: sender.greeted and receiver.greeted)
+    await _until(lambda: _greeted(sender) and _greeted(receiver))
     return two
+
+
+def _greeted(device) -> bool:
+    """Each connection has had everything from before it opened."""
+    exchanges = [device._exchanges.get(c) for c in device.channels.values()]  # noqa: SLF001
+    return bool(exchanges) and all(x is not None and x.greeted.is_set() for x in exchanges)
 
 
 async def test_sync_before_call_reads_the_latest_committed_state(connected, monkeypatch):
