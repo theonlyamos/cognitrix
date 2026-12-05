@@ -1107,6 +1107,131 @@ async def test_leaving_counts_a_device_that_acknowledged_as_told(two):
     await _until(lambda: any(d.get('removed_at') for d in sa.engine.devices() if d['id'] != sa.home.identity().id))
 
 
+def _removed_on(device, sync_service, leaver_id: str) -> bool:
+    return any(d['id'] == leaver_id and d.get('removed_at') for d in sync_service.engine.devices())
+
+
+async def test_leaving_behind_a_backlog_is_told_only_once_the_departure_landed(two):
+    a, b, sa, sb = two
+    await _pair(sa, sb)
+    await _until(lambda: len(sa.channels) == 1 and len(sb.channels) == 1)
+    me = sb.home.identity().id
+    await _until(lambda: sb.engine.dirty_count() == 0)
+    async with sb.lock:
+        sb._tasks[0].cancel()  # the capture loop: everything below stays waiting, ahead of the departure
+    for i in range(510):  # more than one capture takes
+        b.add_agent(f'Imported {i}')
+    real = sb._handle
+
+    async def acks_only(peer, channel, msg):
+        # Only leave() itself may journal the departure (applying incoming
+        # changes would collect it too, and hide a miss).
+        if msg.get('t') == 'ack':
+            await real(peer, channel, msg)
+
+    sb._handle = acks_only
+    untold = await sb.leave('user-b')
+    assert untold == []
+    # Told means the departure is recorded there already.
+    assert _removed_on(a, sa, me)
+
+
+async def test_the_departure_has_its_own_sequence_number(two):
+    from cognitrix.devices.tables import DEVICES_TABLE
+
+    a, b, sa, sb = two
+    await _pair(sa, sb)
+    me = sb.home.identity().id
+    for i in range(510):
+        b.add_agent(f'Waiting {i}')
+    seen = []
+    real = sb.engine.capture_row
+
+    def spy(table, row_id):
+        entry = real(table, row_id)
+        seen.append(entry)
+        # A write right after the departure gets a later number; the wait
+        # below is for the departure's, not for this one's.
+        conn = sqlite3.connect(str(b.path))
+        conn.execute("UPDATE agents SET description='later' WHERE name='Waiting 0'")
+        conn.commit()
+        conn.close()
+        return entry
+
+    sb.engine.capture_row = spy
+    assert await sb.leave('user-b') == []
+    entry = seen[0]
+    assert entry['t'] == DEVICES_TABLE and entry['r'] == me and entry['b']['removed_at']['v']
+    assert _removed_on(a, sa, me)
+
+
+async def test_a_device_that_applied_the_departure_past_a_gap_counts_as_told(two):
+    import asyncio
+
+    a, b, sa, sb = two
+    await _pair(sa, sb)
+    await _until(lambda: len(sa.channels) == 1 and len(sb.channels) == 1)
+    agent_id = b.add_agent('Edited twice')
+    await _until(lambda: a.one('SELECT id FROM agents WHERE id=?', agent_id))
+    await _until(lambda: sb.peer_vectors.get(sa.home.identity().id, {}).get(sb.home.identity().id, 0)
+                 >= sb.engine.vector()[sb.home.identity().id])
+    me = sb.home.identity().id
+
+    async def hold(entries):  # the laptop misses both edits
+        return None
+
+    sb._push = hold
+    for text in ('first', 'second'):
+        b.run('UPDATE agents SET description=? WHERE id=?', text, agent_id)
+        await _until(lambda: sb.engine.dirty_count() == 0)
+        await asyncio.sleep(0.01)
+    known = sb.peer_vectors[sa.home.identity().id].get(me, 0)
+    left = sb.engine.entries_after({me: known}, limit=100)
+    mine = [e for e in left if e['o'] == me]
+    # The first edit was replaced by the second: the log has a gap there.
+    assert len(mine) == 1 and mine[0]['s'] > known + 1
+    del sb._push
+    assert await sb.leave('user-b') == []
+    assert _removed_on(a, sa, me)
+    assert a.one('SELECT description FROM agents WHERE id=?', agent_id)[0] == 'second'
+
+
+class _StalledChannel:
+    def __init__(self):
+        self.peer = {'device': 'stalled'}
+
+    async def send(self, msg):
+        await __import__('asyncio').Event().wait()
+
+    async def recv(self):
+        await __import__('asyncio').Event().wait()
+
+    async def close(self):
+        return None
+
+
+async def test_one_stalled_device_doesnt_hold_up_telling_the_others(two, monkeypatch):
+    import time as _time
+
+    from cognitrix.devices import service
+
+    monkeypatch.setattr(service, 'LEAVE_ACK_WAIT_S', 5)
+    a, b, sa, sb = two
+    await _pair(sa, sb)
+    await _until(lambda: len(sa.channels) == 1 and len(sb.channels) == 1)
+    for i in range(410):
+        b.add_agent(f'Pending {i}')
+    sb.engine.put_device('stalled', name='Stalled', public_key='x', added_at='2026-01-01 00:00:00')
+    healthy = dict(sb.channels)
+    sb.channels.clear()
+    sb.channels.update({'stalled': _StalledChannel(), **healthy})  # the stalled one goes first
+    started = _time.monotonic()
+    untold = await sb.leave('user-b')
+    assert _time.monotonic() - started < 5 + 1.0
+    assert untold == ['Stalled']
+    assert _removed_on(a, sa, sb.home.identity().id)
+
+
 def test_an_http_tailnet_address_goes_through_the_tailscale_helper(monkeypatch):
     from cognitrix.devices import routes
     from cognitrix.tailscale import outbound

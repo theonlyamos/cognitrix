@@ -501,6 +501,25 @@ class Engine:
             conn.close()
         return out
 
+    def capture_row(self, table: str, row_id: str) -> dict[str, Any] | None:
+        """Turn one row's pending change into an entry now, whatever else is
+        waiting: the caller learns that change's exact sequence number."""
+        rule = RULES.get(table)
+        if rule is None:
+            return None
+        conn = self._conn()
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            conn.execute('DELETE FROM syncdirty WHERE tbl=? AND row_id=?', (table, row_id))
+            entry = self._capture_row(conn, rule, row_id, self._single_person(conn))
+            conn.execute('COMMIT')
+        except BaseException:
+            conn.execute('ROLLBACK')
+            raise
+        finally:
+            conn.close()
+        return entry
+
     def _capture_locked(self, conn, limit: int | None = None) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         sql = 'SELECT tbl, row_id FROM syncdirty' + (' LIMIT ?' if limit else '')
