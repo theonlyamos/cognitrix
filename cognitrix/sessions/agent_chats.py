@@ -118,6 +118,12 @@ async def create_chat(user_key: str, agent: Any, started_by: dict[str, Any],
         session.computer = str(computer)
     if project_id:
         session.project_id = str(project_id)
+    # Started from a chat app, email, a shared chat, a public link or an API key: the new chat keeps
+    # that turn's limits, though it runs later as the owner (cognitrix/safety/caller_limits.py).
+    from cognitrix.safety.caller_limits import of_turn
+    limit = of_turn()
+    if limit:
+        session.caller_limit = limit
     await session.save()
     try:
         await claim_new(str(session.id), user_key, str(agent.id))
@@ -194,6 +200,8 @@ async def _turn(
     approval_token = web_turn_ctx.set({
         'emit': emit, 'session_id': sid, 'bypass': False, 'user_key': user_key,
         'agent_name': getattr(agent, 'name', '') or '',
+        # Limits of whoever started this chat (or a turn in it), kept across turns.
+        'caller_limit': str(getattr(session, 'caller_limit', None) or ''),
     })
     question_token = question_turn_ctx.set(QuestionTurnContext(
         emit=emit, session_id=sid, stream_id=f'agent-chat-{sid}', user_key=user_key,

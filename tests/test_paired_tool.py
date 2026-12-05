@@ -425,3 +425,92 @@ async def test_the_web_process_notes_its_relay_address_on_its_first_request(tmp_
     async with httpx.AsyncClient(transport=transport, base_url='http://127.0.0.1:8123') as http:
         await http.get('/')
     assert relay.address() == 'http://127.0.0.1:8123'
+
+
+async def test_a_chat_started_from_a_chat_app_keeps_its_limits(db, as_u1, monkeypatch):  # noqa: F811
+    """A channel turn can't manage computers, nor can a chat it starts, in any of that chat's later turns."""
+    from types import SimpleNamespace
+
+    from cognitrix.safety.approval_gate import web_turn_ctx
+    from cognitrix.sessions import agent_chats
+    from cognitrix.sessions.base import Session
+    from cognitrix.tools import chats
+    from cognitrix.tools.utils import ToolExecutionContext, set_execution_context
+
+    chat = await _chat()
+    set_execution_context(ToolExecutionContext(session_id=str(chat.id), user_id='u1'))
+    monkeypatch.setattr(chats, '_who', lambda: 'u1')
+    sent = []
+    monkeypatch.setattr(agent_chats, 'send_turn', lambda *a, **k: sent.append(a))
+    fn = getattr(chats.start_chat, 'run', None) or chats.start_chat
+    token = web_turn_ctx.set({'origin': 'channel:c1'})
+    try:
+        await fn(message='List the computers', parent=SimpleNamespace(id='a1', name='A'))
+    finally:
+        web_turn_ctx.reset(token)
+    child = await Session.get(str(sent[0][2].id))
+    assert child.caller_limit == 'channel:c1'
+
+    # The background runner puts the limit back in every turn it runs there.
+    seen = []
+
+    class FakeChat:
+        id = child.id
+        caller_limit = child.caller_limit
+        chat: list = []
+        last_turn_error = None
+
+        async def __call__(self, *a, **k):
+            seen.append(dict(web_turn_ctx.get(None) or {}))
+            seen.append(_text(await _run(action='list')))
+
+    agent_chats.run_in_background('u1', SimpleNamespace(id='a1', name='A'), FakeChat(), 'go')
+    assert await _wait(lambda: len(seen) == 2)
+    assert seen[0]['caller_limit'] == 'channel:c1'
+    assert 'own chats in the Cognitrix app' in seen[1]
+
+    # The person driving the chat in their own app has no such limit.
+    assert 'paired computer' in _text(await _run(action='list')).lower()
+
+
+async def test_an_api_key_turn_marks_the_chats_it_starts(db, as_u1):  # noqa: F811
+    from types import SimpleNamespace
+
+    from cognitrix.sessions import agent_chats
+
+    set_execution_context(ToolExecutionContext(user_id='u1', api_key_id='k1'))
+    child = await agent_chats.create_chat('u1', SimpleNamespace(id='a1'), {'agent_id': 'a1'})
+    assert child.caller_limit == 'api_key:k1'
+
+
+async def test_a_switch_from_the_terminal_lands_on_its_own_copy(db, as_u1, monkeypatch):  # noqa: F811
+    """A terminal or editor turn runs in its own process and saves its copy whole: the relayed switch goes on it."""
+    from cognitrix.computer.paired import relay
+    from cognitrix.models.paired_device import PairedDevice
+    from cognitrix.sessions.base import Session, live_session
+
+    device = PairedDevice(user_id='u1', name='Hetzner VM', platform='linux', token_hash='h')
+    await device.save()
+    chat = await _chat()
+
+    async def web_process(op, payload, timeout=30):
+        # The web process, elsewhere: it has no live copy of this chat.
+        token = live_session.set(None)
+        try:
+            from cognitrix.tools.paired import serve
+            return await serve(payload)
+        finally:
+            live_session.reset(token)
+
+    monkeypatch.setattr(relay, 'send', web_process)
+    monkeypatch.setattr(hub, 'serving', False)
+    running = await Session.get(str(chat.id))  # the terminal's own copy
+    token = live_session.set(running)
+    try:
+        set_execution_context(ToolExecutionContext(session_id=str(chat.id), user_id='u1'))
+        assert 'works on Hetzner VM' in _text(await _run(action='use', computer='Hetzner VM'))
+    finally:
+        live_session.reset(token)
+    assert running.computer == str(device.id)
+    await running.save()  # the terminal's checkpoint
+    assert (await Session.get(str(chat.id))).computer == str(device.id)

@@ -581,6 +581,7 @@ _SESSION_MIGRATION_COLUMNS = (
     ('project_id', 'TEXT'),
     ('auto_title', 'TEXT'),
     ('project_team', 'BOOLEAN'),
+    ('caller_limit', 'TEXT'),
 )
 
 _SWARM_RUN_MIGRATION_COLUMNS = (

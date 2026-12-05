@@ -29,8 +29,8 @@ One tool, one ``action``:
 
 Who may: the person themselves, in their own chats. A call made with an API
 key (which can be limited to less than the whole account), or from a chat
-app, email, a shared chat or a public link, is refused before anything runs
-(``refusal``). Task runs, the terminal and editors can't approve a request,
+app, email, a shared chat or a public link, or in a chat one of those started
+(``safety/caller_limits.py``), is refused before anything runs (``refusal``). Task runs, the terminal and editors can't approve a request,
 and task runs can't move a chat (``use``).
 
 The pairing codes, requests and live connections live in the web process. A
@@ -47,8 +47,6 @@ PAIRED_TOOL_CATEGORY = 'computers'
 TOOL_NAME = 'manage_paired_computers'
 ACTIONS = ('list', 'pair_steps', 'rename', 'unpair', 'use', 'deny_request', 'approve_request')
 SETTINGS_LINK = '/settings/computers'
-# Turns started from outside the person's own app: what they say isn't the person managing their computers.
-_OUTSIDE_ORIGINS = ('channel:', 'email:', 'shared-chat:', 'public:')
 SANDBOX = ('', 'sandbox', 'none', 'default')
 RISK_CATEGORY = 'paired_computer'
 
@@ -152,19 +150,22 @@ def refusal(action: str) -> dict[str, Any] | None:
         return {'ok': False, 'code': code, 'text': text, 'denied': True}
 
     action = str(action or '').strip().lower()
-    ctx = current_execution_context()
-    if getattr(ctx, 'api_key_id', None):
+    from cognitrix.safety.caller_limits import API_KEY
+    from cognitrix.safety.caller_limits import of_turn as caller_limit
+    limit = caller_limit(current_execution_context())
+    if limit.startswith(API_KEY):
         return no('api_key', "Paired computers can't be managed with an API key: a key can be limited to part of the "
                              'account, and this reaches every computer on it. The person can do it in the Cognitrix '
                              'app or website.')
+    if limit:
+        return no('outside', "Paired computers can only be managed from the person's own chats in the Cognitrix app "
+                             'or website, not from a chat app, email, a shared chat or a public link, nor from a '
+                             'chat one of those started.')
     try:
         from cognitrix.safety.approval_gate import web_turn_ctx
         origin = str((web_turn_ctx.get(None) or {}).get('origin') or '')
     except Exception:
         origin = ''
-    if origin.startswith(_OUTSIDE_ORIGINS):
-        return no('outside', "Paired computers can only be managed from the person's own chats in the Cognitrix app "
-                             'or website, not from a chat app, email, a shared chat or a public link.')
     if action == 'approve_request' and (origin in ('editor', 'terminal') or _in_task_run()):
         return no('approve_in_settings', "A computer asking to pair can't be let in from here: the yes has to come "
                                          'from the person on a signed-in device. Ask them to approve it in Settings, '
@@ -260,6 +261,18 @@ async def perform(user_id: str, action: str, computer: str = '', name: str = '',
     return fail('bad_action', f"Unknown action {action!r}. Use one of: {', '.join(ACTIONS)}.")
 
 
+def _apply_to_live(session_id: str, fields: dict[str, Any]) -> None:
+    """Put changed chat fields on the running turn's own copy of that chat, in this process."""
+    from cognitrix.sessions.base import live_session
+
+    live = live_session.get()
+    if live is None or not session_id or str(getattr(live, 'id', '')) != str(session_id):
+        return
+    for key in ('computer', 'granted_access'):
+        if key in fields:
+            setattr(live, key, fields[key])
+
+
 def pair_steps() -> str:
     """How the person pairs a new computer. The code itself stays with them: it lets a
     computer into their account, so it never passes through a chat."""
@@ -307,14 +320,11 @@ async def _use(user_id: str, session_id: str, computer: str) -> dict[str, Any]:
     # Only these fields, and on the running turn's own copy too: the turn saves that copy whole when it
     # ends, which would otherwise put the old computer back.
     await Session.update_one({'id': str(session.id)}, fields)
-    from cognitrix.sessions.base import live_session
-    live = live_session.get()
-    if live is not None and str(getattr(live, 'id', '')) == str(session.id):
-        for key, value in fields.items():
-            setattr(live, key, value)
+    _apply_to_live(str(session.id), fields)
     if device is None:
-        return {'ok': True, 'code': '', 'text': 'This chat works on its usual computer again from its next turn.'}
-    return {'ok': True, 'code': '', 'text': (
+        return {'ok': True, 'code': '', 'fields': fields,
+                'text': 'This chat works on its usual computer again from its next turn.'}
+    return {'ok': True, 'code': '', 'fields': fields, 'text': (
         f'This chat works on {device.name} from its next turn (the chat box shows it). This turn stays where it '
         f"is. To work on {device.name} right now, use Start Chat with computer='{device.name}', or tell the "
         'person to send the next message.')}
@@ -434,6 +444,10 @@ async def manage_paired_computers(action: str, computer: str = '', name: str = '
                                                  'in_task_run': in_task_run}, timeout=30)
         if not isinstance(out, dict) or 'ok' not in out:
             out = await _without_web(user_id, action, computer, name)
+        elif out.get('ok') and isinstance(out.get('fields'), dict):
+            # A terminal or editor turn runs in its own process and saves its own copy of the chat whole:
+            # the web process changed the database, so change this copy too or its next save undoes it.
+            _apply_to_live(session_id, out['fields'])
     if out.get('ok'):
         return ToolOutcome.success(str(out.get('text') or ''))
     return ToolOutcome.failure(str(out.get('code') or 'failed'), str(out.get('text') or ''),
