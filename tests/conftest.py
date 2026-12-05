@@ -73,6 +73,11 @@ if _SERVER_DATABASE_URL:
             'password': unquote(url.password) if url.password else None,
             'database': url.path.lstrip('/') or 'cognitrix_test',
         }
+        if url.scheme == 'mongodb' and url.query:
+            from urllib.parse import parse_qsl
+
+            where['options'] = {key: {'true': True, 'false': False}.get(value, value)
+                                for key, value in parse_qsl(url.query)}
         real = DBMS.initialize_async
         opened: set[str] = set()
         servers: list = []

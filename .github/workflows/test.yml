@@ -72,6 +72,37 @@ jobs:
       - name: Test
         run: poetry run pytest -q
 
+  # The tests that open a database, again on each server database. They open
+  # SQLite files; COGNITRIX_TEST_DATABASE_URL points those at the server
+  # instead (tests/conftest.py).
+  databases:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - database: postgres
+            url: postgresql://cognitrix:secret@localhost:55432/cognitrix_test
+          - database: mysql
+            url: mysql://root:secret@localhost:53306/cognitrix_test
+          - database: mongodb
+            url: mongodb://localhost:57017/cognitrix_test?directConnection=true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Start ${{ matrix.database }}
+        run: docker compose -f docker-compose.test.yml up -d --wait ${{ matrix.database }}
+      - name: Install Poetry
+        run: pipx install poetry
+      - name: Install dependencies
+        run: poetry install --with dev
+      - name: Test
+        env:
+          COGNITRIX_TEST_DATABASE_URL: ${{ matrix.url }}
+        run: poetry run pytest -q $(grep -lE "initialize_async|initialize_database" tests/test_*.py)
+
   # Type check, unit tests and a production build of the web app.
   frontend:
     runs-on: ubuntu-latest
