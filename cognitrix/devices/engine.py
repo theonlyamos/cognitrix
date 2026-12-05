@@ -370,7 +370,7 @@ class Engine:
         return self._syncs(rule, row, single)
 
     def _outgoing(self, rule: Rule, column: str, value: Any) -> Any:
-        if column == rule.owner and value == self.owner:
+        if (column == rule.owner or column in rule.people) and value == self.owner:
             return ME
         return strip_server_keys(rule.table, column, value)
 
@@ -383,6 +383,8 @@ class Engine:
             if rule.ownerless and single and not value:
                 return value
             return SKIP
+        if column in rule.people and value == ME:
+            return self.owner
         return value
 
     # -- the log -------------------------------------------------------------

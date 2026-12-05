@@ -63,6 +63,10 @@ class Rule:
     # A column naming the row's home device (the one that runs it, see
     # devices/homes.py): set to the device that first sends the row.
     home: str = ''
+    # Other columns naming a person (who asked for a schedule, whose sign-in
+    # it runs with): the group owner travels as ``@me`` like ``owner`` does.
+    # Anyone else (or an API key, which stays on its install) goes as it is.
+    people: frozenset[str] = field(default_factory=frozenset)
 
 
 @cache
@@ -223,9 +227,12 @@ RULES: dict[str, Rule] = {r.table: r for r in (
     # Tasks and their triggers: every device lists them; the task's home
     # device runs it (devices/homes.py). Its paired PC and its process are
     # this install's; an API key it reports with is too.
-    Rule('tasks', owner='owner_id', local=frozenset({'pid', 'computer', 'callback_key_id'}), home='home_device'),
+    Rule('tasks', owner='owner_id', local=frozenset({'pid', 'computer', 'callback_key_id'}), home='home_device',
+         people=frozenset({'schedule_requested_by', 'schedule_authority_id', 'wake_requested_by',
+                           'wake_authority_id'})),
     # A webhook's new secret is shown once, on the device that made it.
-    Rule('task_triggers', owner='owner_id', local=frozenset({'pending_secret', 'pending_secret_until'})),
+    Rule('task_triggers', owner='owner_id', local=frozenset({'pending_secret', 'pending_secret_until'}),
+         people=frozenset({'requested_by', 'authority_id'})),
 )}
 
 

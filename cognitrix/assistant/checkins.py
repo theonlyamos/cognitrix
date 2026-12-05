@@ -269,15 +269,17 @@ async def proactive_tick(now: datetime | None = None) -> None:
     if time.monotonic() - _last_tick < TICK_EVERY_S:
         return
     _last_tick = time.monotonic()
+    # In a device group, the group's first device runs its owner's jobs
+    # (devices/homes.py); everyone else on this install has theirs run here.
     from cognitrix.devices import homes
-    if not homes.jobs_here():
-        return  # another device of the person's group runs these (devices/homes.py)
     try:
         assistants = await main_assistants()
     except Exception:
         logger.exception('Could not list main assistants')
         assistants = []
     for agent, owner in assistants:
+        if not homes.jobs_here_for(owner):
+            continue
         for step in (brief_due, prep_due):
             try:
                 await step(agent, owner, now)

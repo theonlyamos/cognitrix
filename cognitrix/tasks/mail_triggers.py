@@ -297,7 +297,8 @@ async def poll_mail_triggers(now: datetime | None = None) -> int:
             # Its task is gone: stop reading the owner's mail for it.
             await TaskTrigger.update_one({'id': trigger.id}, {'enabled': False})
             continue
-        if not homes.runs_here(task, trigger.checked_at, now.replace(tzinfo=UTC).timestamp()):
+        if not homes.runs_here(task, homes.trigger_due(trigger), now.replace(tzinfo=UTC).timestamp(),
+                               trigger.authority_kind):
             continue  # the task's home device checks it (devices/homes.py)
         from cognitrix.tasks.trigger_service import still_allowed
 

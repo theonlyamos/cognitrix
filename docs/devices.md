@@ -108,10 +108,13 @@ runs the task on whichever device it was sent to.
 If the home device has been offline for 10 minutes when a run is due, the
 first of your other devices that's around runs it instead (once it has been
 due for 10 minutes), so a run isn't lost to a device that's switched off.
-Two devices that can't reach each other may both run it then.
+Two devices that can't reach each other may both run it then. A task or
+trigger set up through an API key runs only on its home device, because the
+key stays on the install it was made on.
 
 The morning brief, the nightly chat review and memory tidy run on one device:
-the first device of the group that's around.
+the first device of the group that's around. On a team install, other
+people's briefs, reviews and tidies keep running there as before.
 
 A task's run history stays on the device that ran it for now.
 

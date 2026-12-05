@@ -61,6 +61,16 @@ def jobs_here(now: float | None = None) -> bool:
     return _jobs_device(svc, time.time() if now is None else now) == svc.home.identity().id
 
 
+def jobs_here_for(owner: Any, now: float | None = None) -> bool:
+    """Run ``owner``'s background jobs on this device. Only the group
+    owner's things sync, so everyone else on this install has theirs run
+    here as before."""
+    svc = _sync()
+    if svc is None or str(owner or '') != str(svc.engine.owner):
+        return True
+    return jobs_here(now)
+
+
 def _overdue_s(due: Any, now: float) -> float:
     if not due:
         return 0.0
@@ -73,9 +83,12 @@ def _overdue_s(due: Any, now: float) -> float:
     return now - when.timestamp()
 
 
-def runs_here(task: Any, due: Any = None, now: float | None = None) -> bool:
+def runs_here(task: Any, due: Any = None, now: float | None = None, authority_kind: str | None = None) -> bool:
     """Run this occurrence of ``task`` (due at ``due``) on this device: it's
-    the task's home, or its home has been away long enough to take it over."""
+    the task's home, or its home has been away long enough to take it over.
+
+    A run set up with an API key (``authority_kind`` 'api_key') runs only on
+    its home: the key stays on the install it was made on."""
     svc = _sync()
     if svc is None:
         return True
@@ -88,10 +101,17 @@ def runs_here(task: Any, due: Any = None, now: float | None = None) -> bool:
     if home not in members:
         # Its home left the group: the device that runs the jobs adopts it.
         return _jobs_device(svc, now) == me
-    if _seen_recently(svc, home, now):
+    if authority_kind == 'api_key' or _seen_recently(svc, home, now):
         return False
     # Away: one device takes the run over once it's been due as long.
     return _overdue_s(due, now) >= TAKE_OVER_S and _jobs_device_without(svc, home, now) == me
+
+
+def trigger_due(trigger: Any) -> Any:
+    """Since when a polling trigger's next look has been waiting: its last
+    look, or when it was made if it never had one (a home that went away
+    before its first look is taken over too)."""
+    return getattr(trigger, 'checked_at', None) or getattr(trigger, 'created_at', None)
 
 
 def _jobs_device_without(svc, away: str, now: float) -> str:

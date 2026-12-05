@@ -945,6 +945,7 @@ async def dream_tick(now: datetime | None = None) -> int:
     now = now or datetime.now(UTC)
     if now.tzinfo is None:
         now = now.replace(tzinfo=UTC)
+    from cognitrix.devices import homes
     from cognitrix.models.memory import Memory
 
     try:
@@ -953,6 +954,8 @@ async def dream_tick(now: datetime | None = None) -> int:
         return 0
     started = 0
     for user_id in sorted(people):
+        if not homes.jobs_here_for(user_id):
+            continue  # another device of their group runs it (devices/homes.py)
         try:
             if await dream_due(user_id, now):
                 await start(user_id, 'night')

@@ -548,7 +548,8 @@ async def poll_watch_triggers(now: datetime | None = None) -> int:
             if task is None or task.deleted_at:
                 await TaskTrigger.update_many({'id': trigger.id}, {'enabled': False})
                 continue
-            if not homes.runs_here(task, trigger.checked_at, now.replace(tzinfo=UTC).timestamp()):
+            if not homes.runs_here(task, homes.trigger_due(trigger), now.replace(tzinfo=UTC).timestamp(),
+                                   trigger.authority_kind):
                 continue  # the task's home device checks it (devices/homes.py)
             from cognitrix.tasks.trigger_service import still_allowed
 

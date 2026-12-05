@@ -36,6 +36,27 @@ def test_a_task_reaches_the_other_device_with_the_device_it_was_made_on_as_home(
     assert a.one('SELECT home_device FROM tasks WHERE id=?', task_id)[0] == 'bbbb'
 
 
+def test_who_asked_for_a_run_becomes_the_person_on_the_other_device(pair):
+    a, b = pair
+    task_id = _task(a, 'Nightly report', schedule_requested_by=a.owner, schedule_authority_kind='jwt',
+                    schedule_authority_id=a.owner, wake_requested_by=a.owner, wake_authority_kind='api_key',
+                    wake_authority_id='key-on-a')
+    trigger_id = str(uuid.uuid4())
+    a.run('INSERT INTO task_triggers (id, task_id, owner_id, token_hash, requested_by, authority_kind, authority_id) '
+          'VALUES (?, ?, ?, ?, ?, ?, ?)', trigger_id, task_id, a.owner, 'hash', a.owner, 'jwt', a.owner)
+    sync(a, b)
+    row = b.one('SELECT * FROM tasks WHERE id=?', task_id)
+    assert row['schedule_requested_by'] == row['schedule_authority_id'] == row['wake_requested_by'] == 'user-b'
+    # An API key stays on the install it was made on: its id goes as it is.
+    assert row['wake_authority_id'] == 'key-on-a'
+    trig = b.one('SELECT * FROM task_triggers WHERE id=?', trigger_id)
+    assert trig['requested_by'] == trig['authority_id'] == 'user-b'
+    # ...and comes back as the person there.
+    b.run('UPDATE tasks SET schedule_requested_by=?, title=? WHERE id=?', 'user-b', 'Nightly digest', task_id)
+    sync(a, b)
+    assert a.one('SELECT schedule_requested_by, title FROM tasks WHERE id=?', task_id)[:] == (a.owner, 'Nightly digest')
+
+
 def test_a_webhook_trigger_syncs_without_its_one_time_secret(pair):
     a, b = pair
     task_id = _task(a, 'On deploy')
@@ -48,6 +69,8 @@ def test_a_webhook_trigger_syncs_without_its_one_time_secret(pair):
 
 
 class _Engine:
+    owner = 'me'
+
     def __init__(self, rows):
         self.rows = rows
 
@@ -105,6 +128,24 @@ def test_one_device_takes_over_a_run_due_for_ten_minutes_while_its_home_is_away(
     assert homes.runs_here(task, long_due, now)
 
 
+def test_a_run_set_up_with_an_api_key_stays_on_its_home(monkeypatch):
+    now = time.time()
+    task = SimpleNamespace(home_device='vps')
+    long_due = time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(now - 900))
+    _group(monkeypatch, 'laptop', seen={'vps': now - 3600})
+    assert homes.runs_here(task, long_due, now, 'jwt')
+    assert not homes.runs_here(task, long_due, now, 'api_key')
+
+
+def test_a_trigger_whose_home_went_away_before_its_first_look_is_taken_over(monkeypatch):
+    now = time.time()
+    made = time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(now - 900))
+    trigger = SimpleNamespace(checked_at=None, created_at=made)
+    assert homes.trigger_due(trigger) == made
+    _group(monkeypatch, 'laptop', seen={'vps': now - 3600})
+    assert homes.runs_here(SimpleNamespace(home_device='vps'), homes.trigger_due(trigger), now)
+
+
 def test_a_task_whose_home_left_the_group_goes_to_the_jobs_device(monkeypatch):
     task = SimpleNamespace(home_device='old-phone')
     _group(monkeypatch, 'laptop')
@@ -123,3 +164,10 @@ def test_background_jobs_run_on_the_first_device_that_is_around(monkeypatch):
     assert homes.jobs_here(now)
     _group(monkeypatch, 'pc', online=['vps'], seen={'laptop': now - 3600})
     assert not homes.jobs_here(now)
+
+
+def test_other_people_on_the_install_keep_their_jobs_here(monkeypatch):
+    now = time.time()
+    _group(monkeypatch, 'vps', online=['laptop'])
+    assert not homes.jobs_here_for('me', now)  # the group owner's: the laptop runs them
+    assert homes.jobs_here_for('someone-else', now)
