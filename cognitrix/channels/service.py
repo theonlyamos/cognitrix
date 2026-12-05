@@ -866,8 +866,12 @@ class ChannelService:
         if kind == 'ta':
             outcome = await self._answer_task_approval(channel, item_id, choice == '1')
         elif kind == 'ca':
+            from cognitrix.safety import approval_alerts
             from cognitrix.safety.approval_gate import resolve_web_approval
 
+            if choice == '1' and approval_alerts.needs_device(item_id, channel.user_id):
+                await transport.answer_button(press, 'Open the approval card in your Cognitrix Inbox.')
+                return
             ok = resolve_web_approval(item_id, approved=choice == '1', user_key=channel.user_id)
             if ok:
                 await self._close_delivery(channel.id, 'chat_approval', item_id)
@@ -983,10 +987,12 @@ class ChannelService:
             body = (f'Approval needed: {approval_alerts.headline(entry)} '
                     f'({entry.get("risk_level", "")} risk).\n'
                     f'```\n{_params_preview(entry.get("params"))}\n```')
-            ref = await self._push(channel, body, [
-                Button('Approve', f'ca:{rid}:1', 'primary'),
-                Button('Deny', f'ca:{rid}:0', 'danger'),
-            ])
+            buttons = [Button('Deny', f'ca:{rid}:0', 'danger')]
+            if entry.get('needs_device'):
+                body += '\nTo approve, open the card in your Cognitrix Inbox.'
+            else:
+                buttons.insert(0, Button('Approve', f'ca:{rid}:1', 'primary'))
+            ref = await self._push(channel, body, buttons)
             await self._record(channel.id, 'chat_approval', rid, ref or '', closed=ref is None)
             sent += 1
         return sent

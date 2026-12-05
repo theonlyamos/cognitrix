@@ -51,4 +51,19 @@ describe('Inbox', () => {
     expect(ctx.openInboxItem).toHaveBeenCalledWith(alert as InboxItem);
     expect(screen.getByText('All 3 folders copied.')).toBeInTheDocument();
   });
+
+  it('never offers a different approval when a linked pairing request ends', () => {
+    const pairing = { ...approval, id: 'pair1', tool_name: 'Manage Paired Computers' };
+    ctx.inbox = [approval, pairing];
+    const view = renderInbox('/inbox?item=pair1');
+    expect(screen.getByRole('button', { name: /Run Manage Paired Computers/i })).toHaveAttribute('aria-current', 'true');
+    ctx.inbox = [approval];
+    view.rerender(<MemoryRouter initialEntries={['/inbox?item=pair1']}><Inbox /></MemoryRouter>);
+    expect(screen.getByRole('status')).toHaveTextContent('no longer waiting');
+    expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
+    view.unmount();
+    renderInbox('/inbox?item=pair1');
+    expect(screen.getByRole('status')).toHaveTextContent('no longer waiting');
+    expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
+  });
 });

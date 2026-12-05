@@ -587,6 +587,7 @@ _SESSION_MIGRATION_COLUMNS = (
 _SWARM_RUN_MIGRATION_COLUMNS = (
     ('project_id', 'TEXT'),
     ('target', 'TEXT'),
+    ('caller_limit', 'TEXT'),
 )
 
 _CHAT_INDEX_MIGRATION_COLUMNS = (

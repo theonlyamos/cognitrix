@@ -60,6 +60,8 @@ export interface AppNotification {
   tag?: string;
   /** An approval's id: the Windows notification gets Approve and Deny buttons. */
   approvalId?: string;
+  /** This approval can only be granted on its card in the app. */
+  needsDevice?: boolean;
 }
 
 export interface InboxApproval {
@@ -72,6 +74,7 @@ export interface InboxApproval {
   href?: string;
   agent_name?: string;
   full_shell?: boolean;
+  needs_device?: boolean;
   run_id: string;
   task_id: string | null;
   step_index: number | null;
@@ -270,7 +273,9 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
       return;
     }
     const urgent = n.event === 'approval' || n.event === 'question';
-    void systemNotify({ title: n.title, body: n.body, href: n.href, urgent, tag: n.tag, approval: n.approvalId }).then((shown) => {
+    // Without an action ID, Windows offers Review and opens the card.
+    const approval = n.needsDevice ? undefined : n.approvalId;
+    void systemNotify({ title: n.title, body: n.body, href: n.href, urgent, tag: n.tag, approval }).then((shown) => {
       // In the desktop app a Windows notification replaces the in-app toast
       // (it's still listed under the bell). On the web, or when Windows
       // notifications are off, the in-app toast shows as before.
@@ -305,9 +310,10 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
               event: 'approval',
               title: tr('ui.notificationsContext.approvalNeededApprovaltitle', { approvalTitle: approvalTitle(item) }),
               body: approvalPreview(item) || (item.task_title ? tr('ui.notificationsContext.taskPaused', { task: item.task_title }) : tr('ui.notificationsContext.paused')),
-              href: item.source === 'chat' ? item.href || '/inbox' : '/inbox',
+              href: item.needs_device ? `/inbox?item=${encodeURIComponent(item.id)}` : item.href || '/inbox',
               tag: `approval-${item.id}`,
               approvalId: item.id,
+              needsDevice: item.needs_device,
             });
           } else if (item.kind === 'notification') {
             push({
@@ -413,6 +419,11 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
     void onDesktopEvent<{ approval: string; approved: boolean }>('notification-action', ({ approval, approved }) => {
       const item = inboxRef.current.find((i): i is InboxApproval => i.kind === 'approval' && i.id === approval);
       if (!item) return;
+      if (approved && item.needs_device) {
+        // A toast already shown by an older version may still have an Approve button.
+        void desktop.showMain(`/inbox?item=${encodeURIComponent(item.id)}`);
+        return;
+      }
       answerApproval(item, approved)
         .catch(() => {
           push({ event: 'approval', title: tr('ui.notificationsContext.thatApprovalHasAlreadyEnded'), body: 'It was answered elsewhere or timed out.', href: '/inbox' });

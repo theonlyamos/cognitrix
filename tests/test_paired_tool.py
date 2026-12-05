@@ -530,7 +530,21 @@ async def test_use_is_refused_in_a_team_chat(db, as_u1):  # noqa: F811
     set_execution_context(ToolExecutionContext(session_id=str(team.id), user_id='u1'))
     out = _text(await _run(action='use', computer='Hetzner VM'))
     assert "team chat's computer can't be changed" in out
+    assert 'Use Start Chat' in out and 'chat box' not in out
     assert (await Session.get(str(team.id))).computer is None
+
+
+async def test_use_switches_an_individual_agent_chat_with_a_team_id(db, as_u1):  # noqa: F811
+    from cognitrix.models.paired_device import PairedDevice
+    from cognitrix.sessions.base import Session
+
+    device = PairedDevice(user_id='u1', name='Hetzner VM', platform='linux', token_hash='h')
+    await device.save()
+    chat = Session(agent_id='a1', team_id='t1', user_id='u1')
+    await chat.save()
+    set_execution_context(ToolExecutionContext(session_id=str(chat.id), user_id='u1'))
+    assert 'works on Hetzner VM' in _text(await _run(action='use', computer='Hetzner VM'))
+    assert (await Session.get(str(chat.id))).computer == str(device.id)
 
 
 def test_the_card_only_describes_the_callers_own_request(linked):

@@ -223,6 +223,7 @@ async def message_chat(chat_id: str, message: str, *, parent=None) -> ToolOutcom
     :param message: What to say.
     """
     from cognitrix.agents.access import find_visible_agent
+    from cognitrix.safety.caller_limits import of_turn
 
     try:
         user_key = _who()
@@ -233,7 +234,7 @@ async def message_chat(chat_id: str, message: str, *, parent=None) -> ToolOutcom
         target = await find_visible_agent(user_key, agent_id=str(session.agent_id or ''))
         if target is None:
             raise AgentChatError('agent_not_found', 'The agent in that chat no longer exists.')
-        await agent_chats.bump_exchanges(session)
+        await agent_chats.bump_exchanges(session, caller_limit=of_turn())
     except AgentChatError as exc:
         return _failure(exc)
     agent_chats.send_turn(user_key, target, session, f'{_agent_name(parent)} (agent):\n\n{text}')

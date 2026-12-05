@@ -16,12 +16,15 @@ through Tailscale). Relay calls are signed, and nothing else answers there.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
 import logging
 import os
+import socket
 import time
+from contextlib import asynccontextmanager, nullcontext
 from typing import Any
 
 logger = logging.getLogger('cognitrix.paired')
@@ -88,6 +91,42 @@ def only_relay(app):
             await send({'type': 'websocket.close', 'code': 1008})
 
     return guarded
+
+
+@asynccontextmanager
+async def relay_listener(app):
+    """Serve the worker relay for the lifetime of the main web app."""
+    port = relay_port()
+    if port is None:
+        yield
+        return
+
+    import uvicorn
+
+    class RelayServer(uvicorn.Server):
+        def capture_signals(self):
+            # The main server owns SIGTERM and initiates application shutdown.
+            return nullcontext()
+
+    # Let a bind error propagate through app startup. Uvicorn can otherwise
+    # call sys.exit() from its background task when the port is occupied.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(('0.0.0.0', port))  # noqa: S104
+        config = uvicorn.Config(only_relay(app), lifespan='off', log_config=None,
+                                timeout_graceful_shutdown=5)
+        server = RelayServer(config)
+        task = asyncio.create_task(server.serve(sockets=[sock]), name='paired-relay')
+        try:
+            while not server.started and not task.done():
+                await asyncio.sleep(0.01)
+            if task.done():
+                await task
+                raise RuntimeError('The paired-computer relay stopped during startup')
+            yield
+        finally:
+            server.should_exit = True
+            await task
 
 
 def address() -> str:

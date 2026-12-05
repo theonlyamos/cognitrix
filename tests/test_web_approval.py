@@ -1,6 +1,11 @@
 """P4 web approval bridge: prompt→resolve, bypass, and cross-user isolation."""
 
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi import HTTPException
 
 from cognitrix.safety.approval_gate import (
     _WEB_PENDING,
@@ -86,3 +91,31 @@ def test_resolve_is_user_scoped():
         assert resolve_web_approval('nope', approved=True, user_key='owner') is False
 
     asyncio.run(run())
+
+
+async def test_pairing_card_sign_in_guidance_is_for_its_pending_owner(monkeypatch):
+    from cognitrix.api.routes.agents import approval_endpoint
+
+    future = asyncio.get_running_loop().create_future()
+    monkeypatch.setitem(_WEB_PENDING, 'pairing-card', {
+        'future': future, 'user_key': 'owner', 'needs_device': True,
+    })
+    request = AsyncMock()
+    request.json.return_value = {'request_id': 'pairing-card', 'approved': True}
+    legacy_sign_in = SimpleNamespace(sid='')
+    owner = SimpleNamespace(id='owner')
+
+    with pytest.raises(HTTPException) as other_account:
+        await approval_endpoint(request, SimpleNamespace(id='other'), legacy_sign_in)
+    assert other_account.value.status_code == 404
+    with pytest.raises(HTTPException) as needs_sign_in:
+        await approval_endpoint(request, owner, legacy_sign_in)
+    assert needs_sign_in.value.status_code == 409
+    assert 'Sign out and in again' in needs_sign_in.value.detail
+    assert not future.done()
+
+    assert await approval_endpoint(request, owner, SimpleNamespace(sid='device')) == {'status': 'resolved'}
+    assert future.result().sid == 'device'
+    with pytest.raises(HTTPException) as already_answered:
+        await approval_endpoint(request, owner, legacy_sign_in)
+    assert already_answered.value.status_code == 404

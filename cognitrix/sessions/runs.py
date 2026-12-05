@@ -103,6 +103,7 @@ class ChatRun:
     # The code running this turn starts the follow-up for unread messages
     # itself (chat apps, agent-started chats), so pages must not resend them.
     follows_up: bool = False
+    caller_limit: str = ''
     run_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     started_at: str = field(
         default_factory=lambda: datetime.now(UTC).isoformat().replace('+00:00', 'Z')
@@ -149,6 +150,10 @@ class ChatRun:
         self._notify()
 
     # --- steering ------------------------------------------------------------
+
+    def can_steer_report(self, caller_limit: str | None) -> bool:
+        """A restricted report waits for its own turn if the running turn has different permissions."""
+        return self.running and self.steerable and (not caller_limit or caller_limit == self.caller_limit)
 
     def steer(self, content: str, source: str = 'web') -> InboxMessage | None:
         """Hold a message for the running turn. None once the run has ended

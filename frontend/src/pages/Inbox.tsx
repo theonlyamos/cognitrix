@@ -418,7 +418,9 @@ export default function Inbox() {
     list.splice(Math.min(opened.index, list.length), 0, opened.item);
     return list;
   }, [inbox, opened]);
-  const selected = useMemo(() => items.find((i) => i.id === selectedId) ?? inbox[0] ?? null, [items, inbox, selectedId]);
+  const wanted = params.get('item');
+  const activeId = wanted || selectedId;
+  const selected = activeId ? items.find((i) => i.id === activeId) : inbox[0];
 
   const open = (item: InboxItem) => {
     setSelectedId(item.id);
@@ -431,11 +433,16 @@ export default function Inbox() {
   };
 
   // /inbox?item=<id> opens that item (the Dashboard links alerts here).
-  const wanted = params.get('item');
   useEffect(() => {
     if (!wanted || !inboxLoaded) return;
     const item = inbox.find((i) => i.id === wanted);
-    if (item) open(item);
+    if (item) {
+      open(item);
+    } else {
+      // Keep this ID selected if the notification arrived after its request ended.
+      setSelectedId(wanted);
+      setOpened(null);
+    }
     const next = new URLSearchParams(params);
     next.delete('item');
     setParams(next, { replace: true });
@@ -464,7 +471,7 @@ export default function Inbox() {
       </ListToolbar>
       {tab === 'recent' ? (
         <div className="min-h-0 flex-1 overflow-y-auto"><RecentNotifications /></div>
-      ) : inboxLoaded && items.length === 0 ? (
+      ) : inboxLoaded && items.length === 0 && !activeId ? (
         <div className="grid min-h-0 flex-1 place-items-center px-6 text-center">
           <div>
             <div className="text-[15px] font-medium">{tr('ui.inbox.youReAllCaughtUp')}</div>
@@ -501,12 +508,12 @@ export default function Inbox() {
             </ul>
           </aside>
           <section className={cn('min-w-0 flex-1 overflow-y-auto px-7 py-6 max-md:px-4', selectedId ? 'block' : 'hidden md:block')}>
-            {selected && (
-              <div className="mx-auto max-w-[760px]">
-                <button type="button" onClick={() => setSelectedId(null)} className="mb-4 text-[13px] text-fg-dim hover:text-fg md:hidden">
-                  {tr('ui.inbox.allItems')}
-                </button>
-                {selected.kind === 'approval' ? (
+            <div className="mx-auto max-w-[760px]">
+              <button type="button" onClick={() => setSelectedId(null)} className="mb-4 text-[13px] text-fg-dim hover:text-fg md:hidden">
+                {tr('ui.inbox.allItems')}
+              </button>
+              {selected ? (
+                selected.kind === 'approval' ? (
                   <ApprovalDetail key={selected.id} item={selected} onDone={done} />
                 ) : selected.kind === 'notification' ? (
                   <NotificationDetail key={selected.id} item={selected} onDone={done} />
@@ -516,9 +523,11 @@ export default function Inbox() {
                   <SkillDraftDetail key={selected.id} item={selected} onDone={done} />
                 ) : (
                   <QuestionDetail key={selected.id} item={selected} onDone={done} />
-                )}
-              </div>
-            )}
+                )
+              ) : inboxLoaded && activeId && (
+                <p role="status">{tr('ui.inbox.itemNoLongerWaiting')}</p>
+              )}
+            </div>
           </section>
         </div>
       )}

@@ -1,4 +1,4 @@
-import { render, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChatMessage, ToolArtifact } from '@/context/SessionContext';
@@ -29,7 +29,8 @@ const CHATS = vi.hoisted(() => [
 const apiPost = vi.hoisted(() => vi.fn().mockResolvedValue({ data: {} }));
 const apiGet = vi.hoisted(() => vi.fn().mockResolvedValue({ data: [] }));
 
-vi.mock('@/lib/api', () => ({
+vi.mock('@/lib/api', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/api')>(),
   api: { get: apiGet, post: apiPost, delete: vi.fn().mockResolvedValue({ data: {} }) },
 }));
 vi.mock('@/context/SessionContext', () => ({ useSession: () => ({ ...harness }) }));
@@ -61,9 +62,37 @@ function renderHome(entry = '/home') {
 describe('Home chats started by agents', () => {
   beforeEach(() => {
     apiGet.mockReset().mockResolvedValue({ data: [] });
+    apiPost.mockReset().mockResolvedValue({ data: {} });
+    harness.messages = [];
     localStorage.clear();
     localStorage.setItem('selectedAgentId', 'agent-1');
     localStorage.setItem('chatSession:agent-1', '');
+  });
+
+  it('keeps a pairing card open with sign-in guidance and lets the person deny it', async () => {
+    harness.messages = [{ id: 'm1', role: 'user', content: 'Pair my computer' }];
+    const detail = 'Sign out and in again on this device, then approve it.';
+    let rejectApproval!: (reason: unknown) => void;
+    const pending = new Promise((_resolve, reject) => { rejectApproval = reject; });
+    apiPost.mockImplementation((path: string, body: { approved?: boolean }) =>
+      path === '/agents/approval' && body.approved ? pending : Promise.resolve({ data: {} }));
+    renderHome('/home?chat=c2');
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c2/chat'));
+    act(() => harness.onMessage!({
+      type: 'approval_request', request_id: 'pair', tool_name: 'manage_paired_computers',
+      risk_level: 'high', always_ask: true,
+    }));
+    const approve = await screen.findByRole('button', { name: /^approve$/i });
+    fireEvent.click(approve);
+    expect(approve).toBeDisabled();
+    fireEvent.click(approve);
+    expect(apiPost.mock.calls.filter(([path]) => path === '/agents/approval')).toHaveLength(1);
+    await act(async () => rejectApproval({ isAxiosError: true, response: { status: 409, data: { detail } } }));
+    expect(await screen.findByText(detail)).toBeVisible();
+    expect(approve).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: /^deny$/i }));
+    await waitFor(() => expect(approve).not.toBeInTheDocument());
+    expect(apiPost).toHaveBeenCalledWith('/agents/approval', { request_id: 'pair', approved: false, remember: false });
   });
 
   it('opens the chat named in the link', async () => {

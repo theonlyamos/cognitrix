@@ -813,6 +813,9 @@ class Session(Model):
         try:
             from cognitrix.safety.caller_limits import of_turn as _caller_limit
             limit = _caller_limit(kwargs.get('tool_context'))
+            run = self._steering_run()
+            if run is not None:
+                run.caller_limit = limit
             if limit and not self.caller_limit:
                 self.caller_limit = limit  # saved with the chat at its checkpoints
         except Exception:

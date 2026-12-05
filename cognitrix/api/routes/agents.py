@@ -854,18 +854,20 @@ async def approval_endpoint(request: Request, user=Depends(get_current_user), ct
     """
     data = await request.json()
     request_id = data.get("request_id")
-    if not request_id:
+    if not isinstance(request_id, str) or not request_id:
         raise HTTPException(status_code=400, detail="request_id is required")
-    from cognitrix.safety.approval_gate import _WEB_PENDING, resolve_web_approval
+    from cognitrix.safety.approval_alerts import needs_device
+    from cognitrix.safety.approval_gate import resolve_web_approval
+    user_key = _user_key(user)
     sid = str(getattr(ctx, 'sid', '') or '')
-    if data.get("approved") and not sid and (_WEB_PENDING.get(str(request_id)) or {}).get('needs_device'):
+    if data.get("approved") and not sid and needs_device(request_id, user_key):
         # Only a yes from a signed-in device counts here; this sign-in doesn't say which one it is.
         raise HTTPException(status_code=409, detail="Sign out and in again on this device, then approve it, "
                                                     "or approve it in Settings, Computers.")
     ok = resolve_web_approval(
         request_id,
         approved=bool(data.get("approved")),
-        user_key=_user_key(user),
+        user_key=user_key,
         remember=bool(data.get("remember")),
         remember_shell=bool(data.get("remember_shell")),
         remember_app=data.get("remember_app") if data.get("remember_app") in ("chat", "always") else None,

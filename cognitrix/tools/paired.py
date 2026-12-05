@@ -313,11 +313,9 @@ async def _use(user_id: str, session_id: str, computer: str) -> dict[str, Any]:
         return fail('no_chat', 'This only works inside a saved chat of the person.')
     if getattr(session, 'run_id', None) or getattr(session, 'task_id', None):
         return fail('task_run', "A task run's computer can't be changed. Start Chat with a computer instead.")
-    if getattr(session, 'group_chat', None) or getattr(session, 'team_id', None):
-        # Each teammate's turn works on its own copy of the chat, saved over by the team's: a switch wouldn't
-        # last. The person picks a team chat's computer in the chat box.
-        return fail('team_chat', "A team chat's computer can't be changed by an agent: the person picks it in the "
-                                 'chat box. To work on a computer, use Start Chat with its computer instead.')
+    if session.group_chat:
+        # Each teammate uses a scratch session. The shared transcript owns the saved chat.
+        return fail('team_chat', "A team chat's computer can't be changed. Use Start Chat with the chosen computer.")
     device = None
     if str(computer or '').strip().lower() not in SANDBOX:
         device, why = await pick_computer(user_id, computer)

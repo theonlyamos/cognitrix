@@ -2839,6 +2839,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.inbox.editsSaved": "Cambios guardados.",
   "ui.inbox.from": "De",
   "ui.inbox.inbox": "Bandeja de entrada",
+  "ui.inbox.itemNoLongerWaiting": "Este elemento ya no está pendiente en tu bandeja de entrada.",
   "ui.inbox.instructions": "Instrucciones",
   "ui.inbox.learnedByAgentName": "Aprendida por {agent_name}",
   "ui.inbox.learnedFromAChat": "Aprendida en un chat",

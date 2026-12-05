@@ -161,6 +161,56 @@ async def test_chats_are_private_to_the_agent_and_person_that_started_them(db, w
     assert (await _call(check_chat, chat_id=chat_id)).error.code == 'chat_not_found'
 
 
+async def test_restricted_follow_up_keeps_its_limit_through_unread_messages_and_report_back(db, world, monkeypatch):
+    from cognitrix.safety.approval_gate import web_turn_ctx
+    from cognitrix.safety.caller_limits import of_turn
+    from cognitrix.sessions import agent_chats
+    from cognitrix.sessions import runs as chat_runs
+    from cognitrix.sessions.base import Session
+    from cognitrix.tools.chats import message_chat
+
+    parent = await _parent()
+    child = await agent_chats.create_chat('u1', HELPER, {
+        'agent_id': BOSS.id, 'session_id': str(parent.id), 'report_back': True})
+    assert not child.caller_limit
+    seen = []
+
+    async def record(self, message, agent, **kwargs):
+        seen.append((agent.name, of_turn()))
+        if len(seen) == 1:
+            chat_runs.current_run.get().steer('another note')
+
+    monkeypatch.setattr(Session, '__call__', record)
+    token = web_turn_ctx.set({'origin': 'channel:c1'})
+    try:
+        outcome = await _call(message_chat, chat_id=str(child.id), message='summarize the notes')
+    finally:
+        web_turn_ctx.reset(token)
+    assert outcome.status == 'success'
+    assert (await Session.get(str(child.id))).caller_limit == 'channel:c1'
+    await _settle()
+    assert seen == [('Helper', 'channel:c1'), ('Helper', 'channel:c1'), ('Boss', 'channel:c1')]
+
+
+async def test_restricted_report_only_steers_matching_turn(db, world):
+    from cognitrix.sessions import agent_chats
+    from cognitrix.sessions import runs as chat_runs
+
+    parent = await _parent()
+    report = agent_chats.REPORT_PREFIX + 'finished reading'
+    run = chat_runs.start_run('u1', BOSS.id, str(parent.id))
+    run.steerable = True
+    try:
+        options = {'sender': 'Helper', 'wait_seconds': 0, 'caller_limit': 'channel:c1'}
+        assert await agent_chats.deliver_report('u1', BOSS.id, str(parent.id), report, **options) == 'dropped'
+        assert not run.inbox
+        run.caller_limit = 'channel:c1'
+        assert await agent_chats.deliver_report('u1', BOSS.id, str(parent.id), report, **options) == 'steered'
+        assert [message.content for message in run.inbox] == [report]
+    finally:
+        run.finish({'type': 'turn_complete'})
+
+
 async def test_refused_without_a_person_in_task_runs_too_deep_and_unknown_agent(db, world):
     from cognitrix.tools.chats import start_chat
 

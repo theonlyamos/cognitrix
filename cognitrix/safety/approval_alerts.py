@@ -102,6 +102,7 @@ def public_item(request_id: str, entry: dict) -> dict[str, Any]:
         'params': entry.get('params') or {},
         'risk_level': entry.get('risk_level') or '',
         'details': entry.get('details') or '',
+        'needs_device': bool(entry.get('needs_device')),
         'full_shell': bool(entry.get('full_shell')),
         'app': entry.get('app') or '',
         'always': entry.get('always') or None,
@@ -139,6 +140,12 @@ def due_chat_approvals(user_key: str) -> list[tuple[str, dict]]:
 
 def still_pending(request_id: str) -> bool:
     return _open(_pending().get(request_id))
+
+
+def needs_device(request_id: str, user_key: str) -> bool:
+    """Whether this person's pending card requires a signed-in device to approve it."""
+    entry = _pending().get(request_id)
+    return bool(entry and entry.get('user_key') == user_key and entry.get('needs_device') and _open(entry))
 
 
 def mark_seen(request_id: str, user_key: str | None) -> bool:
@@ -206,7 +213,7 @@ async def answer_with_token(token: str, approved: bool) -> str:
 
         if not still_pending(data['id']):
             return 'gone'
-        if approved and (_pending().get(data['id']) or {}).get('needs_device'):
+        if approved and needs_device(data['id'], data['user_key']):
             return 'needs_device'  # only its card in the app or website can say yes; it stays open
         ok = resolve_web_approval(data['id'], approved=approved, user_key=data['user_key'])
     else:
@@ -249,11 +256,13 @@ async def _push_later(request_id: str) -> None:
     from cognitrix.common import webpush
 
     user_key = str(entry.get('user_key') or '')
+    device_required = bool(entry.get('needs_device'))
+    url = f'/inbox?item={request_id}' if device_required else entry.get('href') or '/inbox'
     await webpush.send_to_user(
         user_key, f'Approval needed: {headline(entry)}',
         params_preview(entry.get('params'), 300),
-        url=entry.get('href') or '/inbox', tag=f'approval-{request_id}',
-        extra=push_actions('chat', request_id, user_key, deny_only=bool(entry.get('needs_device'))),
+        url=url, tag=f'approval-{request_id}',
+        extra=push_actions('chat', request_id, user_key, deny_only=device_required),
     )
 
 

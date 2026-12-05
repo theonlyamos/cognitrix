@@ -2838,6 +2838,7 @@ const uiEn = {
   "ui.inbox.editsSaved": "Edits saved.",
   "ui.inbox.from": "From",
   "ui.inbox.inbox": "Inbox",
+  "ui.inbox.itemNoLongerWaiting": "This item is no longer waiting in your Inbox.",
   "ui.inbox.instructions": "Instructions",
   "ui.inbox.learnedByAgentName": "Learned by {agent_name}",
   "ui.inbox.learnedFromAChat": "Learned from a chat",
