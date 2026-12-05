@@ -10,6 +10,7 @@ import pytest
 from odbms import DBMS
 from test_device_sync import _until, template  # noqa: F401 - shared database schema
 
+from cognitrix.config import SQLITE_BUSY_TIMEOUT_MS
 from cognitrix.devices import service as services
 from cognitrix.devices import turns
 from cognitrix.devices.identity import Home
@@ -23,7 +24,9 @@ async def _open_device(folder, schema, name):
     shutil.copy(schema, db)
     with sqlite3.connect(db) as conn:
         conn.execute('INSERT INTO users (id, name, email) VALUES (?, ?, ?)', (name, name, f'{name}@example.com'))
-    await DBMS.initialize_async('sqlite', database=str(db))
+    # Open it the way the app does (config.py): WAL and the app's lock wait,
+    # so a sync write on a busy runner can't outlast a 5 s default.
+    await DBMS.initialize_async('sqlite', database=str(db), busy_timeout=SQLITE_BUSY_TIMEOUT_MS, journal_mode='WAL')
     service = services.DeviceSync(host='127.0.0.1', port=0, home=Home(folder / name))
     service.home.rename(name)
     await service.start()
