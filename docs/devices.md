@@ -23,12 +23,14 @@ and catches up when it is back.
 3. Both devices show a four-digit **check number**. If they match, choose
    **Allow** on the first device.
 
-The code never crosses the network. Both devices prove they know it (the new
-device first, then the one that showed it), with the code stretched by scrypt
-so a proof seen on the network can't be guessed back in the minutes a code
-lives. The new device trusts nothing, and deletes nothing when you chose Start
-fresh, until the other device has proved it. Ten wrong tries in ten minutes
-cancel the code, and a code brings one request only.
+The code never crosses the network. The two devices run SPAKE2 with it, a
+standard password-authenticated key exchange, so a device listening on the
+network, or pretending to be the other device, learns nothing it could guess
+the code from later: each guess costs one live try. Both devices then prove
+they got the same key (the new device first, then the one that showed it).
+The new device trusts nothing, and deletes nothing when you chose Start fresh,
+until the other device has proved it. Ten wrong tries in ten minutes cancel
+the code, and a code brings one request only.
 
 While a join waits for approval, the choice you made (keep and merge, or start
 fresh) is shown as sent; to change it, cancel and join again. If you show a

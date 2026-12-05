@@ -11,12 +11,13 @@ Two openings:
 - ``sync``: between devices already in the group. Each side checks the other
   against the group's device list (its public key pinned at pairing).
 - ``pair``: a new device joining with a short code. The code never crosses
-  the wire. Both sides prove they know it: the joiner first, then the device
-  that showed it, each with an HMAC over the whole exchange keyed by the code
-  stretched with scrypt (so a captured proof can't be brute-forced in the
-  minutes a code lives), and the code is mixed into the channel key. The
-  joiner trusts nothing from the other side, and deletes nothing, until that
-  proof checks out. Both screens also show a check number worked out from the
+  the wire: the two devices run SPAKE2 with it, a password-authenticated key
+  exchange, so a device that doesn't know the code (or a machine listening or
+  pretending to be either side) learns nothing it could guess the code from
+  offline: each try costs one live attempt. Both sides then prove they hold
+  the SPAKE2 key, the joiner first, with an HMAC over the whole exchange, and
+  that key is mixed into the channel key. The joiner trusts nothing from the
+  other side, and deletes nothing, until that proof checks out. Both screens also show a check number worked out from the
   exchange; the person compares them before allowing the device.
 
 A refusal that changes what a device does for good (``removed``) is signed
@@ -37,7 +38,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+from spake2 import SPAKE2_A, SPAKE2_B
+from spake2.spake2 import SPAKEError
 
 from cognitrix.devices.identity import Identity, b64, device_id_for, unb64, verify
 
@@ -227,11 +229,22 @@ def check_number(transcript: bytes) -> str:
     return f'{int.from_bytes(digest[:4], "big") % 10000:04d}'
 
 
-def _code_key(code: str, transcript: bytes) -> bytes:
-    """The code stretched with scrypt, salted by this exchange: a proof seen
-    on the wire costs an attacker one scrypt per guess, not one HMAC."""
-    salt = hashlib.sha256(b'cognitrix-pair-code' + transcript).digest()
-    return Scrypt(salt=salt, length=32, n=2 ** 15, r=8, p=1).derive(code.encode('utf-8'))
+# SPAKE2 names each side; both must use the same two names.
+_PAKE_JOINER = b'cognitrix-pair-joiner'
+_PAKE_SHOWER = b'cognitrix-pair-shower'
+
+
+def _pake(side, code: str) -> tuple[Any, str]:
+    """A SPAKE2 side for the code and its first message (hex)."""
+    pake = side(code.encode('utf-8'), idA=_PAKE_JOINER, idB=_PAKE_SHOWER)
+    return pake, pake.start().hex()
+
+
+def _pake_key(pake: Any, message: Any) -> bytes:
+    try:
+        return pake.finish(bytes.fromhex(str(message or '')))
+    except (SPAKEError, ValueError, TypeError) as exc:
+        raise WireError('protocol', 'The other device sent a broken pairing message.') from exc
 
 
 def _proof(key: bytes, role: bytes, transcript: bytes) -> str:
@@ -252,7 +265,9 @@ async def accept_pair(ws, me: Identity, codes: list[str]) -> tuple[Pairing, str]
     """The device that showed the code. Returns the pairing and which code
     was used. Raises WireError('code') when the joiner doesn't know one.
     ``codes`` holds the one open code (a list so a caller can't mix them up)."""
-    hello, key = _hello(me, {'mode': 'pair'})
+    used = codes[0] if codes else secrets.token_hex(16)
+    pake, pake_msg = _pake(SPAKE2_B, used)
+    hello, key = _hello(me, {'mode': 'pair', 'pake': pake_msg})
     await ws.send_str(json.dumps(hello))
     theirs = await _recv_json(ws)
     _check_peer(theirs)
@@ -261,13 +276,8 @@ async def accept_pair(ws, me: Identity, codes: list[str]) -> tuple[Pairing, str]
     proof = str(theirs.pop('proof', ''))
     sig = str(theirs.pop('sig', ''))
     transcript = _canon(['pair', hello, theirs])
-    used, code_key = '', b''
-    for code in codes[:1]:
-        stretched = await asyncio.to_thread(_code_key, code, transcript)
-        if hmac.compare_digest(_proof(stretched, b'j', transcript), proof):
-            used, code_key = code, stretched
-            break
-    if not used:
+    code_key = _pake_key(pake, theirs.get('pake'))
+    if not codes or not hmac.compare_digest(_proof(code_key, b'j', transcript), proof):
         await _refuse(ws, 'code', "That code is wrong or has expired. Make a new one on the other device.")
         raise WireError('code', 'Wrong code.')
     if not verify(theirs['pub'], b'j' + transcript, sig):
@@ -287,10 +297,11 @@ async def dial_pair(ws, me: Identity, code: str, extra: dict[str, Any]) -> Pairi
     _check_peer(theirs)
     if theirs.get('mode') != 'pair':
         raise WireError('protocol', "That address isn't waiting for a device to pair.")
-    hello, key = _hello(me, {'mode': 'pair', **extra})
+    pake, pake_msg = _pake(SPAKE2_A, code)
+    code_key = _pake_key(pake, theirs.get('pake'))
+    hello, key = _hello(me, {'mode': 'pair', 'pake': pake_msg, **extra})
     hello['t'] = 'join'
     transcript = _canon(['pair', theirs, hello])
-    code_key = await asyncio.to_thread(_code_key, code, transcript)
     await ws.send_str(json.dumps({**hello, 'proof': _proof(code_key, b'j', transcript),
                                   'sig': me.sign(b'j' + transcript)}))
     ok = await _recv_json(ws)

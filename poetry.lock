@@ -5076,6 +5076,21 @@ files = [
 ]
 
 [[package]]
+name = "spake2"
+version = "0.9"
+description = "SPAKE2 password-authenticated key exchange (pure python)"
+optional = false
+python-versions = "*"
+groups = ["main"]
+files = [
+    {file = "spake2-0.9-py3-none-any.whl", hash = "sha256:2d7cbe936519c4172866649ddceefdec08e3d9b3ce4c8a75bbf84d6bdd07a2fb"},
+    {file = "spake2-0.9.tar.gz", hash = "sha256:421fc4a8d5ac395af7af0206ffd9e6cdf188c105cb1b883d9d683312bb5a9334"},
+]
+
+[package.dependencies]
+cryptography = "*"
+
+[[package]]
 name = "sse-starlette"
 version = "3.6.0"
 description = "SSE plugin for Starlette"
@@ -5926,4 +5941,4 @@ propcache = ">=0.2.1"
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11,<3.14"
-content-hash = "233867125c08b2c8642d9fb3a53a7f712862d3cc89d4921a7ce5ce6cafc8065a"
+content-hash = "8f361538d65893cc24d9b61cfc79d92078b36939fd80c1911ec06c62f527e4c8"

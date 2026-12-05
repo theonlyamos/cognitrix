@@ -682,13 +682,19 @@ async def test_a_device_that_doesnt_know_the_code_cant_pull_this_one_in(two, tmp
     async def impostor(request):
         ws = web.WebSocketResponse()
         await ws.prepare(request)
-        hello, _ = wire._hello(fake, {'mode': 'pair'})  # noqa: SLF001
+        from spake2 import SPAKE2_B
+
+        # Runs SPAKE2 with a guessed code, as an impostor would.
+        pake, pake_msg = wire._pake(SPAKE2_B, 'WXYZ-0000')  # noqa: SLF001
+        hello, _ = wire._hello(fake, {'mode': 'pair', 'pake': pake_msg})  # noqa: SLF001
         await ws.send_str(_json.dumps(hello))
         theirs = _json.loads((await ws.receive()).data)
         theirs.pop('proof'), theirs.pop('sig')
         transcript = wire._canon(['pair', hello, theirs])  # noqa: SLF001
-        # Signs with its own key, but can't prove it knows the code.
-        await ws.send_str(_json.dumps({'t': 'ok', 'sig': fake.sign(b'a' + transcript), 'proof': '00' * 32}))
+        key = wire._pake_key(pake, theirs.get('pake'))  # noqa: SLF001
+        # Signs with its own key, but its proof is for the wrong code.
+        await ws.send_str(_json.dumps({'t': 'ok', 'sig': fake.sign(b'a' + transcript),
+                                       'proof': wire._proof(key, b'a', transcript)}))  # noqa: SLF001
         await ws.receive()
         return ws
 
@@ -785,3 +791,21 @@ async def test_a_code_brings_one_request_only(two, tmp_path, template):
     finally:
         sb.cancel_join()
         await sc.stop()
+
+
+def test_pairing_code_exchange_is_spake2():
+    from spake2 import SPAKE2_A, SPAKE2_B
+
+    from cognitrix.devices import wire
+
+    def run(joiner_code, shower_code):
+        a, a_msg = wire._pake(SPAKE2_A, joiner_code)  # noqa: SLF001
+        b, b_msg = wire._pake(SPAKE2_B, shower_code)  # noqa: SLF001
+        return wire._pake_key(a, b_msg), wire._pake_key(b, a_msg)  # noqa: SLF001
+
+    same = run('ABCD-1234', 'ABCD-1234')
+    assert same[0] == same[1]
+    wrong = run('ABCD-1235', 'ABCD-1234')
+    assert wrong[0] != wrong[1]
+    with pytest.raises(wire.WireError):
+        wire._pake_key(wire._pake(SPAKE2_A, 'x')[0], 'not hex')  # noqa: SLF001
