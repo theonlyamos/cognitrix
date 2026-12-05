@@ -3,10 +3,9 @@ import logging
 from functools import cached_property
 from typing import TYPE_CHECKING, Optional
 
-from odbms import Model
-
 from cognitrix.agents.base import Agent, Message, MessagePriority
 from cognitrix.common.encoding import status_print
+from cognitrix.db import Model
 from cognitrix.tasks.base import Task, TaskStatus
 
 if TYPE_CHECKING:

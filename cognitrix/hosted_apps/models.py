@@ -8,8 +8,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from odbms import Model
 from pydantic import Field, field_validator
+
+from cognitrix.db import Model
 
 STATUSES = ('building', 'online', 'asleep', 'failed', 'stopped')
 RUNTIMES = ('sandbox', 'local')

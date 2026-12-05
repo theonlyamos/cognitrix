@@ -165,7 +165,7 @@ async def test_a_kept_turn_gets_its_files_granted_again(tmp_path):
     from cognitrix.utils.sse import _kept_turn_document_ids
 
     await _initialize_routes_db(tmp_path)
-    await DocumentArtifact.create_table()
+    await DocumentArtifact.create_table_async()
     mine = DocumentArtifact(session_id='s1', storage_key='uploads/a/f_1.txt', status='adopted')
     pending = DocumentArtifact(session_id='s1', storage_key='uploads/a/f_2.txt', status='pending')
     other = DocumentArtifact(session_id='s2', storage_key='uploads/b/f_3.txt', status='adopted')

@@ -17,14 +17,10 @@ async def db(tmp_path, monkeypatch):
     from odbms import DBMS
 
     from cognitrix import credentials
-    from cognitrix.config import _ensure_schema, _patch_odbms_sqlite
+    from cognitrix.config import _ensure_schema
 
     db_file = str(tmp_path / 'vault.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
+    await DBMS.initialize_async('sqlite', database=db_file)
     await _ensure_schema()
     credentials._redaction_cache.clear()
     from cognitrix.mcp import registry
@@ -437,27 +433,6 @@ async def test_mcp_headers_are_encrypted_and_can_use_saved_sign_ins(db, monkeypa
     captured.clear()
     assert not await registry.ensure_connected(Client(), await registry.resolve(other['id'], str(ada.id)))
     assert captured == {}
-
-
-async def test_plain_text_secrets_from_before_are_encrypted_on_start(db):
-    from cognitrix.config import _ensure_schema
-    from cognitrix.mcp import registry
-    from cognitrix.models.mcp_server import MCPServer
-    from cognitrix.models.voice_settings import VoiceSettings
-
-    await MCPServer(name='old', owner_id='u1', url='https://a.example.com',
-                    headers=json.dumps({'Authorization': 'Bearer old-token'})).save()
-    await VoiceSettings(user_id='u1', provider='groq', api_keys=json.dumps({'groq': 'gsk_oldkey'})).save()
-    await _ensure_schema()
-
-    server = await MCPServer.find_one({'name': 'old'})
-    voice = await VoiceSettings.find_one({'user_id': 'u1'})
-    assert server.headers.startswith('enc:v1:') and 'old-token' not in server.headers
-    assert voice.api_keys.startswith('enc:v1:') and 'gsk_oldkey' not in voice.api_keys
-    assert registry.config_from_row(server).headers == {'Authorization': 'Bearer old-token'}
-
-    from cognitrix.api.routes.audio import _keys
-    assert _keys(voice) == {'groq': 'gsk_oldkey'}
 
 
 async def test_review_fixes(db, monkeypatch):

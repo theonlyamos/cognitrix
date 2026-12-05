@@ -15,9 +15,9 @@ from decimal import Decimal
 from enum import Enum
 from typing import Any, Protocol
 
-from odbms import Model
 from pydantic import Field, field_serializer, validator
 
+from cognitrix.db import Model
 from cognitrix.tasks.accounting import TaskUsageCollector, capture_task_usage
 from cognitrix.tasks.run import RUN_TIMESTAMP_FORMAT, utc_now
 

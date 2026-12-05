@@ -21,17 +21,15 @@ from cognitrix.tasks.run import TaskRun, TaskRunHead, TaskRunStatus
 async def repository_db(tmp_path):
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
 
     db_file = str(tmp_path / "task-run-head-reconciliation.db")
     if hasattr(DBMS, "initialize_async"):
         await DBMS.initialize_async("sqlite", database=db_file)
     else:
         DBMS.initialize("sqlite", database=db_file)
-    _patch_odbms_sqlite()
 
     for model in (TaskRun, TaskRunHead):
-        create = getattr(model, "_create_table_async", None) or model.create_table
+        create = model.create_table_async
         await create()
 
 
@@ -266,7 +264,6 @@ async def test_initialize_database_reconciles_heads_before_outboxes(monkeypatch)
             "initialize",
             lambda *_args, **_kwargs: calls.append("initialize"),
         )
-    monkeypatch.setattr(config, "_patch_odbms_sqlite", lambda: None)
     monkeypatch.setattr(config, "_ensure_schema", ensure_schema)
     monkeypatch.setattr(RunRepository, "reconcile_heads", reconcile_heads)
     monkeypatch.setattr(RunRepository, "recover_outboxes", recover_outboxes)
@@ -312,7 +309,6 @@ async def test_initialize_database_skips_head_reconciliation_for_mongodb(monkeyp
         calls.append("outboxes")
         return []
 
-    monkeypatch.setattr(config, "_patch_odbms_sqlite", lambda: None)
     monkeypatch.setattr(config, "_ensure_schema", ensure_schema)
     monkeypatch.setattr(RunRepository, "reconcile_heads", reconcile_heads)
     monkeypatch.setattr(RunRepository, "recover_outboxes", recover_outboxes)

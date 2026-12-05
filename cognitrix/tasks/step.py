@@ -3,9 +3,9 @@
 from enum import Enum
 from typing import Any
 
-from odbms import Model
 from pydantic import Field, validator
 
+from cognitrix.db import Model
 from cognitrix.tasks.results import StepResult
 from cognitrix.tasks.runtime import AgentRuntimeSnapshot
 

@@ -8,8 +8,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from odbms import Model
 from pydantic import Field, field_validator
+
+from cognitrix.db import Model
 
 KINDS = ('finding', 'question', 'request', 'decision', 'heads_up')
 ASKS = frozenset({'question', 'request'})
@@ -168,6 +169,8 @@ class BoardCursor(Model):
 
 class BoardSettings(Model):
     """One row per person. Missing row = the defaults."""
+    __table_name__ = 'board_settings'
+
     user_id: str
     enabled: bool = True
     """Off: agents are not given the Board tool and nothing is listed for them."""

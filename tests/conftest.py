@@ -37,6 +37,60 @@ _TAILSCALE_DIR = Path(tempfile.mkdtemp(prefix='cognitrix-tailscale-'))
 _tailscale.folder = lambda: _TAILSCALE_DIR
 
 
+# The tests open SQLite files. With COGNITRIX_TEST_DATABASE_URL set (for
+# example postgresql://user:password@localhost:5432/cognitrix_test) each of
+# those opens that server database instead, emptied first, so the same tests
+# check PostgreSQL, MySQL or MongoDB. Tests that read the SQLite file itself
+# are skipped there (see ``sqlite_only``).
+_SERVER_DATABASE_URL = _os.environ.get('COGNITRIX_TEST_DATABASE_URL', '')
+
+
+def pytest_configure(config):
+    config.addinivalue_line('markers', 'sqlite_only: reads the SQLite file directly; skipped on a server database')
+
+
+def pytest_collection_modifyitems(config, items):
+    if not _SERVER_DATABASE_URL:
+        return
+    skip = pytest.mark.skip(reason='reads the SQLite file directly')
+    for item in items:
+        if item.get_closest_marker('sqlite_only'):
+            item.add_marker(skip)
+
+
+if _SERVER_DATABASE_URL:
+    @pytest.fixture(autouse=True)
+    async def _server_database(monkeypatch):
+        from urllib.parse import unquote, urlsplit
+
+        from odbms import DBMS
+
+        url = urlsplit(_SERVER_DATABASE_URL)
+        where = {
+            'host': url.hostname or 'localhost',
+            'port': url.port,
+            'username': unquote(url.username) if url.username else None,
+            'password': unquote(url.password) if url.password else None,
+            'database': url.path.lstrip('/') or 'cognitrix_test',
+        }
+        real = DBMS.initialize_async
+        opened: set[str] = set()
+
+        async def initialize_async(dbms, *args, **kwargs):
+            if dbms != 'sqlite':
+                return await real(dbms, *args, **kwargs)
+            await real(url.scheme, **where)
+            name = str(kwargs.get('database') or (args[4] if len(args) > 4 else ''))
+            if name not in opened:  # a second open of the same file is a restart: keep its rows
+                opened.add(name)
+                for table in await DBMS.Database.tables():
+                    await DBMS.Database.drop_table(table)
+
+        monkeypatch.setattr(DBMS, 'initialize_async', initialize_async)
+        yield
+        await DBMS.disconnect_async()
+
+
 @pytest.fixture(autouse=True)
 def _tailscale_per_test():
     """No Tailscale addresses or remembered ports leak between tests."""

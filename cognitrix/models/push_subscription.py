@@ -3,7 +3,7 @@
 ``p256dh`` and ``auth`` are the keys the browser made for encrypting messages
 to it; they are not secrets of ours, but they are never returned by the API.
 """
-from odbms import Model
+from cognitrix.db import Model
 
 
 class PushSubscription(Model):

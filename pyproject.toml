@@ -62,7 +62,7 @@ tavily-python = "^0.3.3"
 pymupdf = "^1.27.2"
 
 # Database & Auth
-odbms = "0.5.2"
+odbms = { git = "https://github.com/theonlyamos/odbms.git", rev = "4c49581a8f142ec0b335f0a866b6b03389b3765b" }
 bcrypt = "^4.3.0"
 pyjwt = "^2.8.0"
 cryptography = ">=44.0.0"

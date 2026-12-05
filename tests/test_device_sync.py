@@ -34,7 +34,7 @@ def template(tmp_path_factory):
     async def build():
         from odbms import DBMS
 
-        from cognitrix.config import _ensure_schema, _patch_odbms_sqlite
+        from cognitrix.config import _ensure_schema
         from cognitrix.models.agent import Agent
         from cognitrix.models.user import User
         from cognitrix.projects.models import Project
@@ -42,10 +42,9 @@ def template(tmp_path_factory):
         from cognitrix.teams.base import Team
 
         await DBMS.initialize_async('sqlite', database=str(path))
-        _patch_odbms_sqlite()
         await _ensure_schema()
         for model in (Agent, Session, Team, Project, User):
-            await model.create_table()
+            await model.create_table_async()
 
     asyncio.run(build())
     return path
@@ -315,13 +314,13 @@ def test_agents_someone_wrote_stay_two_even_with_the_same_name_and_prompt(pair):
 
 def test_settings_rows_become_one_per_person(pair):
     a, b = pair
-    a.run("INSERT INTO themesetting (id, user_id, mode) VALUES ('t-a', 'user-a', 'dark')")
-    b.run("INSERT INTO themesetting (id, user_id, mode) VALUES ('t-b', 'user-b', 'light')")
+    a.run("INSERT INTO theme_settings (id, user_id, mode) VALUES ('t-a', 'user-a', 'dark')")
+    b.run("INSERT INTO theme_settings (id, user_id, mode) VALUES ('t-b', 'user-b', 'light')")
     sync(a, b)
     for d, owner in ((a, 'user-a'), (b, 'user-b')):
-        rows = d.run('SELECT id, user_id, mode FROM themesetting').fetchall()
+        rows = d.run('SELECT id, user_id, mode FROM theme_settings').fetchall()
         assert [(r['id'], r['user_id']) for r in rows] == [('t-a', owner)]
-    assert a.one('SELECT mode FROM themesetting')['mode'] == b.one('SELECT mode FROM themesetting')['mode']
+    assert a.one('SELECT mode FROM theme_settings')['mode'] == b.one('SELECT mode FROM theme_settings')['mode']
 
 
 def test_starting_fresh_removes_only_this_persons_things(pair):
@@ -380,13 +379,13 @@ def test_sharing_grants_and_incognito_chats_stay_on_their_device(pair):
     secret = str(uuid.uuid4())
     a.run('INSERT INTO sessions (id, user_id, agent_id, incognito, chat) VALUES (?, ?, ?, 1, ?)',
           secret, 'user-a', agent_id, json.dumps([{'role': 'user', 'content': 'private'}]))
-    a.run('INSERT INTO chatindexes (id, session_id, user_id, incognito) VALUES (?, ?, ?, 1)',
+    a.run('INSERT INTO chat_indexes (id, session_id, user_id, incognito) VALUES (?, ?, ?, 1)',
           str(uuid.uuid4()), secret, 'user-a')
     sync(a, b)
     assert b.one('SELECT shared_with FROM agents WHERE id=?', agent_id)['shared_with'] in (None, '{}', '')
     assert not b.one("SELECT shared FROM memories WHERE id='m1'")['shared']
     assert b.one('SELECT id FROM sessions WHERE id=?', secret) is None
-    assert b.one('SELECT id FROM chatindexes WHERE session_id=?', secret) is None
+    assert b.one('SELECT id FROM chat_indexes WHERE session_id=?', secret) is None
     assert a.engine.full_entry('sessions', secret, 'chat') is None
 
 
@@ -499,7 +498,6 @@ def test_long_offline_chats_still_merge_in_one_order(pair):
 async def test_a_synced_chat_is_listed_and_opened_by_its_owner_here(pair):
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
     from cognitrix.devices.chats import claim_synced_chats
     from cognitrix.session_ownership import SessionOwnership, owned_session_ids
 
@@ -509,8 +507,7 @@ async def test_a_synced_chat_is_listed_and_opened_by_its_owner_here(pair):
     _session(a, chat_id, [{'role': 'user', 'content': 'hi'}], agent_id=agent_id, datetime='2026-12-05 09:00')
     sync(a, b)
     await DBMS.initialize_async('sqlite', database=str(b.path))
-    _patch_odbms_sqlite()
-    await SessionOwnership.create_table()
+    await SessionOwnership.create_table_async()
     assert await claim_synced_chats('user-b', [chat_id]) == 1
     assert await owned_session_ids('user-b') == [chat_id]
     assert await claim_synced_chats('user-b', [chat_id]) == 0  # once
@@ -829,7 +826,6 @@ def test_a_running_chat_keeps_a_message_that_arrived_while_it_ran():
 async def test_a_session_save_keeps_messages_stored_meanwhile(pair):
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
     from cognitrix.devices import chat_merge
     from cognitrix.sessions.base import Session
 
@@ -838,7 +834,6 @@ async def test_a_session_save_keeps_messages_stored_meanwhile(pair):
     chat_id = str(uuid.uuid4())
     _session(b, chat_id, [{'role': 'user', 'content': 'q'}], agent_id=agent_id, datetime='2026-12-05 09:00')
     await DBMS.initialize_async('sqlite', database=str(b.path))
-    _patch_odbms_sqlite()
     chat_merge.set_active(True)
     try:
         running = await Session.get(chat_id)  # a turn holds this copy
@@ -970,7 +965,6 @@ def test_a_chat_that_arrived_before_its_merged_agent_points_at_the_kept_one(pair
 async def test_synced_chats_are_repaired_repointed_and_cleaned_up(pair):
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
     from cognitrix.devices.chats import reconcile_chats
     from cognitrix.session_ownership import SessionOwnership, owned_session_ids
 
@@ -980,8 +974,7 @@ async def test_synced_chats_are_repaired_repointed_and_cleaned_up(pair):
     _session(a, chat_id, [{'role': 'user', 'content': 'hi'}], agent_id=agent_id, datetime='2026-12-05 09:00')
     sync(a, b)
     await DBMS.initialize_async('sqlite', database=str(b.path))
-    _patch_odbms_sqlite()
-    await SessionOwnership.create_table()
+    await SessionOwnership.create_table_async()
     # A crash after the chat arrived: the full repair at start makes its record.
     assert await reconcile_chats('user-b', None, b.engine) == 1
     assert await owned_session_ids('user-b') == [chat_id]

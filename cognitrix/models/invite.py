@@ -1,6 +1,7 @@
 """A single-use link that lets one person sign up while sign-up is closed."""
-from odbms import Model
 from pydantic import field_validator
+
+from cognitrix.db import Model
 
 
 class Invite(Model):

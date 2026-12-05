@@ -44,9 +44,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from odbms import Model
-
 from cognitrix.app_settings import get as app_setting
+from cognitrix.db import Model
 from cognitrix.sessions import runs as chat_runs
 
 logger = logging.getLogger('cognitrix.log')

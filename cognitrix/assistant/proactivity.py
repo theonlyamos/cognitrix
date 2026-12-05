@@ -22,8 +22,9 @@ from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from odbms import Model
 from pydantic import field_validator
+
+from cognitrix.db import Model
 
 logger = logging.getLogger('cognitrix.log')
 
@@ -53,6 +54,8 @@ def _text(value: Any) -> str:
 
 class ProactivitySettings(Model):
     """One row per person. A missing row means the defaults."""
+    __table_name__ = 'proactivity_settings'
+
     user_id: str
     level: str = DEFAULT_LEVEL
     quiet_start: str = DEFAULT_QUIET_START

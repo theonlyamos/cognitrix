@@ -59,10 +59,10 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
-from odbms import Model
 from pydantic import validator
 
 from cognitrix.app_settings import get as app_setting
+from cognitrix.db import Model
 
 logger = logging.getLogger('cognitrix.log')
 
@@ -221,6 +221,8 @@ class PullRequestWatch(Model):
 
 class GitHubRepoHook(Model):
     """A webhook Cognitrix added to a repository for one GitHub connection."""
+    __table_name__ = 'github_repo_hooks'
+
 
     owner_id: str
     connection_id: str
@@ -236,6 +238,8 @@ class GitHubAgentWrite(Model):
 
     Lets a check tell the agent's own comments and reviews from the person's,
     although both are made with the same account."""
+    __table_name__ = 'github_agent_writes'
+
 
     connection_id: str
     at: str
@@ -246,6 +250,8 @@ class GitHubAgentWrite(Model):
 
 class PullRequestWatchSettings(Model):
     """A person's choices about watching pull requests."""
+    __table_name__ = 'pull_request_watch_settings'
+
 
     owner_id: str
     auto_watch: bool = True

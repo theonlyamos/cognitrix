@@ -23,7 +23,6 @@ from cognitrix.tasks.step import TaskRunStep, TaskRunStepStatus
 async def orchestration_db(tmp_path):
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
     from cognitrix.tasks.events import TaskRunEvent
     from cognitrix.tasks.metrics import TaskRunPhaseMetric
 
@@ -32,7 +31,6 @@ async def orchestration_db(tmp_path):
         await DBMS.initialize_async("sqlite", database=database)
     else:
         DBMS.initialize("sqlite", database=database)
-    _patch_odbms_sqlite()
     for model in (
         TaskRun,
         TaskRunHead,
@@ -40,7 +38,7 @@ async def orchestration_db(tmp_path):
         TaskRunEvent,
         TaskRunPhaseMetric,
     ):
-        create = getattr(model, "_create_table_async", None) or model.create_table
+        create = model.create_table_async
         await create()
 
 

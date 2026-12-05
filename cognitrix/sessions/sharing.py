@@ -20,8 +20,9 @@ import logging
 import re
 from typing import Any
 
-from odbms import Model
 from pydantic import field_validator
+
+from cognitrix.db import Model
 
 logger = logging.getLogger('cognitrix.log')
 

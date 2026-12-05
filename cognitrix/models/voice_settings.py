@@ -6,10 +6,11 @@ keys must never go back to the browser.
 
 Persistence rule: instance ``save()`` once at creation, ``update_one`` after.
 """
-from odbms import Model
+from cognitrix.db import Model
 
 
 class VoiceSettings(Model):
+    __table_name__ = 'voice_settings'
     user_id: str
     provider: str = ''
     model: str = ''

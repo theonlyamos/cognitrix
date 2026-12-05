@@ -39,8 +39,9 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from odbms import Model
 from pydantic import Field, validator
+
+from cognitrix.db import Model
 
 logger = logging.getLogger('cognitrix.log')
 

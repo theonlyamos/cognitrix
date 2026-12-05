@@ -630,9 +630,9 @@ async def test_the_slides_switch_is_a_meeting_setting_old_tables_get(tmp_path):
     assert extras.MeetingSettings(user_id='u', page_records=1).page_records is True
     assert extras.settings_view(extras.MeetingSettings(user_id='u'))['page_records'] is False
     assert ('page_records', 'BOOLEAN') in config._MEETING_SETTINGS_MIGRATION_COLUMNS
-    assert extras.MeetingSettings.table_name() == 'meetingsetting'
+    assert extras.MeetingSettings.table_name() == 'meeting_settings'
     source = Path(config.__file__).read_text()
-    assert source.count("('meetingsetting', _MEETING_SETTINGS_MIGRATION_COLUMNS)") == 2  # SQLite and the others
+    assert source.count("('meeting_settings', _MEETING_SETTINGS_MIGRATION_COLUMNS)") == 2  # SQLite and the others
 
 
 def test_each_caption_line_keeps_its_own_speaker_and_comma_names_stay_whole(hosted):

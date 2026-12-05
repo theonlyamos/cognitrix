@@ -1,7 +1,8 @@
 """Knowledge base records. Collections and documents belong to one person;
 the passages themselves live in the vector store (cognitrix/knowledge/store.py)."""
-from odbms import Model
 from pydantic import field_validator
+
+from cognitrix.db import Model
 
 
 class KnowledgeCollection(Model):

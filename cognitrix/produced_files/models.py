@@ -8,8 +8,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from odbms import Model
 from pydantic import field_validator
+
+from cognitrix.db import Model
 
 SERVER = 'server'
 """The machine Cognitrix runs on (the chat's folders)."""

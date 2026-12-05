@@ -7,10 +7,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from odbms import Model
 from pydantic import Field, field_validator
 
 from cognitrix.app_settings import get as app_setting
+from cognitrix.db import Model
 
 SWARM_STATUSES = ('drafting', 'planned', 'starting', 'running', 'done', 'stopped')
 """planned: workers are written down but wait for the person's Start
@@ -54,6 +54,8 @@ def _int(value: Any, default: int = 0) -> int:
 
 class SwarmSettings(Model):
     """One row per person. Missing row = the defaults."""
+    __table_name__ = 'swarm_settings'
+
     user_id: str
     enabled: bool = True
     """Off: agents are not offered the swarm tools."""

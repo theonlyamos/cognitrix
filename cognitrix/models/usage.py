@@ -5,8 +5,9 @@ call, so the table stays small and the usage page reads quickly. Costs are
 not stored: prices change, so they are worked out when the page is read
 (``cognitrix/usage/pricing.py``).
 """
-from odbms import Model
 from pydantic import field_validator
+
+from cognitrix.db import Model
 
 
 class UsageDay(Model):

@@ -7,8 +7,9 @@ PC last reported: shown on the web, but enforced by the PC itself.
 Persistence rule: ``save()`` once at pairing; later writes are partial
 ``update_one`` calls so a heartbeat can't undo a rename.
 """
-from odbms import Model
 from pydantic import field_validator
+
+from cognitrix.db import Model
 
 
 class PairedDevice(Model):

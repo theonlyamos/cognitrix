@@ -13,15 +13,16 @@ cannot clobber lifecycle state or quota reservations.
 from __future__ import annotations
 
 import asyncio
-import inspect
 import time
 import weakref
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from odbms import DBMS, Model
+from odbms import DBMS
 from pydantic import Field, field_validator
+
+from cognitrix.db import Model
 
 MAX_SESSION_DOCUMENTS = 20
 MAX_SESSION_BYTES = 100 * 1024 * 1024
@@ -42,27 +43,17 @@ def _safe_identifier(value: str) -> str:
 
 
 async def _mysql_index_exists(database, table: str, index_name: str) -> bool:
-    pool = getattr(database, '_pool', None)
-    if pool is None:
-        raise RuntimeError('MySQL connection pool is unavailable')
-    statement = (
+    rows = await database.query(
         'SELECT 1 FROM information_schema.statistics '
         'WHERE table_schema = DATABASE() AND table_name = %s '
-        'AND index_name = %s LIMIT 1'
+        'AND index_name = %s LIMIT 1',
+        [table, index_name],
     )
-    async with pool.acquire() as connection:
-        async with connection.cursor() as cursor:
-            await cursor.execute(statement, (table, index_name))
-            return await cursor.fetchone() is not None
+    return bool(rows)
 
 
 async def _create_mysql_index(database, statement: str) -> None:
-    pool = getattr(database, '_pool', None)
-    if pool is None:
-        raise RuntimeError('MySQL connection pool is unavailable')
-    async with pool.acquire() as connection:
-        async with connection.cursor() as cursor:
-            await cursor.execute(statement)
+    await database.query(statement)
 
 
 async def _ensure_mysql_index(
@@ -105,7 +96,7 @@ async def _ensure_critical_indexes(database, table: str) -> None:
         await database.query(
             f'CREATE INDEX IF NOT EXISTS {reconciliation_name} '
             f"ON {table} (updated_at) WHERE reservations IS NOT NULL "
-            f"AND reservations <> '[]'"
+            f"AND reservations <> '[]'{'::jsonb' if dbms == 'postgresql' else ''}"
         )
         return
 
@@ -257,21 +248,13 @@ class SessionOwnership(Model):
         return [dict(record) for record in value]
 
     @classmethod
-    async def create_table(cls):
+    async def create_table_async(cls):
         """Create the model table plus its authorization-critical indexes.
 
-        ODBMS does not express unique fields.  The session-id index is the
-        cross-process claim boundary; the in-process lock below is only a
-        contention optimization.
+        The session-id index is the cross-process claim boundary; the
+        in-process lock below is only a contention optimization.
         """
-        base_create = Model.create_table.__func__
-        if inspect.iscoroutinefunction(base_create):
-            await base_create(cls)
-        else:
-            base_create_async = getattr(Model, '_create_table_async', None)
-            if base_create_async is None:
-                raise RuntimeError('ODBMS does not expose an awaitable schema hook')
-            await base_create_async.__func__(cls)
+        await super().create_table_async()
         database = DBMS.Database
         if database is None:
             raise RuntimeError('Database not initialized')
@@ -300,11 +283,6 @@ class SessionOwnership(Model):
                         SELECT RAISE(ABORT, 'invalid session ownership binding');
                     END'''
             )
-
-    @classmethod
-    async def _create_table_async(cls):
-        """Preferred ODBMS schema hook; keep custom indexes on every version."""
-        await cls.create_table()
 
 
 @dataclass(frozen=True)
@@ -486,12 +464,16 @@ async def reconciliation_bindings(
     else:
         # bounded is an integer clamped above, so embedding LIMIT is safe and
         # works across the SQLite/Postgres/MySQL adapters' varying param APIs.
-        result = await database.query(
+        dbms = getattr(database, 'dbms', '')
+        pending = {
+            'postgresql': "reservations <> '[]'::jsonb",
+            'mysql': 'JSON_LENGTH(reservations) > 0',
+        }.get(dbms, "reservations <> '[]'")
+        raw_rows = await database.query(
             f"SELECT * FROM {table} "
-            f"WHERE reservations IS NOT NULL AND reservations <> '[]' "
+            f"WHERE reservations IS NOT NULL AND {pending} "
             f"ORDER BY updated_at ASC LIMIT {bounded}"
         )
-        raw_rows = result.fetchall() if hasattr(result, 'fetchall') else (result or [])
     return [
         SessionOwnership(**SessionOwnership.normalise(dict(row)))
         for row in raw_rows

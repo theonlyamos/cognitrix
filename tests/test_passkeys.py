@@ -83,10 +83,10 @@ async def world(tmp_path, monkeypatch):
     monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
     await _initialize_routes_db(tmp_path)
     for model in (User, *MODELS):
-        await model._create_table_async()
+        await model.create_table_async()
     try:
         from cognitrix.tasks.automation import AgentNotification
-        await AgentNotification._create_table_async()
+        await AgentNotification.create_table_async()
     except Exception:  # noqa: BLE001
         pass
     signins._checks.clear()

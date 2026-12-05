@@ -9,12 +9,9 @@ from typing import Any
 from cognitrix.agents import Agent
 from cognitrix.agents.templates import ASSISTANT_SYSTEM_PROMPT
 from cognitrix.artifacts import delete_session_artifacts
-from cognitrix.models.tool import Tool
 from cognitrix.providers import LLM
 from cognitrix.sessions.base import Session
-from cognitrix.tasks.base import Task
 from cognitrix.tasks.handler import parse_task_request
-from cognitrix.teams.base import Team
 from cognitrix.tools.base import ToolManager
 
 from .args import serves_web_ui
@@ -50,31 +47,6 @@ async def run_configuration():
     from cognitrix.skills.manager import get_skill_manager
 
     await initialize_database()
-
-    # Create tables if they don't exist and not using mongodb
-    from odbms import DBMS
-
-    from cognitrix.agents import Agent
-    from cognitrix.models.api_key import APIKey
-    from cognitrix.models.user import User
-    from cognitrix.session_ownership import SessionOwnership
-    from cognitrix.sessions.base import Session
-    from cognitrix.tasks.events import TaskRunEvent
-    from cognitrix.tasks.metrics import TaskRunPhaseMetric
-    from cognitrix.tasks.run import TaskRun, TaskRunHead
-    from cognitrix.tasks.step import TaskRunStep
-
-    if DBMS.Database is not None and DBMS.Database.dbms != 'mongodb':
-        from cognitrix.artifacts import Artifact, DocumentArtifact
-        for model in (
-            Agent, Task, Team, Session, Tool, User, TaskRun, TaskRunHead,
-            TaskRunStep, TaskRunEvent, TaskRunPhaseMetric, APIKey, Artifact,
-            SessionOwnership, DocumentArtifact,
-        ):
-            # Older odbms releases only ship async create_table(); newer ones
-            # rename it to _create_table_async.
-            create = getattr(model, '_create_table_async', None) or model.create_table
-            await create()
 
     # Pre-warm skill cache at startup to avoid per-prompt I/O
     skill_mgr = get_skill_manager()

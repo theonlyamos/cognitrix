@@ -13,8 +13,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from odbms import Model
 from pydantic import Field, field_validator
+
+from cognitrix.db import Model
 
 FORMATS = ('html', 'markdown', 'sheet', 'whiteboard')
 """``sheet`` and ``whiteboard`` are JSON people edit too (see ``documents.py``)."""
@@ -150,6 +151,8 @@ class ArtifactConsent(Model):
 
 class ArtifactData(Model):
     """One saved value of a page: shared by all viewers (``user_id`` empty) or one viewer's own."""
+    __table_name__ = 'artifact_data'
+
     page_id: str
     user_id: str = ''
     key: str

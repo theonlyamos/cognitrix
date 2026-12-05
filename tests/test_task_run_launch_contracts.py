@@ -16,16 +16,11 @@ from cognitrix.tasks.run import TaskRun, TaskRunHead, TaskRunStatus
 async def launch_db(tmp_path):
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
 
     database = str(tmp_path / 'task-run-launch.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=database)
-    else:
-        DBMS.initialize('sqlite', database=database)
-    _patch_odbms_sqlite()
+    await DBMS.initialize_async('sqlite', database=database)
     for model in (Task, TaskRun, TaskRunHead, TaskRunEvent):
-        create = getattr(model, '_create_table_async', None) or model.create_table
+        create = model.create_table_async
         await create()
 
 

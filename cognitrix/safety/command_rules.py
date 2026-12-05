@@ -18,7 +18,7 @@ import shlex
 from datetime import UTC, datetime
 from typing import Any
 
-from odbms import Model
+from cognitrix.db import Model
 
 MAX_RULES_PER_USER = 200
 LOCAL = 'local'

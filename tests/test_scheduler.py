@@ -37,16 +37,11 @@ async def test_task_schedule_sqlite_roundtrip(tmp_path):
     """Schedule fields + CAS claim through the actual sqlite adapter."""
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
 
     db_file = str(tmp_path / 'sched-test.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
+    await DBMS.initialize_async('sqlite', database=db_file)
 
-    create = getattr(Task, '_create_table_async', None) or Task.create_table
+    create = Task.create_table_async
     await create()
 
     t = Task(title='sched', description='d', schedule_interval=300,
@@ -164,17 +159,12 @@ def test_next_run_none_without_schedule():
 async def sched_db(tmp_path):
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
 
     db_file = str(tmp_path / 'tick-test.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
+    await DBMS.initialize_async('sqlite', database=db_file)
     from cognitrix.tasks.run import TaskRun, TaskRunHead
     for model in (Task, TaskRun, TaskRunHead):
-        create = getattr(model, '_create_table_async', None) or model.create_table
+        create = model.create_table_async
         await create()
 
 

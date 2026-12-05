@@ -20,14 +20,10 @@ def _risk():
 async def db(tmp_path, monkeypatch):
     from odbms import DBMS
 
-    from cognitrix.config import _ensure_schema, _patch_odbms_sqlite
+    from cognitrix.config import _ensure_schema
 
     db_file = str(tmp_path / 'alerts.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
+    await DBMS.initialize_async('sqlite', database=db_file)
     await _ensure_schema()
     monkeypatch.setenv('COGNITRIX_APPROVAL_ALERT_DELAY', '0')
     monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
@@ -52,10 +48,8 @@ def pushes(monkeypatch):
 async def _user(user_id='u1', **kw):
     from cognitrix.models import User
 
-    await User._create_table_async()
-    row = await User(email=f'{user_id}@example.com', password='x', name=user_id, **kw).save()
-    # Saving with an id of our own is taken as an update, so set it after.
-    await User.update_one({'id': row.id}, {'id': user_id})
+    await User.create_table_async()
+    await User(id=user_id, email=f'{user_id}@example.com', password='x', name=user_id, **kw).save()
     return await User.get(user_id)
 
 

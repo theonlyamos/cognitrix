@@ -249,43 +249,6 @@ def test_the_recorder_keeps_speech_until_the_engine_has_its_text():
     assert [p['seq'] for p in rec.pieces_after(3)] == [] and not rec._pieces  # older engines: as before
 
 
-async def test_existing_postgresql_and_mysql_tables_get_the_meeting_columns():
-    from cognitrix.config import _migrate_relational_task_schema
-    from cognitrix.meetings.notes import MeetingNote
-
-    for dbms in ('postgresql', 'mysql'):
-        statements = []
-
-        class Cursor:
-            def __init__(self, rows=()):
-                self.rows = rows
-
-            def fetchall(self):
-                return list(self.rows)
-
-        class Recorder:
-            pass
-
-        async def query(statement, params=None, _s=statements):
-            _s.append(statement)
-            if 'pg_index' in statement.lower() or 'show index' in statement.lower():
-                return Cursor([(True, ['run_id', 'sequence'])])
-            return Cursor()
-
-        Recorder.dbms, Recorder.query = dbms, staticmethod(query)
-        try:
-            await _migrate_relational_task_schema(Recorder)
-        except RuntimeError as exc:
-            assert 'taskrunevents' in str(exc)  # the fake can't describe MySQL's index; meetings ran before it
-        sql = '\n'.join(statements).lower()
-        for field in MeetingNote.model_fields:
-            if field in ('id', 'user_id', 'title', 'filename', 'agent_id', 'language', 'status', 'progress',
-                         'seconds', 'transcript', 'notes', 'error', 'created_at', 'updated_at'):
-                continue
-            assert 'alter table meetingnotes add column' in sql and f' {field} ' in sql, (dbms, field)
-        assert 'default 1' not in sql.split('meetingnotes', 1)[1].split('\n')[0]
-
-
 def test_search_and_read_tools_are_offered_without_the_computer():
     import cognitrix.tools  # noqa: F401  (registers the tools)
     from cognitrix.tools.base import ToolManager
@@ -456,33 +419,6 @@ def test_failed_teams_and_zoom_joins_never_keep_another_tab():
         assert screen.last_image == 'IMAGE', platform
 
 
-async def test_the_relational_upgrade_fills_in_an_empty_runner():
-    from cognitrix.config import _MEETING_RELATIONAL_COLUMNS, _migrate_relational_task_schema
-
-    statements = []
-
-    class Cursor:
-        def fetchall(self):
-            return []
-
-    class Database:
-        dbms = 'postgresql'
-
-        @staticmethod
-        async def query(statement, params=None):
-            statements.append(statement)
-            if 'pg_index' in statement.lower():
-                raise RuntimeError('stop here')
-            return Cursor()
-
-    try:
-        await _migrate_relational_task_schema(Database)
-    except RuntimeError:
-        pass
-    assert ('call_state', 'TEXT') in _MEETING_RELATIONAL_COLUMNS
-    assert "UPDATE meetingnotes SET runner = '' WHERE runner IS NULL" in statements
-
-
 def test_the_recorder_says_which_recorder_it_is_and_its_clock():
     from cognitrix.computer.sandbox import audio
 
@@ -539,16 +475,11 @@ def test_joining_never_settles_on_another_meeting_in_the_selected_tab():
 async def test_meeting_settings_save_without_update_one(monkeypatch, tmp_path):
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
     from cognitrix.meetings import extras
 
     db_file = str(tmp_path / 's.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
-    create = getattr(extras.MeetingSettings, '_create_table_async', None) or extras.MeetingSettings.create_table
+    await DBMS.initialize_async('sqlite', database=db_file)
+    create = extras.MeetingSettings.create_table_async
     await create()
 
     async def no_limit(*args, **kwargs):

@@ -30,10 +30,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import jwt
-from odbms import Model
 from pydantic import Field, field_validator
 
 from cognitrix.common.constants import JWT_ALGORITHM, JWT_SECRET_KEY
+from cognitrix.db import Model
 
 logger = logging.getLogger('cognitrix.log')
 

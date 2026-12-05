@@ -7,11 +7,11 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal, Optional, Self
 
-from odbms import Model
 from pydantic import Field
 
 from cognitrix.app_settings import get as app_setting
 from cognitrix.common.encoding import status_print
+from cognitrix.db import Model
 from cognitrix.errors import ExecutionControlError
 from cognitrix.providers.base import LLMResponse
 from cognitrix.safety.approval_gate import OPERATION_BLOCKED_PREFIX

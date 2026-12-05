@@ -1,6 +1,6 @@
 """A person's standing answer for one app in background computer use:
 always allow agents to act in it, or never."""
-from odbms import Model
+from cognitrix.db import Model
 
 
 class ComputerAppPermission(Model):

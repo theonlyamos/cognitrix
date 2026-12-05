@@ -1582,7 +1582,6 @@ async def test_generated_image_round_trips_through_real_sqlite(
     from odbms import DBMS
 
     from cognitrix import artifacts
-    from cognitrix.config import _patch_odbms_sqlite
 
     database = tmp_path / 'media-roundtrip.db'
     monkeypatch.setattr(DBMS, 'Database', DBMS.Database)
@@ -1591,8 +1590,7 @@ async def test_generated_image_round_trips_through_real_sqlite(
         await initialize_async('sqlite', database=str(database))
     else:
         DBMS.initialize('sqlite', database=str(database))
-    _patch_odbms_sqlite()
-    create = getattr(Artifact, '_create_table_async', None) or Artifact.create_table
+    create = Artifact.create_table_async
     await create()
     monkeypatch.setattr(artifacts, '_root', lambda: tmp_path / 'real-artifacts')
 

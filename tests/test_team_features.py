@@ -31,20 +31,15 @@ def _ctx(user='u1', role='member'):
 async def db(tmp_path):
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
     from cognitrix.models.chat_channel import ChannelDelivery, ChannelThread, ChatChannel
     from cognitrix.session_ownership import SessionOwnership
     from cognitrix.sessions.base import Session
     from cognitrix.tasks.base import Task
 
     db_file = str(tmp_path / 'team.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
+    await DBMS.initialize_async('sqlite', database=db_file)
     for model in (Agent, User, Task, ChatChannel, ChannelThread, ChannelDelivery, Session, SessionOwnership):
-        create = getattr(model, '_create_table_async', None) or model.create_table
+        create = model.create_table_async
         await create()
 
 
@@ -523,7 +518,7 @@ async def meetings(db, tmp_path, monkeypatch):
     from cognitrix.models.voice_settings import VoiceSettings
 
     for model in (notes.MeetingNote, VoiceSettings):
-        create = getattr(model, '_create_table_async', None) or model.create_table
+        create = model.create_table_async
         await create()
     heard = []
 
@@ -780,11 +775,11 @@ async def test_whatsapp_settings_webhook_handshake_and_closed_window(db, monkeyp
         assert err.value.status_code == 403
 
     # Outside WhatsApp's 24 hour window an alert is refused: it stays in the Inbox and isn't retried.
-    create = getattr(AgentNotification, '_create_table_async', None) or AgentNotification.create_table
+    create = AgentNotification.create_table_async
     await create()
     from cognitrix.tasks.approvals import TaskApproval
 
-    await (getattr(TaskApproval, '_create_table_async', None) or TaskApproval.create_table)()
+    await (TaskApproval.create_table_async)()
     await ChatChannel.update_one({'id': row.id}, {'chat_id': '23350', 'peer_id': '23350'})
 
     class Closed(_ThreadTransport):

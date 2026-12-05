@@ -14,8 +14,9 @@ Persistence rule (as elsewhere): instance ``save()`` once at creation,
 """
 from __future__ import annotations
 
-from odbms import Model
 from pydantic import field_validator
+
+from cognitrix.db import Model
 
 ADDRESSING = ('plus', 'domain')
 """'plus': agents get ``box+name@domain`` (works with any mailbox, Gmail included).
