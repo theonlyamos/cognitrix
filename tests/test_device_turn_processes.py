@@ -71,8 +71,11 @@ async def test_remote_process_runs_with_current_history_and_streams_reply(tmp_pa
     try:
         pending = await _until(sender.pending_requests, seconds=30)
         sender.decide(pending[0]['id'], True)
-        await _until(lambda: sender.greeted)
-        peer = next(iter(sender.greeted))
+        def greeted():
+            return [p for p, c in sender.channels.items()
+                    if (x := sender._exchanges.get(c)) is not None and x.greeted.is_set()]  # noqa: SLF001
+
+        peer = (await _until(greeted, seconds=30))[0]
         agent = Agent(name='Writer', system_prompt='Write.', llm=LLM(provider='ollama', model='llama3'), owner_id='sender')
         await agent.save()
         chat = Session(agent_id=str(agent.id), user_id='sender', runs_on=peer)
