@@ -151,3 +151,47 @@ async def remove_device(device_id: str, ctx: AuthContext = Depends(jwt_only)) ->
     user_id = _user(ctx)
     await _call(service().remove(user_id, device_id))
     return await _view(user_id)
+
+
+# -- Runs on: which device of the group runs a chat's turns ---------------------
+
+
+class RunsOnBody(BaseModel):
+    # A device id of the group, or null/'' for the device a message is sent from.
+    device: str | None = Field(default=None, max_length=64)
+
+
+async def _runs_on_view(session) -> dict[str, Any]:
+    from cognitrix.devices import turns
+
+    held = turns.held_elsewhere(session)
+    target = session.runs_on if turns.can_run_on_device(session) else None
+    return {'runs_on': target, 'running_on': held,
+            'running_on_name': turns.name_of(held) if held else None}
+
+
+@my_devices_api.get('/chats/{session_id}/runs-on')
+async def get_runs_on(session_id: str, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    from cognitrix.api.routes.sessions import _load_authorized_session
+
+    _, session = await _load_authorized_session(session_id, ctx)
+    return await _runs_on_view(session)
+
+
+@my_devices_api.put('/chats/{session_id}/runs-on')
+async def put_runs_on(session_id: str, body: RunsOnBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    """Run this chat's turns on another device of the person's group (from
+    its next message), or null to run them where each message is sent from."""
+    from cognitrix.api.routes.sessions import _load_authorized_session
+    from cognitrix.devices import turns
+
+    _, session = await _load_authorized_session(session_id, ctx)
+    if str(getattr(session, 'user_id', '') or '') != _user(ctx):
+        raise HTTPException(status_code=403, detail='Only the chat\'s owner can move it to another device.')
+    try:
+        picked = turns.validate_pick(session, body.device)
+    except ValueError as exc:
+        status = 404 if turns.can_run_on_device(session) and body.device not in turns.members() else 400
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+    await session.set_runs_on(picked)
+    return await _runs_on_view(session)

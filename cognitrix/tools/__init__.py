@@ -18,7 +18,7 @@ from cognitrix.tools.base import Tool
 from cognitrix.tools.board import board
 from cognitrix.tools.cards import show_card
 from cognitrix.tools.chat_history import read_chat, search_chats
-from cognitrix.tools.chats import check_chat, message_chat, start_chat
+from cognitrix.tools.chats import check_chat, message_chat, run_on_device, start_chat
 from cognitrix.tools.code_mode import find_tools, run_code
 from cognitrix.tools.computer import (
     ask_to_take_over,
@@ -144,7 +144,7 @@ __all__ = [
     'load_skill', 'propose_skill', 'ask_user',
     'read_notes', 'update_notes', 'schedule_next_check', 'notify_me', 'offer_help',
     'request_folder', 'request_access',
-    'start_chat', 'check_chat', 'message_chat',
+    'start_chat', 'check_chat', 'message_chat', 'run_on_device',
     'spawn_workers', 'swarm', 'swarm_team', 'done_with_files', 'board',
     'memory', 'follow_up_later', 'publish_brief', 'search_chats', 'read_chat', 'set_theme', 'search_knowledge', 'learn_from_website', 'send_email',
     'join_meeting', 'meeting_transcript', 'say_in_meeting', 'leave_meeting', 'upcoming_calls',
