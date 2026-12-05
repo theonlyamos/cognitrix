@@ -8,11 +8,15 @@ export interface ProviderKey {
   /** Last four characters of a saved key, e.g. "…3f2a". */
   hint: string | null;
   base_url: string;
+  /** Kept on this device: not shared with the person's other devices. */
+  device_only?: boolean;
 }
 
 export interface ProviderKeyList {
   providers: ProviderKey[];
   can_edit: boolean;
+  /** In a device group: keys go to the person's other devices unless kept here. */
+  shared?: boolean;
 }
 
 export const listProviderKeys = async () => (await api.get<ProviderKeyList>('/providers/keys')).data;
@@ -21,3 +25,5 @@ export const saveProviderKey = async (id: string, apiKey: string) =>
 export const removeProviderKey = async (id: string) => (await api.delete<ProviderKey>(`/providers/keys/${id}`)).data;
 export const testProviderKey = async (id: string) =>
   (await api.post<{ ok: boolean; message: string }>(`/providers/keys/${id}/test`)).data;
+export const keepProviderKeyHere = async (id: string, deviceOnly: boolean) =>
+  (await api.put<ProviderKey>(`/providers/keys/${id}/device-only`, { device_only: deviceOnly })).data;

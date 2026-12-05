@@ -148,10 +148,11 @@ async def load_rows(owner: str | None) -> list[Any]:
 async def find_row(owner: str | None, name: str) -> Any | None:
     if not owner:
         return None
-    for row in await load_rows(owner):
-        if row.name == name:
-            return row
-    return None
+    rows = [row for row in await load_rows(owner) if row.name == name]
+    # One kept on this device wins over one of the same name from another
+    # device of the person's group (devices/sealed.py).
+    rows.sort(key=lambda row: not getattr(row, 'device_only', False))
+    return rows[0] if rows else None
 
 
 def browser_sites(row: Any) -> list[str]:
@@ -202,6 +203,8 @@ class Resolver:
     @classmethod
     async def for_owner(cls, owner: str | None, allowed: list[str] | None = None) -> Resolver:
         rows = only_allowed(await load_rows(owner), allowed)
+        # A device-only sign-in comes last, so it wins a name both have.
+        rows = sorted(rows, key=lambda row: bool(getattr(row, 'device_only', False)))
         return cls(owner=owner, rows={row.name: row for row in rows})
 
     def _row(self, name: str, host: str | None) -> Any:

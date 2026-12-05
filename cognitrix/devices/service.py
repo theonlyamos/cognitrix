@@ -18,7 +18,7 @@ import time
 from typing import Any
 
 from cognitrix.devices import identity as ident
-from cognitrix.devices import routes, wire
+from cognitrix.devices import routes, sealed, wire
 from cognitrix.devices.engine import Engine
 from cognitrix.devices.tables import DEVICES_TABLE
 
@@ -175,6 +175,11 @@ class DeviceSync:
         me = self.home.identity()
         self.engine = Engine(self.db_path(), me.id, str(group.get('owner') or ''))
         await asyncio.to_thread(self.engine.setup)
+        # Saved sign-ins and provider keys travel sealed with the group key.
+        from cognitrix.devices import provider_keys, sealed
+
+        await asyncio.to_thread(sealed.ensure)
+        provider_keys.install()
         await self._start_listener()
         await self._publish_self()
         if self._db_path is None:
@@ -183,7 +188,8 @@ class DeviceSync:
             chat_merge.set_active(True)
         if not any(t for t in self._tasks if not t.done()):
             self._tasks = [asyncio.create_task(self._capture_loop()), asyncio.create_task(self._dial_loop()),
-                           asyncio.create_task(self._repair_chats())]
+                           asyncio.create_task(self._repair_chats()),
+                           asyncio.create_task(provider_keys.changed_here())]
 
     async def _publish_self(self) -> None:
         me = self.home.identity()
@@ -322,6 +328,8 @@ class DeviceSync:
         self.last_error.pop(peer, None)
         self._remember(peer, synced=False)
         try:
+            # Every group key first, so whatever comes next opens there.
+            await channel.send({'t': 'keys', 'keys': await asyncio.to_thread(sealed.keys)})
             await channel.send({'t': 'have', 'v': await asyncio.to_thread(self.engine.vector),
                                 'needs': await asyncio.to_thread(self.engine.needs)})
             while True:
@@ -390,6 +398,22 @@ class DeviceSync:
         elif kind == 'ack':
             self.peer_vectors[peer] = _vector(msg.get('v'))
             self._remember(peer, synced=True)
+        elif kind == 'keys':
+            if await asyncio.to_thread(sealed.learn, msg.get('keys')):
+                await self._share_keys(but=peer)
+                # Values that couldn't be opened before: ask for them again.
+                needs = await asyncio.to_thread(self.engine.needs)
+                if needs:
+                    await channel.send({'t': 'need', 'items': [list(n) for n in needs]})
+
+    async def _share_keys(self, but: str | None = None) -> None:
+        """Tell the connected devices every group key, before anything sealed
+        with a new one goes to them."""
+        keys = await asyncio.to_thread(sealed.keys)
+        for peer, channel in list(self.channels.items()):
+            if peer != but:
+                with contextlib.suppress(Exception):
+                    await channel.send({'t': 'keys', 'keys': keys})
 
     async def _send_missing(self, peer: str, channel: wire.Channel, vector: dict[str, int]) -> None:
         sent = dict(vector)
@@ -900,6 +924,10 @@ class DeviceSync:
         channel = self.channels.pop(device_id, None)
         if channel:
             await channel.close()
+        # A new group key the removed device never gets: what's saved from
+        # now on is out of its reach.
+        await asyncio.to_thread(sealed.new_key)
+        await self._share_keys()
         self._wake.set()
 
     async def leave(self, user_id: str) -> list[str]:
@@ -979,6 +1007,7 @@ class DeviceSync:
                 await asyncio.to_thread(Engine(path, self.home.identity().id, '').teardown)
         self.engine = None
         self.home.leave_group()
+        await asyncio.to_thread(sealed.forget)
         settings = self._settings()
         settings.pop('routes', None)
         settings.pop('peers', None)

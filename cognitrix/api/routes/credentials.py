@@ -45,6 +45,8 @@ class CredentialBody(BaseModel):
     # Agents may type it into sign-in pages on all its sites, in their browser
     # (models/credential.py browser_hosts).
     use_in_browser: bool = False
+    # Kept on this device: it doesn't go to the person's other devices.
+    device_only: bool = False
 
 
 class CredentialUpdate(BaseModel):
@@ -52,6 +54,7 @@ class CredentialUpdate(BaseModel):
     allowed_hosts: list[str] | None = None
     header: str | None = None
     use_in_browser: bool | None = None
+    device_only: bool | None = None
     value: str | None = None
     username: str | None = None
     password: str | None = None
@@ -66,6 +69,7 @@ def _project(row: Any) -> dict[str, Any]:
         'hint': row.hint or '',
         'username': values.get('username', '') if row.kind == 'basic' else '',
         'last_used_at': row.last_used_at,
+        'device_only': bool(getattr(row, 'device_only', False)),
         'placeholder': '{{secret:' + row.name + '}}',
     })
     return data
@@ -155,6 +159,7 @@ async def add_credential(body: CredentialBody, ctx: AuthContext = Depends(jwt_on
         secret=seal_secret(values),
         hint=hint_for(values),
         browser_hosts=_sites(_hosts(body.allowed_hosts)) if body.use_in_browser else [],
+        device_only=body.device_only,
     )
     await row.save()
     forget_cached(owner)
@@ -168,6 +173,8 @@ async def update_credential(credential_id: str, body: CredentialUpdate, ctx: Aut
     changes: dict[str, Any] = {}
     if body.description is not None:
         changes['description'] = body.description.strip()[:500]
+    if body.device_only is not None:
+        changes['device_only'] = body.device_only
     if body.allowed_hosts is not None:
         changes['allowed_hosts'] = _hosts(body.allowed_hosts)
     if body.header is not None and row.kind == 'token':

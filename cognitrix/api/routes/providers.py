@@ -45,7 +45,7 @@ def _forget_cached_llms() -> None:
 
 def _key_row(provider: str) -> dict[str, Any]:
     from cognitrix.providers.base import _DEFAULT_BASE_URLS, _env_key
-    from cognitrix.providers.saved_keys import get_saved_key
+    from cognitrix.providers.saved_keys import device_only_providers, get_saved_key
 
     saved = get_saved_key(provider)
     if provider in KEYLESS:
@@ -60,15 +60,22 @@ def _key_row(provider: str) -> dict[str, Any]:
         'env_var': _env_key(provider, 'API_KEY'),
         'hint': f'…{saved[-4:]}' if source == 'saved' else None,
         'base_url': app_setting(_env_key(provider, 'BASE_URL')) or _DEFAULT_BASE_URLS.get(provider, ''),
+        # Kept on this device: not shared with the person's other devices.
+        'device_only': provider in device_only_providers(),
     }
 
 
 @providers_api.get('/keys')
 async def list_provider_keys(ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
     """Which providers have a key, and where it comes from. Never the key itself."""
+    from cognitrix.devices import provider_keys
+
     return {
         'providers': [_key_row(p) for p in KEY_PROVIDERS],
         'can_edit': await is_admin(ctx.user),
+        # In a device group: keys are shared with the person's other devices
+        # unless kept on this one.
+        'shared': await provider_keys.sharing(),
     }
 
 
@@ -108,6 +115,7 @@ async def save_provider_key(provider: str, body: KeyBody, ctx: AuthContext = Dep
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     _forget_cached_llms()
+    await _share()
     return _key_row(provider)
 
 
@@ -120,6 +128,37 @@ async def remove_provider_key(provider: str, ctx: AuthContext = Depends(jwt_only
         raise HTTPException(status_code=403, detail='Only an admin can change the engine\'s provider keys.')
     set_saved_key(provider, '')
     _forget_cached_llms()
+    await _share()
+    return _key_row(provider)
+
+
+async def _share() -> None:
+    """Pass a key change to the person's other devices (devices/provider_keys.py)."""
+    from cognitrix.devices import provider_keys
+
+    await provider_keys.changed_here()
+
+
+class DeviceOnlyBody(BaseModel):
+    device_only: bool
+
+
+@providers_api.put('/keys/{provider}/device-only')
+async def keep_provider_key_here(provider: str, body: DeviceOnlyBody,
+                                 ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    """Keep this provider's key on this device only, or share it again."""
+    from cognitrix.providers.saved_keys import set_device_only, set_shared_mark
+
+    provider = _known(provider)
+    if not await is_admin(ctx.user):
+        raise HTTPException(status_code=403, detail='Only an admin can change the engine\'s provider keys.')
+    set_device_only(provider, body.device_only)
+    if not body.device_only:
+        # Shared again: the key here counts as changed here, so it goes to
+        # the others rather than being replaced by theirs.
+        set_shared_mark(provider, None)
+        await _share()
+        _forget_cached_llms()
     return _key_row(provider)
 
 

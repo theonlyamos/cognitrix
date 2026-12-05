@@ -49,6 +49,7 @@ import time
 from collections.abc import Iterable
 from typing import Any
 
+from cognitrix.devices import sealed
 from cognitrix.devices.tables import (
     AGENT_REF_COLUMNS,
     AGENT_REF_LISTS,
@@ -372,7 +373,17 @@ class Engine:
     def _outgoing(self, rule: Rule, column: str, value: Any) -> Any:
         if column == rule.owner and value == self.owner:
             return ME
+        if column in rule.sealed:
+            return sealed.outgoing(value)
         return strip_server_keys(rule.table, column, value)
+
+    def _digest(self, rule: Rule, column: str, stored: Any) -> str:
+        """What tells whether a stored column changed since it last went out.
+        A sealed column is sealed afresh each time it goes: its plain value
+        decides (keyed, see devices/sealed.py)."""
+        if column in rule.sealed:
+            return sealed.stored_digest(stored)
+        return vhash(self._outgoing(rule, column, stored))
 
     def _incoming(self, rule: Rule, column: str, value: Any, single: bool) -> Any:
         """A value from another device as it is stored here; SKIP when it may
@@ -538,11 +549,11 @@ class Engine:
         for column in row.keys():
             if column in SKIP_ALWAYS or column in rule.local:
                 continue
-            value = self._outgoing(rule, column, row[column])
-            digest = vhash(value)
+            digest = self._digest(rule, column, row[column])
             prev = fields.get(column)
             if prev and prev[0] == digest:
                 continue
+            value = self._outgoing(rule, column, row[column])
             stamp = stamp or self.tick(conn)
             size, tail = None, ''
             change: dict[str, Any] = {'v': value}
@@ -764,6 +775,20 @@ class Engine:
                 conn.execute('DELETE FROM syncneeds WHERE tbl=? AND row_id=? AND col=?', (table, row_id, column))
             if 'v' not in change or prev_stamp >= stamp:
                 continue
+            if column in rule.sealed:
+                try:
+                    value, digest = sealed.incoming(change['v']), sealed.wire_digest(change['v'])
+                except sealed.Unreadable:
+                    # Sealed with a group key this device hasn't heard of
+                    # yet: ask for it whole again (sealed with a key both
+                    # have by then).
+                    needs.append((table, row_id, column))
+                    conn.execute('INSERT OR IGNORE INTO syncneeds (tbl, row_id, col) VALUES (?, ?, ?)',
+                                 (table, row_id, column))
+                    continue
+                fields[column] = [digest, stamp, entry['o'], None, '']
+                changes[column] = value
+                continue
             value = self._incoming(rule, column, change['v'], single)
             if value is SKIP:
                 continue
@@ -798,6 +823,9 @@ class Engine:
         if current is not None:
             for column in current.keys():
                 if column in SKIP_ALWAYS or column in rule.local or column in fields:
+                    continue
+                if column in rule.sealed:
+                    fields[column] = [self._digest(rule, column, current[column]), '0', '', None, '']
                     continue
                 value = self._outgoing(rule, column, current[column])
                 items = parse_list(value) if column in rule.lists else None

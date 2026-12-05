@@ -63,16 +63,42 @@ pairing and syncing over the tailnet work there too.
 ## What syncs and what stays on each device
 
 Syncs: agents, teams, projects, personal skills, chats and their messages,
-chat search, memories and memory cards, memory and theme settings.
+chat search, memories and memory cards, memory and theme settings, saved
+sign-ins, and the provider keys of **Settings › Models and keys**.
 
 Stays on each device: working folders and their paths, the sandbox, coding
 agent CLI sign-ins, running processes, which computer a chat runs on and the
 sites and tools allowed for that chat, incognito chats, a public link's
 visitor chats, and sharing on a server (an agent shared with everyone there,
 memory shared with the team): those mean other people on that install. A
-provider key the server holds or held (Settings › Models and keys, including
-one since replaced) stays too, in sub-agents as well; each device uses its
-own. A key you typed for an agent goes with the agent.
+key you typed for an agent goes with the agent.
+
+## Keys and saved sign-ins
+
+Saved sign-ins and provider keys go to your other devices sealed with the
+group key: a key only the devices of your group hold, made when the group is.
+On each device they are kept sealed with that install's own key as before,
+and they never sit in the sync log (which keeps changes for devices that are
+away) any other way than sealed for the group.
+
+To keep one on a single device, choose **Keep on this device only** on the
+sign-in, or **Keep here only** next to the provider key. It then doesn't go
+to your other devices, and theirs doesn't replace it. A sign-in kept here
+wins over one of the same name from another device. Turning it on later stops
+sharing its changes; a copy already on another device stays there until you
+remove it there.
+
+When two devices have a different key for the same provider, the newest
+change wins on both, as with anything else. Removing a key on one device
+removes it on the others, unless they keep their own.
+
+Provider keys are shared only where they are your own: on an install with
+just you, or one where you are an admin. On a team server they belong to
+whoever runs it, so they stay there.
+
+Removing a device makes a new group key that the removed device never gets,
+so what you save or change after that is out of its reach. What it already
+had, it keeps: replace any key you don't want it to have.
 
 When two devices change the same thing while apart, each field keeps the newest
 change. Chat messages from both devices are all kept, in the same order on
@@ -100,6 +126,6 @@ devices that were offline then are named, so you can remove it on each of them
 ## Not yet
 
 Coming in the next phases: choosing which device runs a chat turn, task home
-devices with take-over, files, keys and saved sign-ins sealed for the group,
-using a paired device as a computer, and moving today's paired PCs over. Until
+devices with take-over, a chat's own files fetched from the device that has
+them, using a paired device as a computer, and moving today's paired PCs over. Until
 then [Pair your PC](pair-your-pc.md) still works as before.

@@ -68,4 +68,15 @@ describe('CredentialsCard', () => {
       description: 'GitHub API', allowed_hosts: ['api.github.com'], header: '', use_in_browser: true,
     }));
   });
+
+  it('keeping a sign-in on this device only is a choice the person makes', async () => {
+    lib.updateCredential.mockResolvedValue(github);
+    render(<CredentialsCard />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /Keep on this device only/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(lib.updateCredential).toHaveBeenCalledWith('c1', {
+      description: 'GitHub API', allowed_hosts: ['api.github.com'], header: '', device_only: true,
+    }));
+  });
 });

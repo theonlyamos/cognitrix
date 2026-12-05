@@ -28,9 +28,9 @@ Sharing grants (an agent shared with everyone on a server, a memory shared
 with the team) are about the people on one install, so they stay local: the
 same flag would mean a different audience on another install.
 
-Tables not listed here stay on their device. Phase 1 covers agents, teams,
-projects, personal skills, chats, memory and the settings below; tasks,
-apps, artifacts, files and keys come in later phases.
+Tables not listed here stay on their device. Agents, teams, projects, personal
+skills, chats, memory, the settings below, saved sign-ins and provider
+keys sync; apps, artifacts and files stay on their device.
 """
 from __future__ import annotations
 
@@ -60,6 +60,9 @@ class Rule:
     ownerless: bool = False
     match_key: Callable[[dict[str, Any]], str] | None = None
     skip_if: tuple[str, ...] = ()
+    # Columns holding a value sealed with this install's secret box (a saved
+    # sign-in): they travel sealed with the group key (devices/sealed.py).
+    sealed: frozenset[str] = field(default_factory=frozenset)
 
 
 @cache
@@ -217,6 +220,13 @@ RULES: dict[str, Rule] = {r.table: r for r in (
     Rule('memory_profiles', owner='user_id', singleton=True),
     Rule('memory_settings', owner='user_id', singleton=True),
     Rule('theme_settings', owner='user_id', singleton=True),
+    # Saved sign-ins, sealed for the group on the way (devices/sealed.py). One
+    # kept on this device only never leaves it; when it was used last is the
+    # device's own. Two devices that saved one by the same name end with one.
+    Rule('credentials', owner='owner_id', sealed=frozenset({'secret'}), local=frozenset({'last_used_at'}),
+         match=('name',), skip_if=('device_only',)),
+    # Provider keys of Settings › Models and keys (devices/provider_keys.py).
+    Rule('shared_provider_keys', owner='owner_id', sealed=frozenset({'secret'}), match=('provider',)),
 )}
 
 

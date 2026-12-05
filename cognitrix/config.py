@@ -483,6 +483,7 @@ async def _ensure_schema():
     from cognitrix.models.chat_channel import ChannelDelivery, ChannelThread, ChatChannel
     from cognitrix.models.computer_app import ComputerAppPermission
     from cognitrix.models.credential import Credential
+    from cognitrix.models.shared_provider_key import SharedProviderKey
     from cognitrix.models.invite import Invite
     from cognitrix.models.mcp_server import MCPServer
     from cognitrix.models.memory import Memory, MemorySettings
@@ -576,6 +577,7 @@ async def _ensure_schema():
         ChannelThread,
         ChannelDelivery,
         Credential,
+        SharedProviderKey,
         Memory,
         MemorySettings,
         ThemeSettings,

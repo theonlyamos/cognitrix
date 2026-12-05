@@ -3,7 +3,7 @@ import { errorMessage } from '@/lib/api';
 import { Input } from '@/lib/components/ui/input';
 import { KEY_URLS, PROVIDER_LABELS } from '@/lib/providers';
 import {
-  listProviderKeys, removeProviderKey, saveProviderKey, testProviderKey,
+  keepProviderKeyHere, listProviderKeys, removeProviderKey, saveProviderKey, testProviderKey,
   type ProviderKey, type ProviderKeyList,
 } from '@/lib/providerKeys';
 import { Group, SettingRow, StatusPill, buttonClass, primaryButtonClass, quietButtonClass } from './ui';
@@ -23,11 +23,13 @@ function Status({ row }: { row: ProviderKey }) {
   }
 }
 
-function ProviderRow({ row, canEdit, onChange }: { row: ProviderKey; canEdit: boolean; onChange: (next: ProviderKey) => void }) {
+function ProviderRow({ row, canEdit, shared, onChange }: {
+  row: ProviderKey; canEdit: boolean; shared: boolean; onChange: (next: ProviderKey) => void;
+}) {
   const label = PROVIDER_LABELS[row.id] ?? row.id;
   const [adding, setAdding] = useState(false);
   const [key, setKey] = useState('');
-  const [busy, setBusy] = useState<'save' | 'test' | 'remove' | null>(null);
+  const [busy, setBusy] = useState<'save' | 'test' | 'remove' | 'here' | null>(null);
   const [result, setResult] = useState<Result | null>(null);
 
   const test = async () => {
@@ -70,10 +72,27 @@ function ProviderRow({ row, canEdit, onChange }: { row: ProviderKey; canEdit: bo
     }
   };
 
+  const keepHere = async (on: boolean) => {
+    setBusy('here');
+    setResult(null);
+    try {
+      onChange(await keepProviderKeyHere(row.id, on));
+    } catch (e) {
+      setResult({ ok: false, message: errorMessage(e, tr('ui.settings.providerKeys.couldNotSaveTheKey')) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const detail = (
     <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
       <Status row={row} />
       {row.source === 'saved' && row.hint && <span className="font-mono text-[11.5px]">{row.hint}</span>}
+      {shared && row.source === 'saved' && (
+        <span className="text-[11.5px] text-fg-dim">
+          {row.device_only ? tr('ui.settings.providerKeys.onThisDeviceOnly') : tr('ui.settings.providerKeys.sharedWithYourDevices')}
+        </span>
+      )}
       {row.source === 'local' && <span className="font-mono text-[11.5px]">{row.base_url.replace(/^https?:\/\//, '').replace(/\/v1\/?$/, '')}</span>}
     </span>
   );
@@ -94,6 +113,12 @@ function ProviderRow({ row, canEdit, onChange }: { row: ProviderKey; canEdit: bo
         )}
         {editable && row.source === 'saved' && !adding && (
           <>
+            {shared && (
+              <button type="button" onClick={() => void keepHere(!row.device_only)} disabled={!!busy} className={quietButtonClass}
+                title={tr('ui.settings.providerKeys.keepHereTitle')}>
+                {row.device_only ? tr('ui.settings.providerKeys.shareWithMyDevices') : tr('ui.settings.providerKeys.keepOnThisDevice')}
+              </button>
+            )}
             <button type="button" onClick={() => setAdding(true)} disabled={!!busy} className={quietButtonClass}>{tr('ui.settings.providerKeys.replace')}</button>
             <button type="button" onClick={remove} disabled={!!busy} className={quietButtonClass}>
               {busy === 'remove' ? tr('ui.settings.providerKeys.removing') : tr('ui.settings.providerKeys.remove')}
@@ -161,7 +186,7 @@ export function ProviderKeys() {
     <>
       <Group>
         {list.providers.map((row) => (
-          <ProviderRow key={row.id} row={row} canEdit={list.can_edit} onChange={replace} />
+          <ProviderRow key={row.id} row={row} canEdit={list.can_edit} shared={Boolean(list.shared)} onChange={replace} />
         ))}
       </Group>
       <p className="mt-3 max-w-[70ch] text-[12px] leading-relaxed text-fg-dim">
