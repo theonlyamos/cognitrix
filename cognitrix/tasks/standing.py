@@ -23,8 +23,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from odbms import Model
-
+from cognitrix.db import Model
 from cognitrix.tasks.automation import FMT, utcnow, utcnow_str
 
 logger = logging.getLogger('cognitrix.log')

@@ -13,6 +13,9 @@ from cognitrix.tasks.events import TaskRunEvent
 from cognitrix.tasks.repository import RunRepository, _insert_with_explicit_id
 from cognitrix.tasks.run import TaskRun, TaskRunHead, TaskRunStatus
 
+# Task runs need a relational database: the run repository refuses MongoDB.
+pytestmark = pytest.mark.relational
+
 _CTX = AuthContext(user=SimpleNamespace(id='user-1'), api_key=None)
 
 
@@ -20,16 +23,14 @@ _CTX = AuthContext(user=SimpleNamespace(id='user-1'), api_key=None)
 async def task_delete_db(tmp_path):
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
 
     database = str(tmp_path / "task-delete.db")
     if hasattr(DBMS, "initialize_async"):
         await DBMS.initialize_async("sqlite", database=database)
     else:
         DBMS.initialize("sqlite", database=database)
-    _patch_odbms_sqlite()
     for model in (Task, TaskRun, TaskRunHead, TaskRunEvent):
-        create = getattr(model, "_create_table_async", None) or model.create_table
+        create = model.create_table_async
         await create()
 
 
@@ -389,11 +390,3 @@ async def test_head_tombstone_blocks_enqueue_and_delete_repairs_task_row(
     assert stored.deleted_at == "2030-01-01 00:00:00"
 
 
-def test_task_schema_migration_includes_tombstone_column():
-    from cognitrix.config import (
-        _TASK_MIGRATION_COLUMNS,
-        _TASKRUN_HEAD_MIGRATION_COLUMNS,
-    )
-
-    assert ("deleted_at", "TEXT") in _TASK_MIGRATION_COLUMNS
-    assert ("deleted_at", "TEXT") in _TASKRUN_HEAD_MIGRATION_COLUMNS

@@ -28,14 +28,10 @@ from cognitrix.tools.utils import ToolExecutionContext, reset_execution_context,
 async def db(tmp_path, monkeypatch):
     from odbms import DBMS
 
-    from cognitrix.config import _ensure_schema, _patch_odbms_sqlite
+    from cognitrix.config import _ensure_schema
 
     db_file = str(tmp_path / 'paired.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
+    await DBMS.initialize_async('sqlite', database=db_file)
     await _ensure_schema()
     monkeypatch.setenv('COGNITRIX_PAIRED_CONFIG', str(tmp_path / 'pc' / 'paired.json'))
     monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
@@ -646,24 +642,6 @@ async def test_edits_on_the_pc_can_be_undone_from_the_chat(server, tmp_path, mon
             assert (await http.get('/api/v1/computer/devices/chats/s1/changes')).json()['changes'] == []
     finally:
         await connector.stop()
-
-
-async def test_an_older_database_gets_the_sent_tasks_column(tmp_path):
-    from odbms import DBMS
-
-    from cognitrix.config import _ensure_schema, _patch_odbms_sqlite
-
-    db_file = str(tmp_path / 'old.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
-    await DBMS.Database.query('CREATE TABLE paireddevices (id TEXT PRIMARY KEY, user_id TEXT, name TEXT)')
-    await _ensure_schema()
-    cursor = await DBMS.Database.query('PRAGMA table_info(paireddevices)')
-    rows = cursor.fetchall() if hasattr(cursor, 'fetchall') else cursor
-    assert 'sent_tasks' in {r[1] for r in rows}
 
 
 async def test_a_task_step_waits_for_its_pc_before_the_step_clock_starts(db, monkeypatch):

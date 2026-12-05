@@ -1,9 +1,7 @@
 import asyncio
-import inspect
 import json
 import logging
-from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
@@ -12,12 +10,14 @@ from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
 from cognitrix.agents.access import can_edit, can_view, is_admin
+from cognitrix.artifact_pages.guidance import RESULT_ARTIFACT_MODES
 from cognitrix.artifacts import absolute_path, bound_task_run_artifact
 from cognitrix.common.security import AuthContext, crud_scope, get_auth_context, require
+from cognitrix.db import sql
 from cognitrix.session_ownership import principal_key
 from cognitrix.tasks import Task
-from cognitrix.tasks.base import TaskStatus
 from cognitrix.tasks.automation import WAKE_FIELDS, validate_automation_fields
+from cognitrix.tasks.base import TaskStatus
 from cognitrix.tasks.budget import TaskBudget, stable_actor_key
 from cognitrix.tasks.events import event_payload, events_after, step_tool_calls
 from cognitrix.tasks.repository import (
@@ -26,7 +26,6 @@ from cognitrix.tasks.repository import (
     TaskDeleted,
     UnsupportedDurableTaskBackend,
 )
-from cognitrix.artifact_pages.guidance import RESULT_ARTIFACT_MODES
 from cognitrix.tasks.results import StepResult, canonical_artifact_ref
 from cognitrix.tasks.run import (
     TaskRun,
@@ -34,8 +33,7 @@ from cognitrix.tasks.run import (
     TaskRunStatus,
     run_acl_allowed,
 )
-from cognitrix.tasks.scheduler import (SCHEDULE_FIELDS, compute_next_run,
-                                       normalize_schedule_at, validate_schedule)
+from cognitrix.tasks.scheduler import SCHEDULE_FIELDS, compute_next_run, normalize_schedule_at, validate_schedule
 from cognitrix.tasks.step import TaskRunStep
 
 from ...celery_worker import broker_available, ensure_local_worker, run_task
@@ -84,7 +82,9 @@ async def _existing(lookup):
     try:
         return await lookup
     except Exception as exc:
-        if 'no such table' in str(exc).lower():
+        text = str(exc).lower()
+        # How SQLite, PostgreSQL and MySQL each say the table is not there.
+        if 'no such table' in text or 'does not exist' in text or "doesn't exist" in text:
             return None
         raise
 
@@ -179,7 +179,7 @@ async def _update_existing_task_if_live(task: Task) -> int:
 
     # Preserve the validation, computed-field, timestamp, and hook lifecycle
     # of Model.save while replacing only its unsafe id-only UPDATE.
-    await task._run_hooks(task._before_save_hooks)
+    await task._run_hooks('before_save')
     task.validate_fields()
     task.compute_fields()
     task.updated_at = datetime.now()
@@ -212,22 +212,22 @@ async def _update_existing_task_if_live(task: Task) -> int:
             parameter = f"set_{field}"
             assignments.append(f"{field} = {marker(parameter)}")
             params[parameter] = value
-        cursor = await database.query(
+        changed = await sql.run(
             f"UPDATE {Task.table_name()} SET {', '.join(assignments)} "
             f"WHERE id = {marker('task_id')} "
             "AND deleted_at IS NULL "
             f"AND NOT EXISTS (SELECT 1 FROM {TaskRunHead.table_name()} "
             f"WHERE id = {marker('task_id')} AND deleted_at IS NOT NULL)",
             params,
+            database=database,
         )
-        changed = int(getattr(cursor, "rowcount", 0) or 0)
     else:
         raise RuntimeError(
             f"Atomic task edits are unsupported for database {dbms!r}"
         )
 
     if changed == 1:
-        await task._run_hooks(task._after_save_hooks)
+        await task._run_hooks('after_save')
     return int(changed or 0)
 
 
@@ -339,36 +339,9 @@ async def _run_summary(
     return data
 
 
-async def _cursor_records(cursor) -> list[dict]:
-    """Materialize a portable ODBMS cursor while its connection is live."""
-    if cursor is None:
-        return []
-    description = getattr(cursor, 'description', None)
-    rows = cursor.fetchall() if hasattr(cursor, 'fetchall') else cursor
-    if inspect.isawaitable(rows):
-        rows = await rows
-    columns = [item[0] for item in (description or [])]
-    records = []
-    for row in rows or []:
-        if isinstance(row, Mapping):
-            records.append(dict(row))
-            continue
-        try:
-            records.append(dict(row))
-        except (TypeError, ValueError):
-            records.append(dict(zip(columns, row)))
-    return records
-
-
 async def _relational_records(database, statement: str, params: dict) -> list[dict]:
-    """Fetch before PostgreSQL/MySQL pooled cursors release their lease."""
-    pool = getattr(database, '_pool', None)
-    if pool is None:
-        return await _cursor_records(await database.query(statement, params))
-    async with pool.acquire() as connection:
-        async with connection.cursor() as cursor:
-            await cursor.execute(statement, params)
-            return await _cursor_records(cursor)
+    """Rows of a raw statement, each a dict by column name."""
+    return await sql.fetch(statement, params, database=database)
 
 
 def _sql_parameter(dbms: str, name: str) -> str:
@@ -472,12 +445,12 @@ async def _task_run_step_rows(run_ids: list[str]) -> list[TaskRunStep]:
     database = DBMS.Database
     dbms = getattr(database, 'dbms', '')
     if dbms == 'mongodb':
-        # MongoDB treats limit=0 as unbounded. The run-id predicate still
-        # bounds this read to the selected history page.
+        # No limit: the run-id predicate bounds this read to the selected
+        # history page.
         rows = await database.find(
             TaskRunStep.table_name(),
             {'run_id': {'$in': run_ids}},
-            limit=0,
+            limit=None,
             sort=[('run_id', 1), ('step_index', 1)],
         )
     elif dbms in ('sqlite', 'postgresql', 'mysql'):
@@ -1039,7 +1012,7 @@ async def _enqueue_task_start(
                 'status': TaskRunStatus.FAILED.value,
                 'error_code': 'queue_publish_failed',
                 'error': 'task queue publication failed',
-                'completed_at': datetime.now(timezone.utc).replace(tzinfo=None).strftime('%Y-%m-%d %H:%M:%S'),
+                'completed_at': datetime.now(UTC).replace(tzinfo=None).strftime('%Y-%m-%d %H:%M:%S'),
             },
             expected_statuses={TaskRunStatus.QUEUED},
         )
@@ -1221,7 +1194,7 @@ async def toggle_schedule(task_id: str, body: ScheduleToggle,
                 raise HTTPException(status_code=422, detail="This task works in a browser, whose schedule an API "
                                                             "key can't switch on. Switch it on while signed in.")
         if task.schedule_at and datetime.fromisoformat(task.schedule_at) <= \
-                datetime.now(timezone.utc).replace(tzinfo=None):
+                datetime.now(UTC).replace(tzinfo=None):
             raise HTTPException(status_code=422, detail="schedule_at is in the past; set a new time")
         requested_by, _actor_key = _run_identity(ctx)
         authority_kind, authority_id = _run_authority(ctx)
@@ -1405,7 +1378,7 @@ async def soft_delete_task(task: Task) -> None:
     """Tombstone a task and stop its schedule. Raises ActiveRunExists while a
     run is queued or running. Safe to repeat: a second call repairs a crash
     between the authoritative head tombstone and the Task row update."""
-    requested_deleted_at = task.deleted_at or datetime.now(timezone.utc).replace(
+    requested_deleted_at = task.deleted_at or datetime.now(UTC).replace(
         tzinfo=None
     ).strftime('%Y-%m-%d %H:%M:%S')
     head = await RunRepository().tombstone_task(

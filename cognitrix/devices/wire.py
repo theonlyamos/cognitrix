@@ -44,7 +44,9 @@ from spake2.spake2 import SPAKEError
 
 from cognitrix.devices.identity import Identity, b64, device_id_for, unb64, verify
 
-PROTO = 'cognitrix-devices/1'
+# 2: tables renamed and values stored differently (odbms 0.6), so a device on
+# 1 can't apply these changes and is told to update.
+PROTO = 'cognitrix-devices/2'
 MAX_MESSAGE = 64 * 1024 * 1024
 HANDSHAKE_TIMEOUT_S = 20
 

@@ -16,22 +16,23 @@ from cognitrix.tasks.repository import (
 )
 from cognitrix.tasks.run import TaskRun, TaskRunHead, TaskRunStatus
 
+# Task runs need a relational database: the run repository refuses MongoDB.
+pytestmark = pytest.mark.relational
+
 
 @pytest.fixture
 async def repository_db(tmp_path):
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
 
     db_file = str(tmp_path / "task-run-head-reconciliation.db")
     if hasattr(DBMS, "initialize_async"):
         await DBMS.initialize_async("sqlite", database=db_file)
     else:
         DBMS.initialize("sqlite", database=db_file)
-    _patch_odbms_sqlite()
 
     for model in (TaskRun, TaskRunHead):
-        create = getattr(model, "_create_table_async", None) or model.create_table
+        create = model.create_table_async
         await create()
 
 
@@ -46,8 +47,9 @@ async def _legacy_run(
         _id=run_id,
         task_id=task_id,
         status=status,
-        created_at=created_at,
-        updated_at=created_at,
+        # Stored without an offset, like the rows odbms writes.
+        created_at=created_at.replace(tzinfo=None),
+        updated_at=created_at.replace(tzinfo=None),
     )
     run.id = run_id
     await _insert_with_explicit_id(TaskRun, run)
@@ -147,6 +149,7 @@ async def test_head_reconciliation_is_idempotent(repository_db):
     assert first.version == second.version
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.asyncio
 async def test_concurrent_startup_reconciliation_and_enqueue_serialize_on_sqlite(
     repository_db,
@@ -266,7 +269,6 @@ async def test_initialize_database_reconciles_heads_before_outboxes(monkeypatch)
             "initialize",
             lambda *_args, **_kwargs: calls.append("initialize"),
         )
-    monkeypatch.setattr(config, "_patch_odbms_sqlite", lambda: None)
     monkeypatch.setattr(config, "_ensure_schema", ensure_schema)
     monkeypatch.setattr(RunRepository, "reconcile_heads", reconcile_heads)
     monkeypatch.setattr(RunRepository, "recover_outboxes", recover_outboxes)
@@ -312,7 +314,6 @@ async def test_initialize_database_skips_head_reconciliation_for_mongodb(monkeyp
         calls.append("outboxes")
         return []
 
-    monkeypatch.setattr(config, "_patch_odbms_sqlite", lambda: None)
     monkeypatch.setattr(config, "_ensure_schema", ensure_schema)
     monkeypatch.setattr(RunRepository, "reconcile_heads", reconcile_heads)
     monkeypatch.setattr(RunRepository, "recover_outboxes", recover_outboxes)

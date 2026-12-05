@@ -72,8 +72,8 @@ async def notes(monkeypatch):
     from cognitrix.knowledge import store
     from cognitrix.knowledge.models import KnowledgeCollection, KnowledgeDocument
 
-    await KnowledgeCollection._create_table_async()
-    await KnowledgeDocument._create_table_async()
+    await KnowledgeCollection.create_table_async()
+    await KnowledgeDocument.create_table_async()
     kept = {}
 
     async def add(collection_id, document_id, name, pieces):
@@ -394,7 +394,7 @@ async def test_lessons_are_kept_for_the_agent_and_shared_in_its_team(tmp_path):
 
     await _initialize_routes_db(tmp_path)
     for model in (Memory, MemoryChange, MemoryProfile, MemorySettings, review.LearnedItem, Team):
-        await model._create_table_async()
+        await model.create_table_async()
     await saved.save_settings('u1', auto_save='auto')
     work = review.Work('chat', 's1', 'Report', 'x', None, agent_id='a1')
     plan = review.parse_reply('{"summary": "s", "completed": true, "lessons": '

@@ -15,7 +15,7 @@ async def test_export_holds_only_the_persons_own_data_and_no_keys(tmp_path):
 
     await _initialize_routes_db(tmp_path)
     for model in (Agent, Task, Team, Memory, MemorySettings):
-        await model._create_table_async()
+        await model.create_table_async()
 
     mine = Agent(name='Mine', system_prompt='Be kind.', owner_id='user-1',
                  llm=LLM(provider='ollama', model='llama3', api_key='sk-very-secret'))

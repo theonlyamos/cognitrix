@@ -1,15 +1,14 @@
 import asyncio
-import inspect
 import json
 import logging
 import time
 from collections import defaultdict, deque
-from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from odbms import Model
 from pydantic import Field
+
+from cognitrix.db import Model, sql
 
 logger = logging.getLogger('cognitrix.log')
 
@@ -54,37 +53,6 @@ def event_payload(event: TaskRunEvent) -> dict[str, Any]:
     }
 
 
-async def _cursor_records(cursor) -> list[dict[str, Any]]:
-    if cursor is None:
-        return []
-    description = getattr(cursor, 'description', None)
-    rows = cursor.fetchall() if hasattr(cursor, 'fetchall') else cursor
-    if inspect.isawaitable(rows):
-        rows = await rows
-    columns = [item[0] for item in (description or [])]
-    records = []
-    for row in rows or []:
-        if isinstance(row, Mapping):
-            records.append(dict(row))
-            continue
-        try:
-            records.append(dict(row))
-        except (TypeError, ValueError):
-            records.append(dict(zip(columns, row)))
-    return records
-
-
-async def _relational_event_page(database, statement, params) -> list[dict]:
-    """Fetch before pooled ODBMS cursors leave their connection lease."""
-    pool = getattr(database, '_pool', None)
-    if pool is None:
-        return await _cursor_records(await database.query(statement, params))
-    async with pool.acquire() as connection:
-        async with connection.cursor() as cursor:
-            await cursor.execute(statement, params)
-            return await _cursor_records(cursor)
-
-
 async def events_after(
     run_id: str,
     sequence: int,
@@ -111,20 +79,15 @@ async def events_after(
             sort=[('sequence', 1)],
         )
     elif dbms in ('sqlite', 'postgresql', 'mysql'):
-        marker = ':' if dbms == 'sqlite' else '%('
-        suffix = '' if dbms == 'sqlite' else ')s'
-
-        def parameter(name: str) -> str:
-            return f'{marker}{name}{suffix}'
-
-        rows = await _relational_event_page(
-            database,
+        parameter = sql.marker(dbms)
+        rows = await sql.fetch(
             f'SELECT * FROM {TaskRunEvent.table_name()} '
             f'WHERE run_id = {parameter("run_id")} '
             f'AND sequence > {parameter("sequence")} '
             'ORDER BY sequence ASC '
             f'LIMIT {parameter("limit")}',
             {'run_id': run_id, 'sequence': sequence, 'limit': limit},
+            database=database,
         )
     else:
         raise RuntimeError(

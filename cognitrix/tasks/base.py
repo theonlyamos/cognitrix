@@ -2,10 +2,10 @@ import logging
 from enum import Enum
 from typing import Any, TypeAlias
 
-from odbms import Model
 from pydantic import Field, validator
 
 from cognitrix.agents.base import Agent
+from cognitrix.db import Model
 from cognitrix.sessions.base import Session
 
 logger = logging.getLogger('cognitrix.log')

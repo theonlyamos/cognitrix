@@ -32,8 +32,8 @@ async def kb(tmp_path, monkeypatch):
     from cognitrix.knowledge.models import KnowledgeCollection, KnowledgeDocument
 
     await _initialize_routes_db(tmp_path)
-    await KnowledgeCollection._create_table_async()
-    await KnowledgeDocument._create_table_async()
+    await KnowledgeCollection.create_table_async()
+    await KnowledgeDocument.create_table_async()
     client = chromadb.PersistentClient(path=str(tmp_path / 'kb'), settings=Settings(anonymized_telemetry=False))
     monkeypatch.setattr(store, '_client', client)
     monkeypatch.setattr(store, '_embed', _fake_embed)

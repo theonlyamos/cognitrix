@@ -24,15 +24,11 @@ DEMO = str(Path(__file__).parent / 'fixtures' / 'mcp_apps_demo.py')
 async def db(tmp_path, monkeypatch):
     from odbms import DBMS
 
-    from cognitrix.config import _ensure_schema, _patch_odbms_sqlite, settings
+    from cognitrix.config import _ensure_schema, settings
     from cognitrix.mcp import app_views
 
     db_file = str(tmp_path / 'views.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
+    await DBMS.initialize_async('sqlite', database=db_file)
     await _ensure_schema()
     monkeypatch.setattr(settings, 'workdir', tmp_path)
     app_views._html_cache.clear()

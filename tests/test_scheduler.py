@@ -37,16 +37,11 @@ async def test_task_schedule_sqlite_roundtrip(tmp_path):
     """Schedule fields + CAS claim through the actual sqlite adapter."""
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
 
     db_file = str(tmp_path / 'sched-test.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
+    await DBMS.initialize_async('sqlite', database=db_file)
 
-    create = getattr(Task, '_create_table_async', None) or Task.create_table
+    create = Task.create_table_async
     await create()
 
     t = Task(title='sched', description='d', schedule_interval=300,
@@ -164,17 +159,12 @@ def test_next_run_none_without_schedule():
 async def sched_db(tmp_path):
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
 
     db_file = str(tmp_path / 'tick-test.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
+    await DBMS.initialize_async('sqlite', database=db_file)
     from cognitrix.tasks.run import TaskRun, TaskRunHead
     for model in (Task, TaskRun, TaskRunHead):
-        create = getattr(model, '_create_table_async', None) or model.create_table
+        create = model.create_table_async
         await create()
 
 
@@ -505,6 +495,7 @@ async def test_toggle_enable_write_key_403(sched_db):
     assert exc.value.status_code == 403
 
 
+@pytest.mark.relational
 async def test_enqueue_partial_write_preserves_concurrent_claim(sched_db, monkeypatch):
     """_enqueue_task_start must not full-row-save: a concurrent scheduler
     claim (next_run_at advance) written between fetch and start survives."""
@@ -528,6 +519,7 @@ async def test_enqueue_partial_write_preserves_concurrent_claim(sched_db, monkey
     assert fresh.next_run_at == '2030-06-01 12:05:00'  # claim survived
 
 
+@pytest.mark.relational
 async def test_enqueue_persists_queued_run_before_publish_and_records_job_id(
     sched_db,
     monkeypatch,
@@ -591,6 +583,7 @@ async def test_enqueue_persists_queued_run_before_publish_and_records_job_id(
     assert fresh_task.pid == 'celery-run-1'
 
 
+@pytest.mark.relational
 async def test_enqueue_failure_terminalizes_precreated_run_without_starting_task(
     sched_db,
     monkeypatch,

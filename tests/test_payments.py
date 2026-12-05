@@ -20,19 +20,14 @@ def _ctx(user='u1'):
 async def pay(tmp_path, monkeypatch):
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
     from cognitrix.models.credential import Credential
     from cognitrix.payments import service
     from cognitrix.payments.models import MODELS
 
     db_file = str(tmp_path / 'p.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
+    await DBMS.initialize_async('sqlite', database=db_file)
     for model in (*MODELS, Credential):
-        create = getattr(model, '_create_table_async', None) or model.create_table
+        create = model.create_table_async
         await create()
     alerts = []
 

@@ -516,8 +516,10 @@ _block_cache: OrderedDict[tuple[str, str, str, int], tuple[str, str]] = OrderedD
 def _fingerprint(rows: list[Memory]) -> str:
     # The text itself, not its timestamp: a correction made within the same
     # second as the last save must still replace the old fact.
+    # Ordered by id: a database may hand the same rows back in another order
+    # (PostgreSQL does after an update), and that is not a change.
     digest = hashlib.sha256()
-    for r in rows:
+    for r in sorted(rows, key=lambda row: str(row.id)):
         digest.update(f"{r.id}\x1f{int(bool(r.pinned))}\x1f{r.scope}\x1f{r.content}\x1e".encode('utf-8', 'replace'))
     return digest.hexdigest()
 
@@ -691,19 +693,13 @@ async def undo(change: MemoryChange, *, by: str = 'person') -> Memory | None:
         existing = list(await Memory.find({'user_id': str(change.user_id)}) or [])
         if len(existing) >= MAX_PER_USER:
             raise UndoError(f'You already have {MAX_PER_USER} memories. Forget one first.')
-        restored = Memory(user_id=str(change.user_id), **{k: v for k, v in fields.items() if v is not None})
-        await restored.save()
-        if not restored.id:
-            restored = await Memory.find_one({'user_id': str(change.user_id), 'content': fields.get('content'),
-                                              'updated': fields['updated']}) or restored
-        # Bring it back under its old id, so earlier history entries still point at it.
+        # It comes back under its old id when that is free, so earlier history
+        # entries still point at it.
         old_id = str(change.memory_id)
-        if restored.id and str(restored.id) != old_id and await Memory.get(old_id) is None:
-            try:
-                await Memory.update_one({'id': restored.id}, {'id': old_id})
-                restored = await Memory.get(old_id) or restored
-            except Exception:
-                logger.debug('Could not restore memory %s under its old id', old_id, exc_info=True)
+        restored = Memory(user_id=str(change.user_id), **{k: v for k, v in fields.items() if v is not None})
+        if await Memory.get(old_id) is None:
+            restored.id = old_id
+        await restored.save()
     await _record(change.user_id, str(restored.id), 'update' if current is not None else 'create',
                   current, restored, by=by, note=f'Undid change {change.id}')
     await MemoryChange.update_one({'id': change.id}, {'undone': True})

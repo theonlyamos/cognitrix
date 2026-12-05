@@ -14,7 +14,7 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
-from odbms import Model
+from cognitrix.db import Model
 
 logger = logging.getLogger('cognitrix.log')
 

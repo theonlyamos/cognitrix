@@ -15,11 +15,11 @@ from contextvars import ContextVar
 from typing import Any, TypeAlias
 
 import openai
-from odbms import Model
 from openai import AsyncOpenAI, OpenAI
 from pydantic import Field
 
 from cognitrix.app_settings import get as app_setting
+from cognitrix.db import Model
 from cognitrix.errors import ExecutionControlError
 from cognitrix.utils import file_to_image_data_uri, image_to_base64
 from cognitrix.utils.llm_response import LLMResponse
@@ -788,6 +788,8 @@ class LLM(Model):
     Provider-agnostic LLM backed by OpenAI-compatible API.
     Config: provider, base_url, api_key, model (+ optional temperature, max_tokens).
     """
+    __table_name__ = 'llms'
+
 
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     provider: str = Field(default='openrouter')

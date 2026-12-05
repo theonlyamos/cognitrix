@@ -20,18 +20,13 @@ NOW = datetime(2030, 6, 1, 12, 0, 0)
 async def db(tmp_path):
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
     from cognitrix.tasks.run import TaskRunHead
 
     db_file = str(tmp_path / 'reports.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
+    await DBMS.initialize_async('sqlite', database=db_file)
     for model in (Task, TaskRun, TaskRunHead, TaskTrigger, TriggerEvent, AgentNotification, TaskReport,
                   TaskReportClaim):
-        create = getattr(model, '_create_table_async', None) or model.create_table
+        create = model.create_table_async
         await create()
     await reports.ensure_schema()
     reports._last_reconcile.clear()
@@ -381,7 +376,7 @@ async def test_one_claim_per_run_even_when_racing(db):
     assert len(rows) == 1 and rows[0].run_ids == [run.id]
     assert len(await TaskReportClaim.find({'run_id': run.id})) == 1
     # The unique index refuses a second claim row outright.
-    with pytest.raises(Exception, match='(?i)unique'):
+    with pytest.raises(Exception, match='(?i)unique|duplicate'):
         await TaskReportClaim(run_id=run.id, task_id=task.id).save()
 
 

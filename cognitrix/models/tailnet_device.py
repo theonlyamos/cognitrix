@@ -7,8 +7,9 @@ row. A machine with no row can't be used at all.
 Persistence rule: ``save()`` once when the device is first allowed; later
 writes are partial ``update_one`` calls.
 """
-from odbms import Model
 from pydantic import validator
+
+from cognitrix.db import Model
 
 
 class TailnetDevice(Model):

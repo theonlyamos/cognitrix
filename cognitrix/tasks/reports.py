@@ -39,8 +39,9 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from odbms import Model
 from pydantic import Field, validator
+
+from cognitrix.db import Model
 
 logger = logging.getLogger('cognitrix.log')
 
@@ -126,10 +127,13 @@ async def ensure_schema() -> None:
     from odbms import DBMS
 
     database = DBMS.Database
+    if getattr(database, 'dbms', '') == 'mongodb':
+        await database.create_index(TaskReportClaim.table_name(), ['run_id'], unique=True, name=CLAIM_INDEX)
+        return
     if getattr(database, 'dbms', '') not in ('sqlite', 'postgresql', 'mysql'):
         return
     table = TaskReportClaim.table_name()
-    statement = (f'CREATE UNIQUE INDEX {CLAIM_INDEX} ON {table} (run_id)'
+    statement = (f'CREATE UNIQUE INDEX {CLAIM_INDEX} ON {table} (run_id(191))'
                  if database.dbms == 'mysql' else
                  f'CREATE UNIQUE INDEX IF NOT EXISTS {CLAIM_INDEX} ON {table} (run_id)')
     try:

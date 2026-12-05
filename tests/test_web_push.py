@@ -25,7 +25,7 @@ async def db(tmp_path, monkeypatch):
     from cognitrix.models.push_subscription import PushSubscription
 
     await _initialize_routes_db(tmp_path)
-    await PushSubscription._create_table_async()
+    await PushSubscription.create_table_async()
     monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
     monkeypatch.delenv('COGNITRIX_VAPID_PRIVATE_KEY', raising=False)
     monkeypatch.setattr(webpush, '_key_file', lambda: tmp_path / 'vapid.pem')
@@ -138,7 +138,7 @@ async def test_an_agent_alert_is_pushed(db, monkeypatch):
     from cognitrix.common import webpush
     from cognitrix.tasks.automation import AgentNotification, create_notification
 
-    await AgentNotification._create_table_async()
+    await AgentNotification.create_table_async()
     seen = []
     monkeypatch.setattr(webpush, 'send_soon', lambda user, title, body='', **kw: seen.append((user, title, body, kw['url'])))
     await create_notification('u1', 'Stock is low', 'Only 3 left')

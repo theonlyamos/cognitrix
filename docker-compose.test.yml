@@ -1,0 +1,31 @@
+# Server databases for the database tests (the "databases" job in
+# .github/workflows/test.yml runs them the same way):
+#   docker compose -f docker-compose.test.yml up -d --wait postgres
+#   COGNITRIX_TEST_DATABASE_URL=postgresql://cognitrix:secret@localhost:55432/cognitrix_test pytest -q
+#   COGNITRIX_TEST_DATABASE_URL=mysql://root:secret@localhost:53306/cognitrix_test pytest -q
+#   COGNITRIX_TEST_DATABASE_URL='mongodb://localhost:57017/cognitrix_test?directConnection=true' pytest -q
+services:
+  postgres:
+    image: postgres:18
+    environment: {POSTGRES_USER: cognitrix, POSTGRES_PASSWORD: secret, POSTGRES_DB: cognitrix_test}
+    ports: ["127.0.0.1:55432:5432"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "cognitrix", "-d", "cognitrix_test"]
+      interval: 2s
+      retries: 60
+  mysql:
+    image: mysql:9
+    environment: {MYSQL_DATABASE: cognitrix_test, MYSQL_ROOT_PASSWORD: secret}
+    ports: ["127.0.0.1:53306:3306"]
+    healthcheck:  # 127.0.0.1: the TCP listener only opens once initialization has finished
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-psecret"]
+      interval: 2s
+      retries: 90
+  mongodb:
+    image: mongo:8
+    command: ["--replSet", "rs0", "--bind_ip_all"]  # a replica set: transactions need one
+    ports: ["127.0.0.1:57017:27017"]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "try { rs.status().ok } catch (e) { rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'localhost:27017'}]}).ok }"]
+      interval: 5s
+      retries: 30

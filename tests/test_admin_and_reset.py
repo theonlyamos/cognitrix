@@ -22,7 +22,7 @@ async def people(tmp_path, monkeypatch):
     from cognitrix.models.sign_in import SignIn, SignInCode
 
     for model in (User, Invite, UsageDay, Agent, SignIn, SignInCode):
-        await model._create_table_async()
+        await model.create_table_async()
     from cognitrix.usage import pricing
 
     async def no_prices():

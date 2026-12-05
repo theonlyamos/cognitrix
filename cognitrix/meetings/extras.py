@@ -30,9 +30,9 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from odbms import Model
 from pydantic import validator
 
+from cognitrix.db import Model
 from cognitrix.meetings.notes import SHARE_LEVELS, MeetingNote, action_items, section
 
 logger = logging.getLogger('cognitrix.log')
@@ -50,6 +50,7 @@ DEFAULT_TITLE = re.compile(r'^(google meet|microsoft teams|teams|zoom|call|the c
 
 
 class MeetingSettings(Model):
+    __table_name__ = 'meeting_settings'
     user_id: str
     share: str = 'call'
     """What answers in calls may draw on by default: 'call' or 'work' (see notes.MeetingNote.share)."""

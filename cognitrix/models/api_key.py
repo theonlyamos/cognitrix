@@ -15,8 +15,9 @@ import hashlib
 import secrets
 from datetime import datetime, timezone
 
-from odbms import Model
 from pydantic import validator
+
+from cognitrix.db import Model
 
 KEY_PREFIX = 'ctx_'
 VALID_SCOPES = {'chat', 'run', 'read', 'write', 'board'}
@@ -49,6 +50,7 @@ def normalize_expiry(value: str | None) -> str | None:
 
 
 class APIKey(Model):
+    __table_name__ = 'api_keys'
     name: str
     """Human label chosen at creation"""
 

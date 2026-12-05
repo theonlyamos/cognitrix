@@ -707,33 +707,6 @@ def test_old_rows_read_back_off():
     assert Credential(owner_id='u', name='A', browser_hosts='["a.example"]').browser_hosts == ['a.example']
 
 
-async def test_relational_databases_get_the_new_column():
-    from cognitrix import config
-
-    statements = []
-
-    class FakeDb:
-        dbms = 'postgresql'
-
-        async def query(self, sql, *args):
-            statements.append(sql)
-            return []
-
-    async def nothing(*args, **kwargs):
-        return None
-
-    import pytest as _pytest
-    mp = _pytest.MonkeyPatch()
-    mp.setattr(config, '_reconcile_task_event_sequences', nothing)
-    mp.setattr(config, '_backfill_taskrun_counters', nothing)
-    mp.setattr(config, '_verify_relational_event_index', nothing)
-    try:
-        await config._migrate_relational_task_schema(FakeDb())
-    finally:
-        mp.undo()
-    assert 'ALTER TABLE credentials ADD COLUMN IF NOT EXISTS browser_hosts TEXT' in statements
-
-
 async def test_ask_for_sign_in_says_when_it_goes_into_the_browser(monkeypatch):
     from cognitrix.tools import sandbox_work
 

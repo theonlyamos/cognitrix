@@ -35,10 +35,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
-from odbms import Model
 from pydantic import validator
 
 from cognitrix.app_settings import get as app_setting
+from cognitrix.db import Model
 from cognitrix.meetings.live import platform_of
 
 logger = logging.getLogger('cognitrix.log')
@@ -84,6 +84,7 @@ def _json_list(value: Any) -> list[str]:
 
 
 class CalendarCallSettings(Model):
+    __table_name__ = 'calendar_call_settings'
     user_id: str
     enabled: bool = True
     """On for anyone who connects Google Calendar: it only suggests."""

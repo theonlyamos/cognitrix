@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from odbms import Model
+from cognitrix.db import Model
 
 if TYPE_CHECKING:
     from cognitrix.models import Agent, Team

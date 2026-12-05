@@ -10,8 +10,9 @@ import uuid
 from enum import Enum
 from typing import Any
 
-from odbms import Model
 from pydantic import BaseModel, Field
+
+from cognitrix.db import Model
 
 
 class RiskLevel(str, Enum):

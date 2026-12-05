@@ -1,4 +1,5 @@
 """Tasks and teams belong to the user who created them through the web API."""
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -9,19 +10,15 @@ from fastapi import HTTPException
 async def db(tmp_path, monkeypatch):
     from odbms import DBMS
 
-    from cognitrix.config import _ensure_schema, _patch_odbms_sqlite
+    from cognitrix.config import _ensure_schema
 
     db_file = str(tmp_path / 'ownership.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=db_file)
-    else:
-        DBMS.initialize('sqlite', database=db_file)
-    _patch_odbms_sqlite()
+    await DBMS.initialize_async('sqlite', database=db_file)
     await _ensure_schema()
     from cognitrix.tasks.run import TaskRun, TaskRunHead
 
     for model in (TaskRun, TaskRunHead):
-        create = getattr(model, '_create_table_async', None) or model.create_table
+        create = model.create_table_async
         await create()
     monkeypatch.delenv('COGNITRIX_ADMIN_EMAILS', raising=False)
     return db_file
@@ -39,8 +36,8 @@ async def _users():
     alice_row = await User.find_one({'email': 'alice@example.com'})
     bob_row = await User.find_one({'email': 'bob@example.com'})
     # Make the signup order explicit regardless of timestamp resolution.
-    await User.update_one({'id': alice_row.id}, {'created_at': '2020-01-01 00:00:00'})
-    await User.update_one({'id': bob_row.id}, {'created_at': '2021-01-01 00:00:00'})
+    await User.update_one({'id': alice_row.id}, {'created_at': datetime(2020, 1, 1)})
+    await User.update_one({'id': bob_row.id}, {'created_at': datetime(2021, 1, 1)})
     return AuthContext(user=alice_row), AuthContext(user=bob_row)
 
 

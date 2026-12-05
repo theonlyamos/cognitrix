@@ -1,7 +1,7 @@
 """What syncs between a person's devices, table by table.
 
 Every synced table has a text ``id`` made on the device that created the row
-(a uuid, see config._patch_odbms_sqlite), so two devices never hand out the
+(a uuid, see cognitrix.db.Model), so two devices never hand out the
 same id and references between rows (a chat's ``agent_id``) mean the same
 thing on every device.
 
@@ -43,8 +43,7 @@ from functools import cache
 from typing import Any
 
 # Never synced as columns: the id is the row itself, and ``updated_at`` is
-# rewritten by a database trigger on every write (odbms makes one per table),
-# so it differs per device and would echo every change straight back.
+# rewritten by odbms on every write, so it differs per device and would echo every change straight back.
 SKIP_ALWAYS = frozenset({'id', 'rowid', 'updated_at'})
 
 
@@ -205,19 +204,19 @@ RULES: dict[str, Rule] = {r.table: r for r in (
          match_key=starter_key),
     Rule('teams', owner='owner_id', ownerless=True),
     Rule('projects', owner='user_id', local=frozenset({'folders', 'pc_folders', 'computer'})),
-    Rule('personalskills', owner='user_id'),
+    Rule('personal_skills', owner='user_id'),
     # A chat's grants (sites allowed in its linked browser, tools allowed for
     # it) are about this install's computers and approvals: they stay. A
     # public link's visitor chats belong to the link on this install.
     Rule('sessions', owner='user_id', local=frozenset({'folders', 'pid', 'computer', 'granted_access'}),
          lists=frozenset({'chat'}), skip_if=('incognito', 'public_link_id', 'visitor_key')),
-    Rule('chatindexes', owner='user_id', match=('session_id',), skip_if=('incognito',)),
+    Rule('chat_indexes', owner='user_id', match=('session_id',), skip_if=('incognito',)),
     Rule('memories', owner='user_id', local=frozenset({'shared'})),
-    Rule('memorycards', owner='user_id'),
-    Rule('memorychanges', owner='user_id'),
-    Rule('memoryprofiles', owner='user_id', singleton=True),
-    Rule('memorysetting', owner='user_id', singleton=True),
-    Rule('themesetting', owner='user_id', singleton=True),
+    Rule('memory_cards', owner='user_id'),
+    Rule('memory_changes', owner='user_id'),
+    Rule('memory_profiles', owner='user_id', singleton=True),
+    Rule('memory_settings', owner='user_id', singleton=True),
+    Rule('theme_settings', owner='user_id', singleton=True),
 )}
 
 

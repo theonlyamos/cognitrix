@@ -7,7 +7,7 @@ have no rows here.)
 
 ``FileReview``: the hunks the person accepted, for any kind of change.
 """
-from odbms import Model
+from cognitrix.db import Model
 
 LOCAL = 'local'
 PC = 'pc'

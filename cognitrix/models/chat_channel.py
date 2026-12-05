@@ -9,8 +9,9 @@ Tokens are never returned by the API; the settings only say whether one is set.
 
 Persistence rule: instance ``save()`` once at creation, ``update_one`` after.
 """
-from odbms import Model
 from pydantic import validator
+
+from cognitrix.db import Model
 
 
 class ChatChannel(Model):

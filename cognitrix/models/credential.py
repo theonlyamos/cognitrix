@@ -17,8 +17,9 @@ request goes to one of the credential's ``allowed_hosts``. See
 
 Persistence rule: instance ``save()`` once at creation, ``update_one`` after.
 """
-from odbms import Model
 from pydantic import validator
+
+from cognitrix.db import Model
 
 KINDS = ('token', 'basic', 'oauth')
 

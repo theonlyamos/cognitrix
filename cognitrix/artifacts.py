@@ -5,16 +5,16 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import hashlib
-import inspect
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
-from odbms import DBMS, Model
+from odbms import DBMS
 from pydantic import Field
 
 from cognitrix.config import settings
+from cognitrix.db import Model
 from cognitrix.tools.utils import ArtifactRef
 
 _session_id: contextvars.ContextVar[str | None] = contextvars.ContextVar('artifact_session_id', default=None)
@@ -84,38 +84,10 @@ class DocumentArtifact(Model):
     directory_identity: str | None = None
     file_identity: str | None = None
 
-    async def save(self):
-        """Insert the row the first time, update it afterwards.
-
-        A document gets its id before it is stored (the id is part of its
-        promotion record). The base ``save`` takes any id to mean "this row
-        exists" and only updates, so a new document was never written and
-        every upload of a file to a chat failed.
-        """
-        database = DBMS.Database
-        if database is None:
-            raise RuntimeError('Database not initialized')
-        if await type(self).get(self.id) is None:
-            rowid = await database.insert_one(
-                self.table_name(), self.normalise(self.model_dump(), 'params'))
-            # SQLite's insert drops string ids; put ours on the new row.
-            if getattr(database, 'dbms', '') == 'sqlite' and isinstance(rowid, int):
-                await database.update_one(
-                    self.table_name(), {'rowid': rowid}, {'id': str(self.id)})
-            return self
-        return await super().save()
-
     @classmethod
-    async def create_table(cls):
+    async def create_table_async(cls):
         """Create durable document metadata and its recovery-critical indexes."""
-        base_create = Model.create_table.__func__
-        if inspect.iscoroutinefunction(base_create):
-            await base_create(cls)
-        else:
-            base_create_async = getattr(Model, '_create_table_async', None)
-            if base_create_async is None:
-                raise RuntimeError('ODBMS does not expose an awaitable schema hook')
-            await base_create_async.__func__(cls)
+        await super().create_table_async()
         database = DBMS.Database
         if database is None:
             raise RuntimeError('Database not initialized')
@@ -140,27 +112,10 @@ class DocumentArtifact(Model):
             )
             return
         if dbms == 'mongodb':
-            mongo_database = getattr(database, 'db', None)
-            if mongo_database is None:
-                raise RuntimeError('MongoDB document metadata is unavailable')
-            collection = mongo_database[table]
-            await collection.create_index(
-                [('storage_key', 1)],
-                name=f'ux_{table}_storage_key',
-                unique=True,
-            )
-            await collection.create_index(
-                [('session_id', 1), ('user_id', 1), ('agent_id', 1)],
-                name=f'ix_{table}_owner',
-            )
-            await collection.create_index(
-                [('status', 1), ('expires_at', 1)],
-                name=f'ix_{table}_reconcile',
-            )
-            await collection.create_index(
-                [('promotion_token', 1)],
-                name=f'ix_{table}_promotion_token',
-            )
+            await database.create_index(table, ['storage_key'], unique=True, name=f'ux_{table}_storage_key')
+            await database.create_index(table, ['session_id', 'user_id', 'agent_id'], name=f'ix_{table}_owner')
+            await database.create_index(table, ['status', 'expires_at'], name=f'ix_{table}_reconcile')
+            await database.create_index(table, ['promotion_token'], name=f'ix_{table}_promotion_token')
             return
         if dbms == 'mysql':
             await cls._create_mysql_indexes(database, table)
@@ -170,9 +125,6 @@ class DocumentArtifact(Model):
     @staticmethod
     async def _create_mysql_indexes(database, table: str) -> None:
         """Create MySQL indexes after an information_schema existence check."""
-        pool = getattr(database, '_pool', None)
-        if pool is None:
-            raise RuntimeError('MySQL document metadata is unavailable')
         specs = (
             (
                 f'ux_{table}_storage_key',
@@ -196,21 +148,15 @@ class DocumentArtifact(Model):
                 f'ON {table} (promotion_token(64))',
             ),
         )
-        async with pool.acquire() as connection:
-            async with connection.cursor() as cursor:
-                for index_name, statement in specs:
-                    await cursor.execute(
-                        'SELECT 1 FROM information_schema.statistics '
-                        'WHERE table_schema = DATABASE() '
-                        'AND table_name = %s AND index_name = %s LIMIT 1',
-                        (table, index_name),
-                    )
-                    if await cursor.fetchone() is None:
-                        await cursor.execute(statement)
-
-    @classmethod
-    async def _create_table_async(cls):
-        await cls.create_table()
+        for index_name, statement in specs:
+            found = await database.query(
+                'SELECT 1 FROM information_schema.statistics '
+                'WHERE table_schema = DATABASE() '
+                'AND table_name = %s AND index_name = %s LIMIT 1',
+                [table, index_name],
+            )
+            if not found:
+                await database.query(statement)
 
     @classmethod
     async def reconciliation_candidates(
@@ -227,7 +173,7 @@ class DocumentArtifact(Model):
         statuses = ('intent', 'pending', 'ready', 'reconciling')
         if getattr(database, 'dbms', '') == 'sqlite':
             table = cls.table_name()
-            cursor = await database.query(
+            rows = await database.query(
                 f'''SELECT * FROM {table}
                     WHERE status IN ('intent', 'pending', 'ready', 'reconciling')
                       AND expires_at IS NOT NULL
@@ -239,7 +185,6 @@ class DocumentArtifact(Model):
                     'limit': bounded_limit,
                 },
             )
-            rows = cursor.fetchall() if hasattr(cursor, 'fetchall') else (cursor or [])
             return [cls(**cls.normalise(dict(row))) for row in rows]
 
         # ODBMS' SQL backends do not expose a portable LIMIT through Model.

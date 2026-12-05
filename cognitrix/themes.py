@@ -19,7 +19,7 @@ import pyexpat
 import xml.etree.ElementTree as ET
 from typing import Any
 
-from odbms import Model
+from cognitrix.db import Model
 
 THEME_FORMAT = 'cognitrix-theme'
 DEFAULT_THEME_ID = 'signal'
@@ -67,6 +67,8 @@ class ThemeError(ValueError):
 
 class ThemeSettings(Model):
     """One row per person. Missing row = Signal for both, mode left to each device."""
+    __table_name__ = 'theme_settings'
+
     user_id: str
     mode: str = ''
     """'' (each device keeps its own), 'system', 'light' or 'dark'."""

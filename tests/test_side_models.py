@@ -37,7 +37,7 @@ def test_usage_counts_what_side_work_saved(tmp_path, monkeypatch):
     async def scenario():
         await _initialize_routes_db(tmp_path)
         from cognitrix.models.usage import UsageDay
-        await UsageDay._create_table_async()
+        await UsageDay.create_table_async()
         counts = {'prompt_tokens': 1_000_000, 'completion_tokens': 0}
         await usage.add('u1', 'a1', 'anthropic', 'small', counts, 'anthropic/big')
         await usage.add('u1', 'a1', 'anthropic', 'small', counts, 'anthropic/big')

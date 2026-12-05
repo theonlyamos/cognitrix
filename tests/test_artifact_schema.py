@@ -2,294 +2,146 @@ import pytest
 from types import SimpleNamespace
 
 
-@pytest.mark.asyncio
-async def test_ensure_schema_registers_document_artifact_table(monkeypatch):
+async def _sqlite(tmp_path):
     from odbms import DBMS
 
+    await DBMS.initialize_async('sqlite', database=str(tmp_path / 'schema.db'))
+    return DBMS
+
+
+def _no_base_table(monkeypatch, created=None):
+    """The base class makes no table, so only the model's own indexes run."""
+    from odbms import Model
+
+    async def create_base(cls):
+        if created is not None:
+            created.append(('base', cls))
+
+    monkeypatch.setattr(Model, 'create_table_async', classmethod(create_base))
+
+
+@pytest.mark.relational
+async def test_ensure_schema_creates_the_document_and_artifact_tables(tmp_path):
     from cognitrix import config
-    from cognitrix.artifacts import DocumentArtifact
-    from cognitrix.session_ownership import SessionOwnership
+    from cognitrix.artifacts import Artifact, DocumentArtifact
 
-    created = []
-
-    async def create_document_table():
-        created.append('documents')
-
-    monkeypatch.setattr(
-        DocumentArtifact,
-        '_create_table_async',
-        staticmethod(create_document_table),
-        raising=False,
-    )
-    monkeypatch.setattr(
-        SessionOwnership,
-        '_create_table_async',
-        staticmethod(lambda: _async(None)),
-        raising=False,
-    )
-    monkeypatch.setattr(DBMS, 'Database', SimpleNamespace(dbms='mongodb'))
-
+    DBMS = await _sqlite(tmp_path)
     await config._ensure_schema()
 
-    assert created == ['documents']
+    tables = await DBMS.Database.tables()
+    assert DocumentArtifact.table_name() in tables
+    assert Artifact.table_name() in tables
 
 
-def test_cli_database_startup_registers_critical_artifact_tables():
-    import inspect
-
-    from cognitrix.cli import core
-
-    source = inspect.getsource(core.run_configuration)
-    assert 'DocumentArtifact' in source
-    assert 'SessionOwnership' in source
-
-
-@pytest.mark.asyncio
-async def test_ensure_schema_fails_startup_when_document_journal_is_unavailable(
-    monkeypatch,
-):
-    from odbms import DBMS
-
+async def test_ensure_schema_fails_startup_when_document_journal_is_unavailable(tmp_path, monkeypatch):
     from cognitrix import config
     from cognitrix.artifacts import DocumentArtifact
-    from cognitrix.session_ownership import SessionOwnership
 
-    async def fail_document_table():
+    async def fail_document_table(cls):
         raise RuntimeError('document journal unavailable')
 
-    monkeypatch.setattr(
-        SessionOwnership,
-        '_create_table_async',
-        staticmethod(lambda: _async(None)),
-        raising=False,
-    )
-    monkeypatch.setattr(
-        DocumentArtifact,
-        '_create_table_async',
-        staticmethod(fail_document_table),
-        raising=False,
-    )
-    monkeypatch.setattr(DBMS, 'Database', SimpleNamespace(dbms='mongodb'))
+    await _sqlite(tmp_path)
+    monkeypatch.setattr(DocumentArtifact, 'create_table_async', classmethod(fail_document_table))
 
     with pytest.raises(RuntimeError, match='document journal unavailable'):
         await config._ensure_schema()
 
 
-@pytest.mark.asyncio
-async def test_ensure_schema_adds_artifact_metadata_columns_without_destructive_sql(monkeypatch):
-    from odbms import DBMS
-
+@pytest.mark.sqlite_only
+async def test_ensure_schema_adds_columns_a_model_gained(tmp_path):
     from cognitrix import config
-    from cognitrix.artifacts import DocumentArtifact
-    from cognitrix.session_ownership import SessionOwnership
+    from cognitrix.artifacts import Artifact
 
-    statements = []
-
-    class Cursor:
-        def __init__(self, rows=()):
-            self.rows = list(rows)
-
-        def fetchall(self):
-            return self.rows
-
-    table_columns = [
-                (0, 'id'),
-                (1, 'session_id'),
-                (2, 'storage_key'),
-                (3, 'mime_type'),
-                (4, 'user_id'),
-    ]
-
-    async def query(statement):
-        statements.append(statement)
-        if statement.startswith('PRAGMA table_info('):
-            return Cursor(table_columns)
-        if statement == 'PRAGMA index_info(ux_task_run_events_run_sequence)':
-            return Cursor([(0, 0, 'run_id'), (1, 0, 'sequence')])
-        if statement.startswith('PRAGMA index_list('):
-            table = statement.removeprefix('PRAGMA index_list(').removesuffix(')')
-            rows = [
-                (index, name, int(unique))
-                for index, (name, index_table, _columns, unique)
-                in enumerate(config._TASKRUN_INDEXES)
-                if index_table == table
-            ]
-            return Cursor(rows)
-        return Cursor()
-
-    monkeypatch.setattr(DBMS, 'Database', SimpleNamespace(dbms='sqlite', query=None))
-    monkeypatch.setattr(DBMS.Database, 'query', query)
-    monkeypatch.setattr(
-        SessionOwnership,
-        '_create_table_async',
-        staticmethod(lambda: _async(None)),
-        raising=False,
-    )
-    monkeypatch.setattr(
-        DocumentArtifact,
-        '_create_table_async',
-        staticmethod(lambda: _async(None)),
-        raising=False,
-    )
+    DBMS = await _sqlite(tmp_path)
+    table = Artifact.table_name()
+    await DBMS.Database.query(f'CREATE TABLE {table} (id TEXT PRIMARY KEY, name TEXT)')
 
     await config._ensure_schema()
 
-    artifact_alters = [
-        statement
-        for statement in statements
-        if statement.startswith('ALTER TABLE artifacts ADD COLUMN')
-    ]
-    # The hand-typed columns come first; any other model field the table
-    # lacks follows as TEXT.
-    assert artifact_alters[:5] == [
-        'ALTER TABLE artifacts ADD COLUMN run_id TEXT',
-        'ALTER TABLE artifacts ADD COLUMN origin TEXT',
-        'ALTER TABLE artifacts ADD COLUMN vision_storage_key TEXT',
-        'ALTER TABLE artifacts ADD COLUMN thumbnail_storage_key TEXT',
-        'ALTER TABLE artifacts ADD COLUMN created_at TEXT',
-    ]
-    assert not any(
-        destructive in statement.upper()
-        for statement in statements
-        if 'ARTIFACTS' in statement.upper()
-        for destructive in ('DROP TABLE', 'RENAME TABLE', 'DELETE FROM')
-    )
+    columns = set(await DBMS.Database.columns(table))
+    assert set(Artifact.model_fields) <= columns
 
 
-@pytest.mark.asyncio
+@pytest.mark.sqlite_only
 async def test_document_schema_creates_unique_storage_and_recovery_indexes(tmp_path):
-    from odbms import DBMS
-
     from cognitrix.artifacts import DocumentArtifact
-    from cognitrix.config import _patch_odbms_sqlite
 
-    database = str(tmp_path / 'document-schema.db')
-    if hasattr(DBMS, 'initialize_async'):
-        await DBMS.initialize_async('sqlite', database=database)
-    else:
-        DBMS.initialize('sqlite', database=database)
-    _patch_odbms_sqlite()
-    await DocumentArtifact.create_table()
+    DBMS = await _sqlite(tmp_path)
+    await DocumentArtifact.create_table_async()
 
     table = DocumentArtifact.table_name()
-    cursor = await DBMS.Database.query(f'PRAGMA index_list({table})')
-    indexes = {row[1]: row for row in cursor.fetchall()}
+    rows = await DBMS.Database.query(f'PRAGMA index_list({table})')
+    indexes = {row['name']: row for row in rows}
 
-    assert indexes[f'ux_{table}_storage_key'][2] == 1
+    assert indexes[f'ux_{table}_storage_key']['unique'] == 1
     assert f'ix_{table}_owner' in indexes
     assert f'ix_{table}_reconcile' in indexes
     assert f'ix_{table}_promotion_token' in indexes
 
 
-@pytest.mark.asyncio
+async def test_a_document_saved_under_its_own_id_is_inserted_then_updated(tmp_path):
+    from cognitrix.artifacts import DocumentArtifact
+
+    await _sqlite(tmp_path)
+    await DocumentArtifact.create_table_async()
+    fields = {name: 'x' for name, info in DocumentArtifact.model_fields.items()
+              if info.is_required() and name != 'id'}
+
+    document = DocumentArtifact(id='doc-1', **fields)
+    await document.save()
+    assert (await DocumentArtifact.get('doc-1')) is not None
+
+    document.status = 'ready'
+    await document.save()
+    assert await DocumentArtifact.count() == 1
+    assert (await DocumentArtifact.get('doc-1')).status == 'ready'
+
+
 async def test_document_schema_creates_mongodb_indexes(monkeypatch):
-    from odbms import DBMS, Model
+    from odbms import DBMS
 
     from cognitrix.artifacts import DocumentArtifact
 
     created = []
 
-    class Collection:
-        async def create_index(self, keys, **kwargs):
-            created.append((keys, kwargs))
+    async def create_index(table, columns, unique=False, name=None):
+        created.append((table, columns, unique, name))
 
-    class MongoDatabase:
-        def __getitem__(self, _table):
-            return Collection()
+    _no_base_table(monkeypatch, created)
+    monkeypatch.setattr(DBMS, 'Database', SimpleNamespace(dbms='mongodb', create_index=create_index))
 
-    async def create_base_async(cls):
-        created.append(('base', cls))
-
-    def create_base(_cls):
-        raise AssertionError('ODBMS sync scheduling wrapper must be bypassed')
-
-    monkeypatch.setattr(
-        Model,
-        '_create_table_async',
-        classmethod(create_base_async),
-        raising=False,
-    )
-    monkeypatch.setattr(Model, 'create_table', classmethod(create_base))
-    monkeypatch.setattr(
-        DBMS,
-        'Database',
-        SimpleNamespace(dbms='mongodb', db=MongoDatabase()),
-    )
-
-    await DocumentArtifact.create_table()
+    await DocumentArtifact.create_table_async()
 
     table = DocumentArtifact.table_name()
     assert created == [
         ('base', DocumentArtifact),
-        ([('storage_key', 1)], {
-            'name': f'ux_{table}_storage_key',
-            'unique': True,
-        }),
-        ([('session_id', 1), ('user_id', 1), ('agent_id', 1)], {
-            'name': f'ix_{table}_owner',
-        }),
-        ([('status', 1), ('expires_at', 1)], {
-            'name': f'ix_{table}_reconcile',
-        }),
-        ([('promotion_token', 1)], {
-            'name': f'ix_{table}_promotion_token',
-        }),
+        (table, ['storage_key'], True, f'ux_{table}_storage_key'),
+        (table, ['session_id', 'user_id', 'agent_id'], False, f'ix_{table}_owner'),
+        (table, ['status', 'expires_at'], False, f'ix_{table}_reconcile'),
+        (table, ['promotion_token'], False, f'ix_{table}_promotion_token'),
     ]
 
 
-@pytest.mark.asyncio
 async def test_document_schema_creates_mysql_indexes_idempotently(monkeypatch):
-    from odbms import DBMS, Model
+    from odbms import DBMS
 
     from cognitrix.artifacts import DocumentArtifact
 
     existing = set()
     creates = []
 
-    class Cursor:
-        found = False
+    async def query(statement, params=None):
+        if statement.startswith('SELECT 1 FROM information_schema.statistics'):
+            return [{'1': 1}] if params[1] in existing else []
+        creates.append(statement)
+        existing.add(statement.split(' INDEX ', 1)[1].split(' ON ', 1)[0])
+        return 0
 
-        async def execute(self, statement, params=()):
-            if statement.startswith('SELECT 1 FROM information_schema.statistics'):
-                self.found = params[1] in existing
-                return
-            creates.append(statement)
-            index_name = statement.split(' INDEX ', 1)[1].split(' ON ', 1)[0]
-            existing.add(index_name)
+    _no_base_table(monkeypatch)
+    monkeypatch.setattr(DBMS, 'Database', SimpleNamespace(dbms='mysql', query=query))
 
-        async def fetchone(self):
-            return (1,) if self.found else None
-
-    class Context:
-        def __init__(self, value):
-            self.value = value
-
-        async def __aenter__(self):
-            return self.value
-
-        async def __aexit__(self, *_args):
-            return False
-
-    class Connection:
-        def cursor(self):
-            return Context(Cursor())
-
-    class Pool:
-        def acquire(self):
-            return Context(Connection())
-
-    async def create_base(_cls):
-        return None
-
-    monkeypatch.setattr(Model, 'create_table', classmethod(create_base))
-    monkeypatch.setattr(
-        DBMS,
-        'Database',
-        SimpleNamespace(dbms='mysql', _pool=Pool()),
-    )
-
-    await DocumentArtifact.create_table()
-    await DocumentArtifact.create_table()
+    await DocumentArtifact.create_table_async()
+    await DocumentArtifact.create_table_async()
 
     table = DocumentArtifact.table_name()
     assert creates == [
@@ -304,25 +156,13 @@ async def test_document_schema_creates_mysql_indexes_idempotently(monkeypatch):
     ]
 
 
-@pytest.mark.asyncio
 async def test_document_schema_rejects_an_unsupported_backend(monkeypatch):
-    from odbms import DBMS, Model
+    from odbms import DBMS
 
     from cognitrix.artifacts import DocumentArtifact
 
-    async def create_base(_cls):
-        return None
-
-    monkeypatch.setattr(Model, 'create_table', classmethod(create_base))
-    monkeypatch.setattr(
-        DBMS,
-        'Database',
-        SimpleNamespace(dbms='unknown'),
-    )
+    _no_base_table(monkeypatch)
+    monkeypatch.setattr(DBMS, 'Database', SimpleNamespace(dbms='unknown'))
 
     with pytest.raises(RuntimeError, match='Unsupported document metadata backend'):
-        await DocumentArtifact.create_table()
-
-
-async def _async(value):
-    return value
+        await DocumentArtifact.create_table_async()

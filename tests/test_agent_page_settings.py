@@ -42,7 +42,7 @@ def _agent(**kw):
 
 
 def test_old_rows_load_with_defaults():
-    agent = _agent(description=None, reviewer=None, coding_agents='', credentials='',
+    agent = _agent(description=None, reviewer=None, coding_agents='', credentials=None,
                    can_create_sub_agents=None, sub_agent_model=None, automation=None)
     assert agent.description == ''
     assert agent.reviewer == {} and agent.coding_agents == {} and agent.automation == {}

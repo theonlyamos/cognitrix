@@ -13,29 +13,32 @@ the persistence boundary instead of mocks.
 
 import asyncio
 import json
-from datetime import datetime, timezone
+import re
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
 
+from cognitrix.tasks.base import Task
+from cognitrix.tasks.events import TaskRunEvent
 from cognitrix.tasks.repository import (
     LeaseClaim,
     LeaseLost,
     RunRepository,
     RunStateConflict,
 )
-from cognitrix.tasks.base import Task
 from cognitrix.tasks.results import StepResult
-from cognitrix.tasks.runtime import AgentRuntimeSnapshot, LLMRuntimeSnapshot
-from cognitrix.tasks.events import TaskRunEvent
 from cognitrix.tasks.run import TaskRun, TaskRunHead, TaskRunStatus
+from cognitrix.tasks.runtime import AgentRuntimeSnapshot, LLMRuntimeSnapshot
 from cognitrix.tasks.step import TaskRunStep, TaskRunStepStatus
 
+# Task runs need a relational database: the run repository refuses MongoDB.
+pytestmark = pytest.mark.relational
 
-FUTURE_LEASE = datetime(2999, 1, 1, tzinfo=timezone.utc).replace(
+FUTURE_LEASE = datetime(2999, 1, 1, tzinfo=UTC).replace(
     tzinfo=None
 ).strftime("%Y-%m-%d %H:%M:%S")
-EXPIRED_LEASE = datetime(2000, 1, 1, tzinfo=timezone.utc).replace(
+EXPIRED_LEASE = datetime(2000, 1, 1, tzinfo=UTC).replace(
     tzinfo=None
 ).strftime("%Y-%m-%d %H:%M:%S")
 
@@ -44,17 +47,15 @@ EXPIRED_LEASE = datetime(2000, 1, 1, tzinfo=timezone.utc).replace(
 async def task_step_db(tmp_path):
     from odbms import DBMS
 
-    from cognitrix.config import _patch_odbms_sqlite
 
     db_file = str(tmp_path / "task-step-repository.db")
     if hasattr(DBMS, "initialize_async"):
         await DBMS.initialize_async("sqlite", database=db_file)
     else:
         DBMS.initialize("sqlite", database=db_file)
-    _patch_odbms_sqlite()
 
     for model in (Task, TaskRun, TaskRunHead, TaskRunStep, TaskRunEvent):
-        create = getattr(model, "_create_table_async", None) or model.create_table
+        create = model.create_table_async
         await create()
 
 
@@ -216,6 +217,7 @@ async def test_recovery_fences_step_insert_after_worker_preflight(task_step_db):
     assert await _steps(run.id) == []
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.asyncio
 async def test_transition_step_updates_only_the_target_row(task_step_db):
     from odbms import DBMS
@@ -243,7 +245,7 @@ async def test_transition_step_updates_only_the_target_row(task_step_db):
         "SELECT step_index FROM task_step_update_audit ORDER BY rowid"
     )
     rows = await _steps(run.id)
-    assert [row[0] for row in audit.fetchall()] == [0]
+    assert [row["step_index"] for row in audit] == [0]
     assert updated.status == TaskRunStepStatus.RUNNING
     assert updated.attempts == 1
     assert rows[1].status == TaskRunStepStatus.PENDING
@@ -454,13 +456,10 @@ async def test_server_step_fence_locks_run_row_in_same_statement(monkeypatch, db
 
     statements = []
 
-    class Cursor:
-        rowcount = 1
-
     class RecordingDatabase:
         async def query(self, statement, params):
             statements.append((statement, params))
-            return Cursor()
+            return 1
 
     database = RecordingDatabase()
     database.dbms = dbms
@@ -484,12 +483,16 @@ async def test_server_step_fence_locks_run_row_in_same_statement(monkeypatch, db
     statement, params = statements[0]
     assert changed == 1
     assert "FOR UPDATE" in statement
-    assert "%(lease_generation)s" in statement
-    assert params["lease_generation"] == 3
+    if dbms == "postgresql":  # its driver takes numbered parameters
+        number = re.search(r"lease_generation = \$(\d+)", statement)
+        assert number and params[int(number.group(1)) - 1] == 3
+    else:
+        assert "%(lease_generation)s" in statement
+        assert params["lease_generation"] == 3
     if dbms == "postgresql":
         assert "lease_expires_at > TO_CHAR(CURRENT_TIMESTAMP" in statement
     else:
-        assert "lease_expires_at > CAST(UTC_TIMESTAMP() AS CHAR)" in statement
+        assert "lease_expires_at > CAST(UTC_TIMESTAMP() AS BINARY)" in statement
 
 
 @pytest.mark.asyncio
