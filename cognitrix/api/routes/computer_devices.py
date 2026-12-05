@@ -138,38 +138,22 @@ class RenameBody(BaseModel):
 
 @devices_api.patch('/{device_id}')
 async def rename_device(device_id: str, body: RenameBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
-    from cognitrix.computer.paired.hub import hub
-    from cognitrix.computer.paired.store import device_of, view
-    from cognitrix.models.paired_device import PairedDevice
-    device = await device_of(_user_id(ctx), device_id)
+    from cognitrix.computer.paired import store
+    try:
+        device = await store.rename_device(_user_id(ctx), device_id, body.name)
+    except store.PairingError as exc:
+        raise _pairing_error(exc) from None
     if device is None:
         raise HTTPException(status_code=404, detail='No such PC')
-    name = body.name.strip()[:80]
-    await PairedDevice.update_one({'id': device.id}, {'name': name})
-    device.name = name
-    conn = hub.get(device.id)
-    if conn is not None:
-        conn.name = name
-    return view(device)
+    return store.view(device)
 
 
 @devices_api.delete('/{device_id}')
 async def unpair_device(device_id: str, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
-    from cognitrix.computer.paired.hub import hub
-    from cognitrix.computer.paired.store import device_of
-    from cognitrix.models.paired_device import PairedDevice
-    device = await device_of(_user_id(ctx), device_id)
+    from cognitrix.computer.paired import store
+    device = await store.unpair_device(_user_id(ctx), device_id, actor=str(getattr(ctx.user, 'email', '') or ''))
     if device is None:
         raise HTTPException(status_code=404, detail='No such PC')
-    await PairedDevice.delete_many({'id': device.id})
-    await hub.drop(device.id, {'type': 'unpaired'}, code=4401)
-    if getattr(device, 'sign_in_sid', ''):
-        from cognitrix import signins
-        await signins.end(_user_id(ctx), device.sign_in_sid)
-    from cognitrix import audit
-    what = 'Unlinked the browser' if is_browser(device) else 'Unpaired the PC'
-    audit.record('settings', f'{what} {device.name}', user_id=_user_id(ctx),
-                 actor=str(getattr(ctx.user, 'email', '') or ''), outcome='ok')
     return {'ok': True}
 
 
@@ -290,6 +274,11 @@ async def relay_call(request: Request) -> dict[str, Any]:
     if not relay.verify(body, request.headers.get(relay.HEADER, '')):
         raise HTTPException(status_code=403, detail='Not allowed')
     data = json.loads(body or b'{}')
+    if data.get('op') == 'paired_manage':
+        # Manage Paired Computers from a task worker (cognitrix/tools/paired.py).
+        from cognitrix.tools.paired import serve as serve_paired
+        hub.serving = True
+        return await serve_paired(data)
     if str(data.get('op') or '').startswith('tailnet_'):
         # A worker without Tailscale of its own (cognitrix/tailscale/devices.py).
         from cognitrix.tailscale import devices as tailnet_devices

@@ -58,6 +58,18 @@ def _failure(exc: AgentChatError) -> ToolOutcome:
     return ToolOutcome.failure(exc.code, exc.message)
 
 
+def _project_of(current: Any) -> str:
+    """The project the starting chat (or its task run) is in: the new chat keeps to it."""
+    try:
+        from cognitrix.projects.context import get as turn_project
+        project = turn_project()
+    except Exception:
+        project = None
+    if project is not None:
+        return str(project.id)
+    return str(getattr(current, 'project_id', None) or '')
+
+
 def _shared_folders(current: Any, ctx: Any) -> list[dict[str, Any]] | None:
     """The starting chat's real working folders (not its private scratch folder).
 
@@ -103,7 +115,8 @@ def _message(text: Any) -> str:
 
 
 @tool(category=CHAT_TOOL_CATEGORY, retryable=False, max_attempts=1, supported_interfaces=['web'])
-async def start_chat(message: str, agent: str = '', report_back: bool = True, *, parent=None) -> ToolOutcome:
+async def start_chat(message: str, agent: str = '', report_back: bool = True, computer: str = '', *,
+                     parent=None) -> ToolOutcome:
     """Start a new chat that works on its own in the background, with yourself or another agent.
     Use it to hand off a separate piece of work, or to talk with another agent.
     The person sees the chat in their chat list and can open it.
@@ -111,6 +124,9 @@ async def start_chat(message: str, agent: str = '', report_back: bool = True, *,
     :param message: The first message, with everything the chat needs to know to do the work.
     :param agent: Name or id of the agent to talk to. Leave empty to start a chat with yourself.
     :param report_back: Send the chat's reply back to this chat when it is ready (default true).
+    :param computer: One of the person's paired computers (name or id, see Manage Paired Computers) for the new
+        chat to work on: its shell and file tools run there, within the folders and permissions that computer
+        allows, and its commands ask the person. Leave empty for the usual computer.
     """
     from cognitrix.agents.access import find_visible_agent
     from cognitrix.sessions.base import Session
@@ -141,6 +157,15 @@ async def start_chat(message: str, agent: str = '', report_back: bool = True, *,
                 raise AgentChatError('agent_not_found', f'No agent called "{ref}". List Agents shows who you can talk to.')
         elif target is None or not getattr(target, 'id', None):
             raise AgentChatError('agent_required', 'Name the agent to start the chat with.')
+        device = None
+        if str(computer or '').strip():
+            from cognitrix.tools.paired import pick_computer, refusal
+            refused = refusal('start_chat')
+            if refused is not None:
+                raise AgentChatError(refused['code'], refused['text'])
+            device, why = await pick_computer(user_key, computer)
+            if device is None:
+                raise AgentChatError('computer_not_found', why)
         if current is None or current.group_chat or current.task_id:
             report_back = False
         started_by = {
@@ -152,11 +177,14 @@ async def start_chat(message: str, agent: str = '', report_back: bool = True, *,
             'exchanges': 1,
         }
         session = await agent_chats.create_chat(
-            user_key, target, started_by, folders=_shared_folders(current, ctx))
+            user_key, target, started_by, folders=_shared_folders(current, ctx),
+            computer=str(device.id) if device is not None else '', project_id=_project_of(current))
     except AgentChatError as exc:
         return _failure(exc)
 
     who = 'yourself' if str(target.id) == str(getattr(parent, 'id', '')) else target.name
+    if device is not None:
+        who += f' on {device.name}'
     agent_chats.send_turn(user_key, target, session,
                           f'{_agent_name(parent)} (agent) started this chat:\n\n{text}')
     after = ('Its reply will be sent to you here when it is ready.' if report_back

@@ -3,6 +3,7 @@ import json
 import logging
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal, Optional, Self
 
@@ -22,6 +23,10 @@ if TYPE_CHECKING:
     from cognitrix.teams.base import Team
 
 logger = logging.getLogger('cognitrix.log')
+
+# The chat whose turn is running, so a tool that changes one of its fields
+# (Manage Paired Computers 'use') changes the copy the turn saves at its end too.
+live_session: ContextVar[Any] = ContextVar('live_session', default=None)
 
 
 def format_duration(seconds: float) -> str:
@@ -799,9 +804,11 @@ class Session(Model):
             logger.debug('Could not load the chat project', exc_info=True)
             turn_project = None
         project_token = project_context.set_project(turn_project)
+        live_token = live_session.set(self)
         try:
             return await self._run_turn(message, agent, *args, **kwargs)
         finally:
+            live_session.reset(live_token)
             project_context.reset(project_token)
             usage.reset_sink(sink_token)
             usage.reset_owner(usage_token)

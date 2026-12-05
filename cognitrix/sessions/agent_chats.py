@@ -97,12 +97,16 @@ def is_running(user_key: str, session_id: str) -> bool:
 
 
 async def create_chat(user_key: str, agent: Any, started_by: dict[str, Any],
-                      folders: list[dict[str, Any]] | None = None) -> Any:
+                      folders: list[dict[str, Any]] | None = None, *, computer: str = '',
+                      project_id: str = '') -> Any:
     """Make a new chat owned by ``user_key`` with ``agent``.
 
     ``folders`` are the working folders of the chat that started this one. A
     hand-off is about the same files, and without them the new chat would only
     have an empty scratch folder. Both chats belong to the same person.
+    ``computer`` is the paired computer it works on and ``project_id`` the
+    project of the chat that started it (whose limits, such as the folders of
+    a paired PC it may use, apply to this one too). Both are in the first save.
     """
     from cognitrix.session_ownership import claim_new
     from cognitrix.sessions.base import Session
@@ -110,6 +114,10 @@ async def create_chat(user_key: str, agent: Any, started_by: dict[str, Any],
     session = Session(agent_id=str(agent.id), user_id=user_key, started_by=started_by)
     if folders:
         session.folders = [dict(f) for f in folders if isinstance(f, dict)]
+    if computer:
+        session.computer = str(computer)
+    if project_id:
+        session.project_id = str(project_id)
     await session.save()
     try:
         await claim_new(str(session.id), user_key, str(agent.id))

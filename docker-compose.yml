@@ -57,6 +57,10 @@ services:
 
   worker:
     <<: *app
+    environment:
+      # Where the worker reaches the web process (paired computers, tailnet devices):
+      # the address the web container notes for itself is its own loopback.
+      COGNITRIX_INTERNAL_URL: http://web:8000
     command: ["sh", "-c", "cognitrix settings set --if-unset CELERY_BROKER_URL=redis://redis:6379/0 && exec celery -A cognitrix.celery_worker worker --pool=solo --loglevel=info"]
 
 volumes:

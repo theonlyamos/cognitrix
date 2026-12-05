@@ -845,7 +845,7 @@ async def stop_endpoint(request: Request, user=Depends(get_current_user)):
 
 
 @agents_api.post("/approval", dependencies=[Depends(jwt_only)])
-async def approval_endpoint(request: Request, user=Depends(get_current_user)):
+async def approval_endpoint(request: Request, user=Depends(get_current_user), ctx: AuthContext = Depends(jwt_only)):
     """Resolve a pending browser approval for a risky tool call (Approve/Deny).
 
     Runs on its own request — never through the SSE action queue, which is busy
@@ -866,6 +866,7 @@ async def approval_endpoint(request: Request, user=Depends(get_current_user)):
         remember_app=data.get("remember_app") if data.get("remember_app") in ("chat", "always") else None,
         always=bool(data.get("always")),
         grant=data.get("grant") if data.get("grant") in ("chat", "agent", "once") else None,
+        sid=str(getattr(ctx, 'sid', '') or ''),
     )
     if not ok:
         raise HTTPException(status_code=404, detail="Approval request not found or already resolved.")
