@@ -137,15 +137,30 @@ async def start(args: Namespace):
                     provider_overrides['max_tokens'] = args.max_tokens
                 provider_input = provider_overrides
 
-            assistant = await Agent.create_agent(
-                name=args.agent or cli_agent.LEGACY_NAME,
-                provider=provider_input,
-                model=args.model,
-                temperature=args.temperature,
-                system_prompt=ASSISTANT_SYSTEM_PROMPT
-            )
+            web_ui = (args.ui or '').lower() == 'web'
+            try:
+                assistant = await Agent.create_agent(
+                    name=args.agent or cli_agent.LEGACY_NAME,
+                    provider=provider_input,
+                    model=args.model,
+                    temperature=args.temperature,
+                    system_prompt=ASSISTANT_SYSTEM_PROMPT
+                )
+            except Exception as e:
+                # A first `cognitrix --ui web` has no provider key yet: the
+                # web app's first sign-in sets up the assistant (onboarding.py),
+                # so serve it instead of failing here.
+                if not web_ui:
+                    raise
+                logger.info("No assistant yet (%s); serving the web app's setup", e)
+                assistant = None
             if assistant:
                 resolved = cli_agent.Resolved(assistant, 'created')
+            elif web_ui:
+                print("Open http://localhost:8000 to create your account and set up your assistant.",
+                      file=sys.stderr)
+                await start_web_ui(None)
+                return
 
         if not assistant or resolved is None:
             raise Exception("Agent not found or could not be created")

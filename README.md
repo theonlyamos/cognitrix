@@ -109,7 +109,9 @@ cognitrix --help
 
 The PyPI package has the engine, the command line, the API, `cognitrix acp`, `cognitrix connect` and the built web UI. Run `cognitrix --ui web` and open `http://localhost:8000`; the first account you create is the owner and admin. `uv tool install cognitrix` works the same way.
 
-The desktop app adds things the package can't: the tray icon, the Alt+Space quick ask, native notifications, launch at login, self-update, the on-screen overlay when an agent controls your computer, and features the engine turns on only under the desktop app (the built-in terminal for this PC, memory import from coding CLIs, passkey sign-in through your browser, and pairing this PC with a web account).
+The package can also pair this PC with a Cognitrix server with `cognitrix connect` ([docs/pair-your-pc.md](docs/pair-your-pc.md)), and the web UI signs in with passkeys on `localhost` or HTTPS.
+
+The desktop app adds the tray icon, the Alt+Space quick ask, native notifications, launch at login, self-update, installing agent-built apps as shortcuts, and the on-screen overlay when an agent controls your computer. A few engine features also turn on only under the desktop app: the built-in terminal for this PC, one-click memory import from coding CLIs, pairing from Settings, and handing a passkey prompt from the app window to your browser.
 
 ### From source
 
@@ -132,7 +134,7 @@ Open `http://localhost:8000` and create an account; the first account is the own
 
 Use an editable install (`pip install -e .`) so the server finds the UI in `frontend/dist` next to the package. To serve a UI built somewhere else, set `COGNITRIX_FRONTEND_DIR` to its `dist` folder.
 
-To build the package yourself with the UI inside it, run `python scripts/bundle_webui.py` after `pnpm run build`, then `python -m build`.
+To build the package yourself with the UI inside it, run `python scripts/bundle_webui.py` after `pnpm run build`, then `python -m build`, then `python scripts/bundle_webui.py --check-dist dist` to make sure the package carries the current UI and its third-party notices.
 
 ## Command line
 

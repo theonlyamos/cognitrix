@@ -392,7 +392,7 @@ async def index(request: Request, path: str):
         return FileResponse(static_file)
     index_file = FRONTEND_BUILD_DIR / 'index.html'
     if not index_file.is_file():
-        raise HTTPException(status_code=404, detail='Frontend is not built (run `npm run build` in frontend/)')
+        raise HTTPException(status_code=404, detail='Frontend is not built (run `pnpm run build` in frontend/)')
     async with aiofiles.open(index_file, encoding='utf-8') as file:
         content = await file.read()
 

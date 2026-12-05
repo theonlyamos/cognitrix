@@ -12,7 +12,12 @@ on:
     paths:
       - pyproject.toml
       - scripts/bundle_webui.py
+      - scripts/check_installed_webui.py
       - cognitrix/config.py
+      - cognitrix/cli/core.py
+      - cognitrix/cli/ui.py
+      - cognitrix/api/main.py
+      - frontend/**
       - .github/workflows/python-publish.yml
 
 permissions:
@@ -50,24 +55,13 @@ jobs:
         pip install build
     - name: Build package
       run: python -m build
-    - name: Check the package carries the web UI
-      run: |
-        python - <<'EOF'
-        import glob, tarfile, zipfile
-        wheel = glob.glob('dist/*.whl')[0]
-        names = zipfile.ZipFile(wheel).namelist()
-        assert 'cognitrix/webui/index.html' in names, 'wheel has no web UI'
-        assert any(n.startswith('cognitrix/webui/assets/') for n in names), 'wheel has no UI assets'
-        sdist = glob.glob('dist/*.tar.gz')[0]
-        assert any(n.endswith('/cognitrix/webui/index.html') for n in tarfile.open(sdist).getnames()), 'sdist has no web UI'
-        print(wheel, sum(1 for n in names if n.startswith('cognitrix/webui/')), 'UI files')
-        EOF
-    - name: Serve the UI from an installed wheel
+    - name: Check the package carries the current web UI and its notices
+      run: python scripts/bundle_webui.py --check-dist dist
+    - name: Serve the UI from an installed wheel, as a new user with no provider key
       run: |
         python -m venv /tmp/wheelenv
         /tmp/wheelenv/bin/pip install dist/*.whl
-        cd /tmp
-        /tmp/wheelenv/bin/python -c "from cognitrix.config import FRONTEND_BUILD_DIR as d; print(d); assert (d / 'index.html').is_file() and 'site-packages' in str(d)"
+        python scripts/check_installed_webui.py /tmp/wheelenv/bin/cognitrix
     - name: Publish package
       if: github.event_name == 'release'
       uses: pypa/gh-action-pypi-publish@27b31702a0e7fc50959f5ad993c78deac1bdfc29

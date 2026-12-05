@@ -264,27 +264,39 @@ BASE_DIR = Path(__file__).parent
 PACKAGED_FRONTEND_DIR = BASE_DIR / 'webui'
 
 
+def _has_ui(folder: Path) -> bool:
+    return (folder / 'index.html').is_file()
+
+
 def _frontend_build_dir() -> Path:
     """Find the built web UI (the folder holding index.html).
 
-    In order: COGNITRIX_FRONTEND_DIR; the desktop app's PyInstaller bundle;
-    frontend/dist in a source checkout (so a fresh `pnpm run build` wins in an
-    editable install); the copy shipped inside the pip/uv package.
+    In order: the desktop app's PyInstaller bundle; COGNITRIX_FRONTEND_DIR when
+    it holds a build; frontend/dist in this repository's source checkout (so a
+    fresh `pnpm run build` wins in an editable install); the copy shipped
+    inside the pip/uv package.
     """
-    override = os.environ.get('COGNITRIX_FRONTEND_DIR', '').strip()
-    if override:
-        return Path(override).expanduser()
     # A PyInstaller build (the desktop app's engine) unpacks bundled data
     # files under sys._MEIPASS; the spec copies frontend/dist to frontend/dist.
     bundle = getattr(sys, '_MEIPASS', None)
     if bundle:
         return Path(bundle) / 'frontend' / 'dist'
-    checkout = (BASE_DIR / '..' / 'frontend' / 'dist').resolve()
-    if (checkout / 'index.html').is_file():
+    override = os.environ.get('COGNITRIX_FRONTEND_DIR', '').strip()
+    if override:
+        custom = Path(override).expanduser().resolve()
+        if _has_ui(custom):
+            return custom
+        logger.warning('COGNITRIX_FRONTEND_DIR=%s has no index.html; using the built-in web UI', custom)
+    # Only this repository's own checkout: in a pip install BASE_DIR's parent
+    # is site-packages, where another package may ship a frontend/dist.
+    source_root = (BASE_DIR / '..').resolve()
+    checkout = source_root / 'frontend' / 'dist'
+    is_checkout = (source_root / 'pyproject.toml').is_file() and (source_root / 'frontend' / 'package.json').is_file()
+    if is_checkout and _has_ui(checkout):
         return checkout
-    if (PACKAGED_FRONTEND_DIR / 'index.html').is_file():
+    if _has_ui(PACKAGED_FRONTEND_DIR):
         return PACKAGED_FRONTEND_DIR
-    return checkout
+    return checkout if is_checkout else PACKAGED_FRONTEND_DIR
 
 
 FRONTEND_BUILD_DIR = _frontend_build_dir()

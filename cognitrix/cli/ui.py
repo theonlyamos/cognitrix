@@ -29,10 +29,6 @@ async def start_web_ui(agent):
     from dotenv import load_dotenv
     from fastapi import Query, WebSocket
 
-    from cognitrix.agents import Agent
-    from cognitrix.agents.templates import ASSISTANT_SYSTEM_PROMPT
-    from cognitrix.providers import LLM
-    from cognitrix.tools.base import ToolManager
     from cognitrix.utils.sse import SSEManager
     from cognitrix.utils.ws import WebSocketManager
 
@@ -41,62 +37,29 @@ async def start_web_ui(agent):
 
     load_dotenv()
 
-    # If no agent is provided, create a default one
-    if agent is None:
-        from cognitrix.config import settings
+    # agent is None on a first run with no provider key: the web app's first
+    # sign-in sets up the assistant (api/routes/onboarding.py), and the app
+    # then runs as the desktop engine does (cognitrix/desktop.py), without the
+    # CLI agent's legacy /ws and session stream.
+    if agent is not None:
+        ws_manager = WebSocketManager(agent)
+        sse_manager = SSEManager(agent)
 
-        # Check if any agents exist
-        agents = await Agent.all()
-        if not agents:
-            logger.info("No agents found. Creating default 'Assistant' agent...")
+        @app.middleware("http")
+        async def add_middleware_data(request, call_next):
+            request.state.agent = agent
+            request.state.sse_manager = sse_manager
+            response = await call_next(request)
+            return response
 
-            # Get default provider from settings
-            provider = settings.ai_provider
-            llm = LLM.load_llm(provider)
-
-            if not llm:
-                # Fallback to groq if default fails
-                llm = LLM.load_llm('groq')
-
-            if llm:
-                # Get all available tools
-                all_tools = ToolManager.list_all_tools()
-
-                # Create default agent
-                agent = await Agent.create_agent(
-                    name="Assistant",
-                    provider=provider,
-                    system_prompt=ASSISTANT_SYSTEM_PROMPT,
-                    tools=['all']
-                )
-
-                if agent:
-                    agent.tools = all_tools
-                    await agent.save()
-                    logger.info(f"Created default agent: {agent.name} with {len(all_tools)} tools")
-                else:
-                    logger.error("Failed to create default agent")
-            else:
-                logger.error("Failed to load LLM for default agent")
-
-    ws_manager = WebSocketManager(agent)
-    sse_manager = SSEManager(agent)
-
-    @app.middleware("http")
-    async def add_middleware_data(request, call_next):
-        request.state.agent = agent
-        request.state.sse_manager = sse_manager
-        response = await call_next(request)
-        return response
-
-    @app.websocket("/ws")
-    async def websocket_endpoint(websocket: 'WebSocket', token: str = Query(None)):
-        await dispatch_verified_websocket(
-            ws_manager,
-            websocket,
-            token,
-            verify_token,
-        )
+        @app.websocket("/ws")
+        async def websocket_endpoint(websocket: 'WebSocket', token: str = Query(None)):
+            await dispatch_verified_websocket(
+                ws_manager,
+                websocket,
+                token,
+                verify_token,
+            )
 
     # Start the web server
     # Settings > Tailscale > Only reachable through Tailscale: the Tailscale

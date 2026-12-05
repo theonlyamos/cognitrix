@@ -36,6 +36,9 @@ def main() -> int:
     if not (ROOT / 'frontend' / 'dist' / 'index.html').is_file():
         print('frontend/dist is missing; build the frontend first', file=sys.stderr)
         return 1
+    # Third-party notices for the UI files the engine bundles.
+    run([sys.executable, str(ROOT / 'scripts' / 'bundle_webui.py'), '--notices-into',
+         str(ROOT / 'frontend' / 'dist')], ROOT)
 
     work = DESKTOP / 'build'
     run([sys.executable, '-m', 'PyInstaller', '--noconfirm', '--clean',
