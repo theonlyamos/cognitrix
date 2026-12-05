@@ -31,6 +31,7 @@ import { ServerVoicesSettings } from '@/components/settings/ServerVoices';
 import { PeopleSettings } from '@/components/settings/People';
 import { AuditLog } from '@/components/settings/AuditLog';
 import { ComputersSettings } from '@/components/settings/Computers';
+import { DevicesSettings } from '@/components/settings/Devices';
 import { ThisPcLink } from '@/components/settings/ThisPcLink';
 import { SignInsSettings } from '@/components/settings/SignIns';
 import { AppSettings } from '@/components/settings/AppSettings';
@@ -46,7 +47,7 @@ const onWindows = typeof navigator !== 'undefined' && /Windows/i.test(navigator.
 
 const STATUS_TEXT = { starting: 'Starting', running: 'Running', stopped: 'Stopped', failed: 'Failed' } as const;
 
-type SectionId = 'account' | 'appearance' | 'notifications' | 'models' | 'usage' | 'assistant' | 'memory' | 'voice' | 'apps' | 'computers' | 'people' | 'tailscale' | 'advanced' | 'health' | 'desktop' | 'engine';
+type SectionId = 'account' | 'appearance' | 'notifications' | 'models' | 'usage' | 'assistant' | 'memory' | 'voice' | 'apps' | 'computers' | 'devices' | 'people' | 'tailscale' | 'advanced' | 'health' | 'desktop' | 'engine';
 
 /** Menu label key for each section. Typed so a new section can't ship without its label. */
 const SECTION_KEY: Record<SectionId, MessageKey> = {
@@ -54,7 +55,7 @@ const SECTION_KEY: Record<SectionId, MessageKey> = {
   notifications: 'settings.section.notifications', models: 'settings.section.models',
   usage: 'settings.section.usage', assistant: 'settings.section.assistant',
   memory: 'settings.section.memory', voice: 'settings.section.voice', apps: 'settings.section.apps',
-  computers: 'settings.section.computers', people: 'settings.section.people',
+  computers: 'settings.section.computers', devices: 'settings.section.devices', people: 'settings.section.people',
   tailscale: 'settings.section.tailscale',
   advanced: 'settings.section.advanced', health: 'settings.section.health', desktop: 'settings.section.desktop', engine: 'settings.section.engine',
 };
@@ -70,6 +71,7 @@ interface SectionMeta {
 
 const SECTIONS: SectionMeta[] = [
   { id: 'account', get label() { return tr('ui.settings.account'); }, group: 'GENERAL', keywords: 'profile email name password export backup download data sign out devices signed in sessions phone browser laptop code qr another device new device log in login security developer api keys' },
+  { id: 'devices', get label() { return tr('ui.settings.devices'); }, group: 'GENERAL', keywords: 'devices pair pairing sync syncing peer laptop desktop phone vm cloud computer server another device share agents chats projects memory group join code' },
   { id: 'appearance', get label() { return tr('ui.settings.appearance'); }, group: 'GENERAL', keywords: 'theme dark light system send enter motion animation language' },
   { id: 'notifications', get label() { return tr('ui.settings.notifications'); }, group: 'GENERAL', keywords: 'alerts bell push browser desktop phone approval question task finished failed reply inbox' },
   { id: 'models', get label() { return tr('ui.settings.modelsAndKeys'); }, group: 'AI', keywords: 'providers api key chatgpt plan subscription plus pro openai anthropic claude gemini google amazon bedrock ergo aws nvidia nemotron groq openrouter cerebras ollama coding agent cli claude code codex gemini cli copilot opencode antigravity' },
@@ -657,6 +659,13 @@ function SectionBody({ id, desktopApp, admin }: { id: SectionId; desktopApp: boo
       );
     case 'apps':
       return <ConnectionsSettings />;
+    case 'devices':
+      return (
+        <>
+          <SectionHeader title={tr('ui.settings.devices')} description={tr('ui.settings.devicesDescription')} />
+          <DevicesSettings />
+        </>
+      );
     case 'computers':
       return (
         <>

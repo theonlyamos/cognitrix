@@ -1,0 +1,445 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { errorMessage } from '@/lib/api';
+import { devicesApi, type DevicesStatus, type FoundDevice, type JoinState, type PairCode, type SyncDevice } from '@/lib/syncDevices';
+import {
+  Group, Segmented, SettingRow, StatusPill, SubHeading, buttonClass, primaryButtonClass, quietButtonClass,
+} from '@/components/settings/ui';
+import { tr, trn } from '@/lib/i18n';
+
+const inputClass = 'h-10 w-full rounded-lg border border-line bg-panel-2 px-3 text-[13px] outline-none focus:border-accent md:h-9';
+
+function ago(seconds: number | null): string {
+  if (!seconds) return tr('ui.settings.devices.never');
+  const s = Math.max(0, Math.round(Date.now() / 1000 - seconds));
+  if (s < 60) return tr('ui.settings.devices.justNow');
+  if (s < 3600) return tr('ui.settings.devices.minutesAgo', { n: Math.round(s / 60) });
+  if (s < 86400) return tr('ui.settings.devices.hoursAgo', { n: Math.round(s / 3600) });
+  return new Date(seconds * 1000).toLocaleDateString();
+}
+
+/** One device in the group: status, last sync and Remove. */
+function DeviceRow({ device, canManage, onRemove }: { device: SyncDevice; canManage: boolean; onRemove: () => Promise<void> }) {
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const detail = device.this
+    ? [tr('ui.settings.devices.thisDevice'), device.platform, device.version].filter(Boolean).join(' · ')
+    : [
+      device.platform,
+      tr('ui.settings.devices.lastSynced', { when: ago(device.synced_at) }),
+      device.to_send ? trn(device.to_send, 'ui.settings.devices.changeToSend', 'ui.settings.devices.changesToSend', { n: device.to_send }) : '',
+      device.route,
+    ].filter(Boolean).join(' · ');
+  return (
+    <SettingRow
+      label={device.name}
+      detail={
+        <>
+          {detail}
+          {device.error && !device.online && !device.this && <span className="block text-warn-ink">{device.error}</span>}
+        </>
+      }
+    >
+      {device.this ? (
+        <StatusPill tone="accent">{tr('ui.settings.devices.thisDevice')}</StatusPill>
+      ) : device.online ? (
+        <StatusPill tone="ok">{tr('ui.settings.devices.online')}</StatusPill>
+      ) : (
+        <StatusPill tone="off">{tr('ui.settings.devices.offline')}</StatusPill>
+      )}
+      {canManage && !device.this && (confirm ? (
+        <>
+          <button
+            type="button"
+            className={buttonClass}
+            disabled={busy}
+            onClick={async () => { setBusy(true); try { await onRemove(); } finally { setBusy(false); setConfirm(false); } }}
+          >
+            {tr('ui.settings.devices.removeIt')}
+          </button>
+          <button type="button" className={quietButtonClass} onClick={() => setConfirm(false)}>{tr('ui.settings.devices.keep')}</button>
+        </>
+      ) : (
+        <button type="button" className={quietButtonClass} onClick={() => setConfirm(true)}>{tr('ui.settings.devices.remove')}</button>
+      ))}
+    </SettingRow>
+  );
+}
+
+/** "Show a pairing code" on the device that is already set up. */
+function ShowCode({ status, onChange }: { status: DevicesStatus; onChange: () => void }) {
+  const [code, setCode] = useState<PairCode | null>(null);
+  const [left, setLeft] = useState(0);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!code) return;
+    const until = Date.now() + code.expires_in * 1000;
+    const tick = () => {
+      const s = Math.max(0, Math.round((until - Date.now()) / 1000));
+      setLeft(s);
+      if (!s) setCode(null);
+    };
+    tick();
+    const t = window.setInterval(tick, 1000);
+    return () => window.clearInterval(t);
+  }, [code]);
+
+  const make = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      setCode(await devicesApi.makeCode());
+      onChange();
+    } catch (err) {
+      setError(errorMessage(err, tr('ui.settings.devices.couldNotMakeAPairing')));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const cancel = async () => {
+    setCode(null);
+    try { await devicesApi.cancelCode(); } catch { /* the code runs out anyway */ }
+    onChange();
+  };
+  const decide = async (id: string, allow: boolean) => {
+    setError('');
+    try {
+      await (allow ? devicesApi.allow(id) : devicesApi.deny(id));
+      if (allow) setCode(null);
+      onChange();
+    } catch (err) {
+      setError(errorMessage(err, tr('ui.settings.devices.couldNotAnswerTheRequest')));
+    }
+  };
+
+  return (
+    <div className="space-y-3 px-3.5 py-3">
+      {!code ? (
+        <div className="flex flex-wrap items-center gap-3">
+          <p className="min-w-0 flex-1 basis-[220px] text-[12.5px] leading-snug text-fg-dim">
+            {tr('ui.settings.devices.onTheNewDeviceOpen')}
+          </p>
+          <button type="button" className={primaryButtonClass} disabled={busy} onClick={make}>{tr('ui.settings.devices.showAPairingCode')}</button>
+        </div>
+      ) : (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-baseline gap-3">
+            <span className="font-mono text-[26px] font-semibold tracking-[0.18em]" aria-label={tr('ui.settings.devices.pairingCode')}>{code.code}</span>
+            <span className="text-[12px] text-fg-dim">{tr('ui.settings.devices.worksFor', { time: `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}` })}</span>
+            <button type="button" className={quietButtonClass} onClick={cancel}>{tr('ui.settings.devices.cancel')}</button>
+          </div>
+          <p className="text-[12.5px] leading-snug text-fg-dim">
+            {tr('ui.settings.devices.addressToTypeOnThe')}
+          </p>
+          <ul className="flex flex-wrap gap-1.5">
+            {code.addresses.map((a) => (
+              <li key={a} className="rounded-md border border-line bg-panel-2 px-2 py-0.5 font-mono text-[12px]">{a}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {status.requests.map((r) => (
+        <div key={r.id} className="rounded-lg border border-accent/40 bg-panel-2 p-3">
+          <div className="text-[13.5px] font-medium">{tr('ui.settings.devices.nameWantsToJoin', { name: r.name })}</div>
+          <div className="mt-0.5 text-[12px] text-fg-dim">{[r.platform, r.version, r.address].filter(Boolean).join(' · ')}</div>
+          <div className="mt-2 flex flex-wrap items-center gap-3">
+            <span className="text-[12.5px]">{tr('ui.settings.devices.checkNumber')}</span>
+            <span className="font-mono text-[20px] font-semibold tracking-[0.2em]">{r.check}</span>
+          </div>
+          <p className="mt-1 text-[12px] text-fg-dim">
+            {tr('ui.settings.devices.allowItOnlyIfName', { name: r.name })}
+          </p>
+          <div className="mt-2 flex gap-2">
+            <button type="button" className={primaryButtonClass} onClick={() => decide(r.id, true)}>{tr('ui.settings.devices.allow')}</button>
+            <button type="button" className={buttonClass} onClick={() => decide(r.id, false)}>{tr('ui.settings.devices.deny')}</button>
+          </div>
+        </div>
+      ))}
+      {error && <p className="text-[12px] text-danger">{error}</p>}
+    </div>
+  );
+}
+
+/** "Join a device" on the new device. */
+function JoinDevice({ join, onChange }: { join: JoinState; onChange: () => void }) {
+  const [address, setAddress] = useState('');
+  const [code, setCode] = useState('');
+  const [mode, setMode] = useState<'merge' | 'fresh'>('merge');
+  const [found, setFound] = useState<FoundDevice[] | null>(null);
+  const [finding, setFinding] = useState(false);
+  const [error, setError] = useState('');
+  const busy = join.state === 'connecting' || join.state === 'waiting';
+
+  const find = async () => {
+    setFinding(true);
+    setError('');
+    try {
+      const list = await devicesApi.find();
+      setFound(list);
+      const pairing = list.find((d) => d.pairing);
+      if (pairing && !address) setAddress(pairing.address);
+    } catch (err) {
+      setError(errorMessage(err, tr('ui.settings.devices.couldNotLookForDevices')));
+    } finally {
+      setFinding(false);
+    }
+  };
+  const start = async () => {
+    setError('');
+    try {
+      await devicesApi.join({ address: address.trim(), code: code.trim(), fresh: mode === 'fresh' });
+      onChange();
+    } catch (err) {
+      setError(errorMessage(err, tr('ui.settings.devices.couldNotStartJoining')));
+    }
+  };
+  const cancel = async () => {
+    try { await devicesApi.cancelJoin(); } catch { /* nothing to cancel */ }
+    onChange();
+  };
+
+  return (
+    <div className="space-y-3 px-3.5 py-3">
+      <p className="text-[12.5px] leading-snug text-fg-dim">
+        {tr('ui.settings.devices.onADeviceThatIs')}
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" className={buttonClass} disabled={finding || busy} onClick={find}>
+          {finding ? tr('ui.settings.devices.looking') : tr('ui.settings.devices.findNearbyDevices')}
+        </button>
+        {found && !found.length && <span className="text-[12px] text-fg-dim">{tr('ui.settings.devices.noneFoundTypeTheAddress')}</span>}
+        {found?.map((d) => (
+          <button
+            key={`${d.device}-${d.address}`}
+            type="button"
+            className={buttonClass}
+            disabled={busy}
+            onClick={() => setAddress(d.address)}
+            title={d.address}
+          >
+            {d.name} · {d.via === 'tailscale' ? tr('ui.settings.devices.tailscale') : tr('ui.settings.devices.thisNetwork')}{d.pairing ? tr('ui.settings.devices.showingACode') : ''}
+          </button>
+        ))}
+      </div>
+      <div className="grid gap-2 sm:grid-cols-[2fr_1fr]">
+        <label className="block text-[12px] text-fg-dim">
+          {tr('ui.settings.devices.address')}
+          <input className={inputClass} value={address} disabled={busy} onChange={(e) => setAddress(e.target.value)} placeholder={tr('ui.settings.devices.n192168120Or')} />
+        </label>
+        <label className="block text-[12px] text-fg-dim">
+          {tr('ui.settings.devices.pairingCode')}
+          <input className={`${inputClass} font-mono tracking-[0.12em]`} value={code} disabled={busy} onChange={(e) => setCode(e.target.value)} autoComplete="off" />
+        </label>
+      </div>
+      <div className="flex flex-wrap items-center gap-3">
+        <Segmented
+          label={tr('ui.settings.devices.whatToDoWithWhat')}
+          value={mode}
+          onChange={setMode}
+          options={[
+            { value: 'merge', label: tr('ui.settings.devices.keepAndMergeWhatIs') },
+            { value: 'fresh', label: tr('ui.settings.devices.startFreshFromTheGroup') },
+          ]}
+        />
+        {busy ? (
+          <button type="button" className={buttonClass} onClick={cancel}>{tr('ui.settings.devices.cancel')}</button>
+        ) : (
+          <button type="button" className={primaryButtonClass} disabled={!address.trim() || !code.trim()} onClick={start}>{tr('ui.settings.devices.join')}</button>
+        )}
+      </div>
+      {mode === 'fresh' && !busy && (
+        <p className="text-[12px] text-warn-ink">{tr('ui.settings.devices.yourAgentsChatsProjectsAnd')}</p>
+      )}
+      {join.state === 'connecting' && <p className="text-[12.5px] text-fg-dim">{tr('ui.settings.devices.reachingAddress', { address: join.address })}</p>}
+      {join.state === 'waiting' && (
+        <div className="rounded-lg border border-accent/40 bg-panel-2 p-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="text-[12.5px]">{tr('ui.settings.devices.checkNumber')}</span>
+            <span className="font-mono text-[20px] font-semibold tracking-[0.2em]">{join.check}</span>
+          </div>
+          <p className="mt-1 text-[12px] text-fg-dim">{tr('ui.settings.devices.makeSureNameShowsCheck', { name: join.name, check: join.check })}</p>
+        </div>
+      )}
+      {(join.state === 'denied' || join.state === 'failed') && (
+        <p className="text-[12px] text-danger">{join.message || tr('ui.settings.devices.joiningDidNotWork')}</p>
+      )}
+      {error && <p className="text-[12px] text-danger">{error}</p>}
+    </div>
+  );
+}
+
+/** This device: its name and an address other devices can reach it at. */
+function ThisDevice({ status, onChange }: { status: DevicesStatus; onChange: () => void }) {
+  const [name, setName] = useState(status.this.name);
+  const [publicAddress, setPublicAddress] = useState(status.this.public_address);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const dirty = name.trim() !== status.this.name || publicAddress.trim() !== status.this.public_address;
+
+  const save = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      await devicesApi.updateThis({ name: name.trim(), public_address: publicAddress.trim() });
+      onChange();
+    } catch (err) {
+      setError(errorMessage(err, tr('ui.settings.devices.couldNotSave')));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-2 px-3.5 py-3">
+      <div className="grid gap-2 sm:grid-cols-2">
+        <label className="block text-[12px] text-fg-dim">
+          {tr('ui.settings.devices.name')}
+          <input className={inputClass} value={name} onChange={(e) => setName(e.target.value)} maxLength={60} />
+        </label>
+        <label className="block text-[12px] text-fg-dim">
+          {tr('ui.settings.devices.otherAddressOptional')}
+          <input className={inputClass} value={publicAddress} onChange={(e) => setPublicAddress(e.target.value)} placeholder="vm.example.com:48215" />
+        </label>
+      </div>
+      <p className="text-[12px] text-fg-dim">
+        {tr('ui.settings.devices.reachableAtValueAddAnother', { value: status.this.addresses.length ? status.this.addresses.join(', ') : tr('ui.settings.devices.noAddressYet') })}
+      </p>
+      <div className="flex items-center gap-2">
+        <button type="button" className={buttonClass} disabled={!dirty || busy || !name.trim()} onClick={save}>{tr('ui.settings.devices.save')}</button>
+        {error && <span className="text-[12px] text-danger">{error}</span>}
+      </div>
+    </div>
+  );
+}
+
+/** Settings › Devices: the person's own devices, which share and sync everything. */
+export function DevicesSettings() {
+  const [status, setStatus] = useState<DevicesStatus | null>(null);
+  const [error, setError] = useState('');
+  const [confirmLeave, setConfirmLeave] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const alive = useRef(true);
+
+  const load = useCallback(async () => {
+    try {
+      const s = await devicesApi.status();
+      if (alive.current) { setStatus(s); setError(''); }
+    } catch (err) {
+      if (alive.current) setError(errorMessage(err, tr('ui.settings.devices.couldNotLoadYourDevices')));
+    }
+  }, []);
+
+  const quick = !!status && (status.code_open || status.requests.length > 0
+    || status.join.state === 'connecting' || status.join.state === 'waiting');
+  useEffect(() => {
+    alive.current = true;
+    void load();
+    const t = window.setInterval(() => { void load(); }, quick ? 2000 : 10000);
+    return () => { alive.current = false; window.clearInterval(t); };
+  }, [load, quick]);
+
+  if (!status) {
+    return error ? <p className="text-[12.5px] text-danger">{error}</p> : <p className="text-[12.5px] text-fg-dim">{tr('ui.settings.devices.loading')}</p>;
+  }
+  if (status.unavailable) {
+    return <p className="text-[12.5px] text-fg-dim">{status.unavailable}</p>;
+  }
+
+  const others = status.devices.filter((d) => !d.this && !d.removed_at);
+  const listed = status.devices.filter((d) => !d.removed_at);
+
+  const syncNow = async () => {
+    setSyncing(true);
+    try { await devicesApi.syncNow(); await load(); } finally { setSyncing(false); }
+  };
+  const leave = async () => {
+    try { setStatus(await devicesApi.leave()); } catch (err) { setError(errorMessage(err, tr('ui.settings.devices.couldNotLeaveTheGroup'))); }
+    setConfirmLeave(false);
+  };
+  const remove = async (id: string) => {
+    try { setStatus(await devicesApi.remove(id)); } catch (err) { setError(errorMessage(err, tr('ui.settings.devices.couldNotRemoveTheDevice'))); }
+  };
+
+  return (
+    <div>
+      {status.listen_error && (
+        <p className="mb-3 rounded-lg border border-warn/40 px-3 py-2 text-[12.5px] text-warn-ink">
+          {tr('ui.settings.devices.otherDevicesCanTReach', { listen_error: status.listen_error })}
+        </p>
+      )}
+      {status.removed && (
+        <p className="mb-3 rounded-lg border border-warn/40 px-3 py-2 text-[12.5px] text-warn-ink">
+          {tr('ui.settings.devices.thisDeviceWasRemovedFrom')}
+        </p>
+      )}
+
+      <SubHeading>{tr('ui.settings.devices.thisDevice_67af')}</SubHeading>
+      <Group><ThisDevice status={status} onChange={load} /></Group>
+
+      {status.grouped && (
+        <>
+          <SubHeading>{tr('ui.settings.devices.yourDevices')}</SubHeading>
+          {!status.mine ? (
+            <p className="text-[12.5px] text-fg-dim">{tr('ui.settings.devices.anotherPersonOnThisInstall')}</p>
+          ) : (
+            <Group>
+              {listed.map((d) => (
+                <DeviceRow key={d.id} device={d} canManage={status.mine} onRemove={() => remove(d.id)} />
+              ))}
+              <div className="flex flex-wrap items-center gap-2 px-3.5 py-3">
+                <span className="min-w-0 flex-1 text-[12px] text-fg-dim">
+                  {others.length
+                    ? tr('ui.settings.devices.changesSyncByThemselvesWhenever')
+                    : tr('ui.settings.devices.noOtherDevicesYetShow')}
+                  {status.to_collect ? ` ${trn(status.to_collect, 'ui.settings.devices.changeToSave', 'ui.settings.devices.changesToSave', { n: status.to_collect })}` : ''}
+                </span>
+                {others.length > 0 && (
+                  <button type="button" className={buttonClass} disabled={syncing} onClick={syncNow}>
+                    {syncing ? tr('ui.settings.devices.syncing') : tr('ui.settings.devices.syncNow')}
+                  </button>
+                )}
+              </div>
+            </Group>
+          )}
+        </>
+      )}
+
+      {status.mine && (
+        <>
+          <SubHeading>{tr('ui.settings.devices.addADevice')}</SubHeading>
+          <Group><ShowCode status={status} onChange={load} /></Group>
+        </>
+      )}
+
+      {(!status.grouped || others.length === 0) && (
+        <>
+          <SubHeading>{tr('ui.settings.devices.joinADevice')}</SubHeading>
+          <Group><JoinDevice join={status.join} onChange={load} /></Group>
+        </>
+      )}
+
+      {status.grouped && status.mine && others.length > 0 && (
+        <>
+          <SubHeading>{tr('ui.settings.devices.leave')}</SubHeading>
+          <Group danger>
+            <SettingRow
+              label={tr('ui.settings.devices.leaveYourDeviceGroup')}
+              detail={tr('ui.settings.devices.thisDeviceKeepsEverythingIt')}
+            >
+              {confirmLeave ? (
+                <>
+                  <button type="button" className={buttonClass} onClick={leave}>{tr('ui.settings.devices.leave_7e35')}</button>
+                  <button type="button" className={quietButtonClass} onClick={() => setConfirmLeave(false)}>{tr('ui.settings.devices.stay')}</button>
+                </>
+              ) : (
+                <button type="button" className={buttonClass} onClick={() => setConfirmLeave(true)}>{tr('ui.settings.devices.leaveGroup')}</button>
+              )}
+            </SettingRow>
+          </Group>
+        </>
+      )}
+      {error && <p className="mt-3 text-[12px] text-danger">{error}</p>}
+    </div>
+  );
+}

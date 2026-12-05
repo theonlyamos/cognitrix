@@ -1,0 +1,369 @@
+"""Device sync (cognitrix/devices): every install is a full Cognitrix and a
+person's paired devices keep each other's copies in sync, with no server in
+the middle.
+
+- Changes are noticed by database triggers and go out as change entries.
+- Two devices that edit different columns both keep their edit; the same
+  column goes to the later edit.
+- Messages added to one chat on two devices while apart are both kept, in the
+  same order on both.
+- Changes pass through a third device.
+- Rows of other people, and columns tied to one device (folders), never leave.
+- Settings rows and the starter agents every install makes become one.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+import time
+import uuid
+
+import pytest
+
+from cognitrix.devices.engine import Engine
+
+
+@pytest.fixture(scope='module')
+def template(tmp_path_factory):
+    """An empty Cognitrix database with the real schema."""
+    import asyncio
+
+    path = tmp_path_factory.mktemp('tpl') / 'tpl.db'
+
+    async def build():
+        from odbms import DBMS
+
+        from cognitrix.config import _ensure_schema, _patch_odbms_sqlite
+        from cognitrix.models.agent import Agent
+        from cognitrix.models.user import User
+        from cognitrix.projects.models import Project
+        from cognitrix.sessions.base import Session
+        from cognitrix.teams.base import Team
+
+        await DBMS.initialize_async('sqlite', database=str(path))
+        _patch_odbms_sqlite()
+        await _ensure_schema()
+        for model in (Agent, Session, Team, Project, User):
+            await model.create_table()
+
+    asyncio.run(build())
+    return path
+
+
+class Device:
+    def __init__(self, tmp_path, template, name: str, owner: str):
+        self.path = tmp_path / f'{name}.db'
+        shutil.copy(template, self.path)
+        self.owner = owner
+        self.db = sqlite3.connect(self.path, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute('INSERT INTO users (id, name, email) VALUES (?, ?, ?)', (owner, 'Ama', f'{name}@example.com'))
+        self.engine = Engine(str(self.path), name, owner)
+        self.engine.setup()
+
+    def run(self, sql: str, *args):
+        return self.db.execute(sql, args)
+
+    def one(self, sql: str, *args):
+        return self.db.execute(sql, args).fetchone()
+
+    def add_agent(self, name: str, prompt: str = 'You help.', **extra) -> str:
+        agent_id = str(uuid.uuid4())
+        cols = {'id': agent_id, 'name': name, 'system_prompt': prompt, 'owner_id': self.owner, **extra}
+        self.run(f'INSERT INTO agents ({", ".join(cols)}) VALUES ({", ".join("?" for _ in cols)})', *cols.values())
+        return agent_id
+
+
+def sync(*devices: Device, rounds: int = 3) -> None:
+    """Every device swaps entries with the next one in the list, a few times."""
+    for _ in range(rounds):
+        for d in devices:
+            d.engine.capture()
+        for a, b in zip(devices, devices[1:], strict=False):
+            for src, dst in ((a, b), (b, a)):
+                entries = src.engine.entries_after(dst.engine.vector(), limit=10_000)
+                dst.engine.apply(entries)
+                for table, row_id, column in dst.engine.needs():
+                    full = src.engine.full_entry(table, row_id, column)
+                    if full:
+                        dst.engine.apply([full])
+
+
+@pytest.fixture
+def pair(tmp_path, template):
+    return Device(tmp_path, template, 'aaaa', 'user-a'), Device(tmp_path, template, 'bbbb', 'user-b')
+
+
+def test_a_new_agent_reaches_the_other_device_with_its_own_owner(pair):
+    a, b = pair
+    agent_id = a.add_agent('Researcher', folders='["/home/ama/code"]')
+    sync(a, b)
+    row = b.one('SELECT * FROM agents WHERE id=?', agent_id)
+    assert row['name'] == 'Researcher'
+    assert row['owner_id'] == 'user-b'  # the person on that device
+    assert row['folders'] is None  # folder paths stay on the device they belong to
+
+
+def test_different_columns_both_win_and_the_same_column_goes_to_the_later_edit(pair):
+    a, b = pair
+    agent_id = a.add_agent('Writer')
+    sync(a, b)
+    a.run('UPDATE agents SET description=? WHERE id=?', 'Writes posts', agent_id)
+    b.run('UPDATE agents SET avatar=? WHERE id=?', 'pen', agent_id)
+    sync(a, b)
+    for d in (a, b):
+        row = d.one('SELECT description, avatar FROM agents WHERE id=?', agent_id)
+        assert (row['description'], row['avatar']) == ('Writes posts', 'pen')
+    a.run('UPDATE agents SET name=? WHERE id=?', 'Writer A', agent_id)
+    a.engine.capture()
+    time.sleep(0.01)
+    b.run('UPDATE agents SET name=? WHERE id=?', 'Writer B', agent_id)  # later
+    sync(a, b)
+    assert a.one('SELECT name FROM agents WHERE id=?', agent_id)['name'] == 'Writer B'
+    assert b.one('SELECT name FROM agents WHERE id=?', agent_id)['name'] == 'Writer B'
+
+
+def test_applying_a_change_does_not_echo_back(pair):
+    a, b = pair
+    a.add_agent('Coder')
+    sync(a, b)
+    assert b.engine.capture() == []
+    assert a.engine.capture() == []
+    seq_b = b.engine.stats()['seq']
+    sync(a, b)
+    assert b.engine.stats()['seq'] == seq_b
+
+
+def _chat(d: Device, chat_id: str) -> list[str]:
+    raw = d.one('SELECT chat FROM sessions WHERE id=?', chat_id)['chat']
+    return [m['content'] for m in json.loads(raw)]
+
+
+def test_messages_added_on_both_devices_while_apart_are_all_kept_in_one_order(pair):
+    a, b = pair
+    chat_id = str(uuid.uuid4())
+    first = [{'role': 'user', 'content': 'hi'}, {'role': 'assistant', 'content': 'hello'}]
+    a.run('INSERT INTO sessions (id, user_id, chat, title) VALUES (?, ?, ?, ?)',
+          chat_id, 'user-a', json.dumps(first), 'Plans')
+    sync(a, b)
+    assert _chat(b, chat_id) == ['hi', 'hello']
+    a.run('UPDATE sessions SET chat=? WHERE id=?',
+          json.dumps(first + [{'role': 'user', 'content': 'from laptop'}]), chat_id)
+    b.run('UPDATE sessions SET chat=? WHERE id=?',
+          json.dumps(first + [{'role': 'user', 'content': 'from vps'}]), chat_id)
+    sync(a, b)
+    assert _chat(a, chat_id) == _chat(b, chat_id)
+    assert sorted(_chat(a, chat_id)[2:]) == ['from laptop', 'from vps']
+
+
+def test_a_long_chat_sends_only_the_new_messages(pair):
+    a, b = pair
+    chat_id = str(uuid.uuid4())
+    msgs = [{'role': 'user', 'content': f'm{i}' * 50} for i in range(200)]
+    a.run('INSERT INTO sessions (id, user_id, chat) VALUES (?, ?, ?)', chat_id, 'user-a', json.dumps(msgs))
+    sync(a, b)
+    a.run('UPDATE sessions SET chat=? WHERE id=?', json.dumps(msgs + [{'role': 'user', 'content': 'new'}]), chat_id)
+    entries = a.engine.capture()
+    body = entries[0]['b']['chat']
+    assert body['a'] == [{'role': 'user', 'content': 'new'}] and body['n'] == 200
+    b.engine.apply(entries)
+    assert _chat(b, chat_id)[-1] == 'new' and len(_chat(b, chat_id)) == 201
+
+
+def test_a_device_missing_the_start_of_an_append_asks_for_the_whole_list(pair):
+    a, b = pair
+    chat_id = str(uuid.uuid4())
+    a.run('INSERT INTO sessions (id, user_id, chat) VALUES (?, ?, ?)', chat_id, 'user-a', json.dumps([{'c': 1}]))
+    sync(a, b)
+    b.run('UPDATE sessions SET chat=? WHERE id=?', json.dumps([{'c': 'other'}]), chat_id)  # rewritten here
+    b.engine.capture()
+    time.sleep(0.01)
+    a.run('UPDATE sessions SET chat=? WHERE id=?', json.dumps([{'c': 1}, {'c': 2}]), chat_id)
+    entries = a.engine.capture()
+    _, needs = b.engine.apply(entries)
+    assert needs == [('sessions', chat_id, 'chat')]
+    sync(a, b)
+    assert json.loads(a.one('SELECT chat FROM sessions WHERE id=?', chat_id)['chat']) == \
+        json.loads(b.one('SELECT chat FROM sessions WHERE id=?', chat_id)['chat'])
+
+
+def test_deletes_reach_the_other_device_but_not_over_a_newer_edit(pair):
+    a, b = pair
+    gone = a.add_agent('Old')
+    kept = a.add_agent('Kept')
+    sync(a, b)
+    a.run('DELETE FROM agents WHERE id=?', gone)
+    sync(a, b)
+    assert b.one('SELECT id FROM agents WHERE id=?', gone) is None
+    a.run('DELETE FROM agents WHERE id=?', kept)
+    a.engine.capture()
+    time.sleep(0.01)
+    b.run('UPDATE agents SET description=? WHERE id=?', 'still needed', kept)
+    sync(a, b)
+    assert b.one('SELECT description FROM agents WHERE id=?', kept)['description'] == 'still needed'
+
+
+def test_changes_pass_through_a_third_device(tmp_path, template):
+    a = Device(tmp_path, template, 'aaaa', 'ua')
+    v = Device(tmp_path, template, 'vvvv', 'uv')
+    h = Device(tmp_path, template, 'hhhh', 'uh')
+    agent_id = a.add_agent('Planner')
+    sync(a, v, h)  # a only meets v, v meets h
+    assert h.one('SELECT name, owner_id FROM agents WHERE id=?', agent_id)[:] == ('Planner', 'uh')
+
+
+def test_other_peoples_rows_stay_put(tmp_path, template):
+    a = Device(tmp_path, template, 'aaaa', 'ua')
+    b = Device(tmp_path, template, 'bbbb', 'ub')
+    a.run("INSERT INTO users (id, name, email) VALUES ('someone', 'Kojo', 'k@example.com')")
+    a.run("INSERT INTO agents (id, name, owner_id) VALUES ('theirs', 'Theirs', 'someone')")
+    a.run("INSERT INTO agents (id, name, owner_id) VALUES ('nobody', 'Nobody', '')")
+    sync(a, b)
+    assert b.one("SELECT id FROM agents WHERE id='theirs'") is None
+    # Two people on that install: a row with no owner isn't the group owner's.
+    assert b.one("SELECT id FROM agents WHERE id='nobody'") is None
+
+
+def test_the_starter_agents_both_devices_made_become_one(pair):
+    a, b = pair
+    on_a = a.add_agent('Researcher', 'Find things out.')
+    on_b = b.add_agent('Researcher', 'Find things out.')
+    chat_id = str(uuid.uuid4())
+    b.run('INSERT INTO sessions (id, user_id, agent_id) VALUES (?, ?, ?)', chat_id, 'user-b', on_b)
+    a.engine.snapshot()
+    b.engine.snapshot()
+    sync(a, b)
+    keep = min(on_a, on_b)
+    for d in (a, b):
+        rows = d.run("SELECT id FROM agents WHERE name='Researcher'").fetchall()
+        assert [r['id'] for r in rows] == [keep]
+        assert d.one('SELECT agent_id FROM sessions WHERE id=?', chat_id)['agent_id'] == keep
+
+
+def test_settings_rows_become_one_per_person(pair):
+    a, b = pair
+    a.run("INSERT INTO themesetting (id, user_id, mode) VALUES ('t-a', 'user-a', 'dark')")
+    b.run("INSERT INTO themesetting (id, user_id, mode) VALUES ('t-b', 'user-b', 'light')")
+    sync(a, b)
+    for d, owner in ((a, 'user-a'), (b, 'user-b')):
+        rows = d.run('SELECT id, user_id, mode FROM themesetting').fetchall()
+        assert [(r['id'], r['user_id']) for r in rows] == [('t-a', owner)]
+    assert a.one('SELECT mode FROM themesetting')['mode'] == b.one('SELECT mode FROM themesetting')['mode']
+
+
+def test_starting_fresh_removes_only_this_persons_things(pair):
+    a, _ = pair
+    a.add_agent('Mine')
+    a.run("INSERT INTO users (id, name, email) VALUES ('other', 'Kojo', 'k@example.com')")
+    a.run("INSERT INTO agents (id, name, owner_id) VALUES ('theirs', 'Theirs', 'other')")
+    a.engine.drop_owned()
+    assert [r['id'] for r in a.run('SELECT id FROM agents').fetchall()] == ['theirs']
+
+
+# ---------------------------------------------------------------------------
+# Two real devices: pairing by code and syncing over sockets
+
+async def _until(check, seconds: float = 15.0):
+    import asyncio
+
+    for _ in range(int(seconds / 0.05)):
+        result = check()
+        if result:
+            return result
+        await asyncio.sleep(0.05)
+    raise AssertionError('timed out')
+
+
+@pytest.fixture
+async def two(tmp_path, template):
+    from cognitrix.devices.identity import Home
+    from cognitrix.devices.service import DeviceSync
+
+    a = Device(tmp_path, template, 'laptop', 'user-a')
+    b = Device(tmp_path, template, 'vps', 'user-b')
+    sa = DeviceSync(str(a.path), host='127.0.0.1', port=0, home=Home(tmp_path / 'home-a'))
+    sb = DeviceSync(str(b.path), host='127.0.0.1', port=0, home=Home(tmp_path / 'home-b'))
+    sa.home.rename('Laptop')
+    sb.home.rename('VPS')
+    await sa.start()
+    await sb.start()
+    yield a, b, sa, sb
+    await sa.stop()
+    await sb.stop()
+
+
+async def _pair(sa, sb, fresh: bool = False):
+    made = await sa.make_code('user-a')
+    assert len(made['code']) == 9 and made['port'] == sa.port
+    await sb.start_join('user-b', f'127.0.0.1:{sa.port}', made['code'].lower().replace('-', ''), fresh=fresh)
+    request = await _until(lambda: sa.pending_requests())
+    await _until(lambda: sb.join_status().get('state') == 'waiting')
+    # Both screens show the same check number.
+    assert request[0]['check'] == sb.join_status()['check'] and len(request[0]['check']) == 4
+    assert request[0]['name'] == 'VPS' and sb.join_status()['name'] == 'Laptop'
+    sa.decide(request[0]['id'], True)
+    await _until(lambda: sb.join_status().get('state') == 'joined')
+
+
+async def test_two_devices_pair_with_a_code_and_sync_both_ways(two):
+    a, b, sa, sb = two
+    before = b.add_agent('Already on the VPS')
+    await _pair(sa, sb)
+    agent_id = a.add_agent('Researcher')
+    await _until(lambda: b.one('SELECT name FROM agents WHERE id=?', agent_id))
+    # The VPS's own things went to the laptop too (merge).
+    await _until(lambda: a.one('SELECT name FROM agents WHERE id=?', before))
+    b.run('UPDATE agents SET description=? WHERE id=?', 'Reads papers', agent_id)
+    await _until(lambda: (a.one('SELECT description FROM agents WHERE id=?', agent_id) or [None])[0]
+                 == 'Reads papers')
+    status = await sa.status('user-a')
+    names = [d['name'] for d in status['devices']]
+    assert names == ['Laptop', 'VPS']
+    assert status['devices'][1]['online'] is True
+    assert (await sb.status('user-b'))['grouped'] is True
+
+
+async def test_a_wrong_code_is_refused_and_too_many_close_the_code(two):
+    _, _, sa, sb = two
+    await sa.make_code('user-a')
+    await sb.start_join('user-b', f'127.0.0.1:{sa.port}', 'ZZZZ-ZZZZ')
+    await _until(lambda: sb.join_status().get('state') == 'failed')
+    assert 'code' in sb.join_status()['message']
+    assert sa.pending_requests() == []
+    sa.bad_tries = [__import__('time').time()] * 9
+    await sb.start_join('user-b', f'127.0.0.1:{sa.port}', 'ZZZZ-ZZZY')
+    await _until(lambda: sb.join_status().get('state') == 'failed')
+    assert sa._open_codes() == []
+
+
+async def test_saying_no_keeps_the_device_out(two):
+    _, _, sa, sb = two
+    made = await sa.make_code('user-a')
+    await sb.start_join('user-b', f'127.0.0.1:{sa.port}', made['code'])
+    request = await _until(lambda: sa.pending_requests())
+    sa.decide(request[0]['id'], False)
+    await _until(lambda: sb.join_status().get('state') == 'denied')
+    assert (await sb.status('user-b'))['grouped'] is False
+
+
+async def test_a_removed_device_stops_syncing(two):
+    a, b, sa, sb = two
+    await _pair(sa, sb)
+    await _until(lambda: len(sa.channels) == 1 and len(sb.channels) == 1)
+    me_b = sb.home.identity().id
+    await sa.remove('user-a', me_b)
+    await _until(lambda: sb.home.group().get('removed'))
+    agent_id = a.add_agent('After removal')
+    await __import__('asyncio').sleep(1.5)
+    assert b.one('SELECT id FROM agents WHERE id=?', agent_id) is None
+    assert (await sb.status('user-b'))['removed'] is True
+
+
+async def test_another_person_on_the_device_cant_manage_its_group(two):
+    from cognitrix.devices.service import DeviceError
+
+    _, _, sa, _ = two
+    await sa.make_code('user-a')
+    with pytest.raises(DeviceError):
+        await sa.make_code('someone-else')
