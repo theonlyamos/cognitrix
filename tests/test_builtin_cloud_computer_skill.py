@@ -42,7 +42,14 @@ def test_skill_installs_the_desktop_package_and_uses_its_engine():
     body = SKILL.read_text(encoding='utf-8')
     assert 'cognitrix-engine connect' in body
     assert '/usr/lib/Cognitrix/engine/cognitrix-engine' in body
-    assert '_amd64\\.deb' in body and '\\.x86_64\\.rpm' in body
+    assert '_${arch}\\.deb' in body and '\\.${arch}\\.rpm' in body
+    # The engine download the skill fetches is the one the desktop workflow attaches.
+    assert '-linux-${arch}\\.tar\\.gz' in body and '/opt/cognitrix-engine/cognitrix-engine' in body
+    workflow = (SKILL.parents[4] / '.github' / 'workflows' / 'desktop.yml').read_text(encoding='utf-8')
+    assert 'cognitrix-engine-${version}-linux-${{ matrix.arch }}.tar.gz' in workflow
+    assert "--transform 's,^engine,cognitrix-engine,'" in workflow
+    for arch in ('x86_64', 'aarch64'):
+        assert f'arch: {arch}' in workflow
     assert 'pip install cognitrix\n' not in body
 
 
@@ -85,3 +92,30 @@ def test_desktop_main_runs_connect(monkeypatch):
     monkeypatch.setattr(desktop, 'build_parser', parser)
     assert desktop.main(['connect', '--status']) == 0
     assert seen == {'status': True}
+
+
+def test_engine_finds_the_system_ca_bundle(monkeypatch, tmp_path):
+    """The Linux engine download's Python looks for CA certificates where Debian keeps
+    them; elsewhere the engine points it at the system's bundle."""
+    import ssl
+    import sys
+    from types import SimpleNamespace
+
+    from cognitrix import desktop
+
+    bundle = tmp_path / 'ca-bundle.crt'
+    bundle.write_text('x')
+    monkeypatch.setattr(sys, 'platform', 'linux')
+    monkeypatch.delenv('SSL_CERT_FILE', raising=False)
+    monkeypatch.delenv('SSL_CERT_DIR', raising=False)
+    monkeypatch.setattr(ssl, 'get_default_verify_paths',
+                        lambda: SimpleNamespace(cafile=str(tmp_path / 'missing.pem'), capath=str(tmp_path / 'none')))
+    monkeypatch.setattr(desktop, 'SYSTEM_CA_FILES', (str(tmp_path / 'nope.crt'), str(bundle)))
+    desktop._ensure_ca_bundle()
+    assert desktop.os.environ['SSL_CERT_FILE'] == str(bundle)
+
+    # A Python that already finds its certificates is left alone.
+    monkeypatch.delenv('SSL_CERT_FILE')
+    monkeypatch.setattr(ssl, 'get_default_verify_paths', lambda: SimpleNamespace(cafile=str(bundle), capath=None))
+    desktop._ensure_ca_bundle()
+    assert 'SSL_CERT_FILE' not in desktop.os.environ

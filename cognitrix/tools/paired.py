@@ -289,9 +289,11 @@ def pair_steps() -> str:
         '(mkdir -p ~/work), then the person runs, typing in their code:',
         f'   cognitrix connect {url} --code <CODE> --folder ~/work',
         '   It asks "Allow?" in the terminal before anything is shared, so the person runs it there themselves.',
-        '   `cognitrix` is the Python package (uv tool install cognitrix). On a machine with the Linux desktop app '
-        'installed (.deb, .rpm or AppImage), even one with no screen such as a cloud VM, the same command is '
-        '/usr/lib/Cognitrix/engine/cognitrix-engine connect, with the same flags.',
+        '   `cognitrix` is the Python package (uv tool install cognitrix). A Linux machine without Python, such '
+        'as a cloud VM with no screen, can use the engine download from the release instead '
+        '(cognitrix-engine-<version>-linux-<x86_64|aarch64>.tar.gz) or the desktop app\'s .deb/.rpm: the same command '
+        'is then cognitrix-engine connect (in the package, /usr/lib/Cognitrix/engine/cognitrix-engine), with the same '
+        'flags.',
         '3. What agents may do there: with only --folder, files can be read and changed and commands run (each '
         'command asks the person first, unless they saved an Always allow for it). Add --read-only to only let them look, --no-commands to stop commands, '
         'and --apps or --terminal for those. For a look-only computer: --folder ~/work --read-only --no-commands.',

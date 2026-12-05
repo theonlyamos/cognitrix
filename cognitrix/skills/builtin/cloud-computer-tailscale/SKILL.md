@@ -2,8 +2,8 @@
 name: cloud-computer-tailscale
 description: >
   Set up a cloud machine (a KVM VPS, a Fly Sprite, any Linux VM) as a paired computer for agents over
-  Tailscale: join it to the tailnet, install the Cognitrix desktop app's Linux package, pair it with
-  `cognitrix-engine connect` at the server's
+  Tailscale: join it to the tailnet, install Cognitrix's engine (the Linux engine download or the desktop
+  app's package), pair it with `cognitrix-engine connect` at the server's
   private address, keep the connector running as a service, and optionally also add it as a tailnet device
   for approved admin commands. Use when the person wants their agents to work on a cloud computer or VPS.
 args:
@@ -13,7 +13,7 @@ args:
     default: not named yet (ask which provider and Linux distribution)
 tags: [tailscale, tailnet, vps, cloud, vm, pair, computer, connect, ssh]
 category: setup
-version: "2.0.0"
+version: "2.1.0"
 author: cognitrix
 safety:
   risk-level: low
@@ -23,8 +23,8 @@ safety:
 
 The machine: $(arg machine).
 
-The main path is **pairing**: the machine installs the Cognitrix desktop app's Linux package and runs its
-engine as `cognitrix-engine connect` (no screen needed), which dials out to this Cognitrix
+The main path is **pairing**: the machine installs Cognitrix's engine (the engine on its own, or inside the
+desktop app's Linux package) and runs it as `cognitrix-engine connect` (no screen or Python needed), which dials out to this Cognitrix
 server over the tailnet. Agents then use it from the chat box like a paired PC, in the folders and with
 the switches chosen on the machine itself, and nothing is shared until the person allows it there. Neither the
 server nor the machine needs a public address or an open port.
@@ -75,8 +75,9 @@ The public address (Funnel) is not needed for any of this.
 
 ## 2. The machine
 
-1. **Make the machine.** A 64-bit (x86_64) Linux VM that stays running, with git and the tools the agents
-   will need. Ubuntu 22.04 or newer, Debian 12 or Fedora are easiest (the package needs WebKitGTK 4.1). Tailscale must be able to make its network device: check that `/dev/net/tun`
+1. **Make the machine.** A 64-bit Linux VM (x86_64 or arm64) that stays running, with git and the tools
+   the agents will need. The engine download runs on glibc 2.28 or newer: Ubuntu 20.04+, Debian 10+,
+   RHEL/Rocky/Alma 8+, Fedora, Amazon Linux 2023. Tailscale must be able to make its network device: check that `/dev/net/tun`
    exists. If Tailscale can only run in userspace networking mode (common inside containers), the
    connector can't reach the tailnet, because it doesn't use Tailscale's proxy.
 2. **Make a user for the agents**, for example `sudo adduser --disabled-password cognitrix`. Agents'
@@ -104,39 +105,41 @@ The public address (Funnel) is not needed for any of this.
      (`--advertise-tags=tag:cognitrix-vm`, with the tag owned in the tailnet policy). A tagged machine
      can't pair without a code (it has no login), so use a code below.
    - If your tailnet policy is not "allow all", it must let this machine reach the server on port 443.
-4. **Install Cognitrix** from the latest release on GitHub
-   (https://github.com/theonlyamos/cognitrix/releases/latest). It is the desktop app's Linux package; only
-   its engine is used here, which runs without a screen.
-   - **Ubuntu or Debian (.deb):**
+4. **Install Cognitrix's engine** from the latest release on GitHub
+   (https://github.com/theonlyamos/cognitrix/releases/latest). Two ways; both give the same
+   `cognitrix-engine`, which needs no screen and no Python.
+   - **The engine on its own** (best for a server, any distribution above):
      ```
+     arch=$(uname -m)   # x86_64 or aarch64
      cd /tmp && curl -fsSL https://api.github.com/repos/theonlyamos/cognitrix/releases/latest \
-       | grep -o 'https://[^"]*_amd64\.deb' | head -n1 | xargs curl -fLO
-     sudo apt install -y ./Cognitrix_*_amd64.deb
+       | grep -o "https://[^\"]*-linux-${arch}\.tar\.gz" | head -n1 | xargs curl -fLO
+     sudo rm -rf /opt/cognitrix-engine && sudo tar -C /opt -xzf cognitrix-engine-*-linux-${arch}.tar.gz
+     sudo ln -sf /opt/cognitrix-engine/cognitrix-engine /usr/local/bin/cognitrix-engine
      ```
-   - **Fedora (.rpm):**
+   - **The desktop app's package**, only if the person also wants the app's own window on this machine
+     ("Optional: the app window" below). It pulls in GTK and WebKitGTK 4.1 (a few hundred MB), so it needs
+     Ubuntu 22.04+, Debian 12 or Fedora.
+     Ubuntu or Debian:
      ```
+     arch=$(dpkg --print-architecture)   # amd64 or arm64
      cd /tmp && curl -fsSL https://api.github.com/repos/theonlyamos/cognitrix/releases/latest \
-       | grep -o 'https://[^"]*\.x86_64\.rpm' | head -n1 | xargs curl -fLO
-     sudo dnf install -y ./Cognitrix-*.x86_64.rpm
+       | grep -o "https://[^\"]*_${arch}\.deb" | head -n1 | xargs curl -fLO
+     sudo apt install -y ./Cognitrix_*_${arch}.deb
      ```
-   With the GitHub CLI signed in, `gh release download -R theonlyamos/cognitrix -p '*_amd64.deb'` (or
-   `-p '*.x86_64.rpm'`) fetches the same file. Both packages put the engine at `/usr/lib/Cognitrix/engine/cognitrix-engine`;
-   make a short name for it: `sudo ln -sf /usr/lib/Cognitrix/engine/cognitrix-engine
-   /usr/local/bin/cognitrix-engine`. The packages also pull in the desktop app's GTK and WebKit
-   libraries (a few hundred MB), which the engine doesn't use.
-   - **Other distributions (AppImage):** download `Cognitrix_*_amd64.AppImage`, then as the agents' user
-     `chmod +x Cognitrix_*.AppImage && ./Cognitrix_*.AppImage --appimage-extract` (works without FUSE) and
-     use `~/squashfs-root/usr/lib/Cognitrix/engine/cognitrix-engine` (move the folder somewhere
-     lasting, like `~/cognitrix`, first). Running the AppImage itself opens the desktop window, which
-     needs a screen.
+     Fedora: the same with `arch=$(uname -m)`, the pattern `"https://[^\"]*\.${arch}\.rpm"` and
+     `sudo dnf install -y ./Cognitrix-*.${arch}.rpm`. The engine is then at
+     `/usr/lib/Cognitrix/engine/cognitrix-engine`; give it the same short name:
+     `sudo ln -sf /usr/lib/Cognitrix/engine/cognitrix-engine /usr/local/bin/cognitrix-engine`.
 
-   Check it with `cognitrix-engine connect --help`. If it says `invalid choice: 'connect'`, that
-   release is older than the `connect` command: install the Python package instead, as the agents'
-   user (`uv tool install cognitrix` or `pip install --user cognitrix`, Python 3.11 to 3.13), and use
-   `cognitrix connect` wherever this says `cognitrix-engine connect`; the options are the same.
+   With the GitHub CLI signed in, `gh release download -R theonlyamos/cognitrix -p '<pattern>'` fetches
+   the same files. Check it with `cognitrix-engine connect --help`. If the release has no engine download
+   for this machine, or it says `invalid choice: 'connect'`, that release is older than both: install the
+   Python package instead, as the agents' user (`uv tool install cognitrix` or `pip install --user
+   cognitrix`, Python 3.11 to 3.13), and use `cognitrix connect` wherever this says
+   `cognitrix-engine connect`; the options are the same.
 
-   Updating: install the newer package the same way and restart the service (step 4 below). The
-   desktop app's own updater isn't used here.
+   Updating: run the same install again and restart the service (step 4 below). The desktop app's own
+   updater isn't used here.
 
 ## 3. Pair it
 
@@ -197,7 +200,7 @@ Wants=network-online.target
 [Service]
 User=cognitrix
 Environment=COGNITRIX_PAIRED_KEYCHAIN=0
-ExecStart=/usr/lib/Cognitrix/engine/cognitrix-engine connect
+ExecStart=/usr/local/bin/cognitrix-engine connect
 Restart=always
 RestartSec=15
 
@@ -208,8 +211,7 @@ WantedBy=multi-user.target
 Then `sudo systemctl daemon-reload && sudo systemctl enable --now cognitrix-connect` and check with
 `journalctl -u cognitrix-connect -f` that it says `connected`. Tailscale's installer already runs
 `tailscaled` as a service. Without systemd, run `cognitrix-engine connect` in tmux. (With the Python
-package or the AppImage, put that path in `ExecStart` instead: `which cognitrix` as the agents' user, plus
-` connect`.)
+package, put its path in `ExecStart` instead: `which cognitrix` as the agents' user, plus ` connect`.)
 
 `cognitrix-engine connect --status` shows the link; `cognitrix-engine connect --unpair` removes it on both sides (stop
 the service first). It can also be removed on the web in Settings › Computers. A machine not seen for
@@ -231,13 +233,32 @@ To check the new machine works, start a chat on it that runs something harmless,
 - **Offline:** a chat's tool fails right away and says the computer is offline; a task waits up to
   30 minutes, then fails and notifies the person. A machine that sleeps when idle (a Fly Sprite and
   similar) shows as offline while it sleeps, and nothing from Cognitrix wakes it.
-- **Headless is fine** for files and commands: the engine needs no screen, and nothing has to open the
-  desktop window. To use the desktop app's own window on the VM (not needed for any of this), it needs a
-  graphical session, for example Xvfb with a VNC server to see it. Apps (`--apps`) need an X11 desktop session with
-  `DISPLAY` set; Wayland doesn't work. On a VM without a screen, run a virtual one, for example Xvfb with
-  a small window manager, and start the connector with `DISPLAY=:99` in the service. Apps on a virtual
-  screen are untested.
+- **Headless is fine** for files and commands: the engine needs no screen. Apps (`--apps`) need an X11
+  screen with `DISPLAY` set; Wayland doesn't work. On a VM, use the virtual screen from "Optional: the app
+  window" below and add `Environment=DISPLAY=:99` to the service. Apps on a virtual screen are untested.
 - Write and Edit by agents can be undone from the chat's side panel; changes made by commands can't.
+
+## Optional: the app window
+
+A VM has no screen, so the desktop app's own window (and apps for `--apps`) need a virtual one, seen over
+VNC through the tailnet. None of this is needed for pairing. Install the desktop app's package (step 2.4),
+then the screen, a small window manager and a VNC server: `sudo apt install -y xvfb openbox x11vnc`
+(Fedora: `sudo dnf install -y xorg-x11-server-Xvfb openbox x11vnc`; RHEL-like systems need EPEL for
+x11vnc). As the agents' user, with the person typing the VNC password themselves:
+
+```
+x11vnc -storepasswd
+Xvfb :99 -screen 0 1600x1000x24 &
+DISPLAY=:99 openbox &
+x11vnc -display :99 -rfbauth ~/.vnc/passwd -listen "$(tailscale ip -4)" -forever -shared &
+DISPLAY=:99 WEBKIT_DISABLE_COMPOSITING_MODE=1 cognitrix-desktop &
+```
+
+The person then opens a VNC viewer at `<machine>:5900` (its tailnet name or address). `-listen` keeps VNC
+on the tailnet only; never open port 5900 to the internet. To keep the screen across reboots, run Xvfb,
+openbox and x11vnc as services the same way as the connector. The desktop app is a whole Cognitrix of its
+own (its own sign-in and data), separate from the connector, which keeps working whether the window is
+open or not.
 
 ## Optional: also a tailnet device
 
