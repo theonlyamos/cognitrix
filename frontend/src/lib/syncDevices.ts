@@ -36,6 +36,8 @@ export interface JoinState {
   check?: string;
   name?: string;
   message?: string;
+  /** The mode the join was started with (start fresh or keep and merge). */
+  fresh?: boolean;
 }
 
 export interface DevicesStatus {
@@ -83,6 +85,7 @@ export const devicesApi = {
   cancelJoin: async () => { await api.delete('/devices/join'); },
   find: async () => (await api.post<{ found: FoundDevice[] }>('/devices/find')).data.found,
   syncNow: async () => { await api.post('/devices/sync-now'); },
-  leave: async () => (await api.post<DevicesStatus>('/devices/leave')).data,
+  /** ``untold``: devices that weren't online to hear it (remove this one there). */
+  leave: async () => (await api.post<DevicesStatus & { untold?: string[] }>('/devices/leave')).data,
   remove: async (id: string) => (await api.delete<DevicesStatus>(`/devices/${encodeURIComponent(id)}`)).data,
 };

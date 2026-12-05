@@ -23,8 +23,17 @@ and catches up when it is back.
 3. Both devices show a four-digit **check number**. If they match, choose
    **Allow** on the first device.
 
-The code never crosses the network: the devices prove to each other that they
-know it, then agree on a key. Ten wrong tries in ten minutes cancel the code.
+The code never crosses the network. Both devices prove they know it (the new
+device first, then the one that showed it), with the code stretched by scrypt
+so a proof seen on the network can't be guessed back in the minutes a code
+lives. The new device trusts nothing, and deletes nothing when you chose Start
+fresh, until the other device has proved it. Ten wrong tries in ten minutes
+cancel the code, and a code brings one request only.
+
+While a join waits for approval, the choice you made (keep and merge, or start
+fresh) is shown as sent; to change it, cancel and join again. If you show a
+code and cancel it before any device joins, this device is free to join
+another one.
 
 ## How devices reach each other
 
@@ -39,16 +48,35 @@ the listening address with `COGNITRIX_DEVICES_HOST`). They try, in order:
 There is no relay. A device that none of these reach syncs when it next can.
 Everything between devices is encrypted and signed with each device's own key.
 
+**Docker and Fly.** The Compose file publishes port 48215 (TCP for syncing,
+UDP for Find nearby devices). Inside a container the device only knows its
+container address, so type the host's address under **This device › Other
+address**. On a server whose Tailscale is the built-in one (Docker, Fly),
+connections to tailnet addresses go through its local Tailscale helper, so
+pairing and syncing over the tailnet work there too.
+
 ## What syncs and what stays on each device
 
 Syncs: agents, teams, projects, personal skills, chats and their messages,
 chat search, memories and memory cards, memory and theme settings.
 
 Stays on each device: working folders and their paths, the sandbox, coding
-agent CLI sign-ins, running processes, and which computer a chat runs on.
+agent CLI sign-ins, running processes, which computer a chat runs on,
+incognito chats, and sharing on a server (an agent shared with everyone there,
+memory shared with the team): those mean other people on that install. A
+provider key the server holds (Settings › Models and keys) stays too; each
+device uses its own. A key you typed for an agent goes with the agent.
 
 When two devices change the same thing while apart, each field keeps the newest
-change. Chat messages from both devices are all kept.
+change. Chat messages from both devices are all kept, in the same order on
+every device. Clearing or rewinding a chat reaches the other devices too;
+messages added elsewhere after that are kept. A chat deleted on one device but
+answered later on another comes back whole.
+
+The starter agents every install makes (the assistant and the starter team,
+still as the template made them) become one when two devices meet, and what
+points at them (chats, teams, tasks) follows. An agent you wrote or edited is
+never merged with another, even one with the same name.
 
 On a team install with several people, only your own things sync: each person
 has their own device group.
@@ -57,7 +85,9 @@ has their own device group.
 
 **Settings › Devices › Remove** stops a device from syncing. The other devices
 learn it at their next sync and refuse it from then on. The removed device
-keeps what it had. **Leave group** does the same from the device itself.
+keeps what it had. **Leave group** does the same from the device itself; the
+devices that were offline then are named, so you can remove it on each of them
+(they would otherwise keep listing it).
 
 ## Not yet
 

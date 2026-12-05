@@ -66,8 +66,27 @@ def clean(address: Any, port: int = DEFAULT_PORT) -> str:
     return f'{text}:{port}'
 
 
-def url(address: str, path: str) -> str:
+def via(address: str) -> str:
+    """Where to dial ``address`` from here. A tailnet address on a server whose
+    Tailscale is the built-in one (Docker, Fly) can't be dialled straight:
+    it goes through the local listener that leads into the tailnet."""
     address = clean(address)
+    if not address or address.startswith(('http://', 'https://')) or rank(address) != 1:
+        return address
+    host, _, port = address.rpartition(':')
+    host = host.strip('[]')
+    try:
+        from cognitrix.tailscale import outbound
+
+        local_host, local_port = outbound.reach(host, int(port))
+    except Exception:  # noqa: BLE001 - no Tailscale here: dial as is
+        return address
+    return f'{local_host}:{local_port}'
+
+
+def url(address: str, path: str) -> str:
+    """A WebSocket URL to dial (through the tailnet helper where needed)."""
+    address = via(address)
     if address.startswith('https://'):
         return 'wss://' + address[len('https://'):] + path
     if address.startswith('http://'):
@@ -76,7 +95,7 @@ def url(address: str, path: str) -> str:
 
 
 def http_url(address: str, path: str) -> str:
-    address = clean(address)
+    address = via(address)
     if address.startswith(('http://', 'https://')):
         return address + path
     return f'http://{address}{path}'

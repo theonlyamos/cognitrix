@@ -233,23 +233,30 @@ function JoinDevice({ join, onChange }: { join: JoinState; onChange: () => void 
         </label>
       </div>
       <div className="flex flex-wrap items-center gap-3">
-        <Segmented
-          label={tr('ui.settings.devices.whatToDoWithWhat')}
-          value={mode}
-          onChange={setMode}
-          options={[
-            { value: 'merge', label: tr('ui.settings.devices.keepAndMergeWhatIs') },
-            { value: 'fresh', label: tr('ui.settings.devices.startFreshFromTheGroup') },
-          ]}
-        />
+        {busy ? (
+          // What was asked for is what happens: shown as sent, and changed only by canceling.
+          <span className="text-[12.5px] text-fg-dim">
+            {join.fresh ? tr('ui.settings.devices.startFreshFromTheGroup') : tr('ui.settings.devices.keepAndMergeWhatIs')}
+          </span>
+        ) : (
+          <Segmented
+            label={tr('ui.settings.devices.whatToDoWithWhat')}
+            value={mode}
+            onChange={setMode}
+            options={[
+              { value: 'merge', label: tr('ui.settings.devices.keepAndMergeWhatIs') },
+              { value: 'fresh', label: tr('ui.settings.devices.startFreshFromTheGroup') },
+            ]}
+          />
+        )}
         {busy ? (
           <button type="button" className={buttonClass} onClick={cancel}>{tr('ui.settings.devices.cancel')}</button>
         ) : (
           <button type="button" className={primaryButtonClass} disabled={!address.trim() || !code.trim()} onClick={start}>{tr('ui.settings.devices.join')}</button>
         )}
       </div>
-      {mode === 'fresh' && !busy && (
-        <p className="text-[12px] text-warn-ink">{tr('ui.settings.devices.yourAgentsChatsProjectsAnd')}</p>
+      {(busy ? join.fresh : mode === 'fresh') && (
+        <p className="text-[12px] text-warn-ink">{tr('ui.settings.devices.freshDeletes')}</p>
       )}
       {join.state === 'connecting' && <p className="text-[12.5px] text-fg-dim">{tr('ui.settings.devices.reachingAddress', { address: join.address })}</p>}
       {join.state === 'waiting' && (
@@ -318,6 +325,7 @@ export function DevicesSettings() {
   const [status, setStatus] = useState<DevicesStatus | null>(null);
   const [error, setError] = useState('');
   const [confirmLeave, setConfirmLeave] = useState(false);
+  const [untold, setUntold] = useState<string[]>([]);
   const [syncing, setSyncing] = useState(false);
   const alive = useRef(true);
 
@@ -354,7 +362,11 @@ export function DevicesSettings() {
     try { await devicesApi.syncNow(); await load(); } finally { setSyncing(false); }
   };
   const leave = async () => {
-    try { setStatus(await devicesApi.leave()); } catch (err) { setError(errorMessage(err, tr('ui.settings.devices.couldNotLeaveTheGroup'))); }
+    try {
+      const { untold: missed, ...next } = await devicesApi.leave();
+      setStatus(next);
+      setUntold(missed ?? []);
+    } catch (err) { setError(errorMessage(err, tr('ui.settings.devices.couldNotLeaveTheGroup'))); }
     setConfirmLeave(false);
   };
   const remove = async (id: string) => {
@@ -419,7 +431,13 @@ export function DevicesSettings() {
         </>
       )}
 
-      {status.grouped && status.mine && others.length > 0 && (
+      {untold.length > 0 && (
+        <p className="mt-3 rounded-lg border border-warn/40 px-3 py-2 text-[12.5px] text-warn-ink">
+          {tr('ui.settings.devices.untoldDevices', { names: untold.join(', ') })}
+        </p>
+      )}
+
+      {status.grouped && status.mine && (
         <>
           <SubHeading>{tr('ui.settings.devices.leave')}</SubHeading>
           <Group danger>

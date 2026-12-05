@@ -69,7 +69,7 @@ async def make_pair_code(ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]
 async def cancel_pair_code(ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
     user_id = _user(ctx)
     await _call(_owner_only(user_id))
-    service().cancel_codes()
+    await service().cancel_codes()
     return {'ok': True}
 
 
@@ -112,14 +112,16 @@ async def join_group(body: JoinBody, ctx: AuthContext = Depends(jwt_only)) -> di
 
 @my_devices_api.get('/join')
 async def join_status(ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
-    _user(ctx)
-    return service().join_status()
+    return service().join_status(_user(ctx))
 
 
 @my_devices_api.delete('/join')
 async def cancel_join(ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
-    _user(ctx)
-    service().cancel_join()
+    user_id = _user(ctx)
+    try:
+        service().cancel_join(user_id)
+    except DeviceError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
     return {'ok': True}
 
 
@@ -140,8 +142,8 @@ async def sync_now(ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
 @my_devices_api.post('/leave')
 async def leave_group(ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
     user_id = _user(ctx)
-    await _call(service().leave(user_id))
-    return await _view(user_id)
+    untold = await _call(service().leave(user_id))
+    return {**await _view(user_id), 'untold': untold}
 
 
 @my_devices_api.delete('/{device_id}')

@@ -56,3 +56,21 @@ describe('DevicesSettings', () => {
     await waitFor(() => expect(post).toHaveBeenCalledWith('/devices/join', { address: '192.168.1.30', code: 'ABCD-1234', fresh: false }));
   });
 });
+
+describe('DevicesSettings while joining', () => {
+  it('shows the mode that was sent, read-only, until the join is canceled', async () => {
+    get.mockResolvedValue({ data: { ...base, grouped: false, devices: [], requests: [], code_open: false,
+      join: { state: 'waiting', check: '4821', name: 'Laptop', address: '192.168.1.30', fresh: true } } });
+    render(<DevicesSettings />);
+    expect(await screen.findByText('Start fresh from the group')).toBeInTheDocument();
+    expect(screen.queryByRole('radio', { name: 'Keep and merge what is here' })).not.toBeInTheDocument();
+    expect(screen.getByText(/teams, projects, personal skills/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
+  });
+
+  it('offers Leave for a group with only this device in it', async () => {
+    get.mockResolvedValue({ data: { ...base, devices: [base.devices[0]], requests: [], code_open: false } });
+    render(<DevicesSettings />);
+    expect(await screen.findByRole('button', { name: 'Leave group' })).toBeInTheDocument();
+  });
+});

@@ -48,6 +48,10 @@ services:
     command: ["sh", "-c", "cognitrix settings set --if-unset CELERY_BROKER_URL=redis://redis:6379/0 && exec cognitrix --ui web"]
     ports:
       - "8000:8000"
+      # Your other devices reach this one here to sync (Settings › Devices).
+      # UDP is for "Find nearby devices" on the same network.
+      - "48215:48215"
+      - "48215:48215/udp"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
       interval: 30s
