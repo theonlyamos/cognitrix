@@ -1191,6 +1191,52 @@ async def delete_chat(
 
 # List endpoints are summaries.  Each begins from owned binding ids and only
 # then loads the matching Session rows; no global Session.find/all is allowed.
+async def _agent_chat_rows(agent_id: str, ctx: AuthContext) -> list[dict[str, Any]]:
+    """The caller's own chats with one agent (task runs left out), in the
+    shape of _session_summary, from the chat index. Access comes from the
+    live ownership bindings, as in all_chats."""
+    from cognitrix.session_ownership import OwnershipState
+    from cognitrix.sessions import index as chat_index
+
+    user_id = principal_key(ctx.user)
+    bindings = {
+        binding.session_id: binding
+        for binding in await SessionOwnership.find({'user_id': user_id, 'agent_id': str(agent_id)})
+        if binding.state == OwnershipState.ACTIVE
+    }
+    if not bindings:
+        return []
+    rows = await chat_index.rows_for(user_id, sorted(bindings))
+    chats: list[dict[str, Any]] = []
+    for row in rows:
+        if row.kind != chat_index.KIND_AGENT or row.incognito:
+            continue
+        binding = bindings.get(row.session_id)
+        if binding is None or str(binding.agent_id or '') != str(agent_id):
+            continue
+        if row.agent_id and row.agent_id != str(agent_id):
+            # The session names another agent than its binding: not this list's.
+            continue
+        chats.append({
+            'id': row.session_id,
+            'title': row.custom_title or row.title,
+            'renamed': bool(row.custom_title),
+            'pinned': row.pinned,
+            'archived': row.archived,
+            'datetime': row.started,
+            'updated_at': row.changed,
+            'started_at': None,
+            'completed_at': None,
+            'task_id': None,
+            'run_id': None,
+            'step_index': None,
+            'step_title': None,
+            'message_count': row.message_count,
+            'started_by': row.started_by,
+        })
+    return chats
+
+
 @sessions_api.get('/agents/{agent_id}')
 async def sessions_by_agent(
     agent_id: str,
@@ -1202,6 +1248,11 @@ async def sessions_by_agent(
             status_code=403,
             detail='API key not allowed for this agent',
         )
+    if exclude_tasks:
+        # The chat page's list for one agent, read on every switch to that
+        # agent and after every turn: read it from the chat index (one small
+        # row per chat) instead of loading every session's whole history.
+        return await _agent_chat_rows(agent_id, ctx)
     sessions = await _visible_remote_sessions(
         list(await Session.find({'agent_id': agent_id})), ctx,
     )

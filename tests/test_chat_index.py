@@ -89,3 +89,30 @@ async def test_version_changes_when_an_agent_starts_a_chat(tmp_path):
     assert (await routes.chats_version(theirs))['version'] == other_before
     listed = await routes.all_chats(mine)
     assert str(child.id) in {c['id'] for c in listed}
+
+
+async def test_one_agents_chat_list_comes_from_the_index(tmp_path, monkeypatch):
+    """The chat page reads this list on every switch to an agent and after
+    every turn: it must not load whole sessions (their full histories)."""
+    from cognitrix.api.routes import sessions as routes
+    from cognitrix.sessions.base import Session
+
+    await _initialize_routes_db(tmp_path)
+    mine = await _owned_session('user-1', 'agent-1', chat=_chat('Plan the launch'))
+    await _owned_session('user-1', 'agent-2', chat=_chat('Other agent'))
+    await _owned_session('user-1', 'agent-1', chat=_chat('Secret'), incognito=True)
+    await _owned_session('user-1', 'agent-1', chat=_chat('A task step'), task_id='task-1')
+    await _owned_session('user-2', 'agent-1', chat=_chat('Not yours'))
+    ctx = _ctx('user-1')
+    await routes.all_chats(ctx)  # indexes anything missing
+
+    async def boom(*args, **kwargs):
+        raise AssertionError('the chat list loaded a session')
+    monkeypatch.setattr(Session, 'find', boom)
+    monkeypatch.setattr(Session, 'get', boom)
+    monkeypatch.setattr(Session, 'all', boom)
+
+    listed = await routes.sessions_by_agent('agent-1', exclude_tasks=True, ctx=ctx)
+    assert [(c['id'], c['title'], c['message_count'], c['task_id']) for c in listed] == [
+        (str(mine.id), 'Plan the launch', 2, None),
+    ]
