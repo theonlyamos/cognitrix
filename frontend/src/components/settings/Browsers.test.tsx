@@ -54,3 +54,25 @@ describe('linked browsers', () => {
     expect(screen.getByText('mail.example')).toBeInTheDocument();
   });
 });
+
+describe('one of your own devices lending itself', () => {
+  it('shows with what it shares, without the rename and unpair of a paired PC', async () => {
+    const vps = { id: 'dev:abc', name: 'VPS', platform: 'Linux', online: true, paused: false, client: 'pc', group: true,
+      folders: [{ path: '/srv/work', writable: true }], powers: ['files'] };
+    get.mockImplementation((url: string) => Promise.resolve({
+      data: url === '/computer/devices/pair-requests' ? { requests: [] } : { devices: [pc, vps] },
+    }));
+    render(<MemoryRouter><ComputersSettings /></MemoryRouter>);
+    expect(await screen.findByText('VPS')).toBeInTheDocument();
+    const manage = screen.getAllByRole('button', { name: 'Manage' });
+    fireEvent.click(manage[1]);
+    expect(screen.getByText('/srv/work')).toBeInTheDocument();
+    expect(screen.getByText(/This is one of your own devices/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Unpair this PC' })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Name')).not.toBeInTheDocument();
+    // A paired PC keeps both.
+    fireEvent.click(manage[0]);
+    expect(screen.getByRole('button', { name: 'Unpair this PC' })).toBeInTheDocument();
+    expect(screen.getByLabelText('Name')).toBeInTheDocument();
+  });
+});

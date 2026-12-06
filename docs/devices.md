@@ -47,6 +47,29 @@ between it finishes clearing before it syncs anything. If you show a
 code and cancel it before any device joins, this device is free to join
 another one.
 
+### From a terminal
+
+On a machine without the desktop app (a VM or server set up with pip or uv),
+pair with `cognitrix pair` while Cognitrix isn't running there:
+
+```
+cognitrix pair                                 # show a code here, allow the device that uses it
+cognitrix pair 192.168.1.20:48215 K7QF-29XM    # join the group of the device showing that code
+cognitrix pair ADDRESS CODE --fresh            # join, replacing what's here with the group's
+cognitrix pair --status                        # this device and its group
+```
+
+Both ends show the check number as above. While Cognitrix runs on that
+machine, the command refuses and you pair in its Settings › Devices instead
+(it tells by a lock the running app holds, so it also notices an app that
+isn't in a group yet). `--status` only reads, so it works either way.
+
+Without `--yes` the command asks you to allow the device that used the code;
+where nobody can answer (a script), it allows nothing. While the command runs
+it only pairs and syncs: chats and commands the other devices send it are
+turned away until Cognitrix itself is started there. Agents see your group's
+devices in **Manage Paired Computers** too.
+
 ## How devices reach each other
 
 Devices listen on port **48215** (change it with `COGNITRIX_DEVICES_PORT`, and
@@ -240,9 +263,39 @@ chats and of task runs stay where they are, and are never sent.
 A device updating to this version sends the pictures and files of chats it
 had already synced, and takes in the ones it was sent before.
 
+## Use a device as a computer
+
+A chat on one device can work in another device's folders, the way it works
+on a paired PC: pick that device in the chat's computer chip, and Bash, Read,
+Write, Edit, Glob and Grep run there.
+
+Nothing is lent until you allow it on the device itself, in **Settings ›
+Devices › Use this device as a computer**: share one or more folders (each one
+can change, or read only), then switch on what may run there. Protected
+places can't be shared, the same ones a paired PC refuses: keys and sign-ins
+(`~/.ssh`, cloud and browser profiles), system folders, Cognitrix's own data
+folder, or a whole drive.
+
+- **Files**: read and change files in the shared folders.
+- **Commands**: run commands, starting in a shared folder that can change.
+  Each command still asks you first in the chat.
+- **Apps on this screen**: the window tools work on that device's own screen.
+
+**Paused** stops everything at once. The device lends itself only while it's
+online and in your group. Leaving the group stops it lending, and so does
+removing its last shared folder (the switches go off with it). A terminal is
+never lent. On an install several people use, only an admin can lend it, and
+that is checked each time something runs, so an admin who is demoted or
+disabled stops lending. Changes to what a device lends are in its audit log.
+
+Pressing Stop in the chat, or a command running past its time limit, stops
+the work on the other device too. Undo for changed files and the screen view
+work as they do for a paired PC. In Settings › Computers such a device is
+listed with what it shares, but it is renamed and removed in Settings ›
+Devices, not unpaired.
+
 ## Not yet
 
-Coming in the next phases: task home devices with take-over, a chat's own
-files fetched from the device that has them, using a paired device as a
-computer, and moving today's paired PCs over. Until then
-[Pair your PC](pair-your-pc.md) still works as before.
+Coming next: moving today's paired PCs into the device group. Until then
+[Pair your PC](pair-your-pc.md) still works as before, side by side with
+devices that lend themselves.

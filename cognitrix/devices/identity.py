@@ -47,6 +47,63 @@ def _write_private(path: Path, data: dict[str, Any]) -> None:
         pass
 
 
+class RunLock:
+    """Held by the one process that runs this install's device sync: the app,
+    or ``cognitrix pair`` while the app is stopped. A lock on a file in the
+    devices folder, so it is let go when the process ends however it ends.
+
+    The sync port can't tell the two apart: an app that isn't in a group yet
+    doesn't listen on it."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._handle: Any = None
+
+    @property
+    def held(self) -> bool:
+        return self._handle is not None
+
+    def acquire(self) -> bool:
+        """True when this process holds the lock now (or it can't be told:
+        a folder that can't be written must not stop the app)."""
+        if self._handle is not None:
+            return True
+        try:
+            handle = open(self.path, 'a+b')  # noqa: SIM115 - kept open while held
+        except OSError:
+            return True
+        try:
+            if os.name == 'nt':
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            return False
+        self._handle = handle
+        return True
+
+    def release(self) -> None:
+        handle, self._handle = self._handle, None
+        if handle is None:
+            return
+        try:
+            if os.name == 'nt':
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        finally:
+            handle.close()
+
+
 def _read(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
