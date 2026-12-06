@@ -1,0 +1,122 @@
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { memo } from 'react';
+import { MemoryRouter, useNavigate } from 'react-router-dom';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ChatMessage } from '@/context/SessionContext';
+import Home from './Home';
+
+const harness = vi.hoisted(() => ({
+  messages: [] as ChatMessage[],
+  addMessage: vi.fn(),
+  appendToLastMessage: vi.fn(),
+  attachArtifactsToLatestUser: vi.fn(),
+  setIsStreaming: vi.fn(),
+  addToolCall: vi.fn(),
+  resolveToolCall: vi.fn(),
+  stopRunningTools: vi.fn(),
+  failRunningTools: vi.fn(),
+  markTurnDuration: vi.fn(),
+  clearMessages: vi.fn(),
+  setMessages: vi.fn(),
+}));
+const rowRenders = vi.hoisted(() => ({ count: 0 }));
+const CHATS = vi.hoisted(() => [
+  { id: 'c1', title: 'First chat', message_count: 2, kind: 'agent', agent_id: 'agent-1', team_id: null, updated_at: '2026-11-01T10:00:00Z' },
+  { id: 'c2', title: 'Second chat', message_count: 2, kind: 'agent', agent_id: 'agent-1', team_id: null, updated_at: '2026-11-02T10:00:00Z' },
+]);
+const apiGet = vi.hoisted(() => vi.fn());
+
+vi.mock('@/lib/api', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/api')>(),
+  api: { get: apiGet, post: vi.fn().mockResolvedValue({ data: {} }), delete: vi.fn().mockResolvedValue({ data: {} }) },
+}));
+vi.mock('@/context/SessionContext', () => ({ useSession: () => ({ ...harness }) }));
+vi.mock('@/components/ChatMessageRow', () => ({
+  ChatMessageRow: memo(function CountedRow({ message }: { message: ChatMessage }) {
+    rowRenders.count += 1;
+    return <div>{message.content}</div>;
+  }),
+}));
+vi.mock('@/hooks/useResource', () => ({
+  useResource: (path: string | null) => ({
+    data: path === '/agents'
+      ? [{ id: 'agent-1', name: 'Agent One' }]
+      : path === '/sessions/chats' || path?.startsWith('/sessions/agents/') ? CHATS : [],
+    loading: false,
+    loadedPath: path,
+    refetch: vi.fn(),
+  }),
+}));
+vi.mock('@/hooks/useSSE', () => ({
+  useSSE: () => ({ isConnected: true, error: null, reconnect: vi.fn(), streamId: 'stream-1' }),
+}));
+
+let go: (to: string) => void = () => {};
+function Nav() {
+  go = useNavigate();
+  return null;
+}
+
+function renderHome(entry: string) {
+  return render(
+    <MemoryRouter initialEntries={[entry]} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+      <Nav />
+      <Home />
+    </MemoryRouter>,
+  );
+}
+
+const history = (text: string) => ({ data: [{ role: 'user', content: text }, { role: 'assistant', content: `${text} reply` }] });
+const shown = () => ((harness.setMessages.mock.calls.at(-1)?.[0] as ChatMessage[] | undefined) ?? []).map((m) => m.content).join(' | ');
+
+describe('Home switching chats and typing', () => {
+  beforeEach(() => {
+    apiGet.mockReset().mockResolvedValue({ data: [] });
+    harness.setMessages.mockReset();
+    harness.messages = [];
+    rowRenders.count = 0;
+    localStorage.clear();
+    localStorage.setItem('selectedAgentId', 'agent-1');
+  });
+
+  it('shows the chat clicked last even when an earlier chat answers later', async () => {
+    let answerFirst!: (value: unknown) => void;
+    apiGet.mockImplementation((path: string) => {
+      if (path === '/sessions/c1/chat') return new Promise((resolve) => { answerFirst = resolve; });
+      if (path === '/sessions/c2/chat') return Promise.resolve(history('second'));
+      return Promise.resolve({ data: [] });
+    });
+    renderHome('/home?chat=c1');
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c1/chat'));
+    act(() => go('/home?chat=c2'));
+    await waitFor(() => expect(shown()).toContain('second'));
+    await act(async () => answerFirst(history('first')));
+    expect(shown()).toContain('second');
+  });
+
+  it("doesn't open the agent's last chat in place of a linked one", async () => {
+    localStorage.setItem('chatSession:agent-1', 'c1');
+    apiGet.mockImplementation((path: string) => Promise.resolve(
+      path === '/sessions/c1/chat' ? history('first') : path === '/sessions/c2/chat' ? history('second') : { data: [] },
+    ));
+    renderHome('/home?chat=c2');
+    await waitFor(() => expect(shown()).toContain('second'));
+    expect(apiGet).not.toHaveBeenCalledWith('/sessions/c1/chat');
+  });
+
+  it('re-draws only the box, not the transcript, on each key press', async () => {
+    harness.messages = [
+      { id: 'm1', role: 'user', content: 'Hello' },
+      { id: 'm2', role: 'assistant', content: 'Hi there' },
+    ];
+    renderHome('/home?chat=c1');
+    const box = await screen.findByRole('combobox');
+    await waitFor(() => expect(rowRenders.count).toBeGreaterThan(0));
+    await act(async () => { await new Promise((r) => setTimeout(r, 300)); });
+    const before = rowRenders.count;
+    for (const text of ['h', 'he', 'hel', 'hell', 'hello']) fireEvent.change(box, { target: { value: text } });
+    expect(box).toHaveValue('hello');
+    expect(rowRenders.count).toBe(before);
+    expect(screen.getByRole('button', { name: /^send$/i })).toBeEnabled();
+  });
+});
