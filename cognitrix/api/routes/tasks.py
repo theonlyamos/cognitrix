@@ -1260,13 +1260,25 @@ async def set_home_device(task_id: str, body: HomeDeviceBody, ctx: AuthContext =
 
     task = await _require_task_edit(await _visible_task(task_id), ctx)
     _check_home_assignment(task, body.device, ctx)
-    mark = sql.marker(sql.backend())
-    changed = await sql.run(
-        f"UPDATE tasks SET home_device = {mark('device')}, updated_at = {mark('now')} "
-        f"WHERE id = {mark('id')} AND deleted_at IS NULL "
-        f"AND NOT EXISTS (SELECT 1 FROM task_run_heads WHERE id = {mark('id')} AND deleted_at IS NOT NULL)",
-        {'device': body.device, 'now': datetime.now(), 'id': task.id},
-    )
+    dbms = sql.backend()
+    if dbms == 'mongodb':
+        # No SQL there. Like task edits (_update_existing_task_if_live), the
+        # Task row's own deletion mark is the fence MongoDB has.
+        from odbms import DBMS
+
+        changed = await DBMS.Database.update_one(
+            Task.table_name(),
+            Task.normalise({'id': task.id, 'deleted_at': None}, 'params'),
+            Task.normalise({'home_device': body.device, 'updated_at': datetime.now()}, 'params'),
+        )
+    else:
+        mark = sql.marker(dbms)
+        changed = await sql.run(
+            f"UPDATE tasks SET home_device = {mark('device')}, updated_at = {mark('now')} "
+            f"WHERE id = {mark('id')} AND deleted_at IS NULL "
+            f"AND NOT EXISTS (SELECT 1 FROM task_run_heads WHERE id = {mark('id')} AND deleted_at IS NOT NULL)",
+            {'device': body.device, 'now': datetime.now(), 'id': task.id},
+        )
     if changed != 1:
         raise HTTPException(status_code=404, detail="Task not found")
     return {'home_device': body.device, 'home_device_name': homes.name(body.device)}
