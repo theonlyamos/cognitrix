@@ -7,7 +7,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from cognitrix.app_settings import get as app_setting
 from cognitrix.common.security import (
@@ -208,7 +208,125 @@ async def auth_options(invite: str | None = None, request: Request = None):  # t
         # A visitor from the tailnet whose Tailscale login is linked to an account: "Continue as ...".
         'tailscale_login': await _tailscale_login(request),
         'server_setup': await _server_setup_pending(),
+        # Nobody has an account here yet: the welcome (start fresh, pair, join a team) instead of sign-in.
+        'first_run': not await User.find_one({}),
+        # The desktop app's own window opens straight in for the one person who uses this device.
+        'open_here': _desktop_engine() and open_here_on() and await _only_person() is not None,
+        **await _this_device(),
     }
+
+
+def open_here_on() -> bool:
+    return app_setting('COGNITRIX_OPEN_THIS_DEVICE', '').strip().lower() not in ('0', 'false', 'no', 'off')
+
+
+async def _only_person():
+    """The one enabled account on this device, or None when there are none or several."""
+    people = [u for u in await User.all() if not getattr(u, 'disabled', None)]
+    return people[0] if len(people) == 1 else None
+
+
+async def _this_device() -> dict:
+    """This device's name and how many devices its group has (a count, no names)."""
+    try:
+        from cognitrix.devices.service import service
+
+        sync = service()
+        name = sync.home.identity().name
+        group = sync.home.group()
+        count = 1
+        if group and not group.get('removed') and sync.engine is not None:
+            rows = await asyncio.to_thread(sync.engine.devices)
+            count = max(1, sum(1 for r in rows if not r.get('removed_at')))
+        return {'this_device': str(name or ''), 'devices': count}
+    except Exception:  # noqa: BLE001 - the sign-in page works without it
+        return {'this_device': '', 'devices': 1}
+
+
+def _from_app_window(request) -> bool:
+    """The desktop app's own window on this PC (a browser on the same PC can't prove that)."""
+    from cognitrix.terminals.places import at_this_pc, native_app
+
+    return bool(_desktop_engine() and request is not None and at_this_pc(request) and native_app(request))
+
+
+class StartHere(BaseModel):
+    name: str = Field(max_length=80)
+    email: str = Field(default='', max_length=200)
+    password: str = Field(default='', max_length=200)
+
+
+_FIRST_RUN = asyncio.Lock()
+LOCAL_EMAIL = 'me@this-device.local'
+
+
+@auth_api.post('/start-here')
+async def start_here(body: StartHere, request: Request):
+    """First run: make the person who owns this device and sign them in.
+
+    In the desktop app's own window a name is enough: the device is theirs and
+    it opens straight in. Anywhere else (a browser reaching a VM or a team
+    install) they also choose an email and password, since others can reach it."""
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail='Type your name.')
+    email = body.email.strip().lower()
+    app_window = _from_app_window(request)
+    if not app_window or email or body.password:
+        if not Utils.email_is_valid(email):
+            raise HTTPException(status_code=400, detail='Invalid email address')
+        if len(body.password) < 8:
+            raise HTTPException(status_code=400, detail='Password must be at least 8 characters')
+    if app_setting('COGNITRIX_ALLOW_SIGNUP', '').strip().lower() in ('0', 'false', 'no'):
+        raise HTTPException(status_code=403, detail='Open registration is disabled')
+    if await _server_setup_pending():
+        raise HTTPException(status_code=409, detail='Finish setting up this server first.')
+    async with _FIRST_RUN:
+        if await User.find_one({}):
+            raise HTTPException(status_code=409, detail='This device already has its owner. Sign in instead.')
+        email = email or LOCAL_EMAIL
+        await User(name=name, email=email, role='admin',
+                   password=Utils.hash_password(body.password or secrets.token_urlsafe(32))).save()
+        user = await User.find_one({'email': email})
+    if user is None:
+        raise HTTPException(status_code=500, detail='Could not make your account.')
+    from cognitrix import audit, signins
+
+    audit.record('sign_in', 'Made the first account on this device', user_id=str(user.id), actor=email, outcome='ok')
+    token = await signins.sign_in(
+        user, request, method='this_device' if app_window and not body.password else 'password',
+        name='Cognitrix desktop app' if app_window else '', kind='desktop' if app_window else '')
+    return JSONResponse(await _signed_in_body(user, token))
+
+
+@auth_api.post('/this-device')
+async def open_this_device(request: Request):
+    """The desktop app opens straight in for the one person who uses this device
+    (Settings › People › "Open the desktop app without signing in" turns it off)."""
+    if not (_from_app_window(request) and open_here_on()):
+        raise HTTPException(status_code=403, detail='Sign in on this device.')
+    user = await _only_person()
+    if user is None:
+        raise HTTPException(status_code=409, detail='Pick who you are and sign in.')
+    from cognitrix import audit, signins
+
+    audit.record('sign_in', 'Opened the desktop app', user_id=str(user.id), actor=str(user.email), outcome='ok')
+    token = await signins.sign_in(user, request, method='this_device', name='Cognitrix desktop app', kind='desktop')
+    return JSONResponse(await _signed_in_body(user, token))
+
+
+@auth_api.post('/nearby')
+async def nearby_devices():
+    """First run only: Cognitrix devices on this network or tailnet, to pair with."""
+    if await User.find_one({}):
+        raise HTTPException(status_code=403, detail='Sign in first.')
+    from cognitrix.devices.service import service
+
+    try:
+        found = await asyncio.wait_for(service().find(), timeout=8)
+    except Exception:  # noqa: BLE001 - nothing found is fine here
+        found = []
+    return {'found': [{k: d.get(k) for k in ('device', 'name', 'address', 'via', 'pairing')} for d in found]}
 
 
 async def _tailscale_login(request) -> str:

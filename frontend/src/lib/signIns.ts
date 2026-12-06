@@ -76,3 +76,9 @@ export function codeFromAddress(): string {
   const m = /signin-code=([A-Za-z0-9]{8})/.exec(window.location.hash || '');
   return m ? `${m[1].slice(0, 4)}-${m[1].slice(4)}`.toUpperCase() : '';
 }
+
+/** 'KXRT4M9P' -> 'KXRT-4M9P' while typing; drops what can't be in a code. */
+export function formatCode(value: string): string {
+  const raw = value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+  return raw.length > 4 ? `${raw.slice(0, 4)}-${raw.slice(4)}` : raw;
+}

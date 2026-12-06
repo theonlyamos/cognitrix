@@ -59,7 +59,7 @@ export default function ServerSetup() {
         queue, broker_url: brokerUrl,
       });
       if (result.restart_needed) setRestart(true);
-      else navigate('/signup', { replace: true });
+      else navigate('/', { replace: true });
     } catch (err) {
       setError(errorMessage(err, tr('ui.serverSetup.couldNotSave')));
     } finally {

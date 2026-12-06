@@ -36,6 +36,7 @@ function methodText(d: SignInDevice): string {
     case 'passkey': return d.approved_by ? tr('ui.settings.signIns.signedInWithAPasskey', { approved_by: d.approved_by }) : tr('ui.settings.signIns.signedInWithAPasskey_4d2a');
     case 'tailscale': return d.approved_by ? tr('ui.signIns.signedInFromTheTailnetAs', { login: d.approved_by }) : tr('ui.signIns.signedInFromTheTailnet');
     case 'pairing': return tr('ui.signIns.linkedWithAPairingCode');
+    case 'this_device': return tr('ui.signIns.openedInTheDesktopApp');
     case 'earlier': return tr('ui.signIns.signedInBeforeThisList');
     default: return '';
   }

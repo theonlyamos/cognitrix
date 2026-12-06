@@ -31,7 +31,6 @@ const show = (path: string) => render(
     <Routes>
       <Route path="/" element={<Login />} />
       <Route path="/setup" element={<ServerSetup />} />
-      <Route path="/signup" element={<p>sign up page</p>} />
     </Routes>
   </MemoryRouter>,
 );
@@ -42,9 +41,11 @@ describe('Server setup on a new server', () => {
     show('/');
     expect(await screen.findByText('Set up this server')).toBeInTheDocument();
     expect(await screen.findByText(/cognitrix\.db/)).toBeInTheDocument();
+    // Saved: nobody has an account yet, so the welcome for a new device comes next.
+    get.mockImplementation(async () => ({ data: { first_run: true } }));
     fireEvent.click(screen.getByRole('button', { name: /Continue/ }));
     await waitFor(() => expect(post).toHaveBeenCalledWith('/setup/server', expect.objectContaining({ db_type: 'sqlite', queue: 'builtin' })));
-    expect(await screen.findByText('sign up page')).toBeInTheDocument();
+    expect(await screen.findByText('Every device is a whole Cognitrix.')).toBeInTheDocument();
   });
 
   it('asks for a restart after switching to a database server', async () => {

@@ -8,6 +8,30 @@ projects, personal skills, chats, memory and settings whenever they can reach
 each other. When a device is off or offline it keeps working with what it has
 and catches up when it is back.
 
+## First run and signing in
+
+A device nobody uses yet opens on a welcome with three choices:
+
+- **Start fresh here** makes you this device's owner. In the desktop app your
+  name is enough; in a browser (a VM or server you reach over the network) you
+  also choose an email and password, because others can reach that page.
+- **Pair with my devices** makes your account here, then joins the device whose
+  code you type (Settings › Devices › Add a device, or `cognitrix pair`). Devices
+  found on your network or tailnet are offered first. Both screens show a check
+  number: allow the new device on the other one only when they match.
+- **Join a team install** opens the invite link someone sent you, on the device
+  that runs your team's Cognitrix.
+
+After that, the desktop app opens straight in for the one person who uses the
+device. Settings › People › "Open the desktop app without signing in" turns that
+off. Only the app's own window can do it: a browser on the same PC, or anyone on
+the network, still signs in. After you sign out, the app waits for you to click
+Open instead of opening by itself.
+
+Where people do sign in (a team install, or a VM in a browser), the page shows
+who signed in on that browser before, then a passkey, approving from another
+device with a code, your Tailscale login when it's linked, and a password last.
+
 ## Pair a device
 
 1. On a device that is already set up, open **Settings › Devices** and choose

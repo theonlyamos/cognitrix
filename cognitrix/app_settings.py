@@ -160,6 +160,9 @@ def _registry() -> list[Setting]:
                 'People link Chrome or Edge to their account with a sign-in code, then ask about pages and send '
                 'them to agents. Needs sign in with a code. Off unlinks nothing but refuses new links and requests.',
                 kind=ON_OFF, default='1'))
+    add(Setting('COGNITRIX_OPEN_THIS_DEVICE', 'people', g, 'Open the desktop app without signing in',
+                'When one person uses this device, the desktop app opens straight in. Off: sign in with a '
+                'passkey or password each time.', kind=ON_OFF, default='1'))
     add(Setting('COGNITRIX_PASSKEYS', 'people', g, 'Sign in with a passkey',
                 'Windows Hello, Touch ID, a phone or a security key. People add theirs in Settings, Sign-ins.',
                 kind=ON_OFF, default='1'))
