@@ -91,7 +91,7 @@ export default function ComputerChip({ devices, browsers = [], value, onChange, 
       >
         {/* A computer icon here; the cube is the Sandbox switch's. */}
         {pickedBrowser ? <GlobeIcon /> : <PcIcon />}
-        <span className="hidden max-w-[9rem] truncate sm:inline">{label}</span>
+        <span className="max-w-[9rem] truncate">{label}</span>
         {picked && <span aria-hidden className={cn('h-1.5 w-1.5 flex-none rounded-full', offline ? 'bg-warn-ink' : 'bg-ok')} />}
       </button>
       {open && (
@@ -100,7 +100,7 @@ export default function ComputerChip({ devices, browsers = [], value, onChange, 
           <div role="menu" aria-label={tr('ui.computerChip.computerForThisChat')} className={cn(composerPopover, 'md:w-[19rem]')}>
             <div className="px-2.5 pb-1 pt-1.5 font-mono text-[10.5px] uppercase tracking-[0.08em] text-fg-dim">{tr('ui.computerChip.workOn')}</div>
             <button type="button" role="menuitemradio" aria-checked={!value} className={item} onClick={() => pick(null)}>
-              <BoxIcon />
+              {usualIsSandbox ? <BoxIcon /> : <PcIcon />}
               <span className="min-w-0 flex-1">{usualLabel}<span className={sub}>{usualIsSandbox ? tr('ui.computerChip.theAgentsOwnComputerSafe') : tr('ui.computerChip.whereThisAgentNormallyWorks')}</span></span>
               {!value && <Check />}
             </button>

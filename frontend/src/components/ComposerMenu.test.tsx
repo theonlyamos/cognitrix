@@ -86,10 +86,10 @@ describe('ComposerMenu', () => {
     expect(screen.queryByText(/reasoning/)).toBeNull();
   });
 
-  it('on a phone, keeps the chat settings and live voice inside the sheet', async () => {
+  it('on a phone, keeps the model chip and live voice inside the sheet', async () => {
     const user = userEvent.setup();
-    const p = setup({ phone: true, settings: <div><button type="button">Model</button></div>, onLiveVoice: vi.fn(), sandbox: { on: true, available: true, onToggle: vi.fn() } });
-    // The row holds only the + button: no settings chip, no sandbox tag.
+    const p = setup({ phone: true, model: <div><button type="button">Model</button></div>, onLiveVoice: vi.fn(), sandbox: { on: true, available: true, onToggle: vi.fn() } });
+    // The row holds only the + button: no model chip, no sandbox tag.
     expect(screen.queryByRole('button', { name: 'Model' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Turn off run in sandbox' })).toBeNull();
     await user.click(screen.getByRole('button', { name: 'More options' }));
@@ -99,8 +99,8 @@ describe('ComposerMenu', () => {
     expect(p.onLiveVoice).toHaveBeenCalled();
   });
 
-  it('on a wide screen, shows the chat settings beside the + button', () => {
-    setup({ settings: <div><button type="button">Model</button></div>, onLiveVoice: vi.fn() });
+  it('on a wide screen, shows the model chip beside the + button', () => {
+    setup({ model: <div><button type="button">Model</button></div>, onLiveVoice: vi.fn() });
     expect(screen.getByRole('button', { name: 'Model' })).toBeInTheDocument();
     expect(screen.queryByText('This chat')).toBeNull();
   });
@@ -124,19 +124,17 @@ describe('ComposerMenu', () => {
     expect(onToggle).toHaveBeenCalledTimes(2);
   });
 
-  it('puts effort and fast right after the model, before the other chips', () => {
+  it('puts effort and fast right after the model', () => {
     setup({
       reasoning: 'high',
       fast: { on: true, onToggle: vi.fn() },
       model: <span data-testid="model-chip">Opus 5.5</span>,
-      settings: <span data-testid="folder-chip">folder</span>,
     });
     const model = screen.getByTestId('model-chip');
     const effort = screen.getByRole('button', { name: /Reasoning high/i });
     const fast = screen.getByRole('button', { name: 'Turn off fast mode' });
-    const folder = screen.getByTestId('folder-chip');
     const follows = (a: Element, b: Element) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
-    expect(follows(model, effort) && follows(effort, fast) && follows(fast, folder)).toBe(true);
+    expect(follows(model, effort) && follows(effort, fast)).toBe(true);
   });
 
   it('changes effort from its own chip', async () => {

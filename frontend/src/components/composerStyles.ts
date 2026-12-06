@@ -1,4 +1,5 @@
-// One look for every control in the chat box's bottom row: borderless, the
+// One look for every control in the chat box's rows (the where-it-works row at
+// the top, the options row at the bottom): borderless, the
 // same height, icon + short label. Tinted variants mark risky settings.
 export const composerBtn =
   'inline-flex h-11 min-w-0 flex-none items-center gap-1.5 whitespace-nowrap rounded-lg px-1.5 text-[13px] font-medium text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg disabled:opacity-60 disabled:hover:bg-transparent md:h-8 md:px-2';

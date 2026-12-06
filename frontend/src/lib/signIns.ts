@@ -28,7 +28,7 @@ export interface SignInList {
 export interface SignInCode {
   code: string;
   expires_in: number;
-  /** This server's address, for `cognitrix connect`. */
+  /** This server's address. */
   server?: string;
 }
 
