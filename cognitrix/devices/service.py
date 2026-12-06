@@ -444,6 +444,10 @@ class DeviceSync:
         self.fails[peer] = 0
         self.last_error.pop(peer, None)
         self._remember(peer, synced=False)
+        if getattr(channel, 'supports_calls', False):
+            from cognitrix.devices import computer
+
+            computer.on_connect(self, peer)  # it may lend itself as a computer
         try:
             if current is not None:
                 await self._close_channel(peer, current)
@@ -890,6 +894,9 @@ class DeviceSync:
     async def _close_channel(self, peer: str, channel: wire.Channel) -> None:
         if self.channels.get(peer) is channel:
             del self.channels[peer]
+            from cognitrix.devices import computer
+
+            computer.disconnected(peer)
         self._pending_push.pop(channel, None)
         sender = self._pushing.get(channel)
         if sender is not None:
@@ -1635,6 +1642,7 @@ class DeviceSync:
         settings = self._settings()
         settings.pop('routes', None)
         settings.pop('peers', None)
+        settings.pop('computer', None)  # lent to this group's devices only
         self.home.save_settings(settings)
 
     async def update_this(self, user_id: str, name: str | None = None, public_address: str | None = None) -> None:

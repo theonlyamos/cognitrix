@@ -153,6 +153,49 @@ async def remove_device(device_id: str, ctx: AuthContext = Depends(jwt_only)) ->
     return await _view(user_id)
 
 
+# -- Use this device as a computer from the group's other devices ----------------
+
+
+class ComputerBody(BaseModel):
+    folders: list[dict[str, Any]] | None = Field(default=None, max_length=50)
+    powers: list[str] | None = Field(default=None, max_length=8)
+    paused: bool | None = None
+
+
+async def _lender(user_id: str) -> None:
+    """Only the group's person, and only where they may run things on this
+    install as themselves: a single-person install or its admin."""
+    from cognitrix.devices import provider_keys
+
+    svc = service()
+    group = svc.home.group()
+    if not group or group.get('removed'):
+        raise HTTPException(status_code=409, detail='Pair another device first.')
+    await _call(_owner_only(user_id))
+    if not await provider_keys.may_share(user_id):
+        raise HTTPException(status_code=403, detail='Only an admin can lend this install to their devices.')
+
+
+@my_devices_api.get('/computer')
+async def get_computer(ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    from cognitrix.devices import computer
+
+    await _lender(_user(ctx))
+    return computer.settings()
+
+
+@my_devices_api.put('/computer')
+async def put_computer(body: ComputerBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    from cognitrix.devices import computer
+
+    await _lender(_user(ctx))
+    try:
+        # On the loop: the group's devices are told of the change from here.
+        return computer.save_settings(folders=body.folders, powers=body.powers, paused=body.paused)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 # -- Runs on: which device of the group runs a chat's turns ---------------------
 
 
