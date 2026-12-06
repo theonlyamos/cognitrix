@@ -2689,6 +2689,42 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             </button>
           </div>
         )}
+        {/* Where the agent works: the computer, then the folder, at the top of the box. */}
+        <div data-testid="composer-location" className={cn('flex min-w-0 flex-wrap items-center gap-0.5 px-2 pt-2', voice.active && '!hidden')}>
+          {inDeviceGroup && !incognito && (
+            <RunsOnChip
+              devices={groupDevices}
+              value={runsOn}
+              onChange={(id) => void changeRunsOn(id)}
+              runningOn={chatRunsOn?.running_on}
+              onOpen={refreshGroup}
+              disabled={busy || savingChatDevice}
+            />
+          )}
+          {(pcs.length > 0 || actBrowsers.length > 0 || chatComputerId) && (
+            <ComputerChip
+              devices={pcs}
+              browsers={inBrowser && !actBrowsers.some((b) => b.id === chatComputerId)
+                ? [...actBrowsers, ...browsers.filter((b) => b.id === chatComputerId)] : actBrowsers}
+              value={chatComputerId}
+              onChange={(id) => void changeComputer(id)}
+              usualIsSandbox={runInSandbox}
+              onPair={() => navigate('/settings/devices')}
+              onOpen={refreshPcs}
+              disabled={busy}
+            />
+          )}
+          {!chatPc && (
+            <FolderChips
+              variant="button"
+              className="min-w-0"
+              folders={shownFolders}
+              onChange={changeFolders}
+              emptyLabel={tr('ui.home.scratchFolder')}
+              disabled={busy}
+            />
+          )}
+        </div>
         <QuoteChips quotes={quotes} onRemove={removeQuote} />
         {attachments.length > 0 && (
           <div className="flex flex-wrap gap-1.5 border-b border-line px-3 pb-1 pt-2.5">
@@ -2856,43 +2892,6 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             liveVoiceDisabled={!isConnected}
             model={(
 <ChatModelPicker agentLlm={currentAgent?.llm} value={chatModel} onChange={changeChatModel} />
-            )}
-            settings={(
-              <>
-                {inDeviceGroup && !incognito && (
-                  <RunsOnChip
-                    devices={groupDevices}
-                    value={runsOn}
-                    onChange={(id) => void changeRunsOn(id)}
-                    runningOn={chatRunsOn?.running_on}
-                    onOpen={refreshGroup}
-                    disabled={busy || savingChatDevice}
-                  />
-                )}
-                {(pcs.length > 0 || actBrowsers.length > 0 || chatComputerId) && (
-                  <ComputerChip
-                    devices={pcs}
-                    browsers={inBrowser && !actBrowsers.some((b) => b.id === chatComputerId)
-                      ? [...actBrowsers, ...browsers.filter((b) => b.id === chatComputerId)] : actBrowsers}
-                    value={chatComputerId}
-                    onChange={(id) => void changeComputer(id)}
-                    usualIsSandbox={runInSandbox}
-                    onPair={() => navigate('/settings/devices')}
-                    onOpen={refreshPcs}
-                    disabled={busy}
-                  />
-                )}
-                {!chatPc && (
-                  <FolderChips
-                    variant="button"
-                    className="min-w-0"
-                    folders={shownFolders}
-                    onChange={changeFolders}
-                    emptyLabel={tr('ui.home.scratchFolder')}
-                    disabled={busy}
-                  />
-                )}
-              </>
             )}
           >
             {empty && (
