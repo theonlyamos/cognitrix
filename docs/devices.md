@@ -240,9 +240,27 @@ chats and of task runs stay where they are, and are never sent.
 A device updating to this version sends the pictures and files of chats it
 had already synced, and takes in the ones it was sent before.
 
+## Use a device as a computer
+
+A chat on one device can work in another device's folders, the way it works
+on a paired PC: pick that device in the chat's computer chip, and Bash, Read,
+Write, Edit, Glob and Grep run there.
+
+Nothing is lent until you allow it on the device itself, in **Settings ›
+Devices › Use this device as a computer**: share one or more folders (each one
+can change, or read only), then switch on what may run there:
+
+- **Files**: read and change files in the shared folders.
+- **Commands**: run commands, starting in a shared folder that can change.
+  Each command still asks you first in the chat.
+- **Apps on this screen**: the window tools work on that device's own screen.
+
+**Paused** stops everything at once. The device lends itself only while it's
+online and in your group. Leaving the group stops it lending, and a terminal
+is never lent. On an install several people use, only an admin can lend it.
+Undo for changed files and the screen view work as they do for a paired PC.
+
 ## Not yet
 
-Coming in the next phases: task home devices with take-over, a chat's own
-files fetched from the device that has them, using a paired device as a
-computer, and moving today's paired PCs over. Until then
+Coming next: moving today's paired PCs over. Until then
 [Pair your PC](pair-your-pc.md) still works as before.

@@ -151,7 +151,10 @@ async def rename_device(device_id: str, body: RenameBody, ctx: AuthContext = Dep
 @devices_api.delete('/{device_id}')
 async def unpair_device(device_id: str, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
     from cognitrix.computer.paired import store
-    device = await store.unpair_device(_user_id(ctx), device_id, actor=str(getattr(ctx.user, 'email', '') or ''))
+    try:
+        device = await store.unpair_device(_user_id(ctx), device_id, actor=str(getattr(ctx.user, 'email', '') or ''))
+    except store.PairingError as exc:
+        raise _pairing_error(exc) from None
     if device is None:
         raise HTTPException(status_code=404, detail='No such PC')
     return {'ok': True}

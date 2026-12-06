@@ -222,7 +222,10 @@ async def perform(user_id: str, action: str, computer: str = '', name: str = '',
         device, why = await _find(user_id, computer)
         if device is None:
             return fail('not_found', why)
-        await store.unpair_device(user_id, device.id, actor='agent')
+        try:
+            await store.unpair_device(user_id, device.id, actor='agent')
+        except store.PairingError as exc:
+            return fail(exc.code, exc.message)
         return {'ok': True, 'code': '', 'text': f'Unpaired {device.name}. It was told and forgot its token; '
                                                  'pairing it again needs a new code.'}
 
