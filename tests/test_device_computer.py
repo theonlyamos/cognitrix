@@ -443,7 +443,7 @@ async def test_group_devices_in_the_paired_pc_places(lent, monkeypatch):
     # Offline: the advice is about that device's own Settings, not a paired PC's connector.
     said = turn._unavailable('offline', 'VPS', turn._is_group(vps))  # noqa: SLF001
     assert 'Use this device as a computer' in said and 'cognitrix connect' not in said
-    assert 'cognitrix connect' in turn._unavailable('offline', 'Studio PC')  # noqa: SLF001
+    assert 'extension linked' in turn._unavailable('offline', 'Chrome')  # noqa: SLF001
     prompt = turn.device_prompt({**store.view(computer.record(owner, vps)), 'online': False})
     assert 'Use this device as a computer' in prompt and 'cognitrix connect' not in prompt
     # A worker (no sync service of its own) lists no group, and makes no service doing so.

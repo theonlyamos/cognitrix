@@ -15,21 +15,21 @@ def test_skill_parses_and_validates():
     assert [a.name for a in manifest.args or []] == ['machine']
 
 
-def test_connect_flags_in_skill_exist():
-    """Every `cognitrix connect` flag the skill tells people to use is a real flag."""
+def test_pair_flags_in_skill_exist():
+    """Every `cognitrix pair` flag the skill tells people to use is a real flag, and the old connector is gone."""
     import argparse
 
-    from cognitrix.computer.paired.cli import add_parser
+    from cognitrix.devices.cli import add_parser
 
     parser = argparse.ArgumentParser()
     add_parser(parser.add_subparsers())
-    sub = parser._subparsers._group_actions[0].choices['connect']
+    sub = parser._subparsers._group_actions[0].choices['pair']
     flags = {opt for action in sub._actions for opt in action.option_strings}
     body = SKILL.read_text(encoding='utf-8')
-    for flag in ('--code', '--ask', '--find', '--folder', '--read-only', '--no-commands', '--apps',
-                 '--terminal', '--pc-name', '--status', '--unpair'):
+    for flag in ('--fresh', '--status'):
         assert flag in body
         assert flag in flags
+    assert 'cognitrix connect' not in body
 
 
 def test_missing_machine_uses_default():
@@ -40,7 +40,7 @@ def test_missing_machine_uses_default():
 
 def test_skill_installs_the_desktop_package_and_uses_its_engine():
     body = SKILL.read_text(encoding='utf-8')
-    assert 'cognitrix-engine connect' in body
+    assert 'cognitrix-engine pair' in body and 'cognitrix-engine engine --host "$ip" --port 8000' in body
     assert '/usr/lib/Cognitrix/engine/cognitrix-engine' in body
     assert '_${arch}\\.deb' in body and '\\.${arch}\\.rpm' in body
     # The engine download the skill fetches is the one the desktop workflow attaches.
@@ -53,28 +53,28 @@ def test_skill_installs_the_desktop_package_and_uses_its_engine():
     assert 'pip install cognitrix\n' not in body
 
 
-def test_desktop_engine_has_connect_with_the_same_flags():
-    """The frozen engine (cognitrix-engine) takes `connect` like the Python package's CLI."""
+def test_desktop_engine_has_pair_with_the_same_flags():
+    """The frozen engine (cognitrix-engine) takes `pair` like the Python package's CLI, and no `connect`."""
     import argparse
 
-    from cognitrix.computer.paired.cli import add_parser
     from cognitrix.desktop import build_parser
+    from cognitrix.devices.cli import add_parser
 
-    engine = build_parser()._subparsers._group_actions[0].choices['connect']
+    choices = build_parser()._subparsers._group_actions[0].choices
+    assert 'connect' not in choices
     cli = argparse.ArgumentParser()
     add_parser(cli.add_subparsers())
-    plain = cli._subparsers._group_actions[0].choices['connect']
+    plain = cli._subparsers._group_actions[0].choices['pair']
 
     def flags(p):
         return {opt for action in p._actions for opt in action.option_strings}
 
-    assert flags(engine) == flags(plain)
-    args = build_parser().parse_args(['connect', 'https://studio.tail1234.ts.net', '--code', 'ABCD-1234',
-                                      '--folder', '/tmp/work'])
-    assert args.command == 'connect' and callable(args.func)
+    assert flags(choices['pair']) == flags(plain)
+    args = build_parser().parse_args(['pair', 'studio.tail1234.ts.net:48215', 'ABCD-1234', '--fresh'])
+    assert args.command == 'pair' and args.fresh and callable(args.func)
 
 
-def test_desktop_main_runs_connect(monkeypatch):
+def test_desktop_main_runs_pair(monkeypatch):
     from cognitrix import desktop
 
     seen = {}
@@ -86,11 +86,11 @@ def test_desktop_main_runs_connect(monkeypatch):
 
     def parser():
         p = real()
-        p._subparsers._group_actions[0].choices['connect'].set_defaults(func=fake)
+        p._subparsers._group_actions[0].choices['pair'].set_defaults(func=fake)
         return p
 
     monkeypatch.setattr(desktop, 'build_parser', parser)
-    assert desktop.main(['connect', '--status']) == 0
+    assert desktop.main(['pair', '--status']) == 0
     assert seen == {'status': True}
 
 
@@ -106,13 +106,10 @@ def test_engine_finds_the_system_ca_bundle(monkeypatch, tmp_path):
     bundle = tmp_path / 'ca-bundle.crt'
     bundle.write_text('x')
     monkeypatch.setattr(sys, 'platform', 'linux')
-    # setenv first so monkeypatch records the real values: delenv of a
-    # variable that isn't set records nothing, and the engine sets
-    # SSL_CERT_FILE itself, which then leaked into every later test (httpx
-    # loaded the test's fake bundle and failed with NO_CERTIFICATE_OR_CRL_FOUND).
-    for name in ('SSL_CERT_FILE', 'SSL_CERT_DIR'):
-        monkeypatch.setenv(name, '')
-        monkeypatch.delenv(name)
+    # Empty counts as unset, and setenv (unlike a delenv after the code set it)
+    # makes teardown put back what was there before, never the test's bundle.
+    monkeypatch.setenv('SSL_CERT_FILE', '')
+    monkeypatch.setenv('SSL_CERT_DIR', '')
     monkeypatch.setattr(ssl, 'get_default_verify_paths',
                         lambda: SimpleNamespace(cafile=str(tmp_path / 'missing.pem'), capath=str(tmp_path / 'none')))
     monkeypatch.setattr(desktop, 'SYSTEM_CA_FILES', (str(tmp_path / 'nope.crt'), str(bundle)))
@@ -120,10 +117,10 @@ def test_engine_finds_the_system_ca_bundle(monkeypatch, tmp_path):
     assert desktop.os.environ['SSL_CERT_FILE'] == str(bundle)
 
     # A Python that already finds its certificates is left alone.
-    monkeypatch.delenv('SSL_CERT_FILE')
+    monkeypatch.setenv('SSL_CERT_FILE', '')
     monkeypatch.setattr(ssl, 'get_default_verify_paths', lambda: SimpleNamespace(cafile=str(bundle), capath=None))
     desktop._ensure_ca_bundle()
-    assert 'SSL_CERT_FILE' not in desktop.os.environ
+    assert desktop.os.environ['SSL_CERT_FILE'] == ''
 
 
 def test_skill_gives_the_machine_chrome_for_agents():
@@ -131,8 +128,67 @@ def test_skill_gives_the_machine_chrome_for_agents():
     body = SKILL.read_text(encoding='utf-8')
     assert 'google-chrome-stable_current_$(dpkg --print-architecture).deb' in body
     assert 'google-chrome-stable_current_$(uname -m).rpm' in body
-    for unit in ('cognitrix-screen', 'cognitrix-wm', 'cognitrix-chrome', 'cognitrix-vnc'):
+    for unit in ('cognitrix-screen', 'cognitrix-wm', 'cognitrix-chrome', 'cognitrix-vnc', 'cognitrix-novnc',
+                 'cognitrix-audio'):
         assert f'# {unit}.service' in body
-    assert '-listen "$(tailscale ip -4)"' in body
+    assert '-listen "$ip"' in body
     assert '"cognitrix-${tag#v}/browser-extension"' in body
     assert (SKILL.parents[4] / 'browser-extension' / 'manifest.json').is_file()
+
+
+def test_skill_installs_the_sandbox_tools():
+    """The machine gets the tools agents have on their sandbox computer, not as an optional step."""
+    body = SKILL.read_text(encoding='utf-8')
+    dockerfile = (SKILL.parents[4] / 'sandbox' / 'desktop' / 'Dockerfile').read_text(encoding='utf-8')
+    for tool in ('setup_22.x', 'python3-venv', 'python3-pip', 'python3-dev', 'build-essential', 'pkg-config',
+                 'git', 'sqlite3', 'ffmpeg', 'ripgrep', 'jq', 'openssh-client', 'xterm', 'corepack enable',
+                 '@anthropic-ai/claude-code', '@openai/codex', '@google/gemini-cli', 'astral.sh/uv/install.sh',
+                 'antigravity.google/cli/install.sh', 'firefox-esr', 'novnc', 'websockify', 'pulseaudio',
+                 'pulseaudio-utils'):
+        assert tool in dockerfile, tool
+        assert tool in body, tool
+    assert 'Not optional' in body
+
+
+def test_vnc_and_novnc_listen_on_the_tailnet_address_only():
+    """VNC (5900) and noVNC (6080) bind the tailnet address, and refuse to start without one,
+    since an empty address would mean every interface."""
+    body = SKILL.read_text(encoding='utf-8')
+    guard = 'ip=$(tailscale ip -4 | head -n1); [ -n "$ip" ] || exit 1;'
+    vnc = next(line for line in body.splitlines() if 'exec x11vnc' in line)
+    novnc = next(line for line in body.splitlines() if 'exec websockify' in line)
+    assert guard in vnc and '-listen "$ip"' in vnc
+    assert guard in novnc and '"$ip:6080" "$ip:5900"' in novnc
+    for line in (vnc, novnc):
+        assert '0.0.0.0' not in line and ' 6080 ' not in line and '-localhost' not in line
+
+
+def test_the_engine_listens_on_the_tailnet_address_only():
+    """The engine's web page (8000) and sync port (48215) bind the tailnet address, and the engine
+    doesn't start without one: on a cloud machine every address includes its public one, where the
+    first visitor to sign up would own an engine that runs commands on the host."""
+    body = SKILL.read_text(encoding='utf-8')
+    starts = [line for line in body.splitlines() if 'cognitrix-engine engine' in line and '--port 8000' in line]
+    assert len(starts) == 2  # making the account, and the service
+    for line in starts:
+        assert 'ip=$(tailscale ip -4 | head -n1); [ -n "$ip" ] ' in line and '--host "$ip"' in line
+        assert '0.0.0.0' not in line
+    service = next(line for line in starts if line.startswith('ExecStart='))
+    assert '|| exit 1; exec env COGNITRIX_DEVICES_HOST="$ip" ' in service
+    # Nothing tells anyone to listen on every address, here or in the agents' pairing steps.
+    assert all('0.0.0.0' not in line or 'Never' in line for line in body.splitlines())
+    from cognitrix.tools.paired import pair_steps
+    assert '--host 0.0.0.0' not in pair_steps() and 'never 0.0.0.0' in pair_steps()
+    # Chrome on the machine links to the address the page listens on, not localhost.
+    assert 'http://localhost:8000' not in body and 'http://<its tailnet address>:8000' in body
+
+
+def test_the_join_command_takes_the_address_as_shown():
+    """The addresses a device shows with its code already carry the port: adding it again
+    would make an address that can't be dialled."""
+    from cognitrix.devices import routes
+
+    body = SKILL.read_text(encoding='utf-8')
+    assert 'cognitrix-engine pair <address> XXXX-XXXX' in body and '<address>:48215' not in body
+    assert routes.clean('studio.tail1234.ts.net:48215') == 'studio.tail1234.ts.net:48215'
+    assert routes.clean('studio.tail1234.ts.net:48215:48215') != 'studio.tail1234.ts.net:48215'

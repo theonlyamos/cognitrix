@@ -204,7 +204,7 @@ export default function FolderChips({ folders, onChange, emptyLabel, disabled, c
           {main ? (
             <>
               <span className="text-accent-ink"><FolderIcon size={15} /></span>
-              <span className="hidden max-w-[11rem] truncate text-fg sm:inline">{label}</span>
+              <span className="max-w-[8rem] truncate text-fg sm:max-w-[11rem]">{label}</span>
               {folders.length > 1 && <span className="font-mono text-[11px] text-fg-dim"><span className="hidden sm:inline">+{folders.length - 1}</span><span className="sm:hidden">{folders.length}</span></span>}
               <ChevronIcon />
             </>

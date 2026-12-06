@@ -116,12 +116,11 @@ interface Props {
   fast?: { on: boolean; onToggle: () => void };
   /** Shown between the + button and the on/off indicators (who the chat is with, its project). */
   children?: ReactNode;
-  /** The chat's model chip. The effort and fast mode chips follow it, then `settings`.
-   *  Beside the + button on a wide screen; inside the + sheet on a phone. */
+  /** The chat's model chip. The effort and fast mode chips follow it.
+   *  Beside the + button on a wide screen; inside the + sheet on a phone, with
+   *  its name written out. (The computer and folder chips sit at the top of the
+   *  chat box, not in this row.) */
   model?: ReactNode;
-  /** The chat's other settings chips (computer, folders). Beside the + button on a
-   *  wide screen; inside the + sheet on a phone, with their names written out. */
-  settings?: ReactNode;
   /** A phone-width screen: the row keeps only the + button and what is switched on. */
   phone?: boolean;
   /** Hands-free talking. On a phone it is offered in the sheet instead of the row. */
@@ -185,13 +184,12 @@ export default function ComposerMenu(p: Props) {
               className={cn(composerPopover, 'md:w-80')}
             >
               <div aria-hidden className="mx-auto mb-2 h-1 w-9 rounded-full bg-line md:hidden" />
-              {p.phone && (p.model || p.settings) && (
+              {p.phone && p.model && (
                 <>
                   <div className="px-2.5 pb-1 pt-1 text-[12px] text-fg-dim">{tr('ui.composerMenu.thisChat')}</div>
                   {/* The chips keep their own pickers; here their names are written out. */}
                   <div data-testid="composer-sheet-settings" className="flex flex-wrap items-center gap-1.5 px-1 pb-1 [&>div>button>span.hidden]:!inline [&>div>button]:border [&>div>button]:border-line [&>div>button]:px-3">
                     {p.model}
-                    {p.settings}
                   </div>
                   <div className="mx-1 my-1 h-px bg-line" />
                 </>
@@ -340,7 +338,6 @@ export default function ComposerMenu(p: Props) {
           <FastIcon size={15} />
         </button>
       )}
-      {!p.phone && p.settings}
       {p.swarm?.on && (
         <button
           type="button"

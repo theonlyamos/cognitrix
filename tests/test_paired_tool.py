@@ -1,13 +1,15 @@
 """Manage Paired Computers agent tool (cognitrix/tools/paired.py)."""
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from cognitrix.computer.paired import store
 from cognitrix.computer.paired.hub import hub
 from cognitrix.tools.paired import manage_paired_computers
 from cognitrix.tools.utils import ToolExecutionContext, set_execution_context
-from tests.test_paired_pc import _paired_pc, _wait, db, server  # noqa: F401  (fixtures)
+from tests.test_paired_pc import DEVICE_ID, _paired_pc, _wait, db, server  # noqa: F401  (fixtures)
 
 
 async def _run(**kw):
@@ -30,41 +32,44 @@ def as_u1(monkeypatch):
     set_execution_context(ToolExecutionContext())
 
 
-async def test_list_rename_and_unpair(server, tmp_path, as_u1, monkeypatch):  # noqa: F811
+async def test_list_and_what_can_be_renamed_or_unlinked(server, tmp_path, as_u1, monkeypatch):  # noqa: F811
     from cognitrix.common import addresses
-    from cognitrix.computer.paired.connector import load_config
 
     monkeypatch.setattr(addresses, 'private_url', lambda: 'https://studio.tail1234.ts.net')
     view, connector, shared = await _paired_pc(server, tmp_path)
+    browser, _token = await store.link_browser('u1', 'sid-1', name='Work Chrome', platform='chrome', version='',
+                                               powers=['page'])
     try:
         listed = _text(await _run(action='list'))
-        assert 'Kofi desktop' in listed and 'online' in listed and str(shared) in listed
+        assert 'Kofi desktop' in listed and 'online' in listed and str(shared.resolve()) in listed
+        assert "one of the person's own devices" in listed and DEVICE_ID in listed
+        assert 'Work Chrome' in listed
         assert ('Server Tailscale private address (only machines on your tailnet): https://studio.tail1234.ts.net'
                 in listed.splitlines())
 
-        assert 'Renamed' in _text(await _run(action='rename', computer='kofi desktop', name='Studio PC'))
-        assert 'Studio PC' in _text(await _run(action='list'))
+        # One of the person's own devices: renamed and removed in Settings, Devices.
+        assert 'Settings › Devices' in _text(await _run(action='rename', computer='kofi desktop', name='Studio'))
+        assert 'Settings › Devices' in _text(await _run(action='unpair', computer=DEVICE_ID))
+        assert hub.get(DEVICE_ID) is not None
 
+        assert 'Renamed' in _text(await _run(action='rename', computer='work chrome', name='Chrome'))
         missing = await _run(action='unpair', computer='Nope')
-        assert 'No paired computer called Nope' in _text(missing)
-        assert 'Unpaired Studio PC' in _text(await _run(action='unpair', computer=view['device_id']))
-        assert await store.devices_of('u1') == []
-        assert await _wait(lambda: connector.status == 'unpaired')
-        assert not load_config().get('token')
+        assert 'No computer called Nope' in _text(missing)
+        assert 'Unlinked Chrome' in _text(await _run(action='unpair', computer=str(browser.id)))
+        assert [d.id for d in await store.devices_of('u1')] == [DEVICE_ID]
     finally:
         await connector.stop()
 
 
-async def test_pair_steps_never_make_a_code_and_give_the_tailnet_address(db, as_u1, monkeypatch):  # noqa: F811
+async def test_pair_steps_never_make_a_code_and_use_the_device_group(db, as_u1, monkeypatch):  # noqa: F811
     from cognitrix.common import addresses
 
     monkeypatch.setattr(addresses, 'private_url', lambda: 'https://studio.tail1234.ts.net')
     monkeypatch.setattr(addresses, 'configured', lambda: '')
-    store._codes.clear()
     text = _text(await _run(action='pair_steps'))
-    assert not store._codes  # the code is the person's, made in Settings: it never passes through a chat
-    assert 'cognitrix connect https://studio.tail1234.ts.net --code <CODE> --folder ~/work' in text
-    assert '/settings/computers' in text and 'mkdir -p' in text and '--read-only --no-commands' in text
+    # The code is the person's, shown on their device: it never passes through a chat.
+    assert 'cognitrix pair <address> <CODE>' in text and 'check number' in text
+    assert 'Use this device as a computer' in text and 'cognitrix connect' not in text
 
 
 async def test_someone_elses_computer_is_not_found(server, tmp_path, as_u1, monkeypatch):  # noqa: F811
@@ -73,7 +78,7 @@ async def test_someone_elses_computer_is_not_found(server, tmp_path, as_u1, monk
     view, connector, _shared = await _paired_pc(server, tmp_path)
     try:
         monkeypatch.setattr(access, '_person', lambda parent: 'u2')
-        assert 'No paired computer' in _text(await _run(action='unpair', computer=view['device_id']))
+        assert 'No computer called' in _text(await _run(action='unpair', computer=view['device_id']))
         assert len(await store.devices_of('u1')) == 1
     finally:
         await connector.stop()
@@ -99,71 +104,18 @@ def test_only_unpair_and_moving_a_chat_ask():
     detector = DestructiveOpDetector()
     assert detector.analyze('manage_paired_computers', {'action': 'unpair', 'computer': 'Studio'}).risk_level \
         == RiskLevel.MEDIUM
-    for action in ('list', 'pair_steps', 'rename', 'deny_request'):
+    for action in ('list', 'pair_steps', 'rename'):
         assert detector.analyze('manage_paired_computers', {'action': action}).risk_level == RiskLevel.LOW
 
 
-def _ask(name='Hetzner VM'):
-    item, _secret = store.make_request('u1', 'Kofi', login='kofi@example.com', node='vm-1', address='100.64.0.9',
-                                       name=name, platform='linux', client='cli')
-    return item
-
-
-@pytest.fixture
-def linked(monkeypatch):
-    from cognitrix import signins
-
-    async def yes(item):
-        return True
-
-    async def not_new(sid):
-        return sid == 'sid-new'
-
-    monkeypatch.setattr(store, '_still_linked', yes)
-    monkeypatch.setattr(signins, 'new_from_a_code', not_new)
-    store._requests.clear()
-    yield
-    store._requests.clear()
-
-
-async def test_approving_needs_the_person_on_a_signed_in_device(db, as_u1, linked):  # noqa: F811
-    item = _ask()
-    listed = _text(await _run(action='list'))
-    assert f'request {item.id}' in listed and 'kofi@example.com' in listed
-
-    no_card = await _run(action='approve_request', request_id=item.id)
-    assert 'approves this' in _text(no_card) and store._requests[item.id].status == 'pending'
-    no_device = await _run(action='approve_request', request_id=item.id, approved=True)
-    assert 'sign in again' in _text(no_device) and store._requests[item.id].status == 'pending'
-    too_new = await _run(action='approve_request', request_id=item.id, approved=True, approval_sid='sid-new')
-    assert 'less than a day ago' in _text(too_new) and store._requests[item.id].status == 'pending'
-
-    done = await _run(action='approve_request', request_id=item.id, approved=True, approval_sid='sid-1')
-    assert 'Approved Hetzner VM' in _text(done)
-    assert store._requests[item.id].status == 'approved'
-    assert store._requests[item.id].approved_by_sid == 'sid-1'
-
-
-async def test_declining_a_request(db, as_u1, linked):  # noqa: F811
-    item = _ask()
-    assert 'Declined Hetzner VM' in _text(await _run(action='deny_request', request_id=item.id))
-    assert store.requests_of('u1') == []
-
-
-def test_approving_always_asks_a_person():
+def test_no_pairing_requests_are_left_to_approve():
     from types import SimpleNamespace
 
-    from cognitrix.safety.approval_gate import ALWAYS_ASK_CATEGORIES
-    from cognitrix.safety.destructive_ops import DestructiveOpDetector, RiskLevel
     from cognitrix.safety.permissions import needs_person
 
-    tool = SimpleNamespace(name='Manage Paired Computers', internal_params=['approved', 'approval_sid', 'parent'])
-    assert needs_person((tool,), {'action': 'approve_request', 'request_id': 'x'})
-    assert not needs_person((tool,), {'action': 'list'})
-    risk = DestructiveOpDetector().analyze('manage_paired_computers', {'action': 'approve_request'})
-    assert risk.risk_level == RiskLevel.HIGH and 'paired_approve' in risk.categories
-    assert 'paired_approve' in ALWAYS_ASK_CATEGORIES
-    assert {'approved', 'approval_sid'} <= set(manage_paired_computers.internal_params)
+    tool = SimpleNamespace(name='Manage Paired Computers', internal_params=['parent'])
+    assert not needs_person((tool,), {'action': 'approve_request', 'request_id': 'x'})
+    assert 'approve_request' not in __import__('cognitrix.tools.paired', fromlist=['ACTIONS']).ACTIONS
 
 
 async def test_a_card_answer_carries_the_device():
@@ -189,13 +141,12 @@ async def _chat(user='u1'):
     return session
 
 
-async def test_use_switches_this_chat_like_the_chip(db, as_u1):  # noqa: F811
-    from cognitrix.models.paired_device import PairedDevice
+async def test_use_switches_this_chat_like_the_chip(db, as_u1, tmp_path):  # noqa: F811
     from cognitrix.sessions.base import Session
     from cognitrix.tools.utils import ToolExecutionContext, set_execution_context
 
-    device = PairedDevice(user_id='u1', name='Hetzner VM', platform='linux', token_hash='h')
-    await device.save()
+    _view, vm, _shared = await _paired_pc(None, tmp_path, name='Hetzner VM')
+    device = SimpleNamespace(id=DEVICE_ID)
     chat = await _chat()
     set_execution_context(ToolExecutionContext(session_id=str(chat.id), user_id='u1'))
     out = _text(await _run(action='use', computer='hetzner vm'))
@@ -203,10 +154,10 @@ async def test_use_switches_this_chat_like_the_chip(db, as_u1):  # noqa: F811
     assert (await Session.get(str(chat.id))).computer == str(device.id)
     assert 'usual computer again' in _text(await _run(action='use', computer='sandbox'))
     assert (await Session.get(str(chat.id))).computer is None
-    assert 'No paired computer' in _text(await _run(action='use', computer='Nope'))
+    assert 'No computer called Nope' in _text(await _run(action='use', computer='Nope'))
 
 
-async def test_start_chat_on_a_paired_computer(db, as_u1, monkeypatch):  # noqa: F811
+async def test_start_chat_on_a_paired_computer(db, as_u1, tmp_path, monkeypatch):  # noqa: F811
     from types import SimpleNamespace
 
     from cognitrix.models.paired_device import PairedDevice
@@ -215,8 +166,8 @@ async def test_start_chat_on_a_paired_computer(db, as_u1, monkeypatch):  # noqa:
     from cognitrix.tools import chats
     from cognitrix.tools.utils import ToolExecutionContext, set_execution_context
 
-    device = PairedDevice(user_id='u1', name='Hetzner VM', platform='linux', token_hash='h')
-    await device.save()
+    _view, vm, _shared = await _paired_pc(None, tmp_path, name='Hetzner VM')
+    device = SimpleNamespace(id=DEVICE_ID)
     chat = await _chat()
     set_execution_context(ToolExecutionContext(session_id=str(chat.id), user_id='u1'))
     monkeypatch.setattr(chats, '_who', lambda: 'u1')
@@ -231,7 +182,7 @@ async def test_start_chat_on_a_paired_computer(db, as_u1, monkeypatch):  # noqa:
     assert (await Session.get(str(started.id))).computer == str(device.id)
 
     bad = _text(await fn(message='x', computer='Nope', parent=me))
-    assert 'No paired computer called Nope' in bad and len(sent) == 1
+    assert 'No computer called Nope' in bad and len(sent) == 1
 
     browser = PairedDevice(user_id='u1', name='Work Chrome', platform='chrome', client='browser', token_hash='h2')
     await browser.save()
@@ -239,18 +190,17 @@ async def test_start_chat_on_a_paired_computer(db, as_u1, monkeypatch):  # noqa:
     assert 'linked browser, not a computer' in not_a_pc and len(sent) == 1
 
 
-async def test_start_chat_keeps_the_projects_limits(db, as_u1, monkeypatch):  # noqa: F811
+async def test_start_chat_keeps_the_projects_limits(db, as_u1, tmp_path, monkeypatch):  # noqa: F811
     """A chat in a project starts its child in that project, so the PC folder limits carry over."""
     from types import SimpleNamespace
 
-    from cognitrix.models.paired_device import PairedDevice
     from cognitrix.sessions import agent_chats
     from cognitrix.sessions.base import Session
     from cognitrix.tools import chats
     from cognitrix.tools.utils import ToolExecutionContext, set_execution_context
 
-    device = PairedDevice(user_id='u1', name='Hetzner VM', platform='linux', token_hash='h')
-    await device.save()
+    _view, vm, _shared = await _paired_pc(None, tmp_path, name='Hetzner VM')
+    device = SimpleNamespace(id=DEVICE_ID)
     chat = await _chat()
     await Session.update_one({'id': str(chat.id)}, {'project_id': 'p1'})
     set_execution_context(ToolExecutionContext(session_id=str(chat.id), user_id='u1'))
@@ -279,7 +229,7 @@ async def test_outside_surfaces_cannot_manage_computers(db, as_u1, origin):  # n
 
     token = web_turn_ctx.set({'origin': origin})
     try:
-        for action in ('list', 'unpair', 'use', 'approve_request'):
+        for action in ('list', 'unpair', 'use'):
             out = await _run(action=action, computer='Hetzner VM')
             assert 'own chats in the Cognitrix app' in _text(out)
         assert DestructiveOpDetector().analyze('manage_paired_computers', {'action': 'unpair', 'computer': 'X'}) \
@@ -304,37 +254,6 @@ async def test_an_api_key_cannot_manage_computers_even_from_a_worker(db, as_u1, 
     assert 'API key' in _text(out) and not sent
 
 
-async def test_the_terminal_and_editors_send_approvals_to_settings(db, as_u1, linked):  # noqa: F811
-    from types import SimpleNamespace
-
-    from cognitrix.safety.approval_gate import web_turn_ctx
-    from cognitrix.safety.permissions import needs_person
-
-    item = _ask()
-    tool = SimpleNamespace(name='Manage Paired Computers', internal_params=['approved', 'approval_sid', 'parent'])
-    for origin in ('terminal', 'editor'):
-        token = web_turn_ctx.set({'origin': origin})
-        try:
-            assert not needs_person((tool,), {'action': 'approve_request', 'request_id': item.id})
-            out = _text(await _run(action='approve_request', request_id=item.id, approved=True, approval_sid='sid-1'))
-            assert '/settings/computers' in out and store._requests[item.id].status == 'pending'
-            assert 'Hetzner VM' in _text(await _run(action='list'))  # the rest still works there
-        finally:
-            web_turn_ctx.reset(token)
-
-
-def test_the_approval_card_names_the_computer_asking(linked):
-    from cognitrix.tools.paired import risk_details
-
-    item = _ask()
-    set_execution_context(ToolExecutionContext(user_id='u1'))
-    try:
-        text = risk_details({'action': 'approve_request', 'request_id': item.id})
-    finally:
-        set_execution_context(ToolExecutionContext())
-    assert '"Hetzner VM"' in text and 'vm-1' in text and 'kofi@example.com' in text
-
-
 async def test_a_worker_lists_from_the_database_when_the_web_app_is_down(db, as_u1, monkeypatch):  # noqa: F811
     from cognitrix.computer.paired import relay
     from cognitrix.models.paired_device import PairedDevice
@@ -342,7 +261,7 @@ async def test_a_worker_lists_from_the_database_when_the_web_app_is_down(db, as_
     async def down(*a, **k):
         return None
 
-    await PairedDevice(user_id='u1', name='Hetzner VM', platform='linux', token_hash='h').save()
+    await PairedDevice(user_id='u1', name='Hetzner VM', platform='chrome', client='browser', token_hash='h').save()
     monkeypatch.setattr(relay, 'send', down)
     monkeypatch.setattr(hub, 'serving', False)
     listed = _text(await _run(action='list'))
@@ -363,20 +282,13 @@ def test_moving_a_chat_and_start_chat_on_a_computer_ask():
     assert detector.analyze('start_chat', {'message': 'x'}).risk_level == RiskLevel.LOW
 
 
-def test_auto_approve_everything_never_answers_a_pairing_approval():
-    from cognitrix.safety import auto_approve_all
-
-    assert 'paired_approve' in auto_approve_all.NEVER_CATEGORIES
-
-
-async def test_use_survives_the_turns_own_save(db, as_u1):  # noqa: F811
+async def test_use_survives_the_turns_own_save(db, as_u1, tmp_path):  # noqa: F811
     """The running turn saves its own copy of the chat whole when it ends: the switch must be on it too."""
-    from cognitrix.models.paired_device import PairedDevice
     from cognitrix.sessions.base import Session, live_session
     from cognitrix.tools.utils import ToolExecutionContext, set_execution_context
 
-    device = PairedDevice(user_id='u1', name='Hetzner VM', platform='linux', token_hash='h')
-    await device.save()
+    _view, vm, _shared = await _paired_pc(None, tmp_path, name='Hetzner VM')
+    device = SimpleNamespace(id=DEVICE_ID)
     chat = await _chat()
     running = await Session.get(str(chat.id))  # the turn's own copy
     token = live_session.set(running)
@@ -388,26 +300,6 @@ async def test_use_survives_the_turns_own_save(db, as_u1):  # noqa: F811
     assert running.computer == str(device.id)
     await running.save()  # what the turn does at its end
     assert (await Session.get(str(chat.id))).computer == str(device.id)
-
-
-async def test_a_task_run_cannot_approve_and_is_told_why(db, as_u1, linked):  # noqa: F811
-    from types import SimpleNamespace
-
-    from cognitrix.safety.permissions import needs_person
-    from cognitrix.tools.utils import ToolExecutionContext, set_execution_context
-
-    item = _ask()
-    set_execution_context(ToolExecutionContext(user_id='u1', task_id='t1'))
-    tool = SimpleNamespace(name='Manage Paired Computers', internal_params=['approved', 'approval_sid', 'parent'])
-    assert not needs_person((tool,), {'action': 'approve_request', 'request_id': item.id})
-    out = _text(await _run(action='approve_request', request_id=item.id, approved=True, approval_sid='sid-1'))
-    assert "can't be let in from here" in out and store._requests[item.id].status == 'pending'
-
-
-async def test_a_yes_without_a_device_says_to_sign_in_again(db, as_u1, linked):  # noqa: F811
-    item = _ask()
-    out = _text(await _run(action='approve_request', request_id=item.id, approved=True))
-    assert 'sign in again' in out and 'Settings, Computers' in out
 
 
 async def test_the_web_process_notes_its_relay_address_on_its_first_request(tmp_path, monkeypatch):
@@ -474,7 +366,7 @@ async def test_a_chat_started_from_a_chat_app_keeps_its_limits(db, as_u1, monkey
     assert 'own chats in the Cognitrix app' in seen[1]
 
     # The person driving the chat in their own app has no such limit.
-    assert 'paired computer' in _text(await _run(action='list')).lower()
+    assert 'no computers yet' in _text(await _run(action='list')).lower()
 
 
 async def test_an_api_key_turn_marks_the_chats_it_starts(db, as_u1):  # noqa: F811
@@ -487,14 +379,13 @@ async def test_an_api_key_turn_marks_the_chats_it_starts(db, as_u1):  # noqa: F8
     assert child.caller_limit == 'api_key:k1'
 
 
-async def test_a_switch_from_the_terminal_lands_on_its_own_copy(db, as_u1, monkeypatch):  # noqa: F811
+async def test_a_switch_from_the_terminal_lands_on_its_own_copy(db, as_u1, tmp_path, monkeypatch):  # noqa: F811
     """A terminal or editor turn runs in its own process and saves its copy whole: the relayed switch goes on it."""
     from cognitrix.computer.paired import relay
-    from cognitrix.models.paired_device import PairedDevice
     from cognitrix.sessions.base import Session, live_session
 
-    device = PairedDevice(user_id='u1', name='Hetzner VM', platform='linux', token_hash='h')
-    await device.save()
+    _view, vm, _shared = await _paired_pc(None, tmp_path, name='Hetzner VM')
+    device = SimpleNamespace(id=DEVICE_ID)
     chat = await _chat()
 
     async def web_process(op, payload, timeout=30):
@@ -520,11 +411,10 @@ async def test_a_switch_from_the_terminal_lands_on_its_own_copy(db, as_u1, monke
     assert (await Session.get(str(chat.id))).computer == str(device.id)
 
 
-async def test_use_is_refused_in_a_team_chat(db, as_u1):  # noqa: F811
-    from cognitrix.models.paired_device import PairedDevice
+async def test_use_is_refused_in_a_team_chat(db, as_u1, tmp_path):  # noqa: F811
     from cognitrix.sessions.base import Session
 
-    await PairedDevice(user_id='u1', name='Hetzner VM', platform='linux', token_hash='h').save()
+    await _paired_pc(None, tmp_path, name='Hetzner VM')
     team = Session(agent_id='a1', user_id='u1', team_id='t1', group_chat=True)
     await team.save()
     set_execution_context(ToolExecutionContext(session_id=str(team.id), user_id='u1'))
@@ -534,29 +424,16 @@ async def test_use_is_refused_in_a_team_chat(db, as_u1):  # noqa: F811
     assert (await Session.get(str(team.id))).computer is None
 
 
-async def test_use_switches_an_individual_agent_chat_with_a_team_id(db, as_u1):  # noqa: F811
-    from cognitrix.models.paired_device import PairedDevice
+async def test_use_switches_an_individual_agent_chat_with_a_team_id(db, as_u1, tmp_path):  # noqa: F811
     from cognitrix.sessions.base import Session
 
-    device = PairedDevice(user_id='u1', name='Hetzner VM', platform='linux', token_hash='h')
-    await device.save()
+    _view, vm, _shared = await _paired_pc(None, tmp_path, name='Hetzner VM')
+    device = SimpleNamespace(id=DEVICE_ID)
     chat = Session(agent_id='a1', team_id='t1', user_id='u1')
     await chat.save()
     set_execution_context(ToolExecutionContext(session_id=str(chat.id), user_id='u1'))
     assert 'works on Hetzner VM' in _text(await _run(action='use', computer='Hetzner VM'))
     assert (await Session.get(str(chat.id))).computer == str(device.id)
-
-
-def test_the_card_only_describes_the_callers_own_request(linked):
-    from cognitrix.tools.paired import risk_details
-
-    item = _ask()
-    set_execution_context(ToolExecutionContext(user_id='u2'))
-    try:
-        text = risk_details({'action': 'approve_request', 'request_id': item.id})
-    finally:
-        set_execution_context(ToolExecutionContext())
-    assert 'Hetzner VM' not in text and 'kofi@example.com' not in text and item.id in text
 
 
 async def test_a_pairing_approval_needs_its_card_on_a_signed_in_device(monkeypatch):
@@ -596,15 +473,11 @@ async def test_the_database_fallback_does_not_say_offline(db, as_u1, monkeypatch
     async def down(*a, **k):
         return None
 
-    await PairedDevice(user_id='u1', name='Hetzner VM', platform='linux', token_hash='h').save()
+    await PairedDevice(user_id='u1', name='Hetzner VM', platform='chrome', client='browser', token_hash='h').save()
     monkeypatch.setattr(relay, 'send', down)
     monkeypatch.setattr(hub, 'serving', False)
     listed = _text(await _run(action='list'))
     assert 'online or not unknown here' in listed and ': offline' not in listed
-
-
-async def test_pair_steps_tell_a_service_to_use_the_token_file(db, as_u1):  # noqa: F811
-    assert 'COGNITRIX_PAIRED_KEYCHAIN=0' in _text(await _run(action='pair_steps'))
 
 
 async def test_the_relay_only_port_answers_only_the_relay(monkeypatch):

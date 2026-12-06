@@ -60,6 +60,21 @@ def _port_busy(port: int, host: str = '0.0.0.0') -> bool:
     return False
 
 
+def _frozen() -> bool:
+    return bool(getattr(sys, 'frozen', False))
+
+
+def _pair_cmd() -> str:
+    """This command as the person types it here: the engine download and the
+    desktop app's engine have no ``cognitrix`` command, only ``cognitrix-engine``."""
+    return 'cognitrix-engine pair' if _frozen() else 'cognitrix pair'
+
+
+def _serve_cmd() -> str:
+    """What keeps Cognitrix running on a server with this install."""
+    return 'cognitrix-engine engine' if _frozen() else 'cognitrix --ui web'
+
+
 def _when(stamp: Any) -> str:
     try:
         return time.strftime('%Y-%m-%d %H:%M', time.localtime(int(stamp)))
@@ -74,10 +89,10 @@ def _print_status(status: dict[str, Any]) -> None:
         print("This install's device group belongs to another account on it. Use --user with that account's email.")
         return
     if status.get('removed'):
-        print('This device was removed from its device group. Run `cognitrix pair` to join one again.')
+        print(f'This device was removed from its device group. Run `{_pair_cmd()}` to join one again.')
         return
     if not status.get('grouped'):
-        print('Not in a device group yet. Run `cognitrix pair` here or on another device.')
+        print(f'Not in a device group yet. Run `{_pair_cmd()}` here or on another device.')
         return
     devices = [d for d in status.get('devices') or [] if not d.get('this') and not d.get('removed_at')]
     if not devices:
@@ -155,14 +170,14 @@ async def _show_code(svc: Any, user_id: str, yes: bool) -> int:
         try:
             svc.decide(request['id'], allow)
         except DeviceError:
-            print('That request ran out before it was answered. Run `cognitrix pair` again for a new code.',
+            print(f'That request ran out before it was answered. Run `{_pair_cmd()}` again for a new code.',
                   file=sys.stderr)
             return 1
         if not allow:
-            print('Not allowed. Run `cognitrix pair` again for a new code.')
+            print(f'Not allowed. Run `{_pair_cmd()}` again for a new code.')
             return 1
         return await _admitted(svc, user_id, known, str(request.get('name') or 'The device'))
-    print('The code expired. Run `cognitrix pair` again for a new one.', file=sys.stderr)
+    print(f'The code expired. Run `{_pair_cmd()}` again for a new one.', file=sys.stderr)
     return 1
 
 
@@ -176,11 +191,11 @@ async def _admitted(svc: Any, user_id: str, known: set[str], name: str) -> int:
         if not added:
             await asyncio.sleep(0.5)
     if not added:
-        print(f"{name} didn't finish joining. Run `cognitrix pair` again for a new code.", file=sys.stderr)
+        print(f"{name} didn't finish joining. Run `{_pair_cmd()}` again for a new code.", file=sys.stderr)
         return 1
     print(f'{name} joined your device group. Sending it what is here...')
     await _first_sync(svc, user_id, [added])
-    print('Start Cognitrix here as usual (on a server: `cognitrix --ui web`) and it keeps syncing.')
+    print(f'Start Cognitrix here as usual (on a server: `{_serve_cmd()}`) and it keeps syncing.')
     return 0
 
 
@@ -233,7 +248,7 @@ async def _join(svc: Any, user_id: str, address: str, code: str, fresh: bool) ->
     svc.sync_now()
     if svc.channels:
         await _first_sync(svc, user_id, list(svc.channels))
-    print('Start Cognitrix here as usual (on a server: `cognitrix --ui web`) and it keeps syncing.')
+    print(f'Start Cognitrix here as usual (on a server: `{_serve_cmd()}`) and it keeps syncing.')
     return 0
 
 
@@ -257,7 +272,7 @@ async def run(args: Any) -> int:
         return 1
     user_id = cli_agent._key(user)  # noqa: SLF001
     if not user_id:
-        print('This install has no account yet. Start Cognitrix once (`cognitrix --ui web`) and sign up first.',
+        print(f'This install has no account yet. Start Cognitrix once (`{_serve_cmd()}`) and sign up first.',
               file=sys.stderr)
         return 1
     svc = service()

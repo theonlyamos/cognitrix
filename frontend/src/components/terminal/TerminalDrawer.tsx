@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
-import { ChevronDown, Maximize2, Minimize2, Monitor, Plus, Square, X, Box, Laptop, MessageSquareQuote } from 'lucide-react';
+import { ChevronDown, Maximize2, Minimize2, Monitor, Plus, Square, X, Box, MessageSquareQuote } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { errorMessage } from '@/lib/api';
 import { tr } from '@/lib/i18n';
@@ -40,7 +40,6 @@ const sleep = (ms: number) => new Promise((resolve) => { window.setTimeout(resol
 
 function placeIcon(kind: TerminalPlace['kind'] | undefined) {
   if (kind === 'sandbox') return <Box aria-hidden size={13} />;
-  if (kind === 'pc') return <Laptop aria-hidden size={13} />;
   return <Monitor aria-hidden size={13} />;
 }
 
@@ -340,8 +339,8 @@ export function TerminalDrawer({ sessionId, draft, agentId, agentName, onClose, 
                     <span className="min-w-0 flex-1">
                       <span className="block truncate">{p.label}</span>
                       <span className="block text-[11.5px] text-fg-dim">
-                        {p.available ? (p.kind === 'this_pc' ? tr('ui.terminal.yourOwnShell') : p.kind === 'sandbox'
-                          ? tr('ui.terminal.linuxOnTheAgentsComputer') : tr('ui.terminal.pairedPc')) : p.reason}
+                        {p.available ? (p.kind === 'this_pc' ? tr('ui.terminal.yourOwnShell')
+                          : tr('ui.terminal.linuxOnTheAgentsComputer')) : p.reason}
                       </span>
                     </span>
                   </button>

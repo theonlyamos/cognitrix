@@ -90,7 +90,7 @@ address only.
    done. That chat now works in this browser, and may use that tab and its
    site. There is nothing to switch on.
 2. Back in Cognitrix the chat's computer chip shows the browser under **Your
-   browsers**. Pick the usual computer there to end it. Asking from the side
+   browsers**. Pick the first choice there (Sandbox or This Computer) to end it. Asking from the side
    panel again puts the chat back in the browser, and the panel says so. Files, commands and
    the agent's own sandbox are unchanged: only the tabs are yours.
 

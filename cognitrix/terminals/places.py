@@ -6,7 +6,6 @@
   PC, or a session over the tailnet or the network, gets no shell). A shared web server never offers its own shell.
 - The sandbox: the person's sandboxed computer (Docker), as the computer's
   own user, starting in the agent's folder there.
-- A paired PC: one of the person's PCs with Terminal switched on there.
 """
 from __future__ import annotations
 
@@ -20,7 +19,6 @@ from typing import Any
 
 from cognitrix.terminals import SANDBOX, THIS_PC
 from cognitrix.terminals.manager import Terminal, TerminalError, manager
-from cognitrix.terminals.pc import PcBackend, is_pc_place, open_on_pc, pc_id, pc_place
 
 logger = logging.getLogger('cognitrix.terminals')
 
@@ -151,11 +149,8 @@ async def sandbox_identity_for(session: Any, agent_id: Any) -> str:
 
 
 def default_place(session: Any, agent: Any, places: list[dict[str, Any]]) -> str | None:
-    """Where the chat works: its PC, else the sandbox when its code runs there, else this PC."""
+    """Where the chat works: the sandbox when its code runs there, else this PC."""
     usable = {p['id'] for p in places if p.get('available')}
-    computer = str(getattr(session, 'computer', '') or '') if session is not None else ''
-    if computer and pc_place(computer) in usable:
-        return pc_place(computer)
     try:
         from cognitrix.common.sandbox_work import wants_sandbox
         sandbox_first = wants_sandbox(getattr(session, 'run_in_sandbox', None), agent)
@@ -170,9 +165,6 @@ def default_place(session: Any, agent: Any, places: list[dict[str, Any]]) -> str
 
 async def places_for(user: Any, session: Any, agent: Any, request: Any) -> dict[str, Any]:
     """Every place this chat's terminal could run, with its folders."""
-    from cognitrix.computer.paired import TERMINAL
-    from cognitrix.computer.paired.store import devices_of, is_browser, view
-
     places: list[dict[str, Any]] = []
     ok, why = this_pc_allowed(request)
     if desktop_app():
@@ -190,26 +182,6 @@ async def places_for(user: Any, session: Any, agent: Any, request: Any) -> dict[
                        'available': mode == 'docker', 'reason': reason,
                        'folders': [{'path': work, 'name': desktop}, {'path': SANDBOX_HOME, 'name': 'Home'}]})
 
-    user_id = str(getattr(user, 'id', '') or '')
-    for device in await devices_of(user_id) if user_id else []:
-        if is_browser(device):
-            continue
-        info = view(device)
-        if info.get('group'):
-            continue  # one of the person's own devices lends folders and commands, never a terminal
-        reason = ''
-        if not info['online']:
-            reason = f"{device.name} is offline."
-        elif info['paused']:
-            reason = f'Agents are paused on {device.name}.'
-        elif TERMINAL not in info['powers']:
-            reason = f'Terminal is switched off on {device.name}. Switch it on there, in Settings, This PC.'
-        folders = [{'path': f['path'], 'name': Path(f['path']).name or f['path']}
-                   for f in info['folders'] if f.get('writable', True)]
-        if not reason and not folders:
-            reason = f'{device.name} shares no read & write folder.'
-        places.append({'id': pc_place(device.id), 'kind': 'pc', 'label': device.name, 'available': not reason,
-                       'reason': reason, 'folders': folders, 'platform': info.get('platform') or ''})
     return {'places': places, 'default': default_place(session, agent, places)}
 
 
@@ -230,13 +202,6 @@ def _pick_folder(place: dict[str, Any], folder: str | None) -> str:
                 root = os.path.realpath(str(f['path']))
                 if real == root or real.startswith(root.rstrip(os.sep) + os.sep):
                     return real
-        elif place['kind'] == 'pc':
-            # The PC's own path rules apply, and it checks again against what it shares.
-            wanted = os.path.normcase(str(folder))
-            for f in folders:
-                root = os.path.normcase(str(f['path'])).rstrip('/\\')
-                if wanted.startswith(root + '/') or wanted.startswith(root + '\\'):
-                    return str(folder)
         raise TerminalError("That folder isn't one of this chat's folders there.", 400)
     if not folders:
         raise TerminalError('There is no folder to start in there.', 409)
@@ -301,21 +266,6 @@ async def _start(*, owner: str, user: Any, session: Any, agent: Any, request: An
         term.backend = await asyncio.to_thread(_local_backend, term, argv, cwd, shell_env(), cols, rows)
     elif place_id == SANDBOX:
         await _start_sandbox(term, user, session, agent, cwd, cols, rows)
-    elif is_pc_place(place_id):
-        device_id = pc_id(place_id)
-        # Listed before the PC is asked, so its first output (the prompt) and
-        # an early exit have somewhere to go; taken off again if it fails.
-        manager.add(term, slot)
-        try:
-            reply = await open_on_pc(device_id, term.id, cwd, cols, rows)
-        except BaseException:
-            manager.forget(term.id)
-            raise
-        term.cwd = str(reply.get('cwd') or cwd)
-        term.title = str(reply.get('shell') or 'shell')[:40]
-        term.backend = PcBackend(device_id, term.id)
-        if term.exited:  # it ended before the backend was in place
-            term.backend.close()
     else:  # pragma: no cover - places_for only offers the above
         raise TerminalError("A terminal can't run there.", 404)
 
