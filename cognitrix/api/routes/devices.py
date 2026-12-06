@@ -188,12 +188,21 @@ async def get_computer(ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
 async def put_computer(body: ComputerBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
     from cognitrix.devices import computer
 
-    await _lender(_user(ctx))
+    user_id = _user(ctx)
+    await _lender(user_id)
     try:
         # On the loop: the group's devices are told of the change from here.
-        return computer.save_settings(folders=body.folders, powers=body.powers, paused=body.paused)
+        out = computer.save_settings(folders=body.folders, powers=body.powers, paused=body.paused)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    from cognitrix import audit
+
+    folders = ', '.join(f"{f['path']}{'' if f['writable'] else ' (read only)'}" for f in out['folders']) or 'none'
+    audit.record('settings', 'Changed what this device lends to the device group as a computer',
+                 user_id=user_id, actor=str(getattr(ctx.user, 'email', '') or ''), outcome='ok',
+                 detail=f"Folders: {folders}. Allows: {', '.join(out['powers']) or 'nothing'}."
+                        f"{' Paused.' if out['paused'] else ''}"[:500])
+    return out
 
 
 # -- Runs on: which device of the group runs a chat's turns ---------------------

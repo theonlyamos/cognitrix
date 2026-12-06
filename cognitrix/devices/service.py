@@ -136,6 +136,11 @@ class DeviceSync:
         self._udp = None
         self._wake = asyncio.Event()
         self._started = False
+        # One process at a time syncs this install's devices (identity.RunLock).
+        self._run_lock = ident.RunLock(self.home.folder() / 'running.lock')
+        # ``cognitrix pair``: this process only pairs and syncs, then ends, so
+        # it takes no work from the other devices (devices/cli.py).
+        self.pairing_only = False
 
     # -- life ------------------------------------------------------------------
 
@@ -153,10 +158,19 @@ class DeviceSync:
             raise DeviceError('Device sync needs a database file.', 409)
         return path
 
+    def claim(self) -> bool:
+        """Take this install's device sync for this process. False when
+        another process (the app, or ``cognitrix pair``) has it."""
+        return self._run_lock.acquire()
+
     async def start(self) -> None:
         if self._started:
             return
         self._started = True
+        if not self.claim():
+            # Still started: the app must not lose sync to a stray command.
+            logger.warning("Another Cognitrix process is syncing this install's devices; "
+                           'two at once can miss changes until the next start.')
         try:
             self.db_path()
         except DeviceError as exc:
@@ -252,6 +266,7 @@ class DeviceSync:
             await self._close_channel(peer, channel)
         await self._stop_listener()
         self._started = False
+        self._run_lock.release()
 
     def _settings(self) -> dict[str, Any]:
         return self.home.settings()
@@ -785,6 +800,10 @@ class DeviceSync:
                 handler = calls.OPS.get(name)
                 if handler is None:
                     raise calls.CallError('unknown', "This device doesn't know that request; it may need an update.")
+                if self.pairing_only:
+                    # ``cognitrix pair`` ends in a moment: work started in it would be cut off.
+                    raise calls.CallError('offline', f'{self.home.identity().name} is only pairing from a terminal '
+                                          'right now. Start Cognitrix there to work on it.')
                 token = calls.serving_device.set(self)
                 try:
                     result = await handler(peer, args, send_event)

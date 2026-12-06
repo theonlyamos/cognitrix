@@ -2119,6 +2119,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.computers.done": "Listo",
   "ui.computers.files": "Archivos",
   "ui.computers.foldersAndPermissionsAreChanged": "Las carpetas y lo que pueden hacer los agentes se configuran en el propio PC, en la aplicación de escritorio o con cognitrix connect.",
+  "ui.computers.groupDeviceNote": "Este es uno de tus propios dispositivos. Lo que comparte se configura en ese dispositivo, en Ajustes, Dispositivos, Usar este dispositivo como ordenador. Cámbiale el nombre o quítalo en Ajustes, Dispositivos.",
   "ui.computers.foldersSharedOnThisPc": "Carpetas compartidas en este PC",
   "ui.computers.loading": "Cargando…",
   "ui.computers.makeANewCode": "Crear un código nuevo",

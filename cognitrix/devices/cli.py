@@ -7,9 +7,13 @@ for machines without the desktop app (a VM set up with pip or uv).
     cognitrix pair ADDRESS CODE --fresh    # join, replacing what's here with the group's
     cognitrix pair --status                # this device and its group
 
-Pairing needs this install's sync port to itself: while Cognitrix runs here,
-pair in its Settings › Devices instead. Once paired, start Cognitrix as usual
+Pairing needs this install's device sync to itself: while Cognitrix runs here,
+pair in its Settings › Devices instead (the running app holds a lock in the
+devices folder, see identity.RunLock). Once paired, start Cognitrix as usual
 (``cognitrix --ui web`` on a server) and it keeps syncing.
+
+While it runs, this command only pairs and syncs: it takes no chat turns or
+computer work from the other devices (DeviceSync.pairing_only).
 """
 from __future__ import annotations
 
@@ -20,6 +24,11 @@ import time
 from typing import Any
 
 FINAL = ('joined', 'denied', 'failed', 'canceled')
+# After a yes: how long the new device may take to show up in the group.
+ADMIT_WAIT_S = 90.0
+# After joining: how long to let the first exchange run before this command ends.
+FIRST_SYNC_S = 60.0
+RUNNING_HERE = ('Cognitrix is running here. Pair in its Settings › Devices, or stop it and run this again.')
 
 
 def add_parser(subparsers) -> None:
@@ -35,27 +44,85 @@ def add_parser(subparsers) -> None:
     p.set_defaults(func=command)
 
 
-def _port_busy(port: int) -> bool:
+def _port_busy(port: int, host: str = '0.0.0.0') -> bool:
+    """Whether something already listens on the sync port here."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            # Windows: SO_REUSEADDR would let this bind on top of a listening
+            # socket, and say the port is free while the app holds it.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
-            sock.bind(('0.0.0.0', port))
+            sock.bind((host or '0.0.0.0', port))
         except OSError:
             return True
     return False
 
 
+def _when(stamp: Any) -> str:
+    try:
+        return time.strftime('%Y-%m-%d %H:%M', time.localtime(int(stamp)))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ''
+
+
 def _print_status(status: dict[str, Any]) -> None:
     me = status.get('this') or {}
     print(f"This device: {me.get('name')} ({', '.join(me.get('addresses') or []) or 'no address yet'})")
-    devices = [d for d in status.get('devices') or [] if not d.get('this') and not d.get('removed_at')]
+    if not status.get('mine', True):
+        print("This install's device group belongs to another account on it. Use --user with that account's email.")
+        return
+    if status.get('removed'):
+        print('This device was removed from its device group. Run `cognitrix pair` to join one again.')
+        return
     if not status.get('grouped'):
         print('Not in a device group yet. Run `cognitrix pair` here or on another device.')
         return
+    devices = [d for d in status.get('devices') or [] if not d.get('this') and not d.get('removed_at')]
     if not devices:
         print('No other devices in the group yet.')
     for d in devices:
-        print(f"- {d.get('name')} ({d.get('platform') or 'unknown'}): {'online' if d.get('online') else 'offline'}")
+        if d.get('online') is None:
+            # Read from the database: nothing here is connected to it right now.
+            synced = _when(d.get('synced_at'))
+            state = f'last synced {synced}' if synced else 'not synced yet'
+        else:
+            state = 'online' if d.get('online') else 'offline'
+        print(f"- {d.get('name')} ({d.get('platform') or 'unknown'}): {state}")
+
+
+async def _status(svc: Any, user_id: str) -> dict[str, Any]:
+    """The service's status; when it isn't running here (this command only
+    reads), the group's devices as the database lists them."""
+    status = await svc.status(user_id)
+    if svc.engine is not None or not status.get('grouped') or not status.get('mine'):
+        return status
+    from cognitrix.devices.engine import Engine
+
+    me = svc.home.identity()
+    engine = Engine(svc.db_path(), me.id, str(svc.home.group().get('owner') or ''), svc.keyring)
+    peers = svc.home.settings().get('peers') or {}
+    status['devices'] = [
+        {'id': row['id'], 'name': row.get('name'), 'platform': row.get('platform'), 'removed_at': row.get('removed_at'),
+         'this': row['id'] == me.id, 'online': None, 'synced_at': (peers.get(row['id']) or {}).get('synced_at')}
+        for row in await asyncio.to_thread(engine.devices)]
+    return status
+
+
+async def _ask(question: str) -> bool:
+    try:
+        answer = await asyncio.to_thread(input, question)
+    except EOFError:
+        # No keyboard (a script, a service): nobody checked the number.
+        print('\nNo answer could be read here. Run it in a terminal, or with --yes to allow without asking.',
+              file=sys.stderr)
+        return False
+    return answer.strip().lower() in ('y', 'yes')
+
+
+def _members(status: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {d['id']: d for d in status.get('devices') or [] if not d.get('removed_at')}
 
 
 async def _show_code(svc: Any, user_id: str, yes: bool) -> int:
@@ -72,29 +139,62 @@ async def _show_code(svc: Any, user_id: str, yes: bool) -> int:
         print(f'  {address}')
     print(f"  e.g. cognitrix pair {(made.get('addresses') or ['ADDRESS'])[0]} {made['code']}")
     deadline = time.monotonic() + made['expires_in']
-    known = {d['id'] for d in (await svc.status(user_id)).get('devices') or []}
+    # A device that was removed and joins again is new too.
+    known = set(_members(await svc.status(user_id)))
     while time.monotonic() < deadline:
-        for request in svc.pending_requests():
-            print(f"\n{request.get('name')} ({request.get('platform') or 'unknown'}) wants to join from "
-                  f"{request.get('address') or 'somewhere'}. Check number: {request.get('check')}")
-            print('Allow it only if the other device shows the same check number.')
-            allow = yes or (await asyncio.to_thread(input, 'Allow? [y/N] ')).strip().lower() in ('y', 'yes')
+        requests = svc.pending_requests()
+        if not requests:
+            await asyncio.sleep(0.5)
+            continue
+        # One code, one request: whatever happens to it, this code is used up.
+        request = requests[0]
+        print(f"\n{request.get('name')} ({request.get('platform') or 'unknown'}) wants to join from "
+              f"{request.get('address') or 'somewhere'}. Check number: {request.get('check')}")
+        print('Allow it only if the other device shows the same check number.')
+        allow = yes or await _ask('Allow? [y/N] ')
+        try:
             svc.decide(request['id'], allow)
-            if not allow:
-                print('Not allowed.')
-                return 1
-            # Joined once the new device is listed (and its first sync started).
-            while time.monotonic() < deadline:
-                status = await svc.status(user_id)
-                added = [d for d in status.get('devices') or [] if d['id'] not in known and not d.get('removed_at')]
-                if added:
-                    print(f"{added[0].get('name')} joined your device group.")
-                    await asyncio.sleep(3)  # let the first exchange get going
-                    return 0
-                await asyncio.sleep(0.5)
-        await asyncio.sleep(0.5)
+        except DeviceError:
+            print('That request ran out before it was answered. Run `cognitrix pair` again for a new code.',
+                  file=sys.stderr)
+            return 1
+        if not allow:
+            print('Not allowed. Run `cognitrix pair` again for a new code.')
+            return 1
+        return await _admitted(svc, user_id, known, str(request.get('name') or 'The device'))
     print('The code expired. Run `cognitrix pair` again for a new one.', file=sys.stderr)
     return 1
+
+
+async def _admitted(svc: Any, user_id: str, known: set[str], name: str) -> int:
+    """After a yes: wait for the device to be in the group, then let the
+    first exchange with it run a while."""
+    deadline = time.monotonic() + ADMIT_WAIT_S
+    added = ''
+    while time.monotonic() < deadline and not added:
+        added = next((i for i in _members(await svc.status(user_id)) if i not in known), '')
+        if not added:
+            await asyncio.sleep(0.5)
+    if not added:
+        print(f"{name} didn't finish joining. Run `cognitrix pair` again for a new code.", file=sys.stderr)
+        return 1
+    print(f'{name} joined your device group. Sending it what is here...')
+    await _first_sync(svc, user_id, [added])
+    print('Start Cognitrix here as usual (on a server: `cognitrix --ui web`) and it keeps syncing.')
+    return 0
+
+
+async def _first_sync(svc: Any, user_id: str, peers: list[str]) -> None:
+    """Give the first exchange with ``peers`` up to a minute in all. Whatever
+    is left goes when Cognitrix next runs here."""
+    deadline = time.monotonic() + FIRST_SYNC_S
+    await asyncio.sleep(1)
+    while time.monotonic() < deadline:
+        members = _members(await svc.status(user_id))
+        if all(d.get('online') and d.get('synced_at') and d.get('to_send') == 0
+               for d in (members.get(peer) or {} for peer in peers)):
+            return
+        await asyncio.sleep(0.5)
 
 
 async def _join(svc: Any, user_id: str, address: str, code: str, fresh: bool) -> int:
@@ -105,27 +205,34 @@ async def _join(svc: Any, user_id: str, address: str, code: str, fresh: bool) ->
     except DeviceError as exc:
         print(str(exc), file=sys.stderr)
         return 1
-    told = False
+    told = waiting = False
     while True:
         state = svc.join_status(user_id)
         if state.get('state') == 'waiting' and not told:
             told = True
             print(f"Asked {state.get('name') or address}. Check number: {state.get('check')}")
             print('Allow this device there if it shows the same check number.')
-        if state.get('state') == 'finalizing' and state.get('waiting_for_runs'):
+        if state.get('state') == 'finalizing' and state.get('waiting_for_runs') and not waiting:
+            waiting = True
             print('Allowed. Waiting for task runs here to finish before replacing this install\'s data...')
         if state.get('state') in FINAL:
             break
+        task = svc.join.get('task')
+        if not state or (task is not None and task.done()):
+            # The join ended without saying how (it never should): don't wait forever.
+            state = svc.join_status(user_id)
+            break
         await asyncio.sleep(0.5)
     if state.get('state') != 'joined':
-        print(state.get('message') or f"Not joined: {state.get('state')}.", file=sys.stderr)
+        print(state.get('message') or f"Not joined: {state.get('state') or 'it stopped'}.", file=sys.stderr)
         return 1
     print('Joined your device group. Syncing...')
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + FIRST_SYNC_S
     while time.monotonic() < deadline and not svc.channels:
         await asyncio.sleep(0.5)
     svc.sync_now()
-    await asyncio.sleep(3)
+    if svc.channels:
+        await _first_sync(svc, user_id, list(svc.channels))
     print('Start Cognitrix here as usual (on a server: `cognitrix --ui web`) and it keeps syncing.')
     return 0
 
@@ -135,6 +242,13 @@ async def run(args: Any) -> int:
     from cognitrix.cli.core import run_configuration
     from cognitrix.devices.service import DeviceError, service
 
+    if bool(args.address) != bool(args.code):
+        print('Give both the address and the code the other device shows, or neither to show a code here.',
+              file=sys.stderr)
+        return 2
+    if args.fresh and not args.address:
+        print('--fresh is for joining: give the address and the code the other device shows.', file=sys.stderr)
+        return 2
     await run_configuration()
     try:
         user = await cli_agent.cli_owner(getattr(args, 'user', '') or '')
@@ -153,19 +267,21 @@ async def run(args: Any) -> int:
         except DeviceError as exc:
             print(str(exc), file=sys.stderr)
             return 1
-        _print_status(await svc.status(user_id))
+        _print_status(await _status(svc, user_id))
         return 0
-    if bool(args.address) != bool(args.code):
-        print('Give both the address and the code the other device shows, or neither to show a code here.',
-              file=sys.stderr)
-        return 2
-    port = svc._port()  # noqa: SLF001
-    if _port_busy(port):
-        print(f'Port {port} is in use: Cognitrix is probably running here. Pair in its Settings › Devices, '
-              'or stop it and run this again.', file=sys.stderr)
+    # The running app holds the lock whether or not it is in a group; the
+    # port also catches a version of it from before the lock.
+    if not svc.claim():
+        print(RUNNING_HERE, file=sys.stderr)
         return 1
-    await svc.start()
     try:
+        port = svc._port()  # noqa: SLF001
+        if _port_busy(port, svc.host):
+            print(f'Port {port} is in use: Cognitrix is probably running here. Pair in its Settings › Devices, '
+                  'or stop it and run this again.', file=sys.stderr)
+            return 1
+        svc.pairing_only = True
+        await svc.start()
         if args.address:
             return await _join(svc, user_id, args.address, args.code, args.fresh)
         return await _show_code(svc, user_id, args.yes)

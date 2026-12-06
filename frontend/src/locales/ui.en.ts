@@ -2118,6 +2118,7 @@ const uiEn = {
   "ui.computers.done": "Done",
   "ui.computers.files": "Files",
   "ui.computers.foldersAndPermissionsAreChanged": "Folders and what agents may do are set on the PC itself, in the desktop app or with cognitrix connect.",
+  "ui.computers.groupDeviceNote": "This is one of your own devices. What it shares is set on that device, in Settings, Devices, Use this device as a computer. Rename or remove it in Settings, Devices.",
   "ui.computers.foldersSharedOnThisPc": "Folders shared on this PC",
   "ui.computers.loading": "Loading…",
   "ui.computers.makeANewCode": "Make a new code",

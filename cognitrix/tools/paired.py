@@ -94,6 +94,9 @@ def _describe(device: dict[str, Any], live: bool = True) -> str:
     """One computer as the list shows it. ``live`` False: only the database was read (a worker that
     can't reach the web process), so whether it is online isn't known."""
     kind = 'browser' if device.get('client') == 'browser' else (device.get('platform') or 'computer')
+    if device.get('group'):
+        # One of the person's own devices, lending itself: what it shares is set on that device.
+        kind = f"{kind}, one of the person's own devices"
     state = 'online' if device.get('online') else f"offline (last seen {_when(device.get('last_seen_at'))})"
     if device.get('online') and device.get('paused'):
         state = 'online, agents paused there'
@@ -315,9 +318,14 @@ async def _group_lines(user_id: str) -> list[str]:
     """The person's device group (cognitrix/devices): their other Cognitrix installs, which sync everything
     with this one. Ones that lend themselves are listed above too, as computers with a dev: id."""
     try:
-        from cognitrix.devices.service import service
+        from cognitrix.devices import service as service_module
 
-        status = await service().status(user_id)
+        # The sync service the web process runs, never a new one: a task
+        # worker has none, and making one there would hide the web's from it.
+        svc = service_module._service  # noqa: SLF001
+        if svc is None or svc.engine is None:
+            return []
+        status = await svc.status(user_id)
     except Exception:  # noqa: BLE001 - no group here
         return []
     if not status.get('grouped') or not status.get('mine'):
