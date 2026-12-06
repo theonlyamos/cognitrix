@@ -20,7 +20,13 @@ export function useResource<T = unknown>(path: string | null) {
   const latestRef = useRef(0);
 
   const refetch = useCallback(async (opts?: { silent?: boolean }) => {
-    if (path === null) { latestRef.current += 1; return; }
+    if (path === null) {
+      // Nothing to fetch any more: drop whatever is still out, and stop
+      // showing it as loading (its own answer no longer will).
+      latestRef.current += 1;
+      setLoading(false);
+      return;
+    }
     const request = ++latestRef.current;
     // silent: refresh data without flipping `loading` (for background polls).
     // Explicit === true guard: onClick={refetch} passes a MouseEvent as opts.

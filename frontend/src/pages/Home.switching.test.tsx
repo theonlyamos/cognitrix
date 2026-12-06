@@ -67,7 +67,7 @@ function renderHome(entry: string) {
 }
 
 const history = (text: string) => ({ data: [{ role: 'user', content: text }, { role: 'assistant', content: `${text} reply` }] });
-const shown = () => ((harness.setMessages.mock.calls.at(-1)?.[0] as ChatMessage[] | undefined) ?? []).map((m) => m.content).join(' | ');
+const shown = () => ((harness.setMessages.mock.calls[harness.setMessages.mock.calls.length - 1]?.[0] as ChatMessage[] | undefined) ?? []).map((m) => m.content).join(' | ');
 
 describe('Home switching chats and typing', () => {
   beforeEach(() => {
@@ -102,6 +102,28 @@ describe('Home switching chats and typing', () => {
     renderHome('/home?chat=c2');
     await waitFor(() => expect(shown()).toContain('second'));
     expect(apiGet).not.toHaveBeenCalledWith('/sessions/c1/chat');
+  });
+
+  it("ends on the agent's last chat when the linked chat is gone", async () => {
+    localStorage.setItem('chatSession:agent-1', 'c1');
+    apiGet.mockImplementation((path: string) => Promise.resolve(path === '/sessions/c1/chat' ? history('first') : { data: [] }));
+    renderHome('/home?chat=gone');
+    await waitFor(() => expect(shown()).toContain('first'));
+    expect(apiGet).not.toHaveBeenCalledWith('/sessions/gone/chat');
+  });
+
+  it('opens a linked chat the list only has after reading it again', async () => {
+    const made = { id: 'c3', title: 'Just made', message_count: 2, kind: 'agent', agent_id: 'agent-1', team_id: null, updated_at: '2026-11-03T10:00:00Z' };
+    apiGet.mockImplementation((path: string) => {
+      if (path === '/sessions/chats' && !CHATS.includes(made)) CHATS.push(made);
+      return Promise.resolve(path === '/sessions/c3/chat' ? history('third') : path === '/sessions/chats' ? { data: CHATS } : { data: [] });
+    });
+    try {
+      renderHome('/home?chat=c3');
+      await waitFor(() => expect(shown()).toContain('third'));
+    } finally {
+      CHATS.splice(CHATS.indexOf(made), 1);
+    }
   });
 
   it('re-draws only the box, not the transcript, on each key press', async () => {

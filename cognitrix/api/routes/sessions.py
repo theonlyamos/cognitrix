@@ -1214,6 +1214,9 @@ async def _agent_chat_rows(agent_id: str, ctx: AuthContext) -> list[dict[str, An
         binding = bindings.get(row.session_id)
         if binding is None or str(binding.agent_id or '') != str(agent_id):
             continue
+        if row.agent_id and row.agent_id != str(agent_id):
+            # The session names another agent than its binding: not this list's.
+            continue
         chats.append({
             'id': row.session_id,
             'title': row.custom_title or row.title,

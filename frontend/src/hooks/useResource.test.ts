@@ -20,4 +20,12 @@ describe('useResource', () => {
     expect(result.current.data).toBe('B');
     expect(result.current.loadedPath).toBe('/b');
   });
+
+  it('stops loading when the path goes away while a request is out', async () => {
+    apiGet.mockImplementation(() => new Promise(() => {}));
+    const { result, rerender } = renderHook(({ path }: { path: string | null }) => useResource<string>(path), { initialProps: { path: '/a' as string | null } });
+    expect(result.current.loading).toBe(true);
+    rerender({ path: null });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+  });
 });

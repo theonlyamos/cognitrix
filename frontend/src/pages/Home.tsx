@@ -504,7 +504,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const navigate = useNavigate();
   const { data: teamsData } = useResource<PickerTeam[]>('/teams');
   const teams = useMemo(() => (teamsData || []).filter((t) => t.id), [teamsData]);
-  const { data: allChatsData, refetch: refetchAllChats } = useResource<ChatSummary[]>('/sessions/chats');
+  const { data: allChatsData, refetch: refetchAllChats, setData: setAllChatsData } = useResource<ChatSummary[]>('/sessions/chats');
   // This agent's list moved on (a turn ended, a chat was made): re-read the
   // combined list here and in the app sidebar.
   useEffect(() => {
@@ -1442,6 +1442,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // it — a stale key could point at a deleted session or a task-run session
   // (which must never open as a chat thread).
   const restoredForAgent = useRef<string | null>(null);
+  // The agent whose restore is waiting on a chat that was asked for.
+  const restoreHeldRef = useRef<string | null>(null);
   // Chill mode opened with ?new=1 (from the Home page or another page that
   // isn't a chat): start blank, even after chill settles on its assistant.
   const { search: startSearch } = useLocation();
@@ -1450,16 +1452,28 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   useEffect(() => {
     if (!agentId || !convosReady) return;
     if (restoredForAgent.current === agentId) return;
-    restoredForAgent.current = agentId;
     const stored = localStorage.getItem(sessionKey(agentId));
     const opening = openingChatRef.current;
     if (opening) {
       // A chat was asked for by a click or a link: open that one, never
-      // this agent's last chat in its place. A chat of another agent opens
-      // after the switch to that agent.
-      if (opening === stored || convosSorted.some((c) => c.id === opening)) void loadConversation(opening);
+      // this agent's last chat in its place.
+      if (opening === stored || convosSorted.some((c) => c.id === opening)) {
+        restoredForAgent.current = agentId;
+        void loadConversation(opening);
+      } else {
+        // Another agent's chat (it opens after the switch to that agent) or
+        // one this list doesn't have. Come back here once it is opened or
+        // given up on: a link to a chat that is gone must still end on this
+        // agent's last chat, not on an empty page.
+        restoreHeldRef.current = agentId;
+      }
       return;
     }
+    restoredForAgent.current = agentId;
+    const held = restoreHeldRef.current === agentId;
+    restoreHeldRef.current = null;
+    // The chat that was asked for is on screen: nothing to restore.
+    if (held && activeRef.current) return;
     if (stored === '' || freshStartRef.current) {
       // Sentinel: the user deliberately left a blank new thread. A fresh
       // chill start writes it too, so a reload keeps the empty chat.
@@ -1479,7 +1493,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       setActiveSessionId(null);
       resetThreadState();
     }
-  }, [agentId, convosReady, convosSorted, loadConversation, resetThreadState]);
+    // openingChat: run again when the chat asked for opens or is dropped.
+  }, [agentId, convosReady, convosSorted, loadConversation, resetThreadState, openingChat]);
 
   // A turn ended with messages it never read: queue them to be sent next.
   const takeUnsent = useCallback((event: object) => {
@@ -2285,7 +2300,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const addressChatRef = useRef<string | null>(null);
   // A chat id in the address that has not been opened yet (first load, back button).
   const pendingLinkRef = useRef<string | null>(linkedChat);
-  if (linkedChat !== addressChatRef.current && linkedChat) {
+  // A linked chat that turned out to be gone. Its id can stay in the address
+  // for a moment after it is dropped; it must not be taken for a new link then.
+  const droppedLinkRef = useRef<string | null>(null);
+  if (linkedChat !== droppedLinkRef.current) droppedLinkRef.current = null;
+  if (linkedChat !== addressChatRef.current && linkedChat && linkedChat !== droppedLinkRef.current) {
     pendingLinkRef.current = linkedChat;
     // Asked for by a link or a sidebar click: the chat this page is on its
     // way to (see the restore effect and the address sync below).
@@ -2295,12 +2314,24 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // before calling it gone (a chat made a moment ago on the project page,
   // by an agent, or in another window).
   const linkRetriedRef = useRef<string | null>(null);
+  // Bumped when that re-read ends, so a re-read that failed (and so changed
+  // nothing) still settles the link instead of leaving it waiting.
+  const [linkRetryDone, setLinkRetryDone] = useState(0);
   useEffect(() => {
-    if (!linkedChat || linkedChat === addressChatRef.current || !allChatsData) return;
+    if (!linkedChat || linkedChat === addressChatRef.current || linkedChat === droppedLinkRef.current) return;
+    // The ref was set while drawing; set the state too, so the page shows the
+    // chat as loading and the wait is bounded (see the timer by openingChat).
+    if (openingChatRef.current === linkedChat) setOpeningChat(linkedChat);
+    if (!allChatsData) return;
     const chat = allChatsData.find((c) => c.id === linkedChat);
     if (!chat && linkRetriedRef.current !== linkedChat) {
       linkRetriedRef.current = linkedChat;
-      void refetchAllChats({ silent: true });
+      // Its own request, not refetchAllChats: that one's answer is dropped
+      // when another refresh of the list overtakes it.
+      api.get<ChatSummary[]>('/sessions/chats')
+        .then((res) => { if (Array.isArray(res.data)) setAllChatsData?.(res.data); })
+        .catch(() => { /* settled below: the link is dropped */ })
+        .finally(() => setLinkRetryDone((n) => n + 1));
       return;
     }
     addressChatRef.current = linkedChat;
@@ -2310,6 +2341,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       else if (openingChatRef.current === chat.id) setOpeningChat(null);
     } else {
       // A link to a chat that is gone: drop it.
+      droppedLinkRef.current = linkedChat;
       if (openingChatRef.current === linkedChat) setOpeningChat(null);
       addressChatRef.current = null;
       setSearchParams((prev) => {
@@ -2320,7 +2352,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     }
     // openChat changes every render; this runs once per link.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [linkedChat, allChatsData]);
+  }, [linkedChat, allChatsData, linkRetryDone]);
   const shownChatId = incognito ? null : activeSessionId;
   useEffect(() => {
     // Wait a moment: switching agents passes through "no chat" on the way.
