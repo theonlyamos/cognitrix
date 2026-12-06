@@ -14,7 +14,7 @@ args:
     default: not named yet (ask which provider and Linux distribution)
 tags: [tailscale, tailnet, vps, cloud, vm, pair, computer, devices, ssh]
 category: setup
-version: "3.0.0"
+version: "3.1.0"
 author: cognitrix
 safety:
   risk-level: low
@@ -50,7 +50,7 @@ instead of assuming it worked.
 - **Manage Paired Computers** shows the computers agents can use (`list`, a lent device has a `dev:` id
   and shows only while it is online) and the person's device group; `pair_steps` sums up these steps.
 - Ask only what changes the steps: which Linux distribution, and whether agents should browse there
-  (step 6: set it up unless the person says they won't).
+  (section 6: set it up unless the person says they won't).
 
 ## 1. The machine
 
@@ -90,7 +90,7 @@ instead of assuming it worked.
      sudo ln -sf /opt/cognitrix-engine/cognitrix-engine /usr/local/bin/cognitrix-engine
      ```
    - **The desktop app's package**, only if the person also wants the app's own window on this machine
-     ("The app window" in step 6). It pulls in GTK and WebKitGTK 4.1 (a few hundred MB), so it needs
+     ("The app window" in section 6). It pulls in GTK and WebKitGTK 4.1 (a few hundred MB), so it needs
      Ubuntu 22.04+, Debian 12 or Fedora.
      Ubuntu or Debian:
      ```
@@ -111,9 +111,39 @@ instead of assuming it worked.
    `cognitrix pair` and `cognitrix --ui web` wherever this says `cognitrix-engine pair` and
    `cognitrix-engine engine`.
 
-   Updating: run the same install again and restart the service (step 3). The desktop app's own updater
+   Updating: run the same install again and restart the service (section 3). The desktop app's own updater
    isn't used here.
-5. **Make its account.** As the agents' user (`sudo -iu cognitrix`), run
+5. **Install the agents' tools.** Not optional: the machine gets the same tools agents have on their
+   sandbox computer (sandbox/desktop/Dockerfile), so the same work runs the same way here. As root:
+   - Ubuntu or Debian:
+     ```
+     sudo apt-get update && sudo apt-get install -y ca-certificates curl gnupg
+     curl -fsSL https://deb.nodesource.com/setup_22.x | sudo bash -
+     sudo apt-get install -y nodejs python3 python3-venv python3-pip python3-dev build-essential pkg-config \
+       git sqlite3 ffmpeg ripgrep jq less zip unzip file openssh-client procps xterm xdg-utils \
+       fonts-dejavu-core fonts-liberation
+     ```
+   - Fedora (RHEL-like: EPEL first, and ffmpeg from RPM Fusion):
+     ```
+     curl -fsSL https://rpm.nodesource.com/setup_22.x | sudo bash -
+     sudo dnf install -y nodejs python3 python3-pip python3-devel gcc gcc-c++ make pkgconf-pkg-config \
+       git sqlite ffmpeg-free ripgrep jq less zip unzip file openssh-clients procps-ng xterm xdg-utils \
+       dejavu-sans-fonts liberation-fonts
+     ```
+   Then, on both, pnpm and yarn, uv, and the coding agent CLIs the Coding Agent tool runs (Claude Code,
+   Codex, Gemini CLI and Antigravity CLI):
+   ```
+   sudo corepack enable
+   sudo npm install -g --no-fund --no-audit @anthropic-ai/claude-code @openai/codex @google/gemini-cli
+   curl -LsSf https://astral.sh/uv/install.sh | sudo env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
+   curl -fsSL https://antigravity.google/cli/install.sh | sudo bash -s -- --dir /usr/local/bin
+   ```
+   Check with `node --version` (22 or newer), `uv --version`, `claude --version`, `codex --version`,
+   `gemini --version` and `agy --version`. The CLIs sign in with the person's own keys or plans, typed on
+   the machine as the agents' user, never in the chat. To update them later, run the `npm install -g`,
+   uv and Antigravity lines again. Other toolchains (Go, Rust, Java) install into the agents' home folder
+   without root, as on the sandbox. A browser comes in section 6 (Chrome).
+6. **Make its account.** As the agents' user (`sudo -iu cognitrix`), run
    `cognitrix-engine engine --host 0.0.0.0 --port 8000` once, open `http://<machine>:8000` from a device
    on the tailnet, and sign up (the first account is the owner). Then stop it with Ctrl+C.
 
@@ -187,7 +217,7 @@ shared folder.
   runs on. A machine that sleeps when idle (a Fly Sprite and similar) disappears from the chip while it
   sleeps, and nothing from Cognitrix wakes it.
 - **Headless is fine** for files and commands. Apps need an X11 screen with `DISPLAY` set; Wayland
-  doesn't work. On a VM, use the virtual screen from step 6 and add `Environment=DISPLAY=:99` to the
+  doesn't work. On a VM, use the virtual screen from section 6 and add `Environment=DISPLAY=:99` to the
   service. Apps on a virtual screen are untested.
 - Write and Edit by agents can be undone from the chat's side panel; changes made by commands can't.
 

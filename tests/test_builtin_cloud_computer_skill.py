@@ -131,3 +131,16 @@ def test_skill_gives_the_machine_chrome_for_agents():
     assert '-listen "$(tailscale ip -4)"' in body
     assert '"cognitrix-${tag#v}/browser-extension"' in body
     assert (SKILL.parents[4] / 'browser-extension' / 'manifest.json').is_file()
+
+
+def test_skill_installs_the_sandbox_tools():
+    """The machine gets the tools agents have on their sandbox computer, not as an optional step."""
+    body = SKILL.read_text(encoding='utf-8')
+    dockerfile = (SKILL.parents[4] / 'sandbox' / 'desktop' / 'Dockerfile').read_text(encoding='utf-8')
+    for tool in ('setup_22.x', 'python3-venv', 'python3-pip', 'python3-dev', 'build-essential', 'pkg-config',
+                 'git', 'sqlite3', 'ffmpeg', 'ripgrep', 'jq', 'openssh-client', 'xterm', 'corepack enable',
+                 '@anthropic-ai/claude-code', '@openai/codex', '@google/gemini-cli', 'astral.sh/uv/install.sh',
+                 'antigravity.google/cli/install.sh'):
+        assert tool in dockerfile, tool
+        assert tool in body, tool
+    assert 'Not optional' in body
