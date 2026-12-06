@@ -24,6 +24,8 @@ export interface PairedDevice {
   tailnet_node?: string;
   /** 'browser' for a browser linked with the Cognitrix extension, else a PC. */
   client?: 'pc' | 'browser';
+  /** One of the person's own devices lending itself (Settings › Devices there): not renamed or unpaired here. */
+  group?: boolean;
   /** A browser's always-allowed sites: where agents may act without asking for the site. */
   sites?: string[];
   /** A linked browser with "Ask before a new site" off: agents may use any site there. */
