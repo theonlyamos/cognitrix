@@ -67,7 +67,6 @@ import { useIsPhone } from '@/hooks/useIsPhone';
 import { ACCEPT_ATTR, DOC_EXT, MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES, type Attachment } from '@/lib/chatAttachments';
 import { tr, dateLocale } from '@/lib/i18n';
 import ComputerChip from '@/components/ComputerChip';
-import RunsOnChip from '@/components/RunsOnChip';
 import { devicesApi, pendingRunsOnSave, type RunsOn, type SyncDevice } from '@/lib/syncDevices';
 import { PcScreenPanel } from '@/components/PcScreen';
 import { getChatComputer, listBrowsers, listDevices, pendingChatComputerSave, setChatComputer, type PairedDevice } from '@/lib/devices';
@@ -2691,17 +2690,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         )}
         {/* Where the agent works: the computer, then the folder, at the top of the box. */}
         <div data-testid="composer-location" className={cn('flex min-w-0 flex-wrap items-center gap-0.5 px-2 pt-2', voice.active && '!hidden')}>
-          {inDeviceGroup && !incognito && (
-            <RunsOnChip
-              devices={groupDevices}
-              value={runsOn}
-              onChange={(id) => void changeRunsOn(id)}
-              runningOn={chatRunsOn?.running_on}
-              onOpen={refreshGroup}
-              disabled={busy || savingChatDevice}
-            />
-          )}
-          {(pcs.length > 0 || actBrowsers.length > 0 || chatComputerId) && (
+          {(pcs.length > 0 || actBrowsers.length > 0 || chatComputerId || (inDeviceGroup && !incognito)) && (
             <ComputerChip
               devices={pcs}
               browsers={inBrowser && !actBrowsers.some((b) => b.id === chatComputerId)
@@ -2710,8 +2699,15 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               onChange={(id) => void changeComputer(id)}
               usualIsSandbox={runInSandbox}
               onPair={() => navigate('/settings/devices')}
-              onOpen={refreshPcs}
+              onOpen={() => { refreshPcs(); refreshGroup(); }}
               disabled={busy}
+              runsOn={inDeviceGroup && !incognito ? {
+                devices: groupDevices,
+                value: runsOn,
+                onChange: (id) => void changeRunsOn(id),
+                runningOn: chatRunsOn?.running_on,
+                disabled: savingChatDevice,
+              } : undefined}
             />
           )}
           {!chatPc && (
