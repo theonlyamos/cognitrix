@@ -13,6 +13,15 @@ has two jobs, picked by its first argument:
         frozen app has no ``python -m celery`` to call, so it re-runs its own
         executable with ``worker`` instead.
 
+    cognitrix-engine connect SERVER --code CODE --folder ~/work
+        Pairs this machine with a Cognitrix server as a paired computer and
+        stays connected: the same as ``cognitrix connect`` from the Python
+        package (cognitrix/computer/paired/cli.py). It needs no screen, so a
+        cloud VM can install the desktop app's .deb or .rpm and run it as a
+        service: /usr/lib/Cognitrix/engine/cognitrix-engine connect. Each release
+        also has the engine alone (cognitrix-engine-<version>-linux-<arch>.tar.gz)
+        for servers that shouldn't install the desktop libraries.
+
     cognitrix-engine acp [--agent NAME]
         Runs the Agent Client Protocol server on stdin/stdout, so a code editor
         (Zed, JetBrains, ...) can chat with the app's agents. Same agents,
@@ -195,6 +204,17 @@ def run_acp(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_connect(args: argparse.Namespace) -> int:
+    """``cognitrix connect`` from the frozen engine: no desktop environment, no server of its own."""
+    import asyncio
+
+    try:
+        asyncio.run(args.func(args))
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog='cognitrix-engine', description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest='command', required=True)
@@ -210,6 +230,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser('worker', help='Run the background task worker', add_help=False)
 
+    # `cognitrix connect`, for a machine with the desktop app but no screen (a cloud VM).
+    from cognitrix.computer.paired.cli import add_parser as add_connect_parser
+    add_connect_parser(sub)
+
     acp = sub.add_parser('acp', help='Run the Agent Client Protocol server for code editors')
     acp.add_argument('--agent', default='', help='Agent to start with (default Assistant)')
     acp.add_argument('--user', default='', help='Email of the account whose agents to use')
@@ -224,9 +248,44 @@ def _ensure_std_streams() -> None:
             setattr(sys, name, open(os.devnull, 'w', encoding='utf-8'))
 
 
+# Where Linux distributions keep their CA certificates.
+SYSTEM_CA_FILES = (
+    '/etc/ssl/certs/ca-certificates.crt',  # Debian, Ubuntu, Alpine, Arch
+    '/etc/pki/tls/certs/ca-bundle.crt',  # Fedora, RHEL, Rocky, Alma, Amazon Linux
+    '/etc/ssl/ca-bundle.pem',  # openSUSE
+    '/etc/ssl/cert.pem',
+)
+
+
+def _ensure_ca_bundle() -> None:
+    """The engine download for Linux servers is built with a Python whose own
+    OpenSSL looks for CA certificates where Debian keeps them. On other
+    distributions (RHEL, Fedora, openSUSE) every https call would then fail,
+    so point it at the system's bundle, or at certifi's if there is none."""
+    if not sys.platform.startswith('linux') or os.environ.get('SSL_CERT_FILE') or os.environ.get('SSL_CERT_DIR'):
+        return
+    import ssl
+
+    paths = ssl.get_default_verify_paths()
+    if (paths.cafile and os.path.isfile(paths.cafile)) or (paths.capath and os.path.isdir(paths.capath)
+                                                          and any(Path(paths.capath).glob('*.0'))):
+        return
+    for candidate in SYSTEM_CA_FILES:
+        if os.path.isfile(candidate):
+            os.environ['SSL_CERT_FILE'] = candidate
+            return
+    try:
+        import certifi
+    except ImportError:
+        return
+    os.environ['SSL_CERT_FILE'] = certifi.where()
+
+
 def main(argv: list[str] | None = None) -> int:
     multiprocessing.freeze_support()
     _ensure_std_streams()
+    if is_frozen():
+        _ensure_ca_bundle()
     argv = list(sys.argv[1:] if argv is None else argv)
     # `worker` passes everything after it straight to Celery, flags included.
     if argv and argv[0] == 'worker':
@@ -236,6 +295,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_engine(args)
     if args.command == 'acp':
         return run_acp(args)
+    if args.command == 'connect':
+        return run_connect(args)
     return 2
 
 

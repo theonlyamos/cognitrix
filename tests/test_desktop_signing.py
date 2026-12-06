@@ -83,6 +83,8 @@ def test_macos_engine_without_identity_is_a_no_op(tmp_path, monkeypatch):
      {'darwin-x86_64': 'Cognitrix_x64.app.tar.gz', 'darwin-aarch64': 'Cognitrix_aarch64.app.tar.gz'}),
     (['Cognitrix.app.tar.gz.sig'], {'darwin-aarch64': 'Cognitrix.app.tar.gz'}),
     (['Cognitrix_0.5.6_x64-setup.exe.sig'], {'windows-x86_64': 'Cognitrix_0.5.6_x64-setup.exe'}),
+    (['Cognitrix_0.8.0_amd64.AppImage.sig', 'Cognitrix_0.8.0_aarch64.AppImage.sig'],
+     {'linux-x86_64': 'Cognitrix_0.8.0_amd64.AppImage', 'linux-aarch64': 'Cognitrix_0.8.0_aarch64.AppImage'}),
 ])
 def test_update_manifest_platforms(tmp_path, names, expected):
     for name in names:

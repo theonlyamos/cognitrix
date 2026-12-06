@@ -1,7 +1,8 @@
 name: desktop
 
-# Builds the desktop app for Windows, Linux and macOS (Apple silicon and Intel):
-# React UI -> PyInstaller engine -> Tauri app.
+# Builds the desktop app for Windows, Linux (x86_64 and arm64) and macOS (Apple
+# silicon and Intel): React UI -> PyInstaller engine -> Tauri app. Linux also
+# gets the engine alone as a .tar.gz, for servers without a desktop.
 # Windows and macOS builds are code-signed when the signing secrets are set
 # (see desktop/README.md, "Code signing"); without them they build unsigned.
 # Each OS uploads its installers as a "cognitrix-<os>" artifact, and attaches
@@ -13,6 +14,7 @@ on:
       - 'desktop/**'
       - 'cognitrix/desktop.py'
       - 'cognitrix/celery_worker.py'
+      - 'cognitrix/computer/paired/**'
       - '.github/workflows/desktop.yml'
   release:
     types: [published]
@@ -38,6 +40,14 @@ jobs:
           - name: linux
             # The oldest supported Ubuntu, so the app runs on older glibc too.
             runner: ubuntu-22.04
+            bundles: deb,rpm,appimage
+            files: |
+              desktop/src-tauri/target/release/bundle/deb/*.deb
+              desktop/src-tauri/target/release/bundle/rpm/*.rpm
+              desktop/src-tauri/target/release/bundle/appimage/*.AppImage
+          - name: linux-arm64
+            # 64-bit ARM (Graviton, Ampere, Raspberry Pi 5). Same packages, arm64 names.
+            runner: ubuntu-22.04-arm
             bundles: deb,rpm,appimage
             files: |
               desktop/src-tauri/target/release/bundle/deb/*.deb
@@ -239,6 +249,80 @@ jobs:
           while IFS= read -r file; do files+=("$file"); done < <(
             find desktop/src-tauri/target/release/bundle -type f \( -name '*.sig' -o -name '*.app.tar.gz' \))
           gh release upload "${{ github.event.release.tag_name }}" "${files[@]}" --clobber --repo "${{ github.repository }}"
+
+  # The engine on its own, for Linux machines without a desktop (servers, cloud
+  # VMs): `cognitrix-engine connect` pairs one as a computer for agents and
+  # `cognitrix-engine engine` serves the app. It skips the desktop app's GTK and
+  # WebKit libraries, and builds on manylinux_2_28 (glibc 2.28) so it runs on
+  # Ubuntu 20.04+, Debian 10+, RHEL/Rocky/Alma 8+ and Amazon Linux 2023 too.
+  # The Python is uv's (python-build-standalone): the image's own Pythons have
+  # no libpython for PyInstaller.
+  engine-linux:
+    name: engine-linux-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    container: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Install Python dependencies
+        run: |
+          uv python install 3.12
+          uv venv --python 3.12 /opt/engine-venv
+          uv pip install --python /opt/engine-venv/bin/python . pyinstaller
+
+      - name: Build UI and engine
+        run: /opt/engine-venv/bin/python desktop/scripts/build_engine.py
+
+      - name: Smoke-test the engine
+        run: |
+          desktop/src-tauri/engine/cognitrix-engine connect --help
+          /opt/engine-venv/bin/python desktop/scripts/smoke_engine.py
+
+      - name: Pack the engine
+        id: pack
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -n1)
+          name="cognitrix-engine-${version}-linux-${{ matrix.arch }}.tar.gz"
+          tar -C desktop/src-tauri --transform 's,^engine,cognitrix-engine,' -czf "$name" engine
+          echo "file=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cognitrix-engine-linux-${{ matrix.arch }}
+          path: ${{ steps.pack.outputs.file }}
+          if-no-files-found: error
+
+  # The manylinux image has no gh, so the engine downloads are attached here.
+  engine-linux-release:
+    name: attach engine downloads
+    needs: engine-linux
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cognitrix-engine-linux-*
+          merge-multiple: true
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" cognitrix-engine-*.tar.gz --clobber --repo "${{ github.repository }}"
 
   # Installed apps read latest.json from the newest release to learn that a
   # newer version exists. It lists the signed installers the builds attached.

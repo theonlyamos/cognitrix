@@ -2,8 +2,10 @@
 name: cloud-computer-tailscale
 description: >
   Set up a cloud machine (a KVM VPS, a Fly Sprite, any Linux VM) as a paired computer for agents over
-  Tailscale: join it to the tailnet, install Cognitrix, pair it with `cognitrix connect` at the server's
-  private address, keep the connector running as a service, and optionally also add it as a tailnet device
+  Tailscale: join it to the tailnet, install Cognitrix's engine (the Linux engine download or the desktop
+  app's package), pair it with `cognitrix-engine connect` at the server's
+  private address, keep the connector running as a service, give it Chrome on a virtual screen for agents
+  to browse with, and optionally also add it as a tailnet device
   for approved admin commands. Use when the person wants their agents to work on a cloud computer or VPS.
 args:
   - name: machine
@@ -12,7 +14,7 @@ args:
     default: not named yet (ask which provider and Linux distribution)
 tags: [tailscale, tailnet, vps, cloud, vm, pair, computer, connect, ssh]
 category: setup
-version: "1.3.0"
+version: "2.2.0"
 author: cognitrix
 safety:
   risk-level: low
@@ -22,7 +24,8 @@ safety:
 
 The machine: $(arg machine).
 
-The main path is **pairing**: the machine runs `cognitrix connect`, which dials out to this Cognitrix
+The main path is **pairing**: the machine installs Cognitrix's engine (the engine on its own, or inside the
+desktop app's Linux package) and runs it as `cognitrix-engine connect` (no screen or Python needed), which dials out to this Cognitrix
 server over the tailnet. Agents then use it from the chat box like a paired PC, in the folders and with
 the switches chosen on the machine itself, and nothing is shared until the person allows it there. Neither the
 server nor the machine needs a public address or an open port.
@@ -33,6 +36,10 @@ admin jobs, not everyday work. Both can be set up on the same machine.
 
 This has not been tried on a real tailnet or a real cloud VM yet. Say so, and check each step's result
 instead of assuming it worked.
+
+This is a **paired computer**: the server's agents work in its folders. It is not the same as pairing
+devices in Settings › Devices, where two full Cognitrix installs sync agents, chats and projects with
+each other; using one of those devices as a computer for agents isn't there yet (docs/devices.md).
 
 ## How to help
 
@@ -45,12 +52,12 @@ instead of assuming it worked.
   in the chat: the person types them on the machine.
 - Use **Manage Paired Computers** for the server side: `list` gives this server's addresses (the
   Tailscale private address first, empty while it is off) and the computers already paired;
-  `pair_steps` gives the `cognitrix connect` command with the right address. The code itself is made by
+  `pair_steps` gives the `connect` command with the right address. The code itself is made by
   the person in Settings › Computers and never comes to you. After pairing, `list` shows whether the new
   machine is online. If the tool isn't among your tools, ask the
   person to add it on your agent page, or to copy the address from Settings › Tailscale.
-- Ask only what changes the steps: which Linux distribution, whether the server already has its
-  Tailscale private address on, and whether agents should use apps on its screen.
+- Ask only what changes the steps: which Linux distribution, and whether the server already has its
+  Tailscale private address on. Set up Chrome (step 5) unless the person says agents won't browse there.
 
 ## 1. The server: private address on
 
@@ -69,8 +76,9 @@ The public address (Funnel) is not needed for any of this.
 
 ## 2. The machine
 
-1. **Make the machine.** A Linux VM that stays running, with Python 3.11 to 3.13, git and the tools the
-   agents will need. Tailscale must be able to make its network device: check that `/dev/net/tun`
+1. **Make the machine.** A 64-bit Linux VM (x86_64 or arm64) that stays running, with git and the tools
+   the agents will need. The engine download runs on glibc 2.28 or newer: Ubuntu 20.04+, Debian 10+,
+   RHEL/Rocky/Alma 8+, Fedora, Amazon Linux 2023. Tailscale must be able to make its network device: check that `/dev/net/tun`
    exists. If Tailscale can only run in userspace networking mode (common inside containers), the
    connector can't reach the tailnet, because it doesn't use Tailscale's proxy.
 2. **Make a user for the agents**, for example `sudo adduser --disabled-password cognitrix`. Agents'
@@ -98,8 +106,41 @@ The public address (Funnel) is not needed for any of this.
      (`--advertise-tags=tag:cognitrix-vm`, with the tag owned in the tailnet policy). A tagged machine
      can't pair without a code (it has no login), so use a code below.
    - If your tailnet policy is not "allow all", it must let this machine reach the server on port 443.
-4. **Install Cognitrix** as the agents' user: `pip install --user cognitrix` or
-   `uv tool install cognitrix`. Only the engine is used here.
+4. **Install Cognitrix's engine** from the latest release on GitHub
+   (https://github.com/theonlyamos/cognitrix/releases/latest). Two ways; both give the same
+   `cognitrix-engine`, which needs no screen and no Python.
+   - **The engine on its own** (best for a server, any distribution above):
+     ```
+     arch=$(uname -m)   # x86_64 or aarch64
+     cd /tmp && curl -fsSL https://api.github.com/repos/theonlyamos/cognitrix/releases/latest \
+       | grep -o "https://[^\"]*-linux-${arch}\.tar\.gz" | head -n1 | xargs curl -fLO
+     sudo rm -rf /opt/cognitrix-engine && sudo tar -C /opt -xzf cognitrix-engine-*-linux-${arch}.tar.gz
+     sudo ln -sf /opt/cognitrix-engine/cognitrix-engine /usr/local/bin/cognitrix-engine
+     ```
+   - **The desktop app's package**, only if the person also wants the app's own window on this machine
+     ("The app window" in step 5). It pulls in GTK and WebKitGTK 4.1 (a few hundred MB), so it needs
+     Ubuntu 22.04+, Debian 12 or Fedora.
+     Ubuntu or Debian:
+     ```
+     arch=$(dpkg --print-architecture)   # amd64 or arm64
+     cd /tmp && curl -fsSL https://api.github.com/repos/theonlyamos/cognitrix/releases/latest \
+       | grep -o "https://[^\"]*_${arch}\.deb" | head -n1 | xargs curl -fLO
+     sudo apt install -y ./Cognitrix_*_${arch}.deb
+     ```
+     Fedora: the same with `arch=$(uname -m)`, the pattern `"https://[^\"]*\.${arch}\.rpm"` and
+     `sudo dnf install -y ./Cognitrix-*.${arch}.rpm`. The engine is then at
+     `/usr/lib/Cognitrix/engine/cognitrix-engine`; give it the same short name:
+     `sudo ln -sf /usr/lib/Cognitrix/engine/cognitrix-engine /usr/local/bin/cognitrix-engine`.
+
+   With the GitHub CLI signed in, `gh release download -R theonlyamos/cognitrix -p '<pattern>'` fetches
+   the same files. Check it with `cognitrix-engine connect --help`. If the release has no engine download
+   for this machine, or it says `invalid choice: 'connect'`, that release is older than both: install the
+   Python package instead, as the agents' user (`uv tool install cognitrix` or `pip install --user
+   cognitrix`, Python 3.11 to 3.13), and use `cognitrix connect` wherever this says
+   `cognitrix-engine connect`; the options are the same.
+
+   Updating: run the same install again and restart the service (step 4 below). The desktop app's own
+   updater isn't used here.
 
 ## 3. Pair it
 
@@ -114,19 +155,19 @@ in a file the service below can read (see "The token"). Either:
 - **With a code** (works for every machine): the person opens **Settings › Computers › Pair a computer**
   (the code lasts 10 minutes and works once) and types it in:
   ```
-  COGNITRIX_PAIRED_KEYCHAIN=0 cognitrix connect https://<server>.<tailnet>.ts.net --code XXXX-XXXX --folder ~/work
+  COGNITRIX_PAIRED_KEYCHAIN=0 cognitrix-engine connect https://<server>.<tailnet>.ts.net --code XXXX-XXXX --folder ~/work
   ```
 - **Without a code**: if the person's Tailscale login is linked to their account (Settings › Sign-ins,
   with "Sign in from the tailnet" turned on by an admin) and the machine is signed in as that login,
   not tagged:
   ```
-  COGNITRIX_PAIRED_KEYCHAIN=0 cognitrix connect https://<server>.<tailnet>.ts.net --ask --folder ~/work
+  COGNITRIX_PAIRED_KEYCHAIN=0 cognitrix-engine connect https://<server>.<tailnet>.ts.net --ask --folder ~/work
   ```
   The request waits on the web in **Settings › Computers** for **Approve** (10 minutes). If the person
   asks you to, approve it with Manage Paired Computers (`approve_request`, the id from `list`): they
   still confirm it on a card in the Cognitrix app or website.
 
-`cognitrix connect --find` lists the Cognitrix servers it can see on the tailnet.
+`cognitrix-engine connect --find` lists the Cognitrix servers it can see on the tailnet.
 
 The connector shows what it will share and asks **Allow?**. What agents get there:
 
@@ -147,9 +188,9 @@ keys only, no other people on it.
 
 ## 4. Keep it running
 
-After pairing, plain `cognitrix connect` reconnects with the saved link, and it retries by itself when
+After pairing, plain `cognitrix-engine connect` reconnects with the saved link, and it retries by itself when
 the network drops. Run it as a service so it survives reboots. With systemd, as root, write
-`/etc/systemd/system/cognitrix-connect.service` (use the path `which cognitrix` prints for that user):
+`/etc/systemd/system/cognitrix-connect.service`:
 
 ```
 [Unit]
@@ -160,7 +201,7 @@ Wants=network-online.target
 [Service]
 User=cognitrix
 Environment=COGNITRIX_PAIRED_KEYCHAIN=0
-ExecStart=/home/cognitrix/.local/bin/cognitrix connect
+ExecStart=/usr/local/bin/cognitrix-engine connect
 Restart=always
 RestartSec=15
 
@@ -170,13 +211,115 @@ WantedBy=multi-user.target
 
 Then `sudo systemctl daemon-reload && sudo systemctl enable --now cognitrix-connect` and check with
 `journalctl -u cognitrix-connect -f` that it says `connected`. Tailscale's installer already runs
-`tailscaled` as a service. Without systemd, run `cognitrix connect` in tmux.
+`tailscaled` as a service. Without systemd, run `cognitrix-engine connect` in tmux. (With the Python
+package, put its path in `ExecStart` instead: `which cognitrix` as the agents' user, plus ` connect`.)
 
-`cognitrix connect --status` shows the link; `cognitrix connect --unpair` removes it on both sides (stop
+`cognitrix-engine connect --status` shows the link; `cognitrix-engine connect --unpair` removes it on both sides (stop
 the service first). It can also be removed on the web in Settings › Computers. A machine not seen for
 30 days must pair again.
 
-## 5. Use it
+## 5. Chrome for agents
+
+Agents browse on this machine in Google Chrome, through the Cognitrix browser extension: linked to the
+person's account, Chrome shows under **Your browsers** in the chat's computer chip, and agents open,
+read and act in its tabs on the sites the person allows (docs/browser-extension.md, "Let an agent work in
+a tab"). A VM has no screen, so Chrome runs on a virtual one (Xvfb), always on, and the person sees it
+over VNC through the tailnet when they want to watch or step in.
+
+1. **Install Chrome, the virtual screen, a small window manager and VNC** (Chrome's package also adds
+   Google's repository, so it updates with the system):
+   - Ubuntu or Debian:
+     ```
+     cd /tmp && curl -fLO https://dl.google.com/linux/direct/google-chrome-stable_current_$(dpkg --print-architecture).deb
+     sudo apt install -y ./google-chrome-stable_current_*.deb xvfb openbox x11vnc
+     ```
+   - Fedora, RHEL-like (RHEL, Rocky and Alma need EPEL first for openbox and x11vnc):
+     ```
+     sudo dnf install -y https://dl.google.com/linux/direct/google-chrome-stable_current_$(uname -m).rpm \
+       xorg-x11-server-Xvfb openbox x11vnc
+     ```
+   Both work on x86_64 and arm64.
+2. **The VNC password**, typed by the person as the agents' user: `x11vnc -storepasswd`.
+3. **Run them as services**, as root, writing these four files to `/etc/systemd/system/`:
+   ```
+   # cognitrix-screen.service
+   [Unit]
+   Description=Virtual screen for Cognitrix agents
+   [Service]
+   User=cognitrix
+   ExecStart=/usr/bin/Xvfb :99 -screen 0 1600x1000x24 -nolisten tcp
+   Restart=always
+   [Install]
+   WantedBy=multi-user.target
+
+   # cognitrix-wm.service
+   [Unit]
+   Requires=cognitrix-screen.service
+   After=cognitrix-screen.service
+   [Service]
+   User=cognitrix
+   Environment=DISPLAY=:99
+   ExecStart=/usr/bin/openbox
+   Restart=always
+   [Install]
+   WantedBy=multi-user.target
+
+   # cognitrix-chrome.service
+   [Unit]
+   Requires=cognitrix-screen.service
+   After=cognitrix-wm.service
+   [Service]
+   User=cognitrix
+   Environment=DISPLAY=:99
+   ExecStart=/usr/bin/google-chrome --no-first-run --no-default-browser-check --password-store=basic --force-renderer-accessibility --disable-dev-shm-usage
+   Restart=always
+   RestartSec=5
+   [Install]
+   WantedBy=multi-user.target
+
+   # cognitrix-vnc.service
+   [Unit]
+   Requires=cognitrix-screen.service
+   After=cognitrix-screen.service tailscaled.service
+   [Service]
+   User=cognitrix
+   ExecStart=/bin/sh -c 'exec x11vnc -display :99 -rfbauth "$HOME/.vnc/passwd" -listen "$(tailscale ip -4)" -forever -shared'
+   Restart=always
+   RestartSec=10
+   [Install]
+   WantedBy=multi-user.target
+   ```
+   Then `sudo systemctl daemon-reload && sudo systemctl enable --now cognitrix-screen cognitrix-wm
+   cognitrix-chrome cognitrix-vnc`. `-listen` keeps VNC on the tailnet address only: never open port 5900
+   to the internet. `--password-store=basic` keeps Chrome from waiting on a desktop keyring the VM doesn't
+   have; `--force-renderer-accessibility` lets the window tools read pages too (with `--apps`).
+4. **Add the Cognitrix extension.** Until it is in the Chrome Web Store, fetch it from the release, as the
+   agents' user:
+   ```
+   tag=$(curl -fsSL https://api.github.com/repos/theonlyamos/cognitrix/releases/latest | grep -o '"tag_name": *"[^"]*"' | cut -d'"' -f4)
+   mkdir -p ~/cognitrix-extension && curl -fsSL "https://github.com/theonlyamos/cognitrix/archive/refs/tags/${tag}.tar.gz" \
+     | tar -xz -C ~/cognitrix-extension --strip-components=2 "cognitrix-${tag#v}/browser-extension"
+   ```
+   The person opens a VNC viewer at `<machine>:5900` (its tailnet name), and in Chrome goes to
+   `chrome://extensions`, turns on **Developer mode**, chooses **Load unpacked** and picks
+   `~/cognitrix-extension`. (Chrome no longer loads extensions from a command-line flag, so this one step
+   is by hand.)
+5. **Link it.** In the extension's settings the person types the server's private address and a sign-in
+   code from **Settings › Sign-ins** (they type it on the machine, never in the chat). Then
+   **Settings › Computers › Your browsers** lists it. The person signs in to sites agents should use, in
+   that Chrome over VNC; agents never get those passwords.
+
+Agents then use it like any linked browser: the person picks it in the chat's computer chip (or asks from
+the side panel over VNC), tasks can run on it, and every new site asks the person first unless they
+allowed it. With `--apps` on the connector and `Environment=DISPLAY=:99` in its service, agents can also
+use the window tools on this screen, for things outside the browser.
+
+**The app window.** The desktop app's own window (step 2.4's package) can run on the same screen:
+`DISPLAY=:99 WEBKIT_DISABLE_COMPOSITING_MODE=1 cognitrix-desktop &` as the agents' user, seen over the same
+VNC. It is a whole Cognitrix of its own (its own sign-in and data), separate from the connector. None of
+this is needed for pairing.
+
+## 6. Use it
 
 The person picks the machine with the computer chip in the chat box; the sandbox stays the default.
 Tasks can run on it too (the task's **Computer** field). Agents can use it by themselves too: Start Chat
@@ -192,10 +335,9 @@ To check the new machine works, start a chat on it that runs something harmless,
 - **Offline:** a chat's tool fails right away and says the computer is offline; a task waits up to
   30 minutes, then fails and notifies the person. A machine that sleeps when idle (a Fly Sprite and
   similar) shows as offline while it sleeps, and nothing from Cognitrix wakes it.
-- **Headless is fine** for files and commands. Apps (`--apps`) need an X11 desktop session with
-  `DISPLAY` set; Wayland doesn't work. On a VM without a screen, run a virtual one, for example Xvfb with
-  a small window manager, and start the connector with `DISPLAY=:99` in the service. Apps on a virtual
-  screen are untested.
+- **Headless is fine** for files and commands: the engine needs no screen. Apps (`--apps`) need an X11
+  screen with `DISPLAY` set; Wayland doesn't work. On a VM, use the virtual screen from step 5 and add
+  `Environment=DISPLAY=:99` to the service. Apps on a virtual screen are untested.
 - Write and Edit by agents can be undone from the chat's side panel; changes made by commands can't.
 
 ## Optional: also a tailnet device
