@@ -106,8 +106,12 @@ def test_engine_finds_the_system_ca_bundle(monkeypatch, tmp_path):
     bundle = tmp_path / 'ca-bundle.crt'
     bundle.write_text('x')
     monkeypatch.setattr(sys, 'platform', 'linux')
-    monkeypatch.delenv('SSL_CERT_FILE', raising=False)
-    monkeypatch.delenv('SSL_CERT_DIR', raising=False)
+    # setenv first so monkeypatch remembers the real value (or its absence) and
+    # puts it back: delenv of a missing variable records nothing, and the bundle
+    # written below (not a real certificate) would leak into every later test.
+    for name in ('SSL_CERT_FILE', 'SSL_CERT_DIR'):
+        monkeypatch.setenv(name, '')
+        monkeypatch.delenv(name)
     monkeypatch.setattr(ssl, 'get_default_verify_paths',
                         lambda: SimpleNamespace(cafile=str(tmp_path / 'missing.pem'), capath=str(tmp_path / 'none')))
     monkeypatch.setattr(desktop, 'SYSTEM_CA_FILES', (str(tmp_path / 'nope.crt'), str(bundle)))
