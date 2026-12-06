@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { errorMessage } from '@/lib/api';
-import { devicesApi, type DevicesStatus, type FoundDevice, type JoinState, type PairCode, type SyncDevice } from '@/lib/syncDevices';
+import { devicesApi, type DevicesStatus, type FoundDevice, type JoinState, type LentComputer, type PairCode, type SyncDevice } from '@/lib/syncDevices';
+import { Switch } from '@/components/connections/parts';
 import {
   Group, Segmented, SettingRow, StatusPill, SubHeading, buttonClass, primaryButtonClass, quietButtonClass,
 } from '@/components/settings/ui';
@@ -260,7 +261,8 @@ function JoinDevice({ join, onChange }: { join: JoinState; onChange: () => void 
         <p className="text-[12px] text-warn-ink">{tr('ui.settings.devices.freshDeletes')}</p>
       )}
       {join.state === 'connecting' && <p className="text-[12.5px] text-fg-dim">{tr('ui.settings.devices.reachingAddress', { address: join.address })}</p>}
-      {finishing && <p className="text-[12.5px] text-fg-dim">{tr('ui.settings.devices.finishingJoin')}</p>}
+      {finishing && <p className="text-[12.5px] text-fg-dim">{join.waiting_for_runs
+        ? tr('ui.settings.devices.waitingForTaskRuns') : tr('ui.settings.devices.finishingJoin')}</p>}
       {join.state === 'waiting' && (
         <div className="rounded-lg border border-accent/40 bg-panel-2 p-3">
           <div className="flex flex-wrap items-center gap-3">
@@ -318,6 +320,88 @@ function ThisDevice({ status, onChange }: { status: DevicesStatus; onChange: () 
         <button type="button" className={buttonClass} disabled={!dirty || busy || !name.trim()} onClick={save}>{tr('ui.settings.devices.save')}</button>
         {error && <span className="text-[12px] text-danger">{error}</span>}
       </div>
+    </div>
+  );
+}
+
+const LENT_POWERS = ['files', 'commands', 'apps'] as const;
+
+/** Use this device as a computer from the group's other devices: folders and switches, kept here. */
+function LendComputer() {
+  const [lent, setLent] = useState<LentComputer | null>(null);
+  const [path, setPath] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    devicesApi.computer().then((c) => { if (live) setLent(c); })
+      .catch((err) => { if (live) setError(errorMessage(err, tr('ui.settings.devices.lend.couldNotLoad'))); });
+    return () => { live = false; };
+  }, []);
+
+  const save = async (change: Partial<LentComputer>) => {
+    setBusy(true);
+    setError('');
+    try {
+      setLent(await devicesApi.setComputer(change));
+      return true;
+    } catch (err) {
+      setError(errorMessage(err, tr('ui.settings.devices.couldNotSave')));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!lent) return error ? <p className="px-3.5 py-3 text-[12px] text-danger">{error}</p> : null;
+  const addFolder = async () => {
+    if (!path.trim()) return;
+    if (await save({ folders: [...lent.folders, { path: path.trim(), writable: true }] })) setPath('');
+  };
+  const label = (power: typeof LENT_POWERS[number]) => ({
+    files: tr('ui.settings.devices.lend.powerFiles'),
+    commands: tr('ui.settings.devices.lend.powerCommands'),
+    apps: tr('ui.settings.devices.lend.powerApps'),
+  })[power];
+  return (
+    <div className="space-y-3 px-3.5 py-3">
+      <p className="text-[12px] text-fg-dim">{tr('ui.settings.devices.lend.explain')}</p>
+      <ul className="space-y-1.5">
+        {lent.folders.map((f, i) => (
+          <li key={f.path} className="flex items-center gap-2 text-[12.5px]">
+            <span className="min-w-0 flex-1 truncate font-mono" title={f.path}>{f.path}</span>
+            <label className="flex items-center gap-1.5 text-[12px] text-fg-dim">
+              <input type="checkbox" checked={f.writable} disabled={busy}
+                onChange={(e) => save({ folders: lent.folders.map((g, j) => (j === i ? { ...g, writable: e.target.checked } : g)) })} />
+              {tr('ui.settings.devices.lend.canChange')}
+            </label>
+            <button type="button" className={quietButtonClass} disabled={busy}
+              onClick={() => save({ folders: lent.folders.filter((_, j) => j !== i) })}>{tr('ui.settings.devices.lend.stopSharing')}</button>
+          </li>
+        ))}
+      </ul>
+      <div className="flex gap-2">
+        <input className={inputClass} value={path} onChange={(e) => setPath(e.target.value)}
+          placeholder={tr('ui.settings.devices.lend.folderPlaceholder')} aria-label={tr('ui.settings.devices.lend.folderOnThisDevice')}
+          onKeyDown={(e) => { if (e.key === 'Enter') void addFolder(); }} />
+        <button type="button" className={buttonClass} disabled={busy || !path.trim()} onClick={addFolder}>{tr('ui.settings.devices.lend.share')}</button>
+      </div>
+      <div className="flex flex-wrap gap-x-5 gap-y-2">
+        {LENT_POWERS.map((p) => (
+          <label key={p} className="flex items-center gap-2 text-[12.5px]">
+            <Switch label={label(p)} checked={lent.powers.includes(p)} disabled={busy || !lent.folders.length}
+              onChange={(on) => save({ powers: on ? [...lent.powers, p] : lent.powers.filter((x) => x !== p) })} />
+            {label(p)}
+          </label>
+        ))}
+        <label className="flex items-center gap-2 text-[12.5px]">
+          <Switch label={tr('ui.settings.devices.lend.paused')} checked={lent.paused} disabled={busy}
+            onChange={(on) => save({ paused: on })} />
+          {tr('ui.settings.devices.lend.paused')}
+        </label>
+      </div>
+      {error && <p className="text-[12px] text-danger">{error}</p>}
     </div>
   );
 }
@@ -419,7 +503,14 @@ export function DevicesSettings() {
         </>
       )}
 
-      {status.mine && (
+      {status.grouped && status.mine && others.length > 0 && (
+        <>
+          <SubHeading>{tr('ui.settings.devices.lend.title')}</SubHeading>
+          <Group><LendComputer /></Group>
+        </>
+      )}
+
+      {status.mine && !status.join.waiting_for_runs && (
         <>
           <SubHeading>{tr('ui.settings.devices.addADevice')}</SubHeading>
           <Group><ShowCode status={status} onChange={load} /></Group>
@@ -439,7 +530,7 @@ export function DevicesSettings() {
         </p>
       )}
 
-      {status.grouped && status.mine && (
+      {status.grouped && status.mine && !status.join.waiting_for_runs && (
         <>
           <SubHeading>{tr('ui.settings.devices.leave')}</SubHeading>
           <Group danger>

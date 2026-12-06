@@ -237,21 +237,14 @@ pub(crate) fn show_main(app: &AppHandle, path: Option<String>) {
 }
 
 /// The in-app route for a `cognitrix://` link, or None for links we don't know.
-/// `cognitrix://pair?server=…&code=…` opens Settings › Computers with the
-/// web account's address and pairing code filled in (the person still checks
-/// the account and chooses folders before anything is allowed).
+/// `cognitrix://pair` opens Settings › Devices, where devices are paired now.
+/// (It used to carry a web account's address and pairing code for the old PC
+/// link; whatever follows it is ignored.)
 fn link_route(url: &str) -> Option<String> {
     let rest = url.strip_prefix("cognitrix://")?;
-    let (target, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let (target, _) = rest.split_once('?').unwrap_or((rest, ""));
     match target.trim_end_matches('/') {
-        "pair" => {
-            let keep: Vec<&str> = query
-                .split('&')
-                .filter(|kv| kv.starts_with("server=") || kv.starts_with("code="))
-                .filter(|kv| kv.len() < 400 && kv.chars().all(|c| c.is_ascii_graphic()))
-                .collect();
-            Some(format!("/settings/computers?{}", keep.join("&")))
-        }
+        "pair" => Some("/settings/devices".to_string()),
         _ => None,
     }
 }

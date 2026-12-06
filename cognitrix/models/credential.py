@@ -49,6 +49,9 @@ class Credential(Model):
     sign-ins (every site listed there), or answering an agent's Ask For
     Sign-in that named those sites on its card. Kept per site, so adding a
     host for Http Request never lets it be typed there."""
+    device_only: bool = False
+    """Kept on this device: it doesn't go to the person's other devices.
+    Others go there sealed for the device group (devices/sealed.py)."""
 
     @validator('allowed_hosts', 'browser_hosts', pre=True)
     def _coerce_null_list(cls, value):

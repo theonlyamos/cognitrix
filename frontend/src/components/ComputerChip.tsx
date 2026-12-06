@@ -1,6 +1,8 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { composerBtn, composerPopover, composerWarn } from '@/components/composerStyles';
 import { platformLabel, type PairedDevice } from '@/lib/devices';
+import RunsOnSection from '@/components/RunsOn';
+import { runsOnState, type RunsOnChoice } from '@/lib/runsOn';
 import { tr } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 
@@ -36,14 +38,17 @@ interface Props {
   onPair: () => void;
   onOpen?: () => void;
   disabled?: boolean;
+  /** In a device group: which device runs this chat's turns, picked in the same menu. */
+  runsOn?: RunsOnChoice;
 }
 
 /**
  * The composer's computer chip: which computer this chat's commands and files
  * use. The agent's usual one (normally the sandbox), or one of the person's
- * own paired PCs.
+ * own paired PCs. In a device group the same menu also says which device runs
+ * the chat's turns.
  */
-export default function ComputerChip({ devices, browsers = [], value, onChange, usualIsSandbox, onPair, onOpen, disabled }: Props) {
+export default function ComputerChip({ devices, browsers = [], value, onChange, usualIsSandbox, onPair, onOpen, disabled, runsOn }: Props) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const pickedBrowser = value ? browsers.find((d) => d.id === value) ?? null : null;
@@ -65,7 +70,16 @@ export default function ComputerChip({ devices, browsers = [], value, onChange, 
 
   const usualLabel = usualIsSandbox ? tr('ui.computerChip.sandbox') : tr('ui.computerChip.usualComputer');
   const offline = !!picked && (!picked.online || picked.paused);
-  const label = picked ? picked.name : value ? tr('ui.computerChip.unknownPc') : usualLabel;
+  const computerLabel = picked ? picked.name : value ? tr('ui.computerChip.unknownPc') : usualLabel;
+  const runs = runsOn ? runsOnState(runsOn) : null;
+  const showRuns = !!runs?.show;
+  // The device running the turns is named first, only when it isn't this one.
+  const label = showRuns && runs?.elsewhere && runs.label ? `${runs.label} · ${computerLabel}` : computerLabel;
+  const runsWarn = showRuns && !!runs && (runs.unavailable || runs.removed || !!runs.running);
+  const pickRunsOn = (id: string | null) => {
+    setOpen(false);
+    runsOn?.onChange(id);
+  };
   const pick = (id: string | null) => {
     setOpen(false);
     onChange(id);
@@ -80,27 +94,35 @@ export default function ComputerChip({ devices, browsers = [], value, onChange, 
         aria-haspopup="menu"
         aria-expanded={open}
         disabled={disabled}
-        title={picked
+        title={showRuns && runs?.title && (runs.elsewhere || runs.running) ? runs.title : picked
           ? (offline ? tr('ui.computerChip.nameIsOfflineAgentsCan', { name: picked.name })
             : pickedBrowser ? tr('ui.computerChip.agentsWorkInYourTabs', { name: picked.name })
               : tr('ui.computerChip.commandsAndFilesInThis', { name: picked.name }))
           : tr('ui.computerChip.whichComputerThisChatWorks')}
         aria-label={tr('ui.computerChip.computerLabel', { label })}
         onClick={() => { setOpen((v) => !v); onOpen?.(); }}
-        className={cn(composerBtn, picked && !offline && 'text-accent-ink', offline && composerWarn)}
+        className={cn(composerBtn, (picked || (showRuns && runs?.elsewhere)) && !offline && !runsWarn && 'text-accent-ink', (offline || runsWarn) && composerWarn)}
       >
         {/* A computer icon here; the cube is the Sandbox switch's. */}
         {pickedBrowser ? <GlobeIcon /> : <PcIcon />}
-        <span className="hidden max-w-[9rem] truncate sm:inline">{label}</span>
-        {picked && <span aria-hidden className={cn('h-1.5 w-1.5 flex-none rounded-full', offline ? 'bg-warn-ink' : 'bg-ok')} />}
+        <span className={cn('truncate', label === computerLabel ? 'max-w-[9rem]' : 'max-w-[16rem]')}>{label}</span>
+        {(picked || (showRuns && runs?.elsewhere)) && <span aria-hidden className={cn('h-1.5 w-1.5 flex-none rounded-full', offline || runsWarn ? 'bg-warn-ink' : 'bg-ok')} />}
       </button>
       {open && (
         <>
           <div className="fixed inset-0 z-40 bg-black/30 md:hidden" aria-hidden onClick={() => setOpen(false)} />
           <div role="menu" aria-label={tr('ui.computerChip.computerForThisChat')} className={cn(composerPopover, 'md:w-[19rem]')}>
+            {showRuns && runsOn && (
+              <>
+                <div role="group" aria-label={tr('ui.runsOn.whichDeviceRuns')}>
+                  <RunsOnSection choice={runsOn} onPick={pickRunsOn} />
+                </div>
+                <div className="mx-1 my-1 h-px bg-line" />
+              </>
+            )}
             <div className="px-2.5 pb-1 pt-1.5 font-mono text-[10.5px] uppercase tracking-[0.08em] text-fg-dim">{tr('ui.computerChip.workOn')}</div>
             <button type="button" role="menuitemradio" aria-checked={!value} className={item} onClick={() => pick(null)}>
-              <BoxIcon />
+              {usualIsSandbox ? <BoxIcon /> : <PcIcon />}
               <span className="min-w-0 flex-1">{usualLabel}<span className={sub}>{usualIsSandbox ? tr('ui.computerChip.theAgentsOwnComputerSafe') : tr('ui.computerChip.whereThisAgentNormallyWorks')}</span></span>
               {!value && <Check />}
             </button>

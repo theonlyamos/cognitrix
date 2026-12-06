@@ -8,7 +8,7 @@ import {
   type SignInCode, type SignInDevice, type SignInList,
 } from '@/lib/signIns';
 import { timeAgo } from '@/lib/agentDraft';
-import { Group, SettingRow, StatusPill, SubHeading, buttonClass, primaryButtonClass, quietButtonClass } from '@/components/settings/ui';
+import { Group, SettingRow, StatusPill, SubHeading, buttonClass, primaryButtonClass } from '@/components/settings/ui';
 import { tr } from '@/lib/i18n';
 import { PasskeysSettings } from '@/components/settings/Passkeys';
 import { TailnetSignIn } from '@/components/settings/TailnetSignIn';
@@ -36,6 +36,7 @@ function methodText(d: SignInDevice): string {
     case 'passkey': return d.approved_by ? tr('ui.settings.signIns.signedInWithAPasskey', { approved_by: d.approved_by }) : tr('ui.settings.signIns.signedInWithAPasskey_4d2a');
     case 'tailscale': return d.approved_by ? tr('ui.signIns.signedInFromTheTailnetAs', { login: d.approved_by }) : tr('ui.signIns.signedInFromTheTailnet');
     case 'pairing': return tr('ui.signIns.linkedWithAPairingCode');
+    case 'this_device': return tr('ui.signIns.openedInTheDesktopApp');
     case 'earlier': return tr('ui.signIns.signedInBeforeThisList');
     default: return '';
   }
@@ -131,7 +132,6 @@ export function SignInCodeDialog({ onClose, onSignedIn }: { onClose: () => void;
     }
   };
 
-  const command = code ? `cognitrix connect ${code.server || window.location.origin} --code ${code.code}` : '';
   const minutes = Math.floor(left / 60);
   const seconds = String(left % 60).padStart(2, '0');
 
@@ -196,16 +196,6 @@ export function SignInCodeDialog({ onClose, onSignedIn }: { onClose: () => void;
                 </div>
               )}
             </div>
-            {code && !expired && (
-              <div className="mt-3 text-[12.5px] leading-snug">
-                <span className="font-medium">{tr('ui.signIns.onAPc')}</span>{' '}
-                <span className="text-fg-dim">{tr('ui.signIns.inTheDesktopAppOpen')}</span>
-                <div className="mt-1.5 flex items-center gap-2 rounded-lg border border-line bg-panel-2 px-2.5 py-1.5">
-                  <code className="min-w-0 flex-1 break-all font-mono text-[11.5px]">{command}</code>
-                  <button type="button" onClick={() => copy(command, 'cmd')} className={quietButtonClass}>{copied === 'cmd' ? tr('ui.signIns.copied') : tr('ui.signIns.copy')}</button>
-                </div>
-              </div>
-            )}
             <p className="mt-3 text-[12px] leading-snug text-fg-dim">{tr('ui.signIns.anyoneWhoHasThisCode')}</p>
             <div className="mt-4 flex justify-end">
               <button type="button" onClick={close} className={buttonClass}>{tr('ui.signIns.cancel')}</button>

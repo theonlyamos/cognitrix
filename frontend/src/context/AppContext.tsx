@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { AUTH_EXPIRED_EVENT, clearToken, getToken, refreshTokenIfOld, restoreToken, setToken } from '@/lib/session';
 import { forgetLimits } from '@/lib/harnessLimits';
+import { clearSignedOut, markSignedOut, rememberPerson } from '@/lib/knownPeople';
 
 const API_BACKEND_URI = `${import.meta.env.VITE_BACKEND_URL ?? ''}/api/v1`;
 
@@ -55,12 +56,15 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
 
   const login = useCallback((user: User, token: string) => {
     setToken(token);
+    rememberPerson(user);
+    clearSignedOut();
     forgetLimits(); // plan limits are per person
     setUser(user);
   }, []);
 
   const logout = useCallback(() => {
     checkRun.current += 1;
+    markSignedOut();
     // End this device's sign-in on the server too, so the token can't be reused.
     const token = getToken();
     if (token) {

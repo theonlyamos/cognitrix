@@ -30,7 +30,7 @@ import logging
 import os
 import re
 import uuid
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -526,9 +526,13 @@ async def _event_stored(trigger: TaskTrigger, mark: str) -> bool:
 async def poll_watch_triggers(now: datetime | None = None) -> int:
     """Check every page, feed, folder and calendar trigger that is due."""
     now = now or utcnow()
+    if now.tzinfo:
+        now = now.astimezone(UTC).replace(tzinfo=None)
     stamp = now.strftime(FMT)
     queued = 0
+    from cognitrix.devices import homes
     from cognitrix.tasks.base import Task
+    from cognitrix.tasks.trigger_service import poll_due_at, poll_here, still_allowed
 
     for kind in WATCH_KINDS:
         try:
@@ -538,15 +542,20 @@ async def poll_watch_triggers(now: datetime | None = None) -> int:
                 return 0
             raise
         for trigger in triggers:
-            due_before = (now - timedelta(minutes=minutes_of(trigger))).strftime(FMT)
-            if not trigger.enabled or (trigger.checked_at and trigger.checked_at > due_before):
+            interval = timedelta(minutes=minutes_of(trigger))
+            if not trigger.enabled or not homes.ready(owner=trigger.owner_id or ''):
+                continue
+            due = poll_due_at(trigger, interval)
+            if trigger.checked_at and due > now:
                 continue
             task = await Task.get(trigger.task_id)
+            if task is None and homes.owns_group(trigger.owner_id):
+                continue  # its task may not have reached this device yet
             if task is None or task.deleted_at:
                 await TaskTrigger.update_many({'id': trigger.id}, {'enabled': False})
                 continue
-            from cognitrix.tasks.trigger_service import still_allowed
-
+            if not poll_here(trigger, task, due, now):
+                continue
             if not await still_allowed(trigger, task):
                 continue  # paused: whoever set it up may not look any more
             claim: dict[str, Any] = {'id': trigger.id}

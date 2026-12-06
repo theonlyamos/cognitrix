@@ -59,6 +59,7 @@ PRIVATE = (
     ('cognitrix.models.chat_channel', 'ChatChannel', 'user_id'),
     ('cognitrix.models.push_subscription', 'PushSubscription', 'user_id'),
     ('cognitrix.models.credential', 'Credential', 'owner_id'),
+    ('cognitrix.models.shared_provider_key', 'SharedProviderKey', 'owner_id'),
     ('cognitrix.models.mcp_server', 'MCPServer', 'owner_id'),
     ('cognitrix.tasks.pr_watch', 'PullRequestWatch', 'owner_id'),
     ('cognitrix.tasks.pr_watch', 'GitHubRepoHook', 'owner_id'),

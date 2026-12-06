@@ -386,6 +386,16 @@ class Session(Model):
     """A paired PC's id (cognitrix/computer/paired): this chat's shell and
     file tools run on the person's own PC. None: the usual computer."""
 
+    runs_on: str | None = None
+    """The device of the person's device group that runs this chat's turns
+    ("Runs on" in the chat box, cognitrix/devices/turns.py). None: the device
+    the message is sent from."""
+
+    turn_on: str | None = None
+    turn_at: float | None = None
+    """The device running a turn of this chat right now, and when it last
+    said so (epoch seconds): another device doesn't start one meanwhile."""
+
     project_id: str | None = None
     """The project this chat belongs to (cognitrix/projects): its
     instructions, folders, knowledge, memories and computer apply."""
@@ -475,6 +485,7 @@ class Session(Model):
         super().model_post_init(context)
         from cognitrix.devices import chat_merge
 
+        object.__setattr__(self, '_saved_runs_on', self.runs_on)
         if chat_merge.active():
             # The messages this copy started from (devices/chat_merge.py):
             # a save keeps stored messages it never saw. Kept outside the
@@ -495,13 +506,50 @@ class Session(Model):
                 merged = chat_merge.keep_arrived(stored.chat, list(self.chat or []), seen)
                 if merged is not None:
                     self.chat = merged
-        result = await super().save()
+        if chat_merge.active() and self.id is not None:
+            await self._save_synced_checkpoint()
+        else:
+            await super().save()
+        object.__setattr__(self, '_saved_runs_on', self.runs_on)
         if chat_merge.active():
             object.__setattr__(self, '_chat_seen', chat_merge.seen_hashes(self.chat))
         from cognitrix.sessions import index as chat_index
 
         await chat_index.record(self)
-        return result
+        return self
+
+    async def _save_synced_checkpoint(self) -> None:
+        """Save this turn without replacing a newer device choice or heartbeat."""
+        # odbms Model.save writes every field. Keep its hooks and validation
+        # for a checkpoint whose UPDATE must exclude independently written fields.
+        await self._run_hooks('before_save')
+        self.compute_fields()
+        self.validate_fields()
+        self.updated_at = datetime.now()
+        preserve = {'turn_on', 'turn_at'}
+        if self.runs_on == self.__dict__.get('_saved_runs_on'):
+            preserve.add('runs_on')
+        data = self._prepare_data(self.model_dump(exclude=preserve))
+        db = self._db()
+        where = {'id': self.id}
+        async with db.transaction():
+            # Supply all original fields if a later edit recreates a deleted chat.
+            # update_many, not update_one: on SQLite update_one reads the table's
+            # layout first, and a transaction that reads before it writes fails at
+            # once ("database is locked") if device sync wrote in between. The id
+            # matches one row, so the UPDATE is the same.
+            await db.update_many(self.table_name(), where, data, upsert=True,
+                                 on_insert={field: getattr(self, field) for field in preserve})
+            stored = await db.find_one(self.table_name(), where, projection=sorted(preserve))
+            for field in preserve:
+                setattr(self, field, stored[field])
+        await self._run_hooks('after_save')
+
+    async def set_runs_on(self, device: str | None) -> None:
+        """Persist a device choice immediately, independently of turn checkpoints."""
+        await type(self).update_one({'id': str(self.id)}, {'runs_on': device})
+        self.runs_on = device
+        object.__setattr__(self, '_saved_runs_on', device)
 
     @classmethod
     async def update_one(cls, conditions: dict[str, Any], data: dict[str, Any]) -> int:
@@ -844,8 +892,10 @@ class Session(Model):
                 self.caller_limit = limit  # saved with the chat at its checkpoints
         except Exception:
             logger.debug('Could not read the turn caller limit', exc_info=True)
+        from cognitrix.devices import turns as device_turns
         try:
-            return await self._run_turn(message, agent, *args, **kwargs)
+            async with device_turns.hold(self):
+                return await self._run_turn(message, agent, *args, **kwargs)
         finally:
             live_session.reset(live_token)
             project_context.reset(project_token)

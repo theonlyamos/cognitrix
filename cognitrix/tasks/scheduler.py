@@ -115,6 +115,12 @@ async def tick(now: datetime | None = None) -> int:
                 continue
             if datetime.fromisoformat(task.next_run_at) > now:
                 continue
+            # In a device group, the task's home device runs it (devices/homes.py).
+            from cognitrix.devices import homes
+            if not homes.runs_here(task, task.next_run_at, now.replace(tzinfo=UTC).timestamp(),
+                                  authority_kind=task.schedule_authority_kind,
+                                  authority_id=task.schedule_authority_id, requested_by=task.schedule_requested_by):
+                continue
 
             prev = {'next_run_at': task.next_run_at, 'schedule_enabled': True}
             if task.schedule_at:  # one-shot: fire once, then off

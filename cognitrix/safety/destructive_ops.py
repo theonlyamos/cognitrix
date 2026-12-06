@@ -98,7 +98,7 @@ _KNOWN_LOW = frozenset({
     # an offer or a skill draft only waits in the person's Inbox for a yes
     'offer_help', 'propose_skill',
     # chats agents start: their own risky tool calls still ask in that chat
-    'start_chat', 'check_chat', 'message_chat',
+    'start_chat', 'check_chat', 'message_chat', 'run_on_device',
     # saved memories: each change shows in the chat with Undo
     'memory', 'search_chats', 'read_chat',
     # coming back to this same chat later; the follow-up turn's own risky calls still ask
@@ -423,10 +423,9 @@ class DestructiveOpDetector:
             from cognitrix.tools.sandbox_work import copy_back_details
             return RiskAssessment(RiskLevel.HIGH, ['sandbox_copy_back', 'file_overwrite'], copy_back_details(params))
         if name == 'manage_paired_computers':
-            # Listing, pairing steps, renaming and declining a request run. Moving the chat onto a computer
-            # lets the agent into its files and unpairing takes a computer away, so those ask; approving a
-            # pairing request is the person's own answer every time. A call the tool refuses outright (an
-            # API key, a chat app, a task run approving) shows no card.
+            # Listing, pairing steps and renaming run. Moving the chat onto a computer lets the agent into
+            # its files and unlinking takes a browser away, so those ask. A call the tool refuses outright
+            # (an API key, a chat app) shows no card.
             from cognitrix.tools.paired import RISK_CATEGORY as PAIRED_RISK
             from cognitrix.tools.paired import SANDBOX, refusal
             from cognitrix.tools.paired import risk_details as paired_details
@@ -436,9 +435,6 @@ class DestructiveOpDetector:
             if action == 'unpair' or (
                     action == 'use' and str(params.get('computer') or '').strip().lower() not in SANDBOX):
                 return RiskAssessment(RiskLevel.MEDIUM, [PAIRED_RISK], paired_details(params))
-            if action == 'approve_request':
-                # A new computer joins the person's account: asked every time, answered on their own device.
-                return RiskAssessment(RiskLevel.HIGH, [PAIRED_RISK, 'paired_approve'], paired_details(params))
             return _low()
         if name == 'run_on_tailnet_device':
             # A command on a real machine on the person's tailnet: theirs to approve, every one.

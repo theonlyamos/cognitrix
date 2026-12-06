@@ -114,17 +114,16 @@ async def test_linking_needs_a_sign_in_and_the_setting(db):
     assert off.value.status_code == 403 and off.value.detail['code'] == 'companion_off'
 
 
-async def test_a_pc_and_a_browser_never_swap_powers(db):
-    item = store.make_code('u1', 'Ada')
-    pc, _ = await store.pair(item.code, '1.2.3.4', name='PC', platform='Linux', folders=['/tmp'],
-                             powers=['files', 'page', 'act'])
-    assert store.powers_of(pc) == ['files'] and store.view(pc)['client'] == 'pc'
+async def test_a_browser_gets_page_powers_only_and_replaces_an_old_pc(db):
+    from cognitrix.models.paired_device import PairedDevice
+
+    old_pc, _ = await store._make_device('u1', name='PC', platform='Linux', folders=['/tmp'],  # noqa: SLF001
+                                         powers=['files'], version='', sign_in_sid='sid-1')
     out = await _link()
     device = await store.device_of('u1', out['device_id'])
     assert store.powers_for(device, ['files', 'commands', 'apps', 'tasks', 'page']) == ['page']
-    with pytest.raises(store.PairingError) as wrong:
-        await store.link_browser('u1', pc.sign_in_sid, name='x', platform='', version='', powers=['page'])
-    assert wrong.value.code == 'is_a_pc'
+    # A PC paired the old way on the same sign-in is replaced, not kept beside it.
+    assert await PairedDevice.find({'id': old_pc.id}) in ([], None)
 
 
 async def test_a_browser_is_never_a_pc_or_a_projects_computer(db):
@@ -394,9 +393,9 @@ async def test_the_device_token_renews_the_sign_in_only_while_linked(db):
         with pytest.raises(HTTPException) as err:
             await routes.session_token(request(bad))
         assert err.value.status_code == 401
-    # A paired PC's token is not a way to sign in.
-    item = store.make_code(str(ada.id), 'Ada')
-    _, pc_token = await store.pair(item.code, '1.2.3.4', name='PC', platform='Linux', folders=[], powers=['files'])
+    # A token of a PC paired the old way is not a way to sign in.
+    _, pc_token = await store._make_device(str(ada.id), name='PC', platform='Linux', folders=[],  # noqa: SLF001
+                                           powers=['files'], version='', sign_in_sid='')
     with pytest.raises(HTTPException):
         await routes.session_token(request(pc_token))
     await signins.end(str(ada.id), sid)

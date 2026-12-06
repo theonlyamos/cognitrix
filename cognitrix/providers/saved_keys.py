@@ -134,12 +134,10 @@ def refresh_key(provider: str, api_key: str) -> str:
 
 def set_saved_key(provider: str, key: str) -> None:
     """Save ``key`` for ``provider``; an empty key removes it."""
-    global _cache
     provider = provider.strip().lower()
     key = key.strip()
     if len(key) > MAX_KEY_LENGTH or any(c.isspace() for c in key):
         raise ValueError('That API key looks wrong.')
-    path = keys_file()
     with _lock:
         raw = _read_file()
         old = unseal_or_empty(raw[provider]) if isinstance(raw.get(provider), str) else ''
@@ -161,23 +159,121 @@ def set_saved_key(provider: str, key: str) -> None:
             raw[RETIRED] = retired
         else:
             raw.pop(RETIRED, None)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.provider_keys.', suffix='.tmp')
+        _write(raw)
+
+
+def _write(raw: dict) -> None:
+    """Write the whole file (call with ``_lock`` held)."""
+    global _cache
+    path = keys_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.provider_keys.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            json.dump(raw, fh, indent=2)
         try:
-            with os.fdopen(fd, 'w', encoding='utf-8') as fh:
-                json.dump(raw, fh, indent=2)
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    _cache = None
+
+
+# Providers whose key stays on this device: it isn't shared with the person's
+# other devices, and theirs doesn't replace it (devices/provider_keys.py).
+DEVICE_ONLY = '_device_only'
+# provider -> what the key was when this device last agreed with the others.
+SHARED = '_shared'
+
+
+def device_only_providers() -> set[str]:
+    raw = _read_file().get(DEVICE_ONLY)
+    return {str(p) for p in raw if isinstance(p, str)} if isinstance(raw, list) else set()
+
+
+def set_device_only(provider: str, on: bool) -> None:
+    provider = provider.strip().lower()
+    with _lock:
+        raw = _read_file()
+        names = {str(p) for p in raw.get(DEVICE_ONLY) or [] if isinstance(p, str)}
+        names = names | {provider} if on else names - {provider}
+        if names:
+            raw[DEVICE_ONLY] = sorted(names)
+        else:
+            raw.pop(DEVICE_ONLY, None)
+        _write(raw)
+
+
+def unreadable_providers() -> set[str]:
+    """Providers with a key saved here that this install can't open (the
+    data folder came back without its secrets key, say): not the same as
+    no key (devices/provider_keys.py never shares that as a removal)."""
+    from cognitrix.common.secret_box import SecretBoxError, unseal
+
+    out = set()
+    for name, value in _read_file().items():
+        if isinstance(value, str) and value and not name.startswith('_'):
             try:
-                os.chmod(tmp, 0o600)
-            except OSError:
-                pass
-            os.replace(tmp, path)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-        _cache = None
+                unseal(value)
+            except SecretBoxError:
+                out.add(str(name))
+    return out
+
+
+# provider -> the key as it was at a fresh join: it waits for the group's.
+HELD = '_held'
+
+
+def held_marks() -> dict[str, str]:
+    raw = _read_file().get(HELD)
+    return {str(k): str(v) for k, v in raw.items() if isinstance(v, str)} if isinstance(raw, dict) else {}
+
+
+def set_held(provider: str, mark: str | None) -> None:
+    _set_mark(HELD, provider, mark)
+
+
+def reset_group_marks(held: dict[str, str] | None = None) -> None:
+    """Forget what this device last agreed with a group about; ``held``:
+    keys that wait for the group's (a fresh join)."""
+    with _lock:
+        raw = _read_file()
+        raw.pop(SHARED, None)
+        raw.pop(HELD, None)
+        if held:
+            raw[HELD] = dict(held)
+        _write(raw)
+
+
+def shared_marks() -> dict[str, str]:
+    raw = _read_file().get(SHARED)
+    return {str(k): str(v) for k, v in raw.items() if isinstance(v, str)} if isinstance(raw, dict) else {}
+
+
+def set_shared_mark(provider: str, mark: str | None) -> None:
+    _set_mark(SHARED, provider, mark)
+
+
+def _set_mark(section: str, provider: str, mark: str | None) -> None:
+    provider = provider.strip().lower()
+    with _lock:
+        raw = _read_file()
+        marks = raw.get(section) if isinstance(raw.get(section), dict) else {}
+        if mark:
+            marks[provider] = mark
+        else:
+            marks.pop(provider, None)
+        if marks:
+            raw[section] = marks
+        else:
+            raw.pop(section, None)
+        _write(raw)
 
 
 def env_key(provider: str) -> str:

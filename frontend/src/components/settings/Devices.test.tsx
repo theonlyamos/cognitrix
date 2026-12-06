@@ -2,11 +2,13 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { DevicesSettings } from './Devices';
 
-const { get, post, patch, del } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), patch: vi.fn(), del: vi.fn() }));
+const { get, post, patch, put, del } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), patch: vi.fn(), put: vi.fn(), del: vi.fn() }));
 vi.mock('@/lib/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api')>()),
-  api: { get, post, patch, delete: del },
+  api: { get, post, patch, put, delete: del },
 }));
+
+const nothingLent = { folders: [], powers: [], paused: false };
 
 const base = {
   this: { id: 'aaa', name: 'Studio PC', addresses: ['192.168.1.20:48215'], port: 48215, public_address: '' },
@@ -19,8 +21,8 @@ const base = {
 };
 
 beforeEach(() => {
-  [get, post, patch, del].forEach((fn) => fn.mockReset());
-  get.mockResolvedValue({ data: base });
+  [get, post, patch, put, del].forEach((fn) => fn.mockReset());
+  get.mockImplementation(async (url: string) => ({ data: url === '/devices/computer' ? nothingLent : base }));
 });
 
 describe('DevicesSettings', () => {
@@ -64,8 +66,16 @@ describe('DevicesSettings while joining', () => {
     render(<DevicesSettings />);
     expect(await screen.findByText('Start fresh from the group')).toBeInTheDocument();
     expect(screen.queryByRole('radio', { name: 'Keep and merge what is here' })).not.toBeInTheDocument();
-    expect(screen.getByText(/teams, projects, personal skills/)).toBeInTheDocument();
+    expect(screen.getByText(/chats, memory, tasks, task triggers and saved sign-ins on this device are deleted/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
+  });
+
+  it('explains when a fresh join is waiting for an admitted local task run', async () => {
+    get.mockResolvedValue({ data: { ...base, grouped: true, devices: [], requests: [], code_open: false,
+      join: { state: 'finalizing', fresh: true, waiting_for_runs: true } } });
+    render(<DevicesSettings />);
+    expect(await screen.findByText(/Finish or cancel the active task runs/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Leave group' })).not.toBeInTheDocument();
   });
 
   it('offers no Cancel once the other device has allowed the join', async () => {
@@ -80,5 +90,25 @@ describe('DevicesSettings while joining', () => {
     get.mockResolvedValue({ data: { ...base, devices: [base.devices[0]], requests: [], code_open: false } });
     render(<DevicesSettings />);
     expect(await screen.findByRole('button', { name: 'Leave group' })).toBeInTheDocument();
+  });
+});
+
+describe('Use this device as a computer', () => {
+  it('lends nothing until a folder is shared, then switches its powers', async () => {
+    render(<DevicesSettings />);
+    expect(await screen.findByText('Use this device as a computer')).toBeInTheDocument();
+    const files = await screen.findByRole('switch', { name: 'Files' });
+    expect(files).toBeDisabled();
+
+    put.mockResolvedValueOnce({ data: { folders: [{ path: '/srv/work', writable: true }], powers: [], paused: false } });
+    fireEvent.change(screen.getByLabelText('A folder on this device'), { target: { value: '/srv/work' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    await waitFor(() => expect(put).toHaveBeenCalledWith('/devices/computer', { folders: [{ path: '/srv/work', writable: true }] }));
+    expect(await screen.findByText('/srv/work')).toBeInTheDocument();
+
+    put.mockResolvedValueOnce({ data: { folders: [{ path: '/srv/work', writable: true }], powers: ['files'], paused: false } });
+    fireEvent.click(screen.getByRole('switch', { name: 'Files' }));
+    await waitFor(() => expect(put).toHaveBeenLastCalledWith('/devices/computer', { powers: ['files'] }));
+    await waitFor(() => expect(screen.getByRole('switch', { name: 'Files' })).toHaveAttribute('aria-checked', 'true'));
   });
 });

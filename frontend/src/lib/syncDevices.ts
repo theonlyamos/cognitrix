@@ -10,6 +10,8 @@ export interface SyncDevice {
   removed_at: string | null;
   this: boolean;
   online: boolean;
+  /** Advertised on a live peer connection. Offline and older status APIs omit it. */
+  supports_calls?: boolean;
   /** Unix seconds of the last change swapped with it. */
   synced_at: number | null;
   /** The address it was last reached at. */
@@ -38,6 +40,7 @@ export interface JoinState {
   message?: string;
   /** The mode the join was started with (start fresh or keep and merge). */
   fresh?: boolean;
+  waiting_for_runs?: boolean;
 }
 
 export interface DevicesStatus {
@@ -71,6 +74,17 @@ export interface FoundDevice {
   version: string;
 }
 
+/** The most recent in-flight choice for each chat, including across navigation. */
+const runsOnSaves = new Map<string, Promise<RunsOn>>();
+export const pendingRunsOnSave = (sessionId: string) => runsOnSaves.get(sessionId);
+
+/** This device lent to the group's other devices as a computer (Use as a computer). */
+export interface LentComputer {
+  folders: { path: string; writable: boolean }[];
+  powers: ('files' | 'commands' | 'apps')[];
+  paused: boolean;
+}
+
 export const devicesApi = {
   status: async () => (await api.get<DevicesStatus>('/devices')).data,
   updateThis: async (body: { name?: string; public_address?: string }) =>
@@ -88,4 +102,31 @@ export const devicesApi = {
   /** ``untold``: devices that weren't online to hear it (remove this one there). */
   leave: async () => (await api.post<DevicesStatus & { untold?: string[] }>('/devices/leave')).data,
   remove: async (id: string) => (await api.delete<DevicesStatus>(`/devices/${encodeURIComponent(id)}`)).data,
+  computer: async () => (await api.get<LentComputer>('/devices/computer')).data,
+  setComputer: async (body: Partial<LentComputer>) => (await api.put<LentComputer>('/devices/computer', body)).data,
+  /** Which device runs a chat's turns ("Runs on"), and one running a turn of it now. */
+  runsOn: async (sessionId: string) => {
+    await pendingRunsOnSave(sessionId)?.catch(() => {});
+    return (await api.get<RunsOn>(`/devices/chats/${encodeURIComponent(sessionId)}/runs-on`)).data;
+  },
+  setRunsOn: async (sessionId: string, device: string | null) => {
+    const save = async () => (await api.put<RunsOn>(
+      `/devices/chats/${encodeURIComponent(sessionId)}/runs-on`, { device },
+    )).data;
+    const previous = pendingRunsOnSave(sessionId);
+    const pending = previous ? previous.then(save, save) : save();
+    runsOnSaves.set(sessionId, pending);
+    try {
+      return await pending;
+    } finally {
+      if (pendingRunsOnSave(sessionId) === pending) runsOnSaves.delete(sessionId);
+    }
+  },
 };
+
+export interface RunsOn {
+  /** The saved device id (including this device), or null to follow the sender. */
+  runs_on: string | null;
+  running_on: string | null;
+  running_on_name: string | null;
+}

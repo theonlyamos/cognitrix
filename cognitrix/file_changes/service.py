@@ -119,6 +119,11 @@ async def _recorded_sources(session_id: str, reviews: dict[str, set[str]]) -> li
 
 async def _device_name(device_id: str) -> str:
     try:
+        from cognitrix.devices import computer as group_computer
+        if group_computer.is_group_device(device_id):
+            # One of the person's own devices, lent as a computer: named by its group.
+            svc = group_computer._svc()  # noqa: SLF001
+            return (svc.device_name(group_computer.peer_of(device_id)) if svc is not None else '') or 'Your device'
         from cognitrix.models.paired_device import PairedDevice
         row = await PairedDevice.find_one({'id': device_id})
         return (row.name if row else '') or 'Your PC'

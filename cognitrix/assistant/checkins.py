@@ -269,13 +269,20 @@ async def proactive_tick(now: datetime | None = None) -> None:
     if time.monotonic() - _last_tick < TICK_EVERY_S:
         return
     _last_tick = time.monotonic()
+    from cognitrix.devices import homes
+
     try:
         assistants = await main_assistants()
     except Exception:
         logger.exception('Could not list main assistants')
         assistants = []
     for agent, owner in assistants:
-        for step in (brief_due, prep_due):
+        # Calendar calls, pending approvals and run history live on the device
+        # that saw them. Wait for the owner's preferences before using them.
+        if not homes.ready(owner=owner):
+            continue
+        steps = (brief_due, prep_due) if homes.jobs_here(owner=owner) else (prep_due,)
+        for step in steps:
             try:
                 await step(agent, owner, now)
             except Exception:

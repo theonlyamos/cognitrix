@@ -17,8 +17,9 @@ import secrets
 import time
 from typing import Any
 
+from cognitrix.devices import calls, routes, sealed, wire
 from cognitrix.devices import identity as ident
-from cognitrix.devices import routes, wire
+from cognitrix.devices.automation_budget import BudgetRequests, BudgetUnavailable, handoff, prepare_group
 from cognitrix.devices.engine import Engine
 from cognitrix.devices.tables import DEVICES_TABLE
 
@@ -28,13 +29,19 @@ HELLO_APP = 'cognitrix-devices'
 DISCOVER_ASK = b'cognitrix-devices?'
 CODE_TTL_S = 600
 APPROVE_WAIT_S = 600
-LEAVE_ACK_WAIT_S = 3
+LEAVE_ACK_WAIT_S = 10
+LEAVE_RECONNECT_S = 2
 BAD_TRIES = 10
 BAD_WINDOW_S = 600
 BATCH = 200
 CAPTURE_EVERY_S = 1.0
+CALL_SYNC_TIMEOUT_S = 30.0
 DIAL_EVERY_S = 10.0
 CONNECT_TIMEOUT_S = 5.0
+# Give peers a chance to deliver schedule claims made while we were down.
+# A disconnected installation must still be able to work offline.
+SCHEDULER_CATCHUP_S = 30.0
+MAX_ACTIVE_CATCHUP_S = 600.0
 
 
 def _now() -> str:
@@ -56,11 +63,25 @@ class DeviceError(Exception):
         self.status = status
 
 
+class _ChannelExchange:
+    """Ordered requests and receipts on one connection, including its handshake."""
+
+    def __init__(self):
+        self.greeted = asyncio.Event()
+        self.vector: dict[str, int] = {}
+        self.pending = 0
+        self.delivered = asyncio.Event()
+        self.leave_task: asyncio.Task | None = None
+        self.departure: tuple[str, int] | None = None
+
+
 class DeviceSync:
     def __init__(self, db_path: str | None = None, *, host: str | None = None, port: int | None = None,
                  home: ident.Home | None = None):
         self._db_path = db_path
         self.home = home or ident.home()
+        # This device's group keys (devices/sealed.py), beside its identity.
+        self.keyring = sealed.Keyring(self.home.folder())
         self.host = host if host is not None else os.environ.get('COGNITRIX_DEVICES_HOST', '0.0.0.0')
         self.port_wanted = port
         self.port = 0
@@ -69,9 +90,12 @@ class DeviceSync:
         self.listen_error = ''
         self.lock = asyncio.Lock()
         self.channels: dict[str, wire.Channel] = {}
+        # session id -> executing device, unique turn token, monotonic expiry
+        self.turn_claims: dict[str, tuple[str, str, float]] = {}
+        self.local_turns: set[str] = set()
         self.peer_vectors: dict[str, dict[str, int]] = {}
-        # Peers whose connection has had everything from before it opened.
-        self.greeted: set[str] = set()
+        self.budgets = BudgetRequests()
+        self._republish: set[str] = set()
         self.routes_used: dict[str, str] = {}
         self.next_try: dict[str, float] = {}
         self.fails: dict[str, int] = {}
@@ -85,15 +109,38 @@ class DeviceSync:
         # Bumped whenever this device leaves a group (or forgets a removed one):
         # a connection opened for the old group never attaches to the new one.
         self.generation = 0
+        self._closing = False
         self._group_lock = asyncio.Lock()
         # Devices removed here this run: a handshake that started before the
         # removal never registers afterwards.
         self.removed_peers: set[str] = set()
         self._leaving = False
+        self.group_removed = False
+        self._preparing_group = False
+        self._fresh_worker: asyncio.Task | None = None
+        self._catchup_peers: set[str] = set()
+        self._catchup_deadline = 0.0
+        self._catchup_limit = 0.0
+        # A replacement connection cannot deliver or cancel its predecessor's calls.
+        self._calls: dict[tuple[wire.Channel, str], calls.PendingCall] = {}
+        self._serving: dict[tuple[wire.Channel, str], calls.ServingCall] = {}
+        self._leave_operation: tuple[str, asyncio.Task[list[str]]] | None = None
+        # Devices that said they applied this device's departure (leave()).
+        self._saw_leave: set[str] = set()
+        self._exchanges: dict[wire.Channel, _ChannelExchange] = {}
+        # One sender and at most one pending batch per connection. None means
+        # read the backlog from the journal instead of buffering more entries.
+        self._pushing: dict[wire.Channel, asyncio.Task] = {}
+        self._pending_push: dict[wire.Channel, list[dict[str, Any]] | None] = {}
         self._runner = None
         self._udp = None
         self._wake = asyncio.Event()
         self._started = False
+        # One process at a time syncs this install's devices (identity.RunLock).
+        self._run_lock = ident.RunLock(self.home.folder() / 'running.lock')
+        # ``cognitrix pair``: this process only pairs and syncs, then ends, so
+        # it takes no work from the other devices (devices/cli.py).
+        self.pairing_only = False
 
     # -- life ------------------------------------------------------------------
 
@@ -111,32 +158,98 @@ class DeviceSync:
             raise DeviceError('Device sync needs a database file.', 409)
         return path
 
+    def claim(self) -> bool:
+        """Take this install's device sync for this process. False when
+        another process (the app, or ``cognitrix pair``) has it."""
+        return self._run_lock.acquire()
+
     async def start(self) -> None:
         if self._started:
             return
         self._started = True
+        if not self.claim():
+            # Still started: the app must not lose sync to a stray command.
+            logger.warning("Another Cognitrix process is syncing this install's devices; "
+                           'two at once can miss changes until the next start.')
         try:
             self.db_path()
         except DeviceError as exc:
             self.unavailable = str(exc)
             return
         group = self.home.group()
-        if group and not group.get('removed'):
-            if group.get('fresh_pending'):
-                await self._finish_fresh(group)
+        self._preparing_group = bool(group)
+        if group.get('leave_announced'):
+            await self._teardown()
+        elif group.get('leaving'):
+            # The process may have stopped before publishing its departure.
+            # Give reachable peers a bounded opportunity to hear it first.
+            self._leaving = True
             await self._enable(group)
+            deadline = time.monotonic() + LEAVE_ACK_WAIT_S
+            while self._catchup_peers and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            await self.leave(str(group['owner']))
+        elif group.get('removed'):
+            self.group_removed = True
+            await self._pause_removed_tasks(group)
+        elif group:
+            if group.get('fresh_pending') and not await self._finish_fresh(group, resume=True):
+                return
+            await self._enable(self.home.group())
 
-    async def _finish_fresh(self, group: dict[str, Any]) -> None:
-        """Start fresh, after this device was admitted: its own rows go, then
-        the mark that says they still have to. A restart in between does it
-        again before any syncing."""
-        engine = Engine(self.db_path(), self.home.identity().id, str(group.get('owner') or ''))
+    def scheduling_ready(self) -> bool:
+        """Start automatic runs after the first inbound catch-up, or the offline timeout."""
+        return (not self._preparing_group and not self._leaving
+                and (not self._catchup_peers or time.monotonic() >= self._catchup_deadline))
+
+    async def _finish_fresh(self, group: dict[str, Any], *, resume: bool = False) -> bool:
+        """Drain admitted runs before replacing the data their workers still use."""
+        from cognitrix.devices import fresh_join
+
+        owner = str(group['owner'])
+        operation = str(group.get('fresh_operation') or f"{group['id']}:{group.get('joined_at', '')}")
+        path = self.db_path()
+        engine = Engine(path, self.home.identity().id, owner, self.keyring)
         await asyncio.to_thread(engine.setup)
-        await asyncio.to_thread(engine.drop_owned)
-        group = {k: v for k, v in group.items() if k != 'fresh_pending'}
-        self.home.save_group(group)
+        if await asyncio.to_thread(fresh_join.pause_starts, path, owner, operation):
+            self._preparing_group = True
+            if await asyncio.to_thread(fresh_join.busy, path, owner):
+                self.join.update(state='finalizing', fresh=True, user=owner, waiting_for_runs=True)
+                if resume:
+                    # Serve the API while the person approves or cancels a run.
+                    self._fresh_worker = asyncio.create_task(self._resume_fresh(group))
+                    return False
+                self._fresh_worker = asyncio.current_task()
+                while await asyncio.to_thread(fresh_join.busy, path, owner):
+                    await asyncio.sleep(0.5)
+            await asyncio.to_thread(engine.drop_owned, operation)
+            if self._db_path is None:
+                # Provider keys live in a file, not in the rows just cleared:
+                # the ones here wait for the group's instead of going out.
+                from cognitrix.devices import provider_keys
+
+                await asyncio.to_thread(provider_keys.hold_for_fresh_join)
+        self.join.pop('waiting_for_runs', None)
+        self.home.save_group({k: v for k, v in group.items() if k not in ('fresh_pending', 'fresh_operation')})
+        return True
+
+    async def _resume_fresh(self, group: dict[str, Any]) -> None:
+        async with self._group_lock:
+            await self._finish_fresh(group)
+            await self._enable(self.home.group())
+            self.join.update(state='joined', message='')
 
     async def stop(self) -> None:
+        if self._fresh_worker is not None and not self._fresh_worker.done():
+            worker = self._fresh_worker
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker
+        if self._leave_operation:
+            # Keep the channels available to finish a departure that was already requested.
+            await asyncio.gather(asyncio.shield(self._leave_operation[1]), return_exceptions=True)
+        self._closing = True
+        self.generation += 1
         for request in self.requests.values():
             if not request['future'].done():
                 request['future'].set_result(False)
@@ -149,11 +262,11 @@ class DeviceSync:
             with contextlib.suppress(BaseException):
                 await task
         self._tasks.clear()
-        for channel in list(self.channels.values()):
-            await channel.close()
-        self.channels.clear()
+        for peer, channel in list(self.channels.items()):
+            await self._close_channel(peer, channel)
         await self._stop_listener()
         self._started = False
+        self._run_lock.release()
 
     def _settings(self) -> dict[str, Any]:
         return self.home.settings()
@@ -173,17 +286,40 @@ class DeviceSync:
 
     async def _enable(self, group: dict[str, Any]) -> None:
         me = self.home.identity()
-        self.engine = Engine(self.db_path(), me.id, str(group.get('owner') or ''))
+        self.group_removed = False
+        self._preparing_group = True
+        self.engine = Engine(self.db_path(), me.id, str(group.get('owner') or ''), self.keyring)
+        # Saved sign-ins and provider keys travel sealed with the group key.
+        await asyncio.to_thread(self.keyring.ensure, str(group.get('id') or ''))
         await asyncio.to_thread(self.engine.setup)
+        await asyncio.to_thread(self.engine.resume_group, group['id'])
+        await asyncio.to_thread(prepare_group, self.engine, group['id'])
+        members = await asyncio.to_thread(self.engine.devices)
+        if not group.get('leaving') and any(d['id'] == me.id and d.get('removed_at') for d in members):
+            await self._removed()
+            return
+        starting = not any(t for t in self._tasks if not t.done())
+        if starting:
+            self._catchup_peers = {d['id'] for d in members if d['id'] != me.id and not d.get('removed_at')}
+            self._catchup_deadline = time.monotonic() + SCHEDULER_CATCHUP_S
+            self._catchup_limit = time.monotonic() + MAX_ACTIVE_CATCHUP_S
+            self.next_try.clear()
+        await self._drop_copies()
+        self._closing = False
+        from cognitrix.devices import provider_keys
+
+        provider_keys.install()
         await self._start_listener()
         await self._publish_self()
         if self._db_path is None:
             from cognitrix.devices import chat_merge
 
             chat_merge.set_active(True)
-        if not any(t for t in self._tasks if not t.done()):
+        if starting:
             self._tasks = [asyncio.create_task(self._capture_loop()), asyncio.create_task(self._dial_loop()),
-                           asyncio.create_task(self._repair_chats())]
+                           asyncio.create_task(self._repair_chats()),
+                           asyncio.create_task(provider_keys.changed_here())]
+        self._preparing_group = False
 
     async def _publish_self(self) -> None:
         me = self.home.identity()
@@ -290,7 +426,7 @@ class DeviceSync:
     def _current(self, group_id: str, generation: int) -> bool:
         """Still in the group a connection was opened and checked for."""
         group = self.home.group()
-        return (self.engine is not None and generation == self.generation and bool(group)
+        return (not self._closing and self.engine is not None and generation == self.generation and bool(group)
                 and not group.get('removed') and group.get('id') == group_id)
 
     # -- sync sessions -------------------------------------------------------------
@@ -304,8 +440,10 @@ class DeviceSync:
         rows = {d['id']: d for d in await asyncio.to_thread(self.engine.devices)}
         member = rows.get(peer)
         if (peer in self.removed_peers or not member or member.get('removed_at')
-                or member.get('public_key') != channel.peer.get('pub') or not self._current(group_id, generation)):
-            # Removed (or the group changed) while this handshake ran.
+                or member.get('public_key') != channel.peer.get('pub') or not self._current(group_id, generation)
+                or await asyncio.to_thread(self.keyring.barred, peer, str(member.get('added_at') or ''))):
+            # Removed (or the group changed) while this handshake ran, or a
+            # group key says it was taken out before the removal got here.
             await channel.close()
             return
         current = self.channels.get(peer)
@@ -315,18 +453,26 @@ class DeviceSync:
             if not mine_wins:
                 await channel.close()
                 return
-            await current.close()
         self.channels[peer] = channel
-        self.greeted.discard(peer)
+        self._exchanges[channel] = _ChannelExchange()
+        self.peer_vectors.pop(peer, None)
         self.fails[peer] = 0
         self.last_error.pop(peer, None)
         self._remember(peer, synced=False)
+        if getattr(channel, 'supports_calls', False):
+            from cognitrix.devices import computer
+
+            computer.on_connect(self, peer)  # it may lend itself as a computer
         try:
+            if current is not None:
+                await self._close_channel(peer, current)
+            # Every group key first, so whatever comes next opens there.
+            await channel.send({'t': 'keys', 'keys': await self._keys_for(peer)})
             await channel.send({'t': 'have', 'v': await asyncio.to_thread(self.engine.vector),
                                 'needs': await asyncio.to_thread(self.engine.needs)})
             while True:
                 msg = await channel.recv()
-                if msg is None or not self._current(group_id, generation):
+                if msg is None or self.channels.get(peer) is not channel or not self._current(group_id, generation):
                     break
                 await self._handle(peer, channel, msg)
         except (wire.WireError, ConnectionError, asyncio.CancelledError, RuntimeError) as exc:
@@ -334,10 +480,10 @@ class DeviceSync:
                 raise
             logger.info('Sync with %s ended: %s', peer, exc)
         finally:
-            if self.channels.get(peer) is channel:
-                self.channels.pop(peer, None)
-                self.greeted.discard(peer)
-            await channel.close()
+            was_current = self.channels.get(peer) is channel
+            await self._close_channel(peer, channel)
+            if was_current and self._current(group_id, generation):
+                self._remember(peer, synced=False)
             replacement = self.channels.get(peer)
             if replacement is not None and replacement is not channel and self._current(group_id, generation):
                 # Two devices that dialed each other at once keep one
@@ -349,55 +495,365 @@ class DeviceSync:
 
     async def _handle(self, peer: str, channel: wire.Channel, msg: dict[str, Any]) -> None:
         kind = msg.get('t')
+        exchange = self._exchanges.get(channel)
         if kind == 'have':
             vector = _vector(msg.get('v'))
-            self.peer_vectors[peer] = vector
+            if exchange:
+                exchange.vector = vector
+                exchange.greeted.clear()
+            if self.channels.get(peer) is channel:
+                self.peer_vectors[peer] = vector
             # Everything this device has up to here goes out below; entries
             # newer than this go out live. The other side may then count
             # itself caught up to this point, gaps included (they were
             # replaced by later entries), and no further.
-            upto = await asyncio.to_thread(self.engine.vector)
+            # Include local writes that the periodic capture has yet to log.
+            # The peer releases its scheduler on our caught_up reply.
+            async with self.lock:
+                pending = await asyncio.to_thread(self.engine.capture, None)
+                upto = await asyncio.to_thread(self.engine.vector)
+            if pending:
+                await self._push(pending)
             await self._send_missing(peer, channel, vector)
             await self._send_full(channel, msg.get('needs'))
-            await channel.send({'t': 'caught_up', 'v': upto})
-            if self.channels.get(peer) is channel:
-                self.greeted.add(peer)
+            # During Leave only the ordered replay below may advance the
+            # peer's vector. An ordinary greeting still receives its reply.
+            await channel.send({'t': 'caught_up', 'v': {} if self._leaving else upto})
+            if exchange:
+                exchange.greeted.set()
         elif kind == 'entries':
             items = msg.get('items') if isinstance(msg.get('items'), list) else []
             async with self.lock:
+                if self.group_removed:
+                    return
                 fresh, needs = await asyncio.to_thread(self.engine.apply, items)
+            if items and peer in self._catchup_peers:
+                # A reachable peer may be streaming a large backlog. Give it
+                # time while progress continues, with an absolute upper bound.
+                self._catchup_deadline = min(self._catchup_limit, time.monotonic() + SCHEDULER_CATCHUP_S)
             if needs:
                 await channel.send({'t': 'need', 'items': [list(n) for n in needs]})
             # Synced chats open to their owner here before the sender hears
             # they arrived (and a missed one is repaired at the next start).
             await self._claim_chats(fresh)
-            await channel.send({'t': 'ack', 'v': await asyncio.to_thread(self.engine.vector)})
+            ack: dict[str, Any] = {'t': 'ack', 'v': await asyncio.to_thread(self.engine.vector)}
+            if any(isinstance(i, dict) and i.get('t') == DEVICES_TABLE and i.get('r') == peer for i in items) \
+                    and await self._gone(peer):
+                # A receipt for the sender's departure itself: the vector
+                # above can stop short of it (a gap the sender's log no
+                # longer holds), and this connection closes next.
+                ack['left'] = True
+            await channel.send(ack)
             self._remember(peer, synced=True)
             if fresh:
                 await self._push(fresh)
                 await self._after_apply(fresh)
+        elif kind in ('budget_request', 'budget_reply', 'budget_retire'):
+            await self.budgets.handle(self, peer, channel, msg)
         elif kind == 'need':
             await self._send_full(channel, msg.get('items'))
         elif kind == 'caught_up':
             async with self.lock:
+                if self.group_removed:
+                    return
                 # Applying first collects this device's own pending changes:
                 # they go out like any other.
                 fresh, _ = await asyncio.to_thread(self.engine.apply, [], _vector(msg.get('v')))
+            self._catchup_peers.discard(peer)
             self._remember(peer, synced=True)
             if fresh:
                 await self._push(fresh)
                 await self._after_apply(fresh)
+        elif kind == 'call':
+            if not channel.supports_calls:
+                await channel.send({'t': 'reply', 'id': msg.get('id'), 'ok': False, 'code': 'unknown',
+                                    'm': 'Update this device to make calls.'})
+                return
+            key = (channel, str(msg.get('id') or ''))
+            if key[1] and key not in self._serving:
+                credits = asyncio.BoundedSemaphore(calls.EVENT_WINDOW)
+                task = asyncio.create_task(self._serve(peer, channel, msg, credits))
+                self._serving[key] = calls.ServingCall(task, credits)
+                task.add_done_callback(lambda _t, k=key: self._serving.pop(k, None))
+        elif kind in ('event', 'reply'):
+            waiting = self._calls.get((channel, str(msg.get('id') or '')))
+            if waiting is not None and not waiting.disconnected and not waiting.replied:
+                if kind == 'event' and waiting.messages.qsize() >= calls.EVENT_WINDOW:
+                    raise wire.WireError('protocol', 'Too many unacknowledged call events.')
+                waiting.messages.put_nowait(msg)
+                if kind == 'reply':
+                    waiting.replied = True
+        elif kind in ('cancel', 'event_ack'):
+            serving = self._serving.get((channel, str(msg.get('id') or '')))
+            if serving is not None:
+                if kind == 'cancel':
+                    serving.task.cancel()
+                else:
+                    try:
+                        serving.credits.release()
+                    except ValueError:
+                        raise wire.WireError('protocol', 'Unexpected event acknowledgement.') from None
         elif kind == 'ack':
-            self.peer_vectors[peer] = _vector(msg.get('v'))
+            vector = _vector(msg.get('v'))
+            if self.channels.get(peer) is channel:
+                self.peer_vectors[peer] = vector
+            if exchange:
+                exchange.vector = vector
+                if exchange.pending:
+                    exchange.pending -= 1
+                    if not exchange.pending:
+                        exchange.delivered.set()
+                if exchange.departure:
+                    origin, seq = exchange.departure
+                    if msg.get('left') is True or vector.get(origin, 0) >= seq:
+                        self._saw_leave.add(peer)
             self._remember(peer, synced=True)
+        elif kind == 'keys':
+            if await asyncio.to_thread(self.keyring.learn, msg.get('keys')):
+                # A new key may say a device was taken out before its removal
+                # reaches this one: stop syncing with it from now.
+                await self._drop_barred()
+                await self._share_keys(but=peer)
+                # Values that couldn't be opened before: ask for them again.
+                needs = await asyncio.to_thread(self.engine.needs)
+                if needs:
+                    await channel.send({'t': 'need', 'items': [list(n) for n in needs]})
 
-    async def _send_missing(self, peer: str, channel: wire.Channel, vector: dict[str, int]) -> None:
+    async def _share_keys(self, but: str | None = None) -> None:
+        """Tell the connected devices every group key they may have, before
+        anything sealed with a new one goes to them."""
+        for peer, channel in list(self.channels.items()):
+            if peer != but:
+                with contextlib.suppress(Exception):
+                    await channel.send({'t': 'keys', 'keys': await self._keys_for(peer)})
+
+    async def _keys_for(self, peer: str) -> list[dict[str, Any]]:
+        """The group keys that may go to ``peer``: none to a removed device,
+        and never one made when it was taken out."""
+        row = next((d for d in await asyncio.to_thread(self.engine.devices) if d['id'] == peer), None) \
+            if self.engine is not None else None
+        if row is None or row.get('removed_at') or peer in self.removed_peers:
+            return []
+        return await asyncio.to_thread(self.keyring.keys_for, peer, str(row.get('added_at') or ''))
+
+    async def _drop_barred(self) -> None:
+        if self.engine is None:
+            return
+        rows = {d['id']: d for d in await asyncio.to_thread(self.engine.devices)}
+        for peer in list(self.channels):
+            added = str((rows.get(peer) or {}).get('added_at') or '')
+            if await asyncio.to_thread(self.keyring.barred, peer, added):
+                self.removed_peers.add(peer)
+                channel = self.channels.get(peer)
+                if channel is not None:
+                    await self._close_channel(peer, channel)
+
+    # -- calls to other devices ------------------------------------------------
+
+    def online(self, device_id: str) -> bool:
+        return device_id in self.channels
+
+    def device_name(self, device_id: str) -> str:
+        """A device's name, as the group lists it (its id if unknown)."""
+        if self.engine is None:
+            return device_id
+        for row in self.engine.devices():
+            if row['id'] == device_id:
+                return str(row.get('name') or device_id)
+        return device_id
+
+    async def call(self, device_id: str, op: str, args: dict[str, Any] | None = None, *,
+                   on_event=None, timeout: float | None = 30.0, sync_first: bool = False) -> Any:
+        """Run a registered operation on the selected connection. With
+        sync_first, pending local writes reach that connection's peer first."""
+        channel = self.channels.get(device_id)
+        if channel is None or self.engine is None:
+            raise calls.CallError('offline', f'{self.device_name(device_id)} is offline.')
+        if not channel.supports_calls:
+            raise calls.CallError('unknown', f'{self.device_name(device_id)} needs an update to receive calls.')
+
+        if sync_first:
+            try:
+                await self._sync_before_call(device_id, channel, args or {})
+            except Exception as exc:  # includes database as well as transport failures
+                logger.warning('Could not sync before call to %s: %s', device_id, exc)
+                raise calls.CallError('sync', f'Could not finish syncing with {self.device_name(device_id)}. '
+                                      'The request was not sent.') from exc
+        return await self._call_on_channel(device_id, channel, op, args or {}, on_event, timeout)
+
+    async def _sync_before_call(self, peer: str, channel: wire.Channel, args: dict[str, Any]) -> None:
+        async with asyncio.timeout(CALL_SYNC_TIMEOUT_S):
+            await self._sync_snapshot(peer, channel, args)
+
+    async def _sync_snapshot(self, peer: str, channel: wire.Channel, args: dict[str, Any]) -> None:
+        # Capture all dirty rows as one snapshot. Other peers catch up from
+        # the durable log in the regular capture loop; their links cannot
+        # hold up this device's turn or make each pending call buffer a copy.
+        async with self.lock:
+            self._republish.update(self.channels)
+            fresh = await asyncio.to_thread(self.engine.capture, 0)
+        if any(entry['t'] == DEVICES_TABLE for entry in fresh):
+            self._wake.set()
+        # Ask this connection what actually arrived. A previous capture may have
+        # committed but still be sending, or the device may just have reconnected.
+        state = await self._call_on_channel(peer, channel, '_sync_state', {}, None, 30)
+        upto = await asyncio.to_thread(self.engine.vector)
+        await self._send_missing(peer, channel, _vector(state['v']))
+        await channel.send({'t': 'caught_up', 'v': upto})
+        await self._send_full(channel, state['needs'])
+        # The serial receiver applies all preceding entries before this reply.
+        # In particular, an append can discover a missing base and request repair.
+        state = await self._call_on_channel(peer, channel, '_sync_state', {}, None, 30)
+        if state['needs']:
+            await self._send_full(channel, state['needs'])
+            state = await self._call_on_channel(peer, channel, '_sync_state', {}, None, 30)
+            relevant = {('sessions', args.get('session_id')), ('agents', args.get('agent_id'))}
+            if any((table, row) in relevant for table, row, _ in state['needs']):
+                raise calls.CallError('sync', 'The chat or its agent is still waiting for changes.')
+
+    async def _call_on_channel(self, peer: str, channel: wire.Channel, op: str, args: dict[str, Any],
+                               on_event, timeout: float | None) -> Any:
+        if self.channels.get(peer) is not channel:
+            raise calls.CallError('offline', f'{self.device_name(peer)} disconnected before the request was sent.')
+        call_id = secrets.token_hex(8)
+        key = (channel, call_id)
+        pending = calls.PendingCall()
+        self._calls[key] = pending
+        finished = False
+
+        def interrupted() -> calls.CallError:
+            return calls.CallError('interrupted', f'Lost contact with {self.device_name(peer)}. '
+                                   'Work may already have run. Check the chat there before retrying.')
+
+        try:
+            try:
+                async with asyncio.timeout(timeout):
+                    await channel.send({'t': 'call', 'id': call_id, 'op': op, 'a': args})
+            except (ConnectionError, RuntimeError, TimeoutError) as exc:
+                raise interrupted() from exc
+            while True:
+                try:
+                    msg = await asyncio.wait_for(pending.messages.get(), timeout)
+                except TimeoutError:
+                    raise calls.CallError('timeout', f'{self.device_name(peer)} did not answer in time. '
+                                          'Check the result there before retrying.') from None
+                if msg is None or (pending.disconnected and not pending.replied):
+                    raise interrupted()
+                if msg.get('t') == 'event':
+                    if on_event is not None:
+                        pending.delivering = asyncio.ensure_future(on_event(msg.get('e')))
+                        try:
+                            await pending.delivering
+                        except asyncio.CancelledError:
+                            if pending.disconnected and not asyncio.current_task().cancelling():
+                                raise interrupted() from None
+                            raise
+                        finally:
+                            pending.delivering = None
+                    if not pending.replied:
+                        # Acknowledging after delivery backpressures this one call.
+                        try:
+                            await channel.send({'t': 'event_ack', 'id': call_id})
+                        except (ConnectionError, RuntimeError) as exc:
+                            if not pending.replied:
+                                raise interrupted() from exc
+                    continue
+                finished = True
+                if msg.get('ok'):
+                    return msg.get('r')
+                raise calls.CallError(str(msg.get('code') or 'failed'), str(msg.get('m') or 'The call failed.'))
+        finally:
+            self._calls.pop(key, None)
+            if not finished and not pending.disconnected and self.channels.get(peer) is channel:
+                with contextlib.suppress(Exception):
+                    async with asyncio.timeout(2):
+                        await channel.send({'t': 'cancel', 'id': call_id})
+
+    def _drop_calls(self, channel: wire.Channel) -> None:
+        for (owner, _), pending in list(self._calls.items()):
+            if owner is channel and not pending.disconnected:
+                pending.disconnected = True
+                if not pending.replied:
+                    if pending.delivering is not None:
+                        pending.delivering.cancel()
+                    pending.messages.put_nowait(None)
+        for (owner, _), serving in list(self._serving.items()):
+            if owner is channel:
+                serving.task.cancel()
+
+    async def _serve(self, peer: str, channel: wire.Channel, msg: dict[str, Any],
+                     credits: asyncio.BoundedSemaphore) -> None:
+        call_id = str(msg.get('id'))
+        name = str(msg.get('op') or '')
+        args = msg.get('a') if isinstance(msg.get('a'), dict) else {}
+
+        async def send_event(event: dict[str, Any]) -> None:
+            await credits.acquire()
+            await channel.send({'t': 'event', 'id': call_id, 'e': event})
+
+        try:
+            if name == '_sync_state':
+                result = {'v': await asyncio.to_thread(self.engine.vector),
+                          'needs': await asyncio.to_thread(self.engine.needs)}
+            else:
+                calls.load()
+                handler = calls.OPS.get(name)
+                if handler is None:
+                    raise calls.CallError('unknown', "This device doesn't know that request; it may need an update.")
+                if self.pairing_only:
+                    # ``cognitrix pair`` ends in a moment: work started in it would be cut off.
+                    raise calls.CallError('offline', f'{self.home.identity().name} is only pairing from a terminal '
+                                          'right now. Start Cognitrix there to work on it.')
+                token = calls.serving_device.set(self)
+                try:
+                    result = await handler(peer, args, send_event)
+                finally:
+                    calls.serving_device.reset(token)
+            if name in ('chat_turn', 'chat_turn_media') and isinstance(result, dict):
+                # Another message may be sent as soon as this reply arrives.
+                # Deliver the executor's saved history before its terminal event.
+                try:
+                    await self._sync_before_call(peer, channel, args)
+                except Exception as exc:  # the completed result still goes back
+                    logger.warning('Could not finish syncing call %s to %s: %s', call_id, peer, exc)
+                    # Execution has a known outcome even if its history still
+                    # needs the next sync. Subsequent turns check the revision.
+                    result = {**result, 'sync_pending': True}
+            reply = {'t': 'reply', 'id': call_id, 'ok': True, 'r': result}
+        except asyncio.CancelledError:
+            return
+        except calls.CallError as exc:
+            reply = {'t': 'reply', 'id': call_id, 'ok': False, 'code': exc.code, 'm': exc.message}
+        except Exception as exc:  # noqa: BLE001 - told to the caller
+            logger.exception('A call from %s (%s) failed', peer, name)
+            reply = {'t': 'reply', 'id': call_id, 'ok': False, 'code': 'failed', 'm': str(exc) or 'It failed.'}
+        with contextlib.suppress(Exception):
+            await channel.send(reply)
+
+    async def _gone(self, device_id: str) -> bool:
+        rows = await asyncio.to_thread(self.engine.devices)
+        return any(d['id'] == device_id and d.get('removed_at') for d in rows)
+
+    async def _send_entries(self, channel: wire.Channel, items: list[dict[str, Any]]) -> None:
+        # All supported peers acknowledge each entries frame, including an
+        # empty one, after any requests for whole values made by that frame.
+        exchange = self._exchanges.get(channel)
+        if exchange:
+            exchange.pending += 1
+            exchange.delivered.clear()
+        await channel.send({'t': 'entries', 'items': items})
+
+    async def _send_missing(self, peer: str, channel: wire.Channel, vector: dict[str, int],
+                            hold: tuple[str, int] | None = None) -> None:
+        """Send ``peer`` every entry it lacks, but ``hold`` (origin, seq)."""
         sent = dict(vector)
         while True:
             items = await asyncio.to_thread(self.engine.entries_after, sent, BATCH, peer)
-            if not items:
+            if not items or (self._leaving and hold is None):
                 return
-            await channel.send({'t': 'entries', 'items': items})
+            out = [i for i in items if (i['o'], i['s']) != hold]
+            if out:
+                await self._send_entries(channel, out)
             for item in items:
                 sent[item['o']] = max(sent.get(item['o'], 0), item['s'])
             if len(items) < BATCH:
@@ -411,18 +867,65 @@ class DeviceSync:
                 if entry:
                     out.append(entry)
         if out:
-            await channel.send({'t': 'entries', 'items': out})
+            await self._send_entries(channel, out)
 
     async def _push(self, entries: list[dict[str, Any]]) -> None:
-        for peer, channel in list(self.channels.items()):
+        """Send live changes to every connected device. Each device's sends
+        run on their own, in order: a slow device holds up neither the others
+        nor the connection loop that called this (which must keep reading)."""
+        if self._leaving:
+            return
+        for peer, channel in self.channels.items():
             items = [e for e in entries if e['o'] != peer]
             if not items:
                 continue
-            try:
-                for start in range(0, len(items), BATCH):
-                    await channel.send({'t': 'entries', 'items': items[start:start + BATCH]})
-            except Exception as exc:  # noqa: BLE001 - the session loop notices the drop
-                logger.info('Could not send changes to %s: %s', peer, exc)
+            pending = self._pending_push.setdefault(channel, [])
+            if pending is not None:
+                if len(pending) + len(items) <= BATCH:
+                    pending.extend(items)
+                else:
+                    self._pending_push[channel] = None
+            if channel not in self._pushing:
+                self._pushing[channel] = asyncio.create_task(self._push_to(peer, channel))
+
+    async def _push_to(self, peer: str, channel: wire.Channel) -> None:
+        try:
+            while not self._leaving and channel in self._pending_push:
+                items = self._pending_push.pop(channel)
+                if items is None:
+                    # Start at the acknowledged vector: relays can deliver an
+                    # older entry after a newer one from the same origin.
+                    await self._send_missing(peer, channel, self.peer_vectors.get(peer, {}))
+                else:
+                    await self._send_entries(channel, items)
+        except Exception as exc:  # noqa: BLE001 - a new session catches up from its journal
+            logger.info('Could not send changes to %s: %s', peer, exc)
+            await channel.close()
+        finally:
+            self._pushing.pop(channel, None)
+            self._pending_push.pop(channel, None)
+
+    async def _finish_live_send(self, channel: wire.Channel) -> None:
+        task = self._pushing.get(channel)
+        if task is not None:
+            await asyncio.shield(task)
+
+    async def _close_channel(self, peer: str, channel: wire.Channel) -> None:
+        if self.channels.get(peer) is channel:
+            del self.channels[peer]
+            from cognitrix.devices import computer
+
+            computer.disconnected(peer)
+        self._pending_push.pop(channel, None)
+        sender = self._pushing.get(channel)
+        if sender is not None:
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
+            # A sender cancelled before it starts does not run its finally.
+            self._pushing.pop(channel, None)
+        await self._stop_leave_exchange(channel)
+        self._drop_calls(channel)
+        await channel.close()
 
     async def _claim_chats(self, entries: list[dict[str, Any]] | None) -> None:
         """Synced chats get this install's ownership record (and lose it when
@@ -444,13 +947,26 @@ class DeviceSync:
             await asyncio.sleep(2)
             await self._claim_chats(None)
 
+    async def _drop_copies(self) -> None:
+        """Files kept here for rows another device deleted or made again."""
+        dropped = self.engine.take_dropped() if self.engine is not None else []
+        if not dropped:
+            return
+        from cognitrix.devices import files
+
+        try:
+            await files.drop_copies(dropped)
+        except Exception:  # noqa: BLE001 - left for the next delete or the quota
+            logger.exception('Could not remove local copies of synced files')
+
     async def _after_apply(self, entries: list[dict[str, Any]]) -> None:
+        await self._drop_copies()
         tables = {e['t'] for e in entries}
         if DEVICES_TABLE in tables:
             await self._check_still_member()
             for row in await asyncio.to_thread(self.engine.devices):
                 if row.get('removed_at') and row['id'] in self.channels:
-                    await self.channels.pop(row['id']).close()
+                    await self._close_channel(row['id'], self.channels[row['id']])
         try:
             from cognitrix.devices import hooks
 
@@ -475,11 +991,31 @@ class DeviceSync:
     async def _removed(self) -> None:
         group = self.home.group()
         if group and not group.get('removed'):
+            self.group_removed = True
+            self._preparing_group = True
             group['removed'] = int(time.time())
             self.home.save_group(group)
             logger.warning('This device was removed from its device group; it no longer syncs.')
-        for channel in list(self.channels.values()):
-            await channel.close()
+        for peer, channel in list(self.channels.items()):
+            await self._close_channel(peer, channel)
+        if group:
+            await self._pause_removed_tasks(group)
+
+    async def _pause_removed_tasks(self, group: dict[str, Any]) -> None:
+        # A restart after persisting the removal but before pausing finishes
+        # this step. Later restarts retain anything the user explicitly re-arms.
+        if not group.get('tasks_paused'):
+            self._preparing_group = True
+            engine = self.engine or Engine(self.db_path(), self.home.identity().id, str(group['owner']))
+            async with self.lock:
+                current = self.home.group()
+                if current.get('id') != group.get('id') or not current.get('removed'):
+                    return
+                if not current.get('tasks_paused'):
+                    await asyncio.to_thread(engine.pause_departed_tasks, group['id'])
+                    self.home.save_group({**current, 'tasks_paused': True})
+        self._catchup_peers.clear()
+        self._preparing_group = False
 
     def _remember(self, peer: str, synced: bool) -> None:
         settings = self._settings()
@@ -494,14 +1030,31 @@ class DeviceSync:
         self.home.save_settings(settings)
 
     async def _capture_loop(self) -> None:
+        from cognitrix.devices import provider_keys
+
         while True:
+            if self._db_path is None:
+                # `cognitrix keys` writes the key file while the app runs.
+                with contextlib.suppress(Exception):
+                    await provider_keys.check_file()
             try:
                 async with self.lock:
+                    if self.group_removed:
+                        return
                     entries = await asyncio.to_thread(self.engine.capture)
+                republish, self._republish = self._republish, set()
                 if entries:
                     await self._push(entries)
                     if any(e['t'] == DEVICES_TABLE for e in entries):
                         self._wake.set()
+                for peer in republish:
+                    channel = self.channels.get(peer)
+                    if channel is not None:
+                        try:
+                            await self._send_missing(peer, channel, self.peer_vectors.get(peer, {}))
+                        except (ConnectionError, RuntimeError):
+                            pass  # a reconnect catches up from the log
+                if entries:
                     continue
             except asyncio.CancelledError:
                 raise
@@ -725,7 +1278,8 @@ class DeviceSync:
             await pairing.channel.send({'t': 'denied'})
             return
         await pairing.channel.send({'t': 'welcome', 'group': group_id,
-                                    'devices': await asyncio.to_thread(self.engine.devices)})
+                                    'devices': await asyncio.to_thread(self.engine.devices),
+                                    'keys': await self._keys_for(str(peer['device']))})
         with contextlib.suppress(Exception):
             await asyncio.wait_for(pairing.channel.recv(), 30)
         self._wake.set()
@@ -756,6 +1310,11 @@ class DeviceSync:
             self._check_owner(user_id)
             if self.join.get('state') in ('connecting', 'waiting', 'finalizing'):
                 raise DeviceError('A pairing is already under way.', 409)
+            if fresh:
+                from cognitrix.devices import fresh_join
+
+                if await asyncio.to_thread(fresh_join.busy, self.db_path(), str(user_id)):
+                    raise DeviceError('Finish or cancel active task runs before starting fresh.', 409)
             group = self.home.group()
             if group and not group.get('removed'):
                 if not await self._solo_group():
@@ -853,7 +1412,7 @@ class DeviceSync:
             # A removed device joining a group: nothing of the old group's
             # log or members may reach the new one.
             await self._forget_group()
-        engine = Engine(self.db_path(), me.id, str(user_id))
+        engine = Engine(self.db_path(), me.id, str(user_id), self.keyring)
         await asyncio.to_thread(engine.setup)
         for row in devices:
             if not isinstance(row, dict) or not row.get('id') or not row.get('public_key'):
@@ -870,11 +1429,13 @@ class DeviceSync:
         if fresh:
             # Admitted first, then this device's own things go: a restart in
             # between finishes the clearing before any syncing (start()).
-            self.home.save_group({**group, 'fresh_pending': True})
+            self.home.save_group({**group, 'fresh_pending': True, 'fresh_operation': secrets.token_hex(16)})
             await self._finish_fresh(self.home.group())
         else:
             self.home.save_group(group)
         await asyncio.to_thread(engine.snapshot)
+        # The group's keys come with the welcome, so this device makes none.
+        await asyncio.to_thread(self.keyring.join, str(answer.get('group')), answer.get('keys'))
         with contextlib.suppress(Exception):
             await pairing.channel.send({'t': 'joined'})
         await pairing.channel.close()
@@ -895,52 +1456,154 @@ class DeviceSync:
         rows = {d['id']: d for d in await asyncio.to_thread(self.engine.devices)}
         if device_id not in rows:
             raise DeviceError('No such device in the group.', 404)
+        if device_id in self.channels:
+            with contextlib.suppress(BudgetUnavailable):
+                await self.budgets.request(self, device_id, {'t': 'budget_retire'})
         self.removed_peers.add(device_id)
         await asyncio.to_thread(self.engine.put_device, device_id, removed_at=_now(), removed_by=me)
-        channel = self.channels.pop(device_id, None)
+        channel = self.channels.get(device_id)
         if channel:
-            await channel.close()
+            await self._close_channel(device_id, channel)
+        # The removal goes out first, then a new group key the removed device
+        # never gets: what's saved from now on is out of its reach. The key
+        # itself says so too, for a device that hears of it before the removal.
+        async with self.lock:
+            captured = await asyncio.to_thread(self.engine.capture)
+        if captured:
+            await self._push(captured)
+            for channel in list(self.channels.values()):
+                with contextlib.suppress(Exception):
+                    await self._finish_live_send(channel)
+        await asyncio.to_thread(self.keyring.new_key, await asyncio.to_thread(self.engine.devices))
+        await self._share_keys()
         self._wake.set()
 
     async def leave(self, user_id: str) -> list[str]:
         """Leave the group. Returns the names of devices that weren't online to
         hear it: they keep listing this one until it is removed there."""
         self._check_owner(user_id)
+        if self.home.group().get('fresh_pending'):
+            raise DeviceError('This device is finishing its fresh join.', 409)
+        if self._leave_operation:
+            owner, task = self._leave_operation
+            if owner != user_id:
+                raise DeviceError("This device's departure belongs to another person on it.", 403)
+        else:
+            task = asyncio.create_task(self._leave_current_group(user_id, self.generation))
+            self._leave_operation = (user_id, task)
+            task.add_done_callback(self._leave_finished)
+        # The departure may already be on another device when an HTTP client disconnects.
+        return await asyncio.shield(task)
+
+    def _leave_finished(self, task: asyncio.Task[list[str]]) -> None:
+        self._leave_operation = None
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.error('Could not finish leaving the device group', exc_info=error)
+
+    async def _leave_current_group(self, user_id: str, generation: int) -> list[str]:
+        async with self._group_lock:
+            self._check_owner(user_id)
+            if generation != self.generation:
+                raise DeviceError('The device group changed before this device could leave.', 409)
+            return await self._leave_group()
+
+    async def _leave_group(self) -> list[str]:
         untold: list[str] = []
         if self.engine is not None:
             me = self.home.identity().id
-            # A connection that just opened is still exchanging what each side
-            # had. A departure sent in that exchange is heard but not counted
-            # in the acknowledgement, so let the exchange finish first.
-            deadline = time.monotonic() + LEAVE_ACK_WAIT_S
-            while set(self.channels) - self.greeted and time.monotonic() < deadline:
-                await asyncio.sleep(0.05)
+            retrying = self._leaving
             self._leaving = True
-            await asyncio.to_thread(self.engine.put_device, me, removed_at=_now(), removed_by=me)
+            self.home.save_group({**self.home.group(), 'leaving': True})
+            members = [row for row in await asyncio.to_thread(self.engine.devices)
+                       if row['id'] != me and not row.get('removed_at')]
+            if members:
+                successor = min(members, key=lambda row: (row['id'] not in self.channels,
+                                                          row.get('added_at') or '', row['id']))
+                await asyncio.to_thread(handoff, self.engine, successor['id'], time.time())
             async with self.lock:
-                entries = await asyncio.to_thread(self.engine.capture)
-            if entries:
-                await self._push(entries)
-            # (The capture loop may have sent it already.) A device that
-            # acknowledged everything up to the departure heard it, even if
-            # it then closed the connection.
-            seq = (await asyncio.to_thread(self.engine.vector)).get(me, 0)
-            def heard() -> set[str]:
-                return {p for p, vector in self.peer_vectors.items() if vector.get(me, 0) >= seq}
-
-            # A device may have acknowledged and hung up before this point.
-            told = heard()
-            deadline = time.monotonic() + LEAVE_ACK_WAIT_S
-            waiting = set(self.channels) - told
-            while waiting and time.monotonic() < deadline:
-                told |= heard()
-                waiting = {p for p in waiting - told if p in self.channels}
-                if waiting:
+                # What is still waiting to go out is journaled first, then the
+                # departure as an entry of its own, so its exact sequence
+                # number is known: an acknowledgment counts only once it
+                # reaches that, whatever is written afterwards.
+                try:
+                    await asyncio.to_thread(self.engine.journal_pending)
+                except Exception:
+                    self._leaving = retrying
+                    raise
+                # Each departure exchange joins its peer's in-flight write.
+                self._pending_push.clear()
+                self._saw_leave.clear()
+                departure = await asyncio.to_thread(self.engine.departure, _now())
+            peers = {d['id'] for d in await asyncio.to_thread(self.engine.devices)
+                     if d['id'] != me and not d.get('removed_at')}
+            # One deadline for all: each connected device is told on its own,
+            # so a slow one holds up nobody else.
+            start = time.monotonic()
+            try:
+                while waiting := peers - self._saw_leave:
+                    # A replacement channel needs its own handshake, replay
+                    # and receipts even when its first attempt stalled.
+                    for peer, channel in self.channels.items():
+                        exchange = self._exchanges.get(channel)
+                        if peer in waiting and exchange and not exchange.leave_task and departure:
+                            exchange.leave_task = asyncio.create_task(
+                                self._tell_leaving(peer, channel, exchange, departure))
+                    elapsed = time.monotonic() - start
+                    # A device with a connection gets the full wait; one
+                    # without gets a moment, in case its connection is being
+                    # replaced (two devices dialing each other at once).
+                    if elapsed >= LEAVE_ACK_WAIT_S or (
+                            elapsed >= LEAVE_RECONNECT_S and not waiting & set(self.channels)):
+                        break
                     await asyncio.sleep(0.05)
+            finally:
+                exchanges = list(self._exchanges.values())
+                tasks = [s.leave_task for s in exchanges if s.leave_task]
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                for exchange in exchanges:
+                    exchange.leave_task = None
+                    exchange.departure = None
             untold = [str(d.get('name') or d['id']) for d in await asyncio.to_thread(self.engine.devices)
-                      if d['id'] != me and not d.get('removed_at') and d['id'] not in told]
+                      if d['id'] != me and not d.get('removed_at') and d['id'] not in self._saw_leave]
+            self.home.save_group({**self.home.group(), 'leave_announced': True})
         await self._teardown()
+        self._saw_leave.clear()
         return untold
+
+    async def _tell_leaving(self, peer: str, channel: wire.Channel, exchange: _ChannelExchange,
+                            departure: dict[str, Any]) -> None:
+        try:
+            await self._finish_live_send(channel)
+            await exchange.greeted.wait()  # includes whole values requested in the first have
+            origin, seq = departure['o'], departure['s']
+            upto = await asyncio.to_thread(self.engine.vector)
+            upto[origin] = seq - 1
+            await self._send_missing(peer, channel, exchange.vector, (origin, seq))
+            # Older peers use only the contiguous vector in their ACK. Let them
+            # cross pruned journal gaps, up to (and excluding) the removal.
+            await channel.send({'t': 'caught_up', 'v': upto})
+            await self._send_entries(channel, [])
+            # Applying an append can request a full value before acknowledging.
+            # The reader sends each repair and counts its ACK too. Only after
+            # they all land is it safe for this peer to close the connection.
+            while exchange.pending or not exchange.greeted.is_set():
+                await exchange.greeted.wait()
+                if exchange.pending:
+                    await exchange.delivered.wait()
+            exchange.departure = (origin, seq)
+            await self._send_entries(channel, [departure])
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - counted as untold unless it reconnects
+            logger.info('Could not tell %s this device is leaving: %s', peer, exc)
+
+    async def _stop_leave_exchange(self, channel: wire.Channel) -> None:
+        exchange = self._exchanges.pop(channel, None)
+        if exchange and exchange.leave_task:
+            exchange.leave_task.cancel()
+            await asyncio.gather(exchange.leave_task, return_exceptions=True)
 
     async def _teardown(self) -> None:
         await self._forget_group()
@@ -948,9 +1611,11 @@ class DeviceSync:
         self._leaving = False
 
     async def _forget_group(self) -> None:
-        """Stop syncing and drop every trace of the current (or removed) group's
-        bookkeeping: its log, device rows, routes. The data itself stays."""
+        """Disconnect this group and clear its active sync state and routes.
+        Retained task copies remember their former group for a merge rejoin."""
+        self._closing = True
         self.generation += 1
+        self._republish.clear()
         self.codes.clear()
         if self._db_path is None:
             from cognitrix.devices import chat_merge
@@ -965,23 +1630,38 @@ class DeviceSync:
         for request in self.requests.values():
             if not request['future'].done():
                 request['future'].set_result(False)
-        for channel in list(self.channels.values()):
-            await channel.close()
-        self.channels.clear()
-        if self.engine is not None:
-            await asyncio.to_thread(self.engine.teardown)
-        else:
+        for peer, channel in list(self.channels.items()):
+            await self._close_channel(peer, channel)
+        group = self.home.group()
+        engine = self.engine
+        if engine is None:
             try:
                 path = self.db_path()
             except DeviceError:
                 path = ''  # sync never ran on this database: nothing of it to clear
             if path:
-                await asyncio.to_thread(Engine(path, self.home.identity().id, '').teardown)
+                engine = Engine(path, self.home.identity().id, str(group.get('owner') or ''), self.keyring)
+        if engine is not None:
+            async with self.lock:
+                await asyncio.to_thread(engine.teardown, pause_tasks=bool(group and not group.get('tasks_paused')),
+                                        group_id=group.get('id'))
         self.engine = None
+        # The keys first: a device stopped between the two finds no group
+        # with keys left of it (and keys of another group are dropped at
+        # the next start anyway, see Keyring.ensure).
+        await asyncio.to_thread(self.keyring.forget)
+        if self._db_path is None:
+            from cognitrix.devices import provider_keys
+
+            await asyncio.to_thread(provider_keys.forget_group)
         self.home.leave_group()
+        self.group_removed = False
+        self._catchup_peers.clear()
+        self._preparing_group = False
         settings = self._settings()
         settings.pop('routes', None)
         settings.pop('peers', None)
+        settings.pop('computer', None)  # lent to this group's devices only
         self.home.save_settings(settings)
 
     async def update_this(self, user_id: str, name: str | None = None, public_address: str | None = None) -> None:
@@ -1040,7 +1720,10 @@ class DeviceSync:
             info = peers.get(row['id']) or {}
             item = {k: row.get(k) for k in ('id', 'name', 'platform', 'version', 'added_at', 'removed_at')}
             item['this'] = row['id'] == me.id
-            item['online'] = row['id'] in self.channels
+            channel = self.channels.get(row['id'])
+            item['online'] = channel is not None
+            if channel is not None:
+                item['supports_calls'] = channel.supports_calls
             item['synced_at'] = info.get('synced_at')
             item['route'] = self.routes_used.get(row['id']) or info.get('route') or ''
             item['error'] = '' if item['online'] else self.last_error.get(row['id'], '')

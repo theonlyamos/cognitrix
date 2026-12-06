@@ -408,7 +408,12 @@ async def test_read_a_result_and_stop(db, world):
     sid = _swarm_id(await _call(spawn_workers, title='Second', workers=[{'brief': 'a'}, {'brief': 'b'}]))
     await asyncio.sleep(0.03)
     assert (await _call(swarm, action='stop', worker='worker')).text == 'Stopped "worker".'
-    await asyncio.sleep(0.03)
+    # Slower databases (MySQL in CI) can take longer than a fixed nap to
+    # record the stop, so wait for it rather than sleeping a set time.
+    for _ in range(200):
+        if (await service.find_worker(sid, 'worker')).status == 'stopped':
+            break
+        await asyncio.sleep(0.01)
     assert (await service.find_worker(sid, 'worker')).status == 'stopped'
     out = await _call(swarm, action='stop')
     assert 'Stopped the swarm "Second"' in out.text

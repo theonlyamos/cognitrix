@@ -57,6 +57,9 @@ import { AgentPickerChip, NewChatGreeting, newChatSuggestions } from '@/componen
 import { useOptionalUser } from '@/context/AppContext';
 import { agentModel, type PickTarget, type PickerAgent, type PickerTeam } from '@/lib/agentPicker';
 import { takeChatAutoSend, takeChatDraft } from '@/lib/chatDraft';
+import { createDraftStore, useDraftHasText } from '@/lib/composerDraft';
+import { DraftTextarea } from '@/components/DraftTextarea';
+import { useLatestCallback } from '@/hooks/useLatestCallback';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { CHATS_EDITED, chatHref, chatsStale, newChatHref, setChatNav, type ChatsEditedDetail } from '@/lib/chatNav';
 import { getSpeechPrefs, speakText, stopSpeaking } from '@/lib/speech';
@@ -67,6 +70,7 @@ import { useIsPhone } from '@/hooks/useIsPhone';
 import { ACCEPT_ATTR, DOC_EXT, MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES, type Attachment } from '@/lib/chatAttachments';
 import { tr, dateLocale } from '@/lib/i18n';
 import ComputerChip from '@/components/ComputerChip';
+import { devicesApi, pendingRunsOnSave, type RunsOn, type SyncDevice } from '@/lib/syncDevices';
 import { PcScreenPanel } from '@/components/PcScreen';
 import { getChatComputer, listBrowsers, listDevices, pendingChatComputerSave, setChatComputer, type PairedDevice } from '@/lib/devices';
 import { getChatTeam, getProject, listProjects, projectSwatch, setChatTeam, type Project } from '@/lib/projects';
@@ -159,7 +163,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
   const user = useOptionalUser();
-  const [input, setInput] = useState(takeChatDraft);
+  // The message box's text lives in a small store, not in this page's state,
+  // so typing re-draws the box only (see lib/composerDraft.ts).
+  const [draft] = useState(() => createDraftStore(takeChatDraft()));
+  const setInput = draft.set;
+  const hasInput = useDraftHasText(draft);
   const [waiting, setWaiting] = useState(false); // sent, before first token
   const [streaming, setStreaming] = useState(false); // actively streaming a reply
   const [stopping, setStopping] = useState(false);
@@ -246,14 +254,14 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   }, []);
 
   useEffect(() => {
-    if (input.includes('/') && skills === null) {
+    if (slash && skills === null) {
       // Guard: a proxy/error page could return non-array data — never let that
       // crash the composer (filteredSkills would throw on .filter).
       api.get('/skills')
         .then((r) => setSkills(Array.isArray(r.data) ? r.data : []))
         .catch(() => setSkills([]));
     }
-  }, [input, skills]);
+  }, [slash, skills]);
 
   const skillQuery = slash?.query ?? null;
 
@@ -288,7 +296,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       const el = inputRef.current;
       if (el) { el.focus(); el.selectionStart = el.selectionEnd = caret; }
     });
-  }, []);
+  }, [setInput]);
 
   // Web tool-approval prompts + the account's auto-approve everything switch.
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
@@ -495,7 +503,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const navigate = useNavigate();
   const { data: teamsData } = useResource<PickerTeam[]>('/teams');
   const teams = useMemo(() => (teamsData || []).filter((t) => t.id), [teamsData]);
-  const { data: allChatsData, refetch: refetchAllChats } = useResource<ChatSummary[]>('/sessions/chats');
+  const { data: allChatsData, refetch: refetchAllChats, setData: setAllChatsData } = useResource<ChatSummary[]>('/sessions/chats');
   // This agent's list moved on (a turn ended, a chat was made): re-read the
   // combined list here and in the app sidebar.
   useEffect(() => {
@@ -556,6 +564,29 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const activeRef = useRef<string | null>(null);
   activeRef.current = activeSessionId;
+  // Bumped by every chat load and every switch away: an older load that
+  // answers late must not put its chat back on screen.
+  const loadSeqRef = useRef(0);
+  // The chat the person asked to open (a click, a link) that is not on screen
+  // yet. While it is set, the restore effect and the address sync leave it be.
+  const [linkedAtStart] = useState(() => new URLSearchParams(window.location.search).get('chat'));
+  const openingChatRef = useRef<string | null>(linkedAtStart);
+  // The same, for drawing: while a chat loads, show an empty transcript with
+  // the box at the bottom instead of flashing the new-chat greeting.
+  const [openingChat, setOpeningChatState] = useState<string | null>(linkedAtStart);
+  const setOpeningChat = useCallback((id: string | null) => {
+    openingChatRef.current = id;
+    setOpeningChatState(id);
+  }, []);
+  // Never wait for ever: a chat that hasn't come after a while (the list or
+  // the server never answered) stops holding the page.
+  useEffect(() => {
+    if (!openingChat) return;
+    const timer = window.setTimeout(() => {
+      if (openingChatRef.current === openingChat) setOpeningChat(null);
+    }, 15000);
+    return () => window.clearTimeout(timer);
+  }, [openingChat, setOpeningChat]);
 
   // Approvals and questions from the chat on screen don't also notify.
   useEffect(() => {
@@ -933,6 +964,57 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     if (!busy && activeSessionId) refreshComputer(activeSessionId);
   }, [busy, activeSessionId, refreshComputer]);
   const chatComputerId = activeSessionId ? chatComputer : draftComputer;
+
+  // ── Runs on: which of the person's devices runs this chat's turns ──
+  // An existing chat keeps its choice on the server. Only a new draft sends
+  // the choice with its message.
+  const [groupDevices, setGroupDevices] = useState<SyncDevice[]>([]);
+  const refreshGroup = useCallback(() => {
+    devicesApi.status()
+      .then((s) => setGroupDevices(s.grouped && s.mine ? s.devices.filter((d) => !d.removed_at) : []))
+      .catch(() => {});
+  }, []);
+  useEffect(() => { refreshGroup(); }, [refreshGroup]);
+  const inDeviceGroup = groupDevices.length > 0;
+  const [draftRunsOn, setDraftRunsOn] = useState<string | null>(null);
+  const [savedRunsOn, setSavedRunsOn] = useState<{ sid: string; view: RunsOn } | null>(null);
+  const [savingRunsOn, setSavingRunsOn] = useState<string | null>(null);
+  const failedRunsOnSave = useRef<string | null>(null);
+  const runsOnSeq = useRef(0);
+  const chatRunsOn = savedRunsOn?.sid === activeSessionId ? savedRunsOn?.view : null;
+  const runsOn = activeSessionId ? chatRunsOn?.runs_on : draftRunsOn;
+  const savingChatDevice = !!activeSessionId && savingRunsOn === activeSessionId;
+  const runsRemotely = !incognito && inDeviceGroup && !!runsOn && !groupDevices.some((d) => d.this && d.id === runsOn);
+  useEffect(() => {
+    if (activeSessionId || incognito) setDraftRunsOn(null);
+  }, [activeSessionId, incognito]);
+  useEffect(() => {
+    const seq = ++runsOnSeq.current;
+    if (!activeSessionId || !inDeviceGroup || incognito || busy) return;
+    devicesApi.runsOn(activeSessionId).then((r) => {
+      if (runsOnSeq.current !== seq || activeRef.current !== activeSessionId) return;
+      setSavedRunsOn({ sid: activeSessionId, view: r });
+    }).catch(() => {});
+  }, [activeSessionId, inDeviceGroup, busy, incognito]);
+  const changeRunsOn = async (id: string | null) => {
+    const sid = activeRef.current;
+    if (!sid) { setDraftRunsOn(id); return; }
+    const seq = ++runsOnSeq.current;
+    setSavingRunsOn(sid);
+    failedRunsOnSave.current = null;
+    setSteerError(null);
+    try {
+      const view = await devicesApi.setRunsOn(sid, id);
+      if (activeRef.current === sid && runsOnSeq.current === seq) setSavedRunsOn({ sid, view });
+    } catch (error) {
+      if (activeRef.current === sid) {
+        failedRunsOnSave.current = sid;
+        setSteerError(errorMessage(error, tr('ui.runsOn.saveFailed')));
+      }
+    } finally {
+      setSavingRunsOn((current) => current === sid ? null : current);
+    }
+  };
   // A chat in a browser keeps the agent's usual computer and folders: only
   // the tabs are the person's own.
   const inBrowser = !!chatComputerId && browsers.some((b) => b.id === chatComputerId);
@@ -1120,13 +1202,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     if (transcript) transcript.scrollTop = transcript.scrollHeight;
   }, [messages, waiting, planning]);
 
-  // Auto-grow the composer to fit multi-line input (capped by max-h-40 → scroll).
-  useEffect(() => {
-    const el = inputRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
-  }, [input]);
+  // The composer grows to fit multi-line input itself (DraftTextarea).
 
   const addFiles = useCallback((fileList: FileList | File[]) => {
     const incoming = Array.from(fileList);
@@ -1202,6 +1278,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
 
   const resetThreadState = useCallback(() => {
     clearStopFallback();
+    setDraftRunsOn(null);
+    failedRunsOnSave.current = null;
     setQuotes([]);
     turnGenerationRef.current += 1;
     clearMessages();
@@ -1249,11 +1327,18 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
 
   const loadConversation = useCallback(
     async (id: string, expectedGeneration?: number, attach = true) => {
+      // On the way to another chat: a refresh of the one being left (a turn
+      // ending, a run poll) must not take its place.
+      if (openingChatRef.current && openingChatRef.current !== id) return false;
+      const seq = ++loadSeqRef.current;
       try {
         const [res, runs] = await Promise.all([
           api.get(`/sessions/${id}/chat`),
           attach && agentId ? fetchChatRuns(agentId).catch(() => []) : Promise.resolve([]),
         ]);
+        // Another chat was asked for meanwhile (clicking quickly from one
+        // chat to the next): that one wins, whichever answer comes back last.
+        if (seq !== loadSeqRef.current) return false;
         if (
           expectedGeneration !== undefined
           && turnGenerationRef.current !== expectedGeneration
@@ -1263,6 +1348,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         if (activeRef.current !== id) setQuotes([]);
         clearComposerMedia();
         adoptSession(id);
+        if (openingChatRef.current === id) setOpeningChat(null);
         const run = runs.find((item) => item.session_id === id);
         const history = toChatMessages(parseChatEntries(res.data));
         setMessages(history);
@@ -1304,6 +1390,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         return true;
       } catch {
         // Deleted/stale id — clear it and let the caller fall back.
+        if (seq !== loadSeqRef.current) return false;
+        if (openingChatRef.current === id) setOpeningChat(null);
         if (
           expectedGeneration !== undefined
           && turnGenerationRef.current !== expectedGeneration
@@ -1312,7 +1400,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         return false;
       }
     },
-    [adoptSession, agentId, clearComposerMedia, setIsStreaming, setMessages],
+    [adoptSession, agentId, clearComposerMedia, setIsStreaming, setMessages, setOpeningChat],
   );
 
   const finishTurn = useCallback((
@@ -1353,6 +1441,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // it — a stale key could point at a deleted session or a task-run session
   // (which must never open as a chat thread).
   const restoredForAgent = useRef<string | null>(null);
+  // The agent whose restore is waiting on a chat that was asked for.
+  const restoreHeldRef = useRef<string | null>(null);
   // Chill mode opened with ?new=1 (from the Home page or another page that
   // isn't a chat): start blank, even after chill settles on its assistant.
   const { search: startSearch } = useLocation();
@@ -1361,8 +1451,28 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   useEffect(() => {
     if (!agentId || !convosReady) return;
     if (restoredForAgent.current === agentId) return;
-    restoredForAgent.current = agentId;
     const stored = localStorage.getItem(sessionKey(agentId));
+    const opening = openingChatRef.current;
+    if (opening) {
+      // A chat was asked for by a click or a link: open that one, never
+      // this agent's last chat in its place.
+      if (opening === stored || convosSorted.some((c) => c.id === opening)) {
+        restoredForAgent.current = agentId;
+        void loadConversation(opening);
+      } else {
+        // Another agent's chat (it opens after the switch to that agent) or
+        // one this list doesn't have. Come back here once it is opened or
+        // given up on: a link to a chat that is gone must still end on this
+        // agent's last chat, not on an empty page.
+        restoreHeldRef.current = agentId;
+      }
+      return;
+    }
+    restoredForAgent.current = agentId;
+    const held = restoreHeldRef.current === agentId;
+    restoreHeldRef.current = null;
+    // The chat that was asked for is on screen: nothing to restore.
+    if (held && activeRef.current) return;
     if (stored === '' || freshStartRef.current) {
       // Sentinel: the user deliberately left a blank new thread. A fresh
       // chill start writes it too, so a reload keeps the empty chat.
@@ -1382,7 +1492,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       setActiveSessionId(null);
       resetThreadState();
     }
-  }, [agentId, convosReady, convosSorted, loadConversation, resetThreadState]);
+    // openingChat: run again when the chat asked for opens or is dropped.
+  }, [agentId, convosReady, convosSorted, loadConversation, resetThreadState, openingChat]);
 
   // A turn ended with messages it never read: queue them to be sent next.
   const takeUnsent = useCallback((event: object) => {
@@ -1398,7 +1509,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // status). A long quiet stretch shows "Still working…" (see below).
   const lastActivityRef = useRef(Date.now());
   const handleSSEEvent = useCallback(
-    (event: { type: string; content?: string; action?: string; session_id?: string; tool_name?: string; status?: string; tool_call_id?: string; params?: string; result?: string; artifacts?: ToolArtifact[] }) => {
+    (event: { type: string; content?: string; action?: string; request_id?: string; session_id?: string; tool_name?: string; status?: string; tool_call_id?: string; params?: string; result?: string; artifacts?: ToolArtifact[] }) => {
       const sid = event.session_id;
       lastActivityRef.current = Date.now();
       // Drop only events that CARRY a mismatched id — untagged events (status,
@@ -1538,7 +1649,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         }
         case 'approval_resolved': {
           // Answered here, from a notification, the Inbox or a chat app.
-          const rid = (event as { request_id?: string }).request_id;
+          const rid = event.request_id;
           if (rid) setApprovals((prev) => prev.filter((a) => a.request_id !== rid));
           break;
         }
@@ -1554,6 +1665,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             setWaiting(false);
             setStreaming(false);
           }
+          break;
+        }
+        case 'question_resolved': {
+          setQuestion((pending) => pending?.request_id === event.request_id ? null : pending);
           break;
         }
         default:
@@ -1760,7 +1875,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       setSteerError(errorMessage(error, tr('ui.home.couldNotSendThatWhile')));
       return false;
     }
-  }, [addMessage, agentId, setIsStreaming, streamId]);
+  }, [addMessage, agentId, setIsStreaming, streamId, setInput]);
 
   const send = useCallback(
     async (text: string, executionMode: ExecutionMode = 'chat', replace: Rework | null = rework, opts: { keepComposer?: boolean } = {}): Promise<boolean> => {
@@ -1796,6 +1911,19 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       }
       if (!isConnected || uploadError || (!msg && pending.length === 0) || busy) return false;
       if (executionMode === 'task' && (pending.length > 0 || pendingEditSource !== null)) return false;
+      if (activeSessionId) {
+        if (failedRunsOnSave.current === activeSessionId) return false;
+        const saving = pendingRunsOnSave(activeSessionId);
+        if (saving) {
+          const generation = turnGenerationRef.current;
+          try {
+            await saving;
+          } catch {
+            return false; // The picker reports the failure and the draft stays in the box.
+          }
+          if (generation !== turnGenerationRef.current || activeRef.current !== activeSessionId) return false;
+        }
+      }
       if (replace) {
         // Take the old message and everything after it out of the saved chat
         // before the new wording goes in.
@@ -1883,6 +2011,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           ...(!activeRef.current && draftSandboxRef.current !== null ? { run_in_sandbox: draftSandboxRef.current } : {}),
           ...(!activeRef.current && draftComputerRef.current ? { computer: draftComputerRef.current } : {}),
           ...(!activeRef.current && draftProjectRef.current ? { project_id: draftProjectRef.current } : {}),
+          ...(!activeSessionId && !incognitoRef.current && draftRunsOn ? { runs_on: draftRunsOn } : {}),
           // Only a switch the person set goes with the message (a new chat's
           // first one included), so a turn never runs on a setting still being
           // saved, and an untouched default stays a default on the server.
@@ -1917,7 +2046,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         return false;
       }
     },
-    [busy, question, postQuestionAction, steer, addMessage, clearStopFallback, editSource, finishTurn, isConnected, setIsStreaming, setMessages, rework, agentId, activeSessionId, streamId, refreshRuns, revokePreviewUrl, uploadError],
+    [busy, question, postQuestionAction, steer, addMessage, clearStopFallback, editSource, finishTurn, isConnected, setIsStreaming, setMessages, rework, agentId, activeSessionId, streamId, refreshRuns, revokePreviewUrl, uploadError, draftRunsOn, setInput],
   );
 
   // A button on an agent's card was pressed: tell the agent, as a message.
@@ -1933,10 +2062,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const [autoSendOnce] = useState(takeChatAutoSend);
   const autoSendRef = useRef(autoSendOnce);
   useEffect(() => {
-    if (!autoSendRef.current || !isConnected || busy || !input.trim()) return;
+    if (!autoSendRef.current || !isConnected || busy || !hasInput) return;
     autoSendRef.current = false;
-    void send(input);
-  }, [isConnected, busy, input, send]);
+    void send(draft.get());
+  }, [isConnected, busy, hasInput, draft, send]);
 
   // Messages the last turn never read go out as the next one, by themselves
   // (whatever is in the box stays there).
@@ -1962,7 +2091,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       const text = held.map((m) => m.content).join('\n\n');
       setInput((current) => (current.trim() ? `${text}\n${current}` : text));
     }
-  }, [activeSessionId, busy, steer, waitingMsgs]);
+  }, [activeSessionId, busy, steer, waitingMsgs, setInput]);
 
   const withdrawWaiting = useCallback(async (message: WaitingMessage, edit: boolean) => {
     const sessionId = activeRef.current;
@@ -1979,7 +2108,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     } catch (error) {
       setSteerError(errorMessage(error, tr('ui.home.theAgentHasAlreadyRead')));
     }
-  }, []);
+  }, [setInput]);
 
   const stop = useCallback(async () => {
     if (!busy || stopping) return;
@@ -2034,10 +2163,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setReworkError(null);
     setInput(message.content.replace(/\n?📎 .*$/s, ''));
     requestAnimationFrame(() => inputRef.current?.focus());
-  }, []);
+  }, [setInput]);
 
   // Ask the last question again for a different answer.
-  const regenerate = useCallback(() => {
+  const regenerate = useLatestCallback(() => {
     const all = messagesRef.current;
     let index = all.length - 1;
     while (index >= 0 && !isUserTurn(all[index])) index -= 1;
@@ -2049,7 +2178,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       expected: question.content,
       keep: carriesUploads(all, index),
     });
-  }, [send]);
+  });
 
   // Leaving a conversation mid-turn keeps that turn running on the server.
   // This page moves to a fresh browser stream so it can start another turn
@@ -2065,14 +2194,17 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
 
   const switchConversation = (id: string) => {
     setPicking(false);
-    if (id === activeSessionId) return;
+    if (id === activeSessionId) { setOpeningChat(null); return; }
     if (!incognitoSidRef.current) setIncognito(false);
     leaveRunningTurn();
     resetThreadState();
+    setOpeningChat(id);
     void loadConversation(id);
   };
 
   const newConversation = () => {
+    setOpeningChat(null);
+    loadSeqRef.current += 1;
     if (!incognitoSidRef.current) setIncognito(false);
     leaveRunningTurn();
     adoptSession(null);
@@ -2083,6 +2215,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
 
   const switchAgent = (id: string) => {
     if (id === agentId) return;
+    setOpeningChat(null);
+    // A chat of the agent being left that is still loading stays off screen.
+    loadSeqRef.current += 1;
     if (!incognitoSidRef.current) setIncognito(false);
     leaveRunningTurn();
     setAgentId(id);
@@ -2094,7 +2229,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
 
   // Save how this chat got its job done as a playbook (one of the person's skills).
   const [playbookNote, setPlaybookNote] = useState<{ busy?: boolean; name?: string; bad?: string } | null>(null);
-  const savePlaybook = async () => {
+  const savePlaybook = useLatestCallback(async () => {
     if (!activeSessionId || playbookNote?.busy) return;
     setPlaybookNote({ busy: true });
     try {
@@ -2104,11 +2239,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     } catch (error) {
       setPlaybookNote({ bad: errorMessage(error, tr('ui.home.couldNotSaveAPlaybook')) });
     }
-  };
+  });
   useEffect(() => { setPlaybookNote(null); }, [activeSessionId]);
 
   // A new chat that starts as a copy of this one up to the end of a reply.
-  const branchFrom = async (message: ChatMessage) => {
+  const branchFrom = useLatestCallback(async (message: ChatMessage) => {
     const all = messagesRef.current;
     const index = all.findIndex((m) => m.id === message.id);
     if (index < 0 || !activeSessionId) return;
@@ -2125,7 +2260,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     } catch (error) {
       setReworkError(errorMessage(error, tr('ui.home.couldNotBranchThisChat')));
     }
-  };
+  });
 
   // Open any chat from the combined list. A chat with another agent switches
   // to that agent first; the restore effect then opens the stored chat.
@@ -2142,6 +2277,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setPicking(false);
     localStorage.setItem(sessionKey(chat.agent_id), chat.id);
     switchAgent(chat.agent_id);
+    setOpeningChat(chat.id);
   };
 
   // A swarm worker's chat is not in the chat list; it opens from the Swarm card.
@@ -2163,16 +2299,49 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const addressChatRef = useRef<string | null>(null);
   // A chat id in the address that has not been opened yet (first load, back button).
   const pendingLinkRef = useRef<string | null>(linkedChat);
-  if (linkedChat !== addressChatRef.current && linkedChat) pendingLinkRef.current = linkedChat;
+  // A linked chat that turned out to be gone. Its id can stay in the address
+  // for a moment after it is dropped; it must not be taken for a new link then.
+  const droppedLinkRef = useRef<string | null>(null);
+  if (linkedChat !== droppedLinkRef.current) droppedLinkRef.current = null;
+  if (linkedChat !== addressChatRef.current && linkedChat && linkedChat !== droppedLinkRef.current) {
+    pendingLinkRef.current = linkedChat;
+    // Asked for by a link or a sidebar click: the chat this page is on its
+    // way to (see the restore effect and the address sync below).
+    if (linkedChat !== activeRef.current) openingChatRef.current = linkedChat;
+  }
+  // A linked chat this page's list didn't have yet: re-read the list once
+  // before calling it gone (a chat made a moment ago on the project page,
+  // by an agent, or in another window).
+  const linkRetriedRef = useRef<string | null>(null);
+  // Bumped when that re-read ends, so a re-read that failed (and so changed
+  // nothing) still settles the link instead of leaving it waiting.
+  const [linkRetryDone, setLinkRetryDone] = useState(0);
   useEffect(() => {
-    if (!linkedChat || linkedChat === addressChatRef.current || !allChatsData) return;
+    if (!linkedChat || linkedChat === addressChatRef.current || linkedChat === droppedLinkRef.current) return;
+    // The ref was set while drawing; set the state too, so the page shows the
+    // chat as loading and the wait is bounded (see the timer by openingChat).
+    if (openingChatRef.current === linkedChat) setOpeningChat(linkedChat);
+    if (!allChatsData) return;
     const chat = allChatsData.find((c) => c.id === linkedChat);
+    if (!chat && linkRetriedRef.current !== linkedChat) {
+      linkRetriedRef.current = linkedChat;
+      // Its own request, not refetchAllChats: that one's answer is dropped
+      // when another refresh of the list overtakes it.
+      api.get<ChatSummary[]>('/sessions/chats')
+        .then((res) => { if (Array.isArray(res.data)) setAllChatsData?.(res.data); })
+        .catch(() => { /* settled below: the link is dropped */ })
+        .finally(() => setLinkRetryDone((n) => n + 1));
+      return;
+    }
     addressChatRef.current = linkedChat;
     pendingLinkRef.current = null;
     if (chat) {
       if (chat.id !== activeRef.current) openChat(chat);
+      else if (openingChatRef.current === chat.id) setOpeningChat(null);
     } else {
       // A link to a chat that is gone: drop it.
+      droppedLinkRef.current = linkedChat;
+      if (openingChatRef.current === linkedChat) setOpeningChat(null);
       addressChatRef.current = null;
       setSearchParams((prev) => {
         const next = new URLSearchParams(prev);
@@ -2182,12 +2351,15 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     }
     // openChat changes every render; this runs once per link.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [linkedChat, allChatsData]);
+  }, [linkedChat, allChatsData, linkRetryDone]);
   const shownChatId = incognito ? null : activeSessionId;
   useEffect(() => {
     // Wait a moment: switching agents passes through "no chat" on the way.
     const timer = window.setTimeout(() => {
       if (pendingLinkRef.current) return;
+      // Passing through "no chat" (or the old chat) on the way to the one
+      // asked for: leave the address on that one.
+      if (openingChatRef.current && openingChatRef.current !== shownChatId) return;
       const inAddress = new URLSearchParams(window.location.search).get('chat');
       if (shownChatId === inAddress) { addressChatRef.current = inAddress; return; }
       addressChatRef.current = shownChatId;
@@ -2316,7 +2488,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     return () => window.removeEventListener(CHATS_EDITED, onEdited);
   }, [refetchConvos, refetchAllChats]);
 
-  const empty = messages.length === 0;
+  const empty = messages.length === 0 && !openingChat;
   // Saved one-to-one chats only, and never while a reply is on its way.
   const canRework = !!activeSessionId && !busy && isConnected && !incognito;
   let lastQuestionIndex = messages.length - 1;
@@ -2476,8 +2648,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const liveOptions: LiveVoiceOptions = {
     enabled: liveVoice,
     busy,
-    approvals,
-    question,
+    approvals: approvals.filter((approval) => !approval.answer_on_device),
+    question: question?.answer_on_device ? null : question,
     agentName: currentAgent?.name || '',
     lastReply,
     onSend: (text) => (busy ? steer(text, { keepComposer: true }) : send(text, 'chat', null, { keepComposer: true })),
@@ -2616,6 +2788,39 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             </button>
           </div>
         )}
+        {/* Where the agent works: the computer, then the folder, at the top of the box. */}
+        <div data-testid="composer-location" className={cn('flex min-w-0 flex-wrap items-center gap-0.5 px-2 pt-2', voice.active && '!hidden')}>
+          {(pcs.length > 0 || actBrowsers.length > 0 || chatComputerId || (inDeviceGroup && !incognito)) && (
+            <ComputerChip
+              devices={pcs}
+              browsers={inBrowser && !actBrowsers.some((b) => b.id === chatComputerId)
+                ? [...actBrowsers, ...browsers.filter((b) => b.id === chatComputerId)] : actBrowsers}
+              value={chatComputerId}
+              onChange={(id) => void changeComputer(id)}
+              usualIsSandbox={runInSandbox}
+              onPair={() => navigate('/settings/devices')}
+              onOpen={() => { refreshPcs(); refreshGroup(); }}
+              disabled={busy}
+              runsOn={inDeviceGroup && !incognito ? {
+                devices: groupDevices,
+                value: runsOn,
+                onChange: (id) => void changeRunsOn(id),
+                runningOn: chatRunsOn?.running_on,
+                disabled: savingChatDevice,
+              } : undefined}
+            />
+          )}
+          {!chatPc && (
+            <FolderChips
+              variant="button"
+              className="min-w-0"
+              folders={shownFolders}
+              onChange={changeFolders}
+              emptyLabel={tr('ui.home.scratchFolder')}
+              disabled={busy}
+            />
+          )}
+        </div>
         <QuoteChips quotes={quotes} onRemove={removeQuote} />
         {attachments.length > 0 && (
           <div className="flex flex-wrap gap-1.5 border-b border-line px-3 pb-1 pt-2.5">
@@ -2706,11 +2911,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             </button>
           </div>
         )}
-        <textarea
+        <DraftTextarea
           ref={inputRef}
+          draft={draft}
           rows={1}
-          value={input}
-          onChange={(e) => { setInput(e.target.value); setMenuHidden(false); updateSlash(e.target.value, e.target.selectionStart ?? e.target.value.length); }}
+          onChange={(e) => { setMenuHidden(false); updateSlash(e.target.value, e.target.selectionStart ?? e.target.value.length); }}
           onSelect={(e) => updateSlash(e.currentTarget.value, e.currentTarget.selectionStart ?? 0)}
           onPaste={(e) => {
             // Paste images (screenshots, copied pictures) straight into attachments;
@@ -2733,7 +2938,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             }
             if (isSendKey(e, getSendKey())) {
               e.preventDefault();
-              send(input);
+              send(draft.get());
             }
           }}
           role="combobox"
@@ -2755,9 +2960,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           )}
           <ComposerMenu
             onAttach={() => fileInputRef.current?.click()}
-            onRunTask={() => void send(input, 'task')}
-            runTaskDisabled={busy || !!uploadError || !isConnected || !input.trim() || attachments.length > 0 || editSource !== null}
-            runTaskTitle={attachments.length > 0 || editSource !== null
+            onRunTask={() => void send(draft.get(), 'task')}
+            runTaskDisabled={busy || !!uploadError || !isConnected || !hasInput || attachments.length > 0 || editSource !== null || runsRemotely || savingChatDevice}
+            runTaskTitle={runsRemotely ? tr('ui.runsOn.tasksLocal') : attachments.length > 0 || editSource !== null
               ? tr('ui.home.taskModeDoesNotSupport')
               : tr('ui.home.createAPersistedTaskAnd')}
             bypass={bypass}
@@ -2783,33 +2988,6 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             liveVoiceDisabled={!isConnected}
             model={(
 <ChatModelPicker agentLlm={currentAgent?.llm} value={chatModel} onChange={changeChatModel} />
-            )}
-            settings={(
-              <>
-                {(pcs.length > 0 || actBrowsers.length > 0 || chatComputerId) && (
-                  <ComputerChip
-                    devices={pcs}
-                    browsers={inBrowser && !actBrowsers.some((b) => b.id === chatComputerId)
-                      ? [...actBrowsers, ...browsers.filter((b) => b.id === chatComputerId)] : actBrowsers}
-                    value={chatComputerId}
-                    onChange={(id) => void changeComputer(id)}
-                    usualIsSandbox={runInSandbox}
-                    onPair={() => navigate('/settings/computers')}
-                    onOpen={refreshPcs}
-                    disabled={busy}
-                  />
-                )}
-                {!chatPc && (
-                  <FolderChips
-                    variant="button"
-                    className="min-w-0"
-                    folders={shownFolders}
-                    onChange={changeFolders}
-                    emptyLabel={tr('ui.home.scratchFolder')}
-                    disabled={busy}
-                  />
-                )}
-              </>
             )}
           >
             {empty && (
@@ -2852,7 +3030,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           <span className="flex-1" />
           {/* Plan limits sit on the right, next to the send controls. */}
           <div className="flex-none"><LimitsGauge provider={turnProvider} /></div>
-          {!voice.active && !liveVoice && !(busy && input.trim()) && (
+          {!voice.active && !liveVoice && !(busy && hasInput) && (
             <>
               {activeSessionId && (
                 <SideQuestionButton onClick={() => setSideOpen((v) => !v)} active={sideOpen} className="rounded-lg max-sm:hidden" />
@@ -2861,7 +3039,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               <MicButton voice={voice} className="rounded-lg" />
             </>
           )}
-          {busy && !!input.trim() && !voice.active && (
+          {busy && !!hasInput && !voice.active && (
             // While it works, typed text is sent into the running task;
             // Stop moves over to where the mic was.
             <button
@@ -2874,18 +3052,18 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             </button>
           )}
           <button
-            onClick={() => { if (busy && !input.trim()) void stop(); else void send(input); }}
-            disabled={busy && !input.trim() ? stopping : (!!uploadError || !isConnected || (!input.trim() && attachments.length === 0))}
-            aria-label={busy && !input.trim() ? (stopping ? tr('ui.home.stoppingResponse') : tr('ui.home.stopResponse')) : tr('ui.home.send')}
+            onClick={() => { if (busy && !hasInput) void stop(); else void send(draft.get()); }}
+            disabled={busy && !hasInput ? stopping : (!!uploadError || !isConnected || (!hasInput && attachments.length === 0))}
+            aria-label={busy && !hasInput ? (stopping ? tr('ui.home.stoppingResponse') : tr('ui.home.stopResponse')) : tr('ui.home.send')}
             className={cn(
               'grid h-11 w-11 flex-none place-items-center rounded-full transition disabled:cursor-not-allowed disabled:opacity-50 hover:brightness-105 md:h-8 md:w-8',
-              busy && !input.trim() ? 'bg-danger text-bg' : 'bg-accent text-accent-foreground',
+              busy && !hasInput ? 'bg-danger text-bg' : 'bg-accent text-accent-foreground',
               voice.active && '!hidden',
             )}
           >
-            {busy && !input.trim() && stopping ? (
+            {busy && !hasInput && stopping ? (
               <svg className="h-4 w-4 animate-spin" viewBox="0 0 24 24" aria-hidden><circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" fill="none" className="opacity-25" /><path d="M4 12a8 8 0 0 1 8-8" stroke="currentColor" strokeWidth="3" fill="none" strokeLinecap="round" /></svg>
-            ) : busy && !input.trim() ? (
+            ) : busy && !hasInput ? (
               <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="1" /></svg>
             ) : (
               <svg aria-hidden width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5M5 12l7-7 7 7" /></svg>
@@ -3122,37 +3300,36 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             className="grid h-11 w-11 flex-none place-items-center rounded-full text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg">
             <svg aria-hidden width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M12 5v14M5 12h14" /></svg>
           </button>
-          <textarea
+          <DraftTextarea
             ref={inputRef}
+            draft={draft}
             rows={1}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
             onPaste={(e) => {
               const imgs = Array.from(e.clipboardData.files || []).filter((f) => f.type.startsWith('image/'));
               if (imgs.length) { e.preventDefault(); void addFiles(imgs); }
             }}
             onKeyDown={(e) => {
               if (e.key === 'Escape' && busy && !stopping) { e.preventDefault(); void stop(); return; }
-              if (isSendKey(e, getSendKey())) { e.preventDefault(); void send(input); }
+              if (isSendKey(e, getSendKey())) { e.preventDefault(); void send(draft.get()); }
             }}
             aria-label={tr('ui.chill.messageYourAssistant')}
             placeholder={busy && question === null ? tr('ui.chill.addSomethingWhileItWorks') : isPhone ? tr('ui.chill.askOrJustTalk') : tr('ui.chill.askAnythingOrJustTalk')}
             className={cn('block max-h-48 min-h-11 min-w-0 flex-1 resize-none bg-transparent px-1.5 py-2.5 text-[16px] text-fg outline-none placeholder:text-fg-dim focus-visible:outline-none', empty && 'sm:text-[18px]')}
           />
-          {busy && !input.trim() ? (
+          {busy && !hasInput ? (
             <button type="button" onClick={() => void stop()} disabled={stopping}
               aria-label={stopping ? tr('ui.home.stoppingResponse') : tr('ui.home.stopResponse')}
               className="grid h-11 w-11 flex-none place-items-center rounded-full bg-fg text-bg transition disabled:opacity-60">
               <svg aria-hidden width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="3" /></svg>
             </button>
-          ) : input.trim() || attachments.length > 0 ? (
-            <button type="button" onClick={() => void send(input)} disabled={!!uploadError || !isConnected}
+          ) : hasInput || attachments.length > 0 ? (
+            <button type="button" onClick={() => void send(draft.get())} disabled={!!uploadError || !isConnected}
               aria-label={tr('ui.home.send')}
               className="grid h-11 w-11 flex-none place-items-center rounded-full bg-accent text-accent-foreground transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-50">
               <svg aria-hidden width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5M5 12l7-7 7 7" /></svg>
             </button>
           ) : null}
-          {!input.trim() && !liveVoice && (
+          {!hasInput && !liveVoice && (
             <>
               <MicButton voice={voice} className="h-11 w-11 flex-none rounded-full md:h-11 md:w-11" />
               <button type="button" onClick={() => setLiveVoice(true)} disabled={!isConnected}
@@ -3215,7 +3392,13 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               onUndoAll={(src) => void chatChanges.act({ action: 'reject', source: src.key })}
             />
           );
-  const approvalCards = approvals.map((a) => a.access ? (
+  const approvalCards = approvals.map((a) => a.answer_on_device ? (
+            <ChatApprovalCard key={a.request_id} approval={a}>
+              <PanelCard tag={tr('ui.home.approval')} title={humanizeToolName(a.tool_name)}
+                subtitle={tr('ui.home.answerOnRunner', { device: a.answer_on_device })}
+                footer={<PanelButton kind="danger" onClick={() => respondApproval(a.request_id, false)}>{tr('ui.home.deny')}</PanelButton>} />
+            </ChatApprovalCard>
+          ) : a.access ? (
             <ChatApprovalCard key={a.request_id} approval={a}>
               <AccessRequestCard
                 access={a.access}

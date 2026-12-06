@@ -764,6 +764,39 @@ describe('final accessibility contracts', () => {
     expect(screen.getByRole('button', { name: 'More actions' })).toBeInTheDocument();
   });
 
+  it('shows the effective home on mobile and allows reassignment when the former home left', async () => {
+    harness.resources.set('/tasks/task-1', { data: { id: 'task-1', title: 'Task',
+      home_device: 'removed', effective_home_device: 'laptop' } });
+    harness.resources.set('/tasks/task-1/runs', { data: [] });
+    harness.resources.set('/sessions/tasks/task-1', { data: [] });
+    harness.resources.set('/devices', { data: { mine: true, grouped: true, devices: [
+      { id: 'laptop', name: 'Laptop', this: true }, { id: 'removed', removed_at: 'yesterday' },
+    ] } });
+    renderTaskDetail();
+
+    const select = screen.getByRole('combobox', { name: 'Runs on' });
+    expect(select.closest('label')).not.toHaveClass('sr-only', 'hidden');
+    expect(select).toHaveDisplayValue('Laptop (previous home left the group)');
+    await userEvent.selectOptions(select, 'laptop');
+    expect(harness.apiPost).toHaveBeenCalledWith('/tasks/task-1/home', { device: 'laptop' });
+  });
+
+  it('lets the owner assign a home when the legacy assignment is unknown', async () => {
+    harness.resources.set('/tasks/task-1', { data: { id: 'task-1', title: 'Task',
+      home_device: '@unknown', effective_home_device: '@unknown' } });
+    harness.resources.set('/tasks/task-1/runs', { data: [] });
+    harness.resources.set('/sessions/tasks/task-1', { data: [] });
+    harness.resources.set('/devices', { data: { mine: true, grouped: true, devices: [
+      { id: 'laptop', name: 'Laptop', this: true },
+    ] } });
+    renderTaskDetail();
+
+    const select = screen.getByRole('combobox', { name: 'Runs on' });
+    expect(select).toHaveDisplayValue('Choose a home device');
+    await userEvent.selectOptions(select, 'laptop');
+    expect(harness.apiPost).toHaveBeenCalledWith('/tasks/task-1/home', { device: 'laptop' });
+  });
+
   it('renders a durable queued run as waiting and cancellable', async () => {
     harness.resources.set('/tasks/task-1', {
       data: { id: 'task-1', title: 'Task', status: 'in_progress' },
@@ -2113,8 +2146,8 @@ describe('final accessibility contracts', () => {
   it('keeps Login loading text plain and announces it from a sibling live region', async () => {
     harness.apiPost.mockReturnValueOnce(new Promise(() => undefined));
     renderRoute(<Login />);
-    await userEvent.type(screen.getByRole('textbox', { name: 'EMAIL' }), 'test@example.com');
-    await userEvent.type(screen.getByLabelText('PASSWORD'), 'password123');
+    await userEvent.type(await screen.findByRole('textbox', { name: 'Email' }), 'test@example.com');
+    await userEvent.type(screen.getByLabelText('Password'), 'password123');
 
     await userEvent.click(screen.getByRole('button', { name: /Sign in/ }));
 
@@ -2158,7 +2191,8 @@ describe('final accessibility contracts', () => {
     harness.resources.set('/tasks/task-1', { data: { id: 'task-1', title: 'Task', status: 'pending' } });
     harness.resources.set('/tasks/task-1/runs', { data: [] });
     harness.resources.set('/sessions/tasks/task-1', { data: [] });
-    harness.apiGet.mockReturnValueOnce(new Promise(() => undefined));
+    harness.apiGet.mockImplementation((path: string) => path === '/tasks/start/task-1'
+      ? new Promise(() => undefined) : Promise.resolve({ data: [] }));
     renderTaskDetail();
 
     await userEvent.click(screen.getByRole('button', { name: '▶ Run' }));

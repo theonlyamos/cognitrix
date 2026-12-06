@@ -151,3 +151,99 @@ async def remove_device(device_id: str, ctx: AuthContext = Depends(jwt_only)) ->
     user_id = _user(ctx)
     await _call(service().remove(user_id, device_id))
     return await _view(user_id)
+
+
+# -- Use this device as a computer from the group's other devices ----------------
+
+
+class ComputerBody(BaseModel):
+    folders: list[dict[str, Any]] | None = Field(default=None, max_length=50)
+    powers: list[str] | None = Field(default=None, max_length=8)
+    paused: bool | None = None
+
+
+async def _lender(user_id: str) -> None:
+    """Only the group's person, and only where they may run things on this
+    install as themselves: a single-person install or its admin."""
+    from cognitrix.devices import provider_keys
+
+    svc = service()
+    group = svc.home.group()
+    if not group or group.get('removed'):
+        raise HTTPException(status_code=409, detail='Pair another device first.')
+    await _call(_owner_only(user_id))
+    if not await provider_keys.may_share(user_id):
+        raise HTTPException(status_code=403, detail='Only an admin can lend this install to their devices.')
+
+
+@my_devices_api.get('/computer')
+async def get_computer(ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    from cognitrix.devices import computer
+
+    await _lender(_user(ctx))
+    return computer.settings()
+
+
+@my_devices_api.put('/computer')
+async def put_computer(body: ComputerBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    from cognitrix.devices import computer
+
+    user_id = _user(ctx)
+    await _lender(user_id)
+    try:
+        # On the loop: the group's devices are told of the change from here.
+        out = computer.save_settings(folders=body.folders, powers=body.powers, paused=body.paused)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    from cognitrix import audit
+
+    folders = ', '.join(f"{f['path']}{'' if f['writable'] else ' (read only)'}" for f in out['folders']) or 'none'
+    audit.record('settings', 'Changed what this device lends to the device group as a computer',
+                 user_id=user_id, actor=str(getattr(ctx.user, 'email', '') or ''), outcome='ok',
+                 detail=f"Folders: {folders}. Allows: {', '.join(out['powers']) or 'nothing'}."
+                        f"{' Paused.' if out['paused'] else ''}"[:500])
+    return out
+
+
+# -- Runs on: which device of the group runs a chat's turns ---------------------
+
+
+class RunsOnBody(BaseModel):
+    # A device id of the group, or null/'' for the device a message is sent from.
+    device: str | None = Field(default=None, max_length=64)
+
+
+async def _runs_on_view(session) -> dict[str, Any]:
+    from cognitrix.devices import turns
+
+    held = turns.held_elsewhere(session)
+    target = session.runs_on if turns.can_run_on_device(session) else None
+    return {'runs_on': target, 'running_on': held,
+            'running_on_name': turns.name_of(held) if held else None}
+
+
+@my_devices_api.get('/chats/{session_id}/runs-on')
+async def get_runs_on(session_id: str, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    from cognitrix.api.routes.sessions import _load_authorized_session
+
+    _, session = await _load_authorized_session(session_id, ctx)
+    return await _runs_on_view(session)
+
+
+@my_devices_api.put('/chats/{session_id}/runs-on')
+async def put_runs_on(session_id: str, body: RunsOnBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    """Run this chat's turns on another device of the person's group (from
+    its next message), or null to run them where each message is sent from."""
+    from cognitrix.api.routes.sessions import _load_authorized_session
+    from cognitrix.devices import turns
+
+    _, session = await _load_authorized_session(session_id, ctx)
+    if str(getattr(session, 'user_id', '') or '') != _user(ctx):
+        raise HTTPException(status_code=403, detail='Only the chat\'s owner can move it to another device.')
+    try:
+        picked = turns.validate_pick(session, body.device)
+    except ValueError as exc:
+        status = 404 if turns.can_run_on_device(session) and body.device not in turns.members() else 400
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+    await session.set_runs_on(picked)
+    return await _runs_on_view(session)
