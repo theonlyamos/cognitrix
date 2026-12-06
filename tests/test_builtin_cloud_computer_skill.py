@@ -129,7 +129,7 @@ def test_skill_gives_the_machine_chrome_for_agents():
     for unit in ('cognitrix-screen', 'cognitrix-wm', 'cognitrix-chrome', 'cognitrix-vnc', 'cognitrix-novnc',
                  'cognitrix-audio'):
         assert f'# {unit}.service' in body
-    assert '-listen "$(tailscale ip -4)"' in body
+    assert '-listen "$ip"' in body
     assert '"cognitrix-${tag#v}/browser-extension"' in body
     assert (SKILL.parents[4] / 'browser-extension' / 'manifest.json').is_file()
 
@@ -146,3 +146,16 @@ def test_skill_installs_the_sandbox_tools():
         assert tool in dockerfile, tool
         assert tool in body, tool
     assert 'Not optional' in body
+
+
+def test_vnc_and_novnc_listen_on_the_tailnet_address_only():
+    """VNC (5900) and noVNC (6080) bind the tailnet address, and refuse to start without one,
+    since an empty address would mean every interface."""
+    body = SKILL.read_text(encoding='utf-8')
+    guard = 'ip=$(tailscale ip -4 | head -n1); [ -n "$ip" ] || exit 1;'
+    vnc = next(line for line in body.splitlines() if 'exec x11vnc' in line)
+    novnc = next(line for line in body.splitlines() if 'exec websockify' in line)
+    assert guard in vnc and '-listen "$ip"' in vnc
+    assert guard in novnc and '"$ip:6080" "$ip:5900"' in novnc
+    for line in (vnc, novnc):
+        assert '0.0.0.0' not in line and ' 6080 ' not in line and '-localhost' not in line

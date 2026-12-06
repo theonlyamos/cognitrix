@@ -302,7 +302,7 @@ through the tailnet when they want to watch or step in.
    After=cognitrix-screen.service tailscaled.service
    [Service]
    User=cognitrix
-   ExecStart=/bin/sh -c 'exec x11vnc -display :99 -rfbauth "$HOME/.vnc/passwd" -listen "$(tailscale ip -4)" -forever -shared'
+   ExecStart=/bin/sh -c 'ip=$(tailscale ip -4 | head -n1); [ -n "$ip" ] || exit 1; exec x11vnc -display :99 -rfbauth "$HOME/.vnc/passwd" -listen "$ip" -forever -shared'
    Restart=always
    RestartSec=10
    [Install]
@@ -314,7 +314,7 @@ through the tailnet when they want to watch or step in.
    After=cognitrix-vnc.service
    [Service]
    User=cognitrix
-   ExecStart=/bin/sh -c 'ip=$(tailscale ip -4); exec websockify --web /usr/share/novnc "$ip:6080" "$ip:5900"'
+   ExecStart=/bin/sh -c 'ip=$(tailscale ip -4 | head -n1); [ -n "$ip" ] || exit 1; exec websockify --web /usr/share/novnc "$ip:6080" "$ip:5900"'
    Restart=always
    RestartSec=10
    [Install]
@@ -336,7 +336,8 @@ through the tailnet when they want to watch or step in.
    Then `sudo systemctl daemon-reload && sudo systemctl enable --now cognitrix-audio cognitrix-screen
    cognitrix-wm cognitrix-chrome cognitrix-vnc cognitrix-novnc`. `-listen` and the tailnet address in
    websockify keep VNC (5900) and the web viewer (6080) on the tailnet only: never open either port to the
-   internet. The person watches in any browser on the tailnet at `http://<machine>:6080/vnc.html` (the
+   internet. Both stop (and retry) while the machine has no tailnet address, rather than fall back to
+   every address. The person watches in any browser on the tailnet at `http://<machine>:6080/vnc.html` (the
    VNC password from step 2), or with a VNC viewer at `<machine>:5900`. Add
    `Environment=PULSE_SERVER=unix:/run/cognitrix-pulse/native` to the `cognitrix` service too, so apps
    agents open (Firefox among them) have sound. `--password-store=basic` keeps Chrome from waiting on a desktop keyring the VM doesn't
