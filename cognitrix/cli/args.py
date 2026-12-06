@@ -102,6 +102,11 @@ def get_arguments():
 
     add_connect_parser(subparsers)
 
+    # Add this install to the person's device group (cognitrix/devices).
+    from cognitrix.devices.cli import add_parser as add_pair_parser
+
+    add_pair_parser(subparsers)
+
     # The message board from any agent that can run a command (cognitrix/board/cli.py).
     from cognitrix.board.cli import add_parser as add_board_parser
 
