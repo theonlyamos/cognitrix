@@ -104,13 +104,15 @@ function DeviceRow({ device, onChange, onRemove }: { device: PairedDevice; onCha
       )}
       {open && (
         <div className="mt-3 space-y-3 rounded-lg border border-line bg-panel-2/50 p-3">
-          <div>
-            <label className="mb-1 block text-[12px] text-fg-dim" htmlFor={`pc-name-${device.id}`}>{tr('ui.computers.name')}</label>
-            <div className="flex gap-2">
-              <input id={`pc-name-${device.id}`} value={name} maxLength={80} onChange={(e) => setName(e.target.value)} className={inputClass} />
-              <button type="button" onClick={() => void save()} disabled={busy || !name.trim() || name.trim() === device.name} className={buttonClass}>{tr('ui.computers.save')}</button>
+          {!device.group && (
+            <div>
+              <label className="mb-1 block text-[12px] text-fg-dim" htmlFor={`pc-name-${device.id}`}>{tr('ui.computers.name')}</label>
+              <div className="flex gap-2">
+                <input id={`pc-name-${device.id}`} value={name} maxLength={80} onChange={(e) => setName(e.target.value)} className={inputClass} />
+                <button type="button" onClick={() => void save()} disabled={busy || !name.trim() || name.trim() === device.name} className={buttonClass}>{tr('ui.computers.save')}</button>
+              </div>
             </div>
-          </div>
+          )}
           <div>
             <div className="mb-1 text-[12px] text-fg-dim">{tr('ui.computers.foldersSharedOnThisPc')}</div>
             {device.folders.length ? (
@@ -125,19 +127,24 @@ function DeviceRow({ device, onChange, onRemove }: { device: PairedDevice; onCha
             ) : (
               <p className="text-[12.5px] text-fg-dim">{tr('ui.computers.noFoldersYet')}</p>
             )}
-            <p className="mt-1.5 text-[11.5px] leading-snug text-fg-dim">{tr('ui.computers.foldersAndPermissionsAreChanged')}</p>
+            <p className="mt-1.5 text-[11.5px] leading-snug text-fg-dim">
+              {device.group ? tr('ui.computers.groupDeviceNote') : tr('ui.computers.foldersAndPermissionsAreChanged')}
+            </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2 border-t border-line pt-3">
-            {confirmUnpair ? (
-              <>
-                <span className="flex-1 text-[12.5px]">{tr('ui.computers.unpairNameAgentsLose', { name: device.name })}</span>
-                <button type="button" onClick={() => setConfirmUnpair(false)} className={quietButtonClass}>{tr('ui.computers.cancel')}</button>
-                <button type="button" onClick={() => void unpair()} disabled={busy} className={cn(buttonClass, 'border-danger/40 text-danger-ink')}>{tr('ui.computers.unpair')}</button>
-              </>
-            ) : (
-              <button type="button" onClick={() => setConfirmUnpair(true)} className={cn(quietButtonClass, 'text-danger-ink')}>{tr('ui.computers.unpairThisPc')}</button>
-            )}
-          </div>
+          {/* One of the person's own devices: renamed and removed in Settings › Devices, not unpaired here. */}
+          {!device.group && (
+            <div className="flex flex-wrap items-center gap-2 border-t border-line pt-3">
+              {confirmUnpair ? (
+                <>
+                  <span className="flex-1 text-[12.5px]">{tr('ui.computers.unpairNameAgentsLose', { name: device.name })}</span>
+                  <button type="button" onClick={() => setConfirmUnpair(false)} className={quietButtonClass}>{tr('ui.computers.cancel')}</button>
+                  <button type="button" onClick={() => void unpair()} disabled={busy} className={cn(buttonClass, 'border-danger/40 text-danger-ink')}>{tr('ui.computers.unpair')}</button>
+                </>
+              ) : (
+                <button type="button" onClick={() => setConfirmUnpair(true)} className={cn(quietButtonClass, 'text-danger-ink')}>{tr('ui.computers.unpairThisPc')}</button>
+              )}
+            </div>
+          )}
           {error && <p role="alert" className="text-[12px] text-danger-ink">{error}</p>}
         </div>
       )}

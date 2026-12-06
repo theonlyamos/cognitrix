@@ -78,6 +78,13 @@ export interface FoundDevice {
 const runsOnSaves = new Map<string, Promise<RunsOn>>();
 export const pendingRunsOnSave = (sessionId: string) => runsOnSaves.get(sessionId);
 
+/** This device lent to the group's other devices as a computer (Use as a computer). */
+export interface LentComputer {
+  folders: { path: string; writable: boolean }[];
+  powers: ('files' | 'commands' | 'apps')[];
+  paused: boolean;
+}
+
 export const devicesApi = {
   status: async () => (await api.get<DevicesStatus>('/devices')).data,
   updateThis: async (body: { name?: string; public_address?: string }) =>
@@ -95,6 +102,8 @@ export const devicesApi = {
   /** ``untold``: devices that weren't online to hear it (remove this one there). */
   leave: async () => (await api.post<DevicesStatus & { untold?: string[] }>('/devices/leave')).data,
   remove: async (id: string) => (await api.delete<DevicesStatus>(`/devices/${encodeURIComponent(id)}`)).data,
+  computer: async () => (await api.get<LentComputer>('/devices/computer')).data,
+  setComputer: async (body: Partial<LentComputer>) => (await api.put<LentComputer>('/devices/computer', body)).data,
   /** Which device runs a chat's turns ("Runs on"), and one running a turn of it now. */
   runsOn: async (sessionId: string) => {
     await pendingRunsOnSave(sessionId)?.catch(() => {});

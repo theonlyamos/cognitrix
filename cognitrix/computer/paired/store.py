@@ -483,7 +483,10 @@ async def devices_of(user_id: str) -> list[Any]:
     from cognitrix.models.paired_device import PairedDevice
 
     rows = await PairedDevice.find({'user_id': str(user_id)}) or []
-    return sorted(rows, key=lambda d: str(d.paired_at or ''))
+    from cognitrix.devices import computer as group_computer
+
+    # Online devices of the person's device group that lend themselves.
+    return sorted(rows, key=lambda d: str(d.paired_at or '')) + group_computer.records(user_id)
 
 
 async def device_of(user_id: Any, device_id: Any):
@@ -492,6 +495,10 @@ async def device_of(user_id: Any, device_id: Any):
 
     if not user_id or not device_id:
         return None
+    from cognitrix.devices import computer as group_computer
+
+    if group_computer.is_group_device(device_id):
+        return await group_computer.lookup(user_id, device_id)
     device = await PairedDevice.find_one({'id': str(device_id)})
     if device is None or str(device.user_id) != str(user_id):
         return None
@@ -539,6 +546,8 @@ def view(device: Any) -> dict[str, Any]:
         'last_seen_at': now_stamp() if conn is not None else device.last_seen_at,
         'tailnet_node': str(getattr(device, 'tailnet_node', '') or ''),
         'client': BROWSER if is_browser(device) else 'pc',
+        # One of the person's own devices, lent from Settings › Devices there.
+        'group': str(getattr(device, 'client', '') or '') == 'device',
         'sites': _sites(device, conn),
         'any_site': browser and bool(conn.any_site if conn is not None else getattr(device, 'any_site', False)),
     }
@@ -554,8 +563,12 @@ def _sites(device: Any, conn: Any) -> list[str]:
 async def rename_device(user_id: Any, device_id: Any, name: str):
     """Give the person's own PC a new name; None when it isn't theirs."""
     from cognitrix.computer.paired.hub import hub
+    from cognitrix.devices import computer as group_computer
     from cognitrix.models.paired_device import PairedDevice
 
+    if group_computer.is_group_device(device_id):
+        raise PairingError('group_device', 'That is one of your devices: rename or remove it in Settings › Devices.',
+                           409)
     device = await device_of(user_id, device_id)
     if device is None:
         return None
@@ -575,8 +588,12 @@ async def unpair_device(user_id: Any, device_id: Any, actor: str = ''):
     None when it isn't theirs."""
     from cognitrix import audit
     from cognitrix.computer.paired.hub import hub
+    from cognitrix.devices import computer as group_computer
     from cognitrix.models.paired_device import PairedDevice
 
+    if group_computer.is_group_device(device_id):
+        raise PairingError('group_device', 'That is one of your devices: rename or remove it in Settings › Devices.',
+                           409)
     device = await device_of(user_id, device_id)
     if device is None:
         return None

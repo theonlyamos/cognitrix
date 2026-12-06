@@ -195,6 +195,8 @@ async def places_for(user: Any, session: Any, agent: Any, request: Any) -> dict[
         if is_browser(device):
             continue
         info = view(device)
+        if info.get('group'):
+            continue  # one of the person's own devices lends folders and commands, never a terminal
         reason = ''
         if not info['online']:
             reason = f"{device.name} is offline."

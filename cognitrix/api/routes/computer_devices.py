@@ -151,7 +151,10 @@ async def rename_device(device_id: str, body: RenameBody, ctx: AuthContext = Dep
 @devices_api.delete('/{device_id}')
 async def unpair_device(device_id: str, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
     from cognitrix.computer.paired import store
-    device = await store.unpair_device(_user_id(ctx), device_id, actor=str(getattr(ctx.user, 'email', '') or ''))
+    try:
+        device = await store.unpair_device(_user_id(ctx), device_id, actor=str(getattr(ctx.user, 'email', '') or ''))
+    except store.PairingError as exc:
+        raise _pairing_error(exc) from None
     if device is None:
         raise HTTPException(status_code=404, detail='No such PC')
     return {'ok': True}
@@ -283,6 +286,11 @@ async def relay_call(request: Request) -> dict[str, Any]:
         # A worker without Tailscale of its own (cognitrix/tailscale/devices.py).
         from cognitrix.tailscale import devices as tailnet_devices
         return await tailnet_devices.serve(str(data['op']), data)
+    if data.get('op') == 'group_device':
+        # A task worker resolving a group device lent to this person (devices/computer.py).
+        from cognitrix.devices import computer as group_computer
+        row = group_computer.record(str(data.get('user_id') or ''), str(data.get('device_id') or ''))
+        return {'device': group_computer.record_fields(row)}
     hub.serving = True
     device_id = str(data.get('device_id') or '')
     if data.get('op') == 'status':
