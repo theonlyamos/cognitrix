@@ -2017,7 +2017,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.computerChip.sandbox": "Sandbox",
   "ui.computerChip.theAgentsOwnComputerSafe": "El equipo propio de los agentes, aparte del tuyo",
   "ui.computerChip.unknownPc": "PC sin vincular",
-  "ui.computerChip.usualComputer": "Equipo habitual",
+  "ui.computerChip.usualComputer": "Este equipo",
   "ui.computerChip.whereThisAgentNormallyWorks": "Donde este agente trabaja normalmente",
   "ui.computerChip.whichComputerThisChatWorks": "Qué equipo usan los comandos y archivos de este chat",
   "ui.computerChip.workOn": "Trabajar en",

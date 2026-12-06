@@ -2016,7 +2016,7 @@ const uiEn = {
   "ui.computerChip.sandbox": "Sandbox",
   "ui.computerChip.theAgentsOwnComputerSafe": "The agents' own computer, apart from yours",
   "ui.computerChip.unknownPc": "Unpaired PC",
-  "ui.computerChip.usualComputer": "Usual computer",
+  "ui.computerChip.usualComputer": "This Computer",
   "ui.computerChip.whereThisAgentNormallyWorks": "Where this agent normally works",
   "ui.computerChip.whichComputerThisChatWorks": "Which computer this chat's commands and files use",
   "ui.computerChip.workOn": "Work on",

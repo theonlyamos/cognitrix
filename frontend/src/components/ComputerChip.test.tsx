@@ -20,7 +20,7 @@ describe('ComputerChip', () => {
     expect(onChange).toHaveBeenCalledWith('d1');
   });
 
-  it('names the picked PC and goes back to the usual computer', () => {
+  it('names the picked PC and goes back to This Computer', () => {
     const onChange = vi.fn();
     render(<ComputerChip devices={[pc()]} value="d1" onChange={onChange} usualIsSandbox onPair={() => {}} />);
     fireEvent.click(screen.getByRole('button', { name: 'Computer: Work laptop' }));
@@ -39,7 +39,7 @@ describe('ComputerChip', () => {
   it('offers pairing a computer', () => {
     const onPair = vi.fn();
     render(<ComputerChip devices={[pc()]} value={null} onChange={() => {}} usualIsSandbox={false} onPair={onPair} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Computer: Usual computer' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Computer: This Computer' }));
     fireEvent.click(screen.getByRole('menuitem', { name: /Pair a computer/ }));
     expect(onPair).toHaveBeenCalled();
   });
