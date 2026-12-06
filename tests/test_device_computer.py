@@ -117,3 +117,55 @@ async def test_cognitrix_pair_shows_a_code_and_joins_with_it(two, monkeypatch, c
     assert 'Laptop' in capsys.readouterr().out
     # Already in a group now: told, not joined again.
     assert await cli._join(sb, 'user-b', f'127.0.0.1:{sa.port}', 'ABCD2345', False) == 1  # noqa: SLF001
+
+
+async def test_a_task_worker_finds_a_lent_device_through_the_web_process(lent, monkeypatch):
+    """Device sync runs only in the web process: a worker asks it (relay)."""
+    from cognitrix.computer.paired import relay, turn
+
+    a, b, sa, sb, shared = lent
+    vps = computer.PREFIX + sb.home.identity().id
+    computer.save_settings(folders=[{'path': str(shared)}], powers=['files'], svc=sb)
+    await _until(lambda: hub.get(vps))
+    owner = sa.engine.owner
+    asked = []
+
+    async def web_process(op, payload, timeout=30.0):
+        # What the web process answers (api/routes/computer_devices.py relay).
+        asked.append(op)
+        if op == 'group_device':
+            row = computer.record(payload['user_id'], payload['device_id'])
+            return {'device': computer.record_fields(row)}
+        if op == 'status':
+            from cognitrix.computer.paired.hub import status
+            monkeypatch.setattr(hub, 'serving', True)
+            try:
+                return await status(payload['device_id'])
+            finally:
+                monkeypatch.setattr(hub, 'serving', False)
+        return None
+
+    # In the worker: no sync service, the hub isn't served here.
+    real = service_module._service
+    monkeypatch.setattr(hub, 'serving', False)
+
+    async def worker_view(user):
+        monkeypatch.setattr(service_module, '_service', None)
+        try:
+            return await turn.device_view(user, vps)
+        finally:
+            monkeypatch.setattr(service_module, '_service', real)
+
+    async def via_web(op, payload, timeout=30.0):
+        monkeypatch.setattr(service_module, '_service', real)
+        try:
+            return await web_process(op, payload, timeout)
+        finally:
+            monkeypatch.setattr(service_module, '_service', None)
+
+    monkeypatch.setattr(relay, 'send', via_web)
+    view = await worker_view(owner)
+    assert view is not None and view['id'] == vps and view['online'] and view['powers'] == ['files']
+    assert 'group_device' in asked
+    # Someone else's: not found there either.
+    assert await worker_view('someone-else') is None

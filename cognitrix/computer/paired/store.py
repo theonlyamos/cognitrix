@@ -498,7 +498,7 @@ async def device_of(user_id: Any, device_id: Any):
     from cognitrix.devices import computer as group_computer
 
     if group_computer.is_group_device(device_id):
-        return group_computer.record(user_id, device_id)
+        return await group_computer.lookup(user_id, device_id)
     device = await PairedDevice.find_one({'id': str(device_id)})
     if device is None or str(device.user_id) != str(user_id):
         return None

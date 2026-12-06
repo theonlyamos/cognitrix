@@ -286,6 +286,30 @@ def records(user_id: Any) -> list[Any]:
     return out
 
 
+async def lookup(user_id: Any, device_id: Any) -> Any:
+    """``record``, also from a task worker: device sync runs only in the web
+    process, so a worker asks it (signed relay) for the owner's device."""
+    from cognitrix.computer.paired.hub import hub
+
+    if _svc() is not None or hub.serving:
+        return record(user_id, device_id)
+    from cognitrix.computer.paired import relay
+
+    try:
+        reply = await relay.send('group_device', {'user_id': str(user_id or ''), 'device_id': str(device_id or '')},
+                                 timeout=10)
+    except Exception:  # noqa: BLE001 - no web process to ask: not known here
+        logger.debug('Could not ask the web process about %s', device_id, exc_info=True)
+        return None
+    row = reply.get('device') if isinstance(reply, dict) else None
+    return SimpleNamespace(**row) if isinstance(row, dict) and row.get('id') == str(device_id) else None
+
+
+def record_fields(row: Any) -> dict[str, Any] | None:
+    """A record as plain fields, for the relay."""
+    return dict(vars(row)) if row is not None else None
+
+
 def record(user_id: Any, device_id: Any) -> Any:
     from cognitrix.computer.paired.hub import hub
 
