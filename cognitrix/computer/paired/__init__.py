@@ -1,23 +1,23 @@
-"""Paired computers: a person's own PC that their agents can work on.
+"""Computers a chat can work on, and linked browsers.
 
-A web user pairs a PC once. A small connector on the PC (the desktop app, or
-``cognitrix connect``) keeps one outgoing WebSocket open to the server, so the
-PC needs no open ports. When a chat is set to that PC, the shell and file
-tools (Bash, Bash Output, Kill Shell, Read, Write, Edit, Glob, Grep) run there
-instead of on the server, inside the folders the PC's owner shared.
+A chat's computer is one of the person's own devices that lends itself
+(cognitrix/devices/computer.py, ``dev:<device id>``): the shell and file tools
+(Bash, Bash Output, Kill Shell, Read, Write, Edit, Glob, Grep) and the window
+tools run there instead of here, inside the folders its owner shared, over the
+device group's own connection. A linked browser (the Cognitrix extension,
+cognitrix/browser) connects to this server with a token of its own.
 
-The limits live on the PC: the connector only runs a tool when the owner
-switched its power on (files, commands) and only inside the shared folders.
-Approvals still happen in the chat, before the call is sent.
+The limits live on the lending device: it only runs a tool when its owner
+switched the power on (files, commands, apps) and only inside the shared
+folders. Approvals still happen in the chat, before the call is sent.
 
-- ``hub.py``: the server side, one connection per online PC.
-- ``turn.py``: which PC a chat turn uses, and sending tool calls to it.
-- ``connector.py``: the PC side.
+- ``hub.py``: one connection per online computer or browser.
+- ``turn.py``: which computer a chat turn uses, and sending tool calls to it.
+- ``connector.py``: running a call on the lending device.
 """
 from __future__ import annotations
 
 import hashlib
-import hmac
 import secrets
 from typing import Any
 
@@ -31,17 +31,12 @@ PROTOCOL = 1
 FILES = 'files'
 COMMANDS = 'commands'
 APPS = 'apps'  # work in app windows on the PC's own screen, in the background
-TASKS = 'tasks'  # the other way round: this PC may hand tasks to the web account
-# The person opens a terminal on this PC from the web app (cognitrix/terminals).
-# A full shell as the PC's user: it starts in a shared folder but isn't kept
-# in one, so it is its own switch, off unless switched on.
-TERMINAL = 'terminal'
 # A linked browser (the Cognitrix extension, cognitrix/browser) is a paired
 # device too. Its powers: the person may send pages they are looking at, and
 # (later) agents may act in tabs on sites the person allowed.
 PAGE = 'page'
 ACT = 'act'
-POWERS = (FILES, COMMANDS, APPS, TASKS, PAGE, ACT, TERMINAL)
+POWERS = (FILES, COMMANDS, APPS, PAGE, ACT)
 BROWSER_POWERS = (PAGE, ACT)
 
 # PairedDevice.client: what kind of device it is.
@@ -99,14 +94,6 @@ def new_token() -> str:
 
 def hash_token(token: str) -> str:
     return hashlib.sha256(str(token).encode('utf-8')).hexdigest()
-
-
-def proof_of(token_hash: str, device_id: str, nonce: str, address: str) -> str:
-    """What a server answers to show a paired PC it is the server that PC paired
-    with: only the two of them can work it out (the server keeps the token's
-    hash, the PC the token), and it is good for one question at one address."""
-    message = '|'.join(('cognitrix-same-server', str(device_id), str(nonce), str(address)))
-    return hmac.new(str(token_hash).encode('utf-8'), message.encode('utf-8'), hashlib.sha256).hexdigest()
 
 
 def new_code() -> str:

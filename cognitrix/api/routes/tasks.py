@@ -735,7 +735,12 @@ async def save_task(request: Request, task: Task, background_tasks: BackgroundTa
         from cognitrix.computer.paired.store import device_of, powers_of
         device = await device_of(task.owner_id, task.computer)
         if device is None:
-            raise HTTPException(status_code=422, detail='That PC is not one of yours.')
+            # Saved before it was unlinked (or a PC paired before device groups): say so, since the
+            # form sends the saved one back unchanged.
+            kept = stored is not None and str(getattr(stored, 'computer', '') or '') == str(task.computer)
+            raise HTTPException(status_code=422, detail=(
+                "The computer saved for this task isn't linked with Cognitrix any more. Pick another one."
+                if kept else 'That computer is not one of yours.'))
         if is_browser(device):
             from cognitrix.browser import companion_on
             if not companion_on() or ACT not in powers_of(device):

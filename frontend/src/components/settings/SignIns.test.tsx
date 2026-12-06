@@ -70,7 +70,7 @@ describe('SignInsSettings', () => {
     render(<SignInsSettings />);
     fireEvent.click(await screen.findByRole('button', { name: 'Get a code' }));
     expect(await screen.findByText('KXRT-4M9P')).toBeInTheDocument();
-    expect(screen.getByText('cognitrix connect https://cx.example.com --code KXRT-4M9P')).toBeInTheDocument();
+    expect(screen.queryByText(/cognitrix connect/)).not.toBeInTheDocument();
     expect(screen.getByRole('img', { name: 'QR code to sign in on a phone' }).innerHTML).toContain('<svg');
     await vi.advanceTimersByTimeAsync(4100);
     expect(await screen.findByText('Firefox on Linux')).toBeInTheDocument();

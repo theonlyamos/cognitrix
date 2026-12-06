@@ -251,7 +251,7 @@ jobs:
           gh release upload "${{ github.event.release.tag_name }}" "${files[@]}" --clobber --repo "${{ github.repository }}"
 
   # The engine on its own, for Linux machines without a desktop (servers, cloud
-  # VMs): `cognitrix-engine connect` pairs one as a computer for agents and
+  # VMs): `cognitrix-engine pair` adds one to the device group and
   # `cognitrix-engine engine` serves the app. It skips the desktop app's GTK and
   # WebKit libraries, and builds on manylinux_2_28 (glibc 2.28) so it runs on
   # Ubuntu 20.04+, Debian 10+, RHEL/Rocky/Alma 8+ and Amazon Linux 2023 too.
@@ -291,7 +291,7 @@ jobs:
 
       - name: Smoke-test the engine
         run: |
-          desktop/src-tauri/engine/cognitrix-engine connect --help
+          desktop/src-tauri/engine/cognitrix-engine pair --help
           /opt/engine-venv/bin/python desktop/scripts/smoke_engine.py
 
       - name: Pack the engine

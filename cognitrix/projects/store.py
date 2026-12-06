@@ -109,7 +109,8 @@ async def clean_computer(user_id: str, value: Any) -> str:
 
     device = await device_of(user_id, computer)
     if device is None or is_browser(device):
-        raise ProjectError('unknown_computer', 'That computer is not one of your paired PCs.')
+        raise ProjectError('unknown_computer', "That computer isn't one of your devices that lends itself. "
+                           'Pick another one.')
     return computer
 
 

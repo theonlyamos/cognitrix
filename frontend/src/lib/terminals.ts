@@ -16,7 +16,7 @@ export interface TerminalFolder {
 
 export interface TerminalPlace {
   id: string;
-  kind: 'this_pc' | 'sandbox' | 'pc';
+  kind: 'this_pc' | 'sandbox';
   label: string;
   available: boolean;
   reason: string;

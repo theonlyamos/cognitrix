@@ -50,6 +50,11 @@ def _is_group(device_id: Any) -> bool:
     return is_group_device(device_id)
 
 
+# A task's saved computer that is not one of the person's computers or linked browsers any more.
+GONE = ("Error: The computer saved for this task isn't linked with Cognitrix any more, so this didn't run. "
+        'Tell the person to pick another computer for the task (a device of theirs that lends itself, in '
+        "Settings, Devices, or a linked browser). Don't switch to another computer on your own.")
+
 # What has to happen on one of the person's own devices before it can be worked on.
 GROUP_START = ('Cognitrix has to be running on that device, with a folder shared in its Settings, Devices, '
                '"Use this device as a computer"')
@@ -162,8 +167,8 @@ def device_prompt(device: dict[str, Any]) -> str:
         lines.append(f"{name} is offline or isn't lending itself right now. If the person asks for work there, "
                      f'tell them: {GROUP_START}. Do not move to another computer on your own.')
     elif not device.get('online'):
-        lines.append(f'{name} is offline right now. If the person asks for work there, tell them to start the '
-                     'Cognitrix desktop app (or `cognitrix connect`) on it. Do not move to another computer on your own.')
+        lines.append(f'{name} is offline right now. If the person asks for work there, tell them it is offline. '
+                     'Do not move to another computer on your own.')
     elif device.get('paused'):
         lines.append(f'Agents are paused on {name} right now. Tell the person if you need it.')
     return '\n'.join(lines)
@@ -199,8 +204,8 @@ def _unavailable(code: str, name: str, group: bool = False) -> str:
         return (f"Error: {name} is offline or isn't lending itself, so this didn't run. Tell the person: "
                 f"{GROUP_START}. Don't switch to another computer on your own.")
     if code == 'offline':
-        return (f"Error: {name} is offline, so this didn't run. Tell the person that the Cognitrix desktop app "
-                "(or `cognitrix connect`) has to be running on that PC. Don't switch to another computer on your own.")
+        return (f"Error: {name} is offline, so this didn't run. Tell the person that browser has to be open, with "
+                "the Cognitrix extension linked. Don't switch to another computer on your own.")
     if code == 'paused':
         return f"Error: The person paused agents on {name}, so this didn't run. Ask them to resume it."
     if code == f'no_{COMMANDS}':
@@ -319,13 +324,19 @@ async def wait_before_step(device_id: Any, *, task_id: Any, user_id: Any, run_id
 
     label = _names.get(str(device_id)) or 'The PC'
     device = None
+    looked = False
     try:
         from cognitrix.computer.paired.store import device_of
         device = await device_of(str(user_id), str(device_id)) if user_id else None
+        looked = bool(user_id)
         if device is not None:
             label = device.name or label
     except Exception:
         logger.debug('Could not look up the PC', exc_info=True)
+    if looked and device is None and not _is_group(device_id):
+        # Unlinked since the task was saved, or a PC paired before device groups
+        # (``cognitrix connect``): it can never come online, so nothing is waited for.
+        return GONE
     browser = False
     try:
         from cognitrix.computer.paired import is_browser
@@ -392,8 +403,7 @@ async def _wait_for(device_id: Any, ctx: Any, label: str, *, longest: float | No
                 f'A task waited {int(wait // 60) or 1} minutes for {label} to come online, then stopped using it. '
                 + ('Open that browser, with the Cognitrix extension linked, and run the task again.'
                  if getattr(ctx, 'browser', False) else
-                 f'{GROUP_START}. Then run the task again.' if _is_group(device_id) else
-                 'Start the Cognitrix desktop app (or `cognitrix connect`) on that PC and run the task again.'),
+                 f'{GROUP_START}. Then run the task again.'),
                 task_id=str(ctx.task_id), urgent=True)
     except Exception:
         logger.debug('Could not tell the person the PC stayed offline', exc_info=True)

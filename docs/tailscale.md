@@ -54,7 +54,7 @@ On a server, **Only reachable through Tailscale** makes the server stop listenin
 Off until an admin turns on **Sign in from the tailnet** (Settings › Tailscale). It never signs anyone in by itself after that: each person links their own Tailscale login.
 
 1. Open Cognitrix at the private address on a device that is on the tailnet, and sign in the usual way.
-2. In **Settings › Sign-ins**, under Tailscale, press **Link**. The page shows the Tailscale login it sees for that device, and says what linking means before you confirm. A device that itself signed in with a code in the last day can't link a login, like it can't make a code or approve a PC.
+2. In **Settings › Sign-ins**, under Tailscale, press **Link**. The page shows the Tailscale login it sees for that device, and says what linking means before you confirm. A device that itself signed in with a code in the last day can't link a login, like it can't make a code.
 3. From then on, the sign-in page at the private address shows **Continue as you@example.com**. One click signs you in. It shows in Sign-ins as "Signed in from the tailnet" and can be signed out like any device.
 
 Nothing is linked by matching email addresses: a Tailscale login is tied only to the account that was signed in when its owner linked it. One Tailscale login belongs to one account. A link stops working when you unlink it, when the admin turns the setting off, when the private address is off, or when the account is disabled. Link a login only if it is yours alone: anyone who can use a device signed in to Tailscale as that login can open your account.
@@ -70,9 +70,10 @@ In an App's **Share** dialog there is a **Your tailnet** section while the priva
 - The link only works at the private address, and only while Tailscale says it is them: on every request, not once.
 - "Everyone on your tailnet" also lets in people outside your tailnet whom you shared this machine with in Tailscale: Tailscale names them to the server the same way. "Everyone on this server" still means accounts only.
 
-## Pair a PC over the tailnet
+## Your devices over the tailnet
 
-See [Pair your own PC](pair-your-pc.md#over-tailscale): a PC on the tailnet can find the server by itself and pair without a code.
+Devices of your group find and reach each other over the tailnet too, and **Find nearby devices** lists the
+ones on it: see [Your devices](devices.md).
 
 ## Agents' computers on your tailnet
 
@@ -143,7 +144,7 @@ The private address is https and a real name, so passkeys work there. A passkey 
 
 Three rules keep this safe:
 
-1. **Tailscale's "who is this" headers count only at the tailnet door.** Tailscale adds headers naming the visitor, and says to trust them only on a listener nothing else can reach. The main listener can be reached from the local network, so those headers are stripped from every request that did not come through the tailnet door (`DoorGuard`). The public door strips them too. `identity.py` is the one place that reads them: it is what Apps for your tailnet, signing in from the tailnet and pairing without a code are built on.
+1. **Tailscale's "who is this" headers count only at the tailnet door.** Tailscale adds headers naming the visitor, and says to trust them only on a listener nothing else can reach. The main listener can be reached from the local network, so those headers are stripped from every request that did not come through the tailnet door (`DoorGuard`). The public door strips them too. `identity.py` is the one place that reads them: it is what Apps for your tailnet and signing in from the tailnet are built on.
 2. **Off means off.** When an address is switched off in Settings, its door answers 404 to everything, even if Tailscale has not taken the forwarding down yet. The Tailscale page says so while it keeps trying to remove it.
 3. **A request through a door never counts as this computer.** Its caller address is the one Tailscale forwarded and is never a loopback address, so nothing that trusts "the same machine" (the desktop app's passkey step, linking the PC) can be reached from outside.
 
