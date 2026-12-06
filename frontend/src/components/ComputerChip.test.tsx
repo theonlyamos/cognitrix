@@ -36,11 +36,11 @@ describe('ComputerChip', () => {
     expect(onChange).toHaveBeenCalledWith(null);
   });
 
-  it('offers pairing a computer', () => {
+  it('offers adding a computer', () => {
     const onPair = vi.fn();
     render(<ComputerChip devices={[pc()]} value={null} onChange={() => {}} usualIsSandbox={false} onPair={onPair} />);
     fireEvent.click(screen.getByRole('button', { name: 'Computer: Usual computer' }));
-    fireEvent.click(screen.getByRole('menuitem', { name: /Pair a computer/ }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Add a computer/ }));
     expect(onPair).toHaveBeenCalled();
   });
 

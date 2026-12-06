@@ -22,7 +22,7 @@ def _fresh_manager(monkeypatch):
     from cognitrix.terminals import manager as mod
     fresh = mod.Manager()
     monkeypatch.setattr(mod, 'manager', fresh)
-    for name in ('cognitrix.terminals.places', 'cognitrix.terminals.pc', 'cognitrix.api.routes.terminals'):
+    for name in ('cognitrix.terminals.places', 'cognitrix.api.routes.terminals'):
         module = sys.modules.get(name) or __import__(name, fromlist=['manager'])
         monkeypatch.setattr(module, 'manager', fresh)
     yield fresh
@@ -264,38 +264,19 @@ def test_this_pc_only_in_the_desktop_app_from_this_pc(monkeypatch):
     assert places.this_pc_allowed(_request(headers={}), native=True)[0] is True
 
 
-def test_places_list_sandbox_and_paired_pcs(monkeypatch, tmp_path):
-    from cognitrix.computer.paired import COMMANDS, TERMINAL, store
+def test_places_list_the_sandbox(monkeypatch):
     from cognitrix.computer.sandbox import client
     from cognitrix.terminals import places
 
     monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
     monkeypatch.setattr(client, 'sandbox_mode', lambda: 'docker')
-    devices = [SimpleNamespace(id='d1', name='Laptop'), SimpleNamespace(id='d2', name='Old PC'),
-               SimpleNamespace(id='d3', name='Browser')]
-    info = {
-        'd1': {'online': True, 'paused': False, 'powers': [TERMINAL],
-               'folders': [{'path': str(tmp_path), 'writable': True}, {'path': '/ro', 'writable': False}],
-               'platform': 'linux'},
-        # Commands alone don't open terminals: a shell isn't kept in the shared folders.
-        'd2': {'online': True, 'paused': False, 'powers': [COMMANDS], 'folders': []},
-    }
-
-    async def devices_of(user_id):
-        return devices
-
-    monkeypatch.setattr(store, 'devices_of', devices_of)
-    monkeypatch.setattr(store, 'is_browser', lambda d: d.id == 'd3')
-    monkeypatch.setattr(store, 'view', lambda d: info[d.id])
 
     agent = SimpleNamespace(id='a1', name='Ada', folders=[])
     found = asyncio.run(places.places_for(SimpleNamespace(id='u1'), None, agent, _request()))
     by_id = {p['id']: p for p in found['places']}
     assert 'this_pc' not in by_id  # not the desktop app
     assert by_id['sandbox']['available'] and by_id['sandbox']['label'] == "Ada's sandbox"
-    assert by_id['pc:d1']['available'] and [f['path'] for f in by_id['pc:d1']['folders']] == [str(tmp_path)]
-    assert not by_id['pc:d2']['available'] and 'Terminal is switched off' in by_id['pc:d2']['reason']
-    assert 'pc:d3' not in by_id
+    assert set(by_id) == {'sandbox'}
     assert found['default'] == 'sandbox'
 
 
@@ -313,7 +294,7 @@ def test_folder_must_be_one_of_the_chats(tmp_path):
     with pytest.raises(TerminalError):
         _pick_folder({'kind': 'sandbox', 'folders': [{'path': '/home/agent', 'name': 'Home'}]}, '/root')
     with pytest.raises(TerminalError):
-        _pick_folder({'kind': 'pc', 'folders': []}, None)
+        _pick_folder({'kind': 'sandbox', 'folders': []}, None)
 
 
 def test_sandbox_shell_runs_as_the_computers_user():
@@ -368,20 +349,6 @@ def test_a_fresh_sandbox_folder_is_made_or_the_real_one_reported(monkeypatch):
 # Paired PCs
 # ---------------------------------------------------------------------------
 
-def test_only_the_pc_a_terminal_is_on_speaks_for_it(_fresh_manager):
-    from cognitrix.terminals import pc
-
-    term = _fresh_manager.add(_term(place='pc:d1'))
-    pc.on_message('d2', {'type': 'term_data', 'id': term.id, 'data': 'spoof'})
-    pc.on_message('d1', {'type': 'term_data', 'id': term.id, 'data': 'real'})
-    assert term.scrollback() == 'real'
-    pc.on_message('d1', {'type': 'term_exit', 'id': term.id, 'code': 0})
-    assert term.exited and term.exit_code == 0
-
-    other = _fresh_manager.add(_term(place='pc:d1'))
-    pc.pc_gone('d1')
-    assert other.exited and 'went offline' in other.scrollback()
-
 
 class FakeWs:
     def __init__(self):
@@ -389,122 +356,6 @@ class FakeWs:
 
     async def send_json(self, message):
         self.sent.append(message)
-
-
-def test_pc_refuses_shells_it_should_not_open(tmp_path):
-    from cognitrix.computer.paired import COMMANDS, TERMINAL
-    from cognitrix.terminals.pc import PcShells
-
-    async def ask(cfg):
-        ws = FakeWs()
-        shells = PcShells(ws, asyncio.get_running_loop())
-        await shells.handle(cfg, {'type': 'term_open', 'id': 't1', 'cwd': str(tmp_path)})
-        shells.close_all()
-        return ws.sent[0]
-
-    async def run():
-        folders = [{'path': str(tmp_path), 'writable': True}]
-        paused = await ask({'paused': True, 'powers': [TERMINAL], 'folders': folders})
-        assert not paused['ok'] and 'paused' in paused['error']
-        off = await ask({'powers': [COMMANDS], 'folders': folders})
-        assert not off['ok'] and 'Terminal is switched off' in off['error']
-        readonly = await ask({'powers': [TERMINAL], 'folders': [{'path': str(tmp_path), 'writable': False}]})
-        assert not readonly['ok'] and 'no read & write folder' in readonly['error']
-
-    asyncio.run(run())
-
-
-@posix_only
-def test_pc_opens_a_shell_inside_a_shared_folder(tmp_path, monkeypatch):
-    from cognitrix.computer.paired import TERMINAL
-    from cognitrix.terminals import pc
-
-    monkeypatch.setattr('cognitrix.terminals.pty.default_shell', lambda: (['/bin/sh'], 'sh'))
-    monkeypatch.setattr(pc, '_log_open', lambda cwd: None)
-    shared = tmp_path / 'shared'
-    shared.mkdir()
-
-    async def run():
-        ws = FakeWs()
-        shells = pc.PcShells(ws, asyncio.get_running_loop())
-        cfg = {'powers': [TERMINAL], 'folders': [{'path': str(shared), 'writable': True}]}
-        # Asking for a folder outside the shared ones starts in the shared one.
-        await shells.handle(cfg, {'type': 'term_open', 'id': 't1', 'cwd': str(tmp_path), 'cols': 80, 'rows': 24})
-        opened = ws.sent[0]
-        assert opened['ok'] and opened['cwd'] == str(shared.resolve())
-        await shells.handle(cfg, {'type': 'term_input', 'id': 't1', 'data': 'pwd; exit 2\n'})
-        for _ in range(200):
-            if any(m['type'] == 'term_exit' for m in ws.sent):
-                break
-            await asyncio.sleep(0.05)
-        data = ''.join(m['data'] for m in ws.sent if m['type'] == 'term_data')
-        assert str(shared.resolve()) in data
-        assert ws.sent[-1] == {'type': 'term_exit', 'id': 't1', 'code': 2}
-
-        # Terminal switched off on the PC after a shell opened: the next key closes it.
-        await shells.handle(cfg, {'type': 'term_open', 'id': 't2', 'cwd': str(shared), 'cols': 80, 'rows': 24})
-        assert ws.sent[-1]['ok']
-        await shells.handle({**cfg, 'powers': []}, {'type': 'term_input', 'id': 't2', 'data': 'echo nope\n'})
-        assert 't2' not in shells.shells
-        for _ in range(200):
-            if ws.sent[-1].get('type') == 'term_exit':
-                break
-            await asyncio.sleep(0.05)
-        notes = ''.join(m['data'] for m in ws.sent if m['type'] == 'term_data' and m['id'] == 't2')
-        assert 'Terminal is switched off' in notes and 'nope' not in notes.replace('echo nope', '')
-        assert ws.sent[-1]['type'] == 'term_exit' and ws.sent[-1]['id'] == 't2'
-
-        # The shell's folder stopped being shared: closed too.
-        other = tmp_path / 'other'
-        other.mkdir()
-        await shells.handle(cfg, {'type': 'term_open', 'id': 't3', 'cwd': str(shared), 'cols': 80, 'rows': 24})
-        moved = {**cfg, 'folders': [{'path': str(other), 'writable': True}]}
-        await shells.handle(moved, {'type': 'term_resize', 'id': 't3', 'cols': 90, 'rows': 30})
-        assert 't3' not in shells.shells
-        shells.close_all()
-
-    asyncio.run(run())
-
-
-@posix_only
-def test_pausing_a_pc_ends_its_shells_without_waiting_for_a_key(tmp_path, monkeypatch):
-    from cognitrix.computer.paired import TERMINAL
-    from cognitrix.terminals import pc
-
-    monkeypatch.setattr('cognitrix.terminals.pty.default_shell', lambda: (['/bin/sh'], 'sh'))
-    monkeypatch.setattr(pc, '_log_open', lambda cwd: None)
-    monkeypatch.setattr(pc, 'WATCH_S', 0.05)
-    marker = tmp_path / 'still-running'
-    cfg = {'powers': [TERMINAL], 'folders': [{'path': str(tmp_path), 'writable': True}]}
-    current = dict(cfg)
-
-    async def run():
-        ws = FakeWs()
-        shells = pc.PcShells(ws, asyncio.get_running_loop(), lambda: current)
-        await shells.handle(cfg, {'type': 'term_open', 'id': 't1', 'cwd': str(tmp_path), 'cols': 80, 'rows': 24})
-        # A command left running in the background, printing on its own.
-        await shells.handle(cfg, {'type': 'term_input', 'id': 't1',
-                                  'data': f'(while true; do echo tick; touch {marker}; sleep 0.05; done) &\n'})
-        for _ in range(100):
-            if marker.exists():
-                break
-            await asyncio.sleep(0.05)
-        assert marker.exists()
-        current['paused'] = True  # the person pauses agents on the PC, and types nothing
-        for _ in range(200):
-            if ws.sent and ws.sent[-1].get('type') == 'term_exit':
-                break
-            await asyncio.sleep(0.05)
-        assert 't1' not in shells.shells and ws.sent[-1]['type'] == 'term_exit'
-        sent = [m for m in ws.sent if m['type'] == 'term_data']
-        note = next(i for i, m in enumerate(sent) if 'paused' in m['data'])
-        assert not any('tick' in m['data'] for m in sent[note + 1:])  # its output stopped
-        marker.unlink()
-        await asyncio.sleep(0.4)
-        assert not marker.exists()  # and so did what it started
-        shells.close_all()
-
-    asyncio.run(run())
 
 
 # ---------------------------------------------------------------------------
@@ -637,15 +488,9 @@ def _client(monkeypatch, user_id='u1', app_window=True, sid='device-1'):
     """``app_window``: the requests carry the desktop app's token."""
     from cognitrix.api.routes import terminals as routes
     from cognitrix.common.security import AuthContext, jwt_only
-    from cognitrix.computer.paired import store
-
-    async def no_devices(user_id):
-        return []
-
     async def signed_in(entry):
         return SIGNED_IN.get(entry.sid, True)
 
-    monkeypatch.setattr(store, 'devices_of', no_devices)  # no paired PCs (and no database)
     monkeypatch.setattr(routes, '_still_signed_in', signed_in)
     monkeypatch.setenv('COGNITRIX_DESKTOP_TOKEN', APP_TOKEN)
 
@@ -792,44 +637,6 @@ def test_a_draft_chats_terminal_moves_to_the_saved_chat(monkeypatch, _fresh_mana
     assert client.get('/terminals/places', params={'draft': 'not json'}).status_code == 422
 
 
-def test_a_paired_pcs_first_output_is_kept(monkeypatch, _fresh_manager):
-    from cognitrix.terminals import pc, places
-
-    place = {'id': 'pc:d1', 'kind': 'pc', 'label': 'Laptop', 'available': True, 'reason': '',
-             'folders': [{'path': '/home/amos/code', 'name': 'code'}]}
-
-    async def places_for(*args):
-        return {'places': [place], 'default': 'pc:d1'}
-
-    async def open_on_pc(device_id, term_id, cwd, cols, rows):
-        # The PC's prompt and the shell's quick exit come before the answer is handled.
-        pc.on_message('d1', {'type': 'term_data', 'id': term_id, 'data': 'amos@laptop $ '})
-        pc.on_message('d1', {'type': 'term_exit', 'id': term_id, 'code': 1})
-        return {'ok': True, 'cwd': cwd, 'shell': 'bash'}
-
-    async def refused(*args):
-        raise TerminalError('Terminal is switched off on Laptop.', 409)
-
-    monkeypatch.setattr(places, 'places_for', places_for)
-    monkeypatch.setattr(places, 'open_on_pc', open_on_pc)
-    monkeypatch.setattr(pc.PcBackend, '__init__', lambda self, device_id, term_id: None)
-    monkeypatch.setattr(pc.PcBackend, 'close', lambda self: None)
-    monkeypatch.setattr('cognitrix.audit.record', lambda *a, **k: None)
-
-    async def run():
-        term = await places.start(owner='u1', user=SimpleNamespace(id='u1'), session=None, agent=None, request=None,
-                                  place_id='pc:d1', folder=None, cols=80, rows=24)
-        assert term.scrollback() == 'amos@laptop $ ' and term.exited and term.exit_code == 1
-        monkeypatch.setattr(places, 'open_on_pc', refused)
-        with pytest.raises(TerminalError):
-            await places.start(owner='u1', user=SimpleNamespace(id='u1'), session=None, agent=None, request=None,
-                               place_id='pc:d1', folder=None, cols=80, rows=24)
-        # The failed one is gone again, and its slot is free.
-        assert [t.id for t in _fresh_manager.list('u1')] == [term.id] and not _fresh_manager._held
-
-    asyncio.run(run())
-
-
 @posix_only
 def test_watch_an_agents_command_over_the_socket(monkeypatch, tmp_path):
     from cognitrix.api.routes import terminals as routes
@@ -859,11 +666,3 @@ def test_watch_an_agents_command_over_the_socket(monkeypatch, tmp_path):
         sh.stop_background(shell)
 
 
-def test_a_paired_pcs_folder_is_never_looked_up_on_the_server():
-    from cognitrix.terminals.manager import TerminalError
-    from cognitrix.terminals.places import _pick_folder
-
-    place = {'kind': 'pc', 'folders': [{'path': 'C:\\Users\\amos\\code', 'name': 'code'}]}
-    assert _pick_folder(place, 'C:\\Users\\amos\\code\\app') == 'C:\\Users\\amos\\code\\app'
-    with pytest.raises(TerminalError):
-        _pick_folder(place, 'C:\\Users\\amos\\codex')

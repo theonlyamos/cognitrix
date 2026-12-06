@@ -70,9 +70,10 @@ In an App's **Share** dialog there is a **Your tailnet** section while the priva
 - The link only works at the private address, and only while Tailscale says it is them: on every request, not once.
 - "Everyone on your tailnet" also lets in people outside your tailnet whom you shared this machine with in Tailscale: Tailscale names them to the server the same way. "Everyone on this server" still means accounts only.
 
-## Pair a PC over the tailnet
+## Your devices over the tailnet
 
-See [Pair your own PC](pair-your-pc.md#over-tailscale): a PC on the tailnet can find the server by itself and pair without a code.
+Devices of your group find and reach each other over the tailnet too, and **Find nearby devices** lists the
+ones on it: see [Your devices](devices.md).
 
 ## Agents' computers on your tailnet
 

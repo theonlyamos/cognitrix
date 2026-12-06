@@ -1,18 +1,18 @@
 ---
 name: cloud-computer-tailscale
 description: >
-  Set up a cloud machine (a KVM VPS, a Fly Sprite, any Linux VM) as a paired computer for agents over
-  Tailscale: join it to the tailnet, install Cognitrix, pair it with `cognitrix connect` at the server's
-  private address, keep the connector running as a service, and optionally also add it as a tailnet device
+  Set up a cloud machine (a KVM VPS, a Fly Sprite, any Linux VM) as a computer for agents over Tailscale:
+  join it to the tailnet, install Cognitrix, add it to the person's device group with `cognitrix pair`,
+  keep it running as a service and lend it as a computer, and optionally also add it as a tailnet device
   for approved admin commands. Use when the person wants their agents to work on a cloud computer or VPS.
 args:
   - name: machine
     description: The machine to set up (provider, plan, OS), in the person's words
     required: false
     default: not named yet (ask which provider and Linux distribution)
-tags: [tailscale, tailnet, vps, cloud, vm, pair, computer, connect, ssh]
+tags: [tailscale, tailnet, vps, cloud, vm, pair, computer, devices, ssh]
 category: setup
-version: "1.3.0"
+version: "2.0.0"
 author: cognitrix
 safety:
   risk-level: low
@@ -22,10 +22,12 @@ safety:
 
 The machine: $(arg machine).
 
-The main path is **pairing**: the machine runs `cognitrix connect`, which dials out to this Cognitrix
-server over the tailnet. Agents then use it from the chat box like a paired PC, in the folders and with
-the switches chosen on the machine itself, and nothing is shared until the person allows it there. Neither the
-server nor the machine needs a public address or an open port.
+The main path is the **device group**: the machine runs its own Cognitrix and joins the person's group
+with `cognitrix pair`, over the tailnet. It then syncs with their other devices and, once the person
+lends it (Settings › Devices › Use this device as a computer, on the machine), agents on their other
+devices pick it in the chat box's computer chip and work in the folders shared there. Nothing is lent
+until the person allows it on the machine. Neither side needs a public address: devices reach each other
+over the tailnet on port 48215.
 
 The optional extra is **adding it as a tailnet device** (Settings › Tailscale › Devices agents may use):
 agents run single shell commands on it over SSH, and the person approves every one. That suits rare
@@ -40,42 +42,23 @@ instead of assuming it worked.
   one step at a time with the exact command, ask what it printed, and fix problems from the output.
 - If the machine is already a tailnet device you may use (List Tailnet Devices shows it), you can run
   the non-interactive setup commands yourself with Run On Tailnet Device. Each one asks the person
-  first, and it can't answer a prompt, so the pairing step (which asks **Allow?**) is always the
-  person's to run in a terminal on the machine. Never ask for passwords, Tailscale keys or pairing codes
-  in the chat: the person types them on the machine.
-- Use **Manage Paired Computers** for the server side: `list` gives this server's addresses (the
-  Tailscale private address first, empty while it is off) and the computers already paired;
-  `pair_steps` gives the `cognitrix connect` command with the right address. The code itself is made by
-  the person in Settings › Computers and never comes to you. After pairing, `list` shows whether the new
-  machine is online. If the tool isn't among your tools, ask the
-  person to add it on your agent page, or to copy the address from Settings › Tailscale.
-- Ask only what changes the steps: which Linux distribution, whether the server already has its
-  Tailscale private address on, and whether agents should use apps on its screen.
+  first. Pairing is always the person's to do: they type the code, and both devices show a check number
+  they compare. Never ask for passwords, Tailscale keys or pairing codes in the chat: the person types
+  them on the machine.
+- **Manage Paired Computers** shows the computers agents can use (`list`, a lent device has a `dev:` id
+  and shows only while it is online) and the person's device group; `pair_steps` sums up these steps.
+- Ask only what changes the steps: which Linux distribution, and whether agents should use apps on its
+  screen.
 
-## 1. The server: private address on
-
-In **Settings › Tailscale**:
-
-1. **Use Tailscale.** On a computer that already runs Tailscale, Cognitrix uses it. In Docker or on Fly,
-   press **Sign in to Tailscale** (or paste a join key).
-2. Turn on the **Private address**. It looks like `https://<server>.<tailnet>.ts.net`. If the page says
-   the tailnet hasn't turned on HTTPS addresses, or MagicDNS is off, follow its link first.
-3. Optional: **Only reachable through Tailscale** (applies after a restart; leave it off on Fly). With
-   Docker Compose this works with the shipped `docker-compose.yml`, whose worker uses the web container's
-   relay-only port. A custom setup with a separate worker needs the same: `COGNITRIX_RELAY_PORT` on the
-   web process and `COGNITRIX_INTERNAL_URL` pointing the worker at it.
-
-The public address (Funnel) is not needed for any of this.
-
-## 2. The machine
+## 1. The machine
 
 1. **Make the machine.** A Linux VM that stays running, with Python 3.11 to 3.13, git and the tools the
    agents will need. Tailscale must be able to make its network device: check that `/dev/net/tun`
-   exists. If Tailscale can only run in userspace networking mode (common inside containers), the
-   connector can't reach the tailnet, because it doesn't use Tailscale's proxy.
+   exists. If Tailscale can only run in userspace networking mode (common inside containers), devices
+   can't reach each other through it.
 2. **Make a user for the agents**, for example `sudo adduser --disabled-password cognitrix`. Agents'
-   commands run as the user the connector runs as and can reach whatever that user can, so don't run it
-   as root and don't give this user sudo.
+   commands run as the user Cognitrix runs as and can reach whatever that user can, so don't run it as
+   root and don't give this user sudo.
 3. **Install Tailscale and join the tailnet:**
    ```
    curl -fsSL https://tailscale.com/install.sh | sh
@@ -88,79 +71,48 @@ The public address (Funnel) is not needed for any of this.
      Tailscale's admin page (Settings › Keys) and runs `sudo tailscale up --auth-key=tskey-...` on the
      machine. They should type it there, not paste it in the chat.
 
-   Joining the tailnet only puts the machine on the person's private network. It is not the same as
-   adding it under "Devices agents may use" in Cognitrix (the optional extra below).
-
-   Then `tailscale status` should list the server, and
-   `curl -sI https://<server>.<tailnet>.ts.net` should answer.
-   - A machine signed in as a person has a key that expires (180 days by default). For a server, either
-     turn off key expiry for it in Tailscale's admin page, or join it with a tag
-     (`--advertise-tags=tag:cognitrix-vm`, with the tag owned in the tailnet policy). A tagged machine
-     can't pair without a code (it has no login), so use a code below.
-   - If your tailnet policy is not "allow all", it must let this machine reach the server on port 443.
+   A machine signed in as a person has a key that expires (180 days by default): for a server, turn
+   off key expiry for it in Tailscale's admin page, or join it with a tag. If the tailnet policy is not
+   "allow all", it must let the person's devices and this machine reach each other on port 48215.
 4. **Install Cognitrix** as the agents' user: `pip install --user cognitrix` or
-   `uv tool install cognitrix`. Only the engine is used here.
+   `uv tool install cognitrix`.
+5. **Make its account.** Run `cognitrix --ui web` once as that user, open `http://<machine>:8000` from a
+   device on the tailnet, and sign up (the first account is the owner). Then stop it with Ctrl+C.
 
-## 3. Pair it
+## 2. Join the device group
 
-Pick the folders agents may use first. `--folder` is required (repeat it for more), and the folder
-must exist: as the agents' user, `mkdir -p ~/work` (or pick a folder that is already there).
+Pairing needs Cognitrix stopped on the machine (it uses the sync port itself while it runs).
 
-The person runs this step themselves, in a terminal on the machine as the agents' user (`sudo -iu
-cognitrix`), because it asks **Allow?** before anything is shared. `--yes` skips that question; only the
-person should use it, never an agent. Pair with `COGNITRIX_PAIRED_KEYCHAIN=0` in front, so the token goes
-in a file the service below can read (see "The token"). Either:
+1. On a device already in the person's group, they open **Settings › Devices › Show a pairing code**
+   (it lasts 10 minutes and works once), or run `cognitrix pair` in a terminal there while Cognitrix
+   isn't running. It shows the code and the addresses to use; pick the tailnet one
+   (`<device>.<tailnet>.ts.net:48215` or its `100.x` address).
+2. On the machine, as the agents' user (`sudo -iu cognitrix`), the person runs:
+   ```
+   cognitrix pair <address>:48215 XXXX-XXXX
+   ```
+   Add `--fresh` to replace what is on the machine with the group's (a new machine has nothing to keep,
+   so either works).
+3. Both devices show a four-digit check number. If they match, the person presses **Allow** on the
+   first device (or answers `y` where `cognitrix pair` shows the code).
 
-- **With a code** (works for every machine): the person opens **Settings › Computers › Pair a computer**
-  (the code lasts 10 minutes and works once) and types it in:
-  ```
-  COGNITRIX_PAIRED_KEYCHAIN=0 cognitrix connect https://<server>.<tailnet>.ts.net --code XXXX-XXXX --folder ~/work
-  ```
-- **Without a code**: if the person's Tailscale login is linked to their account (Settings › Sign-ins,
-  with "Sign in from the tailnet" turned on by an admin) and the machine is signed in as that login,
-  not tagged:
-  ```
-  COGNITRIX_PAIRED_KEYCHAIN=0 cognitrix connect https://<server>.<tailnet>.ts.net --ask --folder ~/work
-  ```
-  The request waits on the web in **Settings › Computers** for **Approve** (10 minutes). If the person
-  asks you to, approve it with Manage Paired Computers (`approve_request`, the id from `list`): they
-  still confirm it on a card in the Cognitrix app or website.
+`cognitrix pair --status` on the machine shows the device and its group.
 
-`cognitrix connect --find` lists the Cognitrix servers it can see on the tailnet.
+## 3. Keep it running
 
-The connector shows what it will share and asks **Allow?**. What agents get there:
-
-- **By default, with only `--folder`:** they can read and change files in those folders and run
-  commands there. Each command asks the person in the chat first, unless they saved an answer for it
-  (Always allow for commands that start the same way on that machine, or Auto-approve everything).
-- `--read-only`: they can only look, no changes. `--no-commands`: no commands. For a look-only machine
-  use both: `--folder ~/work --read-only --no-commands`.
-- Off unless given: `--apps` (app windows on its screen, see below) and `--terminal` (the person can
-  open a full shell there from the web app). `--pc-name <name>` sets the name on the web.
-
-**The token.** Without `COGNITRIX_PAIRED_KEYCHAIN=0` the connector puts its token in the system keychain
-when it finds one (Secret Service through `secret-tool`, with a D-Bus session). A system service has no
-such session, so it couldn't read the token back. With `COGNITRIX_PAIRED_KEYCHAIN=0` (when pairing and
-in the service) the token goes in `~/.cognitrix/paired.json` with mode 600, which a plain VM uses
-anyway. Anyone who can read that file can act as this machine, so keep the machine locked down: SSH
-keys only, no other people on it.
-
-## 4. Keep it running
-
-After pairing, plain `cognitrix connect` reconnects with the saved link, and it retries by itself when
-the network drops. Run it as a service so it survives reboots. With systemd, as root, write
-`/etc/systemd/system/cognitrix-connect.service` (use the path `which cognitrix` prints for that user):
+Once paired, start Cognitrix as usual and it keeps syncing. Run it as a service so it survives reboots.
+With systemd, as root, write `/etc/systemd/system/cognitrix.service` (use the path `which cognitrix`
+prints for that user):
 
 ```
 [Unit]
-Description=Cognitrix paired computer
+Description=Cognitrix
 After=network-online.target tailscaled.service
 Wants=network-online.target
 
 [Service]
 User=cognitrix
-Environment=COGNITRIX_PAIRED_KEYCHAIN=0
-ExecStart=/home/cognitrix/.local/bin/cognitrix connect
+ExecStart=/home/cognitrix/.local/bin/cognitrix --ui web
 Restart=always
 RestartSec=15
 
@@ -168,34 +120,37 @@ RestartSec=15
 WantedBy=multi-user.target
 ```
 
-Then `sudo systemctl daemon-reload && sudo systemctl enable --now cognitrix-connect` and check with
-`journalctl -u cognitrix-connect -f` that it says `connected`. Tailscale's installer already runs
-`tailscaled` as a service. Without systemd, run `cognitrix connect` in tmux.
+Then `sudo systemctl daemon-reload && sudo systemctl enable --now cognitrix` and check with
+`journalctl -u cognitrix -f`. Tailscale's installer already runs `tailscaled` as a service. Without
+systemd, run it in tmux. Set `COGNITRIX_LISTEN_LOCAL=1` in the service if its web page should only be
+reachable from the machine itself.
 
-`cognitrix connect --status` shows the link; `cognitrix connect --unpair` removes it on both sides (stop
-the service first). It can also be removed on the web in Settings › Computers. A machine not seen for
-30 days must pair again.
+## 4. Lend it
+
+On the machine's own Cognitrix (`http://<machine>:8000`), the person opens **Settings › Devices › Use
+this device as a computer**:
+
+- share one or more folders (each one can change, or read only); make them first as the agents' user,
+  for example `mkdir -p ~/work`;
+- switch on **Files**, **Commands** (each command still asks the person in the chat) and, if wanted,
+  **Apps on this screen**. A terminal is never lent.
 
 ## 5. Use it
 
-The person picks the machine with the computer chip in the chat box; the sandbox stays the default.
-Tasks can run on it too (the task's **Computer** field). Agents can use it by themselves too: Start Chat
-with `computer` set to the machine's name starts a chat that works there and reports back, and Manage
-Paired Computers `use` switches the current chat to it from the next turn. The machine's own folders and
-switches still apply. Starting a chat there and moving a chat there ask the person first, and so does
-each command, unless they saved an Always allow for it. Approving a computer asking to pair is different:
-it always needs the person's own card in the app or website.
+The person picks the machine with the computer chip in the chat box on any of their devices; the sandbox
+stays the default. Agents can use it by themselves too: Start Chat with `computer` set to the machine's
+name starts a chat that works there and reports back, and Manage Paired Computers `use` switches the
+current chat to it from the next turn. The machine's own folders and switches still apply.
 
-To check the new machine works, start a chat on it that runs something harmless, like `uname -a` and
-`df -h` in a shared folder.
+To check it works, start a chat on it that runs something harmless, like `uname -a` and `df -h` in a
+shared folder.
 
-- **Offline:** a chat's tool fails right away and says the computer is offline; a task waits up to
-  30 minutes, then fails and notifies the person. A machine that sleeps when idle (a Fly Sprite and
-  similar) shows as offline while it sleeps, and nothing from Cognitrix wakes it.
-- **Headless is fine** for files and commands. Apps (`--apps`) need an X11 desktop session with
-  `DISPLAY` set; Wayland doesn't work. On a VM without a screen, run a virtual one, for example Xvfb with
-  a small window manager, and start the connector with `DISPLAY=:99` in the service. Apps on a virtual
-  screen are untested.
+- **Offline:** the machine is a computer only while it is online and connected to the device the chat
+  runs on. A machine that sleeps when idle (a Fly Sprite and similar) disappears from the chip while it
+  sleeps, and nothing from Cognitrix wakes it.
+- **Headless is fine** for files and commands. Apps need an X11 desktop session with `DISPLAY` set;
+  Wayland doesn't work. On a VM without a screen, run a virtual one, for example Xvfb with a small window
+  manager, and start Cognitrix with `DISPLAY=:99` in the service. Apps on a virtual screen are untested.
 - Write and Edit by agents can be undone from the chat's side panel; changes made by commands can't.
 
 ## Optional: also a tailnet device
@@ -210,19 +165,17 @@ agent's settings; **Always allow** only remembers the start of a command for tha
   the tailnet policy letting the server in as that login; a tagged server can only reach tagged
   machines this way) or **this server's SSH key** (copy the key from Settings into that login's
   `~/.ssh/authorized_keys`).
-- When both are set up, give SSH its own login, not the connector's user, with only the rights those
-  admin jobs need, and limit it in the tailnet policy to this server as source and this machine as
+- When both are set up, give SSH its own login, not Cognitrix's user, with only the rights those admin
+  jobs need, and limit it in the tailnet policy to this server as source and this machine as
   destination. Never let it log in as root.
 - Agents get no folder limits, file tools, screen or undo this way, only single commands.
 
 ## When it doesn't work
 
-- `connect` says plain http is refused: use the https private address, or a tailnet address Tailscale
-  on this machine lists.
-- `Connection refused` / timeouts: `tailscale status` on both sides, `tailscale ping <server>`, the
-  tailnet policy, and that the server's private address is still on.
-- The name doesn't resolve: MagicDNS must be on for the tailnet, and the machine must accept DNS
-  (`tailscale up` does by default on Linux).
-- The code is refused: it expired or was used. The person makes a new one in Settings › Computers.
-- The service says it isn't paired, but pairing worked: the token went in a keychain the service can't
-  reach. Pair again with `COGNITRIX_PAIRED_KEYCHAIN=0` in front, as the same user.
+- `cognitrix pair` says the port is in use: Cognitrix is running on the machine. Stop it (or the
+  service) and pair again, or pair in its Settings › Devices.
+- `Connection refused` / timeouts: `tailscale status` on both sides, `tailscale ping <device>`, the
+  tailnet policy (port 48215), and that Cognitrix runs on the device showing the code.
+- The code is refused: it expired or was used. Show a new one.
+- The machine isn't in the computer chip: it lends nothing until a folder is shared and a switch is on
+  there, and it shows only while it is online and syncing with the device the chat runs on.

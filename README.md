@@ -34,7 +34,7 @@ It runs as a **desktop app** (Windows, macOS, Linux), a **self-hosted web app**,
 - **Code in the sandbox.** Coding work runs in the sandbox by default, with your project copied in, and the coding agent CLIs are installed there.
 - **Teach a task.** Show a task once on the sandbox desktop and Cognitrix turns the recording into a reusable skill.
 - **Reach it over Tailscale.** A private https address only your own devices can open, and a public one that only lets webhooks through, both from Settings. On the tailnet you can also sign in with your Tailscale login, share an App with people who have no account, and pair a PC without a code. Agents' computers on Fly can join your tailnet, and agents can run commands on the machines you allow, with your approval each time. See [docs/tailscale.md](docs/tailscale.md).
-- **Pair your own PC.** Let agents on a Cognitrix web server work in chosen folders, run commands and use apps on your computer with `cognitrix connect`. See [docs/pair-your-pc.md](docs/pair-your-pc.md).
+- **Your devices, together.** Pair your installs (desktop app, laptop, VM or server) into one device group that syncs agents, chats and the rest, and lend any of them as a computer for chats on the others. See [docs/devices.md](docs/devices.md).
 - **Browser extension.** Link your own Chrome or Edge, ask an agent about the page you are on, and send pages to a chat, project, task or knowledge. See [docs/browser-extension.md](docs/browser-extension.md).
 - **Working folders and a shell tool**, with per-folder read-only or read-write access.
 
@@ -107,9 +107,9 @@ pip install cognitrix
 cognitrix --help
 ```
 
-The PyPI package has the engine, the command line, the API, `cognitrix acp`, `cognitrix connect` and the built web UI. Run `cognitrix --ui web` and open `http://localhost:8000`; the first account you create is the owner and admin. `uv tool install cognitrix` works the same way.
+The PyPI package has the engine, the command line, the API, `cognitrix acp`, `cognitrix pair` and the built web UI. Run `cognitrix --ui web` and open `http://localhost:8000`; the first account you create is the owner and admin. `uv tool install cognitrix` works the same way.
 
-The package can also pair this PC with a Cognitrix server with `cognitrix connect` ([docs/pair-your-pc.md](docs/pair-your-pc.md)), and the web UI signs in with passkeys on `localhost` or HTTPS.
+The package can also join this install to your device group with `cognitrix pair` ([docs/devices.md](docs/devices.md)), and the web UI signs in with passkeys on `localhost` or HTTPS.
 
 The desktop app adds the tray icon, the Alt+Space quick ask, native notifications, launch at login, self-update, installing agent-built apps as shortcuts, and the on-screen overlay when an agent controls your computer. A few engine features also turn on only under the desktop app: the built-in terminal for this PC, one-click memory import from coding CLIs, pairing from Settings, and handing a passkey prompt from the app window to your browser.
 
@@ -163,7 +163,7 @@ With no `--agent`, the command line uses your **main assistant**: the agent the 
 | `cognitrix sessions` / `show <id>` / `delete <id>` | List, read or delete saved chats |
 | `cognitrix mcp list` / `add` / `import` / `test` / `tools` / `attach` | Manage MCP servers and give them to agents (below) |
 | `cognitrix acp` | Run as an Agent Client Protocol server for code editors (`--agent NAME` for another agent) |
-| `cognitrix connect <server>` | Pair this PC with a Cognitrix web server |
+| `cognitrix pair [address code]` | Add this install to your device group (show a code, or join with one) |
 | `cognitrix reset-password <email>` | Set a new password for a local account |
 | `cognitrix --resume <id>` | Continue a saved chat (`-r`; `--session` works too) |
 
@@ -384,7 +384,7 @@ The desktop app is a Tauri shell around the same UI with the engine bundled by P
 
 More docs:
 
-- [Pair your PC with a web server](docs/pair-your-pc.md)
+- [Your devices: pair them and they share everything](docs/devices.md)
 - [Sign in with a code](docs/sign-in-with-a-code.md)
 - [The browser extension](docs/browser-extension.md)
 - [Tailscale: a private address and a public one for webhooks](docs/tailscale.md)

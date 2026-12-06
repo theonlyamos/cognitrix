@@ -97,11 +97,6 @@ def get_arguments():
                             help="Email of the account whose agents and sign-ins to use (default: this install's owner)")
     acp_parser.set_defaults(func=acp_command)
 
-    # Pair this PC with a web server so agents there can work on it (cognitrix/computer/paired).
-    from cognitrix.computer.paired.cli import add_parser as add_connect_parser
-
-    add_connect_parser(subparsers)
-
     # Add this install to the person's device group (cognitrix/devices).
     from cognitrix.devices.cli import add_parser as add_pair_parser
 

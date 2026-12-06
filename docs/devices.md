@@ -250,8 +250,8 @@ Folders and files don't sync. A chat's own files do, when you open them:
   them, the first time you open them. Each device makes its own thumbnails,
   and fetched pictures count toward the chat's image limit there.
 - a file an agent made (shown as a card in its reply, or under Files) comes
-  from the device it was made on, which gets it from its own sandbox or
-  paired PC if need be. Only opening, previewing or downloading it fetches
+  from the device it was made on, which gets it from its own sandbox or a
+  device it used as a computer if need be. Only opening, previewing or downloading it fetches
   it; seeing its card doesn't. If that device is offline, opening it says
   so: try again once it's back. Where a file sits on that device stays there.
 
@@ -265,14 +265,14 @@ had already synced, and takes in the ones it was sent before.
 
 ## Use a device as a computer
 
-A chat on one device can work in another device's folders, the way it works
-on a paired PC: pick that device in the chat's computer chip, and Bash, Read,
-Write, Edit, Glob and Grep run there.
+A chat on one device can work in another device's folders: pick that device
+in the chat's computer chip, and Bash, Read, Write, Edit, Glob and Grep run
+there.
 
 Nothing is lent until you allow it on the device itself, in **Settings ›
 Devices › Use this device as a computer**: share one or more folders (each one
 can change, or read only), then switch on what may run there. Protected
-places can't be shared, the same ones a paired PC refuses: keys and sign-ins
+places can't be shared: keys and sign-ins
 (`~/.ssh`, cloud and browser profiles), system folders, Cognitrix's own data
 folder, or a whole drive.
 
@@ -289,13 +289,14 @@ that is checked each time something runs, so an admin who is demoted or
 disabled stops lending. Changes to what a device lends are in its audit log.
 
 Pressing Stop in the chat, or a command running past its time limit, stops
-the work on the other device too. Undo for changed files and the screen view
-work as they do for a paired PC. In Settings › Computers such a device is
-listed with what it shares, but it is renamed and removed in Settings ›
-Devices, not unpaired.
+the work on the other device too. Files agents changed there can be put back
+from the chat (Undo), and Settings › Computers shows the device's screen when
+it lends apps. There it is listed with what it shares; it is renamed and
+removed in Settings › Devices.
 
-## Not yet
+## PCs paired the old way
 
-Coming next: moving today's paired PCs into the device group. Until then
-[Pair your PC](pair-your-pc.md) still works as before, side by side with
-devices that lend themselves.
+Before device groups, a PC was paired with a server through `cognitrix connect`.
+That link is gone: computers are now devices of your group that lend
+themselves. To use such a PC again, install this version on it, join it to
+your group with `cognitrix pair` (or Settings › Devices), and lend it there.

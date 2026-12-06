@@ -15,21 +15,21 @@ def test_skill_parses_and_validates():
     assert [a.name for a in manifest.args or []] == ['machine']
 
 
-def test_connect_flags_in_skill_exist():
-    """Every `cognitrix connect` flag the skill tells people to use is a real flag."""
+def test_pair_flags_in_skill_exist():
+    """Every `cognitrix pair` flag the skill tells people to use is a real flag, and the old connector is gone."""
     import argparse
 
-    from cognitrix.computer.paired.cli import add_parser
+    from cognitrix.devices.cli import add_parser
 
     parser = argparse.ArgumentParser()
     add_parser(parser.add_subparsers())
-    sub = parser._subparsers._group_actions[0].choices['connect']
+    sub = parser._subparsers._group_actions[0].choices['pair']
     flags = {opt for action in sub._actions for opt in action.option_strings}
     body = SKILL.read_text(encoding='utf-8')
-    for flag in ('--code', '--ask', '--find', '--folder', '--read-only', '--no-commands', '--apps',
-                 '--terminal', '--pc-name', '--status', '--unpair'):
+    for flag in ('--fresh', '--status'):
         assert flag in body
         assert flag in flags
+    assert 'cognitrix connect' not in body
 
 
 def test_missing_machine_uses_default():

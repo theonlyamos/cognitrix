@@ -100,13 +100,6 @@ async def lifespan(app: FastAPI):
         except Exception:
             pass
         try:
-            # The desktop app reconnects a PC linked to a web account.
-            from .routes.computer_devices import start_saved_link
-            await start_saved_link()
-        except Exception:
-            import logging
-            logging.getLogger('cognitrix.log').exception('Could not reconnect this PC to its web account')
-        try:
             from ..channels.service import start_channels
             await start_channels()
         except Exception:
@@ -159,11 +152,6 @@ async def lifespan(app: FastAPI):
         try:
             from ..devices.service import service as device_sync
             await device_sync().stop()
-        except BaseException as exc:
-            cleanup_errors.append(exc)
-        try:
-            from ..computer.paired.connector import get_connector
-            await get_connector().stop()
         except BaseException as exc:
             cleanup_errors.append(exc)
         try:

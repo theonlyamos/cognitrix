@@ -32,7 +32,6 @@ import { PeopleSettings } from '@/components/settings/People';
 import { AuditLog } from '@/components/settings/AuditLog';
 import { ComputersSettings } from '@/components/settings/Computers';
 import { DevicesSettings } from '@/components/settings/Devices';
-import { ThisPcLink } from '@/components/settings/ThisPcLink';
 import { SignInsSettings } from '@/components/settings/SignIns';
 import { AppSettings } from '@/components/settings/AppSettings';
 import { TailscaleSettings } from '@/components/settings/Tailscale';
@@ -671,13 +670,6 @@ function SectionBody({ id, desktopApp, admin }: { id: SectionId; desktopApp: boo
         <>
           <SectionHeader title={tr('ui.settings.computers')} description={tr('ui.settings.computersAgentsCanWorkOn')} />
           <ComputersSettings />
-          {desktopApp && (
-            <>
-              <SubHeading className="mt-7">{tr('ui.settings.thisPc')}</SubHeading>
-              <p className="mb-2 text-[12.5px] leading-snug text-fg-dim">{tr('ui.settings.linkThisPcToA')}</p>
-              <ThisPcLink />
-            </>
-          )}
           <ComputerAccess desktopApp={desktopApp} />
           <AppSettings page="computers" />
         </>

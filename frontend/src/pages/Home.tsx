@@ -2877,7 +2877,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                     value={chatComputerId}
                     onChange={(id) => void changeComputer(id)}
                     usualIsSandbox={runInSandbox}
-                    onPair={() => navigate('/settings/computers')}
+                    onPair={() => navigate('/settings/devices')}
                     onOpen={refreshPcs}
                     disabled={busy}
                   />
