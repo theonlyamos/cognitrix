@@ -2146,8 +2146,8 @@ describe('final accessibility contracts', () => {
   it('keeps Login loading text plain and announces it from a sibling live region', async () => {
     harness.apiPost.mockReturnValueOnce(new Promise(() => undefined));
     renderRoute(<Login />);
-    await userEvent.type(screen.getByRole('textbox', { name: 'EMAIL' }), 'test@example.com');
-    await userEvent.type(screen.getByLabelText('PASSWORD'), 'password123');
+    await userEvent.type(await screen.findByRole('textbox', { name: 'Email' }), 'test@example.com');
+    await userEvent.type(screen.getByLabelText('Password'), 'password123');
 
     await userEvent.click(screen.getByRole('button', { name: /Sign in/ }));
 
