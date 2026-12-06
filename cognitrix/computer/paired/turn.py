@@ -50,6 +50,11 @@ def _is_group(device_id: Any) -> bool:
     return is_group_device(device_id)
 
 
+# A task's saved computer that is not one of the person's computers or linked browsers any more.
+GONE = ("Error: The computer saved for this task isn't linked with Cognitrix any more, so this didn't run. "
+        'Tell the person to pick another computer for the task (a device of theirs that lends itself, in '
+        "Settings, Devices, or a linked browser). Don't switch to another computer on your own.")
+
 # What has to happen on one of the person's own devices before it can be worked on.
 GROUP_START = ('Cognitrix has to be running on that device, with a folder shared in its Settings, Devices, '
                '"Use this device as a computer"')
@@ -319,13 +324,19 @@ async def wait_before_step(device_id: Any, *, task_id: Any, user_id: Any, run_id
 
     label = _names.get(str(device_id)) or 'The PC'
     device = None
+    looked = False
     try:
         from cognitrix.computer.paired.store import device_of
         device = await device_of(str(user_id), str(device_id)) if user_id else None
+        looked = bool(user_id)
         if device is not None:
             label = device.name or label
     except Exception:
         logger.debug('Could not look up the PC', exc_info=True)
+    if looked and device is None and not _is_group(device_id):
+        # Unlinked since the task was saved, or a PC paired before device groups
+        # (``cognitrix connect``): it can never come online, so nothing is waited for.
+        return GONE
     browser = False
     try:
         from cognitrix.computer.paired import is_browser

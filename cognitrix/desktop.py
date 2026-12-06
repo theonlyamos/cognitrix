@@ -19,7 +19,9 @@ has two jobs, picked by its first argument:
         cloud VM can install the desktop app's .deb or .rpm (or the engine alone,
         cognitrix-engine-<version>-linux-<arch>.tar.gz, for servers that
         shouldn't install the desktop libraries), pair, then run
-        ``cognitrix-engine engine --host 0.0.0.0`` as a service.
+        ``cognitrix-engine engine --host <its tailnet address>`` as a service
+        (never 0.0.0.0 on a machine the internet can reach: the engine runs
+        commands on its host for whoever signs in).
 
     cognitrix-engine acp [--agent NAME]
         Runs the Agent Client Protocol server on stdin/stdout, so a code editor

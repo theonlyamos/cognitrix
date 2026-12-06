@@ -48,6 +48,46 @@ def config_path() -> Path:
     return Path(os.environ.get('COGNITRIX_PAIRED_CONFIG') or (Path.home() / '.cognitrix' / 'paired.json'))
 
 
+# The keychain entry `cognitrix connect` kept this PC's token in.
+_OLD_KEYCHAIN = ('Cognitrix paired PC', 'device-token')
+
+
+def forget_old_link() -> bool:
+    """Remove what `cognitrix connect` left on this PC: the file that named the
+    server it was paired with (and held its token), and the token in the system
+    keychain when it was kept there. The log and the undo copies beside it stay.
+    True when there was a link to remove. Best effort: never raises."""
+    path = config_path()
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if data.get('token_store') == 'keychain':
+        service, account = _OLD_KEYCHAIN
+        try:
+            import subprocess
+            import sys
+            if sys.platform == 'win32':
+                import ctypes
+                ctypes.WinDLL('advapi32').CredDeleteW(f'{service}/{account}', 1, 0)  # 1: a generic credential
+            elif sys.platform == 'darwin':
+                subprocess.run(['security', 'delete-generic-password', '-s', service, '-a', account],
+                               capture_output=True, timeout=15, check=False)
+            else:
+                subprocess.run(['secret-tool', 'clear', 'service', service, 'account', account],
+                               capture_output=True, timeout=15, check=False)
+        except Exception:  # noqa: BLE001 - no keychain here, or it refused
+            logger.debug('Could not remove the old PC token from the keychain', exc_info=True)
+    try:
+        path.unlink()
+    except OSError:
+        return False
+    logger.info('Removed the old link between this PC and %s', data.get('server') or 'a Cognitrix server')
+    return True
+
+
 def check_folders(folders: Any) -> list[dict[str, Any]]:
     """Shared folders as absolute, existing, allowed paths."""
     from cognitrix.common.folders import is_blocked

@@ -14,7 +14,7 @@ args:
     default: not named yet (ask which provider and Linux distribution)
 tags: [tailscale, tailnet, vps, cloud, vm, pair, computer, devices, ssh]
 category: setup
-version: "3.2.0"
+version: "3.3.0"
 author: cognitrix
 safety:
   risk-level: low
@@ -143,9 +143,15 @@ instead of assuming it worked.
    the machine as the agents' user, never in the chat. To update them later, run the `npm install -g`,
    uv and Antigravity lines again. Other toolchains (Go, Rust, Java) install into the agents' home folder
    without root, as on the sandbox. A browser comes in section 6 (Chrome).
-6. **Make its account.** As the agents' user (`sudo -iu cognitrix`), run
-   `cognitrix-engine engine --host 0.0.0.0 --port 8000` once, open `http://<machine>:8000` from a device
-   on the tailnet, and sign up (the first account is the owner). Then stop it with Ctrl+C.
+6. **Make its account.** As the agents' user (`sudo -iu cognitrix`), start the engine once on the
+   machine's tailnet address:
+   ```
+   ip=$(tailscale ip -4 | head -n1); [ -n "$ip" ] && cognitrix-engine engine --host "$ip" --port 8000
+   ```
+   Open `http://<machine>:8000` from a device on the tailnet and sign up (the first account is the
+   owner). Then stop it with Ctrl+C. Never start it with `--host 0.0.0.0` on a cloud machine: its web
+   page would be open to the internet on the machine's public address, the first person to sign up there
+   owns it, and its agents run commands on the machine.
 
 ## 2. Join the device group
 
@@ -157,8 +163,9 @@ Pairing needs Cognitrix stopped on the machine (it uses the sync port itself whi
    (`<device>.<tailnet>.ts.net:48215` or its `100.x` address).
 2. On the machine, as the agents' user, the person runs:
    ```
-   cognitrix-engine pair <address>:48215 XXXX-XXXX
+   cognitrix-engine pair <address> XXXX-XXXX
    ```
+   with the address exactly as the first device shows it (it already ends in `:48215`).
    Add `--fresh` to replace what is on the machine with the group's (a new machine has nothing to keep,
    so either works).
 3. Both devices show a four-digit check number. If they match, the person presses **Allow** on the
@@ -179,7 +186,7 @@ Wants=network-online.target
 
 [Service]
 User=cognitrix
-ExecStart=/usr/local/bin/cognitrix-engine engine --host 0.0.0.0 --port 8000
+ExecStart=/bin/sh -c 'ip=$(tailscale ip -4 | head -n1); [ -n "$ip" ] || exit 1; exec env COGNITRIX_DEVICES_HOST="$ip" /usr/local/bin/cognitrix-engine engine --host "$ip" --port 8000'
 Restart=always
 RestartSec=15
 
@@ -189,9 +196,16 @@ WantedBy=multi-user.target
 
 Then `sudo systemctl daemon-reload && sudo systemctl enable --now cognitrix` and check with
 `journalctl -u cognitrix -f`. Tailscale's installer already runs `tailscaled` as a service. Without
-systemd, run it in tmux. (With the Python package, `ExecStart` is the path `which cognitrix` prints for
-that user, plus ` --ui web`.) Use `--host 127.0.0.1` if its web page should only be reachable from the
-machine itself; syncing doesn't need the web page.
+systemd, run it in tmux with the command from step 1.6.
+
+The web page (8000) and the sync port (48215, `COGNITRIX_DEVICES_HOST`) listen on the machine's tailnet
+address only, so neither is on its public address. The service stops (and retries) while the machine has
+no tailnet address, rather than fall back to every address. Use `--host 127.0.0.1` if the web page should
+only be reachable from the machine itself; syncing doesn't need the web page.
+
+(With the Python package, the command is the path `which cognitrix` prints for that user, plus
+` --ui web`. That one listens on every address, so first make sure the provider's firewall, or the
+machine's, lets port 8000 in from the tailnet only, the `tailscale0` interface.)
 
 ## 4. Lend it
 
@@ -354,9 +368,11 @@ through the tailnet when they want to watch or step in.
    `chrome://extensions`, turns on **Developer mode**, chooses **Load unpacked** and picks
    `~/cognitrix-extension`. (Chrome no longer loads extensions from a command-line flag, so this one step
    is by hand.)
-5. **Link it.** In the extension's settings the person types the machine's own address
-   (`http://localhost:8000`, since Chrome runs on the machine) and a sign-in code from that Cognitrix's
-   **Settings › Sign-ins** (they type it on the machine, never in the chat). Then its **Settings ›
+5. **Link it.** In the extension's settings the person types the machine's own Cognitrix address,
+   `http://<its tailnet address>:8000` with `http://` typed in full (`tailscale ip -4` on the machine
+   prints the address; the web page listens there, not on `localhost`), and a sign-in code from that
+   Cognitrix's **Settings › Sign-ins** (they type it on the machine, never in the chat). The extension
+   notes that the connection is plain http: here it never leaves the machine. Then its **Settings ›
    Computers › Your browsers** lists it. The person signs in to sites agents should use, in that Chrome
    over VNC; agents never get those passwords.
 
@@ -389,6 +405,8 @@ agent's settings; **Always allow** only remembers the start of a command for tha
 
 - `pair` says the port is in use: Cognitrix is running on the machine. Stop it (or the service) and
   pair again, or pair in its Settings › Devices.
+- The machine's web page doesn't open: it listens on the tailnet address only. Open it from a device on
+  the tailnet, and check `systemctl status cognitrix`: it waits while Tailscale has no address.
 - `Connection refused` / timeouts: `tailscale status` on both sides, `tailscale ping <device>`, the
   tailnet policy (port 48215), and that Cognitrix runs on the device showing the code.
 - The code is refused: it expired or was used. Show a new one.

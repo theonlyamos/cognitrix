@@ -5690,7 +5690,6 @@ const uiEn = {
   "ui.terminal.nowhere": "Nowhere",
   "ui.terminal.openTheTerminalOn": "Open the terminal on",
   "ui.terminal.openingATerminal": "Opening a terminal…",
-  "ui.terminal.pairedPc": "Your paired PC",
   "ui.terminal.resizeTheTerminal": "Resize the terminal",
   "ui.terminal.restoreTheTerminal": "Restore the terminal",
   "ui.terminal.shell": "Shell",

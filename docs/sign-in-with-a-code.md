@@ -53,7 +53,6 @@ Rules:
 | `POST /api/v1/auth/sign-ins/codes` | Make a code `{code, expires_in}` |
 | `GET /api/v1/auth/sign-ins/codes/{code}` | `waiting`, `used` (with the device) or `expired` |
 | `DELETE /api/v1/auth/sign-ins/codes/{code}` | Cancel a code |
-| `POST /api/v1/computer/devices/claim`, `/pair` | Also accept a sign-in code (a PC links with it; `client`: `desktop` or `cli`) |
 | `POST /api/v1/auth/code-sign-in` | `{code, device_name?, device_kind?}` → `{user, access_token}` (no sign-in needed) |
 
 `POST /api/v1/auth/login` also takes optional `device_name` and `device_kind`

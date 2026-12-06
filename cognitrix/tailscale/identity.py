@@ -181,7 +181,7 @@ async def view(request: Any, user: Any = None) -> dict[str, Any]:
 async def link(request: Any, user: Any, sid: str = '') -> dict[str, Any]:
     """Tie the Tailscale login this request is seen as to the signed-in account.
     A device that itself came in by a code less than a day ago can't add this way
-    in, like it can't make a code or approve a PC."""
+    in, like it can't make a code."""
     from cognitrix import audit, signins
     from cognitrix.models.sign_in import TailscaleLink
 

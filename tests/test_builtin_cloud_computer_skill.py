@@ -40,7 +40,7 @@ def test_missing_machine_uses_default():
 
 def test_skill_installs_the_desktop_package_and_uses_its_engine():
     body = SKILL.read_text(encoding='utf-8')
-    assert 'cognitrix-engine pair' in body and 'cognitrix-engine engine --host 0.0.0.0' in body
+    assert 'cognitrix-engine pair' in body and 'cognitrix-engine engine --host "$ip" --port 8000' in body
     assert '/usr/lib/Cognitrix/engine/cognitrix-engine' in body
     assert '_${arch}\\.deb' in body and '\\.${arch}\\.rpm' in body
     # The engine download the skill fetches is the one the desktop workflow attaches.
@@ -159,3 +159,34 @@ def test_vnc_and_novnc_listen_on_the_tailnet_address_only():
     assert guard in novnc and '"$ip:6080" "$ip:5900"' in novnc
     for line in (vnc, novnc):
         assert '0.0.0.0' not in line and ' 6080 ' not in line and '-localhost' not in line
+
+
+def test_the_engine_listens_on_the_tailnet_address_only():
+    """The engine's web page (8000) and sync port (48215) bind the tailnet address, and the engine
+    doesn't start without one: on a cloud machine every address includes its public one, where the
+    first visitor to sign up would own an engine that runs commands on the host."""
+    body = SKILL.read_text(encoding='utf-8')
+    starts = [line for line in body.splitlines() if 'cognitrix-engine engine' in line and '--port 8000' in line]
+    assert len(starts) == 2  # making the account, and the service
+    for line in starts:
+        assert 'ip=$(tailscale ip -4 | head -n1); [ -n "$ip" ] ' in line and '--host "$ip"' in line
+        assert '0.0.0.0' not in line
+    service = next(line for line in starts if line.startswith('ExecStart='))
+    assert '|| exit 1; exec env COGNITRIX_DEVICES_HOST="$ip" ' in service
+    # Nothing tells anyone to listen on every address, here or in the agents' pairing steps.
+    assert all('0.0.0.0' not in line or 'Never' in line for line in body.splitlines())
+    from cognitrix.tools.paired import pair_steps
+    assert '--host 0.0.0.0' not in pair_steps() and 'never 0.0.0.0' in pair_steps()
+    # Chrome on the machine links to the address the page listens on, not localhost.
+    assert 'http://localhost:8000' not in body and 'http://<its tailnet address>:8000' in body
+
+
+def test_the_join_command_takes_the_address_as_shown():
+    """The addresses a device shows with its code already carry the port: adding it again
+    would make an address that can't be dialled."""
+    from cognitrix.devices import routes
+
+    body = SKILL.read_text(encoding='utf-8')
+    assert 'cognitrix-engine pair <address> XXXX-XXXX' in body and '<address>:48215' not in body
+    assert routes.clean('studio.tail1234.ts.net:48215') == 'studio.tail1234.ts.net:48215'
+    assert routes.clean('studio.tail1234.ts.net:48215:48215') != 'studio.tail1234.ts.net:48215'

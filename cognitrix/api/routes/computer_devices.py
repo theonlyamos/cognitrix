@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import time
 from typing import Any
 
@@ -32,22 +31,10 @@ from cognitrix.computer.paired import PROTOCOL, is_browser
 logger = logging.getLogger('cognitrix.paired')
 
 devices_api = APIRouter(prefix='/computer/devices')
+
+
 def _user_id(ctx: AuthContext) -> str:
     return str(getattr(ctx.user, 'id', '') or '')
-
-
-def _account(ctx: AuthContext) -> str:
-    user = ctx.user
-    name = str(getattr(user, 'name', '') or '').strip()
-    email = str(getattr(user, 'email', '') or '').strip()
-    return ' · '.join(p for p in (name, email) if p)[:160] or 'your account'
-
-
-def _address(request: Request) -> str:
-    # Behind Fly's proxy the client's own address is in Fly-Client-IP.
-    if os.environ.get('FLY_APP_NAME') and request.headers.get('fly-client-ip'):
-        return request.headers['fly-client-ip']
-    return request.client.host if request.client else 'unknown'
 
 
 def _pairing_error(exc) -> HTTPException:
@@ -334,7 +321,8 @@ async def connect(websocket: WebSocket) -> None:
     device = await device_for_token(str(hello.get('token') or '')) if isinstance(hello, dict) else None
     if device is not None and not is_browser(device):
         # PCs paired the old way: computers are group devices now (Settings › Devices).
-        await PairedDevice.delete_many({'id': device.id})
+        from cognitrix.computer.paired.store import forget_old_pc
+        await forget_old_pc(device)
         device = None
     if device is None:
         try:

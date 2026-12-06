@@ -185,10 +185,14 @@ async def test_a_pc_paired_the_old_way_is_refused_and_forgotten(server):
     import httpx
     import websockets
 
+    from cognitrix import signins
     from cognitrix.models.paired_device import PairedDevice
+    from cognitrix.models.sign_in import SignIn
 
+    user = SimpleNamespace(id='u1', email='kofi@example.com')
+    sid = await signins.start(user, method='code', name='Old PC', kind='desktop')
     device, token = await store._make_device('u1', name='Old PC', platform='Linux', folders=['/tmp'],  # noqa: SLF001
-                                             powers=['files'], version='', sign_in_sid='')
+                                             powers=['files'], version='', sign_in_sid=sid)
     assert await store.devices_of('u1') == []
     assert await store.device_of('u1', device.id) is None
     async with httpx.AsyncClient(base_url=server.url) as http:
@@ -199,6 +203,62 @@ async def test_a_pc_paired_the_old_way_is_refused_and_forgotten(server):
         reply = json.loads(await ws.recv())
     assert reply['type'] == 'error' and reply['code'] == 'revoked'
     assert await PairedDevice.find({'id': device.id}) in ([], None)
+    # The sign-in that PC was linked with ends with it.
+    assert (await SignIn.find_one({'sid': sid})).ended_at
+
+
+async def test_old_pcs_are_removed_when_the_server_starts(db):
+    """Nothing can use a PC paired the old way, so its record, token and sign-in don't linger.
+    Linked browsers stay."""
+    from cognitrix import signins
+    from cognitrix.models.paired_device import PairedDevice
+    from cognitrix.models.sign_in import SignIn
+
+    user = SimpleNamespace(id='u1', email='kofi@example.com')
+    sid = await signins.start(user, method='code', name='Old PC', kind='cli')
+    old, old_token = await store._make_device('u1', name='Old PC', platform='Linux', folders=['/tmp'],  # noqa: SLF001
+                                              powers=['files'], version='', sign_in_sid=sid)
+    browser, token = await store.link_browser('u1', 'sid-b', name='Chrome', platform='', version='', powers=['page'])
+    assert await store.forget_old_pcs() == 1
+    assert await PairedDevice.find({'id': old.id}) in ([], None)
+    assert await store.device_for_token(old_token) is None
+    assert (await SignIn.find_one({'sid': sid})).ended_at
+    assert (await store.device_for_token(token)).id == browser.id
+    assert await store.forget_old_pcs() == 0
+
+
+def test_the_old_link_on_this_pc_is_removed(tmp_path, monkeypatch):
+    """What `cognitrix connect` left on a PC: the file with the server and token goes, and the
+    token in the keychain when it was kept there. The log and undo copies beside it stay."""
+    import subprocess
+    import sys
+
+    from cognitrix.computer.paired import connector
+
+    path = tmp_path / 'paired.json'
+    monkeypatch.setenv('COGNITRIX_PAIRED_CONFIG', str(path))
+    assert connector.forget_old_link() is False  # never linked: nothing to do
+    log = tmp_path / 'paired-log.jsonl'
+    log.write_text('{}\n')
+    path.write_text(json.dumps({'server': 'https://cognitrix.example', 'token': 'secret', 'folders': []}))
+    ran = []
+    monkeypatch.setattr(subprocess, 'run', lambda cmd, **kw: ran.append(cmd))
+    assert connector.forget_old_link() is True
+    assert not path.exists() and log.exists() and ran == []  # the token was in the file, not a keychain
+
+    path.write_text(json.dumps({'server': 'https://cognitrix.example', 'token_store': 'keychain'}))
+    monkeypatch.setattr(sys, 'platform', 'linux')
+    assert connector.forget_old_link() is True
+    assert not path.exists()
+    assert ran == [['secret-tool', 'clear', 'service', 'Cognitrix paired PC', 'account', 'device-token']]
+
+    # A keychain that can't be asked doesn't keep the file.
+    path.write_text(json.dumps({'token_store': 'keychain'}))
+
+    def refuse(cmd, **kw):
+        raise FileNotFoundError(cmd[0])
+    monkeypatch.setattr(subprocess, 'run', refuse)
+    assert connector.forget_old_link() is True and not path.exists()
 
 
 def test_protected_folders_cant_be_shared(tmp_path):
@@ -539,7 +599,7 @@ async def test_a_task_step_waits_for_its_pc_before_the_step_clock_starts(db, mon
 
     monkeypatch.setenv('COGNITRIX_PAIRED_TASK_WAIT_S', '0.4')
     turn._gave_up.clear()
-    why = await turn.wait_before_step('pc-gone', task_id='t9', user_id='u1')
+    why = await turn.wait_before_step('dev:gone', task_id='t9', user_id='u1')
     assert why and 'offline' in why
 
     online = {'online': False}
@@ -554,7 +614,36 @@ async def test_a_task_step_waits_for_its_pc_before_the_step_clock_starts(db, mon
         online['online'] = True
     asyncio.get_running_loop().create_task(come_back())
     monkeypatch.setenv('COGNITRIX_PAIRED_TASK_WAIT_S', '5')
-    assert await turn.wait_before_step('pc-back', task_id='t10', user_id='u1') is None
+    assert await turn.wait_before_step('dev:back', task_id='t10', user_id='u1') is None
+
+
+async def test_a_task_whose_computer_is_not_linked_any_more_fails_at_once(db, monkeypatch):
+    """A task saved with a browser that was unlinked since, or with a PC paired the old way: it
+    can never come online, so the step fails with what to do instead of waiting half an hour."""
+    from cognitrix.computer.paired import turn
+    from cognitrix.tasks import automation
+
+    told = []
+
+    async def fake_notify(*a, **kw):
+        told.append(a)
+
+    monkeypatch.setattr(automation, 'create_notification', fake_notify)
+    monkeypatch.setenv('COGNITRIX_PAIRED_TASK_WAIT_S', '60')
+    turn._gave_up.clear()
+    old, _ = await store._make_device('u1', name='Old PC', platform='Linux', folders=['/tmp'],  # noqa: SLF001
+                                      powers=['files'], version='', sign_in_sid='')
+    for gone in (old.id, 'unlinked-browser'):
+        why = await asyncio.wait_for(turn.wait_before_step(gone, task_id='t11', user_id='u1'), 5)
+        assert why == turn.GONE and "isn't linked" in why and 'pick another computer' in why
+    assert told == []
+    # A linked browser that is only offline is still waited for.
+    browser, _ = await store.link_browser('u1', 'sid-w', name='Chrome', platform='', version='', powers=['act'])
+    monkeypatch.setenv('COGNITRIX_PAIRED_TASK_WAIT_S', '0.3')
+    monkeypatch.setattr('cognitrix.browser.companion_on', lambda: True)
+    why = await turn.wait_before_step(browser.id, task_id='t12', user_id='u1')
+    assert why and 'offline' in why and why != turn.GONE
+    assert len(told) == 1
 
 
 async def test_the_pc_folder_s_agents_md_is_read_on_the_pc(server, tmp_path):

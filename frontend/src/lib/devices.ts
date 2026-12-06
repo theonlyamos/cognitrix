@@ -50,10 +50,6 @@ export async function removeBrowserSite(id: string, host: string): Promise<Paire
   return (await api.post<{ device: PairedDevice }>(`/browser/devices/${encodeURIComponent(id)}/sites/remove`, { host })).data.device;
 }
 
-export async function renameDevice(id: string, name: string): Promise<PairedDevice> {
-  return (await api.patch<PairedDevice>(`/computer/devices/${encodeURIComponent(id)}`, { name })).data;
-}
-
 export async function unpairDevice(id: string): Promise<void> {
   await api.delete(`/computer/devices/${encodeURIComponent(id)}`);
 }

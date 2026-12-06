@@ -5828,7 +5828,6 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.terminal.nowhere": "En ningún sitio",
   "ui.terminal.openTheTerminalOn": "Abrir la terminal en",
   "ui.terminal.openingATerminal": "Abriendo una terminal…",
-  "ui.terminal.pairedPc": "Tu PC vinculado",
   "ui.terminal.resizeTheTerminal": "Cambiar el tamaño de la terminal",
   "ui.terminal.restoreTheTerminal": "Restaurar la terminal",
   "ui.terminal.shell": "Shell",

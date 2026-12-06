@@ -300,3 +300,10 @@ Before device groups, a PC was paired with a server through `cognitrix connect`.
 That link is gone: computers are now devices of your group that lend
 themselves. To use such a PC again, install this version on it, join it to
 your group with `cognitrix pair` (or Settings › Devices), and lend it there.
+
+When this version first starts, a server forgets the PCs that were paired
+with it that way (their tokens stop working and the sign-ins they used end),
+and a PC removes the link it kept: the file that named the server and held
+its token, and the token in the system keychain. A chat that was set to such
+a PC goes back to its usual computer; a task saved with one fails with a
+note to pick another computer.

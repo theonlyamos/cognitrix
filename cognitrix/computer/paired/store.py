@@ -3,7 +3,8 @@
 A linked browser (the Cognitrix extension) is a PairedDevice row with a token.
 A chat's computer is one of the person's group devices that lends itself
 (cognitrix/devices/computer.py): it has no row here. Rows of PCs paired the
-old way (``cognitrix connect``, before device groups) are ignored.
+old way (``cognitrix connect``, before device groups) are ignored, and removed
+when the server starts (``forget_old_pcs``).
 """
 from __future__ import annotations
 
@@ -125,6 +126,39 @@ async def device_for_token(token: str):
     if seen is not None and seen < datetime.now(UTC).replace(tzinfo=None) - timedelta(days=IDLE_DAYS):
         return None
     return device
+
+
+async def forget_old_pc(device: Any) -> None:
+    """Remove the record of a PC paired the old way (``cognitrix connect``): its
+    token stops working and the sign-in it was linked with ends."""
+    from cognitrix import audit
+    from cognitrix.models.paired_device import PairedDevice
+
+    await PairedDevice.delete_many({'id': device.id})
+    if getattr(device, 'sign_in_sid', ''):
+        from cognitrix import signins
+        await signins.end(str(device.user_id), device.sign_in_sid)
+    audit.record('settings', f'Removed the old link to the PC {device.name}', user_id=str(device.user_id),
+                 actor='Cognitrix', detail='Computers are devices of your group now (Settings, Devices).',
+                 outcome='ok')
+
+
+async def forget_old_pcs() -> int:
+    """When the server starts: remove every PC paired the old way. Nothing can
+    use one any more, so its token and sign-in are not left to linger. Returns
+    how many were removed."""
+    from cognitrix.models.paired_device import PairedDevice
+
+    removed = 0
+    for device in await PairedDevice.find({}) or []:
+        if is_browser(device):
+            continue
+        try:
+            await forget_old_pc(device)
+            removed += 1
+        except Exception:  # noqa: BLE001 - one bad row doesn't keep the rest
+            continue
+    return removed
 
 
 async def devices_of(user_id: str) -> list[Any]:
