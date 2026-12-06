@@ -233,7 +233,11 @@ def pair_steps() -> str:
     device into their group, so it never passes through a chat."""
     lines = [
         '1. Install Cognitrix on the new computer (the desktop app, or `pip install cognitrix` / '
-        '`uv tool install cognitrix` on a VM or server), start it once and sign up, then stop it.',
+        '`uv tool install cognitrix` on a VM or server), start it once and sign up, then stop it. A Linux machine '
+        'without Python, such as a cloud VM with no screen, can use the engine download from the release '
+        '(cognitrix-engine-<version>-linux-<x86_64|aarch64>.tar.gz) or the desktop app\'s .deb/.rpm: commands are '
+        'then cognitrix-engine pair and cognitrix-engine engine --host 0.0.0.0 (in the package, '
+        '/usr/lib/Cognitrix/engine/cognitrix-engine).',
         '2. The person shows a pairing code on a device already in their group: Settings, Devices, Show a pairing '
         "code (or `cognitrix pair` in a terminal there while Cognitrix isn't running). They keep the code to "
         'themselves: you never need it.',

@@ -4,6 +4,7 @@ Run in a folder holding the release's ``.sig`` files (one per installer the
 app can update from). Each signature is matched to its installer by name:
 
     *-setup.exe.sig     -> windows-x86_64
+    *_aarch64.AppImage.sig   -> linux-aarch64
     *.AppImage.sig      -> linux-x86_64
     *_x64.app.tar.gz.sig     -> darwin-x86_64 (Intel Mac)
     *_aarch64.app.tar.gz.sig -> darwin-aarch64 (Apple silicon)
@@ -19,9 +20,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 PLATFORMS = (
-    ('-setup.exe.sig', 'windows-x86_64'),
-    ('.AppImage.sig', 'linux-x86_64'),
     # Most specific first: the first matching suffix wins.
+    ('-setup.exe.sig', 'windows-x86_64'),
+    ('_aarch64.AppImage.sig', 'linux-aarch64'),
+    ('.AppImage.sig', 'linux-x86_64'),
     ('_x64.app.tar.gz.sig', 'darwin-x86_64'),
     ('_aarch64.app.tar.gz.sig', 'darwin-aarch64'),
     ('.app.tar.gz.sig', 'darwin-aarch64'),

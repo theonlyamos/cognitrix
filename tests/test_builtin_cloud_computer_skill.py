@@ -36,3 +36,98 @@ def test_missing_machine_uses_default():
     manifest = SkillParser().parse_file(SKILL)
     body = SkillExecutor.__new__(SkillExecutor)._resolve_arg_syntax(manifest.body, {}, manifest.args)
     assert '$(arg machine)' not in body
+
+
+def test_skill_installs_the_desktop_package_and_uses_its_engine():
+    body = SKILL.read_text(encoding='utf-8')
+    assert 'cognitrix-engine pair' in body and 'cognitrix-engine engine --host 0.0.0.0' in body
+    assert '/usr/lib/Cognitrix/engine/cognitrix-engine' in body
+    assert '_${arch}\\.deb' in body and '\\.${arch}\\.rpm' in body
+    # The engine download the skill fetches is the one the desktop workflow attaches.
+    assert '-linux-${arch}\\.tar\\.gz' in body and '/opt/cognitrix-engine/cognitrix-engine' in body
+    workflow = (SKILL.parents[4] / '.github' / 'workflows' / 'desktop.yml').read_text(encoding='utf-8')
+    assert 'cognitrix-engine-${version}-linux-${{ matrix.arch }}.tar.gz' in workflow
+    assert "--transform 's,^engine,cognitrix-engine,'" in workflow
+    for arch in ('x86_64', 'aarch64'):
+        assert f'arch: {arch}' in workflow
+    assert 'pip install cognitrix\n' not in body
+
+
+def test_desktop_engine_has_pair_with_the_same_flags():
+    """The frozen engine (cognitrix-engine) takes `pair` like the Python package's CLI, and no `connect`."""
+    import argparse
+
+    from cognitrix.desktop import build_parser
+    from cognitrix.devices.cli import add_parser
+
+    choices = build_parser()._subparsers._group_actions[0].choices
+    assert 'connect' not in choices
+    cli = argparse.ArgumentParser()
+    add_parser(cli.add_subparsers())
+    plain = cli._subparsers._group_actions[0].choices['pair']
+
+    def flags(p):
+        return {opt for action in p._actions for opt in action.option_strings}
+
+    assert flags(choices['pair']) == flags(plain)
+    args = build_parser().parse_args(['pair', 'studio.tail1234.ts.net:48215', 'ABCD-1234', '--fresh'])
+    assert args.command == 'pair' and args.fresh and callable(args.func)
+
+
+def test_desktop_main_runs_pair(monkeypatch):
+    from cognitrix import desktop
+
+    seen = {}
+
+    async def fake(args):
+        seen['status'] = args.status
+
+    real = desktop.build_parser
+
+    def parser():
+        p = real()
+        p._subparsers._group_actions[0].choices['pair'].set_defaults(func=fake)
+        return p
+
+    monkeypatch.setattr(desktop, 'build_parser', parser)
+    assert desktop.main(['pair', '--status']) == 0
+    assert seen == {'status': True}
+
+
+def test_engine_finds_the_system_ca_bundle(monkeypatch, tmp_path):
+    """The Linux engine download's Python looks for CA certificates where Debian keeps
+    them; elsewhere the engine points it at the system's bundle."""
+    import ssl
+    import sys
+    from types import SimpleNamespace
+
+    from cognitrix import desktop
+
+    bundle = tmp_path / 'ca-bundle.crt'
+    bundle.write_text('x')
+    monkeypatch.setattr(sys, 'platform', 'linux')
+    monkeypatch.delenv('SSL_CERT_FILE', raising=False)
+    monkeypatch.delenv('SSL_CERT_DIR', raising=False)
+    monkeypatch.setattr(ssl, 'get_default_verify_paths',
+                        lambda: SimpleNamespace(cafile=str(tmp_path / 'missing.pem'), capath=str(tmp_path / 'none')))
+    monkeypatch.setattr(desktop, 'SYSTEM_CA_FILES', (str(tmp_path / 'nope.crt'), str(bundle)))
+    desktop._ensure_ca_bundle()
+    assert desktop.os.environ['SSL_CERT_FILE'] == str(bundle)
+
+    # A Python that already finds its certificates is left alone.
+    monkeypatch.delenv('SSL_CERT_FILE')
+    monkeypatch.setattr(ssl, 'get_default_verify_paths', lambda: SimpleNamespace(cafile=str(bundle), capath=None))
+    desktop._ensure_ca_bundle()
+    assert 'SSL_CERT_FILE' not in desktop.os.environ
+
+
+def test_skill_gives_the_machine_chrome_for_agents():
+    """Chrome on a virtual screen, always running, with the Cognitrix extension from the release."""
+    body = SKILL.read_text(encoding='utf-8')
+    assert 'google-chrome-stable_current_$(dpkg --print-architecture).deb' in body
+    assert 'google-chrome-stable_current_$(uname -m).rpm' in body
+    for unit in ('cognitrix-screen', 'cognitrix-wm', 'cognitrix-chrome', 'cognitrix-vnc'):
+        assert f'# {unit}.service' in body
+    assert '-listen "$(tailscale ip -4)"' in body
+    assert '"cognitrix-${tag#v}/browser-extension"' in body
+    assert (SKILL.parents[4] / 'browser-extension' / 'manifest.json').is_file()
