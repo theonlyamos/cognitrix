@@ -47,6 +47,22 @@ between it finishes clearing before it syncs anything. If you show a
 code and cancel it before any device joins, this device is free to join
 another one.
 
+### From a terminal
+
+On a machine without the desktop app (a VM or server set up with pip or uv),
+pair with `cognitrix pair` while Cognitrix isn't running there:
+
+```
+cognitrix pair                                 # show a code here, allow the device that uses it
+cognitrix pair 192.168.1.20:48215 K7QF-29XM    # join the group of the device showing that code
+cognitrix pair ADDRESS CODE --fresh            # join, replacing what's here with the group's
+cognitrix pair --status                        # this device and its group
+```
+
+Both ends show the check number as above. While Cognitrix runs, pair in its
+Settings › Devices instead. Agents see your group's devices in **Manage Paired
+Computers** too.
+
 ## How devices reach each other
 
 Devices listen on port **48215** (change it with `COGNITRIX_DEVICES_PORT`, and
@@ -262,5 +278,6 @@ Undo for changed files and the screen view work as they do for a paired PC.
 
 ## Not yet
 
-Coming next: moving today's paired PCs over. Until then
-[Pair your PC](pair-your-pc.md) still works as before.
+Coming next: moving today's paired PCs into the device group. Until then
+[Pair your PC](pair-your-pc.md) still works as before, side by side with
+devices that lend themselves.

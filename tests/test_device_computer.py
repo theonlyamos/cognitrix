@@ -98,3 +98,22 @@ def test_a_shared_folder_must_exist_on_the_device(tmp_path, monkeypatch):
         computer.save_settings(folders=[{'path': str(tmp_path / 'missing')}], svc=svc)
     out = computer.save_settings(folders=[str(tmp_path)], powers=['files', 'terminal', 'commands'], svc=svc)
     assert out['powers'] == ['files', 'commands']  # no terminal, ever
+
+
+async def test_cognitrix_pair_shows_a_code_and_joins_with_it(two, monkeypatch, capsys):  # noqa: F811
+    import asyncio
+
+    from cognitrix.devices import cli
+
+    a, b, sa, sb = two
+    showing = asyncio.create_task(cli._show_code(sa, 'user-a', yes=True))  # noqa: SLF001
+    await _until(lambda: sa.codes)
+    code = next(iter(sa.codes))
+    assert await cli._join(sb, 'user-b', f'127.0.0.1:{sa.port}', code, False) == 0  # noqa: SLF001
+    assert await showing == 0
+    out = capsys.readouterr().out
+    assert 'Check number' in out and 'joined your device group' in out and 'Joined your device group' in out
+    cli._print_status(await sb.status('user-b'))  # noqa: SLF001
+    assert 'Laptop' in capsys.readouterr().out
+    # Already in a group now: told, not joined again.
+    assert await cli._join(sb, 'user-b', f'127.0.0.1:{sa.port}', 'ABCD2345', False) == 1  # noqa: SLF001

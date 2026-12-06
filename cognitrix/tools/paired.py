@@ -202,6 +202,7 @@ async def perform(user_id: str, action: str, computer: str = '', name: str = '',
             lines += [f"- {r.get('name')} [request {r.get('id')}] from tailnet machine {r.get('node')}, "
                       f"Tailscale login {r.get('login')}" for r in waiting]
         lines += _address_lines()
+        lines += await _group_lines(user_id)
         return {'ok': True, 'code': '', 'text': '\n'.join(lines)}
 
     if action == 'pair_steps':
@@ -301,7 +302,35 @@ def pair_steps() -> str:
         'skill has the whole service setup. The list action then shows the computer.',
     ]
     lines += _address_lines()
+    lines += [
+        'Another Cognitrix install of the person (a laptop, or a VM set up with pip or uv) can instead join their '
+        'device group, which syncs everything and can lend itself as a computer: the person shows a code in '
+        'Settings, Devices (or runs `cognitrix pair` there), then on the new install runs '
+        '`cognitrix pair <address> <CODE>` and checks the check number matches on both.',
+    ]
     return '\n'.join(lines)
+
+
+async def _group_lines(user_id: str) -> list[str]:
+    """The person's device group (cognitrix/devices): their other Cognitrix installs, which sync everything
+    with this one. Ones that lend themselves are listed above too, as computers with a dev: id."""
+    try:
+        from cognitrix.devices.service import service
+
+        status = await service().status(user_id)
+    except Exception:  # noqa: BLE001 - no group here
+        return []
+    if not status.get('grouped') or not status.get('mine'):
+        return []
+    others = [d for d in status.get('devices') or [] if not d.get('this') and not d.get('removed_at')]
+    lines = [f"Your device group ({len(others)} other device(s); they sync everything with this one and are "
+             'managed in Settings, Devices):']
+    for d in others:
+        state = 'online' if d.get('online') else 'offline'
+        lines.append(f"- {d.get('name')} [device {d.get('id')}] ({d.get('platform') or 'unknown'}): {state}. "
+                     'Run a chat there with Runs on or Run On Device; work in its folders by using it as a '
+                     'computer (dev: id above) once the person lends it in Settings, Devices on that device.')
+    return lines
 
 
 async def _use(user_id: str, session_id: str, computer: str) -> dict[str, Any]:
@@ -429,9 +458,10 @@ async def manage_paired_computers(action: str, computer: str = '', name: str = '
     on (the same list as Settings, Computers).
 
     Actions:
-    - list: every paired computer, online or offline, with its folders and what it allows; computers asking to
-      pair over the tailnet; and this server's addresses (its Tailscale private address first). Use the address
-      for `cognitrix connect` when helping set up a new computer.
+    - list: every paired computer, online or offline, with its folders and what it allows (including the
+      person's own devices that lend themselves, with a dev: id); computers asking to pair over the tailnet;
+      this server's addresses (its Tailscale private address first), for `cognitrix connect` when helping set
+      up a new computer; and the person's device group (their other Cognitrix installs, which sync everything).
     - pair_steps: how the person pairs a new computer: they make the one-time code in Settings, Computers (you
       never see it) and type it into the `cognitrix connect` command given here with this server's address.
     - rename: give `computer` the new `name`.
