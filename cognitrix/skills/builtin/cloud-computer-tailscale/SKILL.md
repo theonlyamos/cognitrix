@@ -4,7 +4,8 @@ description: >
   Set up a cloud machine (a KVM VPS, a Fly Sprite, any Linux VM) as a paired computer for agents over
   Tailscale: join it to the tailnet, install Cognitrix's engine (the Linux engine download or the desktop
   app's package), pair it with `cognitrix-engine connect` at the server's
-  private address, keep the connector running as a service, and optionally also add it as a tailnet device
+  private address, keep the connector running as a service, give it Chrome on a virtual screen for agents
+  to browse with, and optionally also add it as a tailnet device
   for approved admin commands. Use when the person wants their agents to work on a cloud computer or VPS.
 args:
   - name: machine
@@ -13,7 +14,7 @@ args:
     default: not named yet (ask which provider and Linux distribution)
 tags: [tailscale, tailnet, vps, cloud, vm, pair, computer, connect, ssh]
 category: setup
-version: "2.1.0"
+version: "2.2.0"
 author: cognitrix
 safety:
   risk-level: low
@@ -55,8 +56,8 @@ each other; using one of those devices as a computer for agents isn't there yet 
   the person in Settings › Computers and never comes to you. After pairing, `list` shows whether the new
   machine is online. If the tool isn't among your tools, ask the
   person to add it on your agent page, or to copy the address from Settings › Tailscale.
-- Ask only what changes the steps: which Linux distribution, whether the server already has its
-  Tailscale private address on, and whether agents should use apps on its screen.
+- Ask only what changes the steps: which Linux distribution, and whether the server already has its
+  Tailscale private address on. Set up Chrome (step 5) unless the person says agents won't browse there.
 
 ## 1. The server: private address on
 
@@ -117,7 +118,7 @@ The public address (Funnel) is not needed for any of this.
      sudo ln -sf /opt/cognitrix-engine/cognitrix-engine /usr/local/bin/cognitrix-engine
      ```
    - **The desktop app's package**, only if the person also wants the app's own window on this machine
-     ("Optional: the app window" below). It pulls in GTK and WebKitGTK 4.1 (a few hundred MB), so it needs
+     ("The app window" in step 5). It pulls in GTK and WebKitGTK 4.1 (a few hundred MB), so it needs
      Ubuntu 22.04+, Debian 12 or Fedora.
      Ubuntu or Debian:
      ```
@@ -217,7 +218,108 @@ package, put its path in `ExecStart` instead: `which cognitrix` as the agents' u
 the service first). It can also be removed on the web in Settings › Computers. A machine not seen for
 30 days must pair again.
 
-## 5. Use it
+## 5. Chrome for agents
+
+Agents browse on this machine in Google Chrome, through the Cognitrix browser extension: linked to the
+person's account, Chrome shows under **Your browsers** in the chat's computer chip, and agents open,
+read and act in its tabs on the sites the person allows (docs/browser-extension.md, "Let an agent work in
+a tab"). A VM has no screen, so Chrome runs on a virtual one (Xvfb), always on, and the person sees it
+over VNC through the tailnet when they want to watch or step in.
+
+1. **Install Chrome, the virtual screen, a small window manager and VNC** (Chrome's package also adds
+   Google's repository, so it updates with the system):
+   - Ubuntu or Debian:
+     ```
+     cd /tmp && curl -fLO https://dl.google.com/linux/direct/google-chrome-stable_current_$(dpkg --print-architecture).deb
+     sudo apt install -y ./google-chrome-stable_current_*.deb xvfb openbox x11vnc
+     ```
+   - Fedora, RHEL-like (RHEL, Rocky and Alma need EPEL first for openbox and x11vnc):
+     ```
+     sudo dnf install -y https://dl.google.com/linux/direct/google-chrome-stable_current_$(uname -m).rpm \
+       xorg-x11-server-Xvfb openbox x11vnc
+     ```
+   Both work on x86_64 and arm64.
+2. **The VNC password**, typed by the person as the agents' user: `x11vnc -storepasswd`.
+3. **Run them as services**, as root, writing these four files to `/etc/systemd/system/`:
+   ```
+   # cognitrix-screen.service
+   [Unit]
+   Description=Virtual screen for Cognitrix agents
+   [Service]
+   User=cognitrix
+   ExecStart=/usr/bin/Xvfb :99 -screen 0 1600x1000x24 -nolisten tcp
+   Restart=always
+   [Install]
+   WantedBy=multi-user.target
+
+   # cognitrix-wm.service
+   [Unit]
+   Requires=cognitrix-screen.service
+   After=cognitrix-screen.service
+   [Service]
+   User=cognitrix
+   Environment=DISPLAY=:99
+   ExecStart=/usr/bin/openbox
+   Restart=always
+   [Install]
+   WantedBy=multi-user.target
+
+   # cognitrix-chrome.service
+   [Unit]
+   Requires=cognitrix-screen.service
+   After=cognitrix-wm.service
+   [Service]
+   User=cognitrix
+   Environment=DISPLAY=:99
+   ExecStart=/usr/bin/google-chrome --no-first-run --no-default-browser-check --password-store=basic --force-renderer-accessibility --disable-dev-shm-usage
+   Restart=always
+   RestartSec=5
+   [Install]
+   WantedBy=multi-user.target
+
+   # cognitrix-vnc.service
+   [Unit]
+   Requires=cognitrix-screen.service
+   After=cognitrix-screen.service tailscaled.service
+   [Service]
+   User=cognitrix
+   ExecStart=/bin/sh -c 'exec x11vnc -display :99 -rfbauth "$HOME/.vnc/passwd" -listen "$(tailscale ip -4)" -forever -shared'
+   Restart=always
+   RestartSec=10
+   [Install]
+   WantedBy=multi-user.target
+   ```
+   Then `sudo systemctl daemon-reload && sudo systemctl enable --now cognitrix-screen cognitrix-wm
+   cognitrix-chrome cognitrix-vnc`. `-listen` keeps VNC on the tailnet address only: never open port 5900
+   to the internet. `--password-store=basic` keeps Chrome from waiting on a desktop keyring the VM doesn't
+   have; `--force-renderer-accessibility` lets the window tools read pages too (with `--apps`).
+4. **Add the Cognitrix extension.** Until it is in the Chrome Web Store, fetch it from the release, as the
+   agents' user:
+   ```
+   tag=$(curl -fsSL https://api.github.com/repos/theonlyamos/cognitrix/releases/latest | grep -o '"tag_name": *"[^"]*"' | cut -d'"' -f4)
+   mkdir -p ~/cognitrix-extension && curl -fsSL "https://github.com/theonlyamos/cognitrix/archive/refs/tags/${tag}.tar.gz" \
+     | tar -xz -C ~/cognitrix-extension --strip-components=2 "cognitrix-${tag#v}/browser-extension"
+   ```
+   The person opens a VNC viewer at `<machine>:5900` (its tailnet name), and in Chrome goes to
+   `chrome://extensions`, turns on **Developer mode**, chooses **Load unpacked** and picks
+   `~/cognitrix-extension`. (Chrome no longer loads extensions from a command-line flag, so this one step
+   is by hand.)
+5. **Link it.** In the extension's settings the person types the server's private address and a sign-in
+   code from **Settings › Sign-ins** (they type it on the machine, never in the chat). Then
+   **Settings › Computers › Your browsers** lists it. The person signs in to sites agents should use, in
+   that Chrome over VNC; agents never get those passwords.
+
+Agents then use it like any linked browser: the person picks it in the chat's computer chip (or asks from
+the side panel over VNC), tasks can run on it, and every new site asks the person first unless they
+allowed it. With `--apps` on the connector and `Environment=DISPLAY=:99` in its service, agents can also
+use the window tools on this screen, for things outside the browser.
+
+**The app window.** The desktop app's own window (step 2.4's package) can run on the same screen:
+`DISPLAY=:99 WEBKIT_DISABLE_COMPOSITING_MODE=1 cognitrix-desktop &` as the agents' user, seen over the same
+VNC. It is a whole Cognitrix of its own (its own sign-in and data), separate from the connector. None of
+this is needed for pairing.
+
+## 6. Use it
 
 The person picks the machine with the computer chip in the chat box; the sandbox stays the default.
 Tasks can run on it too (the task's **Computer** field). Agents can use it by themselves too: Start Chat
@@ -234,31 +336,9 @@ To check the new machine works, start a chat on it that runs something harmless,
   30 minutes, then fails and notifies the person. A machine that sleeps when idle (a Fly Sprite and
   similar) shows as offline while it sleeps, and nothing from Cognitrix wakes it.
 - **Headless is fine** for files and commands: the engine needs no screen. Apps (`--apps`) need an X11
-  screen with `DISPLAY` set; Wayland doesn't work. On a VM, use the virtual screen from "Optional: the app
-  window" below and add `Environment=DISPLAY=:99` to the service. Apps on a virtual screen are untested.
+  screen with `DISPLAY` set; Wayland doesn't work. On a VM, use the virtual screen from step 5 and add
+  `Environment=DISPLAY=:99` to the service. Apps on a virtual screen are untested.
 - Write and Edit by agents can be undone from the chat's side panel; changes made by commands can't.
-
-## Optional: the app window
-
-A VM has no screen, so the desktop app's own window (and apps for `--apps`) need a virtual one, seen over
-VNC through the tailnet. None of this is needed for pairing. Install the desktop app's package (step 2.4),
-then the screen, a small window manager and a VNC server: `sudo apt install -y xvfb openbox x11vnc`
-(Fedora: `sudo dnf install -y xorg-x11-server-Xvfb openbox x11vnc`; RHEL-like systems need EPEL for
-x11vnc). As the agents' user, with the person typing the VNC password themselves:
-
-```
-x11vnc -storepasswd
-Xvfb :99 -screen 0 1600x1000x24 &
-DISPLAY=:99 openbox &
-x11vnc -display :99 -rfbauth ~/.vnc/passwd -listen "$(tailscale ip -4)" -forever -shared &
-DISPLAY=:99 WEBKIT_DISABLE_COMPOSITING_MODE=1 cognitrix-desktop &
-```
-
-The person then opens a VNC viewer at `<machine>:5900` (its tailnet name or address). `-listen` keeps VNC
-on the tailnet only; never open port 5900 to the internet. To keep the screen across reboots, run Xvfb,
-openbox and x11vnc as services the same way as the connector. The desktop app is a whole Cognitrix of its
-own (its own sign-in and data), separate from the connector, which keeps working whether the window is
-open or not.
 
 ## Optional: also a tailnet device
 

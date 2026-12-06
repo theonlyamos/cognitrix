@@ -119,3 +119,15 @@ def test_engine_finds_the_system_ca_bundle(monkeypatch, tmp_path):
     monkeypatch.setattr(ssl, 'get_default_verify_paths', lambda: SimpleNamespace(cafile=str(bundle), capath=None))
     desktop._ensure_ca_bundle()
     assert 'SSL_CERT_FILE' not in desktop.os.environ
+
+
+def test_skill_gives_the_machine_chrome_for_agents():
+    """Chrome on a virtual screen, always running, with the Cognitrix extension from the release."""
+    body = SKILL.read_text(encoding='utf-8')
+    assert 'google-chrome-stable_current_$(dpkg --print-architecture).deb' in body
+    assert 'google-chrome-stable_current_$(uname -m).rpm' in body
+    for unit in ('cognitrix-screen', 'cognitrix-wm', 'cognitrix-chrome', 'cognitrix-vnc'):
+        assert f'# {unit}.service' in body
+    assert '-listen "$(tailscale ip -4)"' in body
+    assert '"cognitrix-${tag#v}/browser-extension"' in body
+    assert (SKILL.parents[4] / 'browser-extension' / 'manifest.json').is_file()
