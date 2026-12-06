@@ -52,6 +52,9 @@ export default function Welcome({ options }: { options: WelcomeOptions }) {
 
   const showing = nearby.find((d) => d.pairing) ?? nearby[0];
   const [joinView, setJoinView] = useState<{ state?: JoinState['state']; name?: string }>({});
+  // The account made here, once made: kept across steps so Back after a failed
+  // pairing can still start fresh or pair again without making it twice.
+  const owner = useRef<SignedIn | null>(null);
 
   const sky = step === 'pair' && joinView.state && joinView.state !== 'failed' && joinView.state !== 'denied' && joinView.state !== 'canceled' ? (
     <Constellation
@@ -103,9 +106,9 @@ export default function Welcome({ options }: { options: WelcomeOptions }) {
           <Button className="mt-5 h-12 w-full text-[16px]" onClick={() => setStep(choice)}>{tr('ui.welcome.continue')}</Button>
         </>
       )}
-      {step === 'start' && <StartHere onBack={() => setStep('choose')} onDone={(s) => { login(s.user as never, s.access_token); navigate(takeAfterSignIn()); }} />}
+      {step === 'start' && <StartHere owner={owner} onBack={() => setStep('choose')} onDone={(s) => { login(s.user as never, s.access_token); navigate(takeAfterSignIn()); }} />}
       {step === 'pair' && (
-        <PairHere nearby={nearby} onBack={() => setStep('choose')} onView={setJoinView}
+        <PairHere owner={owner} nearby={nearby} onBack={() => setStep('choose')} onView={setJoinView}
           onDone={(s) => { login(s.user as never, s.access_token); navigate('/dashboard'); }} />
       )}
       {step === 'team' && <JoinTeam onBack={() => setStep('choose')} />}
@@ -159,7 +162,9 @@ async function makeOwner(name: string, email: string, password: string): Promise
 }
 
 
-function StartHere({ onBack, onDone }: { onBack: () => void; onDone: (s: SignedIn) => void }) {
+type Owner = React.MutableRefObject<SignedIn | null>;
+
+function StartHere({ owner, onBack, onDone }: { owner: Owner; onBack: () => void; onDone: (s: SignedIn) => void }) {
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -171,7 +176,8 @@ function StartHere({ onBack, onDone }: { onBack: () => void; onDone: (s: SignedI
     setError('');
     setBusy(true);
     try {
-      onDone(await makeOwner(name.trim(), email.trim(), password));
+      owner.current ??= await makeOwner(name.trim(), email.trim(), password);
+      onDone(owner.current);
     } catch (err) {
       setError(errorMessage(err, tr('ui.welcome.couldNotSetUpThis')));
       setBusy(false);
@@ -184,9 +190,9 @@ function StartHere({ onBack, onDone }: { onBack: () => void; onDone: (s: SignedI
       <h1 className="text-[34px] font-bold leading-[1.05] tracking-tight">{tr('ui.welcome.makeThisYourFirstDevice')}</h1>
       <p className="mt-3 text-fg-dim">{tr('ui.welcome.everythingStaysHereUntilYou')}</p>
       <div className="mt-7 space-y-4">
-        <OwnerFields name={name} setName={setName} email={email} setEmail={setEmail} password={password} setPassword={setPassword} />
+        {!owner.current && <OwnerFields name={name} setName={setName} email={email} setEmail={setEmail} password={password} setPassword={setPassword} />}
         <Alert text={error} />
-        <Button type="submit" disabled={busy || !name.trim()} className="h-12 w-full text-[16px]">
+        <Button type="submit" disabled={busy || (!owner.current && !name.trim())} className="h-12 w-full text-[16px]">
           {busy ? tr('ui.welcome.settingUp') : tr('ui.welcome.startUsingCognitrix')}
         </Button>
       </div>
@@ -194,8 +200,8 @@ function StartHere({ onBack, onDone }: { onBack: () => void; onDone: (s: SignedI
   );
 }
 
-function PairHere({ nearby, onBack, onDone, onView }: {
-  nearby: Nearby[]; onBack: () => void; onDone: (s: SignedIn) => void; onView: (v: { state?: JoinState['state']; name?: string }) => void;
+function PairHere({ owner, nearby, onBack, onDone, onView }: {
+  owner: Owner; nearby: Nearby[]; onBack: () => void; onDone: (s: SignedIn) => void; onView: (v: { state?: JoinState['state']; name?: string }) => void;
 }) {
   const first = nearby.find((d) => d.pairing) ?? nearby[0];
   const [name, setName] = useState('');
@@ -206,7 +212,6 @@ function PairHere({ nearby, onBack, onDone, onView }: {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [join, setJoin] = useState<JoinState>({});
-  const owner = useRef<SignedIn | null>(null);
   const auth = () => ({ Authorization: `Bearer ${owner.current?.access_token ?? ''}` });
 
   useEffect(() => { if (!address && first) setAddress(first.address); }, [first, address]);
@@ -246,9 +251,20 @@ function PairHere({ nearby, onBack, onDone, onView }: {
     }
   };
 
+  // Shown as stopped only once the server says so: if the other device already
+  // allowed it, the join is finishing and can't be stopped any more.
   const cancel = async () => {
-    try { await api.delete('/devices/join', { headers: auth() }); } catch { /* nothing to cancel */ }
-    setJoin({ state: 'canceled' });
+    setError('');
+    try {
+      await api.delete('/devices/join', { headers: auth() });
+      setJoin({ state: 'canceled' });
+    } catch (err) {
+      try {
+        const { data } = await api.get<JoinState>('/devices/join', { headers: auth() });
+        setJoin(data);
+      } catch { /* keep the last state */ }
+      setError(errorMessage(err, tr('ui.welcome.couldNotStopPairing')));
+    }
   };
 
   const stage = join.state === 'waiting' ? 1 : join.state === 'finalizing' || join.state === 'joined' ? 2 : 0;
@@ -274,7 +290,8 @@ function PairHere({ nearby, onBack, onDone, onView }: {
             ))}
           </div>
           <p className="mt-4 text-fg-dim">{tr('ui.welcome.nameShowsANumberToo', { name: join.name || tr('ui.welcome.yourOtherDevice') })}</p>
-          <Button variant="outline" className="mt-6 h-12 w-full" onClick={() => void cancel()}>{tr('ui.welcome.theyDonTMatchStop')}</Button>
+          <div className="mt-4"><Alert text={error} /></div>
+          <Button variant="outline" className="mt-4 h-12 w-full" onClick={() => void cancel()}>{tr('ui.welcome.theyDonTMatchStop')}</Button>
         </div>
       ) : join.state === 'connecting' ? (
         <div className="mt-5" role="status">
@@ -292,7 +309,7 @@ function PairHere({ nearby, onBack, onDone, onView }: {
           <p className="mt-3 text-fg-dim">{tr('ui.welcome.onADeviceYouAlreadyUse')}</p>
           <p className="mt-2 text-[13px] text-fg-dim">{tr('ui.welcome.onAServerRun')} <code className="rounded bg-panel-2 px-1 font-mono text-[12.5px]">cognitrix pair</code></p>
           <div className="mt-6 space-y-4">
-            <OwnerFields name={name} setName={setName} email={email} setEmail={setEmail} password={password} setPassword={setPassword} />
+            {!owner.current && <OwnerFields name={name} setName={setName} email={email} setEmail={setEmail} password={password} setPassword={setPassword} />}
             {nearby.length > 0 && (
               <div role="radiogroup" aria-label={tr('ui.welcome.devicesNearby')} className="flex flex-wrap gap-2">
                 {nearby.map((d) => (
@@ -317,7 +334,7 @@ function PairHere({ nearby, onBack, onDone, onView }: {
             {(join.state === 'denied' || join.state === 'failed') && <Alert text={join.message || tr('ui.welcome.pairingDidNotWorkCheck')} />}
             {join.state === 'canceled' && <p className="text-[13px] text-fg-dim">{tr('ui.welcome.stoppedMakeANewCode')}</p>}
             <Alert text={error} />
-            <Button type="submit" disabled={busy || !name.trim() || !address.trim() || code.length !== 9} className="h-12 w-full text-[16px]">
+            <Button type="submit" disabled={busy || (!owner.current && !name.trim()) || !address.trim() || code.length !== 9} className="h-12 w-full text-[16px]">
               {busy ? tr('ui.welcome.starting') : tr('ui.welcome.pair')}
             </Button>
           </div>

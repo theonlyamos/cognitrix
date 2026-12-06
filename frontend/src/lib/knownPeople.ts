@@ -35,11 +35,13 @@ export function forgetPerson(email: string): void {
   } catch { /* nothing kept */ }
 }
 
-/** Set when someone signs out of the desktop app, so it doesn't open straight back in. */
+/** Set when someone signs out of the desktop app, so it doesn't open straight back
+ *  in. Kept in localStorage like the token, so every window of the app (Quick Ask
+ *  too) sees it; the next sign-in clears it. */
 const SIGNED_OUT = 'cognitrix.signedOut';
-export const markSignedOut = () => { try { sessionStorage.setItem(SIGNED_OUT, '1'); } catch { /* ignore */ } };
-export const clearSignedOut = () => { try { sessionStorage.removeItem(SIGNED_OUT); } catch { /* ignore */ } };
-export const signedOutHere = () => { try { return sessionStorage.getItem(SIGNED_OUT) === '1'; } catch { return false; } };
+export const markSignedOut = () => { try { localStorage.setItem(SIGNED_OUT, '1'); } catch { /* ignore */ } };
+export const clearSignedOut = () => { try { localStorage.removeItem(SIGNED_OUT); } catch { /* ignore */ } };
+export const signedOutHere = () => { try { return localStorage.getItem(SIGNED_OUT) === '1'; } catch { return false; } };
 
 /** Initials for a person's round badge. */
 export function initials(name: string, email: string): string {

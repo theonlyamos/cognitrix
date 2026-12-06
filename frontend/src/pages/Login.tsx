@@ -42,6 +42,9 @@ export default function Login() {
   const [people, setPeople] = useState(knownPeople);
   const [usePassword, setUsePassword] = useState(false);
   const [opening, setOpening] = useState(false);
+  // Only the desktop app's own window can open without signing in; a browser on
+  // the same engine keeps the ordinary sign-in.
+  const openHereOk = options.open_here && isDesktop();
   const [initialCode] = useState(codeFromAddress);
   const [mode, setMode] = useState<'password' | 'code'>(initialCode ? 'code' : 'password');
   const [code, setCode] = useState(initialCode);
@@ -173,7 +176,7 @@ export default function Login() {
       onClick={() => void handlePasskey()}
       disabled={passkeyBusy || !!browserStep}
       className={cn('flex h-12 w-full items-center justify-center gap-2.5 rounded-[10px] text-[15px] font-bold transition-colors disabled:opacity-60',
-        options.open_here ? 'border border-line bg-panel hover:bg-panel-2' : 'bg-accent text-accent-foreground hover:bg-accent/90')}
+        openHereOk ? 'border border-line bg-panel hover:bg-panel-2' : 'bg-accent text-accent-foreground hover:bg-accent/90')}
     >
       <KeyRound size={17} aria-hidden />
       {passkeyBusy ? tr('ui.login.waitingForYourPasskey') : tr('ui.login.signInWithAPasskey')}
@@ -255,9 +258,9 @@ export default function Login() {
   };
   useEffect(() => {
     // Not right after someone signed out here: then it waits for the button.
-    if (loaded && options.open_here && isDesktop() && !signedOutHere()) void openHere();
+    if (loaded && openHereOk && !signedOutHere()) void openHere();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loaded, options.open_here]);
+  }, [loaded, openHereOk]);
 
   if (loaded && options.first_run) return <Welcome options={options} />;
 
@@ -282,13 +285,13 @@ export default function Login() {
       footer={<p className="font-mono text-[11.5px] text-fg-dim">{t('login.terms')}</p>}
     >
       <h1 className="text-[34px] font-bold leading-[1.05] tracking-tight sm:text-[40px]">
-        {options.open_here ? tr('ui.login.welcomeBack') : people.length ? tr('ui.login.whoSHere') : t('login.title')}
+        {openHereOk ? tr('ui.login.welcomeBack') : people.length ? tr('ui.login.whoSHere') : t('login.title')}
       </h1>
       <p className="mt-2.5 text-fg-dim">
         {device ? tr('ui.login.signInOnDevice', { device }) : t('login.subtitle')}
       </p>
 
-      {people.length > 0 && !options.open_here && (
+      {people.length > 0 && !openHereOk && (
         <div role="radiogroup" aria-label={tr('ui.login.peopleWhoSignedInHere')} className="mt-6 flex flex-wrap gap-4">
           {people.map((p) => {
             const on = email.toLowerCase() === p.email.toLowerCase();
@@ -317,7 +320,7 @@ export default function Login() {
       )}
 
       <div className="mt-6 space-y-2.5">
-        {options.open_here && (
+        {openHereOk && (
           <Button type="button" onClick={() => void openHere()} disabled={opening} className="h-12 w-full text-[16px]">
             {opening ? tr('ui.login.opening') : tr('ui.login.openCognitrix')}
           </Button>
@@ -377,7 +380,7 @@ export default function Login() {
           <div className="space-y-1.5">
             <label htmlFor="email" className="block text-[13px] font-medium">{tr('ui.welcome.email')}</label>
             <Input id="email" type="email" value={email} onChange={(e) => setEmail(e.target.value)}
-              placeholder="you@example.com" required autoComplete="username webauthn" autoFocus={!people.length && !options.open_here} />
+              placeholder="you@example.com" required autoComplete="username webauthn" autoFocus={!people.length && !openHereOk} />
           </div>
           {showPasswordForm ? (
             <>
@@ -389,7 +392,7 @@ export default function Login() {
               {error && (
                 <p role="alert" className="border-l-2 border-danger bg-danger/5 px-3 py-2 text-[13px] text-danger-ink">{error}</p>
               )}
-              <Button type="submit" variant={showPasskey || options.open_here ? 'outline' : 'primary'} disabled={loading} className="h-12 w-full">
+              <Button type="submit" variant={showPasskey || openHereOk ? 'outline' : 'primary'} disabled={loading} className="h-12 w-full">
                 {loading ? (
                   <span className="inline-flex items-center gap-2"><Spinner /> {t('login.submitting')}</span>
                 ) : (

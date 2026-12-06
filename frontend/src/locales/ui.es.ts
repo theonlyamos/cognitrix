@@ -5963,6 +5963,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.welcome.continue": "Continuar",
   "ui.welcome.couldNotSetUpThis": "No se pudo configurar este dispositivo.",
   "ui.welcome.couldNotStartPairing": "No se pudo iniciar la vinculación.",
+  "ui.welcome.couldNotStopPairing": "No se pudo detener el emparejamiento: puede que ya esté terminando. Si no querías emparejar este dispositivo, quítalo en Ajustes › Dispositivos desde el otro.",
   "ui.welcome.deviceAddress": "Dirección del dispositivo",
   "ui.welcome.devicesNearby": "Dispositivos cercanos",
   "ui.welcome.doBothScreensShowThis": "¿Se ve este número en ambas pantallas?",

@@ -5963,6 +5963,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.welcome.continue": "Continuer",
   "ui.welcome.couldNotSetUpThis": "Impossible de configurer cet appareil.",
   "ui.welcome.couldNotStartPairing": "Impossible de démarrer l'association.",
+  "ui.welcome.couldNotStopPairing": "Impossible d'arrêter l'association : elle est peut-être déjà en train de se terminer. Si vous ne souhaitiez pas associer cet appareil, supprimez-le dans Paramètres › Appareils sur l'autre.",
   "ui.welcome.deviceAddress": "Adresse de l'appareil",
   "ui.welcome.devicesNearby": "Appareils à proximité",
   "ui.welcome.doBothScreensShowThis": "Les deux écrans affichent-ils ce numéro ?",

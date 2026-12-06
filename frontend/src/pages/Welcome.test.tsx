@@ -121,6 +121,48 @@ describe('First run on a new device', () => {
     expect(await screen.findByText(/Stopped/)).toBeInTheDocument();
   });
 
+  it('keeps the account made for a failed pairing, so starting fresh after Back still works', async () => {
+    onDesktop.value = true;
+    get.mockImplementation(async (url: string) => {
+      if (url === '/devices/join') return { data: { state: 'failed', message: 'That code has expired.' } };
+      return { data: { first_run: true, code_sign_in: true } };
+    });
+    show();
+    fireEvent.click(await screen.findByRole('radio', { name: /Pair with my devices/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    fireEvent.change(screen.getByLabelText('Your name'), { target: { value: 'Ama' } });
+    fireEvent.change(screen.getByLabelText('Device address'), { target: { value: '10.0.0.4' } });
+    fireEvent.change(screen.getByLabelText('Pairing code'), { target: { value: 'K7Q4MX2P' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Pair' }));
+    expect(await screen.findByText('That code has expired.', {}, { timeout: 4000 })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Back/ }));
+    fireEvent.click(screen.getByRole('radio', { name: /Start fresh here/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    expect(screen.queryByLabelText('Your name')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Start using Cognitrix' }));
+    await waitFor(() => expect(login).toHaveBeenCalledWith(OWNER.user, 'tok'));
+    expect(post.mock.calls.filter(([url]) => url === '/auth/start-here')).toHaveLength(1);
+  });
+
+  it('says so when pairing can no longer be stopped', async () => {
+    onDesktop.value = true;
+    get.mockImplementation(async (url: string) => {
+      if (url === '/devices/join') return { data: { state: 'waiting', check: '4192', name: 'Studio PC' } };
+      return { data: { first_run: true, code_sign_in: true } };
+    });
+    del.mockRejectedValue(Object.assign(new Error('no'), { isAxiosError: true, response: { status: 409, data: { detail: 'Too late to cancel.' } } }));
+    show();
+    fireEvent.click(await screen.findByRole('radio', { name: /Pair with my devices/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    fireEvent.change(screen.getByLabelText('Your name'), { target: { value: 'Ama' } });
+    fireEvent.change(screen.getByLabelText('Device address'), { target: { value: '10.0.0.4' } });
+    fireEvent.change(screen.getByLabelText('Pairing code'), { target: { value: 'K7Q4MX2P' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Pair' }));
+    fireEvent.click(await screen.findByRole('button', { name: /They don't match/ }, { timeout: 4000 }));
+    expect(await screen.findByText('Too late to cancel.')).toBeInTheDocument();
+    expect(screen.queryByText(/Stopped/)).toBeNull();
+  });
+
   it('a team invite link for this install opens its sign-up', async () => {
     show();
     fireEvent.click(await screen.findByRole('radio', { name: /Join a team install/ }));
@@ -132,6 +174,14 @@ describe('First run on a new device', () => {
 });
 
 describe('Signing in again', () => {
+  it('a browser on the desktop engine keeps the ordinary sign-in', async () => {
+    get.mockResolvedValue({ data: { open_here: true, this_device: 'DESKTOP-7Q2', code_sign_in: true } });
+    show();
+    expect(await screen.findByLabelText('Email')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Open Cognitrix' })).toBeNull();
+    expect(post).not.toHaveBeenCalledWith('/auth/this-device', expect.anything(), expect.anything());
+  });
+
   it('the desktop app opens straight in for the one person here', async () => {
     onDesktop.value = true;
     get.mockResolvedValue({ data: { open_here: true, this_device: 'DESKTOP-7Q2' } });
@@ -143,7 +193,7 @@ describe('Signing in again', () => {
 
   it('waits for a click after someone signed out', async () => {
     onDesktop.value = true;
-    sessionStorage.setItem('cognitrix.signedOut', '1');
+    localStorage.setItem('cognitrix.signedOut', '1');
     get.mockResolvedValue({ data: { open_here: true, this_device: 'DESKTOP-7Q2' } });
     post.mockResolvedValue({ data: OWNER });
     show();

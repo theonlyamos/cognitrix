@@ -3053,6 +3053,7 @@ const uiEn = {
   "ui.login.cancel": "Cancel",
   "ui.login.codeFromASignedInDevice": "Code from a signed-in device",
   "ui.login.cognitrix": "COGNITRIX",
+  "ui.welcome.couldNotStopPairing": "Could not stop pairing: it may already be finishing. Remove this device in Settings › Devices on the other one if you didn't mean to pair.",
   "ui.signIns.openedInTheDesktopApp": "Opened in the desktop app on this device",
   "ui.signup.yourTeam": "Your team",
   "ui.signup.teamInstall": "team install",
