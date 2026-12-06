@@ -106,8 +106,10 @@ def test_engine_finds_the_system_ca_bundle(monkeypatch, tmp_path):
     bundle = tmp_path / 'ca-bundle.crt'
     bundle.write_text('x')
     monkeypatch.setattr(sys, 'platform', 'linux')
-    monkeypatch.delenv('SSL_CERT_FILE', raising=False)
-    monkeypatch.delenv('SSL_CERT_DIR', raising=False)
+    # Empty counts as unset, and setenv (unlike a delenv after the code set it)
+    # makes teardown put back what was there before, never the test's bundle.
+    monkeypatch.setenv('SSL_CERT_FILE', '')
+    monkeypatch.setenv('SSL_CERT_DIR', '')
     monkeypatch.setattr(ssl, 'get_default_verify_paths',
                         lambda: SimpleNamespace(cafile=str(tmp_path / 'missing.pem'), capath=str(tmp_path / 'none')))
     monkeypatch.setattr(desktop, 'SYSTEM_CA_FILES', (str(tmp_path / 'nope.crt'), str(bundle)))
@@ -115,10 +117,10 @@ def test_engine_finds_the_system_ca_bundle(monkeypatch, tmp_path):
     assert desktop.os.environ['SSL_CERT_FILE'] == str(bundle)
 
     # A Python that already finds its certificates is left alone.
-    monkeypatch.delenv('SSL_CERT_FILE')
+    monkeypatch.setenv('SSL_CERT_FILE', '')
     monkeypatch.setattr(ssl, 'get_default_verify_paths', lambda: SimpleNamespace(cafile=str(bundle), capath=None))
     desktop._ensure_ca_bundle()
-    assert 'SSL_CERT_FILE' not in desktop.os.environ
+    assert desktop.os.environ['SSL_CERT_FILE'] == ''
 
 
 def test_skill_gives_the_machine_chrome_for_agents():
