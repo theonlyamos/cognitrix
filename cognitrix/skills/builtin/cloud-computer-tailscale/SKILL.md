@@ -14,7 +14,7 @@ args:
     default: not named yet (ask which provider and Linux distribution)
 tags: [tailscale, tailnet, vps, cloud, vm, pair, computer, devices, ssh]
 category: setup
-version: "3.1.0"
+version: "3.2.0"
 author: cognitrix
 safety:
   risk-level: low
@@ -230,21 +230,35 @@ to it, or a task whose home device it is) can use it; chats running on the perso
 A VM has no screen, so Chrome runs on a virtual one (Xvfb), always on, and the person sees it over VNC
 through the tailnet when they want to watch or step in.
 
-1. **Install Chrome, the virtual screen, a small window manager and VNC** (Chrome's package also adds
-   Google's repository, so it updates with the system):
+1. **Install Chrome, Firefox, the virtual screen, a small window manager, VNC with its web viewer
+   (noVNC) and sound** (as on the sandbox; the sound server lets an agent sit in a call in the browser).
+   Chrome's package also adds Google's repository, so it updates with the system:
    - Ubuntu or Debian:
      ```
      cd /tmp && curl -fLO https://dl.google.com/linux/direct/google-chrome-stable_current_$(dpkg --print-architecture).deb
-     sudo apt install -y ./google-chrome-stable_current_*.deb xvfb openbox x11vnc
+     sudo apt install -y ./google-chrome-stable_current_*.deb xvfb openbox x11vnc novnc websockify \
+       pulseaudio pulseaudio-utils at-spi2-core dbus-x11
      ```
-   - Fedora, RHEL-like (RHEL, Rocky and Alma need EPEL first for openbox and x11vnc):
+     Firefox on Debian: `sudo apt install -y firefox-esr`. On Ubuntu `firefox` is only a snap, so use
+     Mozilla's own repository instead:
      ```
-     sudo dnf install -y https://dl.google.com/linux/direct/google-chrome-stable_current_$(uname -m).rpm \
-       xorg-x11-server-Xvfb openbox x11vnc
+     sudo install -d -m 0755 /etc/apt/keyrings
+     curl -fsSL https://packages.mozilla.org/apt/repo-signing-key.gpg | sudo tee /etc/apt/keyrings/packages.mozilla.org.asc >/dev/null
+     echo "deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.asc] https://packages.mozilla.org/apt mozilla main" \
+       | sudo tee /etc/apt/sources.list.d/mozilla.list
+     printf 'Package: *\nPin: origin packages.mozilla.org\nPin-Priority: 1000\n' | sudo tee /etc/apt/preferences.d/mozilla
+     sudo apt update && sudo apt install -y firefox
      ```
-   Both work on x86_64 and arm64.
+   - Fedora, RHEL-like (RHEL, Rocky and Alma need EPEL first for openbox, x11vnc and novnc):
+     ```
+     sudo dnf install -y --allowerasing https://dl.google.com/linux/direct/google-chrome-stable_current_$(uname -m).rpm \
+       firefox xorg-x11-server-Xvfb openbox x11vnc novnc python3-websockify pulseaudio pulseaudio-utils \
+       at-spi2-core dbus-x11
+     ```
+     (`--allowerasing` lets PulseAudio replace PipeWire's stand-in where an image has it.)
+   Chrome works on x86_64 and arm64; if a Firefox package isn't there for this machine, skip Firefox.
 2. **The VNC password**, typed by the person as the agents' user: `x11vnc -storepasswd`.
-3. **Run them as services**, as root, writing these four files to `/etc/systemd/system/`:
+3. **Run them as services**, as root, writing these six files to `/etc/systemd/system/`:
    ```
    # cognitrix-screen.service
    [Unit]
@@ -275,6 +289,7 @@ through the tailnet when they want to watch or step in.
    [Service]
    User=cognitrix
    Environment=DISPLAY=:99
+   Environment=PULSE_SERVER=unix:/run/cognitrix-pulse/native
    ExecStart=/usr/bin/google-chrome --no-first-run --no-default-browser-check --password-store=basic --force-renderer-accessibility --disable-dev-shm-usage
    Restart=always
    RestartSec=5
@@ -292,10 +307,39 @@ through the tailnet when they want to watch or step in.
    RestartSec=10
    [Install]
    WantedBy=multi-user.target
+
+   # cognitrix-novnc.service
+   [Unit]
+   Requires=cognitrix-vnc.service
+   After=cognitrix-vnc.service
+   [Service]
+   User=cognitrix
+   ExecStart=/bin/sh -c 'ip=$(tailscale ip -4); exec websockify --web /usr/share/novnc "$ip:6080" "$ip:5900"'
+   Restart=always
+   RestartSec=10
+   [Install]
+   WantedBy=multi-user.target
+
+   # cognitrix-audio.service
+   [Unit]
+   Description=Sound for Cognitrix agents (calls in the browser)
+   [Service]
+   User=cognitrix
+   RuntimeDirectory=cognitrix-pulse
+   ExecStartPre=/bin/rm -f /run/cognitrix-pulse/native
+   ExecStart=/usr/bin/pulseaudio --daemonize=no --use-pid-file=no --exit-idle-time=-1 --disallow-exit -n --load="module-native-protocol-unix socket=/run/cognitrix-pulse/native" --load=module-always-sink
+   Restart=always
+   RestartSec=5
+   [Install]
+   WantedBy=multi-user.target
    ```
-   Then `sudo systemctl daemon-reload && sudo systemctl enable --now cognitrix-screen cognitrix-wm
-   cognitrix-chrome cognitrix-vnc`. `-listen` keeps VNC on the tailnet address only: never open port 5900
-   to the internet. `--password-store=basic` keeps Chrome from waiting on a desktop keyring the VM doesn't
+   Then `sudo systemctl daemon-reload && sudo systemctl enable --now cognitrix-audio cognitrix-screen
+   cognitrix-wm cognitrix-chrome cognitrix-vnc cognitrix-novnc`. `-listen` and the tailnet address in
+   websockify keep VNC (5900) and the web viewer (6080) on the tailnet only: never open either port to the
+   internet. The person watches in any browser on the tailnet at `http://<machine>:6080/vnc.html` (the
+   VNC password from step 2), or with a VNC viewer at `<machine>:5900`. Add
+   `Environment=PULSE_SERVER=unix:/run/cognitrix-pulse/native` to the `cognitrix` service too, so apps
+   agents open (Firefox among them) have sound. `--password-store=basic` keeps Chrome from waiting on a desktop keyring the VM doesn't
    have; `--force-renderer-accessibility` lets the window tools read pages too (with Apps lent).
 4. **Add the Cognitrix extension.** Until it is in the Chrome Web Store, fetch it from the release, as the
    agents' user:
@@ -304,7 +348,8 @@ through the tailnet when they want to watch or step in.
    mkdir -p ~/cognitrix-extension && curl -fsSL "https://github.com/theonlyamos/cognitrix/archive/refs/tags/${tag}.tar.gz" \
      | tar -xz -C ~/cognitrix-extension --strip-components=2 "cognitrix-${tag#v}/browser-extension"
    ```
-   The person opens a VNC viewer at `<machine>:5900` (its tailnet name), and in Chrome goes to
+   The person opens the screen (`http://<machine>:6080/vnc.html`, or a VNC viewer at `<machine>:5900`),
+   and in Chrome goes to
    `chrome://extensions`, turns on **Developer mode**, chooses **Load unpacked** and picks
    `~/cognitrix-extension`. (Chrome no longer loads extensions from a command-line flag, so this one step
    is by hand.)

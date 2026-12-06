@@ -126,7 +126,8 @@ def test_skill_gives_the_machine_chrome_for_agents():
     body = SKILL.read_text(encoding='utf-8')
     assert 'google-chrome-stable_current_$(dpkg --print-architecture).deb' in body
     assert 'google-chrome-stable_current_$(uname -m).rpm' in body
-    for unit in ('cognitrix-screen', 'cognitrix-wm', 'cognitrix-chrome', 'cognitrix-vnc'):
+    for unit in ('cognitrix-screen', 'cognitrix-wm', 'cognitrix-chrome', 'cognitrix-vnc', 'cognitrix-novnc',
+                 'cognitrix-audio'):
         assert f'# {unit}.service' in body
     assert '-listen "$(tailscale ip -4)"' in body
     assert '"cognitrix-${tag#v}/browser-extension"' in body
@@ -140,7 +141,8 @@ def test_skill_installs_the_sandbox_tools():
     for tool in ('setup_22.x', 'python3-venv', 'python3-pip', 'python3-dev', 'build-essential', 'pkg-config',
                  'git', 'sqlite3', 'ffmpeg', 'ripgrep', 'jq', 'openssh-client', 'xterm', 'corepack enable',
                  '@anthropic-ai/claude-code', '@openai/codex', '@google/gemini-cli', 'astral.sh/uv/install.sh',
-                 'antigravity.google/cli/install.sh'):
+                 'antigravity.google/cli/install.sh', 'firefox-esr', 'novnc', 'websockify', 'pulseaudio',
+                 'pulseaudio-utils'):
         assert tool in dockerfile, tool
         assert tool in body, tool
     assert 'Not optional' in body
