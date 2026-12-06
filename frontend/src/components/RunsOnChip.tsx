@@ -97,7 +97,7 @@ export default function RunsOnChip({ devices, value, onChange, runningOn, onOpen
         className={cn(composerBtn, picked && !unavailable && 'text-accent-ink', (unavailable || removed || running) && composerWarn)}
       >
         <DevicesIcon />
-        <span className="hidden max-w-[9rem] truncate sm:inline">{buttonLabel}</span>
+        <span className="max-w-[9rem] truncate">{buttonLabel}</span>
         {picked && <span aria-hidden className={cn('h-1.5 w-1.5 flex-none rounded-full', unavailable ? 'bg-warn-ink' : 'bg-ok')} />}
       </button>
       {open && (

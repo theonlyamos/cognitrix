@@ -2690,7 +2690,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           </div>
         )}
         {/* Where the agent works: the computer, then the folder, at the top of the box. */}
-        <div data-testid="composer-location" className={cn('flex min-w-0 flex-wrap items-center gap-0.5 px-2 pt-2 [&>div>button>span.hidden]:!inline', voice.active && '!hidden')}>
+        <div data-testid="composer-location" className={cn('flex min-w-0 flex-wrap items-center gap-0.5 px-2 pt-2', voice.active && '!hidden')}>
           {inDeviceGroup && !incognito && (
             <RunsOnChip
               devices={groupDevices}
