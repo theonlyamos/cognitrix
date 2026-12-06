@@ -2017,7 +2017,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.computerChip.sandbox": "Bac à sable",
   "ui.computerChip.theAgentsOwnComputerSafe": "L'ordinateur propre aux agents, séparé du vôtre",
   "ui.computerChip.unknownPc": "PC non associé",
-  "ui.computerChip.usualComputer": "Ordinateur habituel",
+  "ui.computerChip.usualComputer": "Cet ordinateur",
   "ui.computerChip.whereThisAgentNormallyWorks": "Là où cet agent travaille habituellement",
   "ui.computerChip.whichComputerThisChatWorks": "L'ordinateur utilisé pour les commandes et les fichiers de cette discussion",
   "ui.computerChip.workOn": "Travailler sur",
