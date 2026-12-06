@@ -241,6 +241,33 @@ async def test_home_assignment_requires_group_and_task_ownership_on_both_routes(
 
 
 @pytest.mark.asyncio
+async def test_home_assignment_without_sql(db, monkeypatch):
+    """MongoDB takes no SQL: there the move goes through the database's own
+    update, fenced by the task's deletion mark."""
+    import cognitrix.api.routes.tasks as routes
+    from cognitrix.devices import homes
+    from cognitrix.tasks import Task
+
+    alice, _ = await _users()
+    task_id = await _create_task(alice)
+    monkeypatch.setattr(homes, 'owns_group', lambda owner: True)
+    monkeypatch.setattr(homes, 'is_member', lambda device: True)
+    monkeypatch.setattr(routes.sql, 'backend', lambda database=None: 'mongodb')
+
+    async def no_sql(*args, **kwargs):
+        raise AssertionError('SQL sent to a database that takes none')
+
+    monkeypatch.setattr(routes.sql, 'run', no_sql)
+    await routes.set_home_device(task_id, routes.HomeDeviceBody(device='desktop'), alice)
+    assert (await Task.get(task_id)).home_device == 'desktop'
+
+    await Task.update_one({'id': task_id}, {'deleted_at': datetime.now()})
+    with pytest.raises(HTTPException) as gone:
+        await routes.set_home_device(task_id, routes.HomeDeviceBody(device='laptop'), alice)
+    assert gone.value.status_code == 404
+
+
+@pytest.mark.asyncio
 async def test_edit_keeps_a_removed_or_concurrently_moved_home(db, monkeypatch):
     import cognitrix.api.routes.tasks as routes
     from cognitrix.tasks import Task
