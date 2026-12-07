@@ -357,6 +357,14 @@ def _registry() -> list[Setting]:
     add(Setting('COGNITRIX_MAX_HELPERS', 'advanced', g, 'Helpers working at once',
                 'How many helper agents one person can have working at the same time (1 to 50).',
                 kind='number', default='10'))
+    add(Setting('COGNITRIX_RIGHT_NOW', 'advanced', g, 'Tell it what is going on right now',
+                'Each turn, the main assistant sees your other chats from today, how many helpers are working '
+                'and, on the desktop app, the files you changed today in Desktop, Documents and Downloads.',
+                kind='select', default='on', options=(('on', 'On'), ('off', 'Off'))))
+    add(Setting('COGNITRIX_WINDOW_TITLE_CONTEXT', 'advanced', g, 'Include the window in front',
+                "On the desktop app, the title of the window you're looking at goes with each turn, so "
+                '"this" and "that file" make sense. Never the window\'s content.',
+                kind='select', default='on', options=(('on', 'On'), ('off', 'Off'))))
 
     g = 'Safety'
     add(Setting('COGNITRIX_REVIEWER', 'advanced', g, 'Action reviewer',

@@ -1504,8 +1504,19 @@ class Session(Model):
                 turn_note = '\n\n'.join(filter(None, (turn_note, await _team_note(agent))))
             except Exception:
                 logger.debug('Project team note unavailable', exc_info=True)
+        # What is going on for the person right now (main assistant only): on
+        # their latest message, worked out once per turn (agents/right_now.py).
+        from cognitrix.agents import right_now as _right_now
+        right_now_note = ''
+        if interface != 'task' and not getattr(self, 'started_by', None):
+            try:
+                right_now_note = await _right_now.note(
+                    agent, str(self.id), getattr(tool_context, 'user_id', None) or self.user_id)
+            except Exception:
+                logger.debug('Right-now note unavailable', exc_info=True)
         prompt = await agent.get_context_manager().build_prompt(agent, self)
         prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
+        prompt = _right_now.with_user_note(prompt, right_now_note)
 
         # A swarm worker acts for its lead on one job: the tools that act in
         # the person's name (memory, follow-ups, email...) stay with the agent
@@ -1984,6 +1995,7 @@ class Session(Model):
                         })
                         prompt = await agent.get_context_manager().build_prompt(agent, self)
                         prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
+                        prompt = _right_now.with_user_note(prompt, right_now_note)
                         continue
 
                     # Persist the final assistant text only when this response did
@@ -2033,6 +2045,7 @@ class Session(Model):
                         # instead of waiting for another turn.
                         prompt = await agent.get_context_manager().build_prompt(agent, self)
                         prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
+                        prompt = _right_now.with_user_note(prompt, right_now_note)
                         continue
 
                     if not called_tools:
