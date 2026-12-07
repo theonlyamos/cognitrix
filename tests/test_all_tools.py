@@ -134,3 +134,11 @@ def test_blocked_places_in_home_stay_blocked(monkeypatch, tmp_path):
     (tmp_path / '.ssh').mkdir()
     assert not folders.is_blocked(tmp_path)
     assert folders.is_blocked(tmp_path / '.ssh')
+
+
+def test_main_assistant_gets_the_project_tools():
+    from cognitrix.agents.all_tools import every_tool
+    from cognitrix.tools.projects import TOOL_NAMES
+
+    names = {t.name.lower().replace(' ', '_') for t in every_tool()}
+    assert set(TOOL_NAMES) <= names
