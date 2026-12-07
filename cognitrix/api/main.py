@@ -94,6 +94,13 @@ async def lifespan(app: FastAPI):
             import logging
             logging.getLogger('cognitrix.log').exception('Could not update default assistant prompts')
         try:
+            # Tools that came out after a person's main assistant was made (Projects tools).
+            from ..agents.templates import grant_default_tools
+            await grant_default_tools()
+        except Exception:
+            import logging
+            logging.getLogger('cognitrix.log').exception('Could not give main assistants their new tools')
+        try:
             # Paired PCs connect to this (web) process.
             from cognitrix.computer.paired.hub import hub as _paired_hub
             _paired_hub.serving = True

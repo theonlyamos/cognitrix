@@ -58,3 +58,21 @@ The approval card offers "Always allow":
 
 Sharing projects with other people, project templates, a lead agent and
 overview board, and a project files folder.
+
+## Agent tools (cognitrix/tools/projects.py)
+
+Agents manage projects with the same powers as the Projects page: List
+Projects, Get Project, Create Project, Update Project (agents, teams, folders,
+computer, knowledge, instructions, pin, archive/restore, a project memory),
+Move To Project (chats and tasks), Delete Project and Start Project Chat (one
+agent, or several agents / a team working as the project team, the first
+leading; agents not yet in the project are added).
+
+- Only the person's own chats and task runs: API keys, chat apps, email,
+  shared chats and public links are refused.
+- Delete Project always asks. New folders or a paired computer ask like
+  Request Folder (they open new places to the project's agents). The rest runs.
+- Every person's main assistant gets the tools: new assistants get every tool
+  at sign-up; existing ones get them once at startup
+  (agents/templates.py grant_default_tools, recorded in
+  ~/.cognitrix/default_tool_grants.json so a tool taken off stays off).

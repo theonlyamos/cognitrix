@@ -468,3 +468,71 @@ async def upgrade_default_assistants() -> int:
     if changed:
         logging.getLogger('cognitrix.log').info('Updated %s default assistant prompt(s)', changed)
     return changed
+
+
+_GRANTS_FILE = 'default_tool_grants.json'
+
+
+def _grants_path():
+    from cognitrix.config import settings
+
+    return settings.workdir / _GRANTS_FILE
+
+
+def _grants() -> dict[str, tuple[str, ...]]:
+    """Tools added to every person's main assistant once, when they came out
+    after it was made (new assistants get every tool at sign-up). Keyed by a
+    grant name that is recorded once given, so a tool the person later takes
+    off their assistant stays off."""
+    from cognitrix.tools.projects import TOOL_NAMES as PROJECT_TOOLS
+
+    return {'projects': PROJECT_TOOLS}
+
+
+async def grant_default_tools() -> int:
+    """Give each person's main assistant the tools of grants it hasn't had
+    yet (see _grants). Returns how many assistants changed."""
+    import json
+    import logging
+
+    from cognitrix.assistant.setup import main_assistant
+    from cognitrix.models.agent import Agent
+    from cognitrix.tools.base import ToolManager
+
+    log = logging.getLogger('cognitrix.log')
+    path = _grants_path()
+    try:
+        done = set(json.loads(path.read_text(encoding='utf-8')).get('done') or [])
+    except (OSError, ValueError, AttributeError):
+        done = set()
+    todo = {k: v for k, v in _grants().items() if k not in done}
+    if not todo:
+        return 0
+    wanted = [t for names in todo.values() for n in names if (t := ToolManager.get_by_name(n)) is not None]
+    owners = {str(a.owner_id) for a in await Agent.all() or [] if getattr(a, 'owner_id', None)}
+    changed = 0
+    for owner in sorted(owners):
+        try:
+            agent = await main_assistant(owner)
+        except Exception:  # noqa: BLE001 - one person's agents must not stop the rest
+            log.debug('Could not find the main assistant of %s', owner, exc_info=True)
+            continue
+        if agent is None:
+            continue
+        have = {str(getattr(t, 'name', '')).casefold() for t in agent.tools or []}
+        missing = [t for t in wanted if str(t.name).casefold() not in have]
+        if not missing:
+            continue
+        stored = await Agent.get(str(agent.id))
+        if stored is None:
+            continue
+        stored.tools = [*(stored.tools or []), *missing]
+        await stored.save()
+        changed += 1
+    try:
+        path.write_text(json.dumps({'done': sorted(done | set(todo))}), encoding='utf-8')
+    except OSError:
+        log.warning('Could not record the tools given to main assistants', exc_info=True)
+    if changed:
+        log.info('Gave %s main assistant(s) new tools: %s', changed, ', '.join(sorted(todo)))
+    return changed

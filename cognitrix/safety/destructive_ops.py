@@ -134,6 +134,10 @@ _KNOWN_LOW = frozenset({
     # app for each payment (cognitrix/payments/service.py); Pay works only for
     # an approved one, so the usual prompt would only ask twice
     'request_payment', 'pay', 'cancel_payment',
+    # projects: looking, moving chats and tasks, archiving and starting chats in one
+    # (whose own risky calls still ask). Delete Project always asks (its tool says so);
+    # new folders or a paired computer ask, below.
+    'list_projects', 'get_project', 'move_to_project', 'start_project_chat',
 })
 
 # Desktop control acts on the person's live screen, where a click can do
@@ -237,6 +241,39 @@ _WRITE_TOOLS = frozenset({'write', 'write_file', 'overwrite_file'})
 
 # Giving an agent a folder (or write access to one) is the person's call.
 _FOLDER_REQUEST_TOOLS = frozenset({'request_folder'})
+
+
+def _project_risk(name: str, params: dict) -> RiskAssessment:
+    """Create/Update Project: settings changes run, but folders and a paired
+    computer give every agent in the project access to new places, so those ask
+    as Request Folder does."""
+    from cognitrix.tools.projects import FOLDER_RISK, refusal
+
+    if refusal():
+        return _low('Refused by the tool')
+    paths = []
+    for key in ('folders', 'add_folders', 'primary_folder'):
+        value = params.get(key)
+        if isinstance(value, list | tuple):
+            paths += [str(v.get('path') if isinstance(v, dict) else v) for v in value if v]
+        elif value:
+            paths.append(str(value))
+    computer = params.get('computer')
+    paired = computer is not None and str(computer).strip().lower() not in (
+        '', 'sandbox', 'shared sandbox', 'project sandbox', 'default', 'own', 'agent', "each agent's own")
+    if not paths and not paired and params.get('pc_folders') is None:
+        return _low()
+    access = 'read only' if str(params.get('folder_access') or '').lower().startswith('read') else 'read & write'
+    bits = []
+    if paths:
+        bits.append(f"{access} access to {', '.join(paths)[:300]}")
+    if paired:
+        bits.append(f'work on your paired computer {str(computer)[:80]}')
+    elif params.get('pc_folders') is not None:
+        bits.append('a different set of folders on its paired computer')
+    what = 'a new project' if name == 'create_project' else 'the project'
+    return RiskAssessment(RiskLevel.MEDIUM, [FOLDER_RISK],
+                          f"Gives the agents of {what} {' and '.join(bits)}")
 
 
 def _truthy(value: Any) -> bool:
@@ -418,6 +455,8 @@ class DestructiveOpDetector:
                                   'in the folders shared there, and reports back')
         if name in _KNOWN_LOW:
             return _low()
+        if name in ('create_project', 'update_project'):
+            return _project_risk(name, params)
         if name == 'copy_back_from_sandbox':
             # Lands the sandbox's changes on the person's computer: always theirs to approve.
             from cognitrix.tools.sandbox_work import copy_back_details
