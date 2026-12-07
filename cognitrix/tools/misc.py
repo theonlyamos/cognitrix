@@ -2446,7 +2446,7 @@ def coding_agent(
     parent: Any | None = None,
 ) -> str:
     """Hand a coding job to a coding agent installed on this computer (Claude
-    Code, Codex, Gemini CLI or GitHub Copilot CLI). It works on its own in a folder, in the
+    Code, Codex, GitHub Copilot CLI or Antigravity CLI). It works on its own in a folder, in the
     background, and you read its result later.
 
     Use it for larger coding work you'd rather delegate than do step by step:
@@ -2462,7 +2462,7 @@ def coding_agent(
 
     Args:
         task (str): What the coding agent should do, in full.
-        agent (str, optional): 'claude' (Claude Code), 'codex', 'gemini',
+        agent (str, optional): 'claude' (Claude Code), 'codex',
             'copilot' (GitHub Copilot CLI), 'antigravity' (Antigravity CLI,
             agy), or 'auto' (the first one
             installed, in that order). 'list' shows

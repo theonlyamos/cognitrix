@@ -1,4 +1,4 @@
-"""Signing Codex and Gemini CLI in to the person's plan for their sandbox, and
+"""Signing Codex in to the person's plan for their sandbox, and
 keeping those sign-ins working (see common/sandbox_plans.py for how runs use
 them without ever getting the real thing).
 
@@ -8,17 +8,13 @@ them without ever getting the real thing).
   link and types the code. The server watches the sign-in to its end
   (Settings may be closed meanwhile), keeps the ``auth.json`` it wrote and
   removes it from the sandbox.
-* Gemini CLI: the same Google sign-in Gemini CLI does without a browser
-  (its OAuth client, read from the person's own sandbox and kept with the
-  sign-in; PKCE; Google's code page): the person opens Google's page and
-  pastes the code it shows.
 * Renewals all happen here, one at a time per person and CLI: before a run
   when one is due, and when a running CLI asks (the key proxy hands its
   request to ``broker_refresh``). A renewal is tied to the sign-in it renews
   (its version), and a sign-in is saved only while the attempt that made it
   is still the current one, so neither can undo a newer sign-in.
 * Limits: Codex's with ``account/rateLimits/read`` in the running sandbox
-  (never woken for it); Gemini CLI's by the server, from Code Assist.
+  (never woken for it).
 
 Nothing secret is ever printed in the sandbox: the sign-in file a Codex
 sign-in writes is read back with the files API (the terminal and job logs
@@ -27,7 +23,6 @@ only see what isn't).
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
 import logging
 import secrets
@@ -36,7 +31,7 @@ import threading
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from urllib.parse import parse_qsl, urlencode
+from urllib.parse import parse_qsl
 
 from cognitrix.common import sandbox_plans as sp
 
@@ -45,14 +40,13 @@ logger = logging.getLogger('cognitrix.log')
 # The sandbox "agent" sign-ins are made as: a Linux user and home of their
 # own, so no agent's folder ever holds a real sign-in.
 PLANS_DESKTOP = 'plan-signins'
-LOGIN_TTL = 15 * 60  # a device code and Google's code both last about this long
+LOGIN_TTL = 15 * 60  # a device code lasts about this long
 WATCH_EVERY = 3.0
 # A ChatGPT sign-in left unused for long stops working; renewing it every few
 # days (before a run, or when its limits are read) keeps it alive.
 CODEX_RENEW_AFTER = timedelta(days=3)
 # Several runs asking to renew at once get the one renewal.
 RENEWED_JUST_NOW = timedelta(seconds=60)
-GOOGLE_MIN_LEFT = 6 * 60  # Gemini CLI renews when 5 minutes are left
 CHECK_TIMEOUT = 90
 CODEX_TOKEN = 'https://auth.openai.com/oauth/token'  # noqa: S105 - a URL
 
@@ -167,7 +161,7 @@ def _fail(user_id: Any, cli: str, attempt: str, error: str) -> None:
 
 
 def forget_person(user_id: Any) -> None:
-    for cli in ('codex', 'gemini'):
+    for cli in ('codex',):
         try:
             cancel(user_id, cli)
         except Exception:
@@ -554,16 +548,13 @@ def _renew_due(user_id: Any) -> bool:
 
 def prepare(user_id: Any, cli: str) -> None:
     """Before a CLI runs on the person's plan: renew its sign-in here when
-    that's due (Codex every few days; Gemini CLI's access token when it's
-    nearly out), so the run rarely has to ask."""
+    that's due (Codex every few days), so the run rarely has to ask."""
     try:
         value, version = sp.read(user_id, cli)
         if not value:
             return
         if cli == 'codex' and _renew_due(user_id):
             codex_tokens(user_id, version, force=False)
-        elif cli == 'gemini':
-            google_tokens(user_id, version, min_left=15 * 60)
     except sp.UnreadableSignIn:
         raise
     except LoginError as exc:
@@ -621,81 +612,25 @@ def broker_refresh(ref: Any, access_placeholder: str, refresh_placeholder: str, 
     if not isinstance(fields, dict) or fields.get('grant_type') != 'refresh_token' \
             or fields.get('refresh_token') != refresh_placeholder or not access_placeholder:
         return 400, {'error': 'invalid_request'}
+    if cli != 'codex':
+        return 400, {'error': 'invalid_request'}
     try:
-        if cli == 'codex':
-            tokens = codex_tokens(ref.owner, ref.version, client_id=str(fields.get('client_id') or ''),
-                                  scope=str(fields.get('scope') or ''))
-            return 200, {'id_token': tokens.get('id_token'), 'access_token': access_placeholder,
-                         'refresh_token': refresh_placeholder}
-        client = (str(fields.get('client_id') or ''), str(fields.get('client_secret') or ''))
-        creds = google_tokens(ref.owner, ref.version, client=client if all(client) else None)
-        left = int(float(creds.get('expiry_date') or 0) / 1000 - time.time())
-        return 200, {'access_token': access_placeholder, 'expires_in': max(60, left),
-                     'scope': creds.get('scope') or ' '.join(GOOGLE_SCOPES), 'token_type': 'Bearer'}
+        tokens = codex_tokens(ref.owner, ref.version, client_id=str(fields.get('client_id') or ''),
+                              scope=str(fields.get('scope') or ''))
+        return 200, {'id_token': tokens.get('id_token'), 'access_token': access_placeholder,
+                     'refresh_token': refresh_placeholder}
     except SignedOut as exc:
-        if cli == 'codex':
-            return 401, {'error': {'message': str(exc), 'code': 'refresh_token_invalidated'}}
-        return 400, {'error': 'invalid_grant', 'error_description': str(exc)}
+        return 401, {'error': {'message': str(exc), 'code': 'refresh_token_invalidated'}}
     except sp.UnreadableSignIn as exc:
         return 400, {'error': 'invalid_grant', 'error_description': str(exc)}
     except LoginError as exc:
         return 502, {'error': 'temporarily_unavailable', 'error_description': str(exc)}
 
 
-# --- Gemini CLI: Google sign-in --------------------------------------------------------
-# Gemini CLI signs in with its own OAuth client: an installed app's client,
-# published in its source (packages/core/src/code_assist/oauth2.ts), which
-# Google treats as public. Cognitrix reads it from the Gemini CLI in the
-# person's own sandbox when they sign in, and keeps it (sealed) with that
-# sign-in; a running Gemini CLI's renewal brings its own.
-_GOOGLE_CLIENT_COMMAND = (
-    'd=$(dirname "$(readlink -f "$(command -v gemini)")") && '
-    'grep -rhoE --include="*.js" \'OAUTH_CLIENT_(ID|SECRET) = "[^"]+"\' "$d/.." 2>/dev/null | sort -u | head -4')
-GOOGLE_SCOPES = ('https://www.googleapis.com/auth/cloud-platform',
-                 'https://www.googleapis.com/auth/userinfo.email',
-                 'https://www.googleapis.com/auth/userinfo.profile')
-GOOGLE_REDIRECT = 'https://codeassist.google.com/authcode'
-GOOGLE_AUTH = 'https://accounts.google.com/o/oauth2/v2/auth'
-GOOGLE_TOKEN = 'https://oauth2.googleapis.com/token'  # noqa: S105 - a URL
-CODE_ASSIST = 'https://cloudcode-pa.googleapis.com/v1internal'
-CODE_ASSIST_META = {'ideType': 'IDE_UNSPECIFIED', 'platform': 'PLATFORM_UNSPECIFIED', 'pluginType': 'GEMINI'}
-
-
-def _google_client(user_id: Any) -> tuple[str, str]:
-    """Gemini CLI's OAuth client (id, secret), read from the Gemini CLI in the
-    person's own sandbox (started if need be: the person is signing in)."""
-    import re
-
-    from cognitrix.common.sandbox_work import SandboxWorkError
-    try:
-        out = _plans_ws(user_id).run(_GOOGLE_CLIENT_COMMAND, None, 60, label='Find Gemini CLI sign-in client')
-    except SandboxWorkError as exc:
-        raise LoginError(f"Couldn't reach your sandbox computer ({exc}).") from None
-    found = dict(re.findall(r'OAUTH_CLIENT_(ID|SECRET) = "([^"]+)"', out.get('output') or ''))
-    if not found.get('ID') or not found.get('SECRET'):
-        raise LoginError("Gemini CLI isn't in your sandbox computer, or its sign-in changed. Update the sandbox "
-                         '(Settings, Computer) and try again.')
-    return found['ID'], found['SECRET']
-
-
-def start_gemini(user_id: Any) -> dict[str, Any]:
-    _sandbox_on()
-    client_id, client_secret = _google_client(user_id)
-    verifier = secrets.token_urlsafe(64)
-    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
-    state = secrets.token_hex(16)
-    url = GOOGLE_AUTH + '?' + urlencode({
-        'client_id': client_id, 'redirect_uri': GOOGLE_REDIRECT, 'response_type': 'code',
-        'scope': ' '.join(GOOGLE_SCOPES), 'access_type': 'offline', 'prompt': 'consent',
-        'code_challenge': challenge, 'code_challenge_method': 'S256', 'state': state})
-    _set_pending(user_id, 'gemini', {'state': 'waiting', 'url': url, 'verifier': verifier, 'started': time.time(),
-                                     'attempt': secrets.token_hex(8), 'client': (client_id, client_secret),
-                                     'version': sp.version(user_id, 'gemini')})
-    return sp.status(user_id)
-
+# --- talking to the sign-in server -------------------------------------------------------
 
 def _post(url: str, *, data: dict[str, Any] | None = None, json_body: Any = None, token: str = '',
-          who: str = 'Google') -> dict[str, Any]:
+          who: str = 'ChatGPT') -> dict[str, Any]:
     import httpx
     headers = {'Authorization': f'Bearer {token}'} if token else {}
     try:
@@ -714,123 +649,3 @@ def _post(url: str, *, data: dict[str, Any] | None = None, json_body: Any = None
                   (body.get('error_description') or err) if isinstance(body, dict) else None) or resp.reason_phrase
         raise LoginError(f'{who} said: {detail}', code=code, status=resp.status_code) from None
     return body if isinstance(body, dict) else {}
-
-
-def _creds(got: dict[str, Any], old: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Google's token answer -> the saved sign-in (oauth_creds.json's fields,
-    and the OAuth client it belongs to)."""
-    out = dict(old or {})
-    for key in ('access_token', 'refresh_token', 'scope', 'token_type', 'id_token'):
-        if got.get(key):
-            out[key] = got[key]
-    try:
-        out['expiry_date'] = int((time.time() + float(got.get('expires_in') or 3600)) * 1000)
-    except (TypeError, ValueError):
-        out['expiry_date'] = int((time.time() + 3600) * 1000)
-    return out
-
-
-def finish_gemini(user_id: Any, code: Any) -> dict[str, Any]:
-    item = _get_pending(user_id, 'gemini')
-    if not item or not item.get('verifier') or item.get('state') != 'waiting':
-        raise LoginError('Start the Google sign-in again: the last one ran out.')
-    if time.time() - item['started'] > LOGIN_TTL + 60:
-        _set_pending(user_id, 'gemini', None)
-        raise LoginError('Start the Google sign-in again: the last one ran out.')
-    text = ''.join(str(code or '').split())
-    if not text or len(text) > 512:
-        raise LoginError("Paste the code Google showed after you signed in.")
-    client_id, client_secret = item['client']
-    got = _post(GOOGLE_TOKEN, data={'code': text, 'client_id': client_id,
-                                    'client_secret': client_secret, 'redirect_uri': GOOGLE_REDIRECT,
-                                    'grant_type': 'authorization_code', 'code_verifier': item['verifier']})
-    if not got.get('refresh_token') or not got.get('access_token'):
-        raise LoginError("Google didn't give a lasting sign-in. Start again and allow every permission asked.")
-    creds = {**_creds(got), 'client_id': client_id, 'client_secret': client_secret}
-    if not _commit(user_id, 'gemini', item['attempt'], json.dumps(creds),
-                   hint=str(_claims(got.get('id_token')).get('email') or '')):
-        raise LoginError('This sign-in was cancelled or replaced while Google answered. Start again.')
-    return sp.status(user_id)
-
-
-def google_tokens(user_id: Any, version: str, *, client: tuple[str, str] | None = None,
-                  min_left: float = GOOGLE_MIN_LEFT) -> dict[str, Any]:
-    """The person's Gemini CLI sign-in saved as ``version``, its access token
-    renewed (and kept) when less than ``min_left`` seconds are left. Google's
-    refresh token doesn't change. ``client``: the OAuth client a running
-    Gemini CLI renewed with, kept when it changed (a newer Gemini CLI)."""
-    with _renew_lock(_owner(user_id) + ':gemini'):
-        value, saved = sp.read(user_id, 'gemini')
-        if not value or saved != version:
-            raise SignedOut('This Gemini CLI sign-in was removed or replaced in Cognitrix.')
-        creds = json.loads(value)
-        changed = False
-        if client and (creds.get('client_id'), creds.get('client_secret')) != client:
-            creds.update(client_id=client[0], client_secret=client[1])
-            changed = True
-        if creds.get('access_token') and float(creds.get('expiry_date') or 0) / 1000 > time.time() + min_left:
-            if changed:
-                sp.store(user_id, 'gemini', json.dumps(creds), expect=version)
-            return creds
-        if not creds.get('client_id') or not creds.get('client_secret'):
-            raise SignedOut('Sign Gemini CLI in again in Settings, Models and keys, Coding agent CLIs.')
-        try:
-            got = _post(GOOGLE_TOKEN, data={'refresh_token': creds.get('refresh_token'),
-                                            'client_id': creds['client_id'], 'client_secret': creds['client_secret'],
-                                            'grant_type': 'refresh_token'})
-        except LoginError as exc:
-            if exc.code == 'invalid_grant' or 'expired or revoked' in str(exc).lower():
-                sp.note_problem(user_id, 'gemini', 'Google no longer accepts this Gemini CLI sign-in. Sign in '
-                                'again in Settings, Models and keys, Coding agent CLIs.', expect=version)
-                raise SignedOut(str(exc), code=exc.code, status=exc.status) from None
-            raise
-        creds = _creds(got, creds)
-        sp.store(user_id, 'gemini', json.dumps(creds), expect=version)
-        return creds
-
-
-def google_access(user_id: Any) -> str:
-    """A working access token for the person's Gemini CLI sign-in."""
-    value, version = sp.read(user_id, 'gemini')
-    if not value:
-        raise LoginError('No Gemini CLI sign-in is saved for the sandbox.')
-    return str(google_tokens(user_id, version)['access_token'])
-
-
-def _cloud_project(user_id: Any) -> str:
-    """The Google Cloud project the person set for their sandbox (accounts
-    that Code Assist serves through a project need it), if any."""
-    try:
-        from cognitrix.common.sandbox_work import sandbox_env
-        saved = sandbox_env(user_id)
-    except Exception:
-        return ''
-    return str(saved.get('GOOGLE_CLOUD_PROJECT') or saved.get('GOOGLE_CLOUD_PROJECT_ID') or '').strip()
-
-
-def gemini_quota(user_id: Any) -> dict[str, Any]:
-    """The person's Gemini CLI plan (tier) and per-model daily quota, as Code
-    Assist reports them to Gemini CLI itself."""
-    token = google_access(user_id)
-    configured = _cloud_project(user_id)
-    load: dict[str, Any] = {}
-    if configured:
-        try:
-            load = _post(f'{CODE_ASSIST}:loadCodeAssist', token=token, json_body={
-                'cloudaicompanionProject': configured, 'metadata': {**CODE_ASSIST_META, 'duetProject': configured}})
-        except LoginError as exc:
-            logger.info('Code Assist turned down the configured project, asking without it: %s', exc)
-            load = {}
-    if not load:
-        load = _post(f'{CODE_ASSIST}:loadCodeAssist', json_body={'metadata': CODE_ASSIST_META}, token=token)
-    project = load.get('cloudaicompanionProject')
-    if isinstance(project, dict):
-        project = project.get('id')
-    project = project or configured
-    tier = (load.get('paidTier') or {}).get('name') or (load.get('currentTier') or {}).get('name') or ''
-    if not project:
-        return {'plan': tier, 'buckets': [], 'error': 'Gemini CLI has to run once in the sandbox before its '
-                'limits can be read.'}
-    quota = _post(f'{CODE_ASSIST}:retrieveUserQuota', json_body={'project': project}, token=token)
-    buckets = quota.get('buckets') if isinstance(quota.get('buckets'), list) else []
-    return {'plan': tier, 'buckets': [b for b in buckets if isinstance(b, dict)]}

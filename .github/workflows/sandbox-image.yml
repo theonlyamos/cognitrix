@@ -57,7 +57,7 @@ jobs:
         run: |
           set -euo pipefail
           pins=""
-          for pkg in @anthropic-ai/claude-code @openai/codex @google/gemini-cli; do
+          for pkg in @anthropic-ai/claude-code @openai/codex; do
             pins="$pins $pkg@$(npm view "$pkg" version)"
           done
           agy=$(curl -fsSL https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json \

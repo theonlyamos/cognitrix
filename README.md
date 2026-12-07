@@ -19,7 +19,7 @@ It runs as a **desktop app** (Windows, macOS, Linux), a **self-hosted web app**,
 ### Agents and chat
 
 - **Any model you have access to.** OpenAI, Anthropic, Google Gemini, OpenRouter, Groq, Cerebras and local models through Ollama, plus a ChatGPT Plus/Pro plan sign-in. Pick a reasoning level per chat where the model supports it.
-- **Coding agent CLIs as models.** Claude Code, Codex, Gemini CLI, GitHub Copilot CLI, OpenCode and Antigravity CLI can drive an agent, using the CLI's own sign-in.
+- **Coding agent CLIs as models.** Claude Code, Codex, GitHub Copilot CLI, OpenCode and Antigravity CLI can drive an agent, using the CLI's own sign-in.
 - **Rich chat.** Attach files and images, steer a reply while it is running, ask side questions, and leave a chat running in the background. Chats can be grouped, searched, shared by link, and show how long each reply took and how many tokens it used.
 - **Voice.** Dictate messages, hear replies read aloud, or hold a live voice conversation.
 - **Artifacts.** Agents publish web pages, dashboards, spreadsheets and whiteboards that open beside the chat, take comments, and can be shared with a public link.

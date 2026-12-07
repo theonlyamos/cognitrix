@@ -107,7 +107,7 @@ def _provider_options() -> list[dict[str, Any]]:
 
 
 def _harness_options() -> list[dict[str, Any]]:
-    """The coding agent CLIs (Claude Code, Codex, Gemini CLI, ...), which run
+    """The coding agent CLIs (Claude Code, Codex, Copilot CLI, ...), which run
     on this computer signed in with the person's own plan."""
     from cognitrix.providers import harness
 

@@ -142,7 +142,7 @@ def test_skill_installs_the_sandbox_tools():
     dockerfile = (SKILL.parents[4] / 'sandbox' / 'desktop' / 'Dockerfile').read_text(encoding='utf-8')
     for tool in ('setup_22.x', 'python3-venv', 'python3-pip', 'python3-dev', 'build-essential', 'pkg-config',
                  'git', 'sqlite3', 'ffmpeg', 'ripgrep', 'jq', 'openssh-client', 'xterm', 'corepack enable',
-                 '@anthropic-ai/claude-code', '@openai/codex', '@google/gemini-cli', 'astral.sh/uv/install.sh',
+                 '@anthropic-ai/claude-code', '@openai/codex', 'astral.sh/uv/install.sh',
                  'antigravity.google/cli/install.sh', 'firefox-esr', 'novnc', 'websockify', 'pulseaudio',
                  'pulseaudio-utils'):
         assert tool in dockerfile, tool

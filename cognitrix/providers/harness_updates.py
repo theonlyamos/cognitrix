@@ -52,14 +52,13 @@ logger = logging.getLogger('cognitrix.log')
 NPM_PACKAGES = {
     'claude-code': '@anthropic-ai/claude-code',
     'codex': '@openai/codex',
-    'gemini-cli': '@google/gemini-cli',
     'copilot-cli': '@github/copilot',
     'opencode': 'opencode-ai',
 }
 OPENCODE_2_PACKAGE = '@opencode/cli'
 """OpenCode 2.x moved to a new package; an install is only ever updated along
 its own line (as T3 Code does)."""
-BREW_NAMES = {'claude-code': 'claude-code', 'codex': 'codex', 'gemini-cli': 'gemini-cli',
+BREW_NAMES = {'claude-code': 'claude-code', 'codex': 'codex',
               'copilot-cli': 'copilot-cli', 'opencode': 'opencode', 'antigravity-cli': 'antigravity-cli'}
 
 CLAUDE_LATEST_URL = 'https://downloads.claude.ai/claude-code-releases/latest'
@@ -502,7 +501,7 @@ def status(*, fresh: bool = False) -> dict[str, Any]:
 
 # --- the sandbox computer's copies ------------------------------------------------
 
-SANDBOX_PROGRAMS = {'claude': 'claude-code', 'codex': 'codex', 'gemini': 'gemini-cli', 'agy': 'antigravity-cli',
+SANDBOX_PROGRAMS = {'claude': 'claude-code', 'codex': 'codex', 'agy': 'antigravity-cli',
                     'copilot': 'copilot-cli', 'opencode': 'opencode'}
 SANDBOX_SCRIPT = (
     'for p in ' + ' '.join(SANDBOX_PROGRAMS) + '; do '

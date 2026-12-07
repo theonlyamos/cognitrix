@@ -1,6 +1,6 @@
 """Import from the coding agent CLIs (Settings › Memory).
 
-Reads what Claude Code, Codex, Gemini CLI, Copilot CLI, OpenCode and
+Reads what Claude Code, Codex, Copilot CLI, OpenCode and
 Antigravity CLI keep about the person (cognitrix/memory/harness_sources.py)
 on every computer of theirs the app can reach:
 

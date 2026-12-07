@@ -148,7 +148,7 @@ def test_fallbacks_offer_other_plans_and_the_api(monkeypatch):
         {'id': 'chatgpt', 'has_key': True, 'default_model': 'gpt-6.2-sol'},
         {'id': 'claude-code', 'installed': True, 'harness': True},
         {'id': 'codex', 'installed': True, 'harness': True},
-        {'id': 'gemini-cli', 'installed': False, 'harness': True},
+        {'id': 'opencode', 'installed': False, 'harness': True},
     ])
     hl.note('codex', [hl.window('secondary', 'Weekly', 83, datetime.now(UTC) + timedelta(days=2), 10080)],
             plan='ChatGPT Pro')

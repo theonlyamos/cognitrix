@@ -92,7 +92,7 @@ async def check_plan_limits(cli: str = '', model: str = '', refresh: bool = Fals
     Use it before starting long work on a coding agent CLI, to pick a CLI with room, or to tell the
     person when a plan comes back.
 
-    cli: one CLI ("claude-code", "codex", "antigravity-cli", "gemini-cli", "copilot-cli", "opencode"),
+    cli: one CLI ("claude-code", "codex", "antigravity-cli", "copilot-cli", "opencode"),
          or empty for all of them.
     model: with cli, also say whether a turn on this model is blocked and until when (a Sonnet turn
            isn't blocked by Claude Code's Fable week).

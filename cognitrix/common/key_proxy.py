@@ -35,7 +35,7 @@ How it works:
 A tool that ignores HTTPS_PROXY just sends the placeholder and gets an
 authentication error; the real value still never enters the container.
 
-Plan sign-ins Cognitrix keeps for Codex and Gemini CLI (``PlanRef``) work a
+Plan sign-ins Cognitrix keeps for Codex (``PlanRef``) work a
 little differently: each run gets placeholders of its own (they stop working
 a few hours after the run started), the value filled in is read from the
 saved sign-in at that moment (so a renewal reaches every running CLI, and a
@@ -131,7 +131,7 @@ PLAN_REF_TTL = 2 * 60 * 60 + 15 * 60
 
 class PlanRef(PlanValue):
     """One part (``field``: 'access' or 'refresh') of a plan sign-in that
-    Cognitrix keeps (Codex, Gemini CLI), for one run. Not a secret itself:
+    Cognitrix keeps (Codex), for one run. Not a secret itself:
     the proxy reads the real value from the sign-in saved as ``version`` when
     it fills a request in, and never fills in a refresh token."""
 
@@ -406,7 +406,6 @@ async def _read_head(reader: asyncio.StreamReader) -> bytes:
 # _broker; on the others access placeholders are filled into the body too.
 PLAN_ENDPOINTS = {
     'auth.openai.com': ('/oauth/token',),
-    'oauth2.googleapis.com': ('/token', '/tokeninfo'),
 }
 MAX_PLAN_BODY = 64 * 1024
 
@@ -449,7 +448,7 @@ async def _read_body(reader: asyncio.StreamReader, head: bytes) -> bytes | None:
 
 
 def _fill_body(head: bytes, body: bytes, entries: dict[str, _Entry], host: str) -> tuple[bytes, bytes]:
-    """Access placeholders in a token-check body (Google's tokeninfo takes
+    """Access placeholders in a token-check body (for a check that takes
     the token there), with the head's Content-Length to match."""
     if not body or MARK.encode() not in body:
         return head, body

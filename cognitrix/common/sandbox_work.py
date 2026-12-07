@@ -48,7 +48,6 @@ SKIP_FILES = frozenset({'.DS_Store', 'Thumbs.db'})
 CLI_KEYS = {
     'claude': (('anthropic', 'ANTHROPIC_API_KEY'),),
     'codex': (('openai', 'OPENAI_API_KEY'), ('openai', 'CODEX_API_KEY')),
-    'gemini': (('google', 'GEMINI_API_KEY'), ('google', 'GOOGLE_API_KEY')),
     # Antigravity signs in with the OS keyring, which the sandbox doesn't
     # have; with modelProvider "gemini" it uses GEMINI_API_KEY instead.
     'antigravity': (('google', 'GEMINI_API_KEY'),),
@@ -523,7 +522,7 @@ class SandboxWork:
         # computer's own environment, may win over it.
         merged = self.hide_keys(without_competing({**base, **sandbox_env(self.user_id), **(env or {})}))
         drop = competing_for(env or {})
-        # Codex's and Gemini CLI's sign-in files: there only while the command runs.
+        # Codex's sign-in file: there only while the command runs.
         before, after = files_script(env or {})
         if before:
             command = f'{before}trap {shlex.quote(after)} EXIT\ntrap "exit 143" TERM HUP INT\n{command}'

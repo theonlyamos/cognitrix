@@ -94,7 +94,6 @@ export function CliLimitsCard({ cli, tokens, now = Date.now() }: { cli: CliLimit
 }
 
 const NO_LIMITS_NOTE: Record<string, string> = {
-  get 'gemini-cli'() { return tr('ui.harnessLimits.geminiNote'); },
   get 'copilot-cli'() { return tr('ui.harnessLimits.copilotNote'); },
   get opencode() { return tr('ui.harnessLimits.opencodeNote'); },
 };

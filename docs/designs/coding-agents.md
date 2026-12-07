@@ -8,7 +8,7 @@ Bash tool's background jobs (see [shell-tool.md](shell-tool.md)).
 
 `Coding Agent(task, agent='auto', mode='edit', working_dir=None, model=None, wait_seconds=0)`
 
-- `agent`: `claude` (Claude Code), `codex`, `gemini` (Gemini CLI), `copilot`
+- `agent`: `claude` (Claude Code), `codex`, `copilot`
   (GitHub Copilot CLI), `antigravity` (Antigravity CLI, `agy`), or `auto`
   (the first installed, in that order). `list` shows what's installed and
   never asks.
@@ -30,11 +30,11 @@ The task text goes in on **stdin**, never on the command line. npm installs
 these CLIs as `.cmd` files on Windows, and cmd.exe would otherwise parse `&`,
 `|` and `%` in the task. The model name is checked against a strict pattern.
 
-| Mode | Claude Code (`claude -p --output-format text`) | Codex (`codex exec --skip-git-repo-check -`) | Gemini CLI (`gemini`) |
-| --- | --- | --- | --- |
-| read_only | `--permission-mode plan` | `--sandbox read-only` | `--approval-mode default` |
-| edit | `--permission-mode acceptEdits` (its shell commands are refused) | `--sandbox workspace-write` (runs commands in the folder sandbox) | `--approval-mode auto_edit` |
-| full | `--permission-mode bypassPermissions` | `--sandbox danger-full-access` | `--approval-mode yolo` |
+| Mode | Claude Code (`claude -p --output-format text`) | Codex (`codex exec --skip-git-repo-check -`) |
+| --- | --- | --- |
+| read_only | `--permission-mode plan` | `--sandbox read-only` |
+| edit | `--permission-mode acceptEdits` (its shell commands are refused) | `--sandbox workspace-write` (runs commands in the folder sandbox) |
+| full | `--permission-mode bypassPermissions` | `--sandbox danger-full-access` |
 
 The Antigravity CLI (`agy --output-format text`, a native binary from
 https://antigravity.google/docs/getting-started) reads the task from stdin
@@ -42,8 +42,7 @@ when stdin isn't a terminal; `-p` is left out because it takes the prompt as
 its value. read_only is `--mode plan`, edit is `--mode accept-edits`, full is
 `--dangerously-skip-permissions`; approvals nobody can give are soft-denied.
 
-The CLIs use their own sign-in (`claude` once, `codex login`, `gemini` once,
-`agy` once) or
+The CLIs use their own sign-in (`claude` once, `codex login`, `agy` once) or
 the API key variables already in the environment. Cognitrix doesn't pass its
 own provider keys to them.
 
@@ -65,7 +64,7 @@ own provider keys to them.
 ## Settings
 
 - `COGNITRIX_CODING_AGENT_TIMEOUT`: seconds before a job is stopped (min 60).
-- `COGNITRIX_CLAUDE_PATH`, `COGNITRIX_CODEX_PATH`, `COGNITRIX_GEMINI_PATH`: use
+- `COGNITRIX_CLAUDE_PATH`, `COGNITRIX_CODEX_PATH`: use
   a CLI that isn't on PATH.
 - `GET /system/info` lists installed CLIs as `coding_agents`; the agent editor
   shows them under the tool list.

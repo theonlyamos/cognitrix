@@ -6,7 +6,7 @@ export const PROVIDERS = ['openrouter', 'openai', 'chatgpt', 'anthropic', 'googl
 
 /** Coding agent CLIs an agent can run on, signed in on this computer with the
  *  person's own plan or key (cognitrix/providers/harness.py HARNESSES). */
-export const HARNESS_PROVIDERS = ['claude-code', 'codex', 'gemini-cli', 'copilot-cli', 'opencode', 'antigravity-cli'];
+export const HARNESS_PROVIDERS = ['claude-code', 'codex', 'copilot-cli', 'opencode', 'antigravity-cli'];
 
 export function isHarness(provider: string): boolean {
   return HARNESS_PROVIDERS.includes(provider);
@@ -16,7 +16,6 @@ export function isHarness(provider: string): boolean {
 export const HARNESS_INSTALL: Record<string, string> = {
   'claude-code': 'npm install -g @anthropic-ai/claude-code, then run `claude` once and sign in',
   codex: 'npm install -g @openai/codex, then run `codex login` (Sign in with ChatGPT)',
-  'gemini-cli': 'npm install -g @google/gemini-cli, then run `gemini` once and sign in',
   'copilot-cli': 'npm install -g @github/copilot, then run `copilot login` (needs a Copilot plan)',
   opencode: 'npm install -g opencode-ai, then run `opencode auth login`',
   'antigravity-cli':
@@ -35,7 +34,7 @@ export const HARNESS_MODES = [
 ];
 
 /** CLIs that can send their permission prompts to Cognitrix (ASK_HARNESSES in harness.py). */
-export const ASK_HARNESSES = ['claude-code', 'codex', 'gemini-cli', 'copilot-cli', 'opencode', 'antigravity-cli'];
+export const ASK_HARNESSES = ['claude-code', 'codex', 'copilot-cli', 'opencode', 'antigravity-cli'];
 
 /** CLIs with a fast mode Cognitrix can turn on (FAST_HARNESSES in harness.py):
  *  Claude Code's fastMode setting and Codex's fast service tier. */
@@ -64,7 +63,6 @@ export const PROVIDER_LABELS: Record<string, string> = {
   ollama: 'Ollama (local)',
   'claude-code': 'Claude Code',
   codex: 'Codex',
-  'gemini-cli': 'Gemini CLI',
   'copilot-cli': 'GitHub Copilot CLI',
   opencode: 'OpenCode',
   'antigravity-cli': 'Antigravity CLI',
@@ -114,7 +112,6 @@ export const MODELS: Record<string, string[]> = {
   // works on Opus and Fable only.
   'claude-code': ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2'],
   codex: ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-5.5'],
-  'gemini-cli': ['gemini-3.6-flash', 'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-3.8-flash'],
   'copilot-cli': ['auto', 'claude-sonnet-5-5', 'gpt-6.2-sol'],
   opencode: ['openai/gpt-6.2-sol', 'anthropic/claude-sonnet-5-5', 'github-copilot/gpt-5.5'],
   // `agy models` lists what a signed-in account can use; the slug carries the effort.
