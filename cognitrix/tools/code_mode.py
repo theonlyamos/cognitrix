@@ -45,6 +45,9 @@ CORE_TOOL_NAMES = frozenset({
     'find tools', 'run code', 'ask user', 'request folder', 'request access', 'load skill', 'show card',
     # Artifacts are how agents hand over work, so they are always at hand.
     'publish artifact', 'read artifact', 'list artifacts', 'share file',
+    # A coordinator hands work over on every job: searching for its
+    # delegation tools first would cost a step each time.
+    'delegate', 'list agents', 'create agent',
 })
 
 # Below this many tools, loading on demand saves too little to be worth a step.

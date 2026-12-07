@@ -349,6 +349,12 @@ def _registry() -> list[Setting]:
     add(Setting('COGNITRIX_CSP', 'advanced', g, 'Content security policy',
                 'Leave empty for the built-in policy. Type off to send none.'))
 
+    g = 'Main assistant'
+    add(Setting('COGNITRIX_COORDINATOR_STYLE', 'advanced', g, 'How the main assistant hands work over',
+                'It looks things up itself and hands the doing to helpers. Balanced reminds it after a few '
+                'doing steps of its own; Strict after one; Off never reminds it.', kind='select',
+                default='balanced', options=(('balanced', 'Balanced'), ('strict', 'Strict'), ('off', 'Off'))))
+
     g = 'Safety'
     add(Setting('COGNITRIX_REVIEWER', 'advanced', g, 'Action reviewer',
                 'A second model checks risky tool calls. Agents can override it.', kind='select', default='off',

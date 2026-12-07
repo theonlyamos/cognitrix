@@ -1566,6 +1566,8 @@ class Session(Model):
         from cognitrix.tools import access as _access_mod
         access_token = _access_mod.set_grant_sink(self._access_grant_sink())
         tools_seen = len(agent.tools)
+        # Doing calls the assistant made itself this reply (agents/coordinator.py).
+        doing_so_far = 0
 
         def _sent_tools() -> list[dict[str, Any]] | None:
             nonlocal formatted_tools, active_tools, tools_seen
@@ -1795,6 +1797,8 @@ class Session(Model):
                             from cognitrix.tools import misc as _misc
                             images_token, round_images = _misc.start_image_collection()
                             try:
+                                from cognitrix.agents import coordinator as _coordinator
+                                doing_so_far += _coordinator.doing_calls(response.tool_calls)
                                 result: dict[Any, Any] | str = await agent.call_tools(
                                     response.tool_calls,
                                     interface=interface,
@@ -1930,7 +1934,8 @@ class Session(Model):
 
                                 prompt = await agent.get_context_manager().build_prompt(agent, self)
                                 # Keep the folder list (including any just granted) on every request.
-                                prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
+                                round_note = '\n\n'.join(filter(None, (turn_note, _coordinator.nudge(agent, doing_so_far))))
+                                prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), round_note), _browser_block(turn_browser, browser_turn))
                                 continue  # Continue the loop to re-prompt the LLM with the tool result
                             else:
                                 if interface == 'cli':

@@ -76,6 +76,7 @@ from cognitrix.tools.sandbox_work import (
     switch_computer_for_code,
 )
 from cognitrix.tools.swarm import done_with_files, spawn_workers, swarm, swarm_team
+from cognitrix.tools.delegate import delegate
 from cognitrix.tools.theme import set_theme
 from cognitrix.tools.triggers import (
     add_task_trigger,
@@ -145,7 +146,7 @@ __all__ = [
     'read_notes', 'update_notes', 'schedule_next_check', 'notify_me', 'offer_help',
     'request_folder', 'request_access',
     'start_chat', 'check_chat', 'message_chat', 'run_on_device',
-    'spawn_workers', 'swarm', 'swarm_team', 'done_with_files', 'board',
+    'spawn_workers', 'swarm', 'swarm_team', 'done_with_files', 'board', 'delegate',
     'memory', 'follow_up_later', 'publish_brief', 'search_chats', 'read_chat', 'set_theme', 'search_knowledge', 'learn_from_website', 'send_email',
     'join_meeting', 'meeting_transcript', 'say_in_meeting', 'leave_meeting', 'upcoming_calls',
     'steer_meeting', 'search_meetings',

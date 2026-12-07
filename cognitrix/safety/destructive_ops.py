@@ -83,7 +83,7 @@ _KNOWN_LOW = frozenset({
     # web
     'search', 'tavily_search', 'webfetch', 'web_fetch', 'open_website',
     # agents, teams, tasks, skills, mcp discovery
-    'list_agents', 'create_agent', 'call_agent', 'create_new_team',
+    'list_agents', 'create_agent', 'call_agent', 'delegate', 'create_new_team',
     'create_task', 'assign_task', 'load_skill', 'list_mcp_tools',
     # looking at tasks, and starting or stopping a run (a stopped run can be
     # resumed; the run's own risky tool calls still ask)
