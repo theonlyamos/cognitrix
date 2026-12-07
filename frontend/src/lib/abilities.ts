@@ -58,6 +58,7 @@ export const ABILITIES: Ability[] = [
       'Call Agent', 'List Agents', 'Assign Task', 'Create Task', 'Start Task', 'Get Task', 'List Tasks', 'Update Task',
       'Add Task Trigger', 'List Task Triggers', 'Update Task Trigger', 'Delete Task Trigger',
       'Start Chat', 'Message Chat', 'Check Chat', 'Spawn Workers', 'Swarm',
+      'List Projects', 'Get Project', 'Create Project', 'Update Project', 'Start Project Chat', 'Move To Project',
     ],
   },
 ];

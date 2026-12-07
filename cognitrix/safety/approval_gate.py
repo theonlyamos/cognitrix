@@ -23,7 +23,9 @@ logger = logging.getLogger('cognitrix.log')
 # agent a new folder or write access widens what it can touch. The person's
 # own "Auto-approve everything" setting does answer them (auto_approve_all.py).
 _NEVER_AUTO_APPROVED = frozenset({'request_folder', 'copy_back_from_sandbox', 'request_access',
-                                  'run_on_tailnet_device'})
+                                  'run_on_tailnet_device',
+                                  # only their calls that ask: adding folders or a paired computer to a project
+                                  'create_project', 'update_project'})
 
 # Risk categories only a person answers, every time: no remembered answer,
 # bypass or reviewer stands in. Only the person's own "Auto-approve

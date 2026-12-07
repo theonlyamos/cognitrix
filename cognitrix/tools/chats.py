@@ -134,7 +134,11 @@ async def start_chat(message: str, agent: str = '', report_back: bool = True, co
 
 
 async def _start(message: str, agent: str, report_back: bool, computer: str, device_ref: str,
-                 parent: Any) -> ToolOutcome:
+                 parent: Any, *, project: Any = None, project_team: bool | None = None) -> ToolOutcome:
+    """Start the chat. With ``project`` (Start Project Chat) the chat starts in that
+    project with the project's folders and computer, like a new chat the person
+    starts there, instead of the starting chat's; ``project_team`` turns the
+    project team on or off in it."""
     from cognitrix.agents.access import find_visible_agent
     from cognitrix.sessions.base import Session
 
@@ -188,11 +192,26 @@ async def _start(message: str, agent: str, report_back: bool, computer: str, dev
             'depth': depth,
             'report_back': bool(report_back),
             'exchanges': 1,
+            **({'project_team': True} if project is not None and project_team else {}),
         }
-        session = await agent_chats.create_chat(
-            user_key, target, started_by, folders=_shared_folders(current, ctx),
-            computer=str(device.id) if device is not None else '', project_id=_project_of(current),
-            runs_on=runs_on)
+        if project is not None:
+            from cognitrix.projects.store import new_chat_settings
+
+            settings = new_chat_settings(project)
+            folders = settings.pop('folders', None)
+            on = str(settings.pop('computer', None) or '')
+            extra = {**settings, **({'project_team': project_team} if project_team is not None else {})}
+            session = await agent_chats.create_chat(
+                user_key, target, started_by, folders=folders, computer=on, project_id=str(project.id),
+                runs_on=runs_on, extra=extra)
+            if on:
+                from cognitrix.computer.paired.store import device_of
+                device = await device_of(user_key, on)
+        else:
+            session = await agent_chats.create_chat(
+                user_key, target, started_by, folders=_shared_folders(current, ctx),
+                computer=str(device.id) if device is not None else '', project_id=_project_of(current),
+                runs_on=runs_on)
     except AgentChatError as exc:
         return _failure(exc)
 

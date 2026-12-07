@@ -1499,7 +1499,9 @@ class Session(Model):
             turn_note = prompt_note()
         except Exception:
             logger.debug('Project note unavailable', exc_info=True)
-        if _team_on(self) and not getattr(self, 'started_by', None):
+        # A chat an agent started leads a team only when Start Project Chat asked for one.
+        started = getattr(self, 'started_by', None) or {}
+        if _team_on(self) and (not started or started.get('project_team')):
             try:
                 turn_note = '\n\n'.join(filter(None, (turn_note, await _team_note(agent))))
             except Exception:
