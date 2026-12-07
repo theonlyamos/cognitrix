@@ -223,6 +223,8 @@ class SwarmWorker(Model):
     scaled to the lead model's price."""
     cost: float = 0.0
     """Estimated dollars at list prices (0 when the model has no known price)."""
+    capped: int = 0
+    """1: told to wrap up near its token cap; 2: stopped at it (no more turns)."""
     brief: str = ''
     depends_on: list = Field(default_factory=list)
     """Names of workers whose results this one needs before it starts."""

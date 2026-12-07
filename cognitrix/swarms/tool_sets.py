@@ -13,7 +13,12 @@ the lead names one.
 """
 from __future__ import annotations
 
+import contextvars
 from typing import Any
+
+worker_scope: contextvars.ContextVar[Scope | None] = contextvars.ContextVar('cognitrix_swarm_worker_scope',
+                                                                             default=None)
+"""The :class:`Scope` of the swarm worker whose turn runs now (None outside one)."""
 
 # Tool names (lower case), by set.
 BUNDLES: dict[str, frozenset[str]] = {
@@ -67,11 +72,18 @@ def _app_of(tool: Any) -> str:
     """The connected app (MCP server) a tool comes from, '' for built-in tools."""
     if str(getattr(tool, 'category', '') or '') not in ('mcp', 'mcp_dynamic'):
         return ''
-    for attr in ('server_name', 'server', 'mcp_server'):
+    # mcp/tools.py keeps the live connection on the wrapper as ``_mcp_server``.
+    for attr in ('_mcp_server', 'server_name', 'server', 'mcp_server'):
         value = getattr(tool, attr, None)
         if value:
             return str(value).strip().lower()
     return ''
+
+
+# The generic connected-app tools: they reach every app the agent has, so a
+# worker limited to some apps (or none) gets them only with its app scope set
+# (see ``Scope.apps`` and tools/mcp.py ``allowed_apps``).
+GENERIC_MCP = frozenset({'list mcp tools', 'run mcp tool'})
 
 
 def check(wanted: list[str] | None) -> list[str]:
@@ -89,6 +101,54 @@ def check(wanted: list[str] | None) -> list[str]:
     return out
 
 
+class Scope:
+    """What a worker may use, beyond the tools it is handed: ``names`` (lower
+    case) is every tool name it may be offered, the session's own additions
+    included, or None for no limit; ``apps`` the connected apps it may reach
+    through the generic app tools, or None for every app its agent has."""
+
+    __slots__ = ('names', 'apps')
+
+    def __init__(self, names: frozenset[str] | None, apps: tuple[str, ...] | None) -> None:
+        self.names = names
+        self.apps = apps
+
+    def allows(self, name: str) -> bool:
+        return self.names is None or str(name or '').strip().lower() in self.names
+
+
+def _wanted(wanted: list[str] | None, kind: str, may_edit: bool, temporary: bool) -> list[str]:
+    wanted = check(wanted)
+    if not wanted and temporary and kind in KIND_TOOLS:
+        wanted = list(KIND_TOOLS[kind]) + (['code'] if may_edit and kind != 'code' else [])
+    return wanted
+
+
+def scope(wanted: list[str] | None, *, kind: str = '', may_edit: bool = False, temporary: bool = False,
+          held: list[Any] | None = None) -> Scope:
+    """The worker's :class:`Scope`. ``held`` is the tools it was handed (after
+    :func:`select`): with a limited selection only those, the tool sets'
+    names and the always-kept helpers may be offered to it."""
+    wanted = _wanted(wanted, kind, may_edit, temporary)
+    if not wanted or 'all' in wanted:
+        return Scope(None, None)
+    names: set[str] = set(ALWAYS)
+    apps: list[str] = []
+    for word in wanted:
+        if word in BUNDLES:
+            names |= BUNDLES[word]
+        elif word.startswith('app:'):
+            apps.append(word[4:].strip())
+        else:
+            names.add(word)
+    if not may_edit:
+        names -= BUNDLES['edit'] - {'done with files'}
+    if not apps:
+        names -= GENERIC_MCP
+    names |= {_name(t) for t in held or []}
+    return Scope(frozenset(names), tuple(apps))
+
+
 def select(lead_tools: list[Any], wanted: list[str] | None, *, kind: str = '', may_edit: bool = False,
            temporary: bool = False) -> tuple[list[Any], list[str]]:
     """The worker's tools from ``lead_tools``, and the names asked for that
@@ -96,10 +156,10 @@ def select(lead_tools: list[Any], wanted: list[str] | None, *, kind: str = '', m
 
     ``wanted`` empty: a temporary worker gets its kind's sets; any other
     worker gets everything except personal tools. Workers that may not edit
-    lose edit tools even when asked for (they would be refused anyway)."""
-    wanted = check(wanted)
-    if not wanted and temporary and kind in KIND_TOOLS:
-        wanted = list(KIND_TOOLS[kind]) + (['code'] if may_edit and kind != 'code' else [])
+    lose edit tools even when asked for (they would be refused anyway). The
+    generic app tools stay only when the selection names an app (or is
+    everything), and then reach only the named apps (see :class:`Scope`)."""
+    wanted = _wanted(wanted, kind, may_edit, temporary)
     everything = not wanted or 'all' in wanted
     names: set[str] = set()
     apps: set[str] = set()
@@ -120,13 +180,15 @@ def select(lead_tools: list[Any], wanted: list[str] | None, *, kind: str = '', m
     missing = sorted(n for n in explicit if n not in held and n not in ALWAYS)
     # A set the lead holds none of is worth saying too ("web": no web tools).
     missing += [f'{s} (you have none of these tools)' for s in sets
-                if not ((BUNDLES[s] - ALWAYS) & held) and s not in ('edit',)]
+                if not ((BUNDLES[s] - ALWAYS) & held) and s not in ('edit', 'artifacts', 'media')]
     out = []
     for tool in lead_tools:
         name = _name(tool)
         if name in LEAD_ONLY:
             continue
         if name in PERSONAL and name not in names:
+            continue
+        if name in GENERIC_MCP and not everything and not apps:
             continue
         if everything or name in names or name in ALWAYS:
             out.append(tool)
@@ -135,6 +197,43 @@ def select(lead_tools: list[Any], wanted: list[str] | None, *, kind: str = '', m
         if app and (app in apps or any(app.startswith(a) or name.startswith(a) for a in apps)):
             out.append(tool)
     return out, missing
+
+
+# How strict a per-tool level is (permissions.py TOOL_LEVELS).
+_STRICT = {'allow': 0, 'auto': 1, 'ask': 2, 'told': 3, 'handoff': 4, 'deny': 5}
+_AGENT_STRICT = {'allow': 0, 'auto': 1, 'ask': 2}
+
+
+def under_lead(agent: Any, lead: Any) -> dict[str, Any]:
+    """Changes that keep a saved agent working for ``lead`` within the lead's
+    own access: tools the lead doesn't hold (or has set to never) are taken
+    away, and where the lead's setting for a tool or its overall level is
+    stricter, the worker gets the lead's. {} when nothing changes."""
+    from cognitrix.safety.permissions import agent_level, stored_tool_permissions, tool_key, tool_level
+
+    if agent is None or lead is None or str(getattr(agent, 'id', '')) == str(getattr(lead, 'id', '')):
+        return {}
+    lead_names = {tool_key(getattr(t, 'name', '')) for t in getattr(lead, 'tools', None) or []}
+    tools = [t for t in getattr(agent, 'tools', None) or []
+             if tool_key(getattr(t, 'name', '')) in lead_names
+             and tool_level(lead, getattr(t, 'name', '')) != 'deny']
+    update: dict[str, Any] = {}
+    if len(tools) != len(getattr(agent, 'tools', None) or []):
+        update['tools'] = tools
+    perms = dict(stored_tool_permissions(agent))
+    changed = False
+    for tool in tools:
+        name = str(getattr(tool, 'name', ''))
+        theirs, mine = tool_level(lead, name), tool_level(agent, name)
+        if _STRICT.get(theirs, 1) > _STRICT.get(mine, 1):
+            perms = {k: v for k, v in perms.items() if tool_key(k) != tool_key(name)}
+            perms[name] = theirs
+            changed = True
+    if changed:
+        update['tool_permissions'] = perms
+    if _AGENT_STRICT.get(agent_level(lead), 1) > _AGENT_STRICT.get(agent_level(agent), 1):
+        update['permission_level'] = agent_level(lead)
+    return update
 
 
 def named_personal(wanted: list[str] | None) -> list[str]:

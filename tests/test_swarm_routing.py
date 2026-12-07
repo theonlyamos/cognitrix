@@ -72,7 +72,8 @@ def test_the_menu_lists_only_what_can_run_and_prefers_the_makers_route(keys):
     assert 'claude-haiku-5-5' in text and '$ per 1M' in text
     # The person can keep workers off a provider.
     assert not any(c.provider == 'google' for c in catalog.menu(lead, rules={'blocked': ['google']}))
-    assert {c.provider for c in catalog.menu(lead, rules={'only': ['google']})} <= {'google', 'anthropic'}
+    # The lead's own route is not put back when the rules keep workers off it.
+    assert {c.provider for c in catalog.menu(lead, rules={'only': ['google']})} == {'google'}
 
 
 def test_picks_by_kind_size_and_maker(keys):
@@ -81,8 +82,8 @@ def test_picks_by_kind_size_and_maker(keys):
     menu = catalog.menu(None)
     extract = catalog.pick_for_kind(menu, 'extract')
     assert extract.size == 'small' and extract.model == 'gemini-3.5-flash-lite'  # the cheapest small one
-    # With a lead on Anthropic, its own small model wins the tie (same key, same prompt cache).
-    assert catalog.pick_for_kind(menu, 'extract', lead_provider='anthropic').model == 'claude-haiku-5-5'
+    # Price comes before the lead's maker: a cheaper model wins over the lead's own.
+    assert catalog.pick_for_kind(menu, 'extract', lead_provider='anthropic').model == 'gemini-3.5-flash-lite'
     review = catalog.pick_for_kind(menu, 'review', lead_provider='anthropic')
     # A reviewer from another maker than the lead's.
     assert review.size == 'large' and review.provider != 'anthropic'
@@ -191,16 +192,16 @@ async def test_a_temporary_worker_runs_with_its_own_prompt_model_effort_and_tool
         'kind': 'extract', 'tools': ['web'],
     }])
     sid = _swarm_id(out)
-    assert 'scout [claude-haiku-5-5, low effort]' in out.text
+    assert 'scout [gemini-3.5-flash-lite, low effort]' in out.text
     await _settle()
     worker = (await service.workers_of(sid))[0]
     assert worker.temporary and worker.agent_id == BOSS.id and worker.kind == 'extract'
-    assert worker.model['model'] == 'claude-haiku-5-5' and worker.model['picked'] == 'auto' and worker.effort == 'low'
+    assert worker.model['model'] == 'gemini-3.5-flash-lite' and worker.model['picked'] == 'auto' and worker.effort == 'low'
     assert worker.max_tokens == 60_000 and worker.status == 'done'
     # Its own short prompt, not the lead's; only web tools; the picked model and effort.
     assert 'You compare vendor pricing pages' in seen['prompt'] and 'long lead prompt' not in seen['prompt']
     assert seen['tools'] == {'Webfetch', 'Search', 'Find Tools', 'Run Code'}
-    assert seen['model'] == 'claude-haiku-5-5' and seen['effort'] == 'low'
+    assert seen['model'] == 'gemini-3.5-flash-lite' and seen['effort'] == 'low'
     assert 'Key facts:' in seen['text'] and 'about 60,000 tokens' in seen['text']
     chat = await Session.get(worker.chat_id)
     assert chat.started_by['keep_tools'] == []
@@ -305,7 +306,8 @@ async def test_a_worker_is_told_to_wrap_up_and_stopped_past_its_cap(monkeypatch)
 
     told, stopped = [], []
     monkeypatch.setattr(service, '_tell_worker', lambda sid, name, text: told.append(text) or True)
-    run = SimpleNamespace(running=True, stop=lambda: stopped.append(True))
+    run = SimpleNamespace(running=True)
+    run.stop = lambda: (stopped.append(True), setattr(run, 'running', False))
     live = service._Live(swarm_id='s1', user_key='u1')
     live.runs['w'] = run
     worker = SwarmWorker(swarm_id='s1', user_id='u1', name='w', max_tokens=1_000)
@@ -320,6 +322,11 @@ async def test_a_worker_is_told_to_wrap_up_and_stopped_past_its_cap(monkeypatch)
     count({'prompt_tokens': 400, 'completion_tokens': 0})
     await asyncio.sleep(0)
     assert len(told) == 1 and stopped == [True]
+    # A later turn (a revision) past the cap is stopped again, and the state is kept.
+    run.running = True
+    count({'prompt_tokens': 10, 'completion_tokens': 0})
+    await asyncio.sleep(0)
+    assert stopped == [True, True] and live.capped['w'] == 2
 
 
 async def test_a_capped_worker_keeps_what_it_wrote(db, world, monkeypatch):

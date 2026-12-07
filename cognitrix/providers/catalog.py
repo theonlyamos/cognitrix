@@ -162,8 +162,10 @@ def _usable(provider: str, model: str = '') -> bool:
     from cognitrix.providers import backup
 
     provider = str(provider or '').lower()
-    if provider == 'ollama' or not backup._usable(provider):
+    if provider == 'ollama':
         # Ollama counts as usable whether or not it runs: never picked by size.
+        return False
+    if not backup._usable(provider) and not _signed_in(provider):
         return False
     if model:
         try:
@@ -174,6 +176,19 @@ def _usable(provider: str, model: str = '') -> bool:
         except Exception:
             logger.debug('Could not check %s:%s', provider, model, exc_info=True)
     return True
+
+
+def _signed_in(provider: str) -> bool:
+    """A provider reached through a signed-in plan rather than a key (ChatGPT)."""
+    if provider != 'chatgpt':
+        return False
+    try:
+        from cognitrix.providers import chatgpt_plan
+
+        return bool(chatgpt_plan.status().get('signed_in'))
+    except Exception:
+        logger.debug('Could not read the ChatGPT plan sign-in', exc_info=True)
+        return False
 
 
 def _prices() -> dict[str, dict[str, float]]:
@@ -216,26 +231,38 @@ def allowed(provider: str, rules: dict[str, Any] | None) -> bool:
 
 
 def menu(lead_llm: Any = None, *, rules: dict[str, Any] | None = None) -> list[Choice]:
-    """Every model the person can run now, best route first.
+    """Every model the person's workers can run now, best route first.
 
-    ``lead_llm`` is listed too (as "same"), with notes when we have them.
-    ``rules``: {'blocked': [providers], 'only': [providers]} from Settings."""
+    ``lead_llm`` is listed too (as "same"), with notes when we have them,
+    when the rules allow its provider. ``rules``: {'blocked': [providers],
+    'only': [providers]} from Settings. OpenRouter's copy of a maker's model
+    is left out only when that very model can be used on the maker's own
+    route (allowed by the rules and not down)."""
     prices = _prices()
-    makers_up = {p for p in _OPENROUTER_PREFIX if _usable(p)}
+    direct: set[str] = set()  # OpenRouter names of the makers' models that can run on their own route
     out: list[Choice] = []
     seen: set[tuple[str, str]] = set()
-    for note in all_notes():
-        if not allowed(note.provider, rules):
+    notes = all_notes()
+    for note in notes:
+        if note.provider == 'openrouter' or not allowed(note.provider, rules):
             continue
-        if note.provider == 'openrouter' and note.model.split('/')[0] in makers_up:
-            continue  # the maker's own route is there
         if not _usable(note.provider, note.model):
             continue
         out.append(_choice(note, prices))
         seen.add((note.provider, note.model))
+        if note.provider in _OPENROUTER_PREFIX:
+            direct.add(_openrouter_name(note))
+    if allowed('openrouter', rules):
+        for note in notes:
+            if note.provider != 'openrouter' or note.model in direct:
+                continue
+            if not _usable(note.provider, note.model):
+                continue
+            out.append(_choice(note, prices))
+            seen.add((note.provider, note.model))
     provider = str(getattr(lead_llm, 'provider', '') or '').lower()
     model = str(getattr(lead_llm, 'model', '') or '')
-    if provider and model and (provider, model) not in seen:
+    if provider and model and (provider, model) not in seen and allowed(provider, rules):
         note = note_for(provider, model)
         choice = _choice(note, prices) if note else Choice(provider=provider, model=model, notes=False)
         if not note:
@@ -260,8 +287,8 @@ def pick(choices: list[Choice], *, size: str = '', tags: tuple[str, ...] = (), p
          avoid: str = '') -> Choice | None:
     """The best fit: right size, most of ``tags``, then cheapest.
 
-    ``prefer`` (the lead's provider) wins a tie, so a lead's workers stay on
-    its key and prompt cache when that costs nothing. ``avoid`` (also a
+    ``prefer`` (the lead's provider) wins a tie on price, so a lead's workers
+    stay on its key and prompt cache when that costs nothing. ``avoid`` (also a
     provider) is skipped when anything else fits: a reviewer from another
     maker doesn't share the lead's blind spots."""
     pool = [c for c in choices if c.notes and not c.extra.get('lead')]
@@ -282,7 +309,8 @@ def pick(choices: list[Choice], *, size: str = '', tags: tuple[str, ...] = (), p
     def score(c: Choice) -> tuple:
         hits = sum(1 for t in tags if t in c.tags)
         first = 1 if tags and tags[0] in c.tags else 0
-        return (-first, -hits, 0 if prefer and c.provider == prefer else 1, _cost_rank(c))
+        # Cost before the lead's provider: the lead's route only wins a real tie.
+        return (-first, -hits, _cost_rank(c), 0 if prefer and c.provider == prefer else 1)
 
     return min(pool, key=score) if pool else None
 

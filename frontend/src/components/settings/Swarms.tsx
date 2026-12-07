@@ -15,30 +15,45 @@ type Field = 'concurrency' | 'max_workers' | 'token_budget' | 'auto_start' | 're
 
 const SIZES = ['small', 'medium', 'large'];
 
+const fresh = (data: SwarmLimits): Record<Field, string> => ({
+  concurrency: String(data.concurrency),
+  max_workers: String(data.max_workers),
+  token_budget: String(data.token_budget),
+  auto_start: String(data.auto_start),
+  reader_cap: String(data.reader_cap ?? 0),
+  editor_cap: String(data.editor_cap ?? 0),
+});
+
 /** Limits on swarms: how many workers an agent may start and what they may spend. */
 export function SwarmSettings() {
   const [limits, setLimits] = useState<SwarmLimits | null>(null);
   const [draft, setDraft] = useState<Record<Field, string>>({ concurrency: '', max_workers: '', token_budget: '', auto_start: '', reader_cap: '', editor_cap: '' });
-  const menu = useWorkerModels(limits?.enabled ?? false);
+  // Fetched again after each save: which models are eligible depends on the settings.
+  const [menuKey, setMenuKey] = useState(0);
+  const menu = useWorkerModels(limits?.enabled ?? false, menuKey);
   const [error, setError] = useState('');
   const [saved, setSaved] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  const adopt = (data: SwarmLimits) => {
+  // Take what the server confirmed, but keep a number someone is still typing:
+  // a field is replaced only when it was sent or had no unsaved change.
+  const adopt = (data: SwarmLimits, sent?: Record<string, unknown>, before?: SwarmLimits | null) => {
+    const next = fresh(data);
+    const was = before ? fresh(before) : null;
     setLimits(data);
-    setDraft({
-      concurrency: String(data.concurrency),
-      max_workers: String(data.max_workers),
-      token_budget: String(data.token_budget),
-      auto_start: String(data.auto_start),
-      reader_cap: String(data.reader_cap ?? 0),
-      editor_cap: String(data.editor_cap ?? 0),
+    setDraft((d) => {
+      if (!sent || !was) return next;
+      const merged = { ...d };
+      (Object.keys(next) as Field[]).forEach((field) => {
+        if (field in sent || d[field] === was[field]) merged[field] = next[field];
+      });
+      return merged;
     });
   };
 
   useEffect(() => {
     api.get<SwarmLimits>('/swarms/settings')
-      .then(({ data }) => adopt(data))
+      .then(({ data }) => { setLimits(data); setDraft(fresh(data)); })
       .catch((err) => setError(errorMessage(err, tr('ui.settings.swarms.couldNotLoadTheSwarm'))));
   }, []);
 
@@ -48,7 +63,8 @@ export function SwarmSettings() {
     setSaved(false);
     try {
       const { data } = await api.put<SwarmLimits>('/swarms/settings', patch);
-      adopt(data);
+      adopt(data, patch, limits);
+      setMenuKey((k) => k + 1);
       setSaved(true);
     } catch (err) {
       setError(errorMessage(err, tr('ui.settings.swarms.couldNotSaveTheSwarm')));

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { cn } from '@/lib/utils';
-import { ENDED, costLabel, modelId, progressLabel, tokensLabel, usePlanEdits, useWorkerModels, type PlanChange, type Swarm, type SwarmWorker } from '@/lib/swarms';
+import { ENDED, costLabel, effortsFor, modelId, progressLabel, tokensLabel, usePlanEdits, useWorkerModels, type PlanChange, type Swarm, type SwarmWorker } from '@/lib/swarms';
 import { tr, trn } from '@/lib/i18n';
 
 interface Props {
@@ -149,11 +149,15 @@ function RunCard({ swarm, compact = false, onStop, onStopWorker, onMerge, onOpen
                       {tr('ui.swarmCard.fellBack', { why: w.fallback })}
                     </div>
                   )}
-                  {w.capped && (
+                  {w.cut_short ? (
                     <div className="text-[11.5px] leading-snug text-fg-dim">
                       {tr('ui.swarmCard.reachedItsCap', { cap: tokensLabel(w.max_tokens ?? 0) })}
                     </div>
-                  )}
+                  ) : w.cap_warned && !ENDED.includes(w.status) ? (
+                    <div className="text-[11.5px] leading-snug text-fg-dim">
+                      {tr('ui.swarmCard.nearItsCap', { cap: tokensLabel(w.max_tokens ?? 0) })}
+                    </div>
+                  ) : null}
                   {w.instead_of && (
                     <div className="text-[11.5px] leading-snug text-warn-ink [overflow-wrap:anywhere]">
                       {tr('ui.swarmCard.instead', { model: w.model, why: w.instead_of })}
@@ -248,6 +252,13 @@ function PlanCard({ swarm, compact, onDrop, onStart }: {
           const picked = team.find((c) => c.id === agentId);
           const cliNote = picked ? (w.may_edit ? picked.cli_note : picked.cli_note_look) : agentId === w.agent_id ? w.cli_note : '';
           const brief = e.brief ?? w.brief;
+          // Only a worker of the lead's own can have instructions of its own.
+          const toLead = !picked || picked.lead;
+          // The model it will run on decides which efforts it can take.
+          const runsOn = e.model && !['same', 'auto'].includes(e.model)
+            ? e.model
+            : e.model ? '' : (w.provider ? `${w.provider}/${w.model}` : w.model);
+          const efforts = effortsFor(menu, runsOn);
           const deps = w.depends_on.filter((d) => !edits[d]?.remove);
           return (
             <li key={w.id} className={cn('flex flex-col gap-1 px-2.5 py-2', removed && 'opacity-55')}>
@@ -258,7 +269,11 @@ function PlanCard({ swarm, compact, onDrop, onStart }: {
                     aria-label={tr('ui.swarmCard.whoDoesName', { name: w.name })}
                     aria-invalid={!known}
                     value={agentId}
-                    onChange={(ev) => change(w.name, { agent_id: ev.target.value })}
+                    onChange={(ev) => {
+                      const next = team.find((c) => c.id === ev.target.value);
+                      // A saved agent keeps its own instructions: drop any typed here.
+                      change(w.name, next && !next.lead && (w.temporary || e.instructions) ? { agent_id: ev.target.value, instructions: '' } : { agent_id: ev.target.value });
+                    }}
                     className={cn('min-h-11 rounded-md border bg-panel px-1.5 text-[12px] md:min-h-7', known ? 'border-line' : 'border-danger-ink')}
                   >
                     {!known && (
@@ -309,7 +324,13 @@ function PlanCard({ swarm, compact, onDrop, onStart }: {
                       {tr('ui.swarmCard.model')}
                       <select
                         value={e.model ?? ''}
-                        onChange={(ev) => change(w.name, { model: ev.target.value || undefined })}
+                        onChange={(ev) => {
+                          const model = ev.target.value || undefined;
+                          const fits = effortsFor(menu, model && !['same', 'auto'].includes(model) ? model : '');
+                          // An effort the new model can't take goes back to as planned.
+                          const keep = !e.effort || e.effort === 'auto' || fits.includes(e.effort);
+                          change(w.name, keep ? { model } : { model, effort: undefined });
+                        }}
                         className="min-h-11 max-w-[260px] rounded-md border border-line bg-panel px-1.5 text-[12px] text-fg md:min-h-7"
                       >
                         <option value="">{w.model ? tr('ui.swarmCard.asPlannedModel', { model: w.model }) : tr('ui.swarmCard.asPlanned')}</option>
@@ -333,11 +354,11 @@ function PlanCard({ swarm, compact, onDrop, onStart }: {
                       >
                         <option value="">{w.effort ? tr('ui.swarmCard.asPlannedModel', { model: w.effort }) : tr('ui.swarmCard.asPlanned')}</option>
                         <option value="auto">{tr('ui.swarmCard.pickForTheJob')}</option>
-                        {(menu?.efforts?.length ? menu.efforts : ['low', 'medium', 'high']).map((x) => <option key={x} value={x}>{x}</option>)}
+                        {efforts.map((x) => <option key={x} value={x}>{x}</option>)}
                       </select>
                     </label>
                   </div>
-                  {w.temporary && (
+                  {(w.temporary || e.instructions) && toLead && (
                     <textarea
                       aria-label={tr('ui.swarmCard.instructionsForName', { name: w.name })}
                       placeholder={tr('ui.swarmCard.instructionsPlaceholder')}

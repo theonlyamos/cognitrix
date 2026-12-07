@@ -5258,6 +5258,7 @@ const uiEn = {
   "ui.swarmCard.temporary": "made for this job",
   "ui.swarmCard.effortValue": "{effort} effort",
   "ui.swarmCard.fellBack": "Ran on its agent’s own model: {why}",
+  "ui.swarmCard.nearItsCap": "Near its {cap} token cap; wrapping up.",
   "ui.swarmCard.reachedItsCap": "Reached its {cap} token cap; its result is what it had so far.",
   "ui.swarmCard.model": "Model",
   "ui.swarmCard.effort": "Effort",

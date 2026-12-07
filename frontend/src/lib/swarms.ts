@@ -50,8 +50,10 @@ export interface SwarmWorker {
   max_tokens?: number;
   /** About what it cost in dollars, at list prices. */
   cost?: number;
-  /** It reached its token cap. */
-  capped?: boolean;
+  /** Warned near its token cap; it is wrapping up. */
+  cap_warned?: boolean;
+  /** Stopped at its token cap: its result is what it had so far. */
+  cut_short?: boolean;
 }
 
 export interface Swarm {
@@ -154,8 +156,9 @@ export interface WorkerModelMenu {
   efforts: string[];
 }
 
-/** The models workers can use, for the pickers. */
-export function useWorkerModels(enabled = true): WorkerModelMenu | null {
+/** The models workers can use, for the pickers. A new ``reload`` value
+ *  fetches the list again (after a change to which providers are allowed). */
+export function useWorkerModels(enabled = true, reload = 0): WorkerModelMenu | null {
   const [menu, setMenu] = useState<WorkerModelMenu | null>(null);
   useEffect(() => {
     if (!enabled) return;
@@ -164,11 +167,21 @@ export function useWorkerModels(enabled = true): WorkerModelMenu | null {
       .then(({ data }) => { if (live) setMenu(data); })
       .catch(() => { if (live) setMenu({ models: [], kinds: {}, efforts: [] }); });
     return () => { live = false; };
-  }, [enabled]);
+  }, [enabled, reload]);
   return menu;
 }
 
 export const modelId = (m: { provider: string; model: string }) => `${m.provider}/${m.model}`;
+
+const FALLBACK_EFFORTS = ['low', 'medium', 'high'];
+
+/** The efforts a planned part can pick, for the model it will run on: that
+ *  model's own when the menu knows it, else the general list. */
+export function effortsFor(menu: WorkerModelMenu | null, model: string): string[] {
+  const found = model ? menu?.models.find((m) => modelId(m) === model || m.model === model) : undefined;
+  if (found) return found.efforts;
+  return menu?.efforts?.length ? menu.efforts : FALLBACK_EFFORTS;
+}
 
 /** "$0.42", "<$0.01", '' for nothing spent. */
 export function costLabel(dollars: number | undefined): string {

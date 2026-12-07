@@ -183,9 +183,27 @@ function PersonRow({ person, busy, onChange, onCap, onRemoved }: {
   const usage = person.usage_30d;
   const capped = Boolean(person.swarm_concurrency || person.swarm_max_workers || person.swarm_providers?.length);
 
+  // Each opening starts from what is saved now, never from a cancelled draft.
+  const toggleCaps = () => {
+    if (!settingCaps) {
+      setAtOnce(String(person.swarm_concurrency ?? 0));
+      setPerSwarm(String(person.swarm_max_workers ?? 0));
+      setOnlyProviders(person.swarm_providers ?? []);
+    }
+    setSettingCaps((v) => !v);
+  };
+
   const saveCaps = async (event: FormEvent) => {
     event.preventDefault();
-    await onChange({ swarm_concurrency: Number(atOnce) || 0, swarm_max_workers: Number(perSwarm) || 0, swarm_providers: onlyProviders });
+    // Only what changed, so a save can't undo a change someone else made meanwhile.
+    const patch: Record<string, unknown> = {};
+    const concurrency = Number(atOnce) || 0;
+    const maxWorkers = Number(perSwarm) || 0;
+    if (concurrency !== (person.swarm_concurrency ?? 0)) patch.swarm_concurrency = concurrency;
+    if (maxWorkers !== (person.swarm_max_workers ?? 0)) patch.swarm_max_workers = maxWorkers;
+    const before = [...(person.swarm_providers ?? [])].sort().join(',');
+    if ([...onlyProviders].sort().join(',') !== before) patch.swarm_providers = onlyProviders;
+    if (Object.keys(patch).length) await onChange(patch);
     setSettingCaps(false);
   };
 
@@ -233,7 +251,7 @@ function PersonRow({ person, busy, onChange, onCap, onRemoved }: {
         <button type="button" className={quietButtonClass} disabled={busy} onClick={() => setSettingSpend((v) => !v)}>
           {tr('ui.settings.people.spendingLimit')}
         </button>
-        <button type="button" className={quietButtonClass} disabled={busy} onClick={() => setSettingCaps((v) => !v)}>
+        <button type="button" className={quietButtonClass} disabled={busy} onClick={toggleCaps}>
           {tr('ui.settings.people.swarmLimits')}
         </button>
         {!person.you && (
@@ -301,7 +319,7 @@ function PersonRow({ person, busy, onChange, onCap, onRemoved }: {
             ))}
           </fieldset>
           <button type="submit" disabled={busy} className={primaryButtonClass}>{tr('ui.settings.people.save')}</button>
-          <button type="button" className={quietButtonClass} onClick={() => setSettingCaps(false)}>{tr('ui.settings.people.cancel')}</button>
+          <button type="button" className={quietButtonClass} onClick={toggleCaps}>{tr('ui.settings.people.cancel')}</button>
           <p className="basis-full text-[12px] text-fg-dim">{tr('ui.settings.people.n0LeavesTheServerS')} {tr('ui.settings.people.noProvidersTicked')}</p>
         </form>
       )}

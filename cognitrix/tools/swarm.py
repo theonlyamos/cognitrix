@@ -24,6 +24,15 @@ SWARM_TOOL_CATEGORIES = frozenset({SWARM_TOOL_CATEGORY, SWARM_WORKER_TOOL_CATEGO
 # workers than "Start without asking" allows); 'default' when a project chat
 # has it on by default (it plans in parts, the usual limit holds).
 swarm_requested: contextvars.ContextVar[bool | str] = contextvars.ContextVar('swarm_requested', default=False)
+swarm_rules: contextvars.ContextVar[dict | None] = contextvars.ContextVar('swarm_rules', default=None)
+"""The person's provider rules for workers, read at the start of a turn with the Swarm switch on."""
+
+
+async def load_swarm_rules(user_key: str) -> None:
+    """Read the person's worker provider rules for this turn's Swarm-on note."""
+    if not swarm_requested.get() or not user_key:
+        return
+    swarm_rules.set(service.provider_rules(await service.get_settings(user_key)))
 
 SWARM_MODE_NOTE = (
     'Swarm is on for this message: split the job across workers with Spawn Workers '
@@ -424,7 +433,8 @@ def mode_note(lead: Any) -> str:
         from cognitrix.providers import catalog
 
         lead_llm = getattr(lead, 'llm', None)
-        digest = catalog.digest(catalog.menu(lead_llm), str(getattr(lead_llm, 'provider', '') or '').lower())
+        digest = catalog.digest(catalog.menu(lead_llm, rules=swarm_rules.get()),
+                                str(getattr(lead_llm, 'provider', '') or '').lower())
     except Exception:
         digest = ''
     if not digest:

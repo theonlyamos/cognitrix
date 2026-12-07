@@ -5210,6 +5210,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.swarmCard.temporary": "creado para este trabajo",
   "ui.swarmCard.effortValue": "esfuerzo {effort}",
   "ui.swarmCard.fellBack": "Usó el modelo propio de su agente: {why}",
+  "ui.swarmCard.nearItsCap": "Cerca de su límite de {cap} tokens; está terminando.",
   "ui.swarmCard.reachedItsCap": "Llegó a su límite de {cap} tokens; su resultado es lo que tenía hasta entonces.",
   "ui.swarmCard.model": "Modelo",
   "ui.swarmCard.effort": "Esfuerzo",

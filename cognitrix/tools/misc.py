@@ -1297,9 +1297,12 @@ def WebFetch(url: str, max_length: int = 5000, include_images: bool = False):
         from cognitrix.utils.webhooks import check_public_url
 
         key = f'{url}|{bool(include_images)}'
-        kept = fetch_cache.get('page', key)
-        if kept is not None:
-            return _page_text(url, kept, max_length) + _KEPT_NOTE
+        # A kept copy only for a URL that is public now (the policy and DNS of
+        # this moment, not of when a teammate fetched it).
+        if fetch_cache.current.get() and not check_public_url(url, label='URL'):
+            kept = fetch_cache.get('page', key)
+            if kept is not None:
+                return _page_text(url, kept, max_length) + _KEPT_NOTE
 
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
@@ -1308,6 +1311,9 @@ def WebFetch(url: str, max_length: int = 5000, include_images: bool = False):
         # re-checking every redirect hop so a public URL can't bounce there.
         allow_private = app_setting('COGNITRIX_WEBFETCH_ALLOW_PRIVATE', '').strip().lower() in ('1', 'true', 'yes')
         current = url
+        # Only a page reached through public addresses alone is shared with
+        # teammates: with private fetches allowed, each hop is checked as public too.
+        public = True
         for _hop in range(6):
             reason = check_public_url(
                 current, label='URL', allow_private=allow_private,
@@ -1315,6 +1321,8 @@ def WebFetch(url: str, max_length: int = 5000, include_images: bool = False):
             )
             if reason:
                 return f"Error fetching URL: {reason}"
+            if allow_private and public and fetch_cache.current.get():
+                public = not check_public_url(current, label='URL')
             response = requests.get(current, timeout=15, headers=headers, allow_redirects=False)
             if response.is_redirect and response.headers.get('location'):
                 current = urljoin(current, response.headers['location'])
@@ -1362,9 +1370,11 @@ def WebFetch(url: str, max_length: int = 5000, include_images: bool = False):
                 tail += f'\n\nImages found: {", ".join(images[:10])}'
 
         # The whole page is kept for teammates (who may ask for more of it).
-        # Cut before serialising, so a kept copy is always whole JSON (escapes make it longer).
+        # A page too long to keep whole is not kept at all: a shortened copy
+        # would look complete to the next reader.
         room = fetch_cache.MAX_TEXT // 3
-        fetch_cache.put('page', key, json.dumps({'text': text[:room], 'tail': tail[:room // 4]}, ensure_ascii=False), title=title)
+        if public and len(text) <= room and len(tail) <= room // 4:
+            fetch_cache.put('page', key, json.dumps({'text': text, 'tail': tail}, ensure_ascii=False), title=title)
         return _page_text(url, json.dumps({'text': text, 'tail': tail}), max_length)
 
     except requests.exceptions.RequestException as e:

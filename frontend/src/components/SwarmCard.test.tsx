@@ -187,12 +187,14 @@ describe('SwarmCard', () => {
       workers: [
         worker('scout', { status: 'done', temporary: true, model: 'gemini-3.5-flash-lite', effort: 'low', cost: 0.031, last_step: '' }),
         worker('judge', { status: 'done', fallback: 'gemini-4-carbon failed: model retired', last_step: '' }),
-        worker('reader', { status: 'done', capped: true, max_tokens: 60000, last_step: '' }),
+        worker('reader', { status: 'done', cut_short: true, max_tokens: 60000, last_step: '' }),
+        worker('writer', { status: 'running', cap_warned: true, max_tokens: 200000 }),
       ],
     })} onStop={vi.fn()} onStopWorker={vi.fn()} />);
     expect(screen.getByText(/made for this job · gemini-3.5-flash-lite · low effort · done · 1k tokens · \$0\.03/)).toBeInTheDocument();
     expect(screen.getByText('Ran on its agent’s own model: gemini-4-carbon failed: model retired')).toBeInTheDocument();
     expect(screen.getByText('Reached its 60k token cap; its result is what it had so far.')).toBeInTheDocument();
+    expect(screen.getByText('Near its 200k token cap; wrapping up.')).toBeInTheDocument();
     unmount();
 
     const onStartPlan = vi.fn().mockResolvedValue(undefined);

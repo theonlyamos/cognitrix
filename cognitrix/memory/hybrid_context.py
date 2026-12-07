@@ -210,7 +210,9 @@ class HybridContextManager(BaseContextManager):
 
         # A swarm worker gets what it needs in its brief from its lead; the
         # person's memories and the what's-going-on note only cost it tokens.
-        worker = bool((getattr(session, 'started_by', None) or {}).get('swarm_id'))
+        from cognitrix.swarms.tool_sets import worker_scope
+
+        worker = bool((getattr(session, 'started_by', None) or {}).get('swarm_id')) or worker_scope.get() is not None
         if (user_id and not worker and not getattr(session, 'task_id', None) and not getattr(session, 'incognito', False)
                 and not getattr(session, 'public_link_id', None) and not guest_run.get()):
             query = ''

@@ -924,6 +924,13 @@ class Session(Model):
         turn_wall_start = time.time()
         self.__dict__['_last_turn_error'] = None
         self.__dict__['_empty_nudged'] = False
+        try:
+            # The Swarm-on note lists only models the person's provider rules allow.
+            from cognitrix.tools.swarm import load_swarm_rules
+
+            await load_swarm_rules(str(self.user_id or ''))
+        except Exception:
+            logger.debug('Could not load the swarm provider rules', exc_info=True)
 
         # Every agent can invoke skills: ensure the load_skill meta-tool is present
         # for this turn. UI/API-created agents only carry their configured tools,
@@ -1503,13 +1510,21 @@ class Session(Model):
         # A swarm worker acts for its lead on one job: the tools that act in
         # the person's name (memory, follow-ups, email...) stay with the agent
         # the person talks to, unless the lead gave one (swarms/tool_sets.py).
+        # A worker the lead gave a limited set of tools gets only those, also
+        # of the tools this turn added on its own (artifacts, apps...).
         started = self.started_by or {}
-        if started.get('swarm_id') and started.get('worker'):
+        from cognitrix.swarms.tool_sets import worker_scope
+
+        scope = worker_scope.get()
+        if (started.get('swarm_id') and started.get('worker')) or scope is not None:
             from cognitrix.swarms.tool_sets import PERSONAL
+            from cognitrix.tools.swarm import SWARM_WORKER_TOOL_CATEGORY
 
             keep = {str(t).lower() for t in started.get('keep_tools') or []}
             drop = (PERSONAL | {'propose skill'}) - keep
-            kept = [t for t in agent.tools if str(getattr(t, 'name', '')).lower() not in drop]
+            kept = [t for t in agent.tools if str(getattr(t, 'name', '')).lower() not in drop
+                    and (scope is None or scope.allows(getattr(t, 'name', ''))
+                         or str(getattr(t, 'category', '')) == SWARM_WORKER_TOOL_CATEGORY)]
             if len(kept) != len(agent.tools):
                 agent = agent.model_copy(update={'tools': kept})
 
