@@ -201,11 +201,7 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
                       )}
                     >
                       <ProviderIcon provider={id} size={18} />
-                      <span className="hidden min-w-0 flex-1 truncate md:block">{PROVIDER_LABELS[id] || id}</span>
-                      {group === 'cli' && (
-                        <span className="hidden flex-none rounded border border-line px-1 font-mono text-[10px] text-fg-dim md:inline">{tr('ui.chatModelPicker.planBadge')}</span>
-                      )}
-                    </button>
+                      <span className="hidden min-w-0 flex-1 truncate md:block">{PROVIDER_LABELS[id] || id}</span>                    </button>
                   ))}
                 </div>
               ))}
