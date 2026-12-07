@@ -295,3 +295,28 @@ async def test_folders_need_an_agent_that_may_ask_and_look_only_turns_change_not
     set_execution_context(ToolExecutionContext(user_id='u1', session_id=str(me.id), agent_id=BOSS.id, read_only=True))
     assert (await _call(update_project, project='Site', name='Changed')).status == 'error'
     assert (await _call(list_projects)).status == 'success'
+
+
+async def test_create_says_where_its_instructions_came_from(db, world, tmp_path):
+    from cognitrix.tools.projects import create_project
+
+    (tmp_path / 'repo' / 'AGENTS.md').write_text('Use 2-space indents.', encoding='utf-8')
+    await _me()
+    out = await _call(create_project, name='Site', folders=[str(tmp_path / 'repo')])
+    assert 'Instructions: Use 2-space indents.' in out.text and 'read from the folder' in out.text
+
+
+async def test_teams_by_part_of_their_name(db, world, monkeypatch):
+    from cognitrix.projects import store
+    from cognitrix.teams.base import Team
+    from cognitrix.tools.projects import update_project
+
+    monkeypatch.setattr('cognitrix.agents.access.can_view', lambda row, user: True)
+    await Team(name='Docs team', description='', assigned_agents=[CODER.id, BOSS.id], leader_id=BOSS.id).save()
+    project = await store.create('u1', {'name': 'Site'})
+    await _me()
+    out = await _call(update_project, project='Site', add_teams=['docs'])
+    assert out.status == 'success', out.text
+    assert (await store.project_of('u1', project.id)).agents == [BOSS.id, CODER.id]  # leader first
+    out = await _call(update_project, project='Site', add_teams=['Marketing'])
+    assert out.status == 'error' and 'Docs team' in out.text  # names the teams there are

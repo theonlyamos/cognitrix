@@ -158,11 +158,17 @@ async def _team_agents(user_key: str, ref: str) -> tuple[Any, list[Any]]:
     except Exception:
         team = None
     if team is None or not can_view(team, user_key):
-        matches = [t for t in await Team.all() or []
-                   if can_view(t, user_key) and str(t.name or '').strip().casefold() == ref.casefold()]
-        team = matches[0] if len(matches) == 1 else None
+        mine = [t for t in await Team.all() or [] if can_view(t, user_key)]
+        matches = [t for t in mine if str(t.name or '').strip().casefold() == ref.casefold()]
+        if not matches:  # "Docs" for "Docs team", when only one team has it in its name
+            matches = [t for t in mine if ref.casefold() in str(t.name or '').casefold()]
+        if len(matches) > 1:
+            names = ', '.join(str(t.name) for t in matches[:10])
+            raise ProjectToolError('ambiguous', f'"{ref}" matches several teams: {names}. Use the full name or id.')
+        team = matches[0] if matches else None
     if team is None:
-        raise ProjectToolError('team_not_found', f'No team called "{ref}".')
+        names = ', '.join(sorted(str(t.name) for t in mine)) or 'none yet'
+        raise ProjectToolError('team_not_found', f'No team called "{ref}". The teams are: {names}.')
     ids = [str(a) for a in team.assigned_agents or []]
     if team.leader_id and str(team.leader_id) in ids:
         ids.remove(str(team.leader_id))
@@ -289,6 +295,10 @@ async def _describe(user_key: str, row: Any, *, full: bool = False) -> str:
             lines.append(f'Instructions:\n{cut}')
         else:
             lines.append('Instructions: none')
+    else:
+        instructions = ' '.join(str(row.instructions or '').split())
+        lines.append('Instructions: ' + (instructions[:200] + ('…' if len(instructions) > 200 else '')
+                                         if instructions else 'none'))
     return '\n'.join(lines)
 
 
@@ -424,6 +434,8 @@ async def create_project(name: str, description: str = '', instructions: str = '
     note = ''
     if _list(knowledge) and len(row.knowledge or []) < len(set(_list(knowledge))):
         note = '\nSome knowledge collections were left out: they are not the person\'s.'
+    if row.instructions and not str(instructions or '').strip():
+        note += "\nIts instructions were read from the folder's AGENTS.md / CLAUDE.md."
     return ToolOutcome.success(f'Created the project.\n{text}{note}',
                                entities=[EntityRef(type='project', id=str(row.id), name=row.name)])
 
