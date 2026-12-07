@@ -85,7 +85,10 @@ async def test_slow_receiver_coalesces_work_and_recovers_late_forwarded_entries(
 
 async def test_replacement_and_stop_join_senders_and_keep_batch_order(tmp_path, monkeypatch):
     sync = service.DeviceSync(':memory:', home=Home(tmp_path / 'home'))
-    peer = 'z-peer'  # greater than the local hex ID, so the local dial wins
+    # Of two connections to one peer, the one the lower device id opened stays.
+    # Device ids are random base32, so derive one that always sorts after the
+    # local id: then this side's dial (initiator=True) replaces the old one.
+    peer = sync.home.identity().id + '-peer'
     old = Channel(peer)
     new = Channel(peer)
     sync.engine = SimpleNamespace(devices=lambda: [{'id': peer, 'public_key': 'test-key'}],
