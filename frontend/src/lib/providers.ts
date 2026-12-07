@@ -52,6 +52,8 @@ export const NO_TOOL_HARNESSES: string[] = [];
 export const PLAN_PROVIDERS = new Set(['chatgpt']);
 
 export const PROVIDER_LABELS: Record<string, string> = {
+  // No longer run; the name still shows on past usage and on agents saved on it.
+  'gemini-cli': 'Gemini CLI',
   openrouter: 'OpenRouter',
   openai: 'OpenAI',
   chatgpt: 'ChatGPT plan',

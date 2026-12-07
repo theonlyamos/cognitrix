@@ -540,3 +540,17 @@ def test_removing_a_person_drops_their_codex_sign_in(upstream, box):
     status = sp.status('u1')['clis']
     assert not status['codex']['saved'] and status['codex']['login'] is None
     assert set(status) == {'claude', 'codex'}  # Gemini CLI is gone
+
+
+def test_saved_sign_ins_of_removed_clis_are_deleted(tmp_path, monkeypatch):
+    """A Google sign-in saved for Gemini CLI doesn't stay on disk once the CLI is gone."""
+    import json
+
+    from cognitrix.common import sandbox_plans as sp
+
+    path = tmp_path / 'sandbox-plans.json'
+    path.write_text(json.dumps({'u1': {'gemini': {'v': 'x'}, 'codex': {'v': 'y'}}, 'u2': {'gemini': {'v': 'z'}}}))
+    monkeypatch.setattr(sp, '_file', lambda: path)
+    monkeypatch.setattr(sp, '_removed_dropped', False)
+    sp.drop_removed()
+    assert json.loads(path.read_text()) == {'u1': {'codex': {'v': 'y'}}}

@@ -10,7 +10,7 @@ const ICONS: Record<string, string> = Object.fromEntries(
   Object.entries(RAW).map(([path, svg]) => [path.split('/').pop()!.replace(/\.svg$/, ''), svg]),
 );
 /** Providers that share another one's logo. */
-const SAME_AS: Record<string, string> = { chatgpt: 'openai', gemini: 'google' };
+const SAME_AS: Record<string, string> = { chatgpt: 'openai', gemini: 'google', 'gemini-cli': 'google' };
 
 export function hasProviderIcon(provider: string | null | undefined): boolean {
   const id = (provider || '').toLowerCase();

@@ -264,6 +264,7 @@ def purge(user_id: Any) -> None:
         sandbox_plan_logins.forget_person(user_id)
     except Exception:
         logger.debug("Couldn't drop a pending plan sign-in", exc_info=True)
+    drop_removed()
     for cli in PLAN_SIGNINS:
         try:
             remove(user_id, cli)
@@ -274,6 +275,34 @@ def purge(user_id: Any) -> None:
         get_proxy().forget_person(person_key(user_id))
     except Exception:
         pass
+
+
+REMOVED_SIGNINS = ('gemini',)
+"""Sign-ins of CLIs Cognitrix no longer runs (Gemini CLI's Google sign-in)."""
+_removed_dropped = False
+
+
+def drop_removed() -> None:
+    """Delete the saved sign-ins of removed CLIs, for everyone: nothing uses
+    them any more, so they shouldn't stay on disk. Looked at once per run."""
+    global _removed_dropped
+    if _removed_dropped:
+        return
+    with _LOCK:
+        data = _read()
+        changed = False
+        for key in list(data):
+            mine = data[key]
+            if not isinstance(mine, dict):
+                continue
+            for cli in REMOVED_SIGNINS:
+                changed = mine.pop(cli, None) is not None or changed
+            if not mine:
+                data.pop(key, None)
+                changed = True
+        if changed:
+            _write(data)
+        _removed_dropped = True
 
 
 def _entry(user_id: Any, cli: str) -> dict[str, Any] | None:
@@ -507,6 +536,7 @@ def status(user_id: Any) -> dict[str, Any]:
     any sign-in under way, and whether keys reach the sandbox hidden."""
     from cognitrix.common import sandbox_plan_logins
     from cognitrix.common.key_proxy import hiding_enabled
+    drop_removed()
     out = {}
     for cli, spec in PLAN_SIGNINS.items():
         entry = _entry(user_id, cli)

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { api } from '@/lib/api';
 import { MODELS, PROVIDER_LABELS, isHarness } from '@/lib/providers';
 import ProviderIcon from '@/components/ProviderIcon';
@@ -135,6 +135,18 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
     setOpen(false);
     setCustom('');
   };
+  // Arrow keys move along the rail (a row on a phone, a column on wider screens).
+  const onRailKey = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    const step = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? -1 : 0;
+    if (!step) return;
+    const all = [...providerIds.cli, ...providerIds.api];
+    const next = all[(all.indexOf(provider) + step + all.length) % all.length];
+    if (!next) return;
+    e.preventDefault();
+    setProvider(next);
+    const tabs = e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    tabs[all.indexOf(next)]?.focus();
+  };
   const isSelected = (m: string) => (value ? value.provider === provider && value.model === m : provider === agentProvider && m === agentModel);
 
   return (
@@ -163,7 +175,7 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
             <div aria-hidden className="mx-auto mb-2 h-1 w-9 rounded-full bg-line md:hidden" />
             <div className="px-2 pb-1 pt-1.5 font-mono text-[10.5px] tracking-[0.1em] text-fg-dim md:hidden">{tr('ui.chatModelPicker.modelForThisChat_05d0')}</div>
             {/* The provider rail: a row of icons on a phone, a column with names on wider screens. */}
-            <div role="tablist" aria-label={tr('ui.chatModelPicker.provider')} aria-orientation="vertical"
+            <div role="tablist" aria-label={tr('ui.chatModelPicker.provider')} onKeyDown={onRailKey}
               className="flex gap-1.5 overflow-x-auto px-1 pb-2 md:w-52 md:flex-none md:flex-col md:gap-0.5 md:overflow-y-auto md:border-r md:border-line md:bg-bg md:p-1.5">
               {([['cli', providerIds.cli], ['api', providerIds.api]] as const).map(([group, ids]) => ids.length > 0 && (
                 <div key={group} role="presentation" className="contents md:block">
@@ -176,6 +188,7 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
                       type="button"
                       role="tab"
                       aria-selected={id === provider}
+                      tabIndex={id === provider ? 0 : -1}
                       aria-label={PROVIDER_LABELS[id] || id}
                       title={PROVIDER_LABELS[id] || id}
                       onClick={() => setProvider(id)}
@@ -187,8 +200,7 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
                           : 'border-line text-fg-dim hover:bg-panel-2 hover:text-fg',
                       )}
                     >
-                      <ProviderIcon provider={id} size={18} className="md:hidden" />
-                      <ProviderIcon provider={id} size={16} className="hidden md:inline-flex" />
+                      <ProviderIcon provider={id} size={18} />
                       <span className="hidden min-w-0 flex-1 truncate md:block">{PROVIDER_LABELS[id] || id}</span>
                       {group === 'cli' && (
                         <span className="hidden flex-none rounded border border-line px-1 font-mono text-[10px] text-fg-dim md:inline">{tr('ui.chatModelPicker.planBadge')}</span>

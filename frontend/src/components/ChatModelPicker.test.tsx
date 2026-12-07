@@ -55,6 +55,13 @@ describe('ChatModelPicker', () => {
     expect(tabs[0]).toBe('Claude Code');
     expect(tabs.indexOf('Anthropic')).toBeGreaterThan(0);
     expect(screen.getByRole('tab', { name: 'Claude Code' }).querySelector('svg')).not.toBeNull();
+    // Arrow keys move along the rail and back.
+    screen.getByRole('tab', { name: 'Claude Code' }).focus();
+    await user.keyboard('{ArrowDown}');
+    expect(screen.getByRole('tab', { name: tabs[1]! })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('tab', { name: tabs[1]! })).toHaveFocus();
+    await user.keyboard('{ArrowUp}');
+    expect(screen.getByRole('tab', { name: 'Claude Code' })).toHaveAttribute('aria-selected', 'true');
     await user.click(screen.getByRole('option', { name: 'Claude Opus 5.5' }));
     expect(onChange).toHaveBeenCalledWith({ provider: 'claude-code', model: 'claude-opus-5-5' });
   });

@@ -160,7 +160,8 @@ def _candidates(provider: str, model: str) -> list[str]:
 
 # Plans and coding agent CLIs: which API's list price their models carry.
 _PLAN_PREFIX = {'chatgpt': 'openai', 'codex': 'openai', 'claude-code': 'anthropic',
-                'antigravity-cli': 'google'}
+                'antigravity-cli': 'google',
+                'gemini-cli': 'google'}  # no longer run; kept so past usage keeps its estimate
 _FAMILY = re.compile(r'^(opus|sonnet|haiku|fable)$')
 
 

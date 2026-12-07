@@ -261,7 +261,7 @@ async def test_home_assignment_without_sql(db, monkeypatch):
     await routes.set_home_device(task_id, routes.HomeDeviceBody(device='desktop'), alice)
     assert (await Task.get(task_id)).home_device == 'desktop'
 
-    await Task.update_one({'id': task_id}, {'deleted_at': datetime.now()})
+    await Task.update_one({'id': task_id}, {'deleted_at': datetime.now().isoformat()})
     with pytest.raises(HTTPException) as gone:
         await routes.set_home_device(task_id, routes.HomeDeviceBody(device='laptop'), alice)
     assert gone.value.status_code == 404
