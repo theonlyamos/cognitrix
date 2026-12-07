@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '@/lib/api';
 import { MODELS, PROVIDER_LABELS, isHarness } from '@/lib/providers';
+import ProviderIcon from '@/components/ProviderIcon';
 import { fetchProviderModels } from '@/components/ModelPicker';
 import { composerBtn, composerPopover } from '@/components/composerStyles';
 import { cn } from '@/lib/utils';
@@ -43,11 +44,6 @@ export function shortModel(model: string): string {
   return modelName(model) || model;
 }
 
-const ChipIcon = () => (
-  <svg aria-hidden width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" className="flex-none">
-    <rect x="6" y="6" width="12" height="12" rx="2" /><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4" />
-  </svg>
-);
 const Check = () => (
   <svg aria-hidden width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" className="flex-none text-accent-ink"><path d="M20 6 9 17l-5-5" /></svg>
 );
@@ -108,10 +104,15 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
     return () => { alive = false; };
   }, [open, provider]);
 
+  // The rail: coding agent CLIs first, then API keys; the agent's own first in its group.
   const providerIds = useMemo(() => {
     const ids = providers.map((p) => p.id);
     if (agentProvider && !ids.includes(agentProvider)) ids.unshift(agentProvider);
-    return ids;
+    const own = (id: string) => (id === agentProvider ? 0 : 1);
+    return {
+      cli: ids.filter(isHarness).sort((a, b) => own(a) - own(b)),
+      api: ids.filter((id) => !isHarness(id)).sort((a, b) => own(a) - own(b)),
+    };
   }, [providers, agentProvider]);
 
   const models = useMemo(() => {
@@ -149,7 +150,7 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
         title={value ? tr('ui.chatModelPicker.itemModelThisChatOnly', { item: PROVIDER_LABELS[value.provider] || value.provider, model: value.model }) : tr('ui.chatModelPicker.itemAgentmodelTheAgentS', { item: PROVIDER_LABELS[agentProvider] || agentProvider, agentModel })}
         className={cn(composerBtn, open && 'bg-panel-2 text-fg', value && 'text-fg')}
       >
-        <ChipIcon />
+        <ProviderIcon provider={value?.provider || agentProvider} size={15} />
         <span className={cn('max-w-[10rem] truncate', !buttonLabel && 'hidden sm:inline')}>{buttonLabel || shortModel(current) || (isHarness(agentProvider) && PROVIDER_LABELS[agentProvider]) || tr('ui.chatModelPicker.model')}</span>
         {value && <span aria-hidden className="h-1.5 w-1.5 flex-none rounded-full bg-accent" />}
         <svg aria-hidden width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="hidden opacity-60 sm:block"><path d="m6 9 6 6 6-6" /></svg>
@@ -157,65 +158,98 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
       {open && (
         <>
           <div aria-hidden className="fixed inset-0 z-40 bg-black/40 md:hidden" onClick={() => setOpen(false)} />
-          <div role="dialog" aria-label={tr('ui.chatModelPicker.modelForThisChat')} className={cn(composerPopover, 'md:w-[22rem]')}>
+          <div role="dialog" aria-label={tr('ui.chatModelPicker.modelForThisChat')}
+            className={cn(composerPopover, 'md:flex md:w-[36rem] md:overflow-hidden md:p-0')}>
             <div aria-hidden className="mx-auto mb-2 h-1 w-9 rounded-full bg-line md:hidden" />
-            <div className="px-2 pb-1 pt-1.5 font-mono text-[10.5px] tracking-[0.1em] text-fg-dim">{tr('ui.chatModelPicker.modelForThisChat_05d0')}</div>
-            <button
-              type="button"
-              onClick={() => pick(null)}
-              className={cn('flex min-h-11 w-full items-center gap-2 rounded-lg px-2 text-left hover:bg-panel-2 md:min-h-9', !value && 'bg-panel-2')}
-            >
-              <span className="min-w-0 flex-1">
-                <span className="block text-[13px] text-fg">{tr('ui.chatModelPicker.agentSModel')}</span>
-                <span className="block truncate text-[11px] text-fg-dim">{PROVIDER_LABELS[agentProvider] || agentProvider} · {agentModel || tr('ui.chatModelPicker.default')}</span>
-              </span>
-              {!value && <Check />}
-            </button>
-            <div className="mx-1 my-1.5 h-px bg-line" />
-            <div role="tablist" aria-label={tr('ui.chatModelPicker.provider')} className="flex flex-wrap gap-1 px-1.5 pb-1.5">
-              {providerIds.map((id) => (
-                <button
-                  key={id}
-                  type="button"
-                  role="tab"
-                  aria-selected={id === provider}
-                  onClick={() => setProvider(id)}
-                  className={cn(
-                    'min-h-9 rounded-md border px-2 text-[12px] transition-colors md:min-h-7',
-                    id === provider ? 'border-transparent bg-accent text-accent-foreground' : 'border-line text-fg-dim hover:border-fg-dim hover:text-fg',
-                  )}
-                >
-                  {PROVIDER_LABELS[id] || id}
-                </button>
+            <div className="px-2 pb-1 pt-1.5 font-mono text-[10.5px] tracking-[0.1em] text-fg-dim md:hidden">{tr('ui.chatModelPicker.modelForThisChat_05d0')}</div>
+            {/* The provider rail: a row of icons on a phone, a column with names on wider screens. */}
+            <div role="tablist" aria-label={tr('ui.chatModelPicker.provider')} aria-orientation="vertical"
+              className="flex gap-1.5 overflow-x-auto px-1 pb-2 md:w-52 md:flex-none md:flex-col md:gap-0.5 md:overflow-y-auto md:border-r md:border-line md:bg-bg md:p-1.5">
+              {([['cli', providerIds.cli], ['api', providerIds.api]] as const).map(([group, ids]) => ids.length > 0 && (
+                <div key={group} role="presentation" className="contents md:block">
+                  <div role="presentation" className="hidden px-2 pb-1 pt-2 font-mono text-[10px] tracking-[0.1em] text-fg-dim md:block">
+                    {tr(group === 'cli' ? 'ui.chatModelPicker.cliGroup' : 'ui.chatModelPicker.apiGroup')}
+                  </div>
+                  {ids.map((id) => (
+                    <button
+                      key={id}
+                      type="button"
+                      role="tab"
+                      aria-selected={id === provider}
+                      aria-label={PROVIDER_LABELS[id] || id}
+                      title={PROVIDER_LABELS[id] || id}
+                      onClick={() => setProvider(id)}
+                      className={cn(
+                        'grid h-11 w-11 flex-none place-items-center rounded-xl border transition-colors',
+                        'md:flex md:h-8 md:w-full md:items-center md:gap-2.5 md:rounded-lg md:border-0 md:px-2 md:text-left md:text-[13px]',
+                        id === provider
+                          ? 'border-accent bg-panel-2 text-fg md:shadow-[inset_2px_0_0_rgb(var(--accent-rgb))]'
+                          : 'border-line text-fg-dim hover:bg-panel-2 hover:text-fg',
+                      )}
+                    >
+                      <ProviderIcon provider={id} size={18} className="md:hidden" />
+                      <ProviderIcon provider={id} size={16} className="hidden md:inline-flex" />
+                      <span className="hidden min-w-0 flex-1 truncate md:block">{PROVIDER_LABELS[id] || id}</span>
+                      {group === 'cli' && (
+                        <span className="hidden flex-none rounded border border-line px-1 font-mono text-[10px] text-fg-dim md:inline">{tr('ui.chatModelPicker.planBadge')}</span>
+                      )}
+                    </button>
+                  ))}
+                </div>
               ))}
             </div>
-            <div role="listbox" aria-label={tr('ui.chatModelPicker.itemModels', { item: PROVIDER_LABELS[provider] || provider })} className="max-h-56 overflow-y-auto">
-              {models.map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  role="option"
-                  aria-selected={isSelected(m)}
-                  onClick={() => pick({ provider, model: m })}
-                  className="flex min-h-11 w-full items-center gap-2 rounded-lg px-2 text-left font-mono text-[12px] text-fg hover:bg-panel-2 md:min-h-8"
-                >
-                  <span className="min-w-0 flex-1 truncate" title={m}>{shortModel(m)}</span>
-                  {isSelected(m) && <Check />}
-                </button>
-              ))}
-              {models.length === 0 && <p className="px-2 py-1.5 text-[12px] text-fg-dim">{tr('ui.chatModelPicker.noModelsListedForThis')}</p>}
+            <div className="min-w-0 md:flex md:min-h-0 md:flex-1 md:flex-col md:p-1.5">
+              <div className="flex items-center gap-2 px-2 pb-1.5 pt-1 md:pt-2">
+                <ProviderIcon provider={provider} size={18} />
+                <span className="truncate text-[14px] font-semibold text-fg">{PROVIDER_LABELS[provider] || provider}</span>
+                <span className="truncate text-[11.5px] text-fg-dim">
+                  {tr(isHarness(provider) ? 'ui.chatModelPicker.cliSub' : 'ui.chatModelPicker.apiSub')}
+                </span>
+              </div>
+              <div role="listbox" aria-label={tr('ui.chatModelPicker.itemModels', { item: PROVIDER_LABELS[provider] || provider })} className="max-h-56 overflow-y-auto md:max-h-none md:min-h-0 md:flex-1">
+                {models.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected(m)}
+                    aria-label={shortModel(m)}
+                    onClick={() => pick({ provider, model: m })}
+                    className={cn('flex min-h-11 w-full items-center gap-2.5 rounded-lg px-2 text-left text-[13px] text-fg hover:bg-panel-2 md:min-h-8', isSelected(m) && 'bg-panel-2')}
+                  >
+                    <ProviderIcon provider={provider} size={14} />
+                    <span className="min-w-0 flex-1 truncate">{shortModel(m)}</span>
+                    <span className="hidden max-w-[45%] truncate font-mono text-[11px] text-fg-dim sm:inline" title={m}>{m}</span>
+                    {isSelected(m) && <Check />}
+                  </button>
+                ))}
+                {models.length === 0 && <p className="px-2 py-1.5 text-[12px] text-fg-dim">{tr('ui.chatModelPicker.noModelsListedForThis')}</p>}
+              </div>
+              <div className="mx-1 my-1.5 h-px bg-line" />
+              <button
+                type="button"
+                onClick={() => pick(null)}
+                className={cn('flex min-h-11 w-full items-center gap-2.5 rounded-lg px-2 text-left hover:bg-panel-2 md:min-h-9', !value && 'bg-panel-2')}
+              >
+                <ProviderIcon provider={agentProvider} size={16} />
+                <span className="min-w-0 flex-1">
+                  <span className="block text-[13px] font-medium text-fg">{tr('ui.chatModelPicker.agentSModel')}</span>
+                  <span className="block truncate text-[11px] text-fg-dim">{PROVIDER_LABELS[agentProvider] || agentProvider} · {agentModel || tr('ui.chatModelPicker.default')}</span>
+                </span>
+                {!value && <Check />}
+              </button>
+              <form className="flex gap-1.5 px-1 pb-1 pt-1.5" onSubmit={(e) => { e.preventDefault(); if (custom.trim()) pick({ provider, model: custom.trim() }); }}>
+                <label className="sr-only" htmlFor="chat-model-custom">{tr('ui.chatModelPicker.otherModelName')}</label>
+                <input
+                  id="chat-model-custom"
+                  value={custom}
+                  onChange={(e) => setCustom(e.target.value)}
+                  placeholder={tr('ui.chatModelPicker.otherModelName')}
+                  className="min-w-0 flex-1 rounded-md border border-line bg-bg px-2 py-1.5 font-mono text-[12px] text-fg placeholder:text-fg-dim"
+                />
+                <button type="submit" disabled={!custom.trim()} className="rounded-md border border-line px-2.5 text-[12px] hover:bg-panel-2 disabled:opacity-50">{tr('ui.chatModelPicker.use')}</button>
+              </form>
             </div>
-            <form className="flex gap-1.5 px-1.5 pb-1 pt-1.5" onSubmit={(e) => { e.preventDefault(); if (custom.trim()) pick({ provider, model: custom.trim() }); }}>
-              <label className="sr-only" htmlFor="chat-model-custom">{tr('ui.chatModelPicker.otherModelName')}</label>
-              <input
-                id="chat-model-custom"
-                value={custom}
-                onChange={(e) => setCustom(e.target.value)}
-                placeholder={tr('ui.chatModelPicker.otherModelName')}
-                className="min-w-0 flex-1 rounded-md border border-line bg-bg px-2 py-1.5 font-mono text-[12px] text-fg placeholder:text-fg-dim"
-              />
-              <button type="submit" disabled={!custom.trim()} className="rounded-md border border-line px-2.5 text-[12px] hover:bg-panel-2 disabled:opacity-50">{tr('ui.chatModelPicker.use')}</button>
-            </form>
           </div>
         </>
       )}

@@ -6,6 +6,7 @@ import { useSystemInfo } from '@/hooks/useSystemInfo';
 import { Input } from '@/lib/components/ui/input';
 import { Textarea } from '@/lib/components/ui/textarea';
 import { Select } from '@/lib/components/ui/select';
+import { ProviderSelect } from '@/components/ProviderIcon';
 import { LoadingState } from '@/components/list-ui';
 import { Field, PageForm } from '@/components/form';
 import { cn } from '@/lib/utils';
@@ -387,14 +388,14 @@ export default function AgentPage() {
       <>
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <Field label={tr('ui.agentPage.provider')}>
-          <Select value={provider} onChange={(e) => changeProvider(e.target.value)}>
+          <ProviderSelect provider={provider} value={provider} onChange={(e) => changeProvider(e.target.value)}>
             <optgroup label={tr('ui.agentPage.modelProviders')}>
               {PROVIDERS.map((p) => <option key={p} value={p}>{PROVIDER_LABELS[p] || p}</option>)}
             </optgroup>
             <optgroup label={tr('ui.agentPage.codingAgentsOnThisComputer')}>
               {HARNESS_PROVIDERS.map((p) => <option key={p} value={p}>{PROVIDER_LABELS[p]}</option>)}
             </optgroup>
-          </Select>
+          </ProviderSelect>
         </Field>
         <Field label={tr('ui.agentPage.model')} required>
           <ModelPicker provider={provider} value={model} onChange={(next) => { modelTouched.current = true; setModelFrom(''); setModel(next); }} />

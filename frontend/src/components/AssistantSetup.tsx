@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { api, errorMessage } from '@/lib/api';
 import { Button } from '@/lib/components/ui/button';
 import { Input } from '@/lib/components/ui/input';
-import { Select } from '@/lib/components/ui/select';
+import { ProviderSelect } from '@/components/ProviderIcon';
 import { Field } from '@/components/form';
 import ModelPicker from '@/components/ModelPicker';
 import HarnessNote from '@/components/HarnessNote';
@@ -191,7 +191,7 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <Field label={tr('ui.assistantSetup.provider')} hint={keyNote(option)}>
-              <Select value={provider} onChange={(e) => changeProvider(e.target.value)}>
+                            <ProviderSelect provider={provider} value={provider} onChange={(e) => changeProvider(e.target.value)}>
                 <optgroup label={tr('ui.agent.generalTab.modelProviders')}>
                   {status.providers.filter((p) => !p.harness).map((p) => (
                     <option key={p.id} value={p.id}>
@@ -210,7 +210,7 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
                     ))}
                   </optgroup>
                 )}
-              </Select>
+              </ProviderSelect>
             </Field>
             <Field label={tr('ui.assistantSetup.model')} required>
               <ModelPicker provider={provider} value={model} onChange={setModel} />

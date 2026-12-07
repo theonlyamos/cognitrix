@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { errorMessage } from '@/lib/api';
 import { Input } from '@/lib/components/ui/input';
 import { KEY_URLS, PROVIDER_LABELS } from '@/lib/providers';
+import ProviderIcon, { hasProviderIcon } from '@/components/ProviderIcon';
 import {
   keepProviderKeyHere, listProviderKeys, removeProviderKey, saveProviderKey, testProviderKey,
   type ProviderKey, type ProviderKeyList,
@@ -104,7 +105,9 @@ function ProviderRow({ row, canEdit, shared, onChange }: {
       <SettingRow
         label={label}
         detail={detail}
-        lead={<span aria-hidden="true" className="grid h-7 w-7 flex-none place-items-center rounded-[7px] bg-panel-2 font-mono text-[11px] font-medium">{SHORT[row.id] ?? row.id[0].toUpperCase()}</span>}
+        lead={hasProviderIcon(row.id)
+          ? <span aria-hidden="true" className="grid h-7 w-7 flex-none place-items-center rounded-[7px] bg-panel-2"><ProviderIcon provider={row.id} size={16} /></span>
+          : <span aria-hidden="true" className="grid h-7 w-7 flex-none place-items-center rounded-[7px] bg-panel-2 font-mono text-[11px] font-medium">{SHORT[row.id] ?? row.id[0].toUpperCase()}</span>}
       >
         {row.source !== 'none' && (
           <button type="button" onClick={test} disabled={!!busy} className={quietButtonClass}>

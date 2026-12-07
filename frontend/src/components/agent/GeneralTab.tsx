@@ -4,6 +4,7 @@ import { AVATAR_HUES } from '@/lib/agentAvatar';
 import { Link, useNavigate } from 'react-router-dom';
 import { api, errorMessage } from '@/lib/api';
 import ModelPicker from '@/components/ModelPicker';
+import ProviderIcon from '@/components/ProviderIcon';
 import { BASE_URLS, HARNESS_PROVIDERS, MODELS, PROVIDERS, PROVIDER_LABELS, ignoresTemperature, isHarness } from '@/lib/providers';
 import HarnessNote from '@/components/HarnessNote';
 import PlanNote from '@/components/PlanNote';
@@ -129,7 +130,9 @@ export default function GeneralTab({ agent, draft, update, overview, catalog, re
         <div className="grid grid-cols-1 gap-x-[18px] gap-y-3.5 md:grid-cols-2">
           <label htmlFor={ids.provider} className={labelClass}>
             {tr('ui.agent.generalTab.provider')}
-            <select id={ids.provider} value={draft.provider} onChange={(e) => changeProvider(e.target.value)} className={inputClass}>
+            <span className="relative block">
+            <ProviderIcon provider={draft.provider} size={16} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2" />
+            <select id={ids.provider} value={draft.provider} onChange={(e) => changeProvider(e.target.value)} className={cn(inputClass, 'pl-9')}>
               <optgroup label={tr('ui.agent.generalTab.modelProviders')}>
                 {[...new Set([...PROVIDERS, ...(isHarness(draft.provider) ? [] : [draft.provider])])].map((p) => <option key={p} value={p}>{PROVIDER_LABELS[p] || p}</option>)}
               </optgroup>
@@ -137,6 +140,7 @@ export default function GeneralTab({ agent, draft, update, overview, catalog, re
                 {HARNESS_PROVIDERS.map((p) => <option key={p} value={p}>{PROVIDER_LABELS[p]}</option>)}
               </optgroup>
             </select>
+            </span>
           </label>
           <div className={labelClass}>
             <label htmlFor={ids.model}>{tr('ui.agent.generalTab.model')}</label>

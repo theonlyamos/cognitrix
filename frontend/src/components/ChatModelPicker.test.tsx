@@ -50,6 +50,11 @@ describe('ChatModelPicker', () => {
     render(<ChatModelPicker agentLlm={{ provider: 'claude-code', model: 'claude-sonnet-5-5' }} value={null} onChange={onChange} />);
     await user.click(screen.getByRole('button', { name: 'Model: claude-sonnet-5-5 (agent default). Change' }));
     expect(await screen.findByRole('tab', { name: 'Claude Code' })).toHaveAttribute('aria-selected', 'true');
+    // The rail: the CLIs first, then the API keys, each with its logo.
+    const tabs = screen.getAllByRole('tab').map((t) => t.getAttribute('aria-label'));
+    expect(tabs[0]).toBe('Claude Code');
+    expect(tabs.indexOf('Anthropic')).toBeGreaterThan(0);
+    expect(screen.getByRole('tab', { name: 'Claude Code' }).querySelector('svg')).not.toBeNull();
     await user.click(screen.getByRole('option', { name: 'Claude Opus 5.5' }));
     expect(onChange).toHaveBeenCalledWith({ provider: 'claude-code', model: 'claude-opus-5-5' });
   });
