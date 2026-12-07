@@ -119,13 +119,16 @@ def _title(job: str) -> str:
 
 
 async def _call_agent(**kw: Any) -> Any:
+    from cognitrix.tools.misc import call_agent
 
-    return await _call_agent(**kw)
+    return await call_agent.run(**kw)
 
 
 async def _spawn_workers(**kw: Any) -> Any:
+    import importlib
 
-    return await _spawn_workers(**kw)
+    swarm = importlib.import_module('cognitrix.tools.swarm')
+    return await swarm.spawn_workers.run(**kw)
 
 
 async def _visible_agents(user_id: str | None) -> list[Any]:
