@@ -1,0 +1,541 @@
+"""What changed in a chat's folders on a real computer, whoever changed it.
+
+Write and Edit record their own changes (record.py), but an agent also
+changes files with shell commands, and a coding agent CLI (Claude Code,
+Codex...) edits with its own tools, which never pass through Cognitrix. So,
+like the sandbox's copy of a folder, each chat keeps a baseline of its
+writable folders here: the files as they were when the chat first worked
+there. After every turn the folders are compared with it and every file that
+differs is a change the person can review, accept or put back.
+
+The baseline is cheap where it can be: a file git already keeps, unchanged
+since the last ``git add``, is only noted by its blob id; other text files are
+copied into a small content store under ``~/.cognitrix/file-history``. A file
+the person changes between turns becomes part of the baseline again, unless
+the chat already changed it.
+
+This runs where the files are: on this machine, or on a paired PC / group
+device (``FILE_SNAPSHOT`` calls, computer/paired/connector.py). All of it
+blocks; callers use ``asyncio.to_thread``.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import shutil
+import subprocess
+import threading
+import time
+import zlib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger('cognitrix.log')
+
+# The call a server makes to a paired PC (cognitrix/computer/paired/connector.py).
+FILE_SNAPSHOT = '__file_snapshot__'
+
+MAX_TEXT = 400_000          # bytes: bigger files are noted, not diffed
+MAX_FILES = 30_000          # files listed per chat (every folder together)
+MAX_BASELINE_BYTES = 150 * 1024 * 1024   # copied per baseline; past it, files are noted only
+MAX_REPORT = 300            # changed files reported per turn
+LIST_SECONDS = 30           # a listing stops after this long (huge folders)
+KEEP_DAYS = 30
+SKIP_DIRS = frozenset({
+    'node_modules', 'venv', 'env', '__pycache__', 'site-packages', 'dist', 'build', 'target', 'coverage',
+    'Pods', 'DerivedData', 'bower_components', '$RECYCLE.BIN', 'System Volume Information', 'AppData', 'Library',
+})
+SKIP_FILES = frozenset({'.DS_Store', 'Thumbs.db', 'desktop.ini'})
+
+# A baseline entry's ``ref``: where its text from before lives.
+BIG = 'big'          # too big to diff
+BINARY = 'bin'       # not text
+UNKEPT = ''          # past the copy budget: changed, but the old text isn't known
+
+_lock = threading.Lock()
+_pruned_at = 0.0
+
+
+def home() -> Path:
+    from cognitrix.config import settings
+    return Path(settings.workdir) / 'file-history'
+
+
+def _manifest_path(session_id: str) -> Path:
+    safe = ''.join(c for c in str(session_id) if c.isalnum() or c in '-_')[:80] or 'chat'
+    return home() / 'chats' / f'{safe}.json'
+
+
+def _blob_path(sha: str) -> Path:
+    return home() / 'blobs' / sha[:2] / sha
+
+
+# ---------------------------------------------------------------------------
+# Listing folders
+# ---------------------------------------------------------------------------
+
+def _run_git(args: list[str], cwd: str, timeout: int = 60) -> bytes | None:
+    git = shutil.which('git')
+    if not git:
+        return None
+    kwargs: dict[str, Any] = {}
+    if os.name == 'nt':
+        kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+    try:
+        got = subprocess.run([git, '-C', cwd, *args], capture_output=True, timeout=timeout,  # noqa: S603
+                             stdin=subprocess.DEVNULL, **kwargs)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return got.stdout if got.returncode == 0 else None
+
+
+def _in_repo(folder: str) -> bool:
+    out = _run_git(['rev-parse', '--is-inside-work-tree'], folder, timeout=20)
+    return bool(out) and out.strip() == b'true'
+
+
+def _split(out: bytes | None) -> list[str]:
+    return [p for p in (out or b'').decode('utf-8', 'replace').split('\0') if p]
+
+
+@dataclass
+class Listing:
+    files: dict[str, tuple[int, int]] = field(default_factory=dict)
+    """Full path -> (mtime_ns, size)."""
+    clean: dict[str, str] = field(default_factory=dict)
+    """Full path -> 'g:<blob>:<repo dir>' for files git has as they are (only with refs)."""
+    full: bool = True
+    """False when the listing stopped early (MAX_FILES or LIST_SECONDS)."""
+    deadline: float = field(default_factory=lambda: time.monotonic() + LIST_SECONDS)
+
+    def stop(self) -> bool:
+        if len(self.files) >= MAX_FILES or time.monotonic() > self.deadline:
+            self.full = False
+            return True
+        return False
+
+
+def _stat_into(listing: Listing, path: str) -> None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return
+    if not os.path.isfile(path) or os.path.islink(path):
+        return
+    listing.files[path] = (st.st_mtime_ns, st.st_size)
+
+
+def _add_repo(where: str, listing: Listing, refs: bool) -> bool:
+    """Files git keeps in ``where`` (tracked plus new, not ignored). False
+    when git can't list them."""
+    names = _split(_run_git(['ls-files', '-co', '--exclude-standard', '-z'], where, timeout=120))
+    if not names and _run_git(['rev-parse', '--git-dir'], where, timeout=20) is None:
+        return False
+    for rel in names:
+        if listing.stop():
+            break
+        if os.path.basename(rel) in SKIP_FILES:
+            continue
+        _stat_into(listing, os.path.normpath(os.path.join(where, rel)))
+    if refs:
+        dirty = set(_split(_run_git(['diff-files', '--name-only', '--relative', '-z'], where, timeout=120)))
+        for line in _split(_run_git(['ls-files', '-s', '-z'], where, timeout=120)):
+            head, _, rel = line.partition('\t')
+            parts = head.split()
+            if len(parts) < 3 or parts[2] != '0' or rel in dirty or not parts[0].startswith('100'):
+                continue
+            full = os.path.normpath(os.path.join(where, rel))
+            if full in listing.files:
+                listing.clean[full] = f'g:{parts[1]}:{where}'
+    return True
+
+
+def list_folder(root: str, listing: Listing, refs: bool = False) -> None:
+    root = os.path.normpath(root)
+    if not os.path.isdir(root):
+        return
+    if _in_repo(root) and _add_repo(root, listing, refs):
+        return
+    for dirpath, dirnames, filenames in os.walk(root):
+        if listing.stop():
+            break
+        if dirpath != root and ('.git' in dirnames or '.git' in filenames) and _add_repo(dirpath, listing, refs):
+            dirnames[:] = []
+            continue
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith('.')
+                       and not os.path.islink(os.path.join(dirpath, d))]
+        for name in filenames:
+            if listing.stop():
+                dirnames[:] = []
+                break
+            if name in SKIP_FILES:
+                continue
+            _stat_into(listing, os.path.join(dirpath, name))
+
+
+def _listing(roots: list[str], refs: bool = False) -> Listing:
+    listing = Listing()
+    for root in roots:
+        list_folder(root, listing, refs)
+    return listing
+
+
+# ---------------------------------------------------------------------------
+# Texts
+# ---------------------------------------------------------------------------
+
+def as_text(data: bytes) -> str:
+    """Bytes as the file tools read text: UTF-8, line ends made \\n."""
+    return data.decode('utf-8', 'replace').replace('\r\n', '\n').replace('\r', '\n')
+
+
+def _binary(data: bytes) -> bool:
+    return b'\0' in data[:8192]
+
+
+def _store(data: bytes) -> str:
+    sha = hashlib.sha256(data).hexdigest()
+    path = _blob_path(sha)
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f'.{os.getpid()}.tmp')
+        tmp.write_bytes(zlib.compress(data, 6))
+        os.replace(tmp, path)
+    return f'b:{sha}'
+
+
+def _ref_for(path: str, size: int, listing: Listing, budget: list[int]) -> str:
+    if size > MAX_TEXT:
+        return BIG
+    if path in listing.clean:
+        return listing.clean[path]
+    if budget[0] < size:
+        return UNKEPT
+    try:
+        with open(path, 'rb') as fh:
+            data = fh.read(MAX_TEXT + 1)
+    except OSError:
+        return UNKEPT
+    if len(data) > MAX_TEXT:
+        return BIG
+    if _binary(data):
+        return BINARY
+    budget[0] -= len(data)
+    return _store(data)
+
+
+def _read_ref(ref: str) -> bytes | None:
+    if ref.startswith('b:'):
+        try:
+            return zlib.decompress(_blob_path(ref[2:]).read_bytes())
+        except (OSError, zlib.error):
+            return None
+    if ref.startswith('g:'):
+        sha, _, where = ref[2:].partition(':')
+        return _run_git(['cat-file', 'blob', sha], where, timeout=30)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# The chat's baseline
+# ---------------------------------------------------------------------------
+
+def _load(session_id: str) -> dict[str, Any]:
+    try:
+        data = json.loads(_manifest_path(session_id).read_text(encoding='utf-8'))
+        if isinstance(data, dict):
+            data.setdefault('roots', [])
+            data.setdefault('files', {})
+            data.setdefault('touched', [])
+            return data
+    except (OSError, ValueError):
+        pass
+    return {'roots': [], 'files': {}, 'touched': []}
+
+
+def _save(session_id: str, data: dict[str, Any]) -> None:
+    path = _manifest_path(session_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f'.{os.getpid()}.tmp')
+    tmp.write_text(json.dumps(data, separators=(',', ':')), encoding='utf-8')
+    os.replace(tmp, path)
+
+
+def _under(path: str, roots: list[str]) -> bool:
+    for root in roots:
+        root = os.path.normpath(root)
+        if path == root or path.startswith(root.rstrip('\\/') + os.sep):
+            return True
+    return False
+
+
+def _clean_roots(roots: list[str]) -> list[str]:
+    out: list[str] = []
+    for r in roots:
+        r = os.path.normpath(str(r or ''))
+        if r and os.path.isdir(r) and r not in out:
+            out.append(r)
+    # A folder inside another listed one is covered by it.
+    return [r for r in out if not any(o != r and _under(r, [o]) for o in out)]
+
+
+def begin(session_id: str, roots: list[str]) -> dict[str, Any]:
+    """Before a turn: a baseline for folders the chat hasn't worked in yet,
+    and the person's own changes since the last turn taken in."""
+    roots = _clean_roots(roots)
+    if not session_id or not roots:
+        return {'roots': 0}
+    _maybe_prune()
+    with _lock:
+        data = _load(session_id)
+        known = [r for r in data['roots'] if r in roots]
+        new = [r for r in roots if r not in data['roots']]
+        files: dict[str, list] = data['files']
+        touched = set(data['touched'])
+        budget = [MAX_BASELINE_BYTES]
+        # When a baseline listing stopped early, a file missing from it that
+        # is older than this wasn't made by the turn.
+        data['at_ns'] = time.time_ns() - 2_000_000_000
+        if new:
+            listing = _listing(new, refs=True)
+            for path, (mtime, size) in listing.files.items():
+                if path not in files:
+                    files[path] = [mtime, size, _ref_for(path, size, listing, budget)]
+            data['roots'] = [*data['roots'], *new]
+            if not listing.full:
+                data['partial'] = True
+        if known:
+            listing = _listing(known)
+            for path, (mtime, size) in listing.files.items():
+                if path in touched:
+                    continue
+                old = files.get(path)
+                if old is None or old[0] != mtime or old[1] != size:
+                    files[path] = [mtime, size, _ref_for(path, size, listing, budget)]
+            if listing.full:
+                for path in [p for p in files if p not in listing.files and p not in touched and _under(p, known)]:
+                    files.pop(path, None)
+        _save(session_id, data)
+        return {'roots': len(roots), 'new': len(new), 'files': len(files)}
+
+
+@dataclass
+class Change:
+    path: str
+    before: str | None = None
+    """None: the file didn't exist when the chat started."""
+    after: str | None = None
+    """None: the file is gone."""
+    same: bool = False
+    """The file is back to how it was: the change is over."""
+    binary: bool = False
+    too_big: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {'path': self.path, 'before': self.before, 'after': self.after, 'same': self.same,
+                'binary': self.binary, 'too_big': self.too_big}
+
+
+def _current(path: str) -> tuple[bytes | None, bool]:
+    """(bytes, too big). None when the file is gone or unreadable."""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return None, False
+    if size > MAX_TEXT:
+        return b'', True
+    try:
+        with open(path, 'rb') as fh:
+            data = fh.read(MAX_TEXT + 1)
+    except OSError:
+        return None, False
+    return (b'', True) if len(data) > MAX_TEXT else (data, False)
+
+
+def finish(session_id: str, with_text: bool = True) -> list[Change]:
+    """After a turn: every file in the chat's folders that isn't as it was
+    when the chat started, plus files that just went back (``same``)."""
+    if not session_id:
+        return []
+    with _lock:
+        data = _load(session_id)
+        roots = [r for r in data['roots'] if os.path.isdir(r)]
+        if not roots:
+            return []
+        files: dict[str, list] = data['files']
+        touched = set(data['touched'])
+        listing = _listing(roots)
+        candidates = set(touched)
+        since = int(data.get('at_ns') or 0) if data.get('partial') else 0
+        for path, (mtime, size) in listing.files.items():
+            old = files.get(path)
+            if old is None and mtime < since:
+                continue
+            if old is None or old[0] != mtime or old[1] != size:
+                candidates.add(path)
+        if listing.full:
+            candidates |= {p for p in files if p not in listing.files and _under(p, roots)}
+        out: list[Change] = []
+        for path in sorted(candidates):
+            base = files.get(path)
+            now_bytes, now_big = _current(path)
+            if base is None and now_bytes is None:
+                touched.discard(path)
+                continue
+            ref = base[2] if base else None
+            change = Change(path)
+            if base is not None and ref in (BIG, BINARY, UNKEPT):
+                # Only the size and time are known from before.
+                if now_bytes is not None and (base[0], base[1]) == listing.files.get(path, (None, None)):
+                    if path in touched:
+                        change.same = True
+                        out.append(change)
+                    touched.discard(path)
+                    continue
+                change.too_big = ref == BIG or now_big
+                change.binary = ref == BINARY or (now_bytes is not None and _binary(now_bytes))
+                if ref == UNKEPT and not change.too_big and not change.binary:
+                    change.too_big = True
+                change.after = None if now_bytes is None else ''
+                change.before = ''
+            else:
+                old_bytes = _read_ref(ref) if ref else None
+                if base is not None and old_bytes is None:
+                    change.too_big = True
+                    change.before = ''
+                    change.after = None if now_bytes is None else ''
+                elif now_bytes is not None and old_bytes is not None and now_bytes == old_bytes:
+                    if path in touched:
+                        change.same = True
+                        out.append(change)
+                    touched.discard(path)
+                    continue
+                elif now_big or (now_bytes is not None and _binary(now_bytes)) or \
+                        (old_bytes is not None and _binary(old_bytes)):
+                    change.too_big = now_big
+                    change.binary = not now_big
+                    change.before = None if base is None else ''
+                    change.after = None if now_bytes is None else ''
+                else:
+                    change.before = None if old_bytes is None else as_text(old_bytes)
+                    change.after = None if now_bytes is None else as_text(now_bytes)
+                    if change.before is not None and change.after is not None and change.before == change.after:
+                        if path in touched:
+                            change.same = True
+                            out.append(change)
+                        touched.discard(path)
+                        continue
+            touched.add(path)
+            if not with_text:
+                change.before = None if change.before is None else ''
+                change.after = None if change.after is None else ''
+            out.append(change)
+        data['touched'] = sorted(touched)
+        _save(session_id, data)
+        changed = [c for c in out if not c.same]
+        return [c for c in out if c.same] + changed[:MAX_REPORT]
+
+
+def texts(session_id: str, path: str) -> Change | None:
+    """One changed file's texts (for a PC answering in small pieces)."""
+    for change in finish_one(session_id, path):
+        return change
+    return None
+
+
+def finish_one(session_id: str, path: str) -> list[Change]:
+    with _lock:
+        data = _load(session_id)
+        path = os.path.normpath(path)
+        if path not in set(data['touched']):
+            return []
+        base = data['files'].get(path)
+        ref = base[2] if base else None
+        now_bytes, now_big = _current(path)
+        change = Change(path)
+        old_bytes = _read_ref(ref) if ref else None
+        if now_big or (base is not None and old_bytes is None) or (now_bytes and _binary(now_bytes)):
+            change.too_big = True
+            change.before = '' if base is not None else None
+            change.after = None if now_bytes is None else ''
+            return [change]
+        change.before = None if base is None else as_text(old_bytes or b'')
+        change.after = None if now_bytes is None else as_text(now_bytes)
+        return [change]
+
+
+def forget(session_id: str) -> None:
+    """Drop a chat's baseline (the chat was deleted)."""
+    with _lock:
+        try:
+            _manifest_path(session_id).unlink()
+        except OSError:
+            pass
+
+
+def _maybe_prune() -> None:
+    """Once a day: baselines of chats untouched for KEEP_DAYS go, then the
+    stored texts nothing points to."""
+    global _pruned_at
+    now = time.time()
+    if now - _pruned_at < 86_400:
+        return
+    _pruned_at = now
+    try:
+        chats = home() / 'chats'
+        if not chats.is_dir():
+            return
+        keep: set[str] = set()
+        for path in chats.glob('*.json'):
+            try:
+                if now - path.stat().st_mtime > KEEP_DAYS * 86_400:
+                    path.unlink()
+                    continue
+                data = json.loads(path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            for entry in (data.get('files') or {}).values():
+                ref = entry[2] if isinstance(entry, list) and len(entry) > 2 else ''
+                if isinstance(ref, str) and ref.startswith('b:'):
+                    keep.add(ref[2:])
+        blobs = home() / 'blobs'
+        if not blobs.is_dir():
+            return
+        for path in blobs.glob('*/*'):
+            if path.name not in keep and now - path.stat().st_mtime > 86_400:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+    except Exception:
+        logger.debug('Could not tidy the file history', exc_info=True)
+
+
+# ---------------------------------------------------------------------------
+# On a paired PC
+# ---------------------------------------------------------------------------
+
+PC_TEXT = 90_000   # chars of each side a PC sends in one answer
+
+
+def pc_call(args: dict[str, Any], roots: list[str], session_id: str) -> dict[str, Any]:
+    """On the PC: 'begin' (baseline the shared writable folders), 'finish'
+    (changed files, without texts) or 'texts' (one file's texts)."""
+    action = str(args.get('action') or '')
+    if action == 'begin':
+        return begin(session_id, roots)
+    if action == 'finish':
+        return {'files': [c.to_dict() for c in finish(session_id, with_text=False)]}
+    if action == 'texts':
+        change = texts(session_id, str(args.get('path') or ''))
+        if change is None:
+            return {'gone': True}
+        if (change.before and len(change.before) > PC_TEXT) or (change.after and len(change.after) > PC_TEXT):
+            change.too_big = True
+            change.before = '' if change.before is not None else None
+            change.after = '' if change.after is not None else None
+        return change.to_dict()
+    raise ValueError(f'Unknown file snapshot action {action!r}')
