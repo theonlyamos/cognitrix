@@ -170,8 +170,9 @@ async def run_call(cfg: dict[str, Any], message: dict[str, Any]) -> dict[str, An
         _log({'at': time.time(), 'tool': name, 'ok': False, 'error': code})
         return {'type': 'result', 'id': call_id, 'ok': False, 'error': code, 'message': text}
 
+    from cognitrix.file_changes.snapshots import FILE_SNAPSHOT
     from cognitrix.produced_files.sources import PC_FILE_BYTES, PC_NEW_FILES
-    special = (undo.CHANGES, undo.UNDO, PC_NEW_FILES, PC_FILE_BYTES)
+    special = (undo.CHANGES, undo.UNDO, PC_NEW_FILES, PC_FILE_BYTES, FILE_SNAPSHOT)
     power = APPS if name == SCREEN else FILES if name in special or name == HARNESS_MEMORY else tool_power(name)
     if power is None:
         return fail('not_allowed', f"{name} doesn't run on a paired PC.")
@@ -220,6 +221,8 @@ async def run_call(cfg: dict[str, Any], message: dict[str, Any]) -> dict[str, An
             return _run_undo_call(call_id, name, args, ctx, fail)
         if name in (PC_NEW_FILES, PC_FILE_BYTES):
             return await _run_files_call(call_id, name, args, fail)
+        if name == FILE_SNAPSHOT:
+            return await _run_snapshot_call(call_id, args, ctx, folders, fail)
         if name in undo.EDIT_TOOLS:
             _keep_for_undo(ctx, args)
         validated = tool.validate_parameters(dict(args)) if hasattr(tool, 'validate_parameters') else dict(args)
@@ -244,6 +247,23 @@ async def _run_files_call(call_id: Any, name: str, args: dict[str, Any], fail) -
         else:
             out = await asyncio.to_thread(sources.pc_file_bytes, str(args.get('path') or ''),
                                           int(args.get('offset') or 0), int(args.get('length') or 0))
+    except Exception as exc:
+        return fail('failed', str(exc))
+    return {'type': 'result', 'id': call_id, 'ok': True, 'text': json.dumps(out)}
+
+
+async def _run_snapshot_call(call_id: Any, args: dict[str, Any], ctx: dict[str, Any], folders: list[Any],
+                             fail) -> dict[str, Any]:
+    """The chat's writable folders here compared with how they were when the
+    chat started working in them (cognitrix/file_changes/snapshots.py), so the
+    chat's changes view shows what commands and coding agent CLIs changed."""
+    from cognitrix.file_changes import snapshots
+    session_id = str(ctx.get('session_id') or '')
+    if not session_id:
+        return fail('bad_call', 'No chat to compare files for.')
+    roots = [str(f.path) for f in folders if getattr(f, 'writable', False)]
+    try:
+        out = await asyncio.to_thread(snapshots.pc_call, args, roots, session_id)
     except Exception as exc:
         return fail('failed', str(exc))
     return {'type': 'result', 'id': call_id, 'ok': True, 'text': json.dumps(out)}

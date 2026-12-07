@@ -68,10 +68,18 @@ def _rel(path: str, root: str) -> str:
         return path
 
 
+WHOLE = 'whole'
+"""The one part of a file shown without its lines (binary or too big)."""
+
+
+def _ids(hunks: list[dict]) -> list[str]:
+    return [h['id'] for h in hunks] if hunks else [WHOLE]
+
+
 def _file_entry(path: str, full_path: str, status: str, hunks: list[dict], accepted: set[str],
                 *, binary: bool = False, too_big: bool = False) -> dict:
     added, removed = d.counts(hunks)
-    ids = [h['id'] for h in hunks]
+    ids = _ids(hunks)
     return {
         'path': path,
         'full_path': full_path,
@@ -103,11 +111,19 @@ async def _recorded_sources(session_id: str, reviews: dict[str, set[str]]) -> li
         root = _common_root([r.path for r in items])
         files = []
         for row in items[:MAX_FILES]:
-            hunks = d.hunks_from_texts(row.path, row.before if row.existed else None, row.after)
+            status = 'deleted' if getattr(row, 'deleted', False) else 'modified' if row.existed else 'added'
+            accepted = reviews.get(f'{key}|{row.path}', set())
+            if getattr(row, 'too_big', False) or getattr(row, 'binary', False):
+                # Changed, but not shown line by line: the file itself is listed.
+                files.append(_file_entry(_rel(row.path, root), row.path, status, [], accepted,
+                                         binary=bool(getattr(row, 'binary', False)),
+                                         too_big=bool(getattr(row, 'too_big', False))))
+                continue
+            hunks = d.hunks_from_texts(row.path, row.before if row.existed else None,
+                                       None if getattr(row, 'deleted', False) else row.after)
             if not hunks:
                 continue
-            files.append(_file_entry(_rel(row.path, root), row.path, 'modified' if row.existed else 'added',
-                                     hunks, reviews.get(f'{key}|{row.path}', set())))
+            files.append(_file_entry(_rel(row.path, root), row.path, status, hunks, accepted))
         if not files:
             continue
         device_id = items[0].device_id if items[0].location == PC else ''
@@ -257,7 +273,7 @@ async def accept(session: Any, source: str, path: str | None, hunk: str | None, 
     for f in files:
         key = f'{source}|{f["full_path"]}'
         current = set(reviews.get(key, set()))
-        ids = {h['id'] for h in f['hunks']}
+        ids = set(_ids(f['hunks']))
         if hunk:
             if hunk not in ids:
                 raise ChangeError('not_found', 'That part of the file changed since. Look again.', 404)
@@ -306,14 +322,24 @@ async def _revert_recorded(session: Any, source: str, f: dict, hunks: list[dict]
                                      'path': f['full_path']})
     if row is None:
         raise ChangeError('not_found', 'That change is gone.', 404)
+    if getattr(row, 'too_big', False) or getattr(row, 'binary', False):
+        raise ChangeError('too_big', "This file can't be put back from here. Ask the agent to restore it.")
     async with _tool_context(session, device_id):
         try:
             snap = await record.read_file(row.path)
         except record.Unreadable as exc:
             raise ChangeError('unreadable', f"Couldn't read the file to put it back ({exc}).") from None
+        if getattr(row, 'deleted', False):
+            # A deleted file comes back whole.
+            if snap.text is not None:
+                raise ChangeError('changed', 'The file is back already. Look again.')
+            out = await record.run_file_tool('Write', {'file_path': row.path, 'content': row.before})
+            _check_tool(out)
+            await FileChange.delete_many({'id': row.id})
+            return
         if snap.text is None:
             raise ChangeError('missing', 'The file is gone, so there is nothing to put back.')
-        if snap.text != row.after:
+        if not _same_text(snap.text, row.after, bool(device_id)):
             raise ChangeError('changed', 'The file changed since this was shown. Look again.')
         whole = len(hunks) == len(f['hunks'])
         if whole and not row.existed:
@@ -349,6 +375,12 @@ async def _revert_recorded(session: Any, source: str, f: dict, hunks: list[dict]
         await FileChange.delete_many({'id': row.id})
     else:
         await FileChange.update_one({'id': row.id}, {'after': text, 'updated': record.now()})
+
+
+def _same_text(now: str, kept: str, on_pc: bool) -> bool:
+    """A PC's Read answer doesn't say whether the file ends with a line
+    break, so there the last line break doesn't count."""
+    return now == kept or (on_pc and now.rstrip('\n') == kept.rstrip('\n'))
 
 
 async def _delete_created(path: str, device_id: str) -> None:

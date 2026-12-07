@@ -599,6 +599,15 @@ class Session(Model):
         from cognitrix.sessions import index as chat_index
 
         await chat_index.forget(session_id)
+        try:
+            # The chat's folder baseline for the changes view (file_changes/snapshots.py).
+            from cognitrix.file_changes import snapshots as file_snapshots
+            from cognitrix.file_changes.models import FileChange, FileReview
+            await asyncio.to_thread(file_snapshots.forget, str(session_id))
+            await FileChange.delete_many({'session_id': str(session_id)})
+            await FileReview.delete_many({'session_id': str(session_id)})
+        except Exception:
+            logger.debug('Could not drop the chat folder baseline', exc_info=True)
         return True
 
 
@@ -1595,7 +1604,14 @@ class Session(Model):
         stop_turn = False
         wrap_up_requested = False
         cutoff_continues = 0
+        # The chat's folders on a real computer, as they are before the turn:
+        # compared again when it ends, so the changes view also shows what
+        # shell commands and coding agent CLIs changed (file_changes/turns.py).
+        from cognitrix.file_changes import turns as _file_snapshots
+        file_snapshot = None
         try:
+            file_snapshot = await _file_snapshots.start(self, agent, interface, tool_context, turn_folders,
+                                                        inherited_folders, turn_sandbox, turn_device)
             while True:  # The loop now primarily handles tool calls, not initial message processing
                 if MAX_TOOL_ROUNDS and tool_rounds >= MAX_TOOL_ROUNDS and not wrap_up_requested and agent.llm.supports_tool_use:
                     # One last call without tools, so the user gets a summary
@@ -2149,6 +2165,11 @@ class Session(Model):
         finally:
             _code_mode.loaded_this_turn.reset(loaded_token)
             _access_mod.reset_grant_sink(access_token)
+            if file_snapshot is not None:
+                try:
+                    await asyncio.shield(_file_snapshots.finish(file_snapshot))
+                except Exception:
+                    logger.debug('Could not compare the chat folders after the turn', exc_info=True)
             if turn_browser:
                 try:
                     from cognitrix.browser import act as _browser_act
