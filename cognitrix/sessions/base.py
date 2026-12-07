@@ -1519,10 +1519,11 @@ class Session(Model):
         # their latest message, worked out once per turn (agents/right_now.py).
         from cognitrix.agents import right_now as _right_now
         right_now_note = ''
-        if interface != 'task' and not getattr(self, 'started_by', None):
+        if interface in ('web', 'ws', 'cli') and not getattr(self, 'started_by', None):
             try:
                 right_now_note = await _right_now.note(
-                    agent, str(self.id), getattr(tool_context, 'user_id', None) or self.user_id)
+                    agent, str(self.id), getattr(tool_context, 'user_id', None) or self.user_id,
+                    tool_context=tool_context, session=self)
             except Exception:
                 logger.debug('Right-now note unavailable', exc_info=True)
         prompt = await agent.get_context_manager().build_prompt(agent, self)

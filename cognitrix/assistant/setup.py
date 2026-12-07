@@ -103,4 +103,18 @@ async def let_checkins_act(agent: Any) -> bool:
             'description': description,
             'step_instructions': {'0': {'step': description, 'step_title': 'Check in'}},
         })
+    owner = str(getattr(agent, 'owner_id', '') or '')
+    if owner:
+        # A change to what runs unattended: tell the person, with where to turn it off.
+        try:
+            from cognitrix.tasks.automation import create_notification
+
+            await create_notification(
+                owner, f"{agent.name}'s check-ins can now do safe work",
+                'They can draft, file, tidy and research on their own, and list what they did under '
+                '"Done for you" on the Dashboard, with Undo. Paying, deleting, account changes and messages '
+                'to new people still wait for you. Turn it off on the agent\'s Check-ins tab.',
+                link=f'/agents/{agent.id}', proactive=True)
+        except Exception:
+            logger.debug('Could not tell the person about acting check-ins', exc_info=True)
     return True

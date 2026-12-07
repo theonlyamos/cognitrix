@@ -14,7 +14,9 @@ export interface ChatHelper {
   running: boolean;
 }
 
-const POLL_MS = 5000;
+// Often while a helper works; seldom while only this chat is busy (it may hand work off mid-reply).
+const POLL_WORKING_MS = 5000;
+const POLL_BUSY_MS = 20000;
 
 /** This chat's helpers: fetched when the chat opens and after each reply, and every few seconds while one works. */
 export function useChatHelpers(sessionId: string | null | undefined, busy: boolean) {
@@ -35,17 +37,17 @@ export function useChatHelpers(sessionId: string | null | undefined, busy: boole
 
   useEffect(() => {
     setHelpers([]);
-    void load();
-  }, [sessionId, load]);
+  }, [sessionId]);
 
+  // When the chat opens, and each time a reply starts or ends.
   useEffect(() => {
-    if (!busy) void load();
-  }, [busy, load]);
+    void load();
+  }, [sessionId, busy, load]);
 
   const working = helpers.some((h) => h.running);
   useEffect(() => {
     if (!sessionId || (!working && !busy)) return;
-    const timer = window.setInterval(() => { void load(); }, POLL_MS);
+    const timer = window.setInterval(() => { void load(); }, working ? POLL_WORKING_MS : POLL_BUSY_MS);
     return () => window.clearInterval(timer);
   }, [sessionId, working, busy, load]);
 

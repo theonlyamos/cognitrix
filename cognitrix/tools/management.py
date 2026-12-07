@@ -220,13 +220,6 @@ async def create_task(title: str, description: str, steps: list[str] | None = No
             return ToolOutcome.failure('invalid_assignment', 'Give new_agent or agents/a team, not both')
         if not isinstance(new_agent, dict) or not str(new_agent.get('name') or '').strip():
             return ToolOutcome.failure('invalid_agent', 'new_agent needs at least a name and a description')
-        from cognitrix.tools.agent_admin import create_agent as _create_agent
-        allowed = ('name', 'description', 'tools', 'instructions', 'model', 'kind', 'folders', 'permission_level')
-        made = await _create_agent.run(**{k: v for k, v in new_agent.items() if k in allowed}, parent=parent)
-        made_note = getattr(made, 'content', None) or getattr(made, 'text', None) or str(made)
-        if not str(made_note).startswith('Created agent'):
-            return ToolOutcome.failure('agent_not_made', str(made_note))
-        agent_refs = [str(new_agent['name']).strip()]
     from cognitrix.tasks import reports
     reason = reports.validate_report_fields(report_to, report_only_on)
     if reason:
@@ -244,6 +237,14 @@ async def create_task(title: str, description: str, steps: list[str] | None = No
             'cannot_report_back', 'Results can only come back to you from a chat or a task run '
                                   'with a signed-in person. Leave report_to out, or use "person".')
     try:
+        if new_agent is not None:
+            from cognitrix.tools.agent_admin import create_agent as _create_agent
+            allowed = ('name', 'description', 'tools', 'instructions', 'model', 'kind', 'folders', 'permission_level')
+            made = await _create_agent.run(**{k: v for k, v in new_agent.items() if k in allowed}, parent=parent)
+            made_note = getattr(made, 'content', None) or getattr(made, 'text', None) or str(made)
+            if not str(made_note).startswith('Created agent'):
+                return ToolOutcome.failure('agent_not_made', str(made_note))
+            agent_refs = [str(new_agent['name']).strip()]
         agents = await _agents(agent_refs)
         team = await _team(team_ref) if team_ref else None
         agent_ids = [str(agent.id) for agent in agents]

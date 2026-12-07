@@ -31,6 +31,26 @@ def _key(value: Any) -> str:
     return str(value or '').strip().lower().replace('_', ' ')
 
 
+def _refusal(ctx: Any) -> str:
+    """Why this turn may not make or change agents at all, or ''. Agents are
+    the person's own setup, so only their own turns in the app touch them:
+    not an API key's, and not a turn someone else started (a chat app, email,
+    a shared chat, a public link)."""
+    if getattr(ctx, 'restricted', False):
+        return "Agents can't be made or changed with an API key. The person can do it on the Agents page."
+    try:
+        from cognitrix.safety.caller_limits import of_turn
+
+        if of_turn(ctx):
+            return ("Agents can only be made or changed from the person's own chats in the Cognitrix app or "
+                    'website, not from a chat app, email, a shared chat or a public link.')
+    except Exception:  # noqa: BLE001 - no caller limit known: the person's own turn
+        pass
+    if not getattr(ctx, 'user_id', None):
+        return 'Making or changing agents needs a signed-in person who owns them.'
+    return ''
+
+
 def _level(creator: Any, wanted: str) -> str:
     own = str(getattr(creator, 'permission_level', None) or 'auto').lower() if creator is not None else 'auto'
     own = own if own in _LEVEL_ORDER else 'auto'
@@ -43,12 +63,11 @@ def _level(creator: Any, wanted: str) -> str:
 def _pick_tools(creator: Any, wanted: list[str] | str | None) -> tuple[list[Any], list[str]]:
     """Tools for the new agent from the creator's own (sets or names), and the names it lacks."""
     from cognitrix.swarms.tool_sets import check, select
-    from cognitrix.tools.base import ToolManager
-
     if isinstance(wanted, str):
         wanted = [w for w in wanted.replace(',', ' ').split() if w]
     words = check(wanted) or ['read', 'web']
-    held = list(getattr(creator, 'tools', None) or []) if creator is not None else ToolManager.list_all_tools()
+    # No known creator: nothing to hand on (never every tool).
+    held = list(getattr(creator, 'tools', None) or []) if creator is not None else []
     may_edit = any(w in ('edit', 'code', 'all') for w in words)
     tools, missing = select(held, words, may_edit=may_edit)
     # select() keeps the creator's always-kept helpers; a set name the creator
@@ -155,6 +174,9 @@ async def create_agent(name: str, description: str, tools: list[str] | None = No
     ctx = current_execution_context()
     if not ctx.has_scope('write'):
         return ToolOutcome.failure('missing_scope', 'This key may not create agents.')
+    refused = _refusal(ctx)
+    if refused:
+        return ToolOutcome.failure('not_here', refused)
     if parent is not None and getattr(parent, 'can_create_sub_agents', True) is False:
         return ToolOutcome.failure('not_allowed', "This agent isn't allowed to create agents")
     name = ' '.join(str(name or '').split())[:MAX_NAME]
@@ -258,6 +280,9 @@ async def update_agent(agent: str, description: str | None = None, instructions:
     ctx = current_execution_context()
     if not ctx.has_scope('write'):
         return ToolOutcome.failure('missing_scope', 'This key may not change agents.')
+    refused = _refusal(ctx)
+    if refused:
+        return ToolOutcome.failure('not_here', refused)
     try:
         target = await _own_agent(agent, ctx)
     except (LookupError, PermissionError) as exc:
@@ -343,6 +368,9 @@ async def delete_agent(agent: str, *, parent: Any | None = None):
     ctx = current_execution_context()
     if not ctx.has_scope('write'):
         return ToolOutcome.failure('missing_scope', 'This key may not delete agents.')
+    refused = _refusal(ctx)
+    if refused:
+        return ToolOutcome.failure('not_here', refused)
     try:
         target = await _own_agent(agent, ctx)
     except (LookupError, PermissionError) as exc:

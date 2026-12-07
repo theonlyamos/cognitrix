@@ -62,10 +62,10 @@ REMEMBERED_DISMISSALS = 15
 ACTS_NOTE = (
     'This is a check-in on your standing brief, not a request from the person. Nobody is watching, '
     'so take initiative: when something in the brief needs doing and it is safe (drafting, filing, '
-    'tidying, research, updating your own tasks, replying where the brief says to), do it yourself, '
-    'or hand it to a helper with Delegate. Still wait for the person, with Offer Help, before paying '
-    'or buying, deleting, changing accounts or passwords, or messaging people they haven\'t written '
-    'to before. After each thing you did, call Report Done with what you did and how to undo it.'
+    'tidying, research, updating your own tasks, replying where the brief says to), do it yourself '
+    '(a check-in has no helpers; for a big job, make a task with Create Task). Still wait for the '
+    'person, with Offer Help, before paying or buying, deleting, changing accounts or passwords, or '
+    'messaging people they haven\'t written to before. After each thing you did, call Report Done with what you did and how to undo it.'
 )
 
 READ_ONLY_REASON = (

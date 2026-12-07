@@ -51,3 +51,22 @@ async def test_note_only_for_the_coordinating_assistant(monkeypatch):
     assert await right_now.note(SimpleNamespace(all_tools=False, tools=[]), 's1', 'u1') == ''
     monkeypatch.setattr(right_now, 'enabled', lambda: False)
     assert await right_now.note(main, 's1', 'u1') == ''
+
+
+async def test_no_note_in_turns_other_people_may_read(monkeypatch):
+    from cognitrix.safety.permissions import guest_run
+
+    async def chats(_user, _sid):
+        return ['Plan the offsite']
+    monkeypatch.setattr(right_now, 'recent_chats', chats)
+    monkeypatch.setattr(right_now, 'helpers_working', lambda _k: 0)
+    monkeypatch.setattr(right_now, 'enabled', lambda: True)
+    main = SimpleNamespace(all_tools=True, tools=[SimpleNamespace(name='Delegate')])
+    assert await right_now.note(main, 's1', 'u1')
+    assert await right_now.note(main, 's1', 'u1', session=SimpleNamespace(incognito=True)) == ''
+    assert await right_now.note(main, 's1', 'u1', tool_context=SimpleNamespace(restricted=True)) == ''
+    token = guest_run.set(True)
+    try:
+        assert await right_now.note(main, 's1', 'u1') == ''
+    finally:
+        guest_run.reset(token)

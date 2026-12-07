@@ -107,3 +107,24 @@ async def test_create_task_can_make_and_assign_a_new_agent(db):
     clash = await create_task.run(title='T2', description='d', agent_refs=['Main'],
                                   new_agent={'name': 'Other', 'description': 'd'}, parent=main)
     assert 'not both' in _text(clash)
+
+
+async def test_agents_are_not_made_from_turns_someone_else_started(db):
+    from cognitrix.safety.approval_gate import web_turn_ctx
+    from cognitrix.tools.agent_admin import create_agent
+
+    main = await _creator()
+    token = web_turn_ctx.set({'origin': 'channel:telegram'})
+    try:
+        assert 'chat app' in _text(await create_agent.run(name='Z', description='d', parent=main))
+    finally:
+        web_turn_ctx.reset(token)
+
+
+async def test_no_creator_means_no_tools(db):
+    from cognitrix.agents import Agent
+    from cognitrix.tools.agent_admin import create_agent
+
+    await create_agent.run(name='Orphan', description='d', model='openai/m', tools=['all'])
+    made = [a for a in await Agent.all() if a.name == 'Orphan']
+    assert not made or not made[0].tools

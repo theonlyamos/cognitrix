@@ -112,13 +112,35 @@ def helpers_working(user_key: str) -> int:
     return sum(1 for run in chat_runs.active_runs(user_key) if run.started_by_agent and not run.swarm_id)
 
 
-async def note(agent: Any, session_id: str, user_id: str | None, run_key: str | None = None) -> str:
+def own_turn(tool_context: Any = None, session: Any = None) -> bool:
+    """Whether this turn is the person's own, in the app: not an API key, a
+    chat app, email, a shared chat or a public link (someone else may read the
+    reply there), and not an incognito chat."""
+    if getattr(session, 'incognito', False) or getattr(tool_context, 'restricted', False):
+        return False
+    try:
+        from cognitrix.safety.caller_limits import of_turn
+        from cognitrix.safety.permissions import guest_run, public_tools, read_only_run
+
+        if guest_run.get() or read_only_run.get() or public_tools.get() is not None:
+            return False
+        if of_turn(tool_context):
+            return False
+    except Exception:
+        return False
+    return True
+
+
+async def note(agent: Any, session_id: str, user_id: str | None, run_key: str | None = None, *,
+               tool_context: Any = None, session: Any = None) -> str:
     """The right-now note for this turn, or '' when it doesn't apply."""
     import asyncio
 
     from cognitrix.agents import coordinator
 
     if not user_id or not enabled() or not coordinator.coordinates(agent):
+        return ''
+    if not own_turn(tool_context, session):
         return ''
     lines: list[str] = []
     try:
