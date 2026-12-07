@@ -59,8 +59,6 @@ interface Props {
   value: ChatModel | null;
   onChange: (value: ChatModel | null) => void;
   disabled?: boolean;
-  /** Show it for an agent on a coding agent CLI too (the out-of-usage card). */
-  forceShow?: boolean;
   /** Text on the button instead of the model's name. */
   buttonLabel?: string;
 }
@@ -69,7 +67,7 @@ interface Props {
  * Provider -> model choice for the chat box. Picks only change what this chat
  * sends with each message; the agent's saved model stays as it is.
  */
-export default function ChatModelPicker({ agentLlm, value, onChange, disabled, forceShow, buttonLabel }: Props) {
+export default function ChatModelPicker({ agentLlm, value, onChange, disabled, buttonLabel }: Props) {
   const agentProvider = (agentLlm?.provider || '').toLowerCase();
   const agentModel = agentLlm?.model || '';
   const [open, setOpen] = useState(false);
@@ -123,9 +121,10 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, f
     return Array.from(new Set(list.filter(Boolean)));
   }, [provider, live, agentProvider, agentModel, value]);
 
-  // An agent on a coding agent CLI keeps its model, unless this chat moved
-  // off it when the CLI's plan limit ran out (then it can move back here).
-  if (!agentProvider || (isHarness(agentProvider) && !value && !forceShow)) return null;
+  // Agents on a coding agent CLI get it too: a model picked for the CLI goes
+  // to it with --model (or -m) on the next turn, which starts a new CLI
+  // session carrying the chat so far (providers/harness.py).
+  if (!agentProvider) return null;
 
   const current = value?.model || agentModel;
   const pick = (next: ChatModel | null) => {
@@ -151,7 +150,7 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, f
         className={cn(composerBtn, open && 'bg-panel-2 text-fg', value && 'text-fg')}
       >
         <ChipIcon />
-        <span className={cn('max-w-[10rem] truncate', !buttonLabel && 'hidden sm:inline')}>{buttonLabel || shortModel(current) || tr('ui.chatModelPicker.model')}</span>
+        <span className={cn('max-w-[10rem] truncate', !buttonLabel && 'hidden sm:inline')}>{buttonLabel || shortModel(current) || (isHarness(agentProvider) && PROVIDER_LABELS[agentProvider]) || tr('ui.chatModelPicker.model')}</span>
         {value && <span aria-hidden className="h-1.5 w-1.5 flex-none rounded-full bg-accent" />}
         <svg aria-hidden width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="hidden opacity-60 sm:block"><path d="m6 9 6 6 6-6" /></svg>
       </button>

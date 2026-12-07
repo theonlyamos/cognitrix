@@ -610,7 +610,8 @@ turn_llm_override: contextvars.ContextVar['tuple[str, LLM] | None'] = contextvar
 
 # Model providers a chat can switch to for one turn. The coding agent CLIs
 # (harness.HARNESSES) can be picked too; the session then runs the turn on the
-# CLI. An agent that itself runs on a CLI can't switch per chat.
+# CLI. An agent that itself runs on a CLI can switch too: to another of its
+# CLI's models (passed to the CLI as --model) or to another provider.
 CHAT_MODEL_PROVIDERS = (
     'openrouter', 'openai', 'chatgpt', 'anthropic', 'google', 'bedrock', 'groq', 'cerebras', 'ollama',
 )
