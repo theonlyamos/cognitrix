@@ -94,6 +94,13 @@ async def lifespan(app: FastAPI):
             import logging
             logging.getLogger('cognitrix.log').exception('Could not update default assistant prompts')
         try:
+            # Tools that came out after a person's main assistant was made (Projects tools).
+            from ..agents.templates import grant_default_tools
+            await grant_default_tools()
+        except Exception:
+            import logging
+            logging.getLogger('cognitrix.log').exception('Could not give main assistants their new tools')
+        try:
             # Main assistants get every tool (and home on the desktop app) once.
             from ..agents.all_tools import upgrade_main_assistants
             await upgrade_main_assistants()

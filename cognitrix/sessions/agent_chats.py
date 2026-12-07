@@ -111,7 +111,8 @@ def is_running(user_key: str, session_id: str) -> bool:
 
 async def create_chat(user_key: str, agent: Any, started_by: dict[str, Any],
                       folders: list[dict[str, Any]] | None = None, *, computer: str = '',
-                      project_id: str = '', caller_limit: str | None = None, runs_on: str | None = None) -> Any:
+                      project_id: str = '', caller_limit: str | None = None, runs_on: str | None = None,
+                      extra: dict[str, Any] | None = None) -> Any:
     """Make a new chat owned by ``user_key`` with ``agent``.
 
     ``folders`` are the working folders of the chat that started this one. A
@@ -121,6 +122,8 @@ async def create_chat(user_key: str, agent: Any, started_by: dict[str, Any],
     project of the chat that started it (whose limits, such as the folders of
     a paired PC it may use, apply to this one too). Both are in the first save.
     A scheduler passes the original caller's limit when it creates the chat later.
+    ``extra`` sets other chat fields before the first save (Start Project Chat:
+    run_in_sandbox, project_team).
     """
     from cognitrix.session_ownership import claim_new
     from cognitrix.sessions.base import Session
@@ -134,6 +137,8 @@ async def create_chat(user_key: str, agent: Any, started_by: dict[str, Any],
         session.project_id = str(project_id)
     if runs_on:
         session.runs_on = str(runs_on)  # another device of the person's group runs its turns
+    for key, value in (extra or {}).items():
+        setattr(session, key, value)
     # Started from a chat app, email, a shared chat, a public link or an API key: the new chat keeps
     # that turn's limits, though it runs later as the owner (cognitrix/safety/caller_limits.py).
     from cognitrix.safety.caller_limits import of_turn
