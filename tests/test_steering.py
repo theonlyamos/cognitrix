@@ -59,6 +59,8 @@ def _patch(monkeypatch, replies, on_tool=None):
     monkeypatch.setattr('cognitrix.agents.base.ToolManager.get_by_name', staticmethod(lambda name: probe))
     monkeypatch.setattr('cognitrix.tools.resilient_tool_wrapper.ResilientToolManager.run_tool', fake_run_tool)
     monkeypatch.setattr(Session, 'save', fake_save)
+    # Naming the chat is a background model call of its own, not part of the turn.
+    monkeypatch.setattr('cognitrix.sessions.titles.schedule', lambda *a, **k: None)
     return probe, prompts
 
 
