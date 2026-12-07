@@ -28,6 +28,7 @@ import shutil
 import subprocess
 import threading
 import time
+import uuid
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -55,8 +56,19 @@ BIG = 'big'          # too big to diff
 BINARY = 'bin'       # not text
 UNKEPT = ''          # past the copy budget: changed, but the old text isn't known
 
-_lock = threading.Lock()
+_locks_guard = threading.Lock()
+_locks: dict[str, threading.Lock] = {}
 _pruned_at = 0.0
+
+
+def _chat_lock(session_id: str) -> threading.Lock:
+    """One chat's baseline is read and written by one turn at a time; other
+    chats don't wait for it."""
+    with _locks_guard:
+        if len(_locks) > 2000:
+            for key in [k for k, v in _locks.items() if not v.locked()]:
+                _locks.pop(key, None)
+        return _locks.setdefault(str(session_id), threading.Lock())
 
 
 def home() -> Path:
@@ -84,9 +96,14 @@ def _run_git(args: list[str], cwd: str, timeout: int = 60) -> bytes | None:
     kwargs: dict[str, Any] = {}
     if os.name == 'nt':
         kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+    # The folder is one an agent writes in, so nothing its git settings name
+    # may run (a file-watcher command, hooks), and these reads never take the
+    # repository's locks or rewrite its index.
+    safe = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=', '-c', 'core.untrackedCache=false']
+    env = {**os.environ, 'GIT_OPTIONAL_LOCKS': '0', 'GIT_TERMINAL_PROMPT': '0'}
     try:
-        got = subprocess.run([git, '-C', cwd, *args], capture_output=True, timeout=timeout,  # noqa: S603
-                             stdin=subprocess.DEVNULL, **kwargs)
+        got = subprocess.run([git, *safe, '-C', cwd, *args], capture_output=True, timeout=timeout,  # noqa: S603
+                             stdin=subprocess.DEVNULL, env=env, **kwargs)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return got.stdout if got.returncode == 0 else None
@@ -153,6 +170,11 @@ def _add_repo(where: str, listing: Listing, refs: bool) -> bool:
     return True
 
 
+def _linked(path: str) -> bool:
+    """A symlink or a Windows junction: it can lead out of the folder."""
+    return os.path.islink(path) or getattr(os.path, 'isjunction', lambda _p: False)(path)
+
+
 def list_folder(root: str, listing: Listing, refs: bool = False) -> None:
     root = os.path.normpath(root)
     if not os.path.isdir(root):
@@ -166,7 +188,7 @@ def list_folder(root: str, listing: Listing, refs: bool = False) -> None:
             dirnames[:] = []
             continue
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith('.')
-                       and not os.path.islink(os.path.join(dirpath, d))]
+                       and not _linked(os.path.join(dirpath, d))]
         for name in filenames:
             if listing.stop():
                 dirnames[:] = []
@@ -201,18 +223,18 @@ def _store(data: bytes) -> str:
     path = _blob_path(sha)
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(f'.{os.getpid()}.tmp')
+        tmp = path.with_suffix(f'.{uuid.uuid4().hex}.tmp')
         tmp.write_bytes(zlib.compress(data, 6))
         os.replace(tmp, path)
     return f'b:{sha}'
 
 
-def _ref_for(path: str, size: int, listing: Listing, budget: list[int]) -> str:
+def _ref_for(path: str, size: int, listing: Listing, budget: list[int], roots: list[str]) -> str:
     if size > MAX_TEXT:
         return BIG
     if path in listing.clean:
         return listing.clean[path]
-    if budget[0] < size:
+    if budget[0] < size or not _inside(path, roots):
         return UNKEPT
     try:
         with open(path, 'rb') as fh:
@@ -259,7 +281,7 @@ def _load(session_id: str) -> dict[str, Any]:
 def _save(session_id: str, data: dict[str, Any]) -> None:
     path = _manifest_path(session_id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f'.{os.getpid()}.tmp')
+    tmp = path.with_suffix(f'.{uuid.uuid4().hex}.tmp')
     tmp.write_text(json.dumps(data, separators=(',', ':')), encoding='utf-8')
     os.replace(tmp, path)
 
@@ -289,7 +311,7 @@ def begin(session_id: str, roots: list[str]) -> dict[str, Any]:
     if not session_id or not roots:
         return {'roots': 0}
     _maybe_prune()
-    with _lock:
+    with _chat_lock(session_id):
         data = _load(session_id)
         known = [r for r in data['roots'] if r in roots]
         new = [r for r in roots if r not in data['roots']]
@@ -303,7 +325,7 @@ def begin(session_id: str, roots: list[str]) -> dict[str, Any]:
             listing = _listing(new, refs=True)
             for path, (mtime, size) in listing.files.items():
                 if path not in files:
-                    files[path] = [mtime, size, _ref_for(path, size, listing, budget)]
+                    files[path] = [mtime, size, _ref_for(path, size, listing, budget, roots)]
             data['roots'] = [*data['roots'], *new]
             if not listing.full:
                 data['partial'] = True
@@ -314,7 +336,7 @@ def begin(session_id: str, roots: list[str]) -> dict[str, Any]:
                     continue
                 old = files.get(path)
                 if old is None or old[0] != mtime or old[1] != size:
-                    files[path] = [mtime, size, _ref_for(path, size, listing, budget)]
+                    files[path] = [mtime, size, _ref_for(path, size, listing, budget, roots)]
             if listing.full:
                 for path in [p for p in files if p not in listing.files and p not in touched and _under(p, known)]:
                     files.pop(path, None)
@@ -382,7 +404,7 @@ def finish(session_id: str, with_text: bool = True, allowed: list[str] | None = 
     when the chat started, plus files that just went back (``same``)."""
     if not session_id:
         return []
-    with _lock:
+    with _chat_lock(session_id):
         data = _load(session_id)
         roots = _allowed_roots(data, allowed)
         if not roots:
@@ -471,7 +493,7 @@ def texts(session_id: str, path: str, allowed: list[str] | None = None) -> Chang
 
 
 def finish_one(session_id: str, path: str, allowed: list[str] | None = None) -> list[Change]:
-    with _lock:
+    with _chat_lock(session_id):
         data = _load(session_id)
         path = os.path.normpath(path)
         roots = _allowed_roots(data, allowed)
@@ -494,7 +516,7 @@ def finish_one(session_id: str, path: str, allowed: list[str] | None = None) -> 
 
 def forget(session_id: str) -> None:
     """Drop a chat's baseline (the chat was deleted)."""
-    with _lock:
+    with _chat_lock(session_id):
         try:
             _manifest_path(session_id).unlink()
         except OSError:

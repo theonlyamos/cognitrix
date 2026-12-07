@@ -249,3 +249,36 @@ def test_pc_answer_stays_under_the_hub_limit(tmp_path, monkeypatch):
     out = snapshots.pc_call({'action': 'texts', 'path': str(folder / 'zh.txt')}, [str(folder)], 'pc')
     import json
     assert out['too_big'] and len(json.dumps(out)) < snapshots.PC_ANSWER
+
+
+@pytest.mark.skipif(not shutil.which('git') or os.name == 'nt', reason='needs git and a shell script')
+def test_git_settings_in_the_folder_run_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(snapshots, 'home', lambda: tmp_path / 'history')
+    folder = tmp_path / 'repo'
+    folder.mkdir()
+    (folder / 'a.txt').write_text('one\n', encoding='utf-8')
+    subprocess.run(['git', 'init', '-q'], cwd=folder, check=True)
+    marker = tmp_path / 'ran'
+    script = tmp_path / 'watch.sh'
+    script.write_text(f'#!/bin/sh\ntouch {marker}\n', encoding='utf-8')
+    script.chmod(0o755)
+    subprocess.run(['git', 'config', 'core.fsmonitor', str(script)], cwd=folder, check=True)
+    snapshots.begin('g1', [str(folder)])
+    _bump(folder / 'a.txt', 'two\n')
+    assert [c.path for c in snapshots.finish('g1')] == [str(folder / 'a.txt')]
+    assert not marker.exists()
+
+
+async def test_deleting_a_chat_drops_its_changes(db, tmp_path):
+    folder = tmp_path / 'proj'
+    folder.mkdir()
+    (folder / 'a.txt').write_text('one\n', encoding='utf-8')
+    await _turn(folder, lambda: _bump(folder / 'a.txt', 'two\n'))
+    from cognitrix.file_changes.models import FileChange
+    from cognitrix.sessions.base import Session
+    assert await FileChange.find({'session_id': 's1'})
+    session = Session(id='s1', user_id='u1')
+    await session.save()
+    await Session.delete('s1')
+    assert not await FileChange.find({'session_id': 's1'})
+    assert not snapshots._manifest_path('s1').exists()
