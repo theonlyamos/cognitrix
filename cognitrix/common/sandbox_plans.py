@@ -15,14 +15,13 @@ computer or in the sandbox's terminal). When one is saved:
   Code's own ``get_usage`` request (``cognitrix/usage/harness_limits.py``), so
   they show on a shared server too.
 
-Codex and Gemini CLI sign in another way (``common/sandbox_plan_logins.py``):
+Codex signs in another way (``common/sandbox_plan_logins.py``):
 
 * Codex signs in with ChatGPT by device code, run in the sandbox by Codex's
-  own app-server (as a user of its own, never an agent's); Gemini CLI signs
-  in with Google: the person opens Google's page and pastes the code it shows
-  back into Settings. Cognitrix keeps the one copy of each sign-in.
+  own app-server (as a user of its own, never an agent's). Cognitrix keeps
+  the one copy of the sign-in.
 * A run never gets the real sign-in. It gets a CLI folder of its own
-  (``CODEX_HOME``/``GEMINI_CLI_HOME`` under ``~/.cognitrix-plans``, linked to
+  (``CODEX_HOME`` under ``~/.cognitrix-plans``, linked to
   the agent's own settings, sessions and history, so the agent's terminal
   login is never touched) whose sign-in file holds placeholders made for
   that run (key_proxy.PlanRef). The key proxy fills the current access token
@@ -54,17 +53,16 @@ from typing import Any
 @dataclass(frozen=True)
 class PlanSpec:
     harness: str  # its key in providers/harness.py
-    kind: str  # 'token' (pasted), 'codex' (device code), 'google' (pasted code)
+    kind: str  # 'token' (pasted), 'codex' (device code)
     label: str
     var: str = ''  # 'token': the variable it goes in
     hosts: tuple[str, ...] = ()  # 'token': the only hosts it may go to
-    file: str = ''  # 'codex'/'google': where the CLI reads it, under $HOME
+    file: str = ''  # 'codex': where the CLI reads it, under $HOME
 
 
 PLAN_SIGNINS = {
     'claude': PlanSpec('claude-code', 'token', 'Claude Code', 'CLAUDE_CODE_OAUTH_TOKEN', ('api.anthropic.com',)),
     'codex': PlanSpec('codex', 'codex', 'Codex', file='.codex/auth.json'),
-    'gemini': PlanSpec('gemini-cli', 'google', 'Gemini CLI', file='.gemini/oauth_creds.json'),
 }
 HARNESS_OF = {cli: spec.harness for cli, spec in PLAN_SIGNINS.items()}
 SANDBOX_OF = {spec.harness: cli for cli, spec in PLAN_SIGNINS.items()}
@@ -74,9 +72,8 @@ PLANS_DIR = '.cognitrix-plans'
 # The hosts a run's access token is filled in for, and where it renews.
 ACCESS_HOSTS = {
     'codex': ('chatgpt.com', '*.chatgpt.com'),
-    'gemini': ('cloudcode-pa.googleapis.com', 'oauth2.googleapis.com', 'www.googleapis.com'),
 }
-REFRESH_HOSTS = {'codex': ('auth.openai.com',), 'gemini': ('oauth2.googleapis.com',)}
+REFRESH_HOSTS = {'codex': ('auth.openai.com',)}
 # Stand-ins in a run's sign-in file, swapped for that run's placeholders in the sandbox.
 ACCESS_MARK, REFRESH_MARK = '__COGNITRIX_ACCESS__', '__COGNITRIX_REFRESH__'
 
@@ -267,6 +264,7 @@ def purge(user_id: Any) -> None:
         sandbox_plan_logins.forget_person(user_id)
     except Exception:
         logger.debug("Couldn't drop a pending plan sign-in", exc_info=True)
+    drop_removed()
     for cli in PLAN_SIGNINS:
         try:
             remove(user_id, cli)
@@ -277,6 +275,34 @@ def purge(user_id: Any) -> None:
         get_proxy().forget_person(person_key(user_id))
     except Exception:
         pass
+
+
+REMOVED_SIGNINS = ('gemini',)
+"""Sign-ins of CLIs Cognitrix no longer runs (Gemini CLI's Google sign-in)."""
+_removed_dropped = False
+
+
+def drop_removed() -> None:
+    """Delete the saved sign-ins of removed CLIs, for everyone: nothing uses
+    them any more, so they shouldn't stay on disk. Looked at once per run."""
+    global _removed_dropped
+    if _removed_dropped:
+        return
+    with _LOCK:
+        data = _read()
+        changed = False
+        for key in list(data):
+            mine = data[key]
+            if not isinstance(mine, dict):
+                continue
+            for cli in REMOVED_SIGNINS:
+                changed = mine.pop(cli, None) is not None or changed
+            if not mine:
+                data.pop(key, None)
+                changed = True
+        if changed:
+            _write(data)
+        _removed_dropped = True
 
 
 def _entry(user_id: Any, cli: str) -> dict[str, Any] | None:
@@ -403,7 +429,7 @@ def env(user_id: Any, cli: str) -> dict[str, str]:
     """The plan sign-in for one CLI run in the sandbox. Claude Code: a hidden
     value (a placeholder in the container; the key proxy fills the real token
     in for the provider's API host only, even when hiding keys is off).
-    Codex, Gemini CLI: the run's sign-in file and its own placeholders.
+    Codex: the run's sign-in file and its own placeholders.
     Empty when the person saved none; UnreadableSignIn when the saved one
     can't be read."""
     if user_id is None or cli not in PLAN_SIGNINS:
@@ -428,8 +454,6 @@ def env(user_id: Any, cli: str) -> dict[str, str]:
         refresh: PlanRef(owner=user_id, cli=cli, field='refresh', version=saved, hosts=REFRESH_HOSTS[cli],
                          nonce=nonce),
     }
-    if cli == 'gemini':
-        out['GOOGLE_GENAI_USE_GCA'] = 'true'
     return out
 
 
@@ -438,31 +462,7 @@ def env(user_id: Any, cli: str) -> dict[str, str]:
 # CLI keeps in them (sessions, chats) lands in the agent's own folder.
 _CLI_HOME = {
     'codex': ('.codex', ('auth.json', 'config.toml'), ('sessions', 'archived_sessions', 'log')),
-    'gemini': ('.gemini', ('oauth_creds.json', 'settings.json', 'google_accounts.json'), ('tmp', 'history')),
 }
-# Gemini CLI's own settings, with the sign-in set to Google (its settings may
-# carry comments; when they can't be read they're used as they are, and
-# GOOGLE_GENAI_USE_GCA still picks the Google sign-in).
-_GEMINI_SETTINGS = r"""
-import json, re, shutil, sys
-src, dst = sys.argv[1], sys.argv[2]
-try:
-    text = open(src, encoding='utf-8').read()
-except OSError:
-    text = '{}'
-try:
-    data = json.loads(re.sub(r'(?m)^\s*//.*$', '', text) or '{}')
-    if not isinstance(data, dict):
-        raise ValueError
-except ValueError:
-    shutil.copyfile(src, dst)
-    sys.exit(0)
-data.setdefault('security', {}).setdefault('auth', {})['selectedType'] = 'oauth-personal'
-if 'selectedAuthType' in data:
-    data['selectedAuthType'] = 'oauth-personal'
-with open(dst, 'w', encoding='utf-8') as fh:
-    json.dump(data, fh, indent=2)
-"""
 
 
 def files_script(env: dict[str, Any]) -> tuple[str, str]:
@@ -472,11 +472,10 @@ def files_script(env: dict[str, Any]) -> tuple[str, str]:
 
     The folder is ``~/.cognitrix-plans/<cli>-run-<pid>``: the sign-in file
     (with this run's placeholders) and the CLI's settings are its own; all
-    else links to the agent's own ``~/.codex`` or ``~/.gemini`` (sessions,
+    else links to the agent's own ``~/.codex`` (sessions,
     history, instructions), so the agent's terminal login is never touched.
     Several runs can overlap; folders of runs that were killed (only
     placeholders in them) are swept by the next one."""
-    import shlex
     before, after = [], []
     for var, value in env.items():
         if not isinstance(value, PlanFile) or value.cli not in _CLI_HOME or not var.isidentifier():
@@ -488,17 +487,13 @@ def files_script(env: dict[str, Any]) -> tuple[str, str]:
         label = PLAN_SIGNINS[cli].label
         runs = f'"$HOME"/{PLANS_DIR}'
         home = f'{runs}/{cli}-run-$$'
-        inner = home if cli == 'codex' else f'{home}/{own}'
+        inner = home  # Codex reads CODEX_HOME itself
         src = f'"$HOME"/{own}'
         name = PLAN_SIGNINS[cli].file.rsplit('/', 1)[-1]
-        if cli == 'codex':
-            settings = (f'{{ echo \'cli_auth_credentials_store = "file"\'; [ ! -f {src}/config.toml ] || '
-                        f'grep -v \'^[[:space:]]*cli_auth_credentials_store[[:space:]]*=\' {src}/config.toml; true; }} '
-                        f'> {inner}/config.toml')
-            export = f'export CODEX_HOME={home}\n'
-        else:
-            settings = f'python3 -c {shlex.quote(_GEMINI_SETTINGS)} {src}/settings.json {inner}/settings.json'
-            export = f'export GEMINI_CLI_HOME={home}\n'
+        settings = (f'{{ echo \'cli_auth_credentials_store = "file"\'; [ ! -f {src}/config.toml ] || '
+                    f'grep -v \'^[[:space:]]*cli_auth_credentials_store[[:space:]]*=\' {src}/config.toml; true; }} '
+                    f'> {inner}/config.toml')
+        export = f'export CODEX_HOME={home}\n'
         before.append(
             f'for __cgx_d in {runs}/{cli}-run-*; do [ -d "$__cgx_d" ] || continue; '
             f'kill -0 "${{__cgx_d##*-}}" 2>/dev/null || rm -rf "$__cgx_d"; done\n'
@@ -519,9 +514,6 @@ COMPETING = {
     'claude': ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK',
                'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'),
     'codex': ('OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL', 'CODEX_HOME'),
-    'gemini': ('GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_USE_VERTEXAI', 'GOOGLE_GEMINI_BASE_URL',
-               'GOOGLE_CLOUD_ACCESS_TOKEN', 'GOOGLE_APPLICATION_CREDENTIALS', 'GEMINI_CLI_HOME',
-               'GEMINI_FORCE_ENCRYPTED_FILE_STORAGE'),
 }
 
 
@@ -544,6 +536,7 @@ def status(user_id: Any) -> dict[str, Any]:
     any sign-in under way, and whether keys reach the sandbox hidden."""
     from cognitrix.common import sandbox_plan_logins
     from cognitrix.common.key_proxy import hiding_enabled
+    drop_removed()
     out = {}
     for cli, spec in PLAN_SIGNINS.items():
         entry = _entry(user_id, cli)

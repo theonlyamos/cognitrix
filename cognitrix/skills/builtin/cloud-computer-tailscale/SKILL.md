@@ -14,7 +14,7 @@ args:
     default: not named yet (ask which provider and Linux distribution)
 tags: [tailscale, tailnet, vps, cloud, vm, pair, computer, devices, ssh]
 category: setup
-version: "3.3.0"
+version: "3.3.1"
 author: cognitrix
 safety:
   risk-level: low
@@ -131,15 +131,15 @@ instead of assuming it worked.
        dejavu-sans-fonts liberation-fonts
      ```
    Then, on both, pnpm and yarn, uv, and the coding agent CLIs the Coding Agent tool runs (Claude Code,
-   Codex, Gemini CLI and Antigravity CLI):
+   Codex and Antigravity CLI):
    ```
    sudo corepack enable
-   sudo npm install -g --no-fund --no-audit @anthropic-ai/claude-code @openai/codex @google/gemini-cli
+   sudo npm install -g --no-fund --no-audit @anthropic-ai/claude-code @openai/codex
    curl -LsSf https://astral.sh/uv/install.sh | sudo env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
    curl -fsSL https://antigravity.google/cli/install.sh | sudo bash -s -- --dir /usr/local/bin
    ```
-   Check with `node --version` (22 or newer), `uv --version`, `claude --version`, `codex --version`,
-   `gemini --version` and `agy --version`. The CLIs sign in with the person's own keys or plans, typed on
+   Check with `node --version` (22 or newer), `uv --version`, `claude --version`, `codex --version`
+   and `agy --version`. The CLIs sign in with the person's own keys or plans, typed on
    the machine as the agents' user, never in the chat. To update them later, run the `npm install -g`,
    uv and Antigravity lines again. Other toolchains (Go, Rust, Java) install into the agents' home folder
    without root, as on the sandbox. A browser comes in section 6 (Chrome).

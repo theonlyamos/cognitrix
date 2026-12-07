@@ -1,7 +1,7 @@
 """Coding agent CLIs that Cognitrix agents can hand work to.
 
 An agent with the Coding Agent tool can give a coding job to a coding agent
-installed on this computer (Claude Code, Codex, Gemini CLI, GitHub Copilot CLI,
+installed on this computer (Claude Code, Codex, GitHub Copilot CLI,
 Antigravity CLI). The CLI runs
 headless in a working folder, in the background, through the same registry as
 ``Bash(run_in_background=true)``, so its output is read with Bash Output and
@@ -17,11 +17,11 @@ Modes map to each CLI's own permission settings:
   questions about the code).
 - ``edit``: may edit files in the folder. Claude Code accepts edits but its
   shell commands are refused; Codex runs commands in its workspace sandbox;
-  Gemini CLI auto-approves edits; Antigravity CLI accepts edits.
+  Antigravity CLI accepts edits.
 - ``full``: no limits. The CLI can run any command without asking.
 
 The CLIs sign in with their own login (``claude login``, ``codex login``,
-``gemini``, ``copilot login``, ``agy``) or the usual API key variables in the
+``copilot login``, ``agy``) or the usual API key variables in the
 environment. That is also how an agent can use a Claude, ChatGPT, Gemini or
 Copilot plan: the plan's own CLI runs unmodified and signs in itself, which
 each provider allows, while handing a plan's sign-in to Cognitrix's own model
@@ -75,14 +75,6 @@ def _codex_args(mode: str, model: str | None) -> list[str]:
     return args + ['-']  # read the task from stdin
 
 
-def _gemini_args(mode: str, model: str | None) -> list[str]:
-    approval = {'read_only': 'default', 'edit': 'auto_edit', 'full': 'yolo'}[mode]
-    args = ['--approval-mode', approval]
-    if model:
-        args += ['--model', model]
-    return args
-
-
 def _copilot_args(mode: str, model: str | None) -> list[str]:
     # The task comes in on stdin. With no allow rule, -p mode denies any tool
     # that would need approval, so read_only adds none.
@@ -132,16 +124,6 @@ CLIS: dict[str, CodingAgentCLI] = {
             'full': 'no sandbox',
         },
     ),
-    'gemini': CodingAgentCLI(
-        key='gemini', label='Gemini CLI', program='gemini',
-        install_hint='npm install -g @google/gemini-cli, then run `gemini` once to sign in',
-        build=_gemini_args,
-        mode_notes={
-            'read_only': 'tools that need approval are skipped',
-            'edit': 'auto-approves file edits',
-            'full': 'auto-approves everything (yolo)',
-        },
-    ),
     'copilot': CodingAgentCLI(
         key='copilot', label='GitHub Copilot CLI', program='copilot',
         install_hint='npm install -g @github/copilot, then run `copilot login` (needs a Copilot plan)',
@@ -166,17 +148,20 @@ CLIS: dict[str, CodingAgentCLI] = {
 }
 
 # Order tried when the agent asks for 'auto'.
-PREFERENCE = ('claude', 'codex', 'gemini', 'copilot', 'antigravity')
+PREFERENCE = ('claude', 'codex', 'copilot', 'antigravity')
 
 _ALIASES = {
     'claude': 'claude', 'claude_code': 'claude', 'claude code': 'claude', 'claude-code': 'claude',
     'codex': 'codex', 'openai codex': 'codex', 'codex cli': 'codex', 'codex-cli': 'codex',
-    'gemini': 'gemini', 'gemini cli': 'gemini', 'gemini-cli': 'gemini', 'gemini_cli': 'gemini',
     'copilot': 'copilot', 'github copilot': 'copilot', 'copilot cli': 'copilot', 'copilot-cli': 'copilot',
     'github copilot cli': 'copilot', 'gh copilot': 'copilot',
     'antigravity': 'antigravity', 'agy': 'antigravity', 'antigravity cli': 'antigravity',
     'antigravity-cli': 'antigravity', 'antigravity_cli': 'antigravity', 'google antigravity': 'antigravity',
 }
+
+
+REMOVED = {name: 'Gemini CLI' for name in ('gemini', 'gemini cli', 'gemini-cli', 'gemini_cli')}
+"""CLIs Cognitrix no longer runs. Agents that listed them keep working without them."""
 
 
 class CodingAgentError(ValueError):
@@ -192,6 +177,8 @@ def normalise_agent(name: str | None) -> str:
         return 'list'
     if value in _ALIASES:
         return _ALIASES[value]
+    if value in REMOVED:
+        raise CodingAgentError(f"{REMOVED[value]} is no longer supported. Use one of: {', '.join(CLIS)}, or 'auto'.")
     known = ', '.join(CLIS)
     raise CodingAgentError(f"Unknown coding agent '{name}'. Use one of: {known}, or 'auto'.")
 
@@ -210,6 +197,8 @@ def normalize_agent_limits(value: object) -> dict:
         keys = []
         for name in clis:
             key = _ALIASES.get(str(name or '').strip().lower())
+            if key is None and str(name or '').strip().lower() in REMOVED:
+                continue  # saved before that CLI was dropped
             if key is None:
                 raise CodingAgentError(f"Unknown coding agent '{name}'. Use one of: {', '.join(CLIS)}.")
             if key not in keys:

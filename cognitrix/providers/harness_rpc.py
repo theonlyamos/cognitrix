@@ -6,7 +6,7 @@ the person answers on an approval card:
 
 * Codex: ``codex app-server`` (Codex's own protocol, JSON-RPC without the
   ``"jsonrpc"`` field). Approvals arrive as ``item/.../requestApproval``.
-* Gemini CLI, GitHub Copilot CLI, OpenCode and Antigravity CLI: the Agent
+* GitHub Copilot CLI, OpenCode and Antigravity CLI: the Agent
   Client Protocol (https://agentclientprotocol.com). Approvals arrive as
   ``session/request_permission``.
 
@@ -34,7 +34,7 @@ logger = logging.getLogger('cognitrix.log')
 Approver = Callable[[str, dict[str, Any]], Awaitable[tuple[bool, str]]]
 Emit = Callable[[Any], None]
 
-ACP_KEYS = frozenset({'gemini-cli', 'copilot-cli', 'opencode', 'antigravity-cli'})
+ACP_KEYS = frozenset({'copilot-cli', 'opencode', 'antigravity-cli'})
 RPC_KEYS = ACP_KEYS | {'codex'}
 
 
@@ -231,7 +231,7 @@ def _command_text(value: Any) -> str:
     return str(value or '')
 
 
-# --- Agent Client Protocol (Gemini CLI, Copilot CLI, OpenCode, Antigravity) ---
+# --- Agent Client Protocol (Copilot CLI, OpenCode, Antigravity) ---
 
 ACP_PROTOCOL_VERSION = 1
 _ACP_EDIT_KINDS = frozenset({'edit', 'delete', 'move'})
@@ -245,13 +245,6 @@ def acp_argv(key: str, program: str, *, model: str, extra_dirs: list[str] | tupl
 
     Model and extra folders go on the command line where the CLI takes them
     there; the rest is set on the session (see AcpTurn)."""
-    if key == 'gemini-cli':
-        argv = [program, '--acp']
-        if model:
-            argv += ['-m', model]
-        if extra_dirs:
-            argv += ['--include-directories', ','.join(extra_dirs)]
-        return argv
     if key == 'copilot-cli':
         argv = [program, '--acp', '--stdio', '--no-auto-update']
         if model:
@@ -488,11 +481,10 @@ class AcpTurn:
         result = result or {}
         usage = result.get('usage') if isinstance(result.get('usage'), dict) else None
         if usage:
-            # Gemini CLI's inputTokens already include the cached ones (Gemini's
-            # promptTokenCount); the others report them apart.
+            # The CLIs report cached tokens apart from inputTokens.
             cached = int(usage.get('cachedReadTokens') or 0)
             self.emit([self.Event(usage={
-                'prompt_tokens': int(usage.get('inputTokens') or 0) + (0 if self.key == 'gemini-cli' else cached),
+                'prompt_tokens': int(usage.get('inputTokens') or 0) + cached,
                 'completion_tokens': int(usage.get('outputTokens') or 0),
                 'cached_tokens': int(usage.get('cachedReadTokens') or 0),
             })])
@@ -504,7 +496,7 @@ class AcpTurn:
 
     async def _set_model(self, peer: Peer, opened: dict[str, Any], model: str) -> None:
         """Pick the model on the session, when the CLI didn't take it as a flag."""
-        if self.key in ('gemini-cli', 'copilot-cli'):
+        if self.key == 'copilot-cli':
             return
         try:
             for option in opened.get('configOptions') or []:

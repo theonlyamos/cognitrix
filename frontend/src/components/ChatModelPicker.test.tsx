@@ -44,9 +44,31 @@ describe('ChatModelPicker', () => {
     expect(onChange).toHaveBeenLastCalledWith({ provider: 'openai', model: 'gpt-next' });
   });
 
-  it('is hidden for agents on a coding agent CLI', () => {
-    const { container } = render(<ChatModelPicker agentLlm={{ provider: 'claude-code', model: 'sonnet' }} value={null} onChange={vi.fn()} />);
-    expect(container).toBeEmptyDOMElement();
+  it('shows for agents on a coding agent CLI and picks another of its models', async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(<ChatModelPicker agentLlm={{ provider: 'claude-code', model: 'claude-sonnet-5-5' }} value={null} onChange={onChange} />);
+    await user.click(screen.getByRole('button', { name: 'Model: claude-sonnet-5-5 (agent default). Change' }));
+    expect(await screen.findByRole('tab', { name: 'Claude Code' })).toHaveAttribute('aria-selected', 'true');
+    // The rail: the CLIs first, then the API keys, each with its logo.
+    const tabs = screen.getAllByRole('tab').map((t) => t.getAttribute('aria-label'));
+    expect(tabs[0]).toBe('Claude Code');
+    expect(tabs.indexOf('Anthropic')).toBeGreaterThan(0);
+    expect(screen.getByRole('tab', { name: 'Claude Code' }).querySelector('svg')).not.toBeNull();
+    // Arrow keys move along the rail and back.
+    screen.getByRole('tab', { name: 'Claude Code' }).focus();
+    await user.keyboard('{ArrowDown}');
+    expect(screen.getByRole('tab', { name: tabs[1]! })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('tab', { name: tabs[1]! })).toHaveFocus();
+    await user.keyboard('{ArrowUp}');
+    expect(screen.getByRole('tab', { name: 'Claude Code' })).toHaveAttribute('aria-selected', 'true');
+    await user.click(screen.getByRole('option', { name: 'Claude Opus 5.5' }));
+    expect(onChange).toHaveBeenCalledWith({ provider: 'claude-code', model: 'claude-opus-5-5' });
+  });
+
+  it("names the CLI when the agent uses the CLI's own default model", () => {
+    render(<ChatModelPicker agentLlm={{ provider: 'codex', model: '' }} value={null} onChange={vi.fn()} />);
+    expect(screen.getByRole('button', { name: /Change$/ })).toHaveTextContent('Codex');
   });
 
   it('shows a readable name for a provider-prefixed model', () => {

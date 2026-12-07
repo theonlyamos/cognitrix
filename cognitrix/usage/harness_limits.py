@@ -14,7 +14,7 @@ with the CLI's sign-in, which their terms don't allow; see providers/harness.py)
 * Codex: ``account/rateLimits/read`` on ``codex app-server`` (no model call),
   and ``account/rateLimits/updated`` during app-server turns.
 * Antigravity CLI: ``agy usage --json``.
-* Gemini CLI, Copilot CLI, OpenCode: no limit reading; only a turn that
+* Copilot CLI, OpenCode: no limit reading; only a turn that
   fails because the quota ran out (``limit_hit``) is noted.
 
 A turn that fails because a limit ran out is remembered as ``hit`` with the
@@ -40,8 +40,8 @@ from typing import Any
 logger = logging.getLogger('cognitrix.log')
 
 PROBED = ('claude-code', 'codex', 'antigravity-cli')
-# The CLIs whose limits are read for a person's sandbox (Gemini CLI by the server itself).
-SANDBOX_PROBED = ('claude-code', 'codex', 'gemini-cli')
+# The CLIs whose limits are read for a person's sandbox.
+SANDBOX_PROBED = ('claude-code', 'codex')
 """CLIs we can ask for their limits."""
 PROBE_TIMEOUT = 25
 REFRESH_EVERY = 60
@@ -196,22 +196,7 @@ def applies(key: str, w: dict[str, Any], model: str) -> bool:
         if any(name in scope for name in ('claude', 'gpt', 'other', 'third')):
             return 'gemini' not in model
         return True
-    if key == 'gemini-cli':
-        # Code Assist counts every model of a family (flash, flash-lite, pro)
-        # against the one bucket it reports for it (gemini-3-flash also
-        # meters gemini-3.5-flash and gemini-flash-latest, not flash-lite).
-        family = _gemini_family(scope)
-        if family:
-            return family == _gemini_family(model)
     return scope.replace('_', '-') in model or scope.replace('_', ' ') in model
-
-
-def _gemini_family(name: str) -> str:
-    name = name.lower()
-    for family in ('flash-lite', 'flash-image', 'pro-image', 'flash', 'pro'):
-        if family in name or family.replace('-', '_') in name:
-            return family
-    return ''
 
 
 def _bucket(data: dict[str, Any], owner: str = '') -> dict[str, Any]:
@@ -1045,46 +1030,7 @@ def _probe_sandbox_codex(user_id: Any, force: bool = False) -> None:
     note('codex', [], plan=plan, owner=owner, extra=extra, error=str(why)[:300], guard=still)
 
 
-def gemini_windows(buckets: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Code Assist quota buckets -> one daily window per model (the fuller
-    one when a model has several)."""
-    rows: dict[str, dict[str, Any]] = {}
-    for b in buckets or []:
-        model = str(b.get('modelId') or '') if isinstance(b, dict) else ''
-        try:
-            left = float(b.get('remainingFraction'))
-        except (TypeError, ValueError):
-            continue
-        if not model:
-            continue
-        w = window('daily_' + _scope(model), f'Daily · {model}', (1 - left) * 100, b.get('resetTime'), 24 * 60,
-                   scope=model)
-        if w and (w['id'] not in rows or w['used'] > rows[w['id']]['used']):
-            rows[w['id']] = w
-    return list(rows.values())
-
-
-def _probe_sandbox_gemini(user_id: Any, force: bool = False) -> None:
-    """Gemini CLI's quota, read by the server from Code Assist with the saved
-    sign-in: the computer isn't needed (nor woken)."""
-    from cognitrix.common import sandbox_plan_logins as logins
-    from cognitrix.common import sandbox_plans
-
-    owner = sandbox_owner(user_id)
-    _, version = sandbox_plans.read(user_id, 'gemini')
-    still = lambda: sandbox_plans.version(user_id, 'gemini') == version  # noqa: E731
-    got = logins.gemini_quota(user_id)
-    rows = gemini_windows(got.get('buckets') or [])
-    if rows:
-        note('gemini-cli', rows, plan=got.get('plan') or None, replace=True, source='probe', owner=owner,
-             guard=still)
-    else:
-        note('gemini-cli', [], plan=got.get('plan') or None, owner=owner, guard=still,
-             error=str(got.get('error') or 'Gemini CLI gave no limits for this sign-in.')[:300])
-
-
-_SANDBOX_PROBES = {'claude-code': _probe_sandbox_claude, 'codex': _probe_sandbox_codex,
-                   'gemini-cli': _probe_sandbox_gemini}
+_SANDBOX_PROBES = {'claude-code': _probe_sandbox_claude, 'codex': _probe_sandbox_codex}
 
 
 # --- limit-reached errors -----------------------------------------------------------
@@ -1142,7 +1088,7 @@ def reset_from_text(text: str, now: datetime | None = None) -> datetime | None:
 
 # --- what to use instead ----------------------------------------------------------
 
-API_FOR = {'claude-code': 'anthropic', 'codex': 'openai', 'gemini-cli': 'google', 'antigravity-cli': 'google'}
+API_FOR = {'claude-code': 'anthropic', 'codex': 'openai', 'antigravity-cli': 'google'}
 
 
 def api_model_for(key: str, model: str) -> tuple[str, str]:

@@ -202,7 +202,7 @@ def box(tmp_path, monkeypatch, running):
 
 @pytest.fixture
 def upstream(monkeypatch):
-    """ChatGPT's and Google's token endpoints and Code Assist, as the server sees them."""
+    """ChatGPT's token endpoint, as the server sees it."""
     calls = []
     state = {'project': None}
 
@@ -216,31 +216,8 @@ def upstream(monkeypatch):
                                         status=401)
             new = old[:-1] + str(int(old[-1]) + 1)  # a new refresh token every time
             return {'access_token': 'acc-' + new, 'refresh_token': new, 'id_token': ID_TOKEN}
-        if url == logins.GOOGLE_TOKEN and data['grant_type'] == 'authorization_code':
-            if data['code'] != '4/good':
-                raise logins.LoginError('Google said: invalid_grant', code='invalid_grant', status=400)
-            return {'access_token': 'ya29.one', 'refresh_token': '1//keep', 'expires_in': 3599,
-                    'scope': ' '.join(logins.GOOGLE_SCOPES), 'token_type': 'Bearer',
-                    'id_token': _jwt({'email': 'me@example.com'})}
-        if url == logins.GOOGLE_TOKEN:
-            assert data['refresh_token'] == '1//keep'
-            if data['client_id'] == 'gone':
-                raise logins.LoginError('Google said: Token has been expired or revoked.', code='invalid_grant',
-                                        status=400)
-            return {'access_token': 'ya29.two', 'expires_in': 3599, 'token_type': 'Bearer'}  # no new refresh token
-        if url.endswith(':loadCodeAssist'):
-            state['load'] = json_body
-            tier = {'currentTier': {'id': 'standard-tier', 'name': 'Gemini Code Assist'}}
-            return tier if json_body.get('cloudaicompanionProject') else {**tier, 'cloudaicompanionProject': 'proj-1'}
-        if url.endswith(':retrieveUserQuota'):
-            state['project'] = json_body['project']
-            return {'buckets': [
-                {'modelId': 'gemini-3-pro', 'remainingFraction': 0.25, 'resetTime': '2099-01-01T00:00:00Z'},
-                {'modelId': 'gemini-3-pro', 'remainingFraction': 0.5, 'resetTime': '2099-01-01T00:00:00Z'},
-                {'modelId': 'gemini-3-flash', 'remainingFraction': 0, 'resetTime': '2099-01-01T00:00:00Z'}]}
         raise AssertionError(url)
     monkeypatch.setattr(logins, '_post', post)
-    monkeypatch.setattr(logins, '_google_client', lambda user_id: ('cid.apps.googleusercontent.com', 'client-secret'))
     state['calls'] = calls
     return state
 
@@ -327,24 +304,21 @@ def test_a_stopped_computer_ends_the_sign_in_and_is_never_woken_to_check(box, ru
 
 
 def test_a_cancelled_or_older_sign_in_never_undoes_a_newer_one(box, upstream):
-    # Gemini: two starts, the first one's code arrives late.
-    logins.start_gemini('u1')
-    first = logins._get_pending('u1', 'gemini')['attempt']
-    logins.start_gemini('u1')
-    assert not logins._commit('u1', 'gemini', first, '{"refresh_token": "old"}')
-    assert not sp.has('u1', 'gemini')
-    # Cancelled while Google answered: not saved.
-    logins.cancel('u1', 'gemini')
-    with pytest.raises(logins.LoginError, match='Start the Google sign-in again'):
-        logins.finish_gemini('u1', '4/good')
+    # Two starts, the first one's sign-in arrives late.
+    logins.start_codex('u1')
+    first = logins._get_pending('u1', 'codex')['attempt']
+    logins.cancel('u1', 'codex')
+    logins.start_codex('u1')
+    assert not logins._commit('u1', 'codex', first, '{"tokens": {"refresh_token": "old"}}')
+    assert not sp.has('u1', 'codex')
     # A sign-in saved meanwhile (another tab): this one isn't saved over it.
-    logins.start_gemini('u1')
-    attempt = logins._get_pending('u1', 'gemini')['attempt']
-    sp.store('u1', 'gemini', json.dumps({'refresh_token': 'other-tab'}))
-    assert not logins._commit('u1', 'gemini', attempt, '{"refresh_token": "mine"}')
-    assert _saved('gemini')['refresh_token'] == 'other-tab'
-    assert 'changed' in sp.status('u1')['clis']['gemini']['login']['error']
-    # Codex: removing the sign-in ends one under way.
+    attempt = logins._get_pending('u1', 'codex')['attempt']
+    sp.store('u1', 'codex', json.dumps({'tokens': {'refresh_token': 'other-tab'}}))
+    assert not logins._commit('u1', 'codex', attempt, '{"tokens": {"refresh_token": "mine"}}')
+    assert _saved('codex')['tokens']['refresh_token'] == 'other-tab'
+    logins.cancel('u1', 'codex')
+    sp.remove('u1', 'codex')
+    # Removing the sign-in ends one under way.
     _sign_in_codex(box)
     logins.start_codex('u1')
     sp.remove('u1', 'codex')
@@ -358,8 +332,6 @@ def test_sign_ins_respect_the_admins_sandbox_switch(box, monkeypatch, upstream):
     asked = len(box.asked)
     with pytest.raises(logins.LoginError, match='off'):
         logins.start_codex('u1')
-    with pytest.raises(logins.LoginError, match='off'):
-        logins.start_gemini('u1')
     assert len(box.asked) == asked
     assert not sp.remove('u1', 'codex')['clis']['codex']['saved']  # removing still works
 
@@ -373,11 +345,6 @@ def _agent_home(tmp_path: Path) -> Path:
     (home / '.codex' / 'config.toml').write_text('cli_auth_credentials_store = "keyring"\nmodel = "gpt-x"\n'
                                                   '[mcp_servers.a]\ncommand = "a"\n')
     (home / '.codex' / 'AGENTS.md').write_text('be nice')
-    (home / '.gemini').mkdir()
-    (home / '.gemini' / 'oauth_creds.json').write_text('{"terminal": "login"}')
-    (home / '.gemini' / 'settings.json').write_text(json.dumps({
-        'mcpServers': {'x': {'command': 'x'}}, 'security': {'auth': {'selectedType': 'gemini-api-key'}}}))
-    (home / '.gemini' / 'GEMINI.md').write_text('be kind')
     return home
 
 
@@ -436,31 +403,6 @@ def test_a_killed_run_leaves_only_placeholders_which_the_next_run_sweeps(box, tm
     _run(home, sw.cli_env('codex', 'u1'), 'true').wait(20)
     assert not list((home / sp.PLANS_DIR).glob('codex-run-*'))
     assert (home / '.codex' / 'auth.json').read_text() == '{"terminal": "login"}'
-
-
-def test_a_gemini_run_keeps_the_agents_settings_and_the_admins(upstream, tmp_path):
-    logins.start_gemini('u1')
-    logins.finish_gemini('u1', '4/good')
-    env = sw.cli_env('gemini', 'u1')
-    assert {sp.plan_var('gemini'), 'GOOGLE_GENAI_USE_GCA'} <= set(env)
-    assert set(sp.competing_for(env)) >= {'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_CLI_HOME'}
-    assert sw.pick_cli('gemini', 'u1') == 'gemini'
-    home = _agent_home(tmp_path)
-    show = ('echo "home=$GEMINI_CLI_HOME"; cat "$GEMINI_CLI_HOME/.gemini/settings.json" | tr -d "\\n"; echo; '
-            'cat "$GEMINI_CLI_HOME/.gemini/oauth_creds.json"; echo; cat "$GEMINI_CLI_HOME/.gemini/GEMINI.md"; echo; '
-            'echo "system=$GEMINI_CLI_SYSTEM_SETTINGS_PATH"')
-    out, err = _run(home, env, show, GEMINI_CLI_SYSTEM_SETTINGS_PATH='/etc/gemini-cli/settings.json').communicate(
-        timeout=20)
-    assert err == ''
-    lines = out.splitlines()
-    settings, creds = json.loads(lines[1]), json.loads(lines[2])
-    assert settings['mcpServers'] == {'x': {'command': 'x'}}
-    assert settings['security']['auth']['selectedType'] == 'oauth-personal'
-    assert 'cgxph' in creds['access_token'] and 'cgxph' in creds['refresh_token'] and creds['expiry_date']
-    assert 'client_secret' not in out and 'ya29.one' not in out and '1//keep' not in out
-    assert 'be kind' in out and 'system=/etc/gemini-cli/settings.json' in out  # the admin's settings still apply
-    assert (home / '.gemini' / 'oauth_creds.json').read_text() == '{"terminal": "login"}'
-    assert not list((home / sp.PLANS_DIR).glob('gemini-run-*'))
 
 
 # --- the key proxy ------------------------------------------------------------------------
@@ -567,27 +509,6 @@ def test_codex_is_renewed_before_a_run_only_when_due(box, upstream):
     assert not sp.store('u1', 'codex', '{}', expect='gone')  # a renewal of another sign-in is dropped
 
 
-def test_gemini_renewals_go_through_cognitrix_with_the_clis_own_client(upstream):
-    logins.start_gemini('u1')
-    logins.finish_gemini('u1', '4/good')
-    access, refresh = _placeholders('gemini')
-    assert _fill(f'Bearer {access}', 'cloudcode-pa.googleapis.com') == 'Bearer ya29.one'
-    _age('gemini', expiry_date=0)
-    body = f'refresh_token={refresh}&client_id=cid2&client_secret=secret2&grant_type=refresh_token'.encode()
-    status, got = _broker('oauth2.googleapis.com', '/token', body, 'application/x-www-form-urlencoded')
-    assert status == 200 and got['access_token'] == access and got['expires_in'] > 3000
-    [call] = [c for c in upstream['calls'] if c[0] == logins.GOOGLE_TOKEN and c[1]['grant_type'] == 'refresh_token']
-    assert call[1]['client_id'] == 'cid2'  # a newer Gemini CLI's client, kept with this sign-in
-    assert _saved('gemini')['client_id'] == 'cid2' and _saved('gemini')['refresh_token'] == '1//keep'
-    assert _fill(f'Bearer {access}', 'cloudcode-pa.googleapis.com') == 'Bearer ya29.two'
-    # Google's token check takes the token in the body: filled there too.
-    head = _token_request('oauth2.googleapis.com', '/tokeninfo', f'access_token={access}'.encode(),
-                          'application/x-www-form-urlencoded')
-    entries = key_proxy.get_proxy().entries(sp.person_key('u1'))
-    head, filled = key_proxy._fill_body(head, f'access_token={access}'.encode(), entries, 'oauth2.googleapis.com')
-    assert filled == b'access_token=ya29.two' and b'Content-Length: 21' in head
-
-
 # --- limits ------------------------------------------------------------------------------
 
 def test_codex_limits_in_the_sandbox_and_a_dead_sign_in(box, running, upstream, monkeypatch):
@@ -612,70 +533,24 @@ def test_codex_limits_in_the_sandbox_and_a_dead_sign_in(box, running, upstream, 
     assert 'Sign in again' in sp.status('u1')['clis']['codex']['problem']
 
 
-def test_gemini_signs_in_with_googles_code_page(upstream):
-    with pytest.raises(logins.LoginError, match='Start the Google sign-in again'):
-        logins.finish_gemini('u1', '4/good')
-    url = logins.start_gemini('u1')['clis']['gemini']['login']['url']
-    assert url.startswith(logins.GOOGLE_AUTH) and 'code_challenge_method=S256' in url
-    assert 'redirect_uri=https%3A%2F%2Fcodeassist.google.com%2Fauthcode' in url and 'access_type=offline' in url
-    with pytest.raises(logins.LoginError):
-        logins.finish_gemini('u1', '4/bad')
-    got = logins.finish_gemini('u1', ' 4/go od '.replace('go od', 'good'))
-    row = got['clis']['gemini']
-    assert row['saved'] and row['hint'] == 'me@example.com' and row['login'] is None
-    exchange = next(c for c in upstream['calls'] if c[1] and c[1].get('code') == '4/good')
-    assert exchange[1]['code_verifier'] and exchange[1]['code_verifier'] not in url  # only its hash went out
-    creds = _saved('gemini')
-    assert creds['refresh_token'] == '1//keep' and creds['expiry_date'] > time.time() * 1000
-    assert (creds['client_id'], creds['client_secret']) == ('cid.apps.googleusercontent.com', 'client-secret')
-
-
-def test_gemini_limits_are_read_by_the_server_without_the_computer(upstream, monkeypatch):
-    from cognitrix.computer.sandbox import client
-    logins.start_gemini('u1')
-    logins.finish_gemini('u1', '4/good')
-    # After a restart nothing is cached: the client kept with the sign-in is used.
-    monkeypatch.setattr(logins, '_google_client', lambda user_id: (_ for _ in ()).throw(AssertionError('no')))
-    monkeypatch.setattr(client, 'get_manager', lambda: (_ for _ in ()).throw(AssertionError('no computer needed')))
-    _age('gemini', expiry_date=0)
-    asyncio.run(hl.refresh_sandbox('u1', force=True))
-    [row] = hl.snapshot(local=False, owner=hl.sandbox_owner('u1'), sandbox_clis=('gemini-cli',))['clis']
-    assert row['plan'] == 'Gemini Code Assist' and row['reports_limits']
-    assert {w['label']: w['used'] for w in row['windows']} == {'Daily · gemini-3-pro': 75, 'Daily · gemini-3-flash': 100}
-    assert _saved('gemini')['access_token'] == 'ya29.two' and _saved('gemini')['refresh_token'] == '1//keep'
-    pro = next(w for w in row['windows'] if 'pro' in w['label'])
-    flash = next(w for w in row['windows'] if 'flash' in w['label'])
-    assert hl.applies('gemini-cli', pro, 'gemini-3-pro') and not hl.applies('gemini-cli', pro, 'gemini-3-flash')
-    # The flash bucket meters every flash model, not the lite ones.
-    assert hl.applies('gemini-cli', flash, 'gemini-3.5-flash') and hl.applies('gemini-cli', flash, 'gemini-flash-latest')
-    assert not hl.applies('gemini-cli', flash, 'gemini-3-flash-lite') and not hl.applies('gemini-cli', flash, 'gemini-3-pro')
-    # A Google account served through a project: the one set for the sandbox.
-    monkeypatch.setattr(logins, '_cloud_project', lambda user_id: 'my-proj')
-    logins.gemini_quota('u1')
-    assert upstream['load']['cloudaicompanionProject'] == 'my-proj' and upstream['project'] == 'my-proj'
-    # Google stopped accepting it: Settings says so.
-    _age('gemini', expiry_date=0, client_id='gone')
-    with pytest.raises(logins.SignedOut):
-        logins.google_access('u1')
-    assert 'Sign in again' in sp.status('u1')['clis']['gemini']['problem'] or \
-        'sign in' in sp.status('u1')['clis']['gemini']['problem'].lower()
-
-
-def test_removing_a_person_drops_their_codex_and_gemini_sign_ins(upstream, box):
+def test_removing_a_person_drops_their_codex_sign_in(upstream, box):
     _sign_in_codex(box)
-    logins.start_gemini('u1')
-    logins.finish_gemini('u1', '4/good')
-    logins.start_gemini('u1')  # one under way, too
+    logins.start_codex('u1')  # one under way, too
     sp.purge('u1')
     status = sp.status('u1')['clis']
-    assert not status['codex']['saved'] and not status['gemini']['saved'] and status['gemini']['login'] is None
+    assert not status['codex']['saved'] and status['codex']['login'] is None
+    assert set(status) == {'claude', 'codex'}  # Gemini CLI is gone
 
 
-def test_gemini_clis_sign_in_client_is_read_from_the_persons_sandbox(box, tmp_path):
-    pkg = tmp_path / 'npm' / 'gemini-cli' / 'bundle'
-    pkg.mkdir(parents=True)
-    (pkg / 'gemini.js').write_text('#!/usr/bin/env node\n')
-    (pkg / 'chunk-1.js').write_text('var OAUTH_CLIENT_ID = "cid.apps.googleusercontent.com";\n'
-                                    'var OAUTH_CLIENT_SECRET = "client-secret";\n')
-    (Path(box.bin) / 'gemini').symlink_to(pkg / 'gemini.js')
-    assert logins._google_client('u1') == ('cid.apps.googleusercontent.com', 'client-secret')
+def test_saved_sign_ins_of_removed_clis_are_deleted(tmp_path, monkeypatch):
+    """A Google sign-in saved for Gemini CLI doesn't stay on disk once the CLI is gone."""
+    import json
+
+    from cognitrix.common import sandbox_plans as sp
+
+    path = tmp_path / 'sandbox-plans.json'
+    path.write_text(json.dumps({'u1': {'gemini': {'v': 'x'}, 'codex': {'v': 'y'}}, 'u2': {'gemini': {'v': 'z'}}}))
+    monkeypatch.setattr(sp, '_file', lambda: path)
+    monkeypatch.setattr(sp, '_removed_dropped', False)
+    sp.drop_removed()
+    assert json.loads(path.read_text()) == {'u1': {'codex': {'v': 'y'}}}

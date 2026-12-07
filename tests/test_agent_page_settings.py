@@ -173,7 +173,7 @@ def test_only_allowed_credentials():
 
 def test_coding_agent_limits():
     assert ca.apply_agent_limits('auto', 'edit', None) == 'auto'
-    assert ca.apply_agent_limits('auto', 'edit', {'clis': ['codex', 'gemini']}) == 'auto:codex,gemini'
+    assert ca.apply_agent_limits('auto', 'edit', {'clis': ['codex', 'copilot']}) == 'auto:codex,copilot'
     assert ca.apply_agent_limits('codex', 'read_only', {'clis': ['codex'], 'max_mode': 'edit'}) == 'codex'
     with pytest.raises(ca.CodingAgentError, match='at most'):
         ca.apply_agent_limits('auto', 'full', {'max_mode': 'edit'})

@@ -81,3 +81,31 @@ async def test_only_the_agents_llm_is_redirected(monkeypatch):
         base.turn_llm_override.reset(token)
     await agent_llm([{'role': 'user', 'content': 'hi'}])
     assert calls == ['gpt-5.5', 'gpt-5.4-mini', 'gpt-6.1-sol']
+
+
+def test_harness_agent_picks_another_model_of_its_cli():
+    # The chat box model picker on a CLI agent: same CLI, other model.
+    agent_llm = base.LLM(provider='claude-code', model='claude-sonnet-5-5', harness_mode='edit')
+    picked = base.build_turn_llm(agent_llm, 'claude-code', 'claude-opus-5-5')
+    assert (picked.provider, picked.model, picked.harness_mode) == ('claude-code', 'claude-opus-5-5', 'edit')
+    assert agent_llm.model == 'claude-sonnet-5-5'
+
+
+def test_harness_model_switch_starts_a_new_cli_session(tmp_path, monkeypatch):
+    # The CLI session is kept per model: another model can't resume it, so
+    # the next turn starts fresh with the chat so far.
+    from cognitrix.config import settings
+    from cognitrix.providers import harness
+
+    monkeypatch.setattr(settings, 'workdir', str(tmp_path))
+    harness.remember('chat:agent', 'claude-code', 'claude-sonnet-5-5', '/w', 'sess-1', 1)
+    assert harness.remembered('chat:agent', 'claude-code', 'claude-sonnet-5-5', '/w')['session'] == 'sess-1'
+    assert harness.remembered('chat:agent', 'claude-code', 'claude-opus-5-5', '/w') is None
+
+
+def test_cli_command_carries_the_picked_model():
+    from cognitrix.providers import harness
+
+    argv, _ = harness.build_command('claude-code', 'claude', mode='edit', model='claude-opus-5-5', effort='',
+                                    resume=None, new_session=None, cwd='/w')
+    assert argv[argv.index('--model') + 1] == 'claude-opus-5-5'

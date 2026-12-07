@@ -94,7 +94,6 @@ export function CliLimitsCard({ cli, tokens, now = Date.now() }: { cli: CliLimit
 }
 
 const NO_LIMITS_NOTE: Record<string, string> = {
-  get 'gemini-cli'() { return tr('ui.harnessLimits.geminiNote'); },
   get 'copilot-cli'() { return tr('ui.harnessLimits.copilotNote'); },
   get opencode() { return tr('ui.harnessLimits.opencodeNote'); },
 };
@@ -376,7 +375,7 @@ export function OutOfUsageCard({
             {tr('ui.harnessLimits.useApi', { model: modelName(a.model) || a.model, provider: PROVIDER_LABELS[a.provider] || a.provider })}
           </button>
         ))}
-        <ChatModelPicker agentLlm={agentLlm} value={null} forceShow buttonLabel={tr('ui.harnessLimits.anotherModel')}
+        <ChatModelPicker agentLlm={agentLlm} value={null} buttonLabel={tr('ui.harnessLimits.anotherModel')}
           onChange={(next) => { if (next) void use(next); }} />
         <button type="button" onClick={dismiss} className={cn(composerBtn, 'px-2.5')}>{tr('ui.harnessLimits.dismiss')}</button>
       </div>

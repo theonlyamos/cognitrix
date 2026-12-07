@@ -286,7 +286,7 @@ async def remove(user: Any, *, new_owner: str | None) -> dict[str, Any]:
     except Exception:
         pass
     try:
-        # Their plan sign-ins for the sandbox (Claude Code, Codex, Gemini CLI), readings and key-proxy entries.
+        # Their plan sign-ins for the sandbox (Claude Code, Codex), readings and key-proxy entries.
         from cognitrix.common import sandbox_plans
 
         sandbox_plans.purge(str(user.id))

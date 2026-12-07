@@ -19,18 +19,15 @@ Where each CLI keeps them (Dec 2026):
 - Codex (``$CODEX_HOME`` or ``~/.codex``): ``AGENTS.md``,
   ``AGENTS.override.md``, and memories in ``memories/`` (older homes) or
   ``memories_v2/``.
-- Gemini CLI (``~/.gemini``): ``GEMINI.md`` (its save_memory tool writes
-  there), or the file named by ``context.fileName`` in ``settings.json``.
 - GitHub Copilot CLI (``$COPILOT_HOME`` or ``~/.copilot``):
   ``copilot-instructions.md`` and ``instructions/*.instructions.md``.
 - OpenCode (``$XDG_CONFIG_HOME/opencode`` or ``~/.config/opencode``): ``AGENTS.md``.
-- Antigravity CLI (``~/.gemini``, shared with Gemini CLI): ``GEMINI.md``,
+- Antigravity CLI (``~/.gemini``): ``GEMINI.md``,
   ``AGENTS.md``, ``config/AGENTS.md``, ``config/GEMINI.md``,
   ``config/rules/*.md`` and ``antigravity-cli/rules/*.md``.
 """
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 from typing import Any
@@ -39,7 +36,6 @@ from typing import Any
 LABELS = {
     'claude-code': 'Claude Code',
     'codex': 'Codex',
-    'gemini-cli': 'Gemini CLI',
     'copilot-cli': 'GitHub Copilot CLI',
     'opencode': 'OpenCode',
     'antigravity-cli': 'Antigravity CLI',
@@ -76,22 +72,6 @@ def _newest_first(path: Path) -> float:
         return 0.0
 
 
-def _gemini_context_names(gemini: Path) -> list[str]:
-    """Gemini CLI's memory file name(s): GEMINI.md unless settings.json says otherwise."""
-    names = ['GEMINI.md']
-    try:
-        data = json.loads((gemini / 'settings.json').read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return names
-    context = data.get('context') if isinstance(data, dict) else None
-    value = context.get('fileName') if isinstance(context, dict) else None
-    if value is None and isinstance(data, dict):
-        value = data.get('contextFileName')  # older settings layout
-    picked = [value] if isinstance(value, str) else value if isinstance(value, list) else []
-    clean = [Path(str(n)).name for n in picked if isinstance(n, str) and n.strip()]
-    return clean or names
-
-
 def _claude_memory(claude: Path) -> list[Path]:
     """Claude Code's auto memory: every project's memory folder, index first."""
     out: list[Path] = []
@@ -122,7 +102,6 @@ def places(home: Path | None = None, env: dict[str, str] | None = None) -> list[
         ('codex', codex, [codex / 'AGENTS.override.md', codex / 'AGENTS.md',
                           *_md(codex / 'memories'), *_md(codex / 'memories', '*/*.md'),
                           *_md(codex / 'memories_v2'), *_md(codex / 'memories_v2', '*/*.md')]),
-        ('gemini-cli', gemini, [gemini / name for name in _gemini_context_names(gemini)]),
         ('copilot-cli', copilot, [copilot / 'copilot-instructions.md', *_md(copilot / 'instructions', '*.instructions.md')]),
         ('opencode', opencode, [opencode / 'AGENTS.md']),
         ('antigravity-cli', gemini, [gemini / 'GEMINI.md', gemini / 'AGENTS.md', gemini / 'config' / 'AGENTS.md',
@@ -176,8 +155,8 @@ def scan(home: Path | None = None, env: dict[str, str] | None = None, *, with_te
     HARNESS_CHARS per CLI, TOTAL_CHARS in all, in the listed order. Each file
     gets ``chars`` and ``text``. ``only=None`` reads every file (tests, CLI).
 
-    A file two CLIs share (Gemini CLI and Antigravity CLI both read
-    ~/.gemini/GEMINI.md) is listed and read once, under the first; the second
+    A file two CLIs share (Claude Code and others can point at the
+    same file) is listed and read once, under the first; the second
     lists it with ``'shared': True``.
     """
     home = Path(home) if home is not None else Path.home()

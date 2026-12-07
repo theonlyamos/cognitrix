@@ -81,8 +81,7 @@ export async function updateCodingCli(key: string, force = false): Promise<Updat
 /** Plan sign-ins for the CLIs in the person's sandbox computer
  *  (/computer/sandbox/plan-signins, cognitrix/common/sandbox_plans.py).
  *  The token never comes back, only its last four characters. */
-/** A Codex or Gemini CLI sign-in under way: the link to open (and, for
- *  Codex, the code to type there). */
+/** A Codex sign-in under way: the link to open and the code to type there. */
 export interface PlanLogin {
   state: 'waiting' | 'failed';
   url: string;
@@ -93,8 +92,8 @@ export interface PlanLogin {
 
 export interface PlanSignIn {
   harness: string;
-  /** token: a pasted token (Claude Code); codex: ChatGPT device code; google: Google's code page. */
-  kind?: 'token' | 'codex' | 'google';
+  /** token: a pasted token (Claude Code); codex: ChatGPT device code. */
+  kind?: 'token' | 'codex';
   saved: boolean;
   unreadable?: boolean;
   /** Token's last four characters, or the account's email. */
@@ -124,8 +123,7 @@ export async function removePlanSignIn(cli: string): Promise<PlanSignIns> {
   return (await api.delete<PlanSignIns>(`/computer/sandbox/plan-signins/${encodeURIComponent(cli)}`)).data;
 }
 
-/** Start signing Codex (ChatGPT device code, in the sandbox) or Gemini CLI
- *  (Google's code page) in to the person's plan. */
+/** Start signing Codex in to the person's plan (ChatGPT device code, in the sandbox). */
 export async function startPlanLogin(cli: string): Promise<PlanSignIns> {
   return (await api.post<PlanSignIns>(`/computer/sandbox/plan-signins/${encodeURIComponent(cli)}/login`)).data;
 }
@@ -136,9 +134,4 @@ export async function checkPlanLogin(cli: string): Promise<PlanSignIns> {
 
 export async function cancelPlanLogin(cli: string): Promise<PlanSignIns> {
   return (await api.delete<PlanSignIns>(`/computer/sandbox/plan-signins/${encodeURIComponent(cli)}/login`)).data;
-}
-
-/** The code Google showed after the person signed in (Gemini CLI). */
-export async function finishPlanLogin(cli: string, code: string): Promise<PlanSignIns> {
-  return (await api.post<PlanSignIns>(`/computer/sandbox/plan-signins/${encodeURIComponent(cli)}/code`, { code })).data;
 }

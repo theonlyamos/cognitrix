@@ -253,19 +253,15 @@ async def delete_plan_signin(cli: str, ctx: AuthContext = Depends(jwt_only)) -> 
     return await run_in_threadpool(sandbox_plans.remove, _owner(ctx), cli)
 
 
-class PlanCodeBody(BaseModel):
-    code: str = Field('', max_length=600)
-
-
 @sandbox_api.post('/plan-signins/{cli}/login')
 async def start_plan_login(cli: str, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
-    """Start signing Codex (device code, in the sandbox) or Gemini CLI (Google's
-    code page) in to the person's plan. The answer carries the link (and the
-    code to type, for Codex) under ``clis.<cli>.login``."""
+    """Start signing Codex in to the person's plan (device code, in the
+    sandbox). The answer carries the link and the code to type under
+    ``clis.<cli>.login``."""
     from cognitrix.common import sandbox_plan_logins as logins
     from cognitrix.common import sandbox_plans
 
-    start = {'codex': logins.start_codex, 'gemini': logins.start_gemini}.get(cli)
+    start = {'codex': logins.start_codex}.get(cli)
     if start is None:
         raise HTTPException(status_code=404, detail='No such plan sign-in.')
     _manager()  # starts the sandbox: never when the admin turned it off
@@ -284,21 +280,6 @@ async def check_plan_login(cli: str, ctx: AuthContext = Depends(jwt_only)) -> di
     if cli not in sandbox_plans.PLAN_SIGNINS:
         raise HTTPException(status_code=404, detail='No such plan sign-in.')
     return await run_in_threadpool(logins.check_login, _owner(ctx), cli)
-
-
-@sandbox_api.post('/plan-signins/{cli}/code')
-async def finish_plan_login(cli: str, body: PlanCodeBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
-    """The code Google showed after the person signed in (Gemini CLI)."""
-    from cognitrix.common import sandbox_plan_logins as logins
-    from cognitrix.common import sandbox_plans
-
-    if cli != 'gemini':
-        raise HTTPException(status_code=404, detail='No such plan sign-in.')
-    _manager()
-    try:
-        return await run_in_threadpool(logins.finish_gemini, _owner(ctx), body.code)
-    except sandbox_plans.PlanSignInError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
 @sandbox_api.delete('/plan-signins/{cli}/login')

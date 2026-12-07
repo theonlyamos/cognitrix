@@ -318,6 +318,9 @@ async def test_files_made_elsewhere_are_fetched_from_their_device(two, monkeypat
     # An offline device: the person is told where the file is.
     from cognitrix.produced_files.sources import SourceError
 
+    # The link comes up a moment after pairing: wait for it, or it could
+    # arrive after the pop and answer the fetch.
+    await _until(lambda: len(sa.channels) == 1 and len(sb.channels) == 1)
     sa.channels.pop(vps, None)
     fetch = files.produced_fetcher(SimpleNamespace(id='f1', name='report.pdf'), vps)
     with pytest.raises(SourceError, match='VPS, which is offline'):

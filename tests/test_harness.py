@@ -56,8 +56,6 @@ def test_every_cli_gets_the_apps_folder():
     assert f'--add-dir={apps}' in argv
     argv, _ = _cmd('codex', extra_dirs=[apps])
     assert argv[argv.index('--add-dir') + 1] == apps and argv[-1] == '-'
-    argv, _ = _cmd('gemini-cli', extra_dirs=[apps])
-    assert argv[argv.index('--include-directories') + 1] == apps
     argv, _ = _cmd('copilot-cli', extra_dirs=[apps])
     assert f'--add-dir={apps}' in argv
     _, env = _cmd('opencode', extra_dirs=[apps])
@@ -90,13 +88,13 @@ def test_codex_command_new_and_resumed():
     assert resumed[-2:] == ['th-1', '-']
 
 
-def test_gemini_and_copilot_pick_session_ids_up_front():
-    argv, _ = _cmd('gemini-cli', mode='full', new_session='abc')
-    assert argv[argv.index('--approval-mode') + 1] == 'yolo'
-    assert argv[argv.index('--session-id') + 1] == 'abc'
-    resumed, _ = _cmd('gemini-cli', resume='abc')
-    assert resumed[resumed.index('--resume') + 1] == 'abc'
+def test_gemini_cli_is_gone():
+    assert 'gemini-cli' not in h.HARNESSES and not h.is_harness('gemini-cli')
+    assert 'no longer supported' in h.removed_message('gemini-cli')
+    assert h.removed_message('codex') == ''
 
+
+def test_copilot_picks_session_ids_up_front():
     argv, _ = _cmd('copilot-cli', new_session='cid', effort='low')
     assert argv[argv.index('--session-id') + 1] == 'cid'
     assert argv[argv.index('--allow-tool') + 1] == 'write'
@@ -184,18 +182,7 @@ def test_parse_codex():
     assert ev[6].error == 'boom'
 
 
-def test_parse_gemini_copilot_opencode():
-    g = _events('gemini-cli',
-                {'type': 'init', 'session_id': 'g1', 'model': 'gemini-3.6-flash'},
-                {'type': 'message', 'role': 'user', 'content': 'ignored'},
-                {'type': 'message', 'role': 'assistant', 'content': 'Yo', 'delta': True},
-                {'type': 'tool_use', 'tool_name': 'read_file', 'tool_id': 'r1', 'parameters': {'path': 'a'}},
-                {'type': 'tool_result', 'tool_id': 'r1', 'status': 'error', 'error': {'message': 'nope'}},
-                {'type': 'result', 'status': 'success', 'stats': {'input_tokens': 4, 'output_tokens': 1}})
-    assert [e.session for e in g][0] == 'g1' and g[0].model == 'gemini-3.6-flash' and g[1].text == 'Yo'
-    assert g[2].tool['name'] == 'Read file' and g[3].tool['status'] == 'error' and g[3].tool['result'] == 'nope'
-    assert g[4].usage['prompt_tokens'] == 4
-
+def test_parse_copilot_opencode():
     c = _events('copilot-cli',
                 {'type': 'assistant.message_delta', 'data': {'deltaContent': 'Hel'}},
                 {'type': 'tool.execution_start', 'data': {'toolCallId': 'k', 'toolName': 'view',
@@ -424,7 +411,7 @@ def test_system_prompt_options_per_cli():
 def test_which_runs_take_a_system_prompt():
     assert h.takes_system_prompt('claude-code') and h.takes_system_prompt('opencode')
     # Codex's developer_instructions would replace the person's own.
-    for key in ('codex', 'gemini-cli', 'copilot-cli', 'antigravity-cli'):
+    for key in ('codex', 'copilot-cli', 'antigravity-cli'):
         assert not h.takes_system_prompt(key)
 
 
@@ -600,14 +587,6 @@ def test_commands_carry_the_tools_server(tmp_path):
 
     _, env = _cmd('opencode', tools_url=url)
     assert json.loads(env['OPENCODE_CONFIG_CONTENT'])['mcp']['cognitrix']['url'] == url
-
-
-def test_gemini_gets_the_tools_server_in_a_settings_file(tmp_path):
-    path = tmp_path / 'g.json'
-    _, env = _cmd('gemini-cli', tools_url='http://127.0.0.1:1/mcp/t', settings_file=str(path))
-    assert env['GEMINI_CLI_SYSTEM_DEFAULTS_PATH'] == str(path)
-    assert json.loads(path.read_text())['mcpServers']['cognitrix'] == {
-        'httpUrl': 'http://127.0.0.1:1/mcp/t', 'trust': True}
 
 
 async def _rpc(url, method, params=None, id_=1):
@@ -833,7 +812,7 @@ def test_codex_fast_mode_sets_the_service_tier():
 
 
 def test_other_clis_ignore_fast_mode():
-    for key in ('gemini-cli', 'copilot-cli', 'opencode', 'antigravity-cli'):
+    for key in ('copilot-cli', 'opencode', 'antigravity-cli'):
         assert _cmd(key, fast=True, new_session='s') == _cmd(key, new_session='s')
 
 
@@ -844,7 +823,7 @@ def test_fast_mode_follows_the_chat_switch_then_the_agent():
 
     on = SimpleNamespace(provider='claude-code', fast_mode=True)
     off = SimpleNamespace(provider='codex', fast_mode=False)
-    other = SimpleNamespace(provider='gemini-cli', fast_mode=True)
+    other = SimpleNamespace(provider='opencode', fast_mode=True)
     assert h.fast_mode_for(on) is True
     assert h.fast_mode_for(off) is False
     assert h.fast_mode_for(other) is False
@@ -884,7 +863,7 @@ def test_the_chats_other_folders_go_to_the_cli(workdir, tmp_path):
     assert str(docs) not in h.extra_folders(folders, str(main), 'full', 'claude-code')[0]
     # A read-only run, or one where Cognitrix answers every change, may be given them all.
     assert h.extra_folders(folders, str(main), 'read_only', 'claude-code')[0][:2] == [str(more), str(docs)]
-    assert h.extra_folders(folders, str(main), 'ask', 'gemini-cli') == ([str(more), str(docs), dirs[-1]], [])
+    assert h.extra_folders(folders, str(main), 'ask', 'opencode') == ([str(more), str(docs), dirs[-1]], [])
     # Codex reads everywhere anyway, and a folder it is given is writable.
     assert h.extra_folders(folders, str(main), 'read_only', 'codex') == ([str(more), dirs[-1]], [])
     argv, _ = _cmd('claude-code', extra_dirs=h.extra_folders(folders, str(main), 'edit')[0])
@@ -980,7 +959,7 @@ def test_an_unreadable_cli_line_ends_the_turn_at_once(workdir, fake_claude, tmp_
     assert time.monotonic() - started < 30
 
 
-def test_gemini_lent_tool_names_are_known():
+def test_mcp_prefixed_lent_tool_names_are_known():
     from cognitrix.providers import harness_tools as ht
 
     assert ht.is_lent('mcp_cognitrix_Lookup')

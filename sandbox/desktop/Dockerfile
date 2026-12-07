@@ -75,7 +75,7 @@ FROM base
 # looks up the latest each week), so this layer is rebuilt when one of them
 # has a new release and comes from the build cache otherwise. Settings ›
 # Models and keys compares these with the latest versions.
-ARG CODING_CLIS="@anthropic-ai/claude-code @openai/codex @google/gemini-cli"
+ARG CODING_CLIS="@anthropic-ai/claude-code @openai/codex"
 ARG AGY_VERSION=latest
 RUN corepack enable \
     && npm install -g --no-fund --no-audit ${CODING_CLIS} \

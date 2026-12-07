@@ -138,7 +138,7 @@ def test_claude_code_without_attachments_keeps_plain_input(workdir, fake_claude,
 
 def test_other_clis_get_the_paths_and_the_folder():
     saved = [ha.Attached(path='/d/cli-attachments/t/image-1.png', mime='image/png', data=PNG)]
-    assert h.stdin_message('gemini-cli', 'Look', saved) == 'Look'
+    assert h.stdin_message('copilot-cli', 'Look', saved) == 'Look'
     assert 'Open them with your own file tools' in ha.note(saved)
     assert 'in this message' in ha.note(saved, inline_images=True)
 

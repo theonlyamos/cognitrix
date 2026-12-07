@@ -64,26 +64,22 @@ def test_every_cli_is_found_where_it_keeps_memory(tmp_path):
         '~/.claude/CLAUDE.md', '~/.claude/rules/style.md',
         '~/.claude/projects/-work-app/memory/MEMORY.md', '~/.claude/projects/-work-app/memory/testing.md']
     assert [f['path'] for f in found['codex']['files']] == ['~/.codex/AGENTS.md', '~/.codex/memories_v2/memory_summary.md']
-    assert [f['path'] for f in found['gemini-cli']['files']] == ['~/.gemini/GEMINI.md']
     assert {f['path'] for f in found['copilot-cli']['files']} == {
         '~/.copilot/copilot-instructions.md', '~/.copilot/instructions/py.instructions.md'}
     assert [f['path'] for f in found['opencode']['files']] == ['~/.config/opencode/AGENTS.md']
-    # Antigravity shares ~/.gemini/GEMINI.md with Gemini CLI: listed, read once.
     agy = found['antigravity-cli']['files']
-    assert agy[0]['path'] == '~/.gemini/GEMINI.md' and agy[0]['shared'] is True and 'text' not in agy[0]
+    assert agy[0]['path'] == '~/.gemini/GEMINI.md' and 'dark themes' in agy[0]['text']
     assert agy[1]['path'] == '~/.gemini/config/rules/r.md' and 'force-push' in agy[1]['text']
     assert 'PROJECT ONLY' not in json.dumps(result)
     assert all(h['installed'] for h in result['harnesses'])
 
 
-def test_env_overrides_and_gemini_context_file_name(tmp_path):
+def test_env_overrides(tmp_path):
     _write(tmp_path / 'cc' / 'CLAUDE.md', 'from override')
     _write(tmp_path / '.claude' / 'CLAUDE.md', 'default place')
-    _write(tmp_path / '.gemini' / 'settings.json', json.dumps({'context': {'fileName': ['AGENTS.md']}}))
-    _write(tmp_path / '.gemini' / 'AGENTS.md', 'gemini agents file')
     result = _by_key(harness_sources.scan(tmp_path, env={'CLAUDE_CONFIG_DIR': str(tmp_path / 'cc')}))
     assert [f['text'] for f in result['claude-code']['files']] == ['from override']
-    assert [f['path'] for f in result['gemini-cli']['files']] == ['~/.gemini/AGENTS.md']
+    assert 'gemini-cli' not in result
 
 
 def test_listing_opens_no_file_and_shows_every_file(tmp_path, monkeypatch):
@@ -222,7 +218,7 @@ async def test_import_on_the_desktop_proposes_facts_per_cli(db, tmp_path, monkey
     local = preview['computers'][0]
     assert local['id'] == 'local'
     labels = [h['label'] for h in local['found']]
-    assert labels == ['Claude Code', 'Codex', 'Gemini CLI', 'GitHub Copilot CLI', 'OpenCode', 'Antigravity CLI']
+    assert labels == ['Claude Code', 'Codex', 'GitHub Copilot CLI', 'OpenCode', 'Antigravity CLI']
     assert 'text' not in json.dumps(local) and 'Prefers' not in json.dumps(local)
     paths = [f['path'] for h in local['found'] for f in h['files'] if not f.get('shared')]
 

@@ -1,4 +1,4 @@
-"""The Coding Agent tool: handing work to Claude Code / Codex / Gemini CLI in
+"""The Coding Agent tool: handing work to Claude Code / Codex / Copilot CLI in
 the background, the approval rule, argv per CLI and mode, and the risk card."""
 
 import os
@@ -90,8 +90,13 @@ def test_argv_per_cli_and_mode():
     assert codex[:2] == ['codex', 'exec'] and codex[-1] == '-'
     assert codex[codex.index('--sandbox') + 1] == 'workspace-write'
     assert 'read-only' in ca.build_argv('codex', 'codex', 'read_only', None)
-    assert 'yolo' in ca.build_argv('gemini', 'gemini', 'full', None)
-    assert 'auto_edit' in ca.build_argv('gemini', 'gemini', 'edit', None)
+
+def test_gemini_cli_is_gone():
+    assert 'gemini' not in ca.CLIS
+    with pytest.raises(ca.CodingAgentError, match='no longer supported'):
+        ca.normalise_agent('gemini')
+    # An agent that listed it keeps the others.
+    assert ca.normalize_agent_limits({'clis': ['codex', 'gemini-cli']})['clis'] == ['codex']
 
 
 def test_names_modes_and_models():
@@ -158,7 +163,7 @@ async def test_runs_with_task_on_stdin_and_reports_changes(root, fake_bin, local
 @posix_only
 async def test_auto_prefers_claude_then_codex(root, fake_bin, local):
     fake_bin('codex')
-    fake_bin('gemini')
+    fake_bin('copilot')
     out = await run(coding_agent, task='hello', mode='read_only', wait_seconds=20, approved=True)
     assert 'Codex is working' in out
     assert '--sandbox read-only' in out

@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { HARNESS_INSTALL, HARNESS_PROVIDERS, PROVIDER_LABELS } from '@/lib/providers';
+import ProviderIcon from '@/components/ProviderIcon';
 import { useSystemInfo } from '@/hooks/useSystemInfo';
 import {
-  cancelPlanLogin, checkPlanLogin, finishPlanLogin, loadCodingClis, loadPlanSignIns, loadSandboxClis, removePlanSignIn,
+  cancelPlanLogin, checkPlanLogin, loadCodingClis, loadPlanSignIns, loadSandboxClis, removePlanSignIn,
   savePlanSignIn, startPlanLogin, updateCodingCli, updating,
   type CodingCli, type CodingClis, type PlanSignIn, type PlanSignIns, type SandboxClis,
 } from '@/lib/codingClis';
@@ -162,7 +163,7 @@ export function SandboxPlanSignIn({ sandboxOn }: { sandboxOn: boolean }) {
   );
 }
 
-const PLAN_PROVIDER: Record<string, string> = { claude: 'Claude', codex: 'ChatGPT', gemini: 'Google' };
+const PLAN_PROVIDER: Record<string, string> = { claude: 'Claude', codex: 'ChatGPT' };
 
 /** Claude Code: a long-lived token from `claude setup-token`, pasted. */
 function TokenPlanRow({ cli, info, onChange }: { cli: string; info: PlanSignIn; onChange: (s: PlanSignIns) => void }) {
@@ -188,6 +189,7 @@ function TokenPlanRow({ cli, info, onChange }: { cli: string; info: PlanSignIn; 
   const name = PROVIDER_LABELS[info.harness] || 'Claude Code';
   return (
     <SettingRow
+      lead={<span aria-hidden="true" className="grid h-7 w-7 flex-none place-items-center rounded-[7px] bg-panel-2"><ProviderIcon provider={info.harness} size={16} /></span>}
       label={tr('ui.settings.codingAgents.sandboxPlanName', { name })}
       detail={(
         <span className="block space-y-1.5">
@@ -227,15 +229,13 @@ function TokenPlanRow({ cli, info, onChange }: { cli: string; info: PlanSignIn; 
   );
 }
 
-/** Codex (ChatGPT device code, run in the sandbox) and Gemini CLI (Google's
- *  sign-in page, then paste the code it shows). */
+/** Codex (ChatGPT device code, run in the sandbox). */
 function LoginPlanRow({ cli, info, sandboxOn, onChange, onState }: {
   cli: string; info: PlanSignIn; sandboxOn: boolean;
   onChange: (s: PlanSignIns) => void; onState: (s: PlanSignIns) => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [code, setCode] = useState('');
   const name = PROVIDER_LABELS[info.harness] || cli;
   const provider = PLAN_PROVIDER[cli] || name;
   const login = info.login && info.login.state === 'waiting' ? info.login : null;
@@ -269,7 +269,6 @@ function LoginPlanRow({ cli, info, sandboxOn, onChange, onState }: {
       const next = await fn();
       if (id !== latest.current) return;
       if (changesSignIn) onChange(next); else onState(next);
-      setCode('');
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -285,10 +284,11 @@ function LoginPlanRow({ cli, info, sandboxOn, onChange, onState }: {
         ? tr('ui.settings.codingAgents.sandboxPlanSignedIn', {
           name, who: info.hint || provider, plan: info.plan ? ` (${info.plan})` : '',
         })
-        : tr(cli === 'codex' ? 'ui.settings.codingAgents.sandboxPlanCodexDetail' : 'ui.settings.codingAgents.sandboxPlanGeminiDetail');
+        : tr('ui.settings.codingAgents.sandboxPlanCodexDetail');
 
   return (
     <SettingRow
+      lead={<span aria-hidden="true" className="grid h-7 w-7 flex-none place-items-center rounded-[7px] bg-panel-2"><ProviderIcon provider={info.harness} size={16} /></span>}
       label={tr('ui.settings.codingAgents.sandboxPlanName', { name })}
       detail={(
         <span className="block space-y-1.5">
@@ -298,30 +298,18 @@ function LoginPlanRow({ cli, info, sandboxOn, onChange, onState }: {
           {login && (
             <span className="block space-y-1.5 rounded-lg border border-line bg-bg-subtle p-2.5">
               <span className="block">
-                {tr(cli === 'codex' ? 'ui.settings.codingAgents.sandboxPlanCodexStep' : 'ui.settings.codingAgents.sandboxPlanGeminiStep')}
+                {tr('ui.settings.codingAgents.sandboxPlanCodexStep')}
               </span>
               <a href={login.url} target="_blank" rel="noopener noreferrer"
                 className="block break-all text-accent-ink underline underline-offset-2">
-                {cli === 'codex' ? login.url : tr('ui.settings.codingAgents.sandboxPlanOpenGoogle')}
+                {login.url}
               </a>
               {login.code && (
                 <span className="block">
                   <CopyCommand line={login.code} name={name} full />
                 </span>
               )}
-              {cli === 'codex' && (
-                <span className="block text-fg-subtle" role="status">{tr('ui.settings.codingAgents.sandboxPlanWaiting')}</span>
-              )}
-              {cli !== 'codex' && (
-                <form className="flex flex-wrap gap-2 pt-0.5" onSubmit={(e) => { e.preventDefault(); if (code.trim()) void act(() => finishPlanLogin(cli, code), true); }}>
-                  <input type="password" autoComplete="off" spellCheck={false} value={code} onChange={(e) => setCode(e.target.value)}
-                    aria-label={tr('ui.settings.codingAgents.sandboxPlanGoogleCode')} placeholder={tr('ui.settings.codingAgents.sandboxPlanGoogleCode')}
-                    className="h-9 min-w-0 flex-1 rounded-lg border border-line bg-bg px-2.5 font-mono text-[12px] text-fg outline-none focus:border-accent md:h-8" />
-                  <button type="submit" disabled={busy || !code.trim()} className={primaryButtonClass}>
-                    {tr('ui.settings.codingAgents.sandboxPlanSave')}
-                  </button>
-                </form>
-              )}
+              <span className="block text-fg-subtle" role="status">{tr('ui.settings.codingAgents.sandboxPlanWaiting')}</span>
             </span>
           )}
           {failed && !login && <span className="block text-danger-ink">{failed}</span>}
@@ -445,6 +433,7 @@ export function CodingAgents() {
           return (
             <SettingRow
               key={cli.key}
+              lead={<span aria-hidden="true" className="grid h-7 w-7 flex-none place-items-center rounded-[7px] bg-panel-2"><ProviderIcon provider={cli.key} size={16} /></span>}
               label={label}
               detail={!state ? undefined : cli.installed
                 ? (
@@ -510,6 +499,7 @@ function InstalledOnly({ harnesses, loaded, reload }: { harnesses?: string[]; lo
           return (
             <SettingRow
               key={id}
+              lead={<span aria-hidden="true" className="grid h-7 w-7 flex-none place-items-center rounded-[7px] bg-panel-2"><ProviderIcon provider={id} size={16} /></span>}
               label={PROVIDER_LABELS[id] || id}
               detail={installed ? undefined : <CopyCommand line={HARNESS_INSTALL[id]} name={PROVIDER_LABELS[id] || id} />}
             >

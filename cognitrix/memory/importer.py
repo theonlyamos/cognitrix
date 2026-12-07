@@ -166,7 +166,7 @@ def _chunks(text: str, size: int = CHUNK_CHARS) -> list[str]:
 HARNESS_NOTE = """
 
 This material comes from the instruction and memory files that coding agent CLIs (Claude Code, Codex,
-Gemini CLI and others) keep for the person. Many lines are orders to the assistant ("Always run the
+Copilot CLI and others) keep for the person. Many lines are orders to the assistant ("Always run the
 tests", "Use pnpm"): keep the ones that say how the person likes to work as notes about them ("Wants
 tests run before every commit."). Leave out details that only matter inside one codebase (file paths,
 function names, build steps), unless they say what the person works on."""

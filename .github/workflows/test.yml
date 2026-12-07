@@ -26,7 +26,7 @@ jobs:
         run: |
           docker image inspect -f 'Sandbox image size: {{.Size}} bytes' cognitrix-desktop:test
           docker run --rm --user agent --entrypoint sh cognitrix-desktop:test -c \
-            'node --version && claude --version && codex --version && gemini --version && command -v agy uv pnpm && cognitrix --version && tailscale version'
+            'node --version && claude --version && codex --version && command -v agy uv pnpm && cognitrix --version && tailscale version'
       - name: Sandbox image starts a desktop
         run: |
           docker run -d --name sbx -e COGNITRIX_SANDBOX_TOKEN=ci-token -p 127.0.0.1:8790:8790 \

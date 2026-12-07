@@ -92,7 +92,7 @@ def model_error(response: Any) -> str:
 
 
 # A coding agent CLI's natural API provider, for agents whose model names don't say.
-_HARNESS_API = {'claude-code': 'anthropic', 'codex': 'openai', 'gemini-cli': 'google', 'antigravity-cli': 'google'}
+_HARNESS_API = {'claude-code': 'anthropic', 'codex': 'openai', 'antigravity-cli': 'google'}
 _FAMILIES = (('claude-', 'anthropic'), ('gpt-', 'openai'), ('gemini-', 'google'))
 
 

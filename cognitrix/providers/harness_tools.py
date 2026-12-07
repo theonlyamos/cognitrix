@@ -57,7 +57,7 @@ _LABELS = {
     'save_memory': 'Save memory', 'skill': 'Use skill', 'think': 'Think',
 }
 
-# ACP tool kinds (Gemini CLI, Copilot CLI, OpenCode and agy in 'ask' mode).
+# ACP tool kinds (Copilot CLI, OpenCode and agy in 'ask' mode).
 KIND_LABELS = {
     'read': 'Read file', 'edit': 'Edit file', 'delete': 'Delete file', 'move': 'Move file',
     'search': 'Search files', 'execute': 'Run command', 'think': 'Think', 'fetch': 'Fetch page',
@@ -97,7 +97,7 @@ def is_lent(name: Any, server: Any = '', lent: frozenset[str] | set[str] = froze
     name, server = str(name or ''), str(server or '')
     if server:
         return server == SERVER_NAME
-    # Claude Code mcp__cognitrix__x, Gemini CLI mcp_cognitrix_x, others cognitrix.x and the like.
+    # Claude Code mcp__cognitrix__x, some mcp_cognitrix_x, others cognitrix.x and the like.
     for prefix in (f'mcp__{SERVER_NAME}__', f'mcp_{SERVER_NAME}_', f'{SERVER_NAME}__', f'{SERVER_NAME}_', f'{SERVER_NAME}-',
                    f'{SERVER_NAME}.', f'{SERVER_NAME}/', f'{SERVER_NAME}:'):
         if name.startswith(prefix):

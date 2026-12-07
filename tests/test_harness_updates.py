@@ -80,7 +80,7 @@ def test_detect_windows_npm_shim(tmp_path):
     ('claude-code', '/home/a/.local/share/claude/versions/2.1.3', 'native', ['update']),
     ('claude-code', 'C:/Users/a/.local/bin/claude.exe', 'native', ['update']),
     ('opencode', '/home/a/.opencode/bin/opencode', 'native', ['upgrade', '--method', 'curl']),
-    ('gemini-cli', '/home/a/.bun/bin/gemini', 'bun', ['add', '-g', '@google/gemini-cli@latest']),
+    ('copilot-cli', '/home/a/.bun/bin/copilot', 'bun', ['add', '-g', '@github/copilot@latest']),
     ('copilot-cli', '/home/a/.local/share/pnpm/copilot', 'pnpm', ['add', '-g', '@github/copilot@latest']),
     ('codex', '/opt/homebrew/Cellar/codex/0.170.0/bin/codex', 'brew', ['upgrade', 'codex']),
     ('claude-code', '/opt/homebrew/Caskroom/claude-code/2.1.0/claude', 'brew', ['upgrade', '--cask', 'claude-code']),
@@ -181,28 +181,28 @@ def test_update_runs_the_installers_command(monkeypatch):
 
 
 def test_update_reports_failure_and_unchanged(monkeypatch):
-    monkeypatch.setattr(harness, 'find_program', lambda key: '/home/a/.bun/bin/gemini')
+    monkeypatch.setattr(harness, 'find_program', lambda key: '/home/a/.bun/bin/copilot')
     monkeypatch.setattr(hu, 'installed_version', lambda program: '0.70.0')
     monkeypatch.setattr(hu, '_run', lambda argv, timeout, env=None: (1, 'EACCES'))
-    hu.start_update('gemini-cli')
-    job = _wait('gemini-cli')
+    hu.start_update('copilot-cli')
+    job = _wait('copilot-cli')
     assert job.status == 'failed' and 'code 1' in job.message and job.output == 'EACCES'
 
     monkeypatch.setattr(hu, '_run', lambda argv, timeout, env=None: (0, 'up to date'))
-    hu.start_update('gemini-cli')
-    assert _wait('gemini-cli').status == 'unchanged'
+    hu.start_update('copilot-cli')
+    assert _wait('copilot-cli').status == 'unchanged'
 
 
 def test_update_refused_while_the_cli_is_working(monkeypatch):
-    monkeypatch.setattr(harness, 'find_program', lambda key: '/home/a/.bun/bin/gemini')
+    monkeypatch.setattr(harness, 'find_program', lambda key: '/home/a/.bun/bin/copilot')
     monkeypatch.setattr(harness, 'running_count', lambda program: 2)
     with pytest.raises(hu.UpdateRefused) as refused:
-        hu.start_update('gemini-cli')
+        hu.start_update('copilot-cli')
     assert refused.value.busy and '2 chats' in refused.value.message
     monkeypatch.setattr(hu, 'installed_version', lambda program: '0.70.0')
     monkeypatch.setattr(hu, '_run', lambda argv, timeout, env=None: (0, ''))
-    hu.start_update('gemini-cli', force=True)
-    assert _wait('gemini-cli').status == 'unchanged'
+    hu.start_update('copilot-cli', force=True)
+    assert _wait('copilot-cli').status == 'unchanged'
 
 
 def test_update_refused_for_missing_or_manual_installs(monkeypatch):
@@ -255,14 +255,15 @@ def test_agy_download_checks_host_and_checksum(monkeypatch, tmp_path):
 
 
 def test_status_lists_every_cli(monkeypatch):
-    monkeypatch.setattr(harness, 'find_program', lambda key: '/home/a/.bun/bin/x' if key == 'gemini-cli' else None)
+    monkeypatch.setattr(harness, 'find_program', lambda key: '/home/a/.bun/bin/x' if key == 'copilot-cli' else None)
     monkeypatch.setattr(hu, 'installed_version', lambda program: '0.70.0')
     monkeypatch.setattr(hu, 'latest_version', lambda source, package='', fresh=False: '0.72.0' if source else None)
     view = {c['key']: c for c in hu.status()['clis']}
     assert set(view) == set(harness.HARNESSES)
-    gemini = view['gemini-cli']
-    assert gemini['installed'] and gemini['version'] == '0.70.0' and gemini['update_available']
-    assert gemini['method'] == 'bun' and gemini['can_update']
+    copilot = view['copilot-cli']
+    assert copilot['installed'] and copilot['version'] == '0.70.0' and copilot['update_available']
+    assert copilot['method'] == 'bun' and copilot['can_update']
+    assert 'gemini-cli' not in view
     assert not view['codex']['installed'] and not view['codex']['update_available']
 
 
@@ -337,15 +338,15 @@ def test_running_count_tracks_live_cli_runs(tmp_path):
 
 
 def test_queued_update_rechecks_busy_before_running(monkeypatch):
-    monkeypatch.setattr(harness, 'find_program', lambda key: '/home/a/.bun/bin/gemini')
+    monkeypatch.setattr(harness, 'find_program', lambda key: '/home/a/.bun/bin/copilot')
     monkeypatch.setattr(hu, 'installed_version', lambda program: '0.70.0')
     ran = []
     monkeypatch.setattr(hu, '_run', lambda argv, timeout, env=None: (ran.append(argv), (0, ''))[1])
-    job = hu.Job('gemini-cli')
+    job = hu.Job('copilot-cli')
     monkeypatch.setattr(harness, 'running_count', lambda program: 1)
     hu._run_job(job)
     assert job.status == 'failed' and 'left alone' in job.message and ran == []
-    forced = hu.Job('gemini-cli', force=True)
+    forced = hu.Job('copilot-cli', force=True)
     hu._run_job(forced)
     assert forced.status == 'unchanged' and ran
 

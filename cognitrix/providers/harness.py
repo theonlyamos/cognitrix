@@ -1,6 +1,6 @@
 """Run an agent on a coding agent CLI that is already signed in on this computer.
 
-Claude Code, Codex, Gemini CLI, GitHub Copilot CLI, OpenCode and the
+Claude Code, Codex, GitHub Copilot CLI, OpenCode and the
 Antigravity CLI (``agy``) each come with their maker's sign-in, so they run on
 the person's own plan (Claude Pro/Max, ChatGPT Plus/Pro, Google AI, Copilot)
 or key. Tools like T3 Code,
@@ -61,7 +61,7 @@ from cognitrix.utils.llm_response import LLMResponse
 logger = logging.getLogger('cognitrix.log')
 
 MODES = ('read_only', 'ask', 'edit', 'full')
-ASK_HARNESSES = frozenset({'claude-code', 'codex', 'gemini-cli', 'copilot-cli', 'opencode', 'antigravity-cli'})
+ASK_HARNESSES = frozenset({'claude-code', 'codex', 'copilot-cli', 'opencode', 'antigravity-cli'})
 """CLIs that can hand their permission prompts to Cognitrix ('ask' mode).
 Claude Code through --permission-prompt-tool; the others run in their protocol
 mode for an 'ask' turn (harness_rpc.py: Codex app-server, the rest ACP)."""
@@ -78,8 +78,8 @@ SYSTEM_PROMPT_HARNESSES = frozenset({'claude-code', 'opencode'})
 """CLIs that add the agent's instructions to their own system prompt, from a
 file: Claude Code (--append-system-prompt-file) and OpenCode (an
 ``instructions`` file in its config). Codex's developer_instructions would
-replace the person's own, and has to go on the command line; Gemini CLI can
-only replace its whole prompt; Copilot CLI and Antigravity have no option.
+replace the person's own, and has to go on the command line; Copilot CLI and
+Antigravity have no option.
 Those get the instructions in the first message of the session."""
 PROMPT_DIR = 'cli-prompts'
 PROMPT_FILE_DAYS = 7
@@ -88,7 +88,7 @@ FAST_HARNESSES = frozenset({'claude-code', 'codex'})
 """CLIs with a fast mode Cognitrix can turn on for a run. Claude Code takes
 ``{"fastMode": true}`` in ``--settings`` (Opus and Fable models, billed as
 extra usage); Codex takes ``service_tier=fast`` (GPT-6.x when signed in with
-ChatGPT, uses the plan faster). Gemini CLI, Copilot CLI and OpenCode have
+ChatGPT, uses the plan faster). Copilot CLI and OpenCode have
 none, and the Antigravity CLI removed its /fast in 1.1.0."""
 FAST_SETTINGS_NAME = 'claude-code-fast.json'
 """Claude Code's --settings file for fast mode, in the data folder. A file,
@@ -150,7 +150,7 @@ class Harness:
     models: tuple[str, ...]
     """Suggestions for the model picker; '' (the CLI's own default) is always fine."""
     resumes_with_new_id: bool
-    """True when we pick the session id up front (Gemini CLI, Copilot CLI)."""
+    """True when we pick the session id up front (Copilot CLI)."""
 
 
 HARNESSES: dict[str, Harness] = {
@@ -162,10 +162,6 @@ HARNESSES: dict[str, Harness] = {
         'codex', 'Codex', 'codex',
         'npm install -g @openai/codex, then run `codex login` (Sign in with ChatGPT)',
         ('gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-5.5'), False),
-    'gemini-cli': Harness(
-        'gemini-cli', 'Gemini CLI', 'gemini',
-        'npm install -g @google/gemini-cli, then run `gemini` once and sign in',
-        ('gemini-3.6-flash', 'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-3.8-flash'), True),
     'copilot-cli': Harness(
         'copilot-cli', 'GitHub Copilot CLI', 'copilot',
         'npm install -g @github/copilot, then run `copilot login` (needs a Copilot plan)',
@@ -184,6 +180,19 @@ HARNESSES: dict[str, Harness] = {
 }
 
 
+REMOVED_HARNESSES = {'gemini-cli': 'Gemini CLI'}
+"""CLIs Cognitrix no longer runs. An agent still saved on one gets a message
+saying to pick another model instead of a provider error."""
+
+
+def removed_message(provider: str | None) -> str:
+    label = REMOVED_HARNESSES.get((provider or '').strip().lower())
+    if not label:
+        return ''
+    return (f"{label} is no longer supported in Cognitrix. Pick another model for this agent on its page "
+            "(or for this chat in the chat box's model picker).")
+
+
 def is_harness(provider: str | None) -> bool:
     return (provider or '').strip().lower() in HARNESSES
 
@@ -191,8 +200,8 @@ def is_harness(provider: str | None) -> bool:
 NO_COMMAND_HARNESSES = frozenset({'claude-code', 'copilot-cli', 'opencode'})
 """CLIs whose read-only run also runs no commands (Claude Code with Bash
 disallowed, Copilot without shell permission, OpenCode with bash denied).
-Codex's read-only sandbox still runs commands, and Gemini's and Antigravity's
-plan modes aren't known to stop them: a look-only turn gets an API model."""
+Codex's read-only sandbox still runs commands, and Antigravity's
+plan mode isn't known to stop them: a look-only turn gets an API model."""
 
 
 def cannot_run_here(provider: str | None, *, look_only: bool = False) -> str:
@@ -709,21 +718,6 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
         if resume:
             argv += [resume]
         return argv + ['-'], env
-    if key == 'gemini-cli':
-        approval = {'read_only': 'plan', 'edit': 'auto_edit', 'full': 'yolo'}[mode]
-        argv = [program, '-p', '', '--output-format', 'stream-json', '--approval-mode', approval, '--skip-trust']
-        if extra_dirs:
-            argv += ['--include-directories', ','.join(extra_dirs)]
-        if model:
-            argv += ['-m', model]
-        argv += ['--resume', resume] if resume else ['--session-id', new_session or str(uuid.uuid4())]
-        if tools_url and settings_file:
-            # Gemini CLI takes MCP servers from settings files only; this one
-            # sits under its lowest-priority "system defaults".
-            Path(settings_file).write_text(json.dumps(
-                {'mcpServers': {SERVER_NAME: {'httpUrl': tools_url, 'trust': True}}}), encoding='utf-8')
-            env['GEMINI_CLI_SYSTEM_DEFAULTS_PATH'] = settings_file
-        return argv, env
     if key == 'copilot-cli':
         argv = [program, '--output-format', 'json', '--no-color', '--no-ask-user', '--no-auto-update',
                 '--session-id', resume or new_session or str(uuid.uuid4())]
@@ -808,8 +802,7 @@ def rpc_command(key: str, program: str, *, model: str, effort: str, cwd: str, to
     data folder around it stays asked about.
 
     The lent Cognitrix tools reach each CLI the way its one-shot mode gets
-    them where that works in protocol mode too (Gemini's settings file,
-    OpenCode's config, Antigravity's workspace folder, Codex's -c options);
+    them where that works in protocol mode too (OpenCode's config, Antigravity's workspace folder, Codex's -c options);
     Copilot gets them on the ACP session."""
     from cognitrix.providers.harness_bridge import SERVER_NAME
 
@@ -824,12 +817,7 @@ def rpc_command(key: str, program: str, *, model: str, effort: str, cwd: str, to
     env: dict[str, str] = {}
     servers: list[dict[str, Any]] = []
     dirs = list(extra_dirs)
-    if key == 'gemini-cli':
-        # Writes the settings file and its variable (the flags are not used).
-        _argv, env = build_command(key, program, mode='edit', model=model, effort=effort, resume=None,
-                                   new_session=None, cwd=cwd, tools_url=tools_url,
-                                   settings_file=settings_file, extra_dirs=extra_dirs)
-    elif key == 'opencode':
+    if key == 'opencode':
         # Ask before commands, edits, web fetches and anything outside the
         # project; what's inside the chat's folders Cognitrix then allows.
         outside: Any = 'ask'
@@ -1068,29 +1056,6 @@ def parse_line(key: str, line: str) -> list[Event]:
         if t in ('turn.failed', 'error'):
             err = e.get('error') or {}
             return [Event(error=_short(err.get('message') if isinstance(err, dict) else e.get('message') or err, 400))]
-        return []
-    if key == 'gemini-cli':
-        if t == 'init':
-            return [Event(session=str(e.get('session_id') or ''), model=str(e.get('model') or ''))]
-        if t == 'message' and e.get('role') == 'assistant':
-            return [Event(text=str(e.get('content') or ''))]
-        if t == 'tool_use':
-            return [_started(e.get('tool_id'), str(e.get('tool_name') or 'tool'), e.get('parameters'))]
-        if t == 'tool_result':
-            err = e.get('error')
-            failed = e.get('status') == 'error'
-            result = (err.get('message') if isinstance(err, dict) else err) if failed and err else e.get('output')
-            return [_finished(e.get('tool_id'), '', failed=failed, result=result)]
-        if t == 'result':
-            stats = e.get('stats') or {}
-            events = [Event(usage={'prompt_tokens': _int(stats.get('input_tokens')),
-                                   'completion_tokens': _int(stats.get('output_tokens')),
-                                   'cached_tokens': _int(stats.get('cached'))})]
-            if e.get('status') == 'error':
-                events.append(Event(error=_short((e.get('error') or {}).get('message') or 'Gemini CLI failed', 400)))
-            return events
-        if t == 'error' and e.get('severity') == 'error':
-            return [Event(error=_short(e.get('message') or 'Gemini CLI failed', 400))]
         return []
     if key == 'copilot-cli':
         data = e.get('data') or {}
@@ -1468,8 +1433,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             # Their folder, to read. Codex reads everywhere, and a folder it's
             # given is one it may write in.
             extra_dirs = [*extra_dirs, harness_attach.folder_of(attached)]
-        if bridge is not None and key in ('claude-code', 'gemini-cli', 'copilot-cli'):
-            # In the data folder: Gemini CLI refuses settings from a shared temp folder.
+        if bridge is not None and key in ('claude-code', 'copilot-cli'):
             folder = _store_file().parent
             folder.mkdir(parents=True, exist_ok=True)
             settings_file = str(folder / f'.cli-tools-{uuid.uuid4().hex}.json')
@@ -1625,7 +1589,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                 # Reported only once it finished.
                 calls += 1
                 return [{**card, 'status': 'started', 'result': ''}, card]
-            # Results often come without the name or input (Claude Code, Gemini CLI).
+            # Results often come without the name or input (Claude Code).
             card['name'], card['raw_name'] = first['name'], first['raw_name']
             card['params'] = card['params'] or first['params']
             return [card]

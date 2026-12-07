@@ -326,7 +326,7 @@ class MessagePriority(Enum):
 
 CLI_READ_TOOLS = frozenset({'read', 'glob', 'grep', 'ls', 'list', 'notebookread', 'read_file', 'view',
                             'list_directory', 'read_many_files', 'search_file_content'})
-"""Coding agent CLI tools that only read (Claude Code's and Gemini CLI's names)."""
+"""Coding agent CLI tools that only read (Claude Code's and other CLIs' names)."""
 
 
 _READ_TARGET_KEYS = ('file_path', 'notebook_path', 'path', 'filePath', 'absolute_path', 'dir_path',

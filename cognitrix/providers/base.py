@@ -141,7 +141,6 @@ _PROVIDER_CONTEXT_WINDOWS: dict[str, int] = {
     'ollama': 32_000,
     # Coding agent CLIs that don't say (Claude Code and Codex usually do).
     'claude-code': 200_000,
-    'gemini-cli': 1_000_000,
     'antigravity-cli': 1_000_000,
 }
 
@@ -294,7 +293,7 @@ def _resolve_runtime_config(provider: str, overrides: dict[str, Any] | None = No
 
     from cognitrix.providers import harness
 
-    if harness.is_harness(effective_provider):
+    if harness.is_harness(effective_provider) or effective_provider in harness.REMOVED_HARNESSES:
         # A coding agent CLI that signs itself in (harness.py): no key, no URL.
         return {
             'provider': effective_provider,
@@ -610,7 +609,8 @@ turn_llm_override: contextvars.ContextVar['tuple[str, LLM] | None'] = contextvar
 
 # Model providers a chat can switch to for one turn. The coding agent CLIs
 # (harness.HARNESSES) can be picked too; the session then runs the turn on the
-# CLI. An agent that itself runs on a CLI can't switch per chat.
+# CLI. An agent that itself runs on a CLI can switch too: to another of its
+# CLI's models (passed to the CLI as --model) or to another provider.
 CHAT_MODEL_PROVIDERS = (
     'openrouter', 'openai', 'chatgpt', 'anthropic', 'google', 'bedrock', 'groq', 'cerebras', 'ollama',
 )
@@ -622,7 +622,7 @@ def _current_model(provider: str, model: str) -> str:
     from cognitrix.providers import google_models
 
     provider = (provider or '').lower()
-    if provider in ('google', 'gemini', 'gemini-cli') or str(model or '').startswith('google/'):
+    if provider in ('google', 'gemini') or str(model or '').startswith('google/'):
         return google_models.current(model)
     return model
 
@@ -1197,6 +1197,15 @@ class LLMManager:
                     return blocked
 
             from cognitrix.providers import harness
+
+            gone = harness.removed_message(llm.provider)
+            if gone:
+                dropped = LLMResponse(llm_response=gone, error=gone)
+                if stream:
+                    async def _gone(response=dropped):
+                        yield response
+                    return _gone()
+                return dropped
 
             if harness.is_harness(llm.provider):
                 # A coding agent CLI signed in on this computer runs the turn.

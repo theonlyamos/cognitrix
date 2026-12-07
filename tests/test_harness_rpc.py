@@ -1,4 +1,4 @@
-"""'Ask first' for Codex (app-server) and the ACP CLIs (Gemini CLI, Copilot CLI,
+"""'Ask first' for Codex (app-server) and the ACP CLIs (Copilot CLI,
 OpenCode, Antigravity CLI): their permission prompts become Cognitrix cards.
 
 Fake CLIs speak each protocol on stdio: they ask about a command and a file
@@ -190,7 +190,7 @@ async def test_acp_cli_asks_through_cards(workdir, tmp_path, monkeypatch, key):
     assert asked == [('Bash', {'command': 'make test'}), ('Write', {'file_path': 'x/notes.md'})]
     assert last.usage['completion_tokens'] == 3
     argv = log.read_text().splitlines()[0]
-    assert {'gemini-cli': '--acp', 'copilot-cli': '--acp', 'opencode': 'acp',
+    assert {'copilot-cli': '--acp', 'opencode': 'acp',
             'antigravity-cli': 'acp'}[key] in argv
 
     # Next turn reopens the same session; its replayed history isn't shown again.
@@ -276,7 +276,7 @@ async def test_a_cli_that_dies_mid_turn_ends_the_turn(workdir, tmp_path, monkeyp
 
 def test_acp_tool_calls_become_cards():
     got: list = []
-    turn = rpc.AcpTurn(key='gemini-cli', label='Gemini CLI', emit=got.extend, approve=None,
+    turn = rpc.AcpTurn(key='copilot-cli', label='Copilot CLI', emit=got.extend, approve=None,
                        lent=frozenset({'Lookup'}), event_type=h.Event)
 
     def update(**u):
@@ -405,7 +405,7 @@ async def test_a_read_only_run_keeps_the_clis_own_read_only_mode(workdir, tmp_pa
     argv = log.read_text().splitlines()[0]
     assert asked == []
     assert '--acp' not in argv and ' acp' not in argv and 'app-server' not in argv
-    expected = {'gemini-cli': '"plan"', 'antigravity-cli': '"plan"', 'codex': '"read-only"'}.get(key)
+    expected = {'antigravity-cli': '"plan"', 'codex': '"read-only"'}.get(key)
     if expected:
         assert expected in argv, argv
 
@@ -430,10 +430,10 @@ def test_acp_reads_keep_every_target():
     assert shown == {'paths': []}
 
 
-@pytest.mark.parametrize('key,prompt', [('gemini-cli', 100), ('copilot-cli', 140)])
+@pytest.mark.parametrize('key,prompt', [('opencode', 140), ('copilot-cli', 140)])
 @pytest.mark.asyncio
 async def test_acp_usage_counts_cached_tokens_once(key, prompt):
-    """Gemini's input count already holds its cached tokens; others' doesn't."""
+    """The input count leaves the cached tokens out: they are added once."""
     got: list = []
 
     class FakePeer:
@@ -518,7 +518,7 @@ async def test_acp_clis_get_images_when_they_take_them(takes_images):
             return {}
 
     images = [Attached(path='/d/image-1.png', mime='image/png', data='AA==')]
-    turn = rpc.AcpTurn(key='gemini-cli', label='Gemini CLI', emit=lambda e: None, approve=None, event_type=h.Event)
+    turn = rpc.AcpTurn(key='opencode', label='OpenCode', emit=lambda e: None, approve=None, event_type=h.Event)
     await turn.run(FakePeer(), cwd='/w', extra_dirs=[], model='', resume=None, text='hi', full_text='hi',
                    mcp_servers=[], images=images)
     prompt = sent['session/prompt']['prompt']

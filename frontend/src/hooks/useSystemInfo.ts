@@ -11,7 +11,7 @@ export interface SystemInfo {
   worker_log: string | null;
   /** Coding agent CLIs found on this computer (claude, codex, gemini, copilot, antigravity). */
   coding_agents?: string[];
-  /** The same CLIs as agent providers: claude-code, codex, gemini-cli, copilot-cli, opencode, antigravity-cli. */
+  /** The same CLIs as agent providers: claude-code, codex, copilot-cli, opencode, antigravity-cli. */
   harnesses?: string[];
 }
 
