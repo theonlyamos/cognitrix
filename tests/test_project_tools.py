@@ -185,8 +185,14 @@ async def test_start_chat_with_several_agents_adds_them_and_leads(db, world):
     await _settle()
     chat = await Session.get(out.entities[0].id)
     assert chat.agent_id == BOSS.id and chat.project_team is True
+    assert chat.started_by.get('project_team') is True  # the lead gets the team note (sessions/base.py)
     assert (await store.project_of('u1', project.id)).agents == [BOSS.id, CODER.id]
-    assert 'start the workers straight away' in world[0][2]
+    assert 'start straight away' in world[0][2]
+
+    out = await _call(start_project_chat, project='Site', message='plan the docs', agents=['Boss', 'Coder'],
+                      review_plan=True)
+    await _settle()
+    assert any('plan the docs' in t[2] and 'plan=true' in t[2] for t in world)
 
 
 async def test_risk_folders_and_paired_computer_ask(db, world, tmp_path):
@@ -202,6 +208,9 @@ async def test_risk_folders_and_paired_computer_ask(db, world, tmp_path):
     assert detect.analyze('Create Project', {'name': 'x', 'computer': 'Home PC'}).risk_level.value == 'medium'
     assert detect.analyze('Start Project Chat', {'project': 'x', 'message': 'hi'}).risk_level.value == 'low'
     assert ToolManager.get_by_name('delete_project').approval_mode == 'always'
+    # Bypass ("auto-approve") never answers a project call that asks, as for Request Folder.
+    from cognitrix.safety.approval_gate import _NEVER_AUTO_APPROVED, _normal_name
+    assert {_normal_name('Create Project'), _normal_name('Update Project')} <= _NEVER_AUTO_APPROVED
 
 
 async def test_main_assistant_gets_the_tools_once(monkeypatch, tmp_path):

@@ -613,7 +613,9 @@ async def start_project_chat(project: str, message: str, agent: str = '', agents
         if together and text:
             names = ', '.join(n.split(' (id')[0] for n in await _names(user_key, crew))
             text += (f'\n\nWork on this as the project team ({names}), you leading.'
-                     + ('' if review_plan else ' No plan check is needed: start the workers straight away.'))
+                     + (' Plan it with Spawn Workers and plan=true, so the person checks the plan and presses '
+                        'Start before the parts run.' if review_plan
+                        else ' No plan check is needed: leave plan out so the workers start straight away.'))
         lead = await _agent(user_key, crew[0])
     except AgentChatError as exc:
         return ToolOutcome.failure(exc.code, exc.message)

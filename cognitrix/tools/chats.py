@@ -192,6 +192,7 @@ async def _start(message: str, agent: str, report_back: bool, computer: str, dev
             'depth': depth,
             'report_back': bool(report_back),
             'exchanges': 1,
+            **({'project_team': True} if project is not None and project_team else {}),
         }
         if project is not None:
             from cognitrix.projects.store import new_chat_settings
