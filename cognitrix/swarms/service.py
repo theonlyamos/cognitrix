@@ -411,6 +411,28 @@ def _check_reachable(model: dict[str, str], agent: Any) -> None:
                      f'{provider}/{model.get("model", "")}.')
 
 
+def _own_provider(agent: Any) -> str:
+    return str(getattr(getattr(agent, 'llm', None), 'provider', '') or '').lower()
+
+
+def _allowed_model(spec: Any, agent: Any, lead: Any, choices: list[catalog.Choice],
+                   rules: dict[str, Any]) -> tuple[dict[str, str], str]:
+    """A worker that would run on its agent's own model when the person's
+    provider rules keep workers off that provider: the best allowed model for
+    the job instead (``choices`` is already filtered by the rules)."""
+    own = _own_provider(agent)
+    if not own or catalog.allowed(own, rules):
+        return {}, ''
+    lead_provider = _own_provider(lead)
+    found = catalog.pick_for_kind(choices, spec.kind, lead_provider=lead_provider) if spec.kind else None
+    if found is None:
+        found = catalog.pick(choices, size='medium' if spec.may_edit else 'small',
+                             tags=() if spec.may_edit else ('long', 'fast'), prefer=lead_provider)
+    if found is None:
+        raise ValueError(f'Your settings keep workers off {own}, and no allowed provider has a working key.')
+    return {'provider': found.provider, 'model': found.model}, 'rules'
+
+
 def _model_problem(value: str, exc: Exception, choices: list[catalog.Choice]) -> str:
     near = catalog.close_matches(value, choices)
     hint = f' Close matches you can use: {", ".join(near)}.' if near else ''
@@ -435,7 +457,8 @@ def pick_model(spec: WorkerSpec, agent: Any, lead: Any, settings: SwarmSettings,
     if saved_agent and not value:
         return {}, 'agent'
     if not value:
-        named = str((settings.worker_models or {}).get(spec.kind or 'default') or '').strip()
+        models = settings.worker_models or {}
+        named = str((models.get(spec.kind) if spec.kind else '') or models.get('default') or '').strip()
         if named:
             try:
                 return parse_model(named, lead_llm, choices), 'settings'
@@ -855,6 +878,9 @@ async def _plan_model(swarm: SwarmRun, lead: Any, agent: Any, worker: SwarmWorke
     choices = catalog.menu(getattr(lead, 'llm', None), rules=rules)
     try:
         model = parse_model(word, getattr(agent, 'llm', None), choices)
+        if not model and not catalog.allowed(_own_provider(agent), rules):
+            raise ValueError(f'Your settings keep workers off {_own_provider(agent)}, '
+                             'so this part cannot use its agent\'s own model.')
         if model and not catalog.allowed(model.get('provider', ''), rules):
             raise ValueError(f'Your settings keep workers off {model.get("provider")}.')
         _check_reachable(model, agent)
@@ -1066,6 +1092,10 @@ async def _add_rows(swarm: SwarmRun, lead: Any, specs: list[WorkerSpec], *, adde
         temporary = is_lead and bool(spec.instructions or role)
         try:
             model, how = pick_model(spec, agent, lead, settings, temporary=temporary, choices=choices)
+            if not model:
+                instead, why = _allowed_model(spec, agent, lead, choices, rules)
+                if instead:
+                    model, how = instead, why
             if model and not catalog.allowed(model.get('provider', ''), rules):
                 raise ValueError(f'Your settings keep workers off {model.get("provider")}.')
             _check_reachable(model, agent)
@@ -1803,6 +1833,11 @@ def _counter(live: _Live, swarm: SwarmRun, worker: SwarmWorker):
             live.capped[name] = 2
             run = _run_of(live, name)
             stop = getattr(run, 'stop', None)
+            task = live.tasks.get(name)
+            if not callable(stop) and task is not None and not task.done():
+                # An inline worker (a task run) has no chat run: its task is cancelled,
+                # and what it wrote so far is kept.
+                stop = task.cancel
             if callable(stop):
                 asyncio.get_running_loop().call_soon(stop)
 
@@ -2030,7 +2065,7 @@ async def _worker_turn_ended(swarm_id: str, name: str, status: str, reply: str) 
         return
 
     if status == 'error' and not capped and _override(worker) and not live.inline and swarm.status == 'running' \
-            and not live.raw.get(name):
+            and not live.raw.get(name) and await _own_model_allowed(swarm, worker):
         # The model picked for it failed before it did anything (retired, no
         # credit, a key taken away): once more on its agent's own model.
         picked = _override(worker)
@@ -2082,6 +2117,24 @@ async def _worker_turn_ended(swarm_id: str, name: str, status: str, reply: str) 
     for other_id, other in list(_LIVE.items()):
         if other_id != swarm_id and other.user_key == live.user_key:
             _spawn(_advance(other_id))
+
+
+async def _own_model_allowed(swarm: SwarmRun, worker: SwarmWorker) -> bool:
+    """May this worker fall back to its agent's own model under the person's provider rules?"""
+    try:
+        rules = provider_rules(await get_settings(swarm.user_id))
+        if not rules.get('blocked') and not rules.get('only'):
+            return True
+        live = _LIVE.get(str(swarm.id))
+        agent = live.lead if live is not None and worker.agent_id == str(getattr(live.lead, 'id', '')) else None
+        if agent is None:
+            from cognitrix.agents.access import find_visible_agent
+
+            agent = await find_visible_agent(swarm.user_id, agent_id=worker.agent_id)
+        return agent is not None and catalog.allowed(_own_provider(agent), rules)
+    except Exception:
+        logger.debug('Could not check the provider rules for worker %s', worker.name, exc_info=True)
+        return False
 
 
 async def _last_words(worker: SwarmWorker) -> str:
@@ -3071,7 +3124,7 @@ def public_worker(worker: SwarmWorker, live: _Live | None = None, *, full_brief:
         'agent_id': worker.agent_id, 'agent_name': worker.agent_name,
         'model': (worker.model or {}).get('model') or '',
         'provider': (worker.model or {}).get('provider') or '',
-        # How its model was chosen: lead, settings, agent_page or auto.
+        # How its model was chosen: lead, person, settings, agent_page, auto, or rules (its agent's provider is kept off).
         'model_picked': (worker.model or {}).get('picked') or '',
         # Its agent's coding CLI could not run here: it worked on this model instead.
         'instead_of': (worker.model or {}).get('instead_of') or '',

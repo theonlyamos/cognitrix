@@ -55,12 +55,12 @@ def get(kind: str, key: str) -> str | None:
 
 def put(kind: str, key: str, text: str, *, title: str = '') -> None:
     path = _path(kind, key)
-    if path is None or not text:
-        return
+    if path is None or not text or len(text) > MAX_TEXT:
+        return  # never a cut copy: a page's kept JSON must stay whole
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({'at': time.time(), 'key': key, 'kind': kind, 'title': title[:120],
-                                    'text': text[:MAX_TEXT]}), encoding='utf-8')
+                                    'text': text}), encoding='utf-8')
     except OSError:
         logger.debug('Could not keep a fetched page for the swarm', exc_info=True)
 

@@ -500,3 +500,61 @@ async def test_workers_sharing_a_prompt_start_after_the_first(db, world, monkeyp
     assert len(started) == 2 and started[1] - started[0] >= 0.2
     assert all(w.status == 'done' for w in await service.workers_of(sid))
 
+
+
+# --- review fixes -------------------------------------------------------------------
+
+async def test_a_kind_on_auto_uses_the_any_kind_model(db, world, keys, picked):
+    from cognitrix.swarms import service
+    from cognitrix.tools.swarm import spawn_workers
+
+    await service.save_settings('u1', {'worker_models': {'default': 'google/gemini-4-neon'}})
+    await _lead()
+    sid = _swarm_id(await _call(spawn_workers, workers=[{'brief': 'look', 'kind': 'research'}]))
+    await _settle()
+    worker = (await service.workers_of(sid))[0]
+    assert worker.model['model'] == 'gemini-4-neon' and worker.model['picked'] == 'settings'
+
+
+async def test_provider_rules_hold_for_a_worker_on_its_agents_own_model(db, world, keys, picked):
+    from cognitrix.swarms import service
+    from cognitrix.tools.swarm import spawn_workers
+
+    # Workers kept off Anthropic: a part that would run on the (Anthropic) agent's
+    # own model gets an allowed one instead.
+    await service.save_settings('u1', {'blocked_providers': ['anthropic']})
+    await _lead()
+    sid = _swarm_id(await _call(spawn_workers, workers=[{'brief': 'look', 'role': 'Researcher'}]))
+    await _settle()
+    worker = (await service.workers_of(sid))[0]
+    assert worker.model['provider'] == 'google' and worker.model['picked'] == 'rules'
+
+
+async def test_an_inline_worker_is_stopped_at_its_cap():
+    from cognitrix.swarms import service
+    from cognitrix.swarms.models import SwarmWorker
+
+    async def forever():
+        await asyncio.sleep(10)
+
+    live = service._Live(swarm_id='s1', user_key='u1')
+    task = asyncio.get_running_loop().create_task(forever())
+    live.tasks['w'] = task
+    worker = SwarmWorker(swarm_id='s1', user_id='u1', name='w', max_tokens=1_000)
+    count = service._counter(live, SimpleNamespace(id='s1'), worker)
+    count({'prompt_tokens': 5_000, 'completion_tokens': 0})
+    await asyncio.sleep(0.01)
+    assert task.cancelled() and live.capped['w'] == 2
+
+
+def test_a_big_page_is_kept_as_whole_json(tmp_path):
+    from cognitrix.swarms import fetch_cache
+
+    token = fetch_cache.current.set(str(tmp_path))
+    try:
+        fetch_cache.put('page', 'big', 'x' * (fetch_cache.MAX_TEXT + 1))
+        assert fetch_cache.get('page', 'big') is None
+        fetch_cache.put('page', 'ok', '{"text": "é"}')
+        assert fetch_cache.get('page', 'ok') == '{"text": "é"}'
+    finally:
+        fetch_cache.current.reset(token)

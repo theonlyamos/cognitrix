@@ -1362,7 +1362,9 @@ def WebFetch(url: str, max_length: int = 5000, include_images: bool = False):
                 tail += f'\n\nImages found: {", ".join(images[:10])}'
 
         # The whole page is kept for teammates (who may ask for more of it).
-        fetch_cache.put('page', key, json.dumps({'text': text, 'tail': tail}), title=title)
+        # Cut before serialising, so a kept copy is always whole JSON (escapes make it longer).
+        room = fetch_cache.MAX_TEXT // 3
+        fetch_cache.put('page', key, json.dumps({'text': text[:room], 'tail': tail[:room // 4]}, ensure_ascii=False), title=title)
         return _page_text(url, json.dumps({'text': text, 'tail': tail}), max_length)
 
     except requests.exceptions.RequestException as e:
