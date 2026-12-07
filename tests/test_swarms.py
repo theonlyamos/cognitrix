@@ -881,9 +881,12 @@ async def test_review_findings_circles_waiting_swarms_and_task_models(db, world,
     # Inside a task run a worker's own model is used too.
     used = []
     monkeypatch.setattr(providers, 'build_turn_llm', lambda llm, provider, model: f'{provider}/{model}')
+    from cognitrix.providers import catalog
+
+    monkeypatch.setattr(catalog, '_usable', lambda provider, model='': True)
     world.on_turn = lambda session, text: used.append((providers.turn_llm_override.get() or (None, None))[1])
     set_execution_context(ToolExecutionContext(user_id='u1', agent_id=BOSS.id, task_id='t9', run_id='r9'))
-    out = await _call(spawn_workers, workers=[{'brief': 'cheap part', 'model': 'openai/gpt-5.4-mini'}, {'brief': 'other part'}])
+    out = await _call(spawn_workers, workers=[{'brief': 'cheap part', 'model': 'openai/gpt-5.4-mini'}, {'brief': 'other part', 'model': 'same'}])
     assert out.status == 'success' and sorted(used, key=str) == [None, 'openai/gpt-5.4-mini']
 
 

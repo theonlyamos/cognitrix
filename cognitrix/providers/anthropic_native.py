@@ -238,6 +238,22 @@ def convert_messages(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str
     return '\n\n'.join(system_parts), out
 
 
+def system_blocks(system: str) -> list[dict[str, Any]]:
+    """The system prompt as cache blocks: the agent's own prompt (the same in
+    every chat of the agent, see providers.base.stable_system_prefix) apart
+    from the notes of this chat after it, each with a marker. With the
+    marker on the tools and the one at the end of the conversation that is
+    all four the API allows."""
+    from cognitrix.providers.base import stable_system_prefix
+
+    stable = stable_system_prefix.get() or ''
+    if stable and len(stable) < len(system) and system.startswith(stable) and len(stable) >= 1024:
+        rest = system[len(stable):]
+        return [{'type': 'text', 'text': stable, 'cache_control': dict(_CACHE)},
+                {'type': 'text', 'text': rest, 'cache_control': dict(_CACHE)}]
+    return [{'type': 'text', 'text': system, 'cache_control': dict(_CACHE)}]
+
+
 def build_params(
     llm: Any, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, effort: str = '',
 ) -> dict[str, Any]:
@@ -253,10 +269,13 @@ def build_params(
         'cache_control': dict(_CACHE),
     }
     if system:
-        # Tools render before the system prompt: this one marker covers both.
-        params['system'] = [{'type': 'text', 'text': system, 'cache_control': dict(_CACHE)}]
+        params['system'] = system_blocks(system)
     native_tools = convert_tools(tools)
     if native_tools:
+        # Tools render first: a marker on the last one lets chats with the
+        # same tools (the workers of one swarm) share them from cache even
+        # when their system prompts differ.
+        native_tools[-1] = {**native_tools[-1], 'cache_control': dict(_CACHE)}
         params['tools'] = native_tools
     version = _version(llm.model)
     if version is not None and version >= (4, 6):

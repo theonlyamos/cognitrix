@@ -30,8 +30,9 @@ from typing import Any
 
 from cognitrix.app_settings import get as app_setting
 from cognitrix.common import file_turns
+from cognitrix.providers import catalog
 from cognitrix.safety.caller_limits import of_turn
-from cognitrix.swarms import worktrees
+from cognitrix.swarms import fetch_cache, tool_sets, worktrees
 from cognitrix.swarms.models import (
     ENDED,
     SwarmRun,
@@ -45,7 +46,15 @@ from cognitrix.swarms.models import (
 logger = logging.getLogger('cognitrix.log')
 
 BRIEF_MAX_CHARS = 8000
-SUMMARY_MAX_CHARS = 900
+INSTRUCTIONS_MAX_CHARS = 6000
+WORKER_EFFORTS = ('low', 'medium', 'high', 'xhigh')
+# A summary may be this long; with many workers each gets less, so the whole
+# report stays near REPORT_SUMMARY_CHARS.
+SUMMARY_MAX_CHARS = 2500
+SUMMARY_MIN_CHARS = 600
+REPORT_SUMMARY_CHARS = 40_000
+# Above this many fresh results, a small model merges the summaries first.
+DIGEST_OVER = 10
 RESULT_READ_CHARS = 24_000
 NAME_MAX = 40
 # Messages a worker may be sent after it started (lead and teammates together),
@@ -122,6 +131,13 @@ def public_settings(settings: SwarmSettings) -> dict[str, Any]:
         'max_workers': limits['max_workers'],
         'token_budget': limits['token_budget'],
         'auto_start': limits['auto_start'],
+        'reader_cap': settings.reader_cap,
+        'editor_cap': settings.editor_cap,
+        'worker_models': dict(settings.worker_models or {}),
+        'worker_effort': settings.worker_effort or '',
+        'blocked_providers': list(settings.blocked_providers or []),
+        'admin_providers': list(settings.admin_providers or []),
+        'kinds': list(catalog.KINDS),
         'ceilings': {
             'concurrency': limits['per_person'],
             'max_workers': min(ceiling_workers(), settings.admin_max_workers or ceiling_workers()),
@@ -130,10 +146,47 @@ def public_settings(settings: SwarmSettings) -> dict[str, Any]:
     }
 
 
+def provider_rules(settings: SwarmSettings) -> dict[str, Any]:
+    """Which providers workers may use: {'blocked': [...], 'only': [...]}."""
+    return {'blocked': list(settings.blocked_providers or []), 'only': list(settings.admin_providers or [])}
+
+
+def _clean_providers(value: Any) -> list[str]:
+    from cognitrix.providers.base import CHAT_MODEL_PROVIDERS
+
+    if not isinstance(value, list):
+        raise SwarmError('bad_setting', 'Give a list of providers')
+    out = []
+    for item in value:
+        word = str(item or '').strip().lower()
+        if word not in CHAT_MODEL_PROVIDERS:
+            raise SwarmError('bad_setting', f'"{word}" is not a model provider')
+        if word not in out:
+            out.append(word)
+    return out
+
+
+def _clean_worker_models(value: Any) -> dict[str, str]:
+    if not isinstance(value, dict):
+        raise SwarmError('bad_setting', 'worker_models must map a kind of job to a model')
+    out: dict[str, str] = {}
+    for kind, model in value.items():
+        kind = str(kind or '').strip().lower()
+        if kind != 'default' and kind not in catalog.KINDS:
+            raise SwarmError('bad_setting', f'"{kind}" is not a kind of job ({", ".join(catalog.KINDS)}, default)')
+        model = str(model or '').strip()
+        if len(model) > 200:
+            raise SwarmError('bad_setting', 'That model name is too long')
+        if model and model.lower() != 'auto':
+            out[kind] = model
+    return out
+
+
 async def save_settings(user_key: str, changes: dict[str, Any], *, admin: bool = False) -> SwarmSettings:
-    allowed = {'enabled', 'concurrency', 'max_workers', 'token_budget', 'auto_start'}
+    allowed = {'enabled', 'concurrency', 'max_workers', 'token_budget', 'auto_start', 'reader_cap', 'editor_cap',
+               'worker_models', 'worker_effort', 'blocked_providers'}
     if admin:
-        allowed = {'admin_concurrency', 'admin_max_workers'}
+        allowed = {'admin_concurrency', 'admin_max_workers', 'admin_providers'}
     clean: dict[str, Any] = {}
     for key, value in changes.items():
         if key not in allowed or value is None:
@@ -141,11 +194,25 @@ async def save_settings(user_key: str, changes: dict[str, Any], *, admin: bool =
         if key == 'enabled':
             clean[key] = bool(value)
             continue
+        if key in ('blocked_providers', 'admin_providers'):
+            clean[key] = _clean_providers(value)
+            continue
+        if key == 'worker_models':
+            clean[key] = _clean_worker_models(value)
+            continue
+        if key == 'worker_effort':
+            word = str(value or '').strip().lower()
+            if word in ('auto', 'default'):
+                word = ''
+            if word and word not in WORKER_EFFORTS:
+                raise SwarmError('bad_setting', f'worker_effort is one of auto, {", ".join(WORKER_EFFORTS)}')
+            clean[key] = word
+            continue
         try:
             number = int(value)
         except (TypeError, ValueError):
             raise SwarmError('bad_setting', f'{key} must be a whole number') from None
-        low = 0 if key in ('auto_start', 'admin_concurrency', 'admin_max_workers') else 1
+        low = 0 if key in ('auto_start', 'admin_concurrency', 'admin_max_workers', 'reader_cap', 'editor_cap') else 1
         if number < low or number > 100_000_000:
             raise SwarmError('bad_setting', f'{key} is out of range')
         clean[key] = number
@@ -176,6 +243,13 @@ class WorkerSpec:
     depends_on: list[str] = field(default_factory=list)
     agent: Any = None
     """The saved agent to run as, when the caller already found it (Project team)."""
+    instructions: str = ''
+    """A temporary worker's own instructions (it is then no saved agent and no copy of the lead)."""
+    effort: str = ''
+    tools: list[str] = field(default_factory=list)
+    kind: str = ''
+    max_tokens: int | None = None
+    """None = the person's default cap; 0 = no cap."""
 
 
 def slug(text: str, fallback: str = 'worker') -> str:
@@ -210,19 +284,56 @@ def parse_specs(workers: Any) -> list[WorkerSpec]:
         deps = item.get('depends_on') or item.get('after') or []
         if isinstance(deps, str):
             deps = [deps]
+        name = str(item.get('name') or '').strip()
+        instructions = str(item.get('instructions') or item.get('system_prompt') or '').strip()
+        if len(instructions) > INSTRUCTIONS_MAX_CHARS:
+            raise SwarmError('instructions_too_long',
+                             f'Instructions hold at most {INSTRUCTIONS_MAX_CHARS} characters')
+        effort = _check_effort(item.get('effort') or item.get('reasoning_effort'), name)
+        kind_word = str(item.get('kind') or '').strip()
+        kind = catalog.kind_of(kind_word)
+        if kind_word and not kind:
+            raise SwarmError('bad_kind', f'Worker "{name or brief[:30]}": kind is one of '
+                                         f'{", ".join(catalog.KINDS)}.')
+        tools = item.get('tools') or []
+        if isinstance(tools, str):
+            tools = [t.strip() for t in re.split(r'[,\n]', tools) if t.strip()]
+        try:
+            tools = tool_sets.check(tools if isinstance(tools, list) else [])
+        except ValueError as exc:
+            raise SwarmError('bad_tools', f'Worker "{name or brief[:30]}": {exc}') from None
+        cap = item.get('max_tokens')
+        try:
+            cap = None if cap in (None, '') else max(0, int(cap))
+        except (TypeError, ValueError):
+            raise SwarmError('bad_cap', 'max_tokens must be a whole number (0 for no cap)') from None
         specs.append(WorkerSpec(
             brief=brief,
-            name=str(item.get('name') or '').strip(),
+            name=name,
             role=str(item.get('role') or item.get('agent') or '').strip(),
             persona=str(item.get('persona') or '').strip()[:600],
             model=str(item.get('model') or '').strip(),
             may_edit=bool(item.get('may_edit') or item.get('edit')),
             depends_on=[slug(str(d), '') for d in deps if str(d).strip()],
+            instructions=instructions, effort=effort, tools=tools, kind=kind, max_tokens=cap,
         ))
     return specs
 
 
-def fan_out(items: Any, template: str, *, role: str = '', model: str = '', may_edit: bool = False) -> list[dict[str, Any]]:
+def _check_effort(value: Any, name: str = '') -> str:
+    """'' (its agent's own), 'auto' (by kind) or a reasoning effort."""
+    word = str(value or '').strip().lower()
+    if not word or word in ('same', 'default', 'inherit'):
+        return ''
+    if word == 'auto':
+        return 'auto'
+    if word not in WORKER_EFFORTS:
+        raise SwarmError('bad_effort', f'Worker "{name}": effort is one of auto, {", ".join(WORKER_EFFORTS)}.')
+    return word
+
+
+def fan_out(items: Any, template: str, *, role: str = '', model: str = '', may_edit: bool = False,
+            **shared: Any) -> list[dict[str, Any]]:
     """One worker per item: ``template`` with {item} replaced."""
     if isinstance(items, str):
         import json
@@ -241,7 +352,7 @@ def fan_out(items: Any, template: str, *, role: str = '', model: str = '', may_e
         text = item if isinstance(item, str) else _json(item)
         brief = template.replace('{item}', text) if '{item}' in template else f'{template}\n\nItem: {text}'
         out.append({'brief': brief, 'name': slug(text[:NAME_MAX], ''), 'role': role, 'model': model,
-                    'may_edit': may_edit})
+                    'may_edit': may_edit, **{k: v for k, v in shared.items() if v not in (None, '', [])}})
     return out
 
 
@@ -254,23 +365,117 @@ def _json(value: Any) -> str:
         return str(value)
 
 
-def parse_model(value: str, llm: Any) -> dict[str, str]:
-    """'' (the agent's own), 'fast', 'provider/model' or a bare model name of the agent's provider."""
+def parse_model(value: str, llm: Any, choices: list[catalog.Choice] | None = None) -> dict[str, str]:
+    """'' (the agent's own), 'provider/model', a model name, or a size
+    (small/fast, medium, large: the best of that size across every provider
+    the person can use). 'auto' is handled by :func:`pick_model`."""
     value = str(value or '').strip()
-    if not value or value.lower() in ('same', 'default', 'inherit'):
+    if not value or value.lower() in ('same', 'default', 'inherit', 'auto'):
         return {}
     provider = str(getattr(llm, 'provider', '') or '').lower()
-    if value.lower() == 'fast':
-        from cognitrix.agents.starter_team import FAST_MODELS
+    size = catalog.SIZE_WORDS.get(value.lower())
+    if size:
+        choices = catalog.menu(llm) if choices is None else choices
+        found = catalog.pick(choices, size=size, tags=('cheap', 'fast') if size == 'small' else (),
+                             prefer=provider)
+        if found is None:
+            if size == 'small':
+                # The agent's own provider's small model, as "fast" always meant.
+                from cognitrix.agents.starter_team import FAST_MODELS
 
-        fast = FAST_MODELS.get(provider)
-        return {'provider': provider, 'model': fast} if fast else {}
+                fast = FAST_MODELS.get(provider)
+                return {'provider': provider, 'model': fast} if fast else {}
+            raise ValueError(f'No {size} model can be used now: no provider with a working key has one.')
+        return {'provider': found.provider, 'model': found.model}
     from cognitrix.providers.base import CHAT_MODEL_PROVIDERS
 
     head, _, tail = value.partition('/')
     if tail and head.lower() in CHAT_MODEL_PROVIDERS:
         return {'provider': head.lower(), 'model': tail}
+    if choices:
+        # A bare name another provider serves ("gemini-4-neon" for an Anthropic lead).
+        same = next((c for c in choices if c.model == value and c.provider == provider), None)
+        other = next((c for c in choices if c.model == value), None)
+        if same is None and other is not None:
+            return {'provider': other.provider, 'model': other.model}
     return {'provider': provider, 'model': value}
+
+
+def _check_reachable(model: dict[str, str], agent: Any) -> None:
+    """Refuse a model on another provider that has no working key (or is down now)."""
+    provider = str((model or {}).get('provider') or '').lower()
+    own = str(getattr(getattr(agent, 'llm', None), 'provider', '') or '').lower()
+    if not provider or provider in (own, 'ollama') or catalog._usable(provider, model.get('model', '')):
+        return
+    raise ValueError(f'{provider} has no working key here (or is down now), so no worker can use '
+                     f'{provider}/{model.get("model", "")}.')
+
+
+def _model_problem(value: str, exc: Exception, choices: list[catalog.Choice]) -> str:
+    near = catalog.close_matches(value, choices)
+    hint = f' Close matches you can use: {", ".join(near)}.' if near else ''
+    return f'{exc}{hint} Swarm (action "models") lists every model you can use.'
+
+
+def pick_model(spec: WorkerSpec, agent: Any, lead: Any, settings: SwarmSettings, *, temporary: bool,
+               choices: list[catalog.Choice]) -> tuple[dict[str, str], str]:
+    """(model, how) for a worker: {} keeps its agent's own model.
+
+    In order: what the lead wrote; a saved agent's own model; the person's
+    pick in Settings, Swarms for this kind of job; the lead agent's helpers'
+    model (its agent page); then picked automatically by kind (a worker that
+    only reads goes to a small model, one that edits keeps the lead's)."""
+    llm = getattr(agent, 'llm', None)
+    lead_llm = getattr(lead, 'llm', None)
+    lead_provider = str(getattr(lead_llm, 'provider', '') or '').lower()
+    value = str(spec.model or '').strip()
+    if value and value.lower() != 'auto':
+        return parse_model(value, llm, choices), 'lead'
+    saved_agent = agent is not None and lead is not None and str(getattr(agent, 'id', '')) != str(getattr(lead, 'id', ''))
+    if saved_agent and not value:
+        return {}, 'agent'
+    if not value:
+        named = str((settings.worker_models or {}).get(spec.kind or 'default') or '').strip()
+        if named:
+            try:
+                return parse_model(named, lead_llm, choices), 'settings'
+            except ValueError:
+                logger.info('The worker model in Settings (%s) cannot be used now', named)
+        helper = str(getattr(lead, 'sub_agent_model', '') or '').strip()
+        if helper:
+            if helper == 'same':
+                return {}, 'agent_page'
+            try:
+                return parse_model(helper, lead_llm, choices), 'agent_page'
+            except ValueError:
+                logger.info("The lead's helpers' model (%s) cannot be used now", helper)
+    found = None
+    if spec.kind:
+        found = catalog.pick_for_kind(choices, spec.kind, lead_provider=lead_provider)
+    elif not spec.may_edit:
+        found = catalog.pick(choices, size='small', tags=('long', 'fast'), prefer=lead_provider)
+    if found is None or (found.provider == lead_provider and found.model == str(getattr(lead_llm, 'model', ''))):
+        return {}, 'auto'
+    return {'provider': found.provider, 'model': found.model}, 'auto'
+
+
+def pick_effort(spec: WorkerSpec, agent: Any, lead: Any, settings: SwarmSettings, model: dict[str, str]) -> str:
+    """The worker's reasoning effort ('' = its agent's own)."""
+    saved_agent = agent is not None and lead is not None and str(getattr(agent, 'id', '')) != str(getattr(lead, 'id', ''))
+    effort = spec.effort
+    if effort == 'auto' or (not effort and not saved_agent):
+        effort = (settings.worker_effort if spec.effort != 'auto' else '') or catalog.kind_effort(spec.kind)
+        if not effort and not spec.may_edit:
+            effort = 'medium'
+    effort = effort if effort in WORKER_EFFORTS else ''
+    if effort and model:
+        note = catalog.note_for(model.get('provider', ''), model.get('model', ''))
+        if note is not None and not note.efforts:
+            return ''  # the model takes no effort setting
+        if note is not None and effort not in note.efforts:
+            effort = note.efforts[-1] if WORKER_EFFORTS.index(effort) > WORKER_EFFORTS.index(note.efforts[-1]) \
+                else note.efforts[0]
+    return effort
 
 
 # ---------------------------------------------------------------------------
@@ -289,6 +494,12 @@ class _Live:
     # Worker chats by worker name, to find the turn running there now.
     chats: dict[str, str] = field(default_factory=dict)
     spent: dict[str, int] = field(default_factory=dict)
+    """Tokens as the budget counts them (see :func:`budget_tokens`), by worker."""
+    raw: dict[str, int] = field(default_factory=dict)
+    """Tokens as the provider reported them, by worker."""
+    cost: dict[str, float] = field(default_factory=dict)
+    capped: dict[str, int] = field(default_factory=dict)
+    """Workers told to wrap up (1) or stopped (2) at their token cap."""
     activity: dict[str, tuple[int, float]] = field(default_factory=dict)
     pairs: dict[tuple[str, str], int] = field(default_factory=dict)
     added: dict[str, int] = field(default_factory=dict)
@@ -298,6 +509,8 @@ class _Live:
     waiters: int = 0
     lead: Any = None
     ctx: Any = None
+    warmed: dict[str, float] = field(default_factory=dict)
+    """When the first worker of each prompt prefix started (see :func:`_prefix_key`)."""
     watchdog: asyncio.Task | None = None
 
     def total_spent(self) -> int:
@@ -546,12 +759,35 @@ async def begin_plan(user_key: str, swarm_id: str, changes: list[dict[str, Any]]
                 if brief != worker.brief:
                     edit['brief'] = brief
             wanted_id = str(change.get('agent_id') or '')
-            if wanted_id or ('role' in change and change['role'] is not None):
+            agent = None
+            if change.get('instructions') is not None:
+                # Made a temporary worker (instructions) or back to a plain part (none).
+                text = str(change['instructions']).strip()
+                if len(text) > INSTRUCTIONS_MAX_CHARS:
+                    raise SwarmError('instructions_too_long',
+                                     f'Instructions hold at most {INSTRUCTIONS_MAX_CHARS} characters.')
+                edit.update({'instructions': text, 'temporary': bool(text)})
+                if text:
+                    agent = lead
+                    edit.update({'agent_id': str(lead.id), 'agent_name': str(lead.name or '')})
+            if agent is None and (wanted_id or ('role' in change and change['role'] is not None)):
                 agent, role = (await _plan_agent_by_id(swarm, team, lead, wanted_id) if wanted_id
                                else await _plan_agent(swarm, team, lead, str(change['role'])))
                 if str(agent.id) != worker.agent_id or role != worker.role:
                     edit.update({'role': role, 'agent_id': str(agent.id), 'agent_name': str(agent.name or ''),
                                  'model': {} if str(agent.id) != worker.agent_id else worker.model})
+                    if str(agent.id) != str(lead.id):
+                        edit.update({'temporary': False, 'instructions': ''})
+            if change.get('model') is not None:
+                runs_as = agent or (lead if (edit.get('agent_id') or worker.agent_id) == str(lead.id) else None)
+                if runs_as is None:
+                    from cognitrix.agents.access import find_visible_agent
+
+                    runs_as = await find_visible_agent(swarm.user_id, agent_id=worker.agent_id) or lead
+                edit['model'] = await _plan_model(swarm, lead, runs_as, worker, str(change['model']))
+            if change.get('effort') is not None:
+                word = _check_effort(change['effort'], worker.name)
+                edit['effort'] = catalog.kind_effort(worker.kind) if word == 'auto' else word
             if edit:
                 edits[worker.name] = edit
         kept = [w for w in workers if w.name not in removed]
@@ -603,6 +839,32 @@ async def begin_plan(user_key: str, swarm_id: str, changes: list[dict[str, Any]]
 
 
 _PLAN_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+async def _plan_model(swarm: SwarmRun, lead: Any, agent: Any, worker: SwarmWorker, value: str) -> dict[str, Any]:
+    """A model the person picked for a part on the plan card ('' or auto: as the plan had it picked)."""
+    word = value.strip()
+    if not word or word.lower() == 'auto':
+        settings = await get_settings(swarm.user_id)
+        choices = catalog.menu(getattr(lead, 'llm', None), rules=provider_rules(settings))
+        spec = WorkerSpec(brief=worker.brief, kind=worker.kind, may_edit=worker.may_edit)
+        model, how = pick_model(spec, agent, lead, settings, temporary=worker.temporary, choices=choices)
+        return {**model, 'picked': how} if model else {}
+    settings = await get_settings(swarm.user_id)
+    rules = provider_rules(settings)
+    choices = catalog.menu(getattr(lead, 'llm', None), rules=rules)
+    try:
+        model = parse_model(word, getattr(agent, 'llm', None), choices)
+        if model and not catalog.allowed(model.get('provider', ''), rules):
+            raise ValueError(f'Your settings keep workers off {model.get("provider")}.')
+        _check_reachable(model, agent)
+        if model and getattr(agent, 'llm', None) is not None:
+            from cognitrix.providers.base import build_turn_llm
+
+            build_turn_llm(agent.llm, model['provider'], model['model'])
+    except ValueError as exc:
+        raise SwarmError('bad_model', f'"{worker.name}": {_model_problem(word, exc, choices)}') from None
+    return {**model, 'picked': 'person'} if model else {}
 
 
 def _plan_lock(swarm_id: str) -> asyncio.Lock:
@@ -777,7 +1039,11 @@ async def _add_rows(swarm: SwarmRun, lead: Any, specs: list[WorkerSpec], *, adde
         await _team_only(swarm, lead, specs)
     names = {w.name for w in existing}
     order = max((w.position for w in existing), default=0)
+    settings = await get_settings(swarm.user_id)
+    rules = provider_rules(settings)
+    choices = catalog.menu(getattr(lead, 'llm', None), rules=rules)
     planned: list[tuple[WorkerSpec, str, Any, dict[str, str], str]] = []
+    extras: dict[str, dict[str, Any]] = {}
     for spec in specs:
         base = slug(spec.name or spec.role, 'worker')
         name, n = base, 1
@@ -788,21 +1054,37 @@ async def _add_rows(swarm: SwarmRun, lead: Any, specs: list[WorkerSpec], *, adde
         agent = spec.agent if spec.agent is not None else lead
         role = spec.role
         if spec.agent is None and role and role.lower() not in ('self', 'copy', 'me') \
-                and not (live and live.inline):
+                and not spec.instructions and not (live and live.inline):
             found = (await find_visible_agent(swarm.user_id, name=role)
                      or await find_visible_agent(swarm.user_id, name=role.title()))
             if found is not None:
                 agent = found
         if role.lower() in ('self', 'copy', 'me'):
             role = ''
+        is_lead = str(getattr(agent, 'id', '')) == str(getattr(lead, 'id', ''))
+        # Made up for this swarm: its own instructions, or a role that is no saved agent.
+        temporary = is_lead and bool(spec.instructions or role)
         try:
-            model = parse_model(spec.model, getattr(agent, 'llm', None))
+            model, how = pick_model(spec, agent, lead, settings, temporary=temporary, choices=choices)
+            if model and not catalog.allowed(model.get('provider', ''), rules):
+                raise ValueError(f'Your settings keep workers off {model.get("provider")}.')
+            _check_reachable(model, agent)
             if model and getattr(agent, 'llm', None) is not None:
                 from cognitrix.providers.base import build_turn_llm
 
                 build_turn_llm(agent.llm, model['provider'], model['model'])
         except ValueError as exc:
-            raise SwarmError('bad_model', f'Worker "{name}": {exc}') from None
+            raise SwarmError('bad_model', f'Worker "{name}": {_model_problem(spec.model, exc, choices)}') from None
+        if model:
+            model = {**model, 'picked': how}
+        effort = pick_effort(spec, agent, lead, settings, model)
+        cap = spec.max_tokens
+        if cap is None:
+            cap = settings.editor_cap if spec.may_edit else settings.reader_cap
+        extras[name] = {
+            'instructions': spec.instructions, 'temporary': temporary, 'kind': spec.kind,
+            'effort': effort, 'tools': list(spec.tools), 'max_tokens': max(0, int(cap or 0)),
+        }
         planned.append((spec, name, agent, model, role))
     for spec, name, _agent, _model, _role in planned:
         unknown = [d for d in spec.depends_on if d not in names or d == name]
@@ -837,7 +1119,7 @@ async def _add_rows(swarm: SwarmRun, lead: Any, specs: list[WorkerSpec], *, adde
             role=role, persona=spec.persona,
             agent_id=str(getattr(agent, 'id', '') or ''), agent_name=str(getattr(agent, 'name', '') or ''),
             model=model, brief=spec.brief, depends_on=list(dict.fromkeys(spec.depends_on)),
-            may_edit=spec.may_edit, position=order, added_by=added_by,
+            may_edit=spec.may_edit, position=order, added_by=added_by, **extras.get(name, {}),
         )
         await row.save()
         rows.append(row)
@@ -854,6 +1136,9 @@ async def _team_only(swarm: SwarmRun, lead: Any, specs: list[WorkerSpec]) -> Non
         # The project has no agents left: never someone from outside it.
         for spec in specs:
             role = str(spec.role or '').strip().lower()
+            if spec.instructions:
+                spec.agent = None
+                continue
             if spec.agent is not None or role not in ('', 'self', 'me', 'copy'):
                 raise SwarmError('not_in_team', 'This project has no agents to give work to now; only copies of the '
                                                 'lead (role "self") can be added.')
@@ -861,6 +1146,10 @@ async def _team_only(swarm: SwarmRun, lead: Any, specs: list[WorkerSpec]) -> Non
         return
     lead_id = str(getattr(lead, 'id', '') or '')
     for spec in specs:
+        if spec.instructions:
+            # A temporary worker made for this part works as the lead does.
+            spec.agent = None
+            continue
         if spec.agent is not None and any(str(a.id) == str(spec.agent.id) for a in team):
             continue
         name, problem = role_for(team, lead, spec.role)
@@ -1099,7 +1388,7 @@ async def _start_ready(live: _Live, swarm: SwarmRun, workers: list[SwarmWorker])
     per_person = int(limits.get('per_person') or ceiling_concurrency())
     budget = int(limits.get('token_budget') or 0)
     by_name = {w.name: w for w in workers}
-    spent = sum(w.tokens for w in workers if w.name not in live.spent) + live.total_spent()
+    spent = sum((w.budget_tokens or w.tokens) for w in workers if w.name not in live.spent) + live.total_spent()
     if budget and spent >= budget and not live.over_budget:
         live.over_budget = True
         await _note(swarm, f'The swarm reached its token budget ({budget:,}). No more workers were started.')
@@ -1119,8 +1408,13 @@ async def _start_ready(live: _Live, swarm: SwarmRun, workers: list[SwarmWorker])
         active = len(live.runs) + len(live.tasks)
         if active >= per_swarm or running_workers(swarm.user_id) >= per_person:
             break
+        key = _prefix_key(worker)
+        if key in live.warmed:
+            delay = max(0.0, WARM_SECONDS - (time.monotonic() - live.warmed[key]))
+        else:
+            live.warmed[key], delay = time.monotonic(), 0.0
         try:
-            await _start_worker(live, swarm, worker, by_name, shares_folder=len(editors) > 1)
+            await _start_worker(live, swarm, worker, by_name, shares_folder=len(editors) > 1, delay=delay)
         except Exception as exc:
             logger.exception('Could not start swarm worker %s', worker.name)
             await _end_worker(worker, 'failed', error=f'Could not start: {exc}')
@@ -1170,22 +1464,51 @@ def worker_brief(swarm: SwarmRun, worker: SwarmWorker, by_name: dict[str, SwarmW
         '- Do what the job needs and no more: stop looking things up once you can answer it well. '
         'Every extra step costs tokens.',
         edit_note or '- You may read the working folders but not change files or run commands.',
-        '- Finish with your complete result as your reply. Begin it with "Summary:" and at most five lines '
-        'that say what you found or did, then the details. The reply is saved for the lead as a file, '
+        '- Finish with your complete result as your reply. Begin it with a short summary block the lead '
+        'can act on without opening the rest:\n'
+        '  Summary:\n'
+        '  Answer: the result in one or two lines.\n'
+        '  Key facts: the points the lead will rely on, each with its source (file, link).\n'
+        '  Confidence: high, medium or low, and why.\n'
+        '  Not done: what you left out or could not check ("nothing" if all done).\n'
+        '  Then a blank line and the details, under headings. The reply is saved for the lead as a file, '
         'so put everything worth keeping in it. Files you save in your scratch folder are kept with it.',
         '- You cannot start workers yourself. If you find a separate job that is needed, add it with '
         'Swarm Team (action "add_work"), or say so in your result.',
     ]
+    if worker.max_tokens:
+        lines.append(f'- You have about {int(worker.max_tokens):,} tokens for this job. Plan for it: read only '
+                     'what the job needs, and you will be told when to wrap up.')
     if board:
         lines.append(
             '- The swarm has a message board (Board tool). Post a finding there when other workers need it '
             'now (not your whole result), ask a question anyone in the swarm may know, or read what others '
             'found before you repeat their work.')
+    already = fetch_cache.seen(str(swarm.folder or ''))
+    if already:
+        lines += ['', '## Already fetched in this swarm',
+                  'Teammates already read these; fetching one again returns the saved copy at no cost:', *already]
     return '\n'.join(lines)
 
 
+# Workers that share a prompt prefix start this far behind the first one, so
+# its prompt is in the provider's cache by the time they send theirs.
+WARM_SECONDS = 2.5
+# Providers that write the cache only where a request marks it, so workers
+# that start together would each pay to write the same prefix.
+CACHE_MARKER_PROVIDERS = frozenset({'anthropic'})
+
+
+def _prefix_key(worker: SwarmWorker) -> str:
+    """Workers with the same key send the same tools and system prompt."""
+    model = _override(worker)
+    return '|'.join((worker.agent_id, worker.instructions if worker.temporary else '', ','.join(worker.tools or []),
+                     worker.kind if worker.temporary else '', model.get('provider', ''), model.get('model', ''),
+                     '1' if worker.may_edit else '0'))
+
+
 async def _start_worker(live: _Live, swarm: SwarmRun, worker: SwarmWorker,
-                        by_name: dict[str, SwarmWorker], *, shares_folder: bool) -> None:
+                        by_name: dict[str, SwarmWorker], *, shares_folder: bool, delay: float = 0.0) -> None:
     await SwarmWorker.update_one({'id': worker.id}, {
         'status': 'running', 'started_at': worker.started_at or now_iso(), 'attempts': worker.attempts + 1,
     })
@@ -1222,6 +1545,8 @@ async def _start_worker(live: _Live, swarm: SwarmRun, worker: SwarmWorker,
         'depth': agent_chats.depth_of(lead_session) + 1 if lead_session is not None else 1,
         'report_back': False, 'exchanges': 1,
         'via': 'swarm', 'swarm_id': str(swarm.id), 'worker': worker.name, 'role': worker.role,
+        # Personal tools the lead gave this worker by name (swarms/tool_sets.py).
+        'keep_tools': tool_sets.named_personal(worker.tools),
     }
     session = await agent_chats.create_chat(swarm.user_id, agent, started_by, folders=folders,
                                             caller_limit=await _caller_limit(swarm))
@@ -1257,7 +1582,26 @@ async def _start_worker(live: _Live, swarm: SwarmRun, worker: SwarmWorker,
     worker.worktree = tree or worker.worktree
     text = worker_brief(swarm, worker, by_name, edit_note=edit_note, decisions=decisions, board=True)
     # A worker that may not edit only looks at the lead's PC, read only.
-    _run_chat_turn(live, swarm, worker, agent, session, text, device='' if worker.may_edit else pc)
+    device = '' if worker.may_edit else pc
+    provider = _override(worker).get('provider') or str(getattr(getattr(agent, 'llm', None), 'provider', '') or '')
+    if provider.lower() not in CACHE_MARKER_PROVIDERS:
+        delay = 0.0  # caches on its own as requests come in: nothing to wait for
+    if delay <= 0:
+        _run_chat_turn(live, swarm, worker, agent, session, text, device=device)
+        return
+
+    async def later() -> None:
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            live.tasks.pop(worker.name, None)
+            await asyncio.shield(_worker_turn_ended(str(swarm.id), worker.name, 'stopped', ''))
+            raise
+        live.tasks.pop(worker.name, None)
+        _run_chat_turn(live, swarm, worker, agent, session, text, device=device)
+
+    # Counts as running (it holds its slot) while it waits.
+    live.tasks[worker.name] = _spawn(later())
 
 
 async def _board_decisions(swarm: SwarmRun) -> list[str]:
@@ -1317,12 +1661,161 @@ def _note_stand_in(worker: SwarmWorker, stand_in: Any, why: str) -> dict[str, An
     return new
 
 
+# ---------------------------------------------------------------------------
+# What a worker runs as
+# ---------------------------------------------------------------------------
+
+# No worker name in it: workers of one fan-out share it word for word, so it
+# is read from the prompt cache after the first of them.
+LEAN_PROMPT = (
+    'You are a worker that {lead} made for one job in a swarm. You are not a saved agent: '
+    'you exist for this job only and act for {lead}, with its access.\n\n'
+    '## Your instructions\n{instructions}'
+)
+
+
+def worker_agent(agent: Any, worker: SwarmWorker, lead: Any = None) -> Any:
+    """The agent a worker's turn runs as: its tools cut down to what the lead
+    gave it (never personal tools unless named), its effort set, and for a
+    temporary worker a short prompt of its own in place of the lead's."""
+    if agent is None:
+        return agent
+    update: dict[str, Any] = {}
+    tools, _missing = tool_sets.select(list(getattr(agent, 'tools', None) or []), worker.tools,
+                                       kind=worker.kind, may_edit=worker.may_edit, temporary=worker.temporary)
+    if len(tools) != len(getattr(agent, 'tools', None) or []):
+        update['tools'] = tools
+    if worker.temporary:
+        lines = [worker.instructions or '']
+        if not worker.instructions:
+            lines = [f'Your role: {worker.role}.' if worker.role else 'Do the job you are given.']
+        if worker.persona:
+            lines.append(worker.persona)
+        lead_name = str(getattr(lead, 'name', '') or getattr(agent, 'name', '') or 'the lead')
+        update['system_prompt'] = LEAN_PROMPT.format(lead=lead_name, instructions='\n'.join(lines).strip())
+        update['sub_agents'] = []
+    llm = getattr(agent, 'llm', None)
+    if worker.effort and llm is not None and getattr(llm, 'reasoning_effort', '') != worker.effort:
+        try:
+            update['llm'] = llm.model_copy(update={'reasoning_effort': worker.effort})
+        except Exception:
+            logger.debug('Could not set the effort of worker %s', worker.name, exc_info=True)
+    return agent.model_copy(update=update) if update else agent
+
+
+def _override(worker: SwarmWorker) -> dict[str, str]:
+    """The model a worker's turn switches to; {} for its agent's own (also
+    when a stand-in or a fallback already decided the model)."""
+    model = dict(worker.model or {})
+    if model.get('instead_of') or model.get('fallback') or not model.get('provider') or not model.get('model'):
+        return {}
+    return {'provider': str(model['provider']), 'model': str(model['model'])}
+
+
+def _set_override(agent: Any, model: dict[str, str], effort: str = '') -> None:
+    from cognitrix.providers.base import build_turn_llm, turn_llm_override
+
+    llm = getattr(agent, 'llm', None)
+    if not model or llm is None:
+        turn_llm_override.set(None)
+        return
+    picked = build_turn_llm(llm, model['provider'], model['model'])
+    if effort and hasattr(picked, 'model_copy'):
+        picked = picked.model_copy(update={'reasoning_effort': effort})
+    turn_llm_override.set((llm.id, picked))
+
+
+def _ratio(entry: dict[str, float] | None, key: str, default: float) -> float:
+    if not entry or not entry.get('prompt'):
+        return default
+    value = entry.get(key)
+    return float(value) / float(entry['prompt']) if value is not None else default
+
+
+def budget_tokens(usage: dict, provider: str, model: str, lead_llm: Any = None) -> tuple[int, int, float]:
+    """(raw tokens, budget tokens, dollars) for one model call.
+
+    Raw is what the provider reported. The budget counts cache reads at what
+    they cost next to fresh input (a tenth on Claude) and a worker on another
+    model at its price next to the lead's model, so a budget means the same
+    whichever models the workers use. Dollars are 0 when the price is unknown."""
+    try:
+        prompt = max(0, int(usage.get('prompt_tokens') or 0))
+        out = max(0, int(usage.get('completion_tokens') or 0))
+        read = min(prompt, max(0, int(usage.get('cached_tokens') or 0)))
+        written = min(prompt - read, max(0, int(usage.get('cache_write_tokens') or 0)))
+    except (TypeError, ValueError):
+        return 0, 0, 0.0
+    raw = prompt + out
+    entry = catalog.price_of(provider, model) if provider and model else None
+    read_weight = _ratio(entry, 'cache_read', 0.1)
+    write_weight = _ratio(entry, 'cache_write', 1.0)
+    fresh = prompt - read - written
+    weighted = fresh + read * read_weight + written * write_weight + out
+    lead_entry = None
+    if lead_llm is not None:
+        lead_entry = catalog.price_of(str(getattr(lead_llm, 'provider', '') or ''),
+                                      str(getattr(lead_llm, 'model', '') or ''))
+    if entry and lead_entry and lead_entry.get('prompt') and entry.get('prompt'):
+        weighted *= float(entry['prompt']) / float(lead_entry['prompt'])
+    dollars = 0.0
+    if entry:
+        dollars = (fresh * entry['prompt'] + read * entry.get('cache_read', entry['prompt'])
+                   + written * entry.get('cache_write', entry['prompt']) + out * entry['completion'])
+    return raw, int(round(weighted)), dollars
+
+
+WRAP_UP_AT = 0.8
+STOP_AT = 1.25
+WRAP_UP_NOTE = ('You have used most of the tokens set aside for your job ({used:,} of {cap:,}). Stop looking things '
+                'up now: finish with your complete result from what you have (begin with "Summary:") and say what '
+                'is left undone.')
+
+
+def _counter(live: _Live, swarm: SwarmRun, worker: SwarmWorker):
+    """The usage sink of a worker's turns: counts its tokens and cost, and
+    keeps it near its token cap (told to wrap up at 80%, stopped at 125%)."""
+    name = worker.name
+    swarm_id = str(swarm.id)
+    cap = int(worker.max_tokens or 0)
+    live.spent.setdefault(name, worker.budget_tokens or worker.tokens)
+    live.raw.setdefault(name, worker.tokens)
+    live.cost.setdefault(name, worker.cost)
+
+    def count(usage: dict) -> None:
+        from cognitrix import usage as usage_mod
+
+        provider, model = usage_mod.current_model()
+        raw, weighted, dollars = budget_tokens(usage or {}, provider, model, getattr(live.lead, 'llm', None))
+        live.raw[name] = live.raw.get(name, 0) + raw
+        live.spent[name] = live.spent.get(name, 0) + weighted
+        live.cost[name] = live.cost.get(name, 0.0) + dollars
+        if not cap:
+            return
+        used = live.spent[name]
+        state = live.capped.get(name, 0)
+        if state < 1 and cap * WRAP_UP_AT <= used < cap * STOP_AT:
+            live.capped[name] = 1
+            _tell_worker(swarm_id, name, WRAP_UP_NOTE.format(used=used, cap=cap))
+        elif state < 2 and used >= cap * STOP_AT:
+            # Past the stop line (one big step can cross both lines at once).
+
+            live.capped[name] = 2
+            run = _run_of(live, name)
+            stop = getattr(run, 'stop', None)
+            if callable(stop):
+                asyncio.get_running_loop().call_soon(stop)
+
+    return count
+
+
 def _run_chat_turn(live: _Live, swarm: SwarmRun, worker: SwarmWorker, agent: Any, session: Any, text: str,
                    *, device: str = '') -> None:
     from cognitrix.sessions import agent_chats
     from cognitrix.tools.utils import HostProcessMode, ToolExecutionContext, signed_in_host_process_mode
 
     swarm_id, name = str(swarm.id), worker.name
+    agent = worker_agent(agent, worker, live.lead)
     stand_in, why, failure = _stand_in(agent, look_only=not worker.may_edit)
     if stand_in is None:
         live.runs[name] = _Failure(failure)
@@ -1332,27 +1825,20 @@ def _run_chat_turn(live: _Live, swarm: SwarmRun, worker: SwarmWorker, agent: Any
     if noted is not None:
         _spawn(SwarmWorker.update_one({'id': worker.id}, {'model': noted}))
     agent = stand_in
-    # A stand-in model is the agent's model for the turn already.
-    model = {} if (worker.model or {}).get('instead_of') else dict(worker.model or {})
-
-    def count(usage: dict) -> None:
-        try:
-            used = int(usage.get('prompt_tokens') or 0) + int(usage.get('completion_tokens') or 0)
-        except (TypeError, ValueError):
-            used = 0
-        live.spent[name] = live.spent.get(name, 0) + max(0, used)
+    model = _override(worker)
+    count = _counter(live, swarm, worker)
 
     def setup() -> float:
         from cognitrix import usage
-        from cognitrix.providers.base import build_turn_llm, turn_llm_override
+        from cognitrix.providers.base import turn_reasoning_effort
 
         usage.set_sink(count)
         # An editor without a copy of its own shares the folder: file by file turns.
         file_turns.current.set(_editor(swarm_id, worker, shares=not worker.worktree))
         # Set either way: this turn may have been started from another worker's context.
-        turn_llm_override.set(
-            (agent.llm.id, build_turn_llm(agent.llm, model['provider'], model['model']))
-            if model and getattr(agent, 'llm', None) is not None else None)
+        _set_override(agent, model, worker.effort)
+        turn_reasoning_effort.set(worker.effort or None)
+        fetch_cache.current.set(str(swarm.folder or ''))
         return worker_timeout()
 
     async def done(status: str, reply: str) -> None:
@@ -1364,7 +1850,6 @@ def _run_chat_turn(live: _Live, swarm: SwarmRun, worker: SwarmWorker, agent: Any
         device=device or None, device_read_only=bool(device),
         read_only=not worker.may_edit,
     )
-    live.spent.setdefault(name, worker.tokens)
     run = agent_chats.run_in_background(
         swarm.user_id, agent, session, text, on_done=done, setup=setup, tool_context=ctx, swarm_id=swarm_id)
     live.runs[name] = run
@@ -1473,8 +1958,16 @@ async def _worker_folders(swarm: SwarmRun, worker: SwarmWorker, by_name: dict[st
 # A worker's turn ended
 # ---------------------------------------------------------------------------
 
-def split_summary(reply: str) -> str:
-    """The "Summary:" lines a worker's reply starts with, else its opening."""
+def summary_room(workers: int) -> int:
+    """How long one worker's summary may be: shorter as the swarm grows, so
+    the whole report stays near REPORT_SUMMARY_CHARS."""
+    if workers <= 0:
+        return SUMMARY_MAX_CHARS
+    return max(SUMMARY_MIN_CHARS, min(SUMMARY_MAX_CHARS, REPORT_SUMMARY_CHARS // workers))
+
+
+def split_summary(reply: str, limit: int = SUMMARY_MAX_CHARS) -> str:
+    """The "Summary:" block a worker's reply starts with, else its opening."""
     text = reply.strip()
     match = re.search(r'(?im)^\s*(?:#+\s*)?\**summary\**\s*:?\**\s*', text)
     if match and match.start() < 400:
@@ -1484,7 +1977,12 @@ def split_summary(reply: str) -> str:
         if heading_alone and len(block) < 40 and len(rest.strip()) > len(block):
             block = rest.strip()
         text = block
-    return text[:SUMMARY_MAX_CHARS].strip()
+    if len(text) > limit:
+        cut = text[:limit]
+        # End on a whole line where one is near.
+        line_end = cut.rfind('\n')
+        text = (cut[:line_end] if line_end > limit * 0.6 else cut).rstrip() + ' …'
+    return text.strip()
 
 
 def _strip_think(text: str) -> str:
@@ -1506,10 +2004,20 @@ async def _worker_turn_ended(swarm_id: str, name: str, status: str, reply: str) 
     worker = await SwarmWorker.find_one({'swarm_id': swarm_id, 'name': name})
     if swarm is None or worker is None:
         return
-    tokens = live.spent.get(name, worker.tokens)
+    tokens = live.raw.get(name, worker.tokens)
+    spent = {'tokens': tokens, 'budget_tokens': live.spent.get(name, worker.budget_tokens),
+             'cost': round(live.cost.get(name, worker.cost), 6)}
     reply = _strip_think(reply)
     error = ''
-    if status == 'error':
+    capped = live.capped.get(name, 0) >= 2
+    if capped and status == 'stopped':
+        # Stopped at its token cap, not by anyone: what it wrote so far is its result.
+        reply = reply or await _last_words(worker)
+        status = 'complete' if reply else 'error'
+        error = '' if reply else f'Stopped at its token cap ({int(worker.max_tokens):,}) before it wrote a result.'
+        if reply:
+            reply = f'{reply}\n\n(Cut short at its token cap of {int(worker.max_tokens):,} tokens.)'
+    elif status == 'error':
         error = _run_error(run) or 'The worker failed before it replied.'
     elif status == 'complete' and not reply:
         status, error = 'error', 'The worker ended without a reply.'
@@ -1517,13 +2025,25 @@ async def _worker_turn_ended(swarm_id: str, name: str, status: str, reply: str) 
     if status == 'error' and _RATE_LIMIT.search(error) and worker.attempts <= RATE_LIMIT_RETRIES \
             and swarm.status == 'running' and not live.inline:
         delay = RATE_LIMIT_DELAYS[min(worker.attempts - 1, len(RATE_LIMIT_DELAYS) - 1)]
-        await SwarmWorker.update_one({'id': worker.id}, {'tokens': tokens, 'error': error[:1000]})
+        await SwarmWorker.update_one({'id': worker.id}, {**spent, 'error': error[:1000]})
         _spawn(_retry_later(swarm_id, name, delay))
         return
 
+    if status == 'error' and not capped and _override(worker) and not live.inline and swarm.status == 'running' \
+            and not live.raw.get(name):
+        # The model picked for it failed before it did anything (retired, no
+        # credit, a key taken away): once more on its agent's own model.
+        picked = _override(worker)
+        why = f'{picked["provider"]}/{picked["model"]} failed ({error[:160]})'
+        worker.model = {'fallback': why}
+        await SwarmWorker.update_one({'id': worker.id}, {**spent, 'model': worker.model, 'error': ''})
+        if await _continue_chat(live, swarm, worker, 'Your model failed before you started. Do the job above now '
+                                                     'and finish with your complete result.'):
+            return
+
     if status == 'complete' and swarm.review and swarm.status == 'running':
         rounds = int((worker.review or {}).get('rounds') or 0)
-        await SwarmWorker.update_one({'id': worker.id}, {'status': 'reviewing', 'tokens': tokens})
+        await SwarmWorker.update_one({'id': worker.id}, {'status': 'reviewing', **spent})
         verdict, notes = await _review(swarm, worker, reply)
         review = {'verdict': verdict, 'notes': notes[:2000], 'rounds': rounds + 1}
         await SwarmWorker.update_one({'id': worker.id}, {'review': review})
@@ -1534,8 +2054,8 @@ async def _worker_turn_ended(swarm_id: str, name: str, status: str, reply: str) 
     if status == 'complete':
         path = await asyncio.to_thread(_save_result, swarm, worker, reply)
         changes: dict[str, Any] = {
-            'status': 'done', 'summary': split_summary(reply), 'result_path': path, 'error': '',
-            'tokens': tokens, 'finished_at': now_iso(), 'stalled': False,
+            'status': 'done', 'summary': split_summary(reply, summary_room(len(await workers_of(swarm_id)))), 'result_path': path, 'error': '',
+            **spent, 'finished_at': now_iso(), 'stalled': False,
         }
         if worker.worktree and not worker.worktree.get('merged'):
             try:
@@ -1551,7 +2071,7 @@ async def _worker_turn_ended(swarm_id: str, name: str, status: str, reply: str) 
         await SwarmWorker.update_one({'id': worker.id}, {
             'status': 'stopped' if status == 'stopped' else 'failed',
             'error': '' if status == 'stopped' else error[:1000],
-            'tokens': tokens, 'finished_at': now_iso(), 'stalled': False,
+            **spent, 'finished_at': now_iso(), 'stalled': False,
         })
     changes = {'tokens': sum(w.tokens for w in await workers_of(swarm_id))}
     if swarm.status == 'running':
@@ -1562,6 +2082,21 @@ async def _worker_turn_ended(swarm_id: str, name: str, status: str, reply: str) 
     for other_id, other in list(_LIVE.items()):
         if other_id != swarm_id and other.user_key == live.user_key:
             _spawn(_advance(other_id))
+
+
+async def _last_words(worker: SwarmWorker) -> str:
+    """The last reply a worker wrote in its chat (a turn stopped part way)."""
+    if not worker.chat_id:
+        return ''
+    try:
+        from cognitrix.sessions.agent_chats import last_reply
+        from cognitrix.sessions.base import Session
+
+        session = await Session.get(worker.chat_id)
+        return _strip_think(last_reply(session) or '') if session is not None else ''
+    except Exception:
+        logger.debug('Could not read the last reply of worker %s', worker.name, exc_info=True)
+        return ''
 
 
 def _run_error(run: Any) -> str:
@@ -1684,13 +2219,7 @@ async def _run_inline(live: _Live, swarm: SwarmRun, worker: SwarmWorker, text: s
 
     name = worker.name
     status, chunks = 'complete', []
-
-    def count(used: dict) -> None:
-        try:
-            total = int(used.get('prompt_tokens') or 0) + int(used.get('completion_tokens') or 0)
-        except (TypeError, ValueError):
-            total = 0
-        live.spent[name] = live.spent.get(name, 0) + max(0, total)
+    count = _counter(live, swarm, worker)
 
     async def capture(payload=None, *args, **kwargs) -> None:
         if isinstance(payload, dict) and payload.get('type') != 'tool' and payload.get('content'):
@@ -1706,10 +2235,10 @@ async def _run_inline(live: _Live, swarm: SwarmRun, worker: SwarmWorker, text: s
         tools = [t for t in (getattr(lead, 'tools', None) or [])
                  if str(getattr(t, 'category', '')).lower() not in SWARM_TOOL_CATEGORIES]
         update: dict[str, Any] = {'tools': tools}
-        if worker.role or worker.persona:
+        if (worker.role or worker.persona) and not worker.temporary:
             extra = '\n\n## Your role in this job\n' + ' '.join(x for x in (worker.role, worker.persona) if x)
             update['system_prompt'] = (getattr(lead, 'system_prompt', '') or '') + extra
-        agent = lead.model_copy(update=update)
+        agent = worker_agent(lead.model_copy(update=update), worker, lead)
         # A lead on a coding CLI that can't run here: the same stand-in model as chat workers.
         stand_in, why, failure = _stand_in(agent, look_only=not worker.may_edit)
         if stand_in is None:
@@ -1727,13 +2256,12 @@ async def _run_inline(live: _Live, swarm: SwarmRun, worker: SwarmWorker, text: s
                                       folders=read_only(ctx.folders) if ctx.folders else ())
         usage.set_sink(count)  # this task has its own copy of the context
         file_turns.current.set(_editor(str(swarm.id), worker, shares=True))
-        from cognitrix.providers.base import build_turn_llm, turn_llm_override
+        from cognitrix.providers.base import turn_reasoning_effort
 
-        model = {} if (worker.model or {}).get('instead_of') else dict(worker.model or {})
         # Set either way: this task may have been started from another worker's context.
-        turn_llm_override.set(
-            (lead.llm.id, build_turn_llm(lead.llm, model['provider'], model['model']))
-            if model and getattr(lead, 'llm', None) is not None else None)
+        _set_override(agent, _override(worker), worker.effort)
+        turn_reasoning_effort.set(worker.effort or None)
+        fetch_cache.current.set(str(swarm.folder or ''))
         session = Session(agent_id=str(getattr(lead, 'id', '') or ''), user_id=swarm.user_id or None)
         await asyncio.wait_for(
             session(text, agent, 'task', True, capture, {}, save_history=False, tool_context=ctx,
@@ -1914,11 +2442,15 @@ def ledger(swarm: SwarmRun, workers: list[SwarmWorker]) -> dict[str, Any]:
     for w in workers:
         counts[w.status] = counts.get(w.status, 0) + 1
     live = _LIVE.get(str(swarm.id))
-    tokens = sum((live.spent.get(w.name, w.tokens) if live else w.tokens) for w in workers)
+    tokens = sum((live.raw.get(w.name, w.tokens) if live else w.tokens) for w in workers)
+    budget = sum((live.spent.get(w.name, w.budget_tokens or w.tokens) if live else (w.budget_tokens or w.tokens))
+                 for w in workers)
+    cost = sum((live.cost.get(w.name, w.cost) if live else w.cost) for w in workers)
     return {
         'total': len(workers), **counts,
         'stalled': [w.name for w in workers if w.stalled and w.status == 'running'],
-        'tokens': tokens, 'token_budget': int((swarm.limits or {}).get('token_budget') or 0),
+        'tokens': tokens, 'budget_tokens': budget, 'cost': round(cost, 4),
+        'token_budget': int((swarm.limits or {}).get('token_budget') or 0),
         'finished': all(w.status in ENDED for w in workers),
     }
 
@@ -1932,18 +2464,41 @@ def _ledger_line(state: dict[str, Any]) -> str:
     if state['stalled']:
         parts.append(f'stalled: {", ".join(state["stalled"])}')
     parts.append(f'{state["tokens"]:,} tokens used')
+    if state.get('cost'):
+        parts.append(f'about ${state["cost"]:.2f}')
     return ', '.join(parts)
 
 
-def report_text(swarm: SwarmRun, workers: list[SwarmWorker], fresh: list[SwarmWorker], *, prefix: str = '') -> str:
+def _ran_on(worker: SwarmWorker) -> str:
+    """' [model, effort]' when a worker ran on a model or effort of its own."""
+    model = dict(worker.model or {})
+    bits = []
+    if model.get('model') and not model.get('fallback'):
+        bits.append(str(model['model']))
+    elif model.get('fallback'):
+        bits.append('its own model (the picked one failed)')
+    if worker.effort:
+        bits.append(f'{worker.effort} effort')
+    return f' [{", ".join(bits)}]' if bits else ''
+
+
+def report_text(swarm: SwarmRun, workers: list[SwarmWorker], fresh: list[SwarmWorker], *, prefix: str = '',
+                digest: str = '') -> str:
     state = ledger(swarm, workers)
     lines = [f'{prefix}Swarm "{swarm.title}" (swarm id {swarm.id}) report: {_ledger_line(state)}.']
     for note in swarm.notes or []:
         lines.append(f'Note: {note}')
+    if digest:
+        # Many results at once: one merged digest, then who did what.
+        lines.append('### What the workers found (merged)\n' + digest)
+        lines.append('### Workers\n' + '\n'.join(
+            f'- {w.name}: {w.status}' + (f' ({w.error[:120]})' if w.status != 'done' and w.error else '')
+            for w in fresh))
+        fresh = []
     for w in fresh:
         role = f' ({w.role})' if w.role else ''
         if w.status == 'done':
-            head = f'### {w.name}{role}: done'
+            head = f'### {w.name}{role}: done{_ran_on(w)}'
             extra = []
             if (w.review or {}).get('verdict') == 'revise':
                 extra.append('the reviewer still had doubts: ' + str(w.review.get('notes') or '')[:300])
@@ -1965,8 +2520,9 @@ def report_text(swarm: SwarmRun, workers: list[SwarmWorker], fresh: list[SwarmWo
                      f'{swarm.judge.get("verdict") or ""}')
     if state['finished']:
         lines.append(
-            'Every worker has ended. Each summary is short on purpose: read a full result with Swarm '
-            '(action "result", worker name) where it matters, check the claims you will rely on, send weak '
+            'Every worker has ended. Each summary is short on purpose: read only the part of a result you need '
+            'with Swarm (action "result", worker name, find="a phrase" or section="a heading"), or all of it where '
+            'it matters, check the claims you will rely on, send weak '
             'parts back with Swarm (action "message"), then give the person one combined answer. '
             'Do not reply only to acknowledge this report.')
     else:
@@ -1984,7 +2540,8 @@ async def _take_report(swarm: SwarmRun, workers: list[SwarmWorker], *, prefix: s
     fresh = [w for w in workers if w.status in ENDED and w.name not in (swarm.reported or [])]
     if not fresh and not swarm.notes:
         return None
-    text = report_text(swarm, workers, fresh, prefix=REPORT_PREFIX if prefix is None else prefix)
+    digest = await _digest(swarm, fresh) if len([w for w in fresh if w.status == 'done']) > DIGEST_OVER else ''
+    text = report_text(swarm, workers, fresh, prefix=REPORT_PREFIX if prefix is None else prefix, digest=digest)
     try:
         from cognitrix.board.service import post_line, swarm_open_items
 
@@ -2013,6 +2570,37 @@ async def _take_report(swarm: SwarmRun, workers: list[SwarmWorker], *, prefix: s
     await SwarmRun.update_one({'id': swarm.id}, {'reported': reported, 'notes': []})
     swarm.reported, swarm.notes = reported, []
     return text
+
+
+DIGEST_PROMPT = (
+    'You merge the results of many workers of one job into one digest for the agent that leads them. '
+    'Keep every distinct finding with the worker name(s) in brackets and its source, drop repeats, '
+    'put conflicts side by side, and list what was not done. Plain lines, no preamble, at most {room} characters.'
+)
+
+
+async def _digest(swarm: SwarmRun, fresh: list[SwarmWorker]) -> str:
+    """Many summaries merged into one by a small model; '' when that failed
+    (the report then lists each summary as usual)."""
+    done = [w for w in fresh if w.status == 'done']
+    if not done:
+        return ''
+    try:
+        from cognitrix.providers.side import background_llm, side_llm
+
+        live = _LIVE.get(str(swarm.id))
+        lead = (live.lead if live is not None else None) or await _lead_agent(swarm)
+        llm, _why = background_llm(getattr(lead, 'llm', None))
+        llm = side_llm(llm) if llm is not None else None
+        if llm is None:
+            return ''
+        body = '\n\n'.join(f'## {w.name}\n{w.summary or "(no summary)"}' for w in done)
+        room = REPORT_SUMMARY_CHARS // 2
+        text = await _with_owner(swarm, lambda: _ask(llm, DIGEST_PROMPT.format(room=room), body))
+        return str(text or '')[:room].strip()
+    except Exception:
+        logger.debug('Could not merge the summaries of swarm %s', swarm.id, exc_info=True)
+        return ''
 
 
 async def _deliver(swarm: SwarmRun, text: str) -> None:
@@ -2338,8 +2926,48 @@ async def _revive(swarm: SwarmRun) -> _Live | None:
     return live
 
 
-async def read_result(user_key: str, swarm_id: str, name: str, *, file: str = '', offset: int = 0) -> str:
-    """A worker's full result (or another file it left), a page at a time."""
+def find_in(text: str, phrase: str, *, around: int = 600, most: int = 6) -> str:
+    """The passages of ``text`` around each place ``phrase`` is (case ignored)."""
+    phrase = phrase.strip()
+    if not phrase:
+        return ''
+    spans: list[tuple[int, int]] = []
+    for match in re.finditer(re.escape(phrase), text, flags=re.IGNORECASE):
+        start, end = max(0, match.start() - around), min(len(text), match.end() + around)
+        if spans and start <= spans[-1][1]:
+            spans[-1] = (spans[-1][0], end)
+        else:
+            spans.append((start, end))
+        if len(spans) >= most:
+            break
+    return '\n\n[…]\n\n'.join(text[a:b].strip() for a, b in spans)
+
+
+def section_of(text: str, heading: str) -> str:
+    """The text under the markdown heading that best matches ``heading``."""
+    wanted = heading.strip().lower().lstrip('#').strip()
+    rows = list(re.finditer(r'(?m)^(#{1,6})\s+(.+?)\s*$', text))
+    for i, row in enumerate(rows):
+        if wanted and wanted in row.group(2).strip().lower():
+            level = len(row.group(1))
+            end = len(text)
+            for later in rows[i + 1:]:
+                if len(later.group(1)) <= level:
+                    end = later.start()
+                    break
+            return text[row.start():end].strip()
+    return ''
+
+
+def _headings(text: str) -> list[str]:
+    return [m.group(2).strip() for m in re.finditer(r'(?m)^(#{1,6})\s+(.+?)\s*$', text)][:30]
+
+
+async def read_result(user_key: str, swarm_id: str, name: str, *, file: str = '', offset: int = 0,
+                      find: str = '', section: str = '') -> str:
+    """A worker's full result (or another file it left), a page at a time;
+    with ``find`` only the passages around a phrase, with ``section`` one
+    heading's text, so the lead reads only what it needs."""
     swarm = await get_swarm(user_key, swarm_id)
     worker = await find_worker(swarm_id, name) if swarm is not None else None
     if swarm is None or worker is None:
@@ -2355,6 +2983,15 @@ async def read_result(user_key: str, swarm_id: str, name: str, *, file: str = ''
             raise SwarmError('no_result', f'"{worker.name}" has no result yet ({state}).')
         target = Path(worker.result_path)
     offset = max(0, int(offset or 0))
+    if find or section:
+        whole = await asyncio.to_thread(_read_text, str(target), 2_000_000, 0)
+        part = find_in(whole, find) if find else section_of(whole, section)
+        if part:
+            return part[:RESULT_READ_CHARS]
+        what = f'"{find}"' if find else f'a heading like "{section}"'
+        heads = _headings(whole)
+        return (f'The result of "{worker.name}" has no {what}.'
+                + (f' Its headings: {"; ".join(heads)}.' if heads else ''))
     text = await asyncio.to_thread(_read_text, str(target), RESULT_READ_CHARS + 1, offset)
     if not text and offset == 0:
         raise SwarmError('no_result', f'The result of "{worker.name}" could not be read.')
@@ -2433,13 +3070,23 @@ def public_worker(worker: SwarmWorker, live: _Live | None = None, *, full_brief:
         'id': str(worker.id), 'name': worker.name, 'role': worker.role,
         'agent_id': worker.agent_id, 'agent_name': worker.agent_name,
         'model': (worker.model or {}).get('model') or '',
+        'provider': (worker.model or {}).get('provider') or '',
+        # How its model was chosen: lead, settings, agent_page or auto.
+        'model_picked': (worker.model or {}).get('picked') or '',
         # Its agent's coding CLI could not run here: it worked on this model instead.
         'instead_of': (worker.model or {}).get('instead_of') or '',
+        # The model picked for it failed at once: it ran on its agent's own model.
+        'fallback': (worker.model or {}).get('fallback') or '',
+        'effort': worker.effort, 'kind': worker.kind, 'temporary': worker.temporary,
+        'instructions': worker.instructions if full_brief else worker.instructions[:300],
+        'tools': list(worker.tools or []), 'max_tokens': worker.max_tokens,
+        'cost': round(live.cost.get(worker.name, worker.cost) if live else worker.cost, 4),
+        'capped': bool(live and live.capped.get(worker.name)),
         # A plan's card edits the job, so it gets all of it, not a preview.
         'brief': worker.brief if full_brief else worker.brief[:600], 'depends_on': list(worker.depends_on or []),
         'may_edit': worker.may_edit, 'status': worker.status, 'stalled': bool(worker.stalled),
         'chat_id': worker.chat_id, 'summary': worker.summary, 'error': worker.error,
-        'tokens': live.spent.get(worker.name, worker.tokens) if live else worker.tokens,
+        'tokens': live.raw.get(worker.name, worker.tokens) if live else worker.tokens,
         'review': (worker.review or {}).get('verdict') or '',
         'changed': len(tree.get('changed') or []), 'branch': tree.get('branch') or '',
         'merged': bool(tree.get('merged')), 'added_by': worker.added_by,
@@ -2603,7 +3250,6 @@ async def recover() -> int:
         for worker in workers:
             if worker.status not in ('running', 'reviewing'):
                 continue
-            live.spent[worker.name] = worker.tokens
             resumed = bool(worker.chat_id) and await _continue_chat(
                 live, swarm, worker,
                 'The app restarted while you were working. Carry on with the job above from where you were '

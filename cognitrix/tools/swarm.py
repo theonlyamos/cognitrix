@@ -118,6 +118,10 @@ async def _team_roles(current: Any, user_key: str, lead: Any, specs: list[Any]) 
                                     'now. Do the work yourself, or ask the person to add agents to the project.')
     lead_id = str(getattr(lead, 'id', '') or '')
     for spec in specs:
+        if spec.instructions:
+            # A temporary worker made for this part: it works as the lead does.
+            spec.agent = None
+            continue
         name, problem = role_for(agents, lead, spec.role)
         if problem:
             raise SwarmError('not_in_team', problem)
@@ -154,6 +158,11 @@ async def spawn_workers(
     review: bool = False,
     wait: str = 'all',
     plan: bool = False,
+    instructions: str = '',
+    effort: str = '',
+    tools: list[str] | str | None = None,
+    kind: str = '',
+    max_tokens: int | None = None,
     *, parent=None,
 ) -> ToolOutcome:
     """Start a swarm: workers that each do one part of a bigger job at the same time, each in its own chat
@@ -163,13 +172,23 @@ async def spawn_workers(
     Call it one of three ways: workers=[...] for separate parts; items=[...] with brief="... {item} ..." for
     the same job per item; attempts=3 with brief="..." to give one job to several workers and have a judge
     pick the best. Workers are read-only unless a worker sets may_edit.
+    A worker can be a saved agent (role = its name), a copy of you (no role), or a temporary worker you make up
+    for this job: give it instructions, and pick its model, effort and tools. Pick per job: kind="extract" or
+    "research" runs on a cheap small model, "review" or "reason" on a large one from another maker than yours,
+    "code" on a medium coding model. Leave model and effort out and they are picked from kind. Swarm (action
+    "models") lists every model you can use, with prices.
 
-    :param workers: Separate parts, a list of objects: brief (required; the worker sees nothing else, so give the goal, the files or sources, what is known, exactly what to send back and what not to do), name, role (a saved agent's name from List Agents, or any made-up role such as "skeptical reviewer" for a copy of you), persona (one line), model ("fast" or "provider/model"), may_edit (true lets it change files), depends_on (names of workers that must finish first; it is given their summaries).
+    :param workers: Separate parts, a list of objects: brief (required; the worker sees nothing else, so give the goal, the files or sources, what is known, exactly what to send back and what not to do), name, role (a saved agent's name from List Agents, or a made-up role), instructions (makes it a temporary worker: who it is and how it works, in place of your own prompt), kind (research, extract, code, review, write, vision or reason), model ("auto", "small", "medium", "large", "same" for yours, or "provider/model" from any provider you can use), effort (auto, low, medium, high, xhigh), tools (sets: read, web, code, computer, knowledge, artifacts, media, app:<connected app>, all; or tool names; only tools you have), max_tokens (soft cap, 0 for none), persona (one line), may_edit (true lets it change files), depends_on (names of workers that must finish first; it is given their summaries).
     :param title: A short name for the whole job, shown to the person.
     :param items: The items to fan out over, one worker each. Use with brief.
     :param brief: The job for each item (write {item} where the item goes), or the job every attempt gets.
     :param role: Role for every worker when using items or attempts.
-    :param model: Model for every worker when using items or attempts ("fast" or "provider/model").
+    :param model: Model for every worker when using items or attempts (as for workers).
+    :param instructions: Instructions for every worker when using items or attempts (temporary workers).
+    :param effort: Reasoning effort for every worker when using items or attempts.
+    :param tools: Tools for every worker when using items or attempts.
+    :param kind: Kind of job for every worker when using items or attempts.
+    :param max_tokens: Soft token cap for every worker when using items or attempts.
     :param attempts: Give the same brief to this many workers (2 to 8); a judge picks the best result.
     :param models: One model per attempt, to compare models on the same job.
     :param review: Have a reviewer check each result and send it back once if it falls short.
@@ -178,6 +197,8 @@ async def spawn_workers(
     """
     ctx = current_execution_context()
     inline = _inline(ctx)
+    shared = {k: v for k, v in (('instructions', instructions), ('effort', effort), ('tools', tools),
+                                ('kind', kind), ('max_tokens', max_tokens)) if v not in (None, '', [])}
     try:
         mode = 'fanout'
         if attempts and int(attempts) > 1:
@@ -186,9 +207,10 @@ async def spawn_workers(
             mode = 'best_of'
             picks = [str(m) for m in (models or [])]
             raw = [{'brief': brief, 'name': f'attempt-{i + 1}', 'role': role,
-                    'model': picks[i] if i < len(picks) else model} for i in range(min(int(attempts), 8))]
+                    'model': picks[i] if i < len(picks) else model, **shared}
+                   for i in range(min(int(attempts), 8))]
         elif items:
-            raw = service.fan_out(items, brief, role=role, model=model)
+            raw = service.fan_out(items, brief, role=role, model=model, **shared)
         else:
             raw = workers
         specs = service.parse_specs(raw)
@@ -246,7 +268,8 @@ async def spawn_workers(
             entities=[EntityRef(type='swarm', id=str(swarm.id), name=swarm.title)])
 
     rows = await service.workers_of(str(swarm.id))
-    names = ', '.join(w.name for w in rows[:12]) + (f' and {len(rows) - 12} more' if len(rows) > 12 else '')
+    names = ', '.join(w.name + service._ran_on(w) for w in rows[:12]) \
+        + (f' and {len(rows) - 12} more' if len(rows) > 12 else '')
     at_once = int((swarm.limits or {}).get('concurrency') or 0)
     return ToolOutcome.success(
         f'Started the swarm "{swarm.title}" (swarm id {swarm.id}) with {len(rows)} worker(s): {names}. '
@@ -309,23 +332,30 @@ async def _my_swarm(ctx: Any, swarm_id: str):
 @tool(category=SWARM_TOOL_CATEGORY, retryable=False, max_attempts=1, supported_interfaces=['web', 'ws', 'task'],
       occupies_execution_slot=False)
 async def swarm(action: str, worker: str = '', message: str = '', until: str = '', file: str = '',
-                offset: int = 0, swarm_id: str = '', *, parent=None) -> ToolOutcome:
-    """Look at and steer a swarm you started with Spawn Workers. Actions: "status" shows the board (every
-    worker, its state and what it is doing); "wait" holds on briefly for the next report; "result" reads one
-    worker's full result; "message" sends a worker a correction or follow-up (a finished worker goes back to
-    work and its new result is reported); "stop" stops one worker, or the whole swarm when no worker is
-    named; "merge" brings the file changes of a worker that edited its own copy of the project into the project.
+                offset: int = 0, swarm_id: str = '', find: str = '', section: str = '', *,
+                parent=None) -> ToolOutcome:
+    """Look at and steer a swarm you started with Spawn Workers. Actions: "models" lists every model you
+    can give a worker (all your providers, with size, strengths and price; no swarm needed); "status" shows
+    the board (every worker, its state and what it is doing); "wait" holds on briefly for the next report;
+    "result" reads one worker's result (all of it, or only what find or section name); "message" sends a
+    worker a correction or follow-up (a finished worker goes back to work and its new result is reported);
+    "stop" stops one worker, or the whole swarm when no worker is named; "merge" brings the file changes of
+    a worker that edited its own copy of the project into the project.
 
-    :param action: status, wait, result, message, stop or merge.
+    :param action: models, status, wait, result, message, stop or merge.
     :param worker: The worker's name, for result, message, merge and stopping one worker.
     :param message: What to tell the worker (action "message").
     :param until: With "wait", change when you are told: "all", "any", a number or "failure".
     :param file: With "result", another file the worker left instead of its result.
     :param offset: With "result", where to carry on reading a long result.
     :param swarm_id: The swarm, when this chat started more than one. Default: the newest.
+    :param find: With "result", only the passages around this phrase.
+    :param section: With "result", only the text under this heading.
     """
     ctx = current_execution_context()
     verb = str(action or '').strip().lower()
+    if verb in ('models', 'model', 'menu'):
+        return ToolOutcome.success(await models_text(str(ctx.user_id or ''), parent))
     try:
         user_key, run = await _my_swarm(ctx, swarm_id)
         sid = str(run.id)
@@ -347,7 +377,8 @@ async def swarm(action: str, worker: str = '', message: str = '', until: str = '
                 f'{state["queued"]} waiting). The report will be sent to you here when it is ready. '
                 'Tell the person what is running and end your turn; do not keep waiting.')
         if verb == 'result':
-            return ToolOutcome.success(await service.read_result(user_key, sid, worker, file=file, offset=offset))
+            return ToolOutcome.success(await service.read_result(
+                user_key, sid, worker, file=file, offset=offset, find=find, section=section))
         if verb == 'message':
             return ToolOutcome.success(await service.send_message(user_key, sid, worker, message))
         if verb == 'stop':
@@ -359,9 +390,47 @@ async def swarm(action: str, worker: str = '', message: str = '', until: str = '
         if verb == 'merge':
             ok, text = await service.merge_worker(user_key, sid, worker)
             return ToolOutcome.success(text) if ok else ToolOutcome.failure('merge_failed', text)
-        raise SwarmError('bad_action', 'action must be status, wait, result, message, stop or merge.')
+        raise SwarmError('bad_action', 'action must be models, status, wait, result, message, stop or merge.')
     except SwarmError as exc:
         return _failure(exc)
+
+
+async def models_text(user_key: str, lead: Any) -> str:
+    """The model menu as the lead reads it."""
+    from cognitrix.providers import catalog
+    from cognitrix.usage import pricing
+
+    try:
+        await pricing.load()
+    except Exception:
+        pass
+    settings = await service.get_settings(user_key) if user_key else None
+    rules = service.provider_rules(settings) if settings is not None else None
+    choices = catalog.menu(getattr(lead, 'llm', None), rules=rules)
+    lines = [catalog.menu_text(choices), '',
+             'Give a worker model="provider/model" from this list, or a size (small, medium, large) or "auto" '
+             'to have it picked. kind picks for you: ' + ', '.join(
+                 f'{k} = {size}{" " + "/".join(tags) if tags else ""}, {effort} effort'
+                 for k, (size, tags, effort) in catalog.KINDS.items()) + '.']
+    if settings is not None and settings.worker_models:
+        lines.append('The person picked these in Settings, Swarms: ' + ', '.join(
+            f'{k}: {v}' for k, v in settings.worker_models.items()) + '.')
+    return '\n'.join(lines)
+
+
+def mode_note(lead: Any) -> str:
+    """The Swarm-on note with the best model of each sort the person can use."""
+    try:
+        from cognitrix.providers import catalog
+
+        lead_llm = getattr(lead, 'llm', None)
+        digest = catalog.digest(catalog.menu(lead_llm), str(getattr(lead_llm, 'provider', '') or '').lower())
+    except Exception:
+        digest = ''
+    if not digest:
+        return SWARM_MODE_NOTE
+    return (SWARM_MODE_NOTE + ' Give each worker the model, effort and tools its part needs; good picks you can '
+            'use now:\n' + digest + '\nSwarm (action "models") lists all of them with prices.')
 
 
 async def _me(ctx: Any) -> tuple[str, str, str]:

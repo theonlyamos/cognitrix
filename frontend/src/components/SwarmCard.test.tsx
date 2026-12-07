@@ -4,6 +4,16 @@ import userEvent from '@testing-library/user-event';
 import { SwarmCard } from './SwarmCard';
 import type { Swarm, SwarmWorker } from '@/lib/swarms';
 
+vi.mock('@/lib/api', () => ({
+  api: {
+    get: vi.fn().mockResolvedValue({ data: {
+      models: [{ provider: 'google', model: 'gemini-4-neon', size: 'medium', tags: [], efforts: ['low', 'medium', 'high'], price_in: 3, price_out: 15, notes: true }],
+      kinds: {}, efforts: ['low', 'medium', 'high', 'xhigh'],
+    } }),
+    post: vi.fn(),
+  },
+}));
+
 const worker = (name: string, patch: Partial<SwarmWorker> = {}): SwarmWorker => ({
   id: name, name, role: 'Researcher', agent_id: 'a2', agent_name: 'Researcher', model: '', brief: `find ${name}`,
   depends_on: [], may_edit: false, status: 'running', stalled: false, chat_id: `chat-${name}`, summary: '', error: '',
@@ -169,5 +179,35 @@ describe('SwarmCard', () => {
       onStop={vi.fn()} onStopWorker={vi.fn()} />);
     expect(screen.getByText('Worked on claude-sonnet-5-5: Claude Code runs only in the desktop app, not on this server.')).toBeInTheDocument();
     expect(screen.getByText('Not checked: the review could not run.')).toBeInTheDocument();
+  });
+
+  it('shows each helper\'s model, effort and cost, a fallback, a cap, and lets a plan change model and effort', async () => {
+    const user = userEvent.setup();
+    const { unmount } = render(<SwarmCard swarm={swarm({
+      workers: [
+        worker('scout', { status: 'done', temporary: true, model: 'gemini-3.5-flash-lite', effort: 'low', cost: 0.031, last_step: '' }),
+        worker('judge', { status: 'done', fallback: 'gemini-4-carbon failed: model retired', last_step: '' }),
+        worker('reader', { status: 'done', capped: true, max_tokens: 60000, last_step: '' }),
+      ],
+    })} onStop={vi.fn()} onStopWorker={vi.fn()} />);
+    expect(screen.getByText(/made for this job · gemini-3.5-flash-lite · low effort · done · 1k tokens · \$0\.03/)).toBeInTheDocument();
+    expect(screen.getByText('Ran on its agent’s own model: gemini-4-carbon failed: model retired')).toBeInTheDocument();
+    expect(screen.getByText('Reached its 60k token cap; its result is what it had so far.')).toBeInTheDocument();
+    unmount();
+
+    const onStartPlan = vi.fn().mockResolvedValue(undefined);
+    render(<SwarmCard swarm={swarm({
+      status: 'planned', title: 'Prices',
+      workers: [worker('scout', { status: 'queued', chat_id: '', temporary: true, instructions: 'You compare prices.', model: 'claude-haiku-5-5', effort: 'low' })],
+    })} onStop={vi.fn()} onStopWorker={vi.fn()} onStartPlan={onStartPlan} />);
+    const card = screen.getByRole('region', { name: 'Plan: Prices' });
+    await user.click(within(card).getByRole('button', { name: 'Edit job' }));
+    expect(await within(card).findByRole('option', { name: 'google/gemini-4-neon ($3 / $15 per 1M)' })).toBeInTheDocument();
+    await user.selectOptions(within(card).getByRole('combobox', { name: 'Model' }), 'same');
+    await user.selectOptions(within(card).getByRole('combobox', { name: 'Effort' }), 'high');
+    const instructions = within(card).getByRole('textbox', { name: 'Instructions for scout' });
+    expect(instructions).toHaveValue('You compare prices.');
+    await user.click(within(card).getByRole('button', { name: 'Start 1 part' }));
+    expect(onStartPlan).toHaveBeenCalledWith('s1', [{ name: 'scout', model: 'same', effort: 'high' }]);
   });
 });

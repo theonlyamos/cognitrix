@@ -217,3 +217,52 @@ board channel and shared sandbox. A worker that may not edit only looks at
 the lead's PC (`device_read_only`). Separate branches (worktrees) are made
 only on this server; in the shared sandbox or on a PC the editors work in the
 same folders at once, taking only the same file in turns.
+
+## Workers with their own model, effort and tools
+
+A lead does not have to hand work to a saved agent. Spawn Workers takes, per
+worker, `instructions` (a short prompt: the worker becomes a temporary one,
+made for this swarm), `kind` (research, extract, code, review, write, vision,
+reason), `model`, `effort`, `tools` and `max_tokens`. Swarm (action "models")
+shows the menu.
+
+- **Models across providers** (`cognitrix/providers/catalog.py`): curated notes
+  (size, tags, efforts) for each provider's models, filtered to providers with a
+  working key and the person's rules (Settings, Swarms providers; an admin's
+  list in Settings, People), with list prices from the usage price table.
+  OpenRouter's copy of a model shows only when its maker can't be used. A
+  model on another provider without a working key is refused.
+- **Who picks**: what the lead wrote; else a saved agent's own model; else the
+  person's model for that kind of work (Settings, Swarms); else the lead's
+  helpers' model (its agent page); else picked by kind (readers go small and
+  cheap, reviewers large and from another maker than the lead's). The lead's
+  provider wins a tie, for its key and prompt cache.
+- **Effort** follows the kind, clamped to what the model takes.
+- **Tools** (`cognitrix/swarms/tool_sets.py`): sets (read, web, edit, code,
+  computer, knowledge, artifacts, media) or names, never beyond the lead's own
+  tools. Personal tools (Memory, Follow Up Later, Search Chats...) stay with the
+  lead unless named.
+- **Fallback**: a picked model that fails before using any tokens is dropped
+  and the worker runs once more on its agent's own model; the card says so.
+
+## Keeping workers cheap
+
+- **Token caps**: 60k for readers, 200k for editors by default (Settings). At
+  80% the worker is told to wrap up; at 125% it is stopped and its last reply
+  becomes its result with a note that it was cut short.
+- **Lean context**: workers get no saved memories, cards or awareness block,
+  and temporary workers get a short prompt instead of the lead's.
+- **Prompt cache**: the agent's own prompt is a separate cached block on
+  Anthropic, the last tool gets a cache marker, and workers that share a prompt
+  start a moment after the first so the cache is warm.
+- **Fair budget**: cache reads count at their price (about a tenth) and a
+  worker on a cheaper model counts less, scaled to the lead's model; the card
+  shows about what each worker cost.
+- **Shared fetch cache** (`cognitrix/swarms/fetch_cache.py`): WebFetch and the
+  search tools keep public pages and searches in the swarm's folder for six
+  hours; teammates get the saved copy, and each brief lists what is already
+  fetched.
+- **Structured summaries**: workers start with Summary (Answer, Key facts,
+  Gaps); summaries shrink as swarms grow, many results are merged by a small
+  model, and the lead can read a section or search a result instead of the
+  whole file.

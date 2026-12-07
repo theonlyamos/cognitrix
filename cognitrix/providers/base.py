@@ -604,6 +604,11 @@ turn_fast_mode: contextvars.ContextVar[bool | None] = contextvars.ContextVar(
 # LLM to call instead). Only calls made on that exact LLM are redirected, so
 # sub-agents and the action reviewer keep their own models, and the saved
 # agent never changes.
+# The part of a turn's system prompt that is the same for every chat of the
+# agent (its own prompt). Providers that cache by marker cache it apart from
+# the per-chat notes after it (anthropic_native.build_params).
+stable_system_prefix: contextvars.ContextVar[str] = contextvars.ContextVar('stable_system_prefix', default='')
+
 turn_llm_override: contextvars.ContextVar['tuple[str, LLM] | None'] = contextvars.ContextVar(
     'turn_llm_override', default=None
 )

@@ -31,6 +31,27 @@ export interface SwarmWorker {
   cli_note?: string;
   /** The sandbox desktop its turns use while it works ('' before it starts, or on a paired PC). */
   desktop?: string;
+  /** The provider of `model` ('' = its agent's own model). */
+  provider?: string;
+  /** How its model was chosen: lead, person, settings, agent_page or auto. */
+  model_picked?: string;
+  /** The model picked for it failed at once, so it ran on its agent's own model: why. */
+  fallback?: string;
+  /** Reasoning effort for its turns ('' = its agent's own). */
+  effort?: string;
+  /** The kind of job (research, extract, code, review, write, vision, reason). */
+  kind?: string;
+  /** Made up for this swarm by the lead, with its own instructions. */
+  temporary?: boolean;
+  instructions?: string;
+  /** Tool sets or tool names the lead gave it ([] = the usual ones). */
+  tools?: string[];
+  /** Its token cap (0 = none). */
+  max_tokens?: number;
+  /** About what it cost in dollars, at list prices. */
+  cost?: number;
+  /** It reached its token cap. */
+  capped?: boolean;
 }
 
 export interface Swarm {
@@ -60,6 +81,11 @@ export interface PlanChange {
   agent_id?: string;
   brief?: string;
   remove?: boolean;
+  /** 'provider/model', a size (small, medium, large) or '' for its agent's own. */
+  model?: string;
+  effort?: string;
+  /** Own instructions: the part becomes a temporary worker. */
+  instructions?: string;
 }
 
 export type PlanEdit = Omit<PlanChange, 'name'>;
@@ -96,7 +122,59 @@ export interface SwarmLimits {
   max_workers: number;
   token_budget: number;
   auto_start: number;
+  /** Token cap of a worker that only reads, and of one that edits (0 = none). */
+  reader_cap: number;
+  editor_cap: number;
+  /** The model for each kind of job ('default' for any kind): 'provider/model' or a size. */
+  worker_models: Record<string, string>;
+  worker_effort: string;
+  blocked_providers: string[];
+  /** Providers an admin limited this person's workers to ([] = any). */
+  admin_providers: string[];
+  kinds: string[];
   ceilings: { concurrency: number; max_workers: number; token_budget: number };
+}
+
+/** A model the person's workers can use now. Prices are $ per 1M tokens. */
+export interface WorkerModel {
+  provider: string;
+  model: string;
+  size: string;
+  tags: string[];
+  efforts: string[];
+  price_in: number | null;
+  price_out: number | null;
+  /** False for a model without notes (the lead's own, a custom one). */
+  notes: boolean;
+}
+
+export interface WorkerModelMenu {
+  models: WorkerModel[];
+  kinds: Record<string, { size: string; tags: string[]; effort: string }>;
+  efforts: string[];
+}
+
+/** The models workers can use, for the pickers. */
+export function useWorkerModels(enabled = true): WorkerModelMenu | null {
+  const [menu, setMenu] = useState<WorkerModelMenu | null>(null);
+  useEffect(() => {
+    if (!enabled) return;
+    let live = true;
+    api.get<WorkerModelMenu>('/swarms/models')
+      .then(({ data }) => { if (live) setMenu(data); })
+      .catch(() => { if (live) setMenu({ models: [], kinds: {}, efforts: [] }); });
+    return () => { live = false; };
+  }, [enabled]);
+  return menu;
+}
+
+export const modelId = (m: { provider: string; model: string }) => `${m.provider}/${m.model}`;
+
+/** "$0.42", "<$0.01", '' for nothing spent. */
+export function costLabel(dollars: number | undefined): string {
+  if (!dollars) return '';
+  if (dollars < 0.01) return '<$0.01';
+  return `$${dollars < 10 ? dollars.toFixed(2) : Math.round(dollars)}`;
 }
 
 export const ENDED: WorkerStatus[] = ['done', 'failed', 'stopped'];

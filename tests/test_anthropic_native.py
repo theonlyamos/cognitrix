@@ -80,7 +80,9 @@ def test_request_carries_cache_breakpoints_and_no_sampling_params():
     )
     assert params['cache_control'] == {'type': 'ephemeral'}
     assert params['system'][0]['cache_control'] == {'type': 'ephemeral'}
-    assert params['tools'] == [{'name': 'w', 'description': 'd', 'input_schema': {'type': 'object'}}]
+    # The last tool carries a marker too, so chats with the same tools share them from cache.
+    assert params['tools'] == [{'name': 'w', 'description': 'd', 'input_schema': {'type': 'object'},
+                                'cache_control': {'type': 'ephemeral'}}]
     assert params['thinking'] == {'type': 'adaptive', 'display': 'summarized'}
     assert params['output_config'] == {'effort': 'xhigh'}
     assert 'temperature' not in params
@@ -239,3 +241,29 @@ async def test_a_rejected_native_request_falls_back_to_the_compatible_endpoint()
 
     chunks = [c async for c in native.stream(_Client(error=error), {'model': 'm'}, fallback_stream)]
     assert chunks == ['compat chunk']
+
+
+def test_the_agents_own_prompt_is_cached_apart_from_the_chat_notes():
+    """Workers of one swarm share the agent's prompt; their folder and board
+    notes differ. The stable part is its own cache block."""
+    from cognitrix.providers.base import stable_system_prefix
+
+    stable = 'Today is Monday.\n\n' + 'You are the lead. ' * 100
+    token = stable_system_prefix.set(stable)
+    try:
+        one = native.build_params(_llm(), [{'role': 'system', 'content': stable + '\n\nFolders: /a'},
+                                           {'role': 'user', 'content': 'Hi'}], None)
+        two = native.build_params(_llm(), [{'role': 'system', 'content': stable + '\n\nFolders: /b'},
+                                           {'role': 'user', 'content': 'Hi'}], None)
+        # A prompt that does not start with the stable part stays one block.
+        other = native.build_params(_llm(), [{'role': 'system', 'content': 'Something else'},
+                                             {'role': 'user', 'content': 'Hi'}], None)
+    finally:
+        stable_system_prefix.reset(token)
+    assert one['system'][0] == two['system'][0] == {'type': 'text', 'text': stable,
+                                                    'cache_control': {'type': 'ephemeral'}}
+    assert one['system'][1]['text'].endswith('/a') and two['system'][1]['text'].endswith('/b')
+    assert len(other['system']) == 1
+    # Tools, two system blocks and the conversation: the four markers the API allows.
+    marks = sum(1 for b in one['system'] if 'cache_control' in b) + 1
+    assert marks <= 3

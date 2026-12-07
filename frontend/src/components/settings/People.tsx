@@ -5,6 +5,7 @@ import {
   Group, SettingRow, StatusPill, SubHeading, buttonClass, primaryButtonClass, quietButtonClass,
 } from '@/components/settings/ui';
 import { tr, dateLocale } from '@/lib/i18n';
+import { PROVIDERS } from '@/lib/providers';
 
 interface Person {
   id: string;
@@ -18,6 +19,8 @@ interface Person {
   /** Swarm caps set by an admin; 0 is the server's own limit. */
   swarm_concurrency?: number;
   swarm_max_workers?: number;
+  /** Providers this person's swarm workers may use ([] = any). */
+  swarm_providers?: string[];
   /** This month's spending limit and use. */
   spending?: (CapStatus & { mode: 'default' | 'custom' | 'none'; own_cost: number; own_tokens: number }) | null;
 }
@@ -176,12 +179,13 @@ function PersonRow({ person, busy, onChange, onCap, onRemoved }: {
   const [settingCaps, setSettingCaps] = useState(false);
   const [atOnce, setAtOnce] = useState(String(person.swarm_concurrency ?? 0));
   const [perSwarm, setPerSwarm] = useState(String(person.swarm_max_workers ?? 0));
+  const [onlyProviders, setOnlyProviders] = useState<string[]>(person.swarm_providers ?? []);
   const usage = person.usage_30d;
-  const capped = Boolean(person.swarm_concurrency || person.swarm_max_workers);
+  const capped = Boolean(person.swarm_concurrency || person.swarm_max_workers || person.swarm_providers?.length);
 
   const saveCaps = async (event: FormEvent) => {
     event.preventDefault();
-    await onChange({ swarm_concurrency: Number(atOnce) || 0, swarm_max_workers: Number(perSwarm) || 0 });
+    await onChange({ swarm_concurrency: Number(atOnce) || 0, swarm_max_workers: Number(perSwarm) || 0, swarm_providers: onlyProviders });
     setSettingCaps(false);
   };
 
@@ -217,6 +221,7 @@ function PersonRow({ person, busy, onChange, onCap, onRemoved }: {
             {capped && (
               <span className="block">
                 {tr('ui.settings.people.swarmLimitsValueValue2', { value: person.swarm_concurrency ? tr('ui.settings.people.swarmConcurrencyWorkersAtOnce', { swarm_concurrency: person.swarm_concurrency }) : tr('ui.settings.people.serverLimitAtOnce'), value2: person.swarm_max_workers ? tr('ui.settings.people.swarmMaxWorkersPerSwarm', { swarm_max_workers: person.swarm_max_workers }) : tr('ui.settings.people.serverLimitPerSwarm') })}
+                {person.swarm_providers?.length ? ` ${tr('ui.settings.people.workersOnlyOn', { providers: person.swarm_providers.join(', ') })}` : ''}
               </span>
             )}
           </>
@@ -281,9 +286,23 @@ function PersonRow({ person, busy, onChange, onCap, onRemoved }: {
             {tr('ui.settings.people.workersPerSwarm')}
             <input type="number" min={0} max={500} value={perSwarm} onChange={(e) => setPerSwarm(e.target.value)} className={`${inputClass} w-28`} />
           </label>
+          <fieldset className="flex basis-full flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-fg-dim">
+            <legend className="mb-1">{tr('ui.settings.people.workerProviders')}</legend>
+            {PROVIDERS.map((provider) => (
+              <label key={provider} className="flex min-h-11 cursor-pointer items-center gap-1.5 text-fg md:min-h-0">
+                <input
+                  type="checkbox"
+                  checked={onlyProviders.includes(provider)}
+                  onChange={() => setOnlyProviders((list) => (list.includes(provider) ? list.filter((p) => p !== provider) : [...list, provider]))}
+                  className="accent-[var(--accent)]"
+                />
+                {provider}
+              </label>
+            ))}
+          </fieldset>
           <button type="submit" disabled={busy} className={primaryButtonClass}>{tr('ui.settings.people.save')}</button>
           <button type="button" className={quietButtonClass} onClick={() => setSettingCaps(false)}>{tr('ui.settings.people.cancel')}</button>
-          <p className="basis-full text-[12px] text-fg-dim">{tr('ui.settings.people.n0LeavesTheServerS')}</p>
+          <p className="basis-full text-[12px] text-fg-dim">{tr('ui.settings.people.n0LeavesTheServerS')} {tr('ui.settings.people.noProvidersTicked')}</p>
         </form>
       )}
       {settingPassword && (

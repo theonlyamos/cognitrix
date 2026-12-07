@@ -23,6 +23,9 @@ DEFAULT_CONCURRENCY = 4
 DEFAULT_MAX_WORKERS = 25
 DEFAULT_TOKEN_BUDGET = 2_000_000
 DEFAULT_AUTO_START = 5
+# Soft token caps per worker (0 = none): near one a worker is told to wrap up.
+DEFAULT_READER_CAP = 60_000
+DEFAULT_EDITOR_CAP = 200_000
 
 
 def _env_int(name: str, default: int) -> int:
@@ -70,6 +73,19 @@ class SwarmSettings(Model):
     admin_concurrency: int = 0
     """A ceiling an admin set for this person (0 = the server's)."""
     admin_max_workers: int = 0
+    reader_cap: int = DEFAULT_READER_CAP
+    """Soft token cap for a worker that only reads (0 = none)."""
+    editor_cap: int = DEFAULT_EDITOR_CAP
+    """Soft token cap for a worker that may change files (0 = none)."""
+    worker_models: dict = Field(default_factory=dict)
+    """{kind: 'provider/model'} the person picked for workers of a kind
+    ('default' for workers with no kind); missing = picked automatically."""
+    worker_effort: str = ''
+    """Reasoning effort for workers when the lead names none; '' = by kind."""
+    blocked_providers: list = Field(default_factory=list)
+    """Providers the person keeps workers off."""
+    admin_providers: list = Field(default_factory=list)
+    """Set by an admin: the only providers this person's workers may use (empty = any)."""
 
     @field_validator('enabled', mode='before')
     @classmethod
@@ -77,14 +93,30 @@ class SwarmSettings(Model):
         return True if value is None else bool(value)
 
     @field_validator('concurrency', 'max_workers', 'token_budget', 'auto_start',
-                     'admin_concurrency', 'admin_max_workers', mode='before')
+                     'admin_concurrency', 'admin_max_workers', 'reader_cap', 'editor_cap', mode='before')
     @classmethod
     def _ints(cls, value, info):
         defaults = {
             'concurrency': DEFAULT_CONCURRENCY, 'max_workers': DEFAULT_MAX_WORKERS,
             'token_budget': DEFAULT_TOKEN_BUDGET, 'auto_start': DEFAULT_AUTO_START,
+            'reader_cap': DEFAULT_READER_CAP, 'editor_cap': DEFAULT_EDITOR_CAP,
         }
         return _int(value, defaults.get(info.field_name, 0))
+
+    @field_validator('worker_models', mode='before')
+    @classmethod
+    def _worker_models(cls, value):
+        return value if isinstance(value, dict) else {}
+
+    @field_validator('blocked_providers', 'admin_providers', mode='before')
+    @classmethod
+    def _provider_lists(cls, value):
+        return value if isinstance(value, list) else []
+
+    @field_validator('worker_effort', mode='before')
+    @classmethod
+    def _effort(cls, value):
+        return '' if value is None else str(value)
 
 
 class SwarmRun(Model):
@@ -170,7 +202,27 @@ class SwarmWorker(Model):
     agent_id: str = ''
     agent_name: str = ''
     model: dict = Field(default_factory=dict)
-    """{'provider', 'model'} when this worker runs on another model than its agent's."""
+    """{'provider', 'model'} when this worker runs on another model than its agent's;
+    'instead_of' (a coding CLI's stand-in) or 'fallback' (why its picked model
+    was dropped for its agent's own) say why it runs on something else."""
+    instructions: str = ''
+    """A temporary worker's own instructions, in place of its agent's prompt."""
+    temporary: bool = False
+    """Made up by the lead for this swarm only (instructions, model, effort,
+    tools of its own); it runs with the lead's authority and is never saved as an agent."""
+    kind: str = ''
+    """What the job is (catalog.KINDS): picks the model and effort when the lead names none."""
+    effort: str = ''
+    """Reasoning effort for its turns ('' = its agent's own)."""
+    tools: list = Field(default_factory=list)
+    """Tool bundles or names it may use (empty = what its agent has, less personal tools)."""
+    max_tokens: int = 0
+    """Soft token cap: told to wrap up near it, stopped past it (0 = none)."""
+    budget_tokens: int = 0
+    """Tokens as the swarm budget counts them: cache reads at their price, other models
+    scaled to the lead model's price."""
+    cost: float = 0.0
+    """Estimated dollars at list prices (0 when the model has no known price)."""
     brief: str = ''
     depends_on: list = Field(default_factory=list)
     """Names of workers whose results this one needs before it starts."""
@@ -195,28 +247,37 @@ class SwarmWorker(Model):
     started_at: str = ''
     finished_at: str = ''
 
-    @field_validator('may_edit', 'stalled', mode='before')
+    @field_validator('may_edit', 'stalled', 'temporary', mode='before')
     @classmethod
     def _bools(cls, value):
         return bool(value)
 
-    @field_validator('tokens', 'attempts', 'received', 'position', mode='before')
+    @field_validator('tokens', 'attempts', 'received', 'position', 'max_tokens', 'budget_tokens', mode='before')
     @classmethod
     def _numbers(cls, value):
         return _int(value)
+
+    @field_validator('cost', mode='before')
+    @classmethod
+    def _cost(cls, value):
+        try:
+            return max(0.0, float(value or 0))
+        except (TypeError, ValueError):
+            return 0.0
 
     @field_validator('model', 'review', 'worktree', mode='before')
     @classmethod
     def _dicts(cls, value):
         return value if isinstance(value, dict) else {}
 
-    @field_validator('depends_on', mode='before')
+    @field_validator('depends_on', 'tools', mode='before')
     @classmethod
     def _lists(cls, value):
         return value if isinstance(value, list) else []
 
     @field_validator('role', 'persona', 'agent_id', 'agent_name', 'brief', 'chat_id', 'summary',
-                     'result_path', 'error', 'added_by', 'started_at', 'finished_at', mode='before')
+                     'result_path', 'error', 'added_by', 'started_at', 'finished_at', 'instructions',
+                     'kind', 'effort', mode='before')
     @classmethod
     def _texts(cls, value):
         return '' if value is None else str(value)

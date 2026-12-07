@@ -1,18 +1,25 @@
 import { useEffect, useState } from 'react';
 import { api, errorMessage } from '@/lib/api';
 import { Group, SettingRow, primaryButtonClass } from '@/components/settings/ui';
-import { tokensLabel, type SwarmLimits } from '@/lib/swarms';
+import { modelId, tokensLabel, useWorkerModels, type SwarmLimits } from '@/lib/swarms';
+import { PROVIDERS } from '@/lib/providers';
 import { tr } from '@/lib/i18n';
 
 const inputClass =
   'h-10 w-28 rounded-lg border border-line bg-panel-2 px-3 text-right font-mono text-[13px] outline-none focus:border-accent md:h-9';
 
-type Field = 'concurrency' | 'max_workers' | 'token_budget' | 'auto_start';
+const selectClass =
+  'h-10 max-w-[260px] rounded-lg border border-line bg-panel-2 px-2 text-[13px] outline-none focus:border-accent md:h-9';
+
+type Field = 'concurrency' | 'max_workers' | 'token_budget' | 'auto_start' | 'reader_cap' | 'editor_cap';
+
+const SIZES = ['small', 'medium', 'large'];
 
 /** Limits on swarms: how many workers an agent may start and what they may spend. */
 export function SwarmSettings() {
   const [limits, setLimits] = useState<SwarmLimits | null>(null);
-  const [draft, setDraft] = useState<Record<Field, string>>({ concurrency: '', max_workers: '', token_budget: '', auto_start: '' });
+  const [draft, setDraft] = useState<Record<Field, string>>({ concurrency: '', max_workers: '', token_budget: '', auto_start: '', reader_cap: '', editor_cap: '' });
+  const menu = useWorkerModels(limits?.enabled ?? false);
   const [error, setError] = useState('');
   const [saved, setSaved] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -24,6 +31,8 @@ export function SwarmSettings() {
       max_workers: String(data.max_workers),
       token_budget: String(data.token_budget),
       auto_start: String(data.auto_start),
+      reader_cap: String(data.reader_cap ?? 0),
+      editor_cap: String(data.editor_cap ?? 0),
     });
   };
 
@@ -54,7 +63,7 @@ export function SwarmSettings() {
     <input
       type="number"
       inputMode="numeric"
-      min={field === 'auto_start' ? 0 : 1}
+      min={field === 'auto_start' || field === 'reader_cap' || field === 'editor_cap' ? 0 : 1}
       max={max}
       aria-label={label}
       value={draft[field]}
@@ -105,6 +114,86 @@ export function SwarmSettings() {
           detail={tr('ui.settings.swarms.aSwarmStopsStartingWorkers', { kensLabel: tokensLabel(limits.token_budget), kensLabel2: tokensLabel(limits.ceilings.token_budget) })}
         >
           {number('token_budget', 'Token limit per swarm', limits.ceilings.token_budget)}
+        </SettingRow>
+        <SettingRow label={tr('ui.settings.swarms.readerCap')} detail={tr('ui.settings.swarms.readerCapDetail')}>
+          {number('reader_cap', tr('ui.settings.swarms.readerCap'))}
+        </SettingRow>
+        <SettingRow label={tr('ui.settings.swarms.editorCap')} detail={tr('ui.settings.swarms.editorCapDetail')}>
+          {number('editor_cap', tr('ui.settings.swarms.editorCap'))}
+        </SettingRow>
+      </Group>
+      <h3 className="mb-1.5 mt-5 text-[13px] font-medium">{tr('ui.settings.swarms.workerModels')}</h3>
+      <p className="mb-2 text-[12.5px] text-fg-dim">{tr('ui.settings.swarms.workerModelsDetail')}</p>
+      <Group>
+        {['default', ...(limits.kinds ?? [])].map((kind) => (
+          <SettingRow
+            key={kind}
+            label={kind === 'default' ? tr('ui.settings.swarms.anyJob') : kind}
+            detail={kind === 'default' ? tr('ui.settings.swarms.anyJobDetail') : ''}
+          >
+            <select
+              aria-label={tr('ui.settings.swarms.modelForKind', { kind })}
+              value={limits.worker_models?.[kind] ?? ''}
+              disabled={busy || !limits.enabled}
+              onChange={(e) => {
+                const next = { ...(limits.worker_models ?? {}) };
+                if (e.target.value) next[kind] = e.target.value;
+                else delete next[kind];
+                void save({ worker_models: next });
+              }}
+              className={selectClass}
+            >
+              <option value="">{tr('ui.settings.swarms.auto')}</option>
+              {SIZES.map((size) => <option key={size} value={size}>{tr('ui.settings.swarms.bestSize', { size })}</option>)}
+              {(menu?.models ?? []).map((m) => (
+                <option key={modelId(m)} value={modelId(m)}>{modelId(m)}</option>
+              ))}
+              {limits.worker_models?.[kind] && !SIZES.includes(limits.worker_models[kind])
+                && !(menu?.models ?? []).some((m) => modelId(m) === limits.worker_models[kind]) && (
+                <option value={limits.worker_models[kind]}>{limits.worker_models[kind]}</option>
+              )}
+            </select>
+          </SettingRow>
+        ))}
+        <SettingRow label={tr('ui.settings.swarms.workerEffort')} detail={tr('ui.settings.swarms.workerEffortDetail')}>
+          <select
+            aria-label={tr('ui.settings.swarms.workerEffort')}
+            value={limits.worker_effort ?? ''}
+            disabled={busy || !limits.enabled}
+            onChange={(e) => void save({ worker_effort: e.target.value })}
+            className={selectClass}
+          >
+            <option value="">{tr('ui.settings.swarms.byKindOfJob')}</option>
+            {(menu?.efforts?.length ? menu.efforts : ['low', 'medium', 'high']).map((x) => <option key={x} value={x}>{x}</option>)}
+          </select>
+        </SettingRow>
+        <SettingRow
+          label={tr('ui.settings.swarms.providers')}
+          detail={limits.admin_providers?.length
+            ? tr('ui.settings.swarms.providersAdmin', { providers: limits.admin_providers.join(', ') })
+            : tr('ui.settings.swarms.providersDetail')}
+        >
+          <div className="flex max-w-[320px] flex-wrap justify-end gap-x-3 gap-y-1">
+            {PROVIDERS.map((provider) => {
+              const blocked = (limits.blocked_providers ?? []).includes(provider);
+              return (
+                <label key={provider} className="flex min-h-11 cursor-pointer items-center gap-1.5 text-[12.5px] md:min-h-0">
+                  <input
+                    type="checkbox"
+                    checked={!blocked}
+                    disabled={busy || !limits.enabled}
+                    onChange={() => void save({
+                      blocked_providers: blocked
+                        ? limits.blocked_providers.filter((p) => p !== provider)
+                        : [...(limits.blocked_providers ?? []), provider],
+                    })}
+                    className="accent-[var(--accent)]"
+                  />
+                  {provider}
+                </label>
+              );
+            })}
+          </div>
         </SettingRow>
       </Group>
       <div className="mt-3 flex flex-wrap items-center gap-3">

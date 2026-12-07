@@ -206,3 +206,17 @@ def _no_memory_embeddings(monkeypatch):
     from cognitrix.memory import semantic
 
     semantic.set_embedder(None)
+
+
+@pytest.fixture(autouse=True)
+def _no_worker_model_routes(monkeypatch):
+    """Swarm workers pick models from the providers that have keys
+    (providers/catalog.py). The keys of whoever runs the tests must not
+    change what a test's workers run on: no provider counts as usable
+    unless a test says so."""
+    from cognitrix.providers import catalog
+    from cognitrix.swarms import service
+
+    monkeypatch.setattr(catalog, '_usable', lambda provider, model='': False)
+    # Workers that share a prompt start together (tests of the stagger set it).
+    monkeypatch.setattr(service, 'WARM_SECONDS', 0.0)
