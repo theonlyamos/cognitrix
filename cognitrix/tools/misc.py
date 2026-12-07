@@ -4,6 +4,7 @@ import asyncio
 import contextvars
 import fnmatch
 import html
+import json
 import logging
 import os
 import re
@@ -1137,6 +1138,12 @@ def Search(query: str, max_results: int = 10):
     """
     import requests
 
+    from cognitrix.swarms import fetch_cache
+
+    kept = fetch_cache.get('search', f'brave|{max_results}|{query}')
+    if kept is not None:
+        return kept + _KEPT_NOTE
+
     api_key = settings.brave_search_api_key
     if not api_key:
         return ToolOutcome.failure(
@@ -1186,7 +1193,13 @@ def Search(query: str, max_results: int = 10):
         )
         output.append(f"   URL: {result.get('url', 'No URL')}")
         output.append('')
-    return '\n'.join(output)
+    text = '\n'.join(output)
+    fetch_cache.put('search', f'brave|{max_results}|{query}', text, title=query)
+    return text
+
+
+# Said under a page or search a teammate in the same swarm already fetched.
+_KEPT_NOTE = '\n\n(Fetched earlier by another worker of this swarm; this is the saved copy.)'
 
 
 @tool(category='web', retryable=False, max_attempts=1)
@@ -1214,6 +1227,11 @@ def Tavily_Search(query: str, max_results: int = 10):
                 'Tavily Search is not set up. Add a key in Settings, Models and keys.',
             )
 
+        from cognitrix.swarms import fetch_cache
+
+        kept = fetch_cache.get('search', f'tavily|{max_results}|{query}')
+        if kept is not None:
+            return kept + _KEPT_NOTE
         client = TavilyClient(api_key=api_key)
         results = client.search(query=query, max_results=max_results)
 
@@ -1228,7 +1246,9 @@ def Tavily_Search(query: str, max_results: int = 10):
             output.append(f"   URL: {result.get('url', 'No URL')}")
             output.append("")
 
-        return '\n'.join(output)
+        text = '\n'.join(output)
+        fetch_cache.put('search', f'tavily|{max_results}|{query}', text, title=query)
+        return text
 
     except Exception as exc:
         status = getattr(getattr(exc, 'response', None), 'status_code', None)
@@ -1237,6 +1257,18 @@ def Tavily_Search(query: str, max_results: int = 10):
             'tavily_search_error',
             f'Tavily Search request failed{suffix}.',
         )
+
+
+def _page_text(url: str, kept: str, max_length: int) -> str:
+    """A fetched page as WebFetch returns it, cut to ``max_length``."""
+    try:
+        data = json.loads(kept)
+        text, tail = str(data.get('text') or ''), str(data.get('tail') or '')
+    except (ValueError, AttributeError):
+        text, tail = kept, ''
+    if len(text) > max_length:
+        text = text[:max_length] + '\n... (truncated)'
+    return f"URL: {url}\n\n{text}{tail}"
 
 
 @tool(category='web')
@@ -1261,7 +1293,16 @@ def WebFetch(url: str, max_length: int = 5000, include_images: bool = False):
         import requests
         from bs4 import BeautifulSoup
 
+        from cognitrix.swarms import fetch_cache
         from cognitrix.utils.webhooks import check_public_url
+
+        key = f'{url}|{bool(include_images)}'
+        # A kept copy only for a URL that is public now (the policy and DNS of
+        # this moment, not of when a teammate fetched it).
+        if fetch_cache.current.get() and not check_public_url(url, label='URL'):
+            kept = fetch_cache.get('page', key)
+            if kept is not None:
+                return _page_text(url, kept, max_length) + _KEPT_NOTE
 
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
@@ -1270,6 +1311,9 @@ def WebFetch(url: str, max_length: int = 5000, include_images: bool = False):
         # re-checking every redirect hop so a public URL can't bounce there.
         allow_private = app_setting('COGNITRIX_WEBFETCH_ALLOW_PRIVATE', '').strip().lower() in ('1', 'true', 'yes')
         current = url
+        # Only a page reached through public addresses alone is shared with
+        # teammates: with private fetches allowed, each hop is checked as public too.
+        public = True
         for _hop in range(6):
             reason = check_public_url(
                 current, label='URL', allow_private=allow_private,
@@ -1277,6 +1321,8 @@ def WebFetch(url: str, max_length: int = 5000, include_images: bool = False):
             )
             if reason:
                 return f"Error fetching URL: {reason}"
+            if allow_private and public and fetch_cache.current.get():
+                public = not check_public_url(current, label='URL')
             response = requests.get(current, timeout=15, headers=headers, allow_redirects=False)
             if response.is_redirect and response.headers.get('location'):
                 current = urljoin(current, response.headers['location'])
@@ -1304,27 +1350,32 @@ def WebFetch(url: str, max_length: int = 5000, include_images: bool = False):
         for script in soup(['script', 'style', 'nav', 'footer', 'header']):
             script.decompose()
 
+        title = (soup.title.get_text(' ', strip=True) if soup.title else '')[:120]
         text = soup.get_text(separator='\n', strip=True)
 
         lines = [line.strip() for line in text.split('\n')]
         text = '\n'.join(line for line in lines if line)
 
-        if len(text) > max_length:
-            text = text[:max_length] + '\n... (truncated)'
-
+        tail = ''
         if links:
-            text += '\n\nLinks on this page:\n' + '\n'.join(links[:60])
+            tail += '\n\nLinks on this page:\n' + '\n'.join(links[:60])
         if scripts_present and len(text) < 200:
-            text += ('\n\nNote: this page builds its content with JavaScript, which WebFetch does not run. '
+            tail += ('\n\nNote: this page builds its content with JavaScript, which WebFetch does not run. '
                      'Use a browser tool to read it.')
 
         if include_images:
             images = [img.get('src') or img.get('data-src') for img in soup.find_all('img')]
             images = [img for img in images if img]
             if images:
-                text += f'\n\nImages found: {", ".join(images[:10])}'
+                tail += f'\n\nImages found: {", ".join(images[:10])}'
 
-        return f"URL: {url}\n\n{text}"
+        # The whole page is kept for teammates (who may ask for more of it).
+        # A page too long to keep whole is not kept at all: a shortened copy
+        # would look complete to the next reader.
+        room = fetch_cache.MAX_TEXT // 3
+        if public and len(text) <= room and len(tail) <= room // 4:
+            fetch_cache.put('page', key, json.dumps({'text': text, 'tail': tail}, ensure_ascii=False), title=title)
+        return _page_text(url, json.dumps({'text': text, 'tail': tail}), max_length)
 
     except requests.exceptions.RequestException as e:
         return f"Error fetching URL: {str(e)}"

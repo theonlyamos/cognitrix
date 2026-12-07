@@ -188,7 +188,8 @@ def _code_tool_names(agent: Any) -> set[str]:
     return {str(getattr(t, 'name', '')).lower() for t in getattr(agent, 'tools', None) or []} & _CODE_TOOLS
 
 
-def _with_folder_prompt(prompt, folders, sandbox: tuple | None = None, session_id: Any = None) -> Any:
+def _with_folder_prompt(prompt, folders, sandbox: tuple | None = None, session_id: Any = None,
+                        agent: Any = None) -> Any:
     """The turn's additions to the system message: working folders, what
     open connected-app screens told the agent, and the Swarm switch when the
     person sent this message with it on."""
@@ -196,16 +197,17 @@ def _with_folder_prompt(prompt, folders, sandbox: tuple | None = None, session_i
     prompt = _with_app_screens(prompt, session_id)
     prompt = _with_computer_note(prompt)
     try:
-        from cognitrix.tools.swarm import SWARM_MODE_NOTE, swarm_requested
+        from cognitrix.tools.swarm import mode_note, swarm_requested
 
         if not swarm_requested.get() or not isinstance(prompt, list):
             return prompt
+        note = mode_note(agent)
     except Exception:
         return prompt
     if prompt and isinstance(prompt[0], dict) and prompt[0].get('role') == 'system' \
             and isinstance(prompt[0].get('content'), str):
-        return [{**prompt[0], 'content': prompt[0]['content'] + '\n\n' + SWARM_MODE_NOTE}, *prompt[1:]]
-    return [{'role': 'system', 'content': SWARM_MODE_NOTE}, *prompt]
+        return [{**prompt[0], 'content': prompt[0]['content'] + '\n\n' + note}, *prompt[1:]]
+    return [{'role': 'system', 'content': note}, *prompt]
 
 
 def _team_on(session: Any) -> bool:
@@ -922,6 +924,13 @@ class Session(Model):
         turn_wall_start = time.time()
         self.__dict__['_last_turn_error'] = None
         self.__dict__['_empty_nudged'] = False
+        try:
+            # The Swarm-on note lists only models the person's provider rules allow.
+            from cognitrix.tools.swarm import load_swarm_rules
+
+            await load_swarm_rules(str(self.user_id or ''))
+        except Exception:
+            logger.debug('Could not load the swarm provider rules', exc_info=True)
 
         # Every agent can invoke skills: ensure the load_skill meta-tool is present
         # for this turn. UI/API-created agents only carry their configured tools,
@@ -1496,7 +1505,28 @@ class Session(Model):
             except Exception:
                 logger.debug('Project team note unavailable', exc_info=True)
         prompt = await agent.get_context_manager().build_prompt(agent, self)
-        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
+        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
+
+        # A swarm worker acts for its lead on one job: the tools that act in
+        # the person's name (memory, follow-ups, email...) stay with the agent
+        # the person talks to, unless the lead gave one (swarms/tool_sets.py).
+        # A worker the lead gave a limited set of tools gets only those, also
+        # of the tools this turn added on its own (artifacts, apps...).
+        started = self.started_by or {}
+        from cognitrix.swarms.tool_sets import worker_scope
+
+        scope = worker_scope.get()
+        if (started.get('swarm_id') and started.get('worker')) or scope is not None:
+            from cognitrix.swarms.tool_sets import PERSONAL
+            from cognitrix.tools.swarm import SWARM_WORKER_TOOL_CATEGORY
+
+            keep = {str(t).lower() for t in started.get('keep_tools') or []}
+            drop = (PERSONAL | {'propose skill'}) - keep
+            kept = [t for t in agent.tools if str(getattr(t, 'name', '')).lower() not in drop
+                    and (scope is None or scope.allows(getattr(t, 'name', ''))
+                         or str(getattr(t, 'category', '')) == SWARM_WORKER_TOOL_CATEGORY)]
+            if len(kept) != len(agent.tools):
+                agent = agent.model_copy(update={'tools': kept})
 
         # Tools set to "never" for this agent aren't offered to the model
         # (the agent loop refuses them too, see safety/permissions.py).
@@ -1900,7 +1930,7 @@ class Session(Model):
 
                                 prompt = await agent.get_context_manager().build_prompt(agent, self)
                                 # Keep the folder list (including any just granted) on every request.
-                                prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
+                                prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
                                 continue  # Continue the loop to re-prompt the LLM with the tool result
                             else:
                                 if interface == 'cli':
@@ -1948,7 +1978,7 @@ class Session(Model):
                                        'or give your final answer.]',
                         })
                         prompt = await agent.get_context_manager().build_prompt(agent, self)
-                        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
+                        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
                         continue
 
                     # Persist the final assistant text only when this response did
@@ -1997,7 +2027,7 @@ class Session(Model):
                         # answer: keep the turn going so it gets read now
                         # instead of waiting for another turn.
                         prompt = await agent.get_context_manager().build_prompt(agent, self)
-                        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
+                        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
                         continue
 
                     if not called_tools:

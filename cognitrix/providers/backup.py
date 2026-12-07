@@ -125,6 +125,12 @@ def _usable(provider: str) -> bool:
     return settings.has_api_key(provider)
 
 
+worker_rules: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    'cognitrix_backup_worker_rules', default=None)
+"""A swarm worker's provider rules ({'blocked', 'only'}, swarms/service.py):
+its turn never moves to a backup on a provider they keep it off."""
+
+
 def backup_for(llm: Any) -> Any | None:
     """The LLM to use instead of ``llm``, or None when there is none."""
     from cognitrix import app_settings
@@ -145,10 +151,16 @@ def backup_for(llm: Any) -> Any | None:
     if named[0]:
         choices.append(named)
     choices.extend((p, '') for p in AUTO_ORDER)
+    rules = worker_rules.get()
     for provider, picked in choices:
         model = picked or settings.get_default_model(provider)
         if not model or not _usable(provider):
             continue
+        if rules:
+            from cognitrix.providers.catalog import allowed
+
+            if not allowed(provider, rules):
+                continue
         # The same provider only helps when someone picked another model on purpose.
         if provider == primary and (not picked or model == llm.model):
             continue

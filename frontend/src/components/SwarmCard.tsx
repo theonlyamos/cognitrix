@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { cn } from '@/lib/utils';
-import { ENDED, progressLabel, tokensLabel, usePlanEdits, type PlanChange, type Swarm, type SwarmWorker } from '@/lib/swarms';
+import { ENDED, costLabel, effortsFor, modelId, progressLabel, tokensLabel, usePlanEdits, useWorkerModels, type PlanChange, type Swarm, type SwarmWorker } from '@/lib/swarms';
 import { tr, trn } from '@/lib/i18n';
 
 interface Props {
@@ -128,7 +128,15 @@ function RunCard({ swarm, compact = false, onStop, onStopWorker, onMerge, onOpen
                   <div className="flex flex-wrap items-baseline gap-x-1.5">
                     <span className="font-medium [overflow-wrap:anywhere]">{w.name}</span>
                     <span className="font-mono text-[10.5px] text-fg-dim">
-                      {[w.role || w.agent_name, w.model, WORD[w.status], w.tokens ? `${tokensLabel(w.tokens)} tokens` : ''].filter(Boolean).join(' · ')}
+                      {[
+                        w.role || w.agent_name,
+                        w.temporary ? tr('ui.swarmCard.temporary') : '',
+                        w.fallback ? '' : w.model,
+                        w.effort ? tr('ui.swarmCard.effortValue', { effort: w.effort }) : '',
+                        WORD[w.status],
+                        w.tokens ? `${tokensLabel(w.tokens)} tokens` : '',
+                        costLabel(w.cost),
+                      ].filter(Boolean).join(' · ')}
                     </span>
                     {winner && <span className="rounded-[3px] bg-accent px-1 font-mono text-[9.5px] text-accent-foreground">{tr('ui.swarmCard.picked')}</span>}
                   </div>
@@ -136,6 +144,20 @@ function RunCard({ swarm, compact = false, onStop, onStopWorker, onMerge, onOpen
                   {w.review === 'failed' && (
                     <div className="text-[11.5px] leading-snug text-warn-ink">{tr('ui.swarmCard.notReviewed')}</div>
                   )}
+                  {w.fallback && (
+                    <div className="text-[11.5px] leading-snug text-warn-ink [overflow-wrap:anywhere]">
+                      {tr('ui.swarmCard.fellBack', { why: w.fallback })}
+                    </div>
+                  )}
+                  {w.cut_short ? (
+                    <div className="text-[11.5px] leading-snug text-fg-dim">
+                      {tr('ui.swarmCard.reachedItsCap', { cap: tokensLabel(w.max_tokens ?? 0) })}
+                    </div>
+                  ) : w.cap_warned && !ENDED.includes(w.status) ? (
+                    <div className="text-[11.5px] leading-snug text-fg-dim">
+                      {tr('ui.swarmCard.nearItsCap', { cap: tokensLabel(w.max_tokens ?? 0) })}
+                    </div>
+                  ) : null}
                   {w.instead_of && (
                     <div className="text-[11.5px] leading-snug text-warn-ink [overflow-wrap:anywhere]">
                       {tr('ui.swarmCard.instead', { model: w.model, why: w.instead_of })}
@@ -181,6 +203,8 @@ function PlanCard({ swarm, compact, onDrop, onStart }: {
   const [editing, setEditing] = useState('');
   const [busy, setBusy] = useState('');
   const [note, setNote] = useState('');
+  // The model menu only once someone opens a part to edit it.
+  const menu = useWorkerModels(editing !== '');
   const team = swarm.team ?? [];
   const inTeam = new Set(team.map((c) => c.id));
   const kept = swarm.workers.filter((w) => !edits[w.name]?.remove);
@@ -228,6 +252,13 @@ function PlanCard({ swarm, compact, onDrop, onStart }: {
           const picked = team.find((c) => c.id === agentId);
           const cliNote = picked ? (w.may_edit ? picked.cli_note : picked.cli_note_look) : agentId === w.agent_id ? w.cli_note : '';
           const brief = e.brief ?? w.brief;
+          // Only a worker of the lead's own can have instructions of its own.
+          const toLead = !picked || picked.lead;
+          // The model it will run on decides which efforts it can take.
+          const runsOn = e.model && !['same', 'auto'].includes(e.model)
+            ? e.model
+            : e.model ? '' : (w.provider ? `${w.provider}/${w.model}` : w.model);
+          const efforts = effortsFor(menu, runsOn);
           const deps = w.depends_on.filter((d) => !edits[d]?.remove);
           return (
             <li key={w.id} className={cn('flex flex-col gap-1 px-2.5 py-2', removed && 'opacity-55')}>
@@ -238,7 +269,11 @@ function PlanCard({ swarm, compact, onDrop, onStart }: {
                     aria-label={tr('ui.swarmCard.whoDoesName', { name: w.name })}
                     aria-invalid={!known}
                     value={agentId}
-                    onChange={(ev) => change(w.name, { agent_id: ev.target.value })}
+                    onChange={(ev) => {
+                      const next = team.find((c) => c.id === ev.target.value);
+                      // A saved agent keeps its own instructions: drop any typed here.
+                      change(w.name, next && !next.lead && (w.temporary || e.instructions) ? { agent_id: ev.target.value, instructions: '' } : { agent_id: ev.target.value });
+                    }}
                     className={cn('min-h-11 rounded-md border bg-panel px-1.5 text-[12px] md:min-h-7', known ? 'border-line' : 'border-danger-ink')}
                   >
                     {!known && (
@@ -255,6 +290,12 @@ function PlanCard({ swarm, compact, onDrop, onStart }: {
                 )}
                 {deps.length > 0 && <span className="font-mono text-[10.5px] text-fg-dim">{tr('ui.swarmCard.afterDeps', { deps: deps.join(', ') })}</span>}
                 {w.may_edit && <span className="font-mono text-[10.5px] text-fg-dim">{tr('ui.swarmCard.changesFiles')}</span>}
+                {!removed && (w.model || w.effort || w.temporary) && (
+                  <span className="font-mono text-[10.5px] text-fg-dim">
+                    {[w.temporary ? tr('ui.swarmCard.temporary') : '', e.model || w.model, e.effort || (w.effort ? tr('ui.swarmCard.effortValue', { effort: w.effort }) : '')]
+                      .filter(Boolean).join(' · ')}
+                  </span>
+                )}
                 <span className="ml-auto flex gap-1.5">
                   {!removed && (
                     <button type="button" onClick={() => setEditing(editing === w.name ? '' : w.name)} className={button}>
@@ -270,13 +311,64 @@ function PlanCard({ swarm, compact, onDrop, onStart }: {
                 <p className="text-[11.5px] leading-snug text-warn-ink [overflow-wrap:anywhere]">{cliNote}</p>
               )}
               {editing === w.name && !removed ? (
-                <textarea
-                  aria-label={tr('ui.swarmCard.jobForName', { name: w.name })}
-                  value={brief}
-                  rows={4}
-                  onChange={(ev) => change(w.name, { brief: ev.target.value })}
-                  className="w-full rounded-md border border-line bg-panel px-2 py-1.5 text-[13px] leading-snug"
-                />
+                <>
+                  <textarea
+                    aria-label={tr('ui.swarmCard.jobForName', { name: w.name })}
+                    value={brief}
+                    rows={4}
+                    onChange={(ev) => change(w.name, { brief: ev.target.value })}
+                    className="w-full rounded-md border border-line bg-panel px-2 py-1.5 text-[13px] leading-snug"
+                  />
+                  <div className="flex flex-wrap gap-2">
+                    <label className="flex min-w-0 flex-col gap-0.5 text-[11.5px] text-fg-dim">
+                      {tr('ui.swarmCard.model')}
+                      <select
+                        value={e.model ?? ''}
+                        onChange={(ev) => {
+                          const model = ev.target.value || undefined;
+                          const fits = effortsFor(menu, model && !['same', 'auto'].includes(model) ? model : '');
+                          // An effort the new model can't take goes back to as planned.
+                          const keep = !e.effort || e.effort === 'auto' || fits.includes(e.effort);
+                          change(w.name, keep ? { model } : { model, effort: undefined });
+                        }}
+                        className="min-h-11 max-w-[260px] rounded-md border border-line bg-panel px-1.5 text-[12px] text-fg md:min-h-7"
+                      >
+                        <option value="">{w.model ? tr('ui.swarmCard.asPlannedModel', { model: w.model }) : tr('ui.swarmCard.asPlanned')}</option>
+                        <option value="same">{tr('ui.swarmCard.itsAgentsOwnModel')}</option>
+                        <option value="auto">{tr('ui.swarmCard.pickForTheJob')}</option>
+                        {(menu?.models ?? []).map((m) => (
+                          <option key={modelId(m)} value={modelId(m)}>
+                            {m.price_in != null
+                              ? tr('ui.swarmCard.modelWithPrice', { model: modelId(m), price_in: m.price_in, price_out: m.price_out ?? 0 })
+                              : modelId(m)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="flex flex-col gap-0.5 text-[11.5px] text-fg-dim">
+                      {tr('ui.swarmCard.effort')}
+                      <select
+                        value={e.effort ?? ''}
+                        onChange={(ev) => change(w.name, { effort: ev.target.value || undefined })}
+                        className="min-h-11 rounded-md border border-line bg-panel px-1.5 text-[12px] text-fg md:min-h-7"
+                      >
+                        <option value="">{w.effort ? tr('ui.swarmCard.asPlannedModel', { model: w.effort }) : tr('ui.swarmCard.asPlanned')}</option>
+                        <option value="auto">{tr('ui.swarmCard.pickForTheJob')}</option>
+                        {efforts.map((x) => <option key={x} value={x}>{x}</option>)}
+                      </select>
+                    </label>
+                  </div>
+                  {(w.temporary || e.instructions) && toLead && (
+                    <textarea
+                      aria-label={tr('ui.swarmCard.instructionsForName', { name: w.name })}
+                      placeholder={tr('ui.swarmCard.instructionsPlaceholder')}
+                      value={e.instructions ?? w.instructions ?? ''}
+                      rows={3}
+                      onChange={(ev) => change(w.name, { instructions: ev.target.value })}
+                      className="w-full rounded-md border border-line bg-panel px-2 py-1.5 text-[12.5px] leading-snug"
+                    />
+                  )}
+                </>
               ) : (
                 <div className={cn('text-[12px] leading-snug text-fg-dim [overflow-wrap:anywhere]', compact ? 'line-clamp-2' : 'line-clamp-3')}>{brief}</div>
               )}

@@ -1,3 +1,4 @@
+import contextvars
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -10,11 +11,24 @@ if TYPE_CHECKING:
 # is loaded by the tools-package reflection at startup, and eagerly importing
 # the MCP SDK here added ~0.2s+ to every launch.
 
+allowed_apps: contextvars.ContextVar[tuple[str, ...] | None] = contextvars.ContextVar(
+    'cognitrix_mcp_allowed_apps', default=None)
+"""A swarm worker's connected apps (swarms/tool_sets.py Scope.apps): only these
+are listed or run this turn. None: every server the agent has."""
+
+
 async def _permitted(parent: "Agent") -> list:
-    """The agent's servers it may use: shared ones or its owner's own."""
+    """The agent's servers it may use: shared ones or its owner's own, cut
+    down to a swarm worker's apps when it has a limited set."""
     from cognitrix.mcp.registry import agent_servers
 
-    return await agent_servers(parent)
+    servers = await agent_servers(parent)
+    only = allowed_apps.get()
+    if only is not None:
+        wanted = {str(app).strip().lower() for app in only}
+        servers = [c for c in servers
+                   if {str(getattr(c, k, '') or '').lower() for k in ('id', 'name', 'key')} & wanted]
+    return servers
 
 
 def _content_to_text(result: Any) -> Any:

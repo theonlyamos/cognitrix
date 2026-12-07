@@ -199,6 +199,7 @@ class HybridContextManager(BaseContextManager):
 
         # 1. System prompt with agent configuration
         system_content = agent.formatted_system_prompt()
+        stable = system_content
 
         # 2. Saved memories about this person (cognitrix/memory/saved.py).
         # The old automatic store (raw messages in Chroma) is no longer read.
@@ -207,7 +208,12 @@ class HybridContextManager(BaseContextManager):
         # nor while answering someone else (a guest in a shared chat).
         from cognitrix.safety.permissions import guest_run
 
-        if (user_id and not getattr(session, 'task_id', None) and not getattr(session, 'incognito', False)
+        # A swarm worker gets what it needs in its brief from its lead; the
+        # person's memories and the what's-going-on note only cost it tokens.
+        from cognitrix.swarms.tool_sets import worker_scope
+
+        worker = bool((getattr(session, 'started_by', None) or {}).get('swarm_id')) or worker_scope.get() is not None
+        if (user_id and not worker and not getattr(session, 'task_id', None) and not getattr(session, 'incognito', False)
                 and not getattr(session, 'public_link_id', None) and not guest_run.get()):
             query = ''
             for m in reversed(session.chat or []):
@@ -228,8 +234,8 @@ class HybridContextManager(BaseContextManager):
                     system_content += "\n\n" + card_block
             except Exception:
                 logger.exception("Could not load saved memories")
-        if (user_id and not getattr(session, 'task_id', None) and not getattr(session, 'public_link_id', None)
-                and not guest_run.get()):
+        if (user_id and not worker and not getattr(session, 'task_id', None)
+                and not getattr(session, 'public_link_id', None) and not guest_run.get()):
             try:
                 from cognitrix.assistant.signals import awareness_block
 
@@ -255,6 +261,15 @@ class HybridContextManager(BaseContextManager):
             'type': 'text',
             'content': system_content
         })
+        try:
+            from cognitrix.providers.base import stable_system_prefix
+
+            # The agent's own prompt is the same for every chat of the agent
+            # (and every swarm worker of one lead): providers cache it apart
+            # from what follows (anthropic_native.build_params).
+            stable_system_prefix.set(stable)
+        except Exception:
+            logger.debug('No stable prompt prefix', exc_info=True)
 
         # 3. Add short-term conversation history
         recent_messages = await self.short_term.build_prompt(agent, session)

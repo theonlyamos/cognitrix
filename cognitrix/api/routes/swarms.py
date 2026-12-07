@@ -2,6 +2,7 @@
 
 GET  /api/swarms?session_id=…        the swarms of one chat, newest first
 GET  /api/swarms/settings            my limits
+GET  /api/swarms/models              models my workers can use (all my providers)
 PUT  /api/swarms/settings            change my limits
 GET  /api/swarms/{id}                one swarm with its workers
 GET  /api/swarms/{id}/workers/{name}/result   a worker's full result
@@ -33,6 +34,11 @@ class PlanChange(BaseModel):
     role: str | None = None
     brief: str | None = None
     remove: bool = False
+    model: str | None = None
+    """'' or 'auto' to have it picked, 'same' for its agent's own, or 'provider/model'."""
+    effort: str | None = None
+    instructions: str | None = None
+    """Makes the part a temporary worker with these instructions ('' turns that off)."""
 
 
 class StartPlan(BaseModel):
@@ -45,6 +51,11 @@ class Limits(BaseModel):
     max_workers: int | None = None
     token_budget: int | None = None
     auto_start: int | None = None
+    reader_cap: int | None = None
+    editor_cap: int | None = None
+    worker_models: dict[str, str] | None = None
+    worker_effort: str | None = None
+    blocked_providers: list[str] | None = None
 
 
 def _owner(ctx: AuthContext) -> str:
@@ -86,6 +97,24 @@ async def put_limits(body: Limits, ctx: AuthContext = Depends(jwt_only)):
     except service.SwarmError as exc:
         raise _fail(exc) from None
     return service.public_settings(row)
+
+
+@swarms_api.get('/models')
+async def worker_models(ctx: AuthContext = Depends(jwt_only)):
+    """The models the person's workers can use now, for the pickers."""
+    from cognitrix.providers import catalog
+    from cognitrix.usage import pricing
+
+    try:
+        await pricing.load()
+    except Exception:
+        pass
+    settings = await service.get_settings(_owner(ctx))
+    rules = service.provider_rules(settings)
+    return {'models': [c.as_dict() for c in catalog.menu(None, rules=rules)],
+            'kinds': {k: {'size': size, 'tags': list(tags), 'effort': effort}
+                      for k, (size, tags, effort) in catalog.KINDS.items()},
+            'efforts': list(service.WORKER_EFFORTS)}
 
 
 @swarms_api.post('/stop-all')

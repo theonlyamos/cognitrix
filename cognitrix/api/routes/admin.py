@@ -39,6 +39,8 @@ class UserUpdate(BaseModel):
     # Swarm caps for this person; 0 means the server's own limit.
     swarm_concurrency: int | None = Field(default=None, ge=0, le=64)
     swarm_max_workers: int | None = Field(default=None, ge=0, le=500)
+    swarm_providers: list[str] | None = None
+    """The only providers this person's swarm workers may use (empty = any)."""
 
 
 class InviteBody(BaseModel):
@@ -84,12 +86,15 @@ async def _project(user, me: str) -> dict:
     try:
         caps = await swarms.get_settings(agent_access.owner_key(user))
         swarm_caps = (int(caps.admin_concurrency or 0), int(caps.admin_max_workers or 0))
+        swarm_providers = list(caps.admin_providers or [])
     except Exception:
         logger.debug('Could not read swarm limits', exc_info=True)
         swarm_caps = (0, 0)
+        swarm_providers = []
     return {
         'swarm_concurrency': swarm_caps[0],
         'swarm_max_workers': swarm_caps[1],
+        'swarm_providers': swarm_providers,
         'id': str(user.id),
         'name': user.name,
         'email': user.email,
@@ -145,11 +150,15 @@ async def update_user(user_id: str, body: UserUpdate, ctx: AuthContext = Depends
 
         await signins.end_all(str(user.id))
     caps = {key: value for key, value in (('admin_concurrency', body.swarm_concurrency),
-                                          ('admin_max_workers', body.swarm_max_workers)) if value is not None}
+                                          ('admin_max_workers', body.swarm_max_workers),
+                                          ('admin_providers', body.swarm_providers)) if value is not None}
     if caps:
         from cognitrix.swarms import service as swarms
 
-        await swarms.save_settings(agent_access.owner_key(user), caps, admin=True)
+        try:
+            await swarms.save_settings(agent_access.owner_key(user), caps, admin=True)
+        except swarms.SwarmError as exc:
+            raise HTTPException(status_code=400, detail=exc.message) from None
         _audit(ctx, 'changed swarm limits for', user.email)
     if changes:
         await User.update_one({'id': user.id}, changes)

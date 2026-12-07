@@ -80,7 +80,8 @@ def team_note(project: Any, agents: list[Any], lead: Any) -> str:
         '2. Plan it with Spawn Workers and plan=true: one worker per part, role = the name of the team agent '
         'best suited to it (you may take a part yourself with role "self"), may_edit=true for parts that change '
         'files, depends_on for parts that need another part first, review=true. Each brief must stand alone. '
-        'Only team agents can be workers here.',
+        'For a part no team agent fits, make a temporary worker instead: give it instructions, and a kind, '
+        'model, effort and tools that suit the part.',
         '3. The person sees the plan on a card, can change who does what, and presses Start. End your turn '
         'after planning with a line or two about the plan. If the person told you to just go ahead, leave '
         'plan out and the workers start at once.',
@@ -106,4 +107,4 @@ def role_for(agents: list[Any], lead: Any, role: str) -> tuple[str, str]:
             return str(agent.name), ''
     names = ', '.join(str(a.name) for a in agents)
     return '', (f'"{wanted}" is not an agent of this project. In a Project team chat a worker\'s role is one '
-                f'of: {names}, or "self" for you.')
+                f'of: {names}, or "self" for you; or give the worker instructions to make a temporary worker.')
