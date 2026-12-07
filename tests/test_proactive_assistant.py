@@ -25,7 +25,7 @@ async def test_quiet_hours_and_daily_limit(db):  # noqa: F811
 
     user = await _user()
     uid = str(user.id)
-    await p.save_settings(uid, timezone='UTC', quiet_start='21:00', quiet_end='08:00', max_pushes=2)
+    await p.save_settings(uid, timezone='UTC', quiet_start='21:00', quiet_end='08:00', max_pushes=2, level='balanced')
     assert await p.should_interrupt(uid, now=NOON)
     assert await p.should_interrupt(uid, now=NOON)
     assert not await p.should_interrupt(uid, now=NOON)            # limit reached
@@ -289,11 +289,11 @@ async def test_first_run_turns_check_ins_on(db, monkeypatch):  # noqa: F811
     assert result['proactive'] is True
     agent = await Agent.find_one({'id': result['agent']['id']})
     settings = standing.settings_of(agent)
-    assert settings['primary'] and settings['enabled'] and settings['every_minutes'] == 240
+    assert settings['primary'] and settings['enabled'] and settings['every_minutes'] == 120 and settings['acts'] is True
     assert 'Publish Brief' not in [t.name if hasattr(t, 'name') else t for t in (agent.tools or [])]
 
     view = await proactive.get_proactivity(_ctx(user))
-    assert view['needs_setup'] is False and view['level'] == 'balanced'
+    assert view['needs_setup'] is False and view['level'] == 'eager'
     assert view['main_assistant']['name'] == 'Jarvis'
     # Chill mode asks for just the main assistant.
     main = await proactive.get_main_assistant(_ctx(user))

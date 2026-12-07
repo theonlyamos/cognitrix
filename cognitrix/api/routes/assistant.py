@@ -68,6 +68,7 @@ async def _standing_view(agent: Any, ctx: AuthContext) -> dict[str, Any]:
         'brief': settings['brief'],
         'every_minutes': settings['every_minutes'],
         'offers': settings['offers'],
+        'acts': bool(settings.get('acts')),
         'primary': settings['primary'],
         'task_id': str(task.id) if task is not None else None,
         'notes': (task.notes or '') if task is not None else '',
@@ -98,6 +99,7 @@ class StandingBody(BaseModel):
     brief: dict[str, str] | None = None
     every_minutes: int | None = None
     offers: bool | None = None
+    acts: bool | None = None
     primary: bool | None = None
     notes: str | None = None
 
@@ -277,6 +279,51 @@ async def dismiss_offer(offer_id: str, ctx: AuthContext = Depends(get_auth_conte
     except Exception:
         logger.debug('Could not record the dismissal', exc_info=True)
     return {'status': standing.OFFER_DISMISSED}
+
+
+# --- done for you ---------------------------------------------------------------
+
+@assistant_api.get('/done-for-you')
+async def list_done(ctx: AuthContext = Depends(get_auth_context)):
+    """What check-ins did for me this week, newest first, with whether it was undone."""
+    return [standing.public_offer(row) | {'undo': row.plan or '', 'done_at': row.decided_at}
+            for row in await standing.done_for(_me(ctx))]
+
+
+@assistant_api.post('/done-for-you/{done_id}/undo')
+async def undo_done(done_id: str, ctx: AuthContext = Depends(get_auth_context)):
+    """Start a chat in which the agent undoes what it did."""
+    from cognitrix.sessions import agent_chats
+
+    row = await _offer(done_id, ctx)
+    me = _me(ctx)
+    if row.status != standing.OFFER_DONE:
+        raise HTTPException(status_code=409, detail='This was already undone')
+    agent = await agent_access.find_visible_agent(me, agent_id=row.agent_id)
+    if agent is None:
+        raise HTTPException(status_code=409, detail='The agent that did this no longer exists')
+    claimed = await standing.AgentOffer.update_one(
+        {'id': row.id, 'status': standing.OFFER_DONE}, {'status': standing.OFFER_UNDONE})
+    if claimed != 1:
+        raise HTTPException(status_code=409, detail='This was already undone')
+    try:
+        session = await agent_chats.create_chat(me, agent, {
+            'agent_id': str(agent.id), 'agent_name': str(agent.name or ''), 'session_id': None,
+            'depth': 0, 'report_back': False, 'exchanges': 1, 'offer_id': str(row.id),
+        })
+        agent_chats.send_turn(me, agent, session, standing.undo_prompt(row))
+    except Exception:
+        await standing.AgentOffer.update_one({'id': row.id}, {'status': standing.OFFER_DONE})
+        logger.exception('Could not start the undo chat for %s', row.id)
+        raise HTTPException(status_code=500, detail="Couldn't start the chat. Try again.") from None
+    await standing.AgentOffer.update_one({'id': row.id}, {'session_id': str(session.id)})
+    try:
+        from cognitrix.assistant.proactivity import record_feedback
+
+        await record_feedback(me, 'dismissed', row.title)
+    except Exception:
+        logger.debug('Could not record the undo', exc_info=True)
+    return {'status': standing.OFFER_UNDONE, 'session_id': str(session.id), 'agent_id': str(agent.id)}
 
 
 # --- skill drafts ---------------------------------------------------------------

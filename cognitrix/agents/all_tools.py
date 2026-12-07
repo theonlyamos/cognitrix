@@ -131,9 +131,14 @@ async def upgrade_main_assistants() -> int:
     for owner in sorted(owners):
         try:
             agent = await main_assistant(owner)
-            if agent is not None and apply_main_defaults(agent):
+            if agent is None:
+                continue
+            if apply_main_defaults(agent):
                 await agent.save()
                 changed += 1
+            from cognitrix.assistant.setup import let_checkins_act
+
+            await let_checkins_act(agent)
         except Exception:
             logger.exception('Could not update the main assistant of %s', owner)
     if changed:

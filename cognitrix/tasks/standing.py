@@ -11,7 +11,11 @@ Schedule Next Check, daily caps and the run history all work unchanged. Two
 things are different about its runs:
 
 * they are read-only (``permissions.read_only_run``): a check-in may look at
-  mail, files and apps, but anything that changes something is refused;
+  mail, files and apps, but anything that changes something is refused.
+  With ``acts`` on (the main assistant's default) a check-in may instead do
+  safe work the brief covers under the normal approval rules, and records
+  each thing it did (Report Done) for the Dashboard's "Done for you" list,
+  with how to undo it;
 * what the agent would like to do goes to the person as an offer
   (``AgentOffer``, the Offer Help tool). Accepting one starts a normal chat
   with the agent, where the usual approval rules apply.
@@ -43,12 +47,26 @@ DEFAULT_EVERY_MINUTES = 240
 OFFER_PENDING = 'pending'
 OFFER_ACCEPTED = 'accepted'
 OFFER_DISMISSED = 'dismissed'
+# Things an acting check-in did (Report Done), and ones the person undid.
+OFFER_DONE = 'done'
+OFFER_UNDONE = 'undone'
+DONE_DAYS = 7
+MAX_DONE_PER_RUN = 10
 OFFER_TITLE_MAX = 120
 OFFER_DETAILS_MAX = 1_200
 OFFER_PLAN_MAX = 2_000
 MAX_OFFERS_PER_RUN = 3
 MAX_PENDING_OFFERS = 10
 REMEMBERED_DISMISSALS = 15
+
+ACTS_NOTE = (
+    'This is a check-in on your standing brief, not a request from the person. Nobody is watching, '
+    'so take initiative: when something in the brief needs doing and it is safe (drafting, filing, '
+    'tidying, research, updating your own tasks, replying where the brief says to), do it yourself, '
+    'or hand it to a helper with Delegate. Still wait for the person, with Offer Help, before paying '
+    'or buying, deleting, changing accounts or passwords, or messaging people they haven\'t written '
+    'to before. After each thing you did, call Report Done with what you did and how to undo it.'
+)
 
 READ_ONLY_REASON = (
     'this is a check-in, and check-ins can look but not change anything. '
@@ -110,6 +128,8 @@ def settings_of(agent: Any) -> dict[str, Any]:
         'brief': {key: str(brief.get(key) or '')[:BRIEF_MAX_CHARS] for key in BRIEF_FIELDS},
         'every_minutes': max(MIN_EVERY_MINUTES, min(every, MAX_EVERY_MINUTES)),
         'offers': raw.get('offers') is not False,
+        # None: never decided (older assistants); only True lets check-ins act.
+        'acts': raw.get('acts') if isinstance(raw.get('acts'), bool) else None,
         'primary': bool(raw.get('primary')),
         'task_id': str(raw.get('task_id') or '') or None,
     }
@@ -124,6 +144,8 @@ def clean_settings(body: dict[str, Any], current: dict[str, Any]) -> dict[str, A
         cleaned['offers'] = bool(body['offers'])
     if 'primary' in body:
         cleaned['primary'] = bool(body['primary'])
+    if 'acts' in body:
+        cleaned['acts'] = bool(body['acts'])
     if 'every_minutes' in body:
         every = body['every_minutes']
         if isinstance(every, bool) or not isinstance(every, int) \
@@ -324,6 +346,7 @@ async def run_context(task: Any, agent: Any, run: Any = None) -> str:
     except Exception:
         logger.debug('Could not read the person\'s timezone', exc_info=True)
     parts = [
+        ACTS_NOTE if settings.get('acts') else
         'This is a check-in on your standing brief, not a request from the person. Nobody is '
         'watching. You can read and look things up, but this run cannot send, change, create or '
         'delete anything outside your own notes: such tool calls are refused.',
@@ -416,6 +439,44 @@ async def decide_offer(row: AgentOffer, status: str, session_id: str | None = No
         {'id': row.id, 'status': OFFER_PENDING},
         {'status': status, 'decided_at': utcnow().strftime(FMT), 'session_id': session_id})
     return changed == 1
+
+
+async def record_done(task: Any, run: Any, agent: Any, title: str, details: str, undo: str) -> AgentOffer | str:
+    """Record something an acting check-in did, for "Done for you". A refusal sentence when not allowed."""
+    owner = str(getattr(task, 'owner_id', None) or getattr(run, 'requested_by', None) or '')
+    if not owner:
+        return 'This check-in has no owner.'
+    if not settings_of(agent).get('acts'):
+        return 'This check-in can only look, so it has nothing to report as done. Use Offer Help.'
+    rows = await offers_for(owner, str(agent.id))
+    if sum(1 for r in rows if str(r.run_id or '') == str(run.id) and r.status == OFFER_DONE) >= MAX_DONE_PER_RUN:
+        return f'A check-in can report at most {MAX_DONE_PER_RUN} things done.'
+    row = AgentOffer(
+        user_id=owner, agent_id=str(agent.id), agent_name=str(getattr(agent, 'name', '') or ''),
+        task_id=str(task.id), run_id=str(run.id), title=title, details=details, plan=undo,
+        status=OFFER_DONE, decided_at=utcnow().strftime(FMT), quiet=True,
+    )
+    await row.save()
+    return row
+
+
+async def done_for(user_id: str, now: Any = None) -> list[AgentOffer]:
+    """What check-ins did for the person in the last DONE_DAYS days, newest first."""
+    from datetime import timedelta
+
+    since = ((now or utcnow()) - timedelta(days=DONE_DAYS)).strftime(FMT)
+    rows = [r for r in await offers_for(user_id) if r.status in (OFFER_DONE, OFFER_UNDONE)
+            and str(r.decided_at or '') >= since]
+    rows.sort(key=lambda r: str(r.decided_at or ''), reverse=True)
+    return rows
+
+
+def undo_prompt(row: AgentOffer) -> str:
+    text = (f'Please undo what you did in a check-in: "{row.title}".\n\n'
+            f'What you did:\n{row.details or row.title}')
+    if row.plan:
+        text += f'\n\nHow you said to undo it:\n{row.plan}'
+    return text + '\n\nTell me when it is undone, or what could not be undone.'
 
 
 def accept_prompt(row: AgentOffer, agent: Any = None) -> str:

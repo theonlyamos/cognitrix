@@ -20,6 +20,7 @@ interface Standing {
   brief: Record<BriefKey, string>;
   every_minutes: number;
   offers: boolean;
+  acts?: boolean;
   primary: boolean;
   task_id: string | null;
   notes: string;
@@ -86,6 +87,7 @@ export default function CheckinsTab({ agent, refreshOverview }: TabProps) {
         brief: next.brief,
         every_minutes: next.every_minutes,
         offers: next.offers,
+        acts: Boolean(next.acts),
         primary: next.primary,
         ...(next.task_id ? { notes: next.notes } : {}),
       });
@@ -150,6 +152,12 @@ export default function CheckinsTab({ agent, refreshOverview }: TabProps) {
               {everyOptions.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
             </select>
           </SettingLine>
+          <Check
+            checked={Boolean(form.acts)}
+            onChange={(v) => set({ acts: v })}
+            label={tr('ui.agent.checkinsTab.actOnSafeWork')}
+            detail={tr('ui.agent.checkinsTab.actOnSafeWorkDetail')}
+          />
           <Check
             checked={form.offers}
             onChange={(v) => set({ offers: v })}

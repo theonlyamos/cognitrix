@@ -9,6 +9,7 @@ from cognitrix.tools.share_file import share_file
 from cognitrix.tools.automation import (
     notify_me,
     offer_help,
+    report_done,
     publish_brief,
     read_notes,
     schedule_next_check,
@@ -143,7 +144,7 @@ __all__ = [
     'bash', 'bash_output', 'kill_shell', 'coding_agent',
     'ToolCallResult', 'list_mcp_tools', 'run_mcp_tool',
     'load_skill', 'propose_skill', 'ask_user',
-    'read_notes', 'update_notes', 'schedule_next_check', 'notify_me', 'offer_help',
+    'read_notes', 'update_notes', 'schedule_next_check', 'notify_me', 'offer_help', 'report_done',
     'request_folder', 'request_access',
     'start_chat', 'check_chat', 'message_chat', 'run_on_device',
     'spawn_workers', 'swarm', 'swarm_team', 'done_with_files', 'board', 'delegate',

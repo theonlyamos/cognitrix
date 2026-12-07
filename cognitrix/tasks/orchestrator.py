@@ -237,7 +237,7 @@ def _add_trigger_tools(roster: Sequence[Agent]) -> None:
             if t.name not in names and not is_denied(agent, t.name))]
 
 
-def _add_automation_tools(roster: Sequence[Agent], offers: bool = False) -> None:
+def _add_automation_tools(roster: Sequence[Agent], offers: bool = False, acts: bool = False) -> None:
     """Give every tool-capable agent in this run the automation tools.
 
     In-memory only: the agents' stored tool lists are not changed.
@@ -247,8 +247,10 @@ def _add_automation_tools(roster: Sequence[Agent], offers: bool = False) -> None
 
     extra = [
         tool for tool in ToolManager.get_tools_by_category(AUTOMATION_TOOL_CATEGORY)
-        # Offer Help belongs to a standing assistant's check-ins only.
-        if offers or tool.name.strip().lower().replace(' ', '_') != 'offer_help'
+        # Offer Help belongs to a standing assistant's check-ins only, and
+        # Report Done to check-ins that may act.
+        if (offers or tool.name.strip().lower().replace(' ', '_') != 'offer_help')
+        and (acts or tool.name.strip().lower().replace(' ', '_') != 'report_done')
     ]
     # Artifacts: a task can publish a page and keep it fresh on its schedule.
     from cognitrix.tools.artifact_pages import ARTIFACT_TOOL_CATEGORY
@@ -1680,6 +1682,7 @@ async def run(
         # A standing assistant's check-in: restate its brief every time and
         # let the run look but not change anything (tasks/standing.py).
         standing_offers = False
+        standing_acts = False
         if getattr(task, 'standing_agent_id', None):
             from cognitrix.safety.permissions import read_only_run
             from cognitrix.tasks import standing
@@ -1687,8 +1690,11 @@ async def run(
             standing_owner = await standing.standing_agent(task)
             if standing_owner is None:
                 raise RuntimeError('this check-in no longer belongs to a standing assistant')
-            read_only_run.set(standing.READ_ONLY_REASON)
-            standing_offers = standing.settings_of(standing_owner)['offers']
+            standing_settings = standing.settings_of(standing_owner)
+            standing_acts = bool(standing_settings.get('acts'))
+            if not standing_acts:
+                read_only_run.set(standing.READ_ONLY_REASON)
+            standing_offers = standing_settings['offers']
             context = await standing.run_context(task, standing_owner, run_rec)
             brief = f'{context}\n\n{brief}' if brief else context
             _prepare_proactive_run(task, run_rec, roster)
@@ -1697,7 +1703,7 @@ async def run(
         if brief:
             # Only automation runs (scheduled, woken, webhook, or with notes
             # or triggers) get the automation tools automatically.
-            _add_automation_tools(roster, offers=standing_offers)
+            _add_automation_tools(roster, offers=standing_offers, acts=standing_acts)
         try:
             _memory_note.set(await task_memory_note(task))
         except Exception:

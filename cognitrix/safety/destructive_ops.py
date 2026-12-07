@@ -96,7 +96,7 @@ _KNOWN_LOW = frozenset({
     # always-on agents: notes and alerts go to the run's own owner
     'read_notes', 'update_notes', 'schedule_next_check', 'notify_me',
     # an offer or a skill draft only waits in the person's Inbox for a yes
-    'offer_help', 'propose_skill',
+    'offer_help', 'report_done', 'propose_skill',
     # chats agents start: their own risky tool calls still ask in that chat
     'start_chat', 'check_chat', 'message_chat', 'run_on_device',
     # saved memories: each change shows in the chat with Undo

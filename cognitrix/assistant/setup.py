@@ -1,8 +1,9 @@
 """Turning the proactive assistant on: at first sign-in, or later from the Dashboard banner.
 
 The person's assistant becomes their main assistant and checks in on a starter
-brief, every four hours by default, with offers on. Check-ins are read-only;
-the brief says not to send, buy or delete anything on its own.
+brief, every two hours by default, with offers on. Its check-ins may act on
+safe work the brief covers (tasks/standing.py ``acts``); paying, deleting,
+account changes and messages to new people still wait for the person.
 """
 from __future__ import annotations
 
@@ -25,10 +26,15 @@ STARTER_BRIEF = {
         "coming due, tasks that are failing or stuck, and anything with a deadline in the next day."
     ),
     'not_yet': (
-        "Don't send, post, buy, delete or change anything on your own. Prepare it and offer it instead."
+        "Don't pay or buy, delete, change my accounts or passwords, or message people I haven't written "
+        "to before on your own. Prepare those and offer them instead."
     ),
 }
-STARTER_EVERY_MINUTES = 240
+# The starter "not yet" before check-ins could act: upgraded when unchanged.
+OLD_NOT_YET = (
+    "Don't send, post, buy, delete or change anything on your own. Prepare it and offer it instead."
+)
+STARTER_EVERY_MINUTES = 120
 
 
 async def enable_defaults(agent: Any, owner_key: str, *, requested_by: str | None,
@@ -42,6 +48,8 @@ async def enable_defaults(agent: Any, owner_key: str, *, requested_by: str | Non
         return False
     current = standing.settings_of(agent)
     body: dict[str, Any] = {'enabled': True, 'primary': True, 'offers': True}
+    if current.get('acts') is None:
+        body['acts'] = True
     if not standing.has_brief(current):
         body['brief'] = dict(STARTER_BRIEF)
         body['every_minutes'] = STARTER_EVERY_MINUTES
@@ -69,3 +77,30 @@ async def main_assistant(owner_key: str) -> Any | None:
     if not own:
         return None
     return min(own, key=lambda a: (str(getattr(a, 'created_at', '') or ''), str(a.id)))
+
+
+async def let_checkins_act(agent: Any) -> bool:
+    """Once, for a main assistant whose check-ins never decided: let them act
+    on safe work, and upgrade the old starter "not yet" when it is unchanged.
+    Returns whether anything changed."""
+    from cognitrix.tasks import standing
+
+    current = standing.settings_of(agent)
+    if current.get('acts') is not None or not current['enabled']:
+        return False
+    current['acts'] = True
+    brief = dict(current['brief'])
+    if brief.get('not_yet', '').strip() == OLD_NOT_YET:
+        brief['not_yet'] = STARTER_BRIEF['not_yet']
+        current['brief'] = brief
+    await standing.save_settings(agent, current)
+    task = await standing.home_task(agent)
+    if task is not None:
+        from cognitrix.tasks.base import Task
+
+        description = standing.task_description(agent, current)
+        await Task.update_one({'id': task.id}, {
+            'description': description,
+            'step_instructions': {'0': {'step': description, 'step_title': 'Check in'}},
+        })
+    return True

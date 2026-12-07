@@ -31,13 +31,13 @@ from cognitrix.db import Model
 logger = logging.getLogger('cognitrix.log')
 
 LEVELS = ('off', 'brief', 'balanced', 'eager')
-DEFAULT_LEVEL = 'balanced'
+DEFAULT_LEVEL = 'eager'
 DEFAULT_QUIET_START = '21:00'
 DEFAULT_QUIET_END = '08:00'
 DEFAULT_BRIEF_TIME = '08:00'
 DEFAULT_MAX_PUSHES = 2
 MAX_PUSHES_LIMIT = 20
-DEFAULT_DAILY_TOKENS = 200_000
+DEFAULT_DAILY_TOKENS = 500_000
 """Roughly a brief and a handful of check-ins on a small model."""
 MAX_DAILY_TOKENS = 5_000_000
 INACTIVE_DAYS = 7
