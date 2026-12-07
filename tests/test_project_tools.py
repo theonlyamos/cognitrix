@@ -67,8 +67,8 @@ async def _me(user='u1'):
 
 
 async def _call(tool, **params):
-    if tool.name == 'Start Project Chat':
-        params['parent'] = BOSS
+    if tool.name in ('Start Project Chat', 'Create Project', 'Update Project'):
+        params.setdefault('parent', BOSS)
     return (await tool.run(**params)).outcome
 
 
@@ -168,7 +168,7 @@ async def test_start_chat_with_one_agent(db, world, tmp_path):
     assert chat.agent_id == CODER.id  # the project's default agent
     assert chat.project_id == str(project.id) and chat.run_in_sandbox
     assert chat.folders[0]['path'] == str((tmp_path / 'repo').resolve())
-    assert chat.project_team is False
+    assert chat.project_team is None and not chat.started_by.get('project_team')  # no team: one agent
     assert world[0][1] == 'Coder' and 'fix the header' in world[0][2]
 
 
@@ -252,3 +252,46 @@ async def test_main_assistant_gets_the_tools_once(monkeypatch, tmp_path):
     main.tools = list(base)
     assert await templates.grant_default_tools() == 0
     assert len(main.tools) == 1
+
+
+async def test_empty_strings_keep_things_and_delete_needs_the_full_name(db, world):
+    from cognitrix.projects import store
+    from cognitrix.tools.projects import delete_project, update_project
+
+    project = await store.create('u1', {'name': 'Website redesign', 'computer': 'sandbox', 'agents': ['gone-agent']})
+    await _me()
+    # A model that fills every optional text argument with "" changes nothing by it.
+    out = await _call(update_project, project='website', name='', computer='', pinned=True)
+    assert out.status == 'success', out.text
+    row = await store.project_of('u1', project.id)
+    assert row.name == 'Website redesign' and row.computer == 'sandbox' and row.pinned
+    await _call(update_project, project='website', computer='own')
+    assert (await store.project_of('u1', project.id)).computer == ''
+    # An agent that no longer exists can still be taken out, by its id.
+    out = await _call(update_project, project='website', remove_agents=['gone-agent'])
+    assert out.status == 'success' and (await store.project_of('u1', project.id)).agents == []
+    # Part of a name finds a project to look at or change, never to delete.
+    out = await _call(delete_project, project='website')
+    assert out.status == 'error' and await store.project_of('u1', project.id) is not None
+    assert (await _call(delete_project, project='website REDESIGN')).status == 'success'
+
+
+async def test_folders_need_an_agent_that_may_ask_and_look_only_turns_change_nothing(db, world, tmp_path):
+    from cognitrix.projects import store
+    from cognitrix.tools.projects import create_project, list_projects, update_project
+
+    project = await store.create('u1', {'name': 'Site', 'folders': [str(tmp_path / 'repo')]})
+    me = await _me()
+    locked = SimpleNamespace(id='a-locked', name='Locked', can_request_folders=False)
+    out = await _call(update_project, project='Site', add_folders=[str(tmp_path / 'docs')], parent=locked)
+    assert out.status == 'error' and out.error.code == 'folders_not_allowed'
+    out = await _call(create_project, name='Other', folders=[str(tmp_path / 'docs')], parent=locked)
+    assert out.status == 'error'
+    assert (await _call(update_project, project='Site', description='ok', parent=locked)).status == 'success'
+    out = await _call(update_project, project='Site', primary_folder=str(tmp_path / 'docs'))
+    assert out.status == 'error' and out.error.code == 'folder_not_in_project'
+    assert len((await store.project_of('u1', project.id)).folders) == 1
+
+    set_execution_context(ToolExecutionContext(user_id='u1', session_id=str(me.id), agent_id=BOSS.id, read_only=True))
+    assert (await _call(update_project, project='Site', name='Changed')).status == 'error'
+    assert (await _call(list_projects)).status == 'success'

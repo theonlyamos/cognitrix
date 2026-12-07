@@ -247,20 +247,19 @@ def _project_risk(name: str, params: dict) -> RiskAssessment:
     """Create/Update Project: settings changes run, but folders and a paired
     computer give every agent in the project access to new places, so those ask
     as Request Folder does."""
-    from cognitrix.tools.projects import FOLDER_RISK, refusal
+    from cognitrix.tools.projects import FOLDER_RISK, names_paired_computer, refusal
 
     if refusal():
         return _low('Refused by the tool')
     paths = []
-    for key in ('folders', 'add_folders', 'primary_folder'):
+    for key in ('folders', 'add_folders'):
         value = params.get(key)
         if isinstance(value, list | tuple):
             paths += [str(v.get('path') if isinstance(v, dict) else v) for v in value if v]
         elif value:
             paths.append(str(value))
     computer = params.get('computer')
-    paired = computer is not None and str(computer).strip().lower() not in (
-        '', 'sandbox', 'shared sandbox', 'project sandbox', 'default', 'own', 'agent', "each agent's own")
+    paired = names_paired_computer(computer)
     if not paths and not paired and params.get('pc_folders') is None:
         return _low()
     access = 'read only' if str(params.get('folder_access') or '').lower().startswith('read') else 'read & write'

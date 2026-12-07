@@ -70,8 +70,14 @@ leading; agents not yet in the project are added).
 
 - Only the person's own chats and task runs: API keys, chat apps, email,
   shared chats and public links are refused.
-- Delete Project always asks. New folders or a paired computer ask like
-  Request Folder (they open new places to the project's agents). The rest runs.
+- Delete Project always asks, and needs the project's id or full name. New
+  folders or a paired computer ask like Request Folder (they open new places
+  to the project's agents): auto-approve in a chat never answers those, and an
+  agent whose "can ask for folders" is off can't add folders. The rest runs.
+- A look-only turn (a check-in, a look-only swarm worker) can list and look,
+  not change.
+- Start Project Chat doesn't ask: the chat works in the folders and on the
+  computer the project already has, and its own risky calls still ask.
 - Every person's main assistant gets the tools: new assistants get every tool
   at sign-up; existing ones get them once at startup
   (agents/templates.py grant_default_tools, recorded in

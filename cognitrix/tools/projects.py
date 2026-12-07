@@ -14,6 +14,7 @@ Folder does, since it gives agents access to new places. The rest runs.
 """
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from cognitrix.tools.tool import tool
@@ -24,6 +25,17 @@ TOOL_NAMES = ('list_projects', 'get_project', 'create_project', 'update_project'
               'start_project_chat', 'move_to_project')
 """Every project tool. The main assistant gets them (agents/templates.py grant_default_tools)."""
 FOLDER_RISK = 'folder_access'
+OWN_COMPUTER = ('own', 'default', 'agent', "each agent's own")
+SANDBOX_COMPUTER = ('sandbox', 'shared sandbox', 'project sandbox')
+
+logger = logging.getLogger('cognitrix.projects')
+
+
+def names_paired_computer(value: Any) -> bool:
+    """A ``computer`` argument that names one of the person's paired computers
+    (so the call asks first, safety/destructive_ops.py)."""
+    text = str(value or '').strip().lower()
+    return bool(text) and text not in OWN_COMPUTER and text not in SANDBOX_COMPUTER
 
 
 class ProjectToolError(ValueError):
@@ -51,11 +63,23 @@ def refusal() -> str:
     return ''
 
 
-def _who() -> str:
+def _who(*, change: bool = False) -> str:
     why = refusal()
     if why:
         raise ProjectToolError('not_allowed', why)
-    return str(current_execution_context().user_id)
+    ctx = current_execution_context()
+    if change and (ctx.read_only or ctx.device_read_only):
+        raise ProjectToolError('read_only', 'You are here to look only, so you cannot change projects.')
+    return str(ctx.user_id)
+
+
+def _may_add_folders(parent: Any) -> None:
+    """An agent that may not ask for folders (its "can ask for folders" switch
+    is off) can't give them to a project it then works in either."""
+    if parent is not None and not getattr(parent, 'can_request_folders', True):
+        raise ProjectToolError('folders_not_allowed', "This agent isn't allowed to ask for folders, so it can't "
+                                                      'add folders to a project. The person can add them on the '
+                                                      'Projects page.')
 
 
 def _failure(exc: Exception) -> ToolOutcome:
@@ -63,7 +87,13 @@ def _failure(exc: Exception) -> ToolOutcome:
 
     if isinstance(exc, ProjectToolError | ProjectError):
         return ToolOutcome.failure(exc.code, exc.message)
-    return ToolOutcome.failure('failed', str(exc))
+    code, message = getattr(exc, 'code', None), getattr(exc, 'message', None)
+    if isinstance(code, str) and isinstance(message, str):  # memory and chat errors
+        return ToolOutcome.failure(code, message)
+    if isinstance(exc, ValueError):  # task lookups say what was wrong
+        return ToolOutcome.failure('failed', str(exc))
+    logger.exception('A project tool failed')
+    return ToolOutcome.failure('failed', f'That did not work ({type(exc).__name__}). Nothing else was changed.')
 
 
 def _list(value: Any) -> list[str]:
@@ -79,8 +109,9 @@ def _list(value: Any) -> list[str]:
 
 # ---------------------------------------------------------------- lookups
 
-async def _project(user_key: str, ref: str) -> Any:
-    """The person's project by id or name (archived ones too)."""
+async def _project(user_key: str, ref: str, *, exact: bool = False) -> Any:
+    """The person's project by id or name (archived ones too). A part of the
+    name is enough when only one project has it, unless ``exact`` (deleting)."""
     from cognitrix.projects.store import project_of, projects_of
 
     ref = str(ref or '').strip()
@@ -91,7 +122,7 @@ async def _project(user_key: str, ref: str) -> Any:
         return row
     rows = await projects_of(user_key, archived=None)
     matches = [p for p in rows if str(p.name).strip().casefold() == ref.casefold()]
-    if not matches:
+    if not matches and not exact:
         matches = [p for p in rows if ref.casefold() in str(p.name).casefold()]
     if not matches:
         raise ProjectToolError('project_not_found', f'No project called "{ref}". List Projects shows them.')
@@ -156,6 +187,21 @@ async def _agent_ids(user_key: str, agents: Any, teams: Any) -> list[str]:
     return out
 
 
+async def _ids_to_remove(user_key: str, current: list[str], agents: Any, teams: Any) -> set[str]:
+    """Agents to take out of a project. One that was deleted since can still
+    be taken out by its id."""
+    gone: set[str] = set()
+    for ref in _list(agents):
+        if ref in current:
+            gone.add(ref)
+            continue
+        gone.add(str((await _agent(user_key, ref)).id))
+    for ref in _list(teams):
+        _, members = await _team_agents(user_key, ref)
+        gone.update(str(a.id) for a in members)
+    return gone
+
+
 def _folder_items(folders: Any, access: str) -> list[dict[str, Any]]:
     access = 'read' if str(access or '').strip().lower() in ('read', 'read only', 'read-only') else 'write'
     out = []
@@ -171,11 +217,12 @@ def _folder_items(folders: Any, access: str) -> list[dict[str, Any]]:
 
 
 async def _computer(user_key: str, value: str) -> str:
-    """'' (each agent's own), 'sandbox' or a paired computer's id."""
+    """What to save for a ``computer`` argument: '' (each agent's own),
+    'sandbox' or a paired computer's id."""
     value = str(value or '').strip()
-    if value.lower() in ('', 'default', 'own', "each agent's own", 'agent'):
+    if value.lower() in OWN_COMPUTER:
         return ''
-    if value.lower() in ('sandbox', 'shared sandbox', 'project sandbox'):
+    if value.lower() in SANDBOX_COMPUTER:
         return 'sandbox'
     from cognitrix.tools.paired import pick_computer
 
@@ -333,7 +380,7 @@ async def create_project(name: str, description: str = '', instructions: str = '
                          teams: list[str] | None = None, folders: list[str] | None = None,
                          folder_access: str = 'write', computer: str = 'sandbox', knowledge: list[str] | None = None,
                          color: str = '', use_account_memory: bool = True, watch_prs: bool = True,
-                         read_instructions: bool = True) -> ToolOutcome:
+                         read_instructions: bool = True, *, parent=None) -> ToolOutcome:
     """Create a project for the person: a home for related chats and tasks, with shared instructions, agents,
     working folders, knowledge and a computer. Then Start Project Chat to put agents to work in it.
 
@@ -346,8 +393,8 @@ async def create_project(name: str, description: str = '', instructions: str = '
     :param folders: Full paths of working folders on this computer (or in the sandbox) new chats start with.
         The first is the primary one.
     :param folder_access: "write" (default) or "read" for the folders above.
-    :param computer: Where its agents work: "sandbox" (default, one shared sandbox for all of them), "" for each
-        agent's own setting, or the name or id of one of the person's paired computers.
+    :param computer: Where its agents work: "sandbox" (default, one shared sandbox for all of them), "own" for
+        each agent's own setting, or the name or id of one of the person's paired computers.
     :param knowledge: Ids of knowledge collections every agent in the project can search.
     :param color: One of blue, green, amber, red, violet, teal, pink, slate (or empty).
     :param use_account_memory: Agents in the project also see the person's account-wide memories (default true).
@@ -357,12 +404,15 @@ async def create_project(name: str, description: str = '', instructions: str = '
     from cognitrix.projects import store
 
     try:
-        user_key = _who()
+        user_key = _who(change=True)
+        items = _folder_items(folders, folder_access)
+        if items:
+            _may_add_folders(parent)
         data: dict[str, Any] = {
             'name': name, 'description': description, 'instructions': instructions,
             'agents': await _agent_ids(user_key, agents, teams),
-            'folders': _folder_items(folders, folder_access),
-            'computer': await _computer(user_key, computer),
+            'folders': items,
+            'computer': await _computer(user_key, computer or 'sandbox'),
             'knowledge': _list(knowledge), 'color': color,
             'use_account_memory': use_account_memory, 'watch_prs': watch_prs,
             'read_instructions': read_instructions,
@@ -390,12 +440,12 @@ async def update_project(project: str, name: str | None = None, description: str
                          remove_knowledge: list[str] | None = None, color: str | None = None,
                          use_account_memory: bool | None = None, watch_prs: bool | None = None,
                          pinned: bool | None = None, archived: bool | None = None,
-                         remember: str = '') -> ToolOutcome:
+                         remember: str = '', *, parent=None) -> ToolOutcome:
     """Change a project: rename it, edit its instructions, add or remove agents, teams, folders and knowledge,
     change its computer, pin, archive or restore it, or save a project memory. Only what you pass changes.
 
     :param project: The project's name or id.
-    :param name: New name.
+    :param name: New name (leave out to keep it).
     :param description: New description.
     :param instructions: New instructions (replaces them; "" clears them).
     :param add_agents: Agents (names or ids) to add.
@@ -407,8 +457,9 @@ async def update_project(project: str, name: str | None = None, description: str
     :param add_folders: Full paths of working folders to add.
     :param remove_folders: Paths of folders to take out.
     :param folder_access: "write" (default) or "read" for added folders.
-    :param primary_folder: Path of the folder to make primary.
-    :param computer: "sandbox", "" for each agent's own, or a paired computer's name or id.
+    :param primary_folder: Path of one of the project's folders to make primary.
+    :param computer: "sandbox", "own" for each agent's own, or a paired computer's name or id (leave out to
+        keep it).
     :param pc_folders: On a paired computer: the shared folders (paths) the project uses; [] for all of them.
     :param add_knowledge: Knowledge collection ids to add.
     :param remove_knowledge: Knowledge collection ids to take out.
@@ -422,9 +473,13 @@ async def update_project(project: str, name: str | None = None, description: str
     from cognitrix.projects import store
 
     try:
-        user_key = _who()
+        user_key = _who(change=True)
         row = await _project(user_key, project)
         data: dict[str, Any] = {}
+        if name is not None and not str(name).strip():
+            name = None  # an empty name means "keep it"
+        if computer is not None and not str(computer).strip():
+            computer = None
         for key, value in (('name', name), ('description', description), ('instructions', instructions),
                            ('color', color), ('use_account_memory', use_account_memory),
                            ('watch_prs', watch_prs), ('pinned', pinned), ('archived', archived)):
@@ -437,7 +492,7 @@ async def update_project(project: str, name: str | None = None, description: str
         for agent_id in await _agent_ids(user_key, add_agents, add_teams):
             if agent_id not in agents:
                 agents.append(agent_id)
-        gone = set(await _agent_ids(user_key, remove_agents, remove_teams))
+        gone = await _ids_to_remove(user_key, agents, remove_agents, remove_teams)
         agents = [a for a in agents if a not in gone]
         if default_agent:
             first = str((await _agent(user_key, default_agent)).id)
@@ -457,12 +512,16 @@ async def update_project(project: str, name: str | None = None, description: str
 
             drop = _list(remove_folders)
             folders = [f for f in folders if not any(same(str(f.get('path')), d) for d in drop)]
-            for item in _folder_items(add_folders, folder_access):
+            new = _folder_items(add_folders, folder_access)
+            if new:
+                _may_add_folders(parent)
+            for item in new:
                 if not any(same(str(f.get('path')), item['path']) for f in folders):
                     folders.append(item)
             if primary_folder:
                 if not any(same(str(f.get('path')), primary_folder) for f in folders):
-                    folders.append({'path': primary_folder, 'access': folder_access})
+                    raise ProjectToolError('folder_not_in_project', f"'{primary_folder}' isn't one of the "
+                                           "project's folders. Add it with add_folders first.")
                 for f in folders:
                     f['primary'] = same(str(f.get('path')), primary_folder)
             data['folders'] = folders
@@ -481,11 +540,16 @@ async def update_project(project: str, name: str | None = None, description: str
             from cognitrix.memory import saved
 
             ctx = current_execution_context()
-            memory, created = await saved.add(user_key, remember, scope='project', project_id=str(row.id),
-                                              source='agent', session_id=str(ctx.session_id or ''),
-                                              agent_id=str(ctx.agent_id or ''))
-            saved_note = ('\nSaved a project memory.' if created
-                          else '\nA project memory already says this, so nothing new was saved.')
+            try:
+                _, created = await saved.add(user_key, remember, scope='project', project_id=str(row.id),
+                                             source='agent', session_id=str(ctx.session_id or ''),
+                                             agent_id=str(ctx.agent_id or ''))
+                saved_note = ('\nSaved a project memory.' if created
+                              else '\nA project memory already says this, so nothing new was saved.')
+            except saved.MemoryError_ as exc:
+                if not data:
+                    raise
+                saved_note = f'\nThe project memory was not saved: {exc.message}'
         if not data and not saved_note:
             return ToolOutcome.success('Nothing to change. ' + await _describe(user_key, row))
         text = await _describe(user_key, row)
@@ -501,14 +565,14 @@ async def delete_project(project: str, delete_chats: bool = False) -> ToolOutcom
     true; its project memories are removed. The person is asked first. To only hide it, archive it with Update
     Project instead.
 
-    :param project: The project's name or id.
+    :param project: The project's id or its full name (part of a name is not enough to delete).
     :param delete_chats: Also delete every chat in the project (default false).
     """
     from cognitrix.projects import store
 
     try:
-        user_key = _who()
-        row = await _project(user_key, project)
+        user_key = _who(change=True)
+        row = await _project(user_key, project, exact=True)
         from cognitrix.sessions.index import ChatIndex
 
         affected = [e.session_id for e in await ChatIndex.find({'project_id': str(row.id)}) or []]
@@ -531,7 +595,7 @@ async def move_to_project(project: str = '', chat_id: str = '', task: str = '') 
     from cognitrix.projects import store
 
     try:
-        user_key = _who()
+        user_key = _who(change=True)
         if not str(chat_id or '').strip() and not str(task or '').strip():
             raise ProjectToolError('nothing_to_move', 'Give a chat_id or a task to move.')
         target = await _project(user_key, project) if str(project or '').strip() else None
@@ -585,7 +649,9 @@ async def start_project_chat(project: str, message: str, agent: str = '', agents
     from cognitrix.tools.chats import _start
 
     try:
-        user_key = _who()
+        user_key = _who(change=True)
+        if not str(message or '').strip():
+            raise ProjectToolError('message_required', 'Write the message to send.')
         row = await _project(user_key, project)
         if row.archived:
             raise ProjectToolError('archived', f'"{row.name}" is archived. Restore it with Update Project first.')
@@ -622,7 +688,7 @@ async def start_project_chat(project: str, message: str, agent: str = '', agents
     except Exception as exc:  # noqa: BLE001
         return _failure(exc)
     outcome = await _start(text, str(lead.id), report_back, '', '', parent, project=row,
-                           project_team=True if together else False)
+                           project_team=True if together else None)
     if outcome.status == 'success' and added:
         joined = ', '.join(n.split(' (id')[0] for n in await _names(user_key, added))
         outcome.text = f'{outcome.text}\nAdded to the project: {joined}.'
