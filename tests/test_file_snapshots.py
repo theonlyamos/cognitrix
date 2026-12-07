@@ -203,3 +203,49 @@ async def test_sandbox_and_read_only_turns_are_left_out(db, tmp_path):
     from cognitrix.common.folders import normalize_folders
     ro = list(normalize_folders([{'path': str(folder), 'access': 'read', 'primary': True}], validate=False))
     assert await turns.start(session, agent, 'web', ToolExecutionContext(), ro, (), False, None) is None
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='symlinks need rights on Windows')
+async def test_a_file_swapped_for_a_link_is_not_read(db, tmp_path):
+    folder = tmp_path / 'proj'
+    folder.mkdir()
+    outside = tmp_path / 'secret.txt'
+    outside.write_text('secret\n', encoding='utf-8')
+    (folder / 'a.txt').write_text('one\n', encoding='utf-8')
+
+    def work():
+        (folder / 'a.txt').unlink()
+        (folder / 'a.txt').symlink_to(outside)
+
+    session = await _turn(folder, work)
+    from cognitrix.file_changes.models import FileChange
+    for row in await FileChange.find({'session_id': 's1'}) or []:
+        assert 'secret' not in (row.after or '')
+    assert 'secret' not in str(await service.chat_changes(session))
+
+
+async def test_pc_only_reads_folders_it_still_shares(db, tmp_path):
+    shared, unshared = tmp_path / 'b', tmp_path / 'a'
+    for f in (shared, unshared):
+        f.mkdir()
+        (f / 'x.txt').write_text('one\n', encoding='utf-8')
+    snapshots.pc_call({'action': 'begin'}, [str(unshared), str(shared)], 'pc')
+    _bump(unshared / 'x.txt', 'private\n')
+    _bump(shared / 'x.txt', 'two\n')
+    out = snapshots.pc_call({'action': 'finish'}, [str(shared)], 'pc')
+    assert [f['path'] for f in out['files']] == [str(shared / 'x.txt')]
+    snapshots.pc_call({'action': 'finish'}, [str(unshared), str(shared)], 'pc')
+    assert snapshots.pc_call({'action': 'texts', 'path': str(unshared / 'x.txt')}, [str(shared)], 'pc') == {'gone': True}
+
+
+def test_pc_answer_stays_under_the_hub_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(snapshots, 'home', lambda: tmp_path / 'history')
+    folder = tmp_path / 'pc'
+    folder.mkdir()
+    (folder / 'zh.txt').write_text('a' * 50_000, encoding='utf-8')
+    snapshots.pc_call({'action': 'begin'}, [str(folder)], 'pc')
+    _bump(folder / 'zh.txt', '中' * 50_000)
+    snapshots.pc_call({'action': 'finish'}, [str(folder)], 'pc')
+    out = snapshots.pc_call({'action': 'texts', 'path': str(folder / 'zh.txt')}, [str(folder)], 'pc')
+    import json
+    assert out['too_big'] and len(json.dumps(out)) < snapshots.PC_ANSWER

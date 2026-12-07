@@ -96,7 +96,7 @@ async def finish(snap: TurnSnapshot | None) -> int:
         if snap.where == PC:
             changes = await _pc_changes(snap)
         else:
-            changes = await asyncio.to_thread(snapshots.finish, snap.session_id)
+            changes = await asyncio.to_thread(snapshots.finish, snap.session_id, True, snap.roots)
         await keep(snap, changes)
         return sum(1 for c in changes if not c.same)
     except Exception:

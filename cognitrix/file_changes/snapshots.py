@@ -339,8 +339,20 @@ class Change:
                 'binary': self.binary, 'too_big': self.too_big}
 
 
-def _current(path: str) -> tuple[bytes | None, bool]:
-    """(bytes, too big). None when the file is gone or unreadable."""
+def _inside(path: str, roots: list[str]) -> bool:
+    """A regular file (not a link) whose real place is inside ``roots``, so
+    nothing outside the chat's folders is ever read through a link."""
+    if os.path.islink(path):
+        return False
+    real = os.path.realpath(path)
+    return _under(real, [os.path.realpath(r) for r in roots])
+
+
+def _current(path: str, roots: list[str]) -> tuple[bytes | None, bool]:
+    """(bytes, too big). None when the file is gone, unreadable, or not
+    really inside ``roots``."""
+    if os.path.lexists(path) and not _inside(path, roots):
+        return None, False
     try:
         size = os.path.getsize(path)
     except OSError:
@@ -355,14 +367,24 @@ def _current(path: str) -> tuple[bytes | None, bool]:
     return (b'', True) if len(data) > MAX_TEXT else (data, False)
 
 
-def finish(session_id: str, with_text: bool = True) -> list[Change]:
+def _allowed_roots(data: dict[str, Any], allowed: list[str] | None) -> list[str]:
+    """The chat's baselined folders that may still be read: on a PC, only
+    those it shares now (a folder unshared since is left alone)."""
+    roots = [r for r in data['roots'] if os.path.isdir(r)]
+    if allowed is None:
+        return roots
+    ok = _clean_roots(allowed)
+    return [r for r in roots if _under(r, ok)]
+
+
+def finish(session_id: str, with_text: bool = True, allowed: list[str] | None = None) -> list[Change]:
     """After a turn: every file in the chat's folders that isn't as it was
     when the chat started, plus files that just went back (``same``)."""
     if not session_id:
         return []
     with _lock:
         data = _load(session_id)
-        roots = [r for r in data['roots'] if os.path.isdir(r)]
+        roots = _allowed_roots(data, allowed)
         if not roots:
             return []
         files: dict[str, list] = data['files']
@@ -381,7 +403,9 @@ def finish(session_id: str, with_text: bool = True) -> list[Change]:
         out: list[Change] = []
         for path in sorted(candidates):
             base = files.get(path)
-            now_bytes, now_big = _current(path)
+            if not _under(path, roots):
+                continue
+            now_bytes, now_big = _current(path, roots)
             if base is None and now_bytes is None:
                 touched.discard(path)
                 continue
@@ -439,22 +463,23 @@ def finish(session_id: str, with_text: bool = True) -> list[Change]:
         return [c for c in out if c.same] + changed[:MAX_REPORT]
 
 
-def texts(session_id: str, path: str) -> Change | None:
+def texts(session_id: str, path: str, allowed: list[str] | None = None) -> Change | None:
     """One changed file's texts (for a PC answering in small pieces)."""
-    for change in finish_one(session_id, path):
+    for change in finish_one(session_id, path, allowed):
         return change
     return None
 
 
-def finish_one(session_id: str, path: str) -> list[Change]:
+def finish_one(session_id: str, path: str, allowed: list[str] | None = None) -> list[Change]:
     with _lock:
         data = _load(session_id)
         path = os.path.normpath(path)
-        if path not in set(data['touched']):
+        roots = _allowed_roots(data, allowed)
+        if path not in set(data['touched']) or not _under(path, roots):
             return []
         base = data['files'].get(path)
         ref = base[2] if base else None
-        now_bytes, now_big = _current(path)
+        now_bytes, now_big = _current(path, roots)
         change = Change(path)
         old_bytes = _read_ref(ref) if ref else None
         if now_big or (base is not None and old_bytes is None) or (now_bytes and _binary(now_bytes)):
@@ -519,6 +544,7 @@ def _maybe_prune() -> None:
 # ---------------------------------------------------------------------------
 
 PC_TEXT = 90_000   # chars of each side a PC sends in one answer
+PC_ANSWER = 190_000   # chars of one whole answer (the hub cuts at 200,000)
 
 
 def pc_call(args: dict[str, Any], roots: list[str], session_id: str) -> dict[str, Any]:
@@ -528,12 +554,17 @@ def pc_call(args: dict[str, Any], roots: list[str], session_id: str) -> dict[str
     if action == 'begin':
         return begin(session_id, roots)
     if action == 'finish':
-        return {'files': [c.to_dict() for c in finish(session_id, with_text=False)]}
+        files = [c.to_dict() for c in finish(session_id, with_text=False, allowed=roots)]
+        while files and len(json.dumps({'files': files})) > PC_ANSWER:
+            files = files[:len(files) * 3 // 4]
+        return {'files': files}
     if action == 'texts':
-        change = texts(session_id, str(args.get('path') or ''))
+        change = texts(session_id, str(args.get('path') or ''), allowed=roots)
         if change is None:
             return {'gone': True}
-        if (change.before and len(change.before) > PC_TEXT) or (change.after and len(change.after) > PC_TEXT):
+        # Sized as sent: JSON escapes non-ASCII text, so measure the answer itself.
+        if (change.before and len(change.before) > PC_TEXT) or (change.after and len(change.after) > PC_TEXT) \
+                or len(json.dumps(change.to_dict())) > PC_ANSWER:
             change.too_big = True
             change.before = '' if change.before is not None else None
             change.after = '' if change.after is not None else None
