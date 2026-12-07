@@ -392,7 +392,7 @@ def _check_folders(agent: Agent, data: dict, existing: Agent | None) -> None:
 _POLICY_DEFAULTS = {
     'description': '', 'avatar': {}, 'reviewer': {}, 'coding_agents': {}, 'credentials': None,
     'can_create_sub_agents': True, 'sub_agent_model': '', 'automation': {},
-    'memory': {}, 'tool_mode': {},
+    'memory': {}, 'tool_mode': {}, 'all_tools': None,
 }
 
 
@@ -429,6 +429,14 @@ def _check_policy(agent: Agent, data: dict, existing: Agent | None) -> None:
         if field not in data:
             setattr(agent, field, getattr(existing, field, default) if existing is not None else default)
 
+    if agent.all_tools is not None:
+        agent.all_tools = agent.all_tools is True
+    if agent.all_tools:
+        # Every tool, kept current: the list the page sent doesn't narrow it
+        # (the page turns this off when someone picks tools by hand).
+        from cognitrix.agents.all_tools import resolve_tools
+
+        agent.tools = resolve_tools(agent.tools)
     agent.description = str(agent.description or '').strip()
     if len(agent.description) > 300:
         raise HTTPException(status_code=400, detail='Keep the description under 300 characters')

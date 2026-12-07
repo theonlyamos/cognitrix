@@ -227,23 +227,26 @@ def _build_llm(setup: AssistantSetup) -> LLM:
 
 
 async def _create_assistant(user: User, name: str, llm: LLM) -> Agent:
-    from cognitrix.tools.base import ToolManager
-
     agent = Agent(
         name=name,
         llm=llm,
         system_prompt=default_assistant_prompt(getattr(user, 'name', None)),
         description=DEFAULT_ASSISTANT_DESCRIPTION,
-        # Publish Brief is given to morning-brief runs only (tasks/orchestrator.py).
-        # The tailnet device tools are added by hand to the agents that should have them.
-        tools=[t for t in ToolManager.list_all_tools()
-               if t.name != 'Publish Brief' and t.category != 'tailnet'],
+        # Every tool in the app, kept current as the app gains tools
+        # (agents/all_tools.py), plus home on the desktop app below.
+        all_tools=True,
         owner_id=agent_access.owner_key(user),
         memory={'save_global': True},
         # Run Code and tools on demand are on by default (tools/code_mode.py):
         # with every tool, the model gets only the core ones up front and
         # looks up the rest when a job needs them.
     )
+    from cognitrix.agents.all_tools import home_folders
+
+    home = home_folders()
+    if home:
+        agent.folders = home
+        agent.code_on_my_computer = True
     await agent.save()
     logger.info('Created default assistant %s for user %s', agent.id, agent.owner_id)
     return agent

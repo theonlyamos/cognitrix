@@ -69,8 +69,12 @@ export default function ToolsTab({ draft, update, options, catalog, agent }: Tab
     else next[name] = level;
     update({ toolPermissions: next });
   };
-  const removeTool = (name: string) => update({ tools: draft.tools.filter((n) => n !== name) });
+  // Picking tools by hand turns "every tool" off: the list is then the person's.
+  const removeTool = (name: string) => update({ tools: draft.tools.filter((n) => n !== name), allTools: false });
   const addTool = (name: string) => update({ tools: [...draft.tools, name] });
+  const setAllTools = (on: boolean) => update(on
+    ? { allTools: true, tools: Array.from(new Set([...draft.tools, ...catalog.map((t) => t.name)])) }
+    : { allTools: false });
 
   const counts = {
     ask: draft.tools.filter((n) => draft.toolPermissions[n] === 'ask').length,
@@ -98,6 +102,15 @@ export default function ToolsTab({ draft, update, options, catalog, agent }: Tab
           })}
         </div>
         <p className="mt-3 text-[12.5px] text-fg-dim">{tr('ui.agent.toolsTab.fullShellCommandsCodingAgent')}</p>
+      </Card>
+
+      <Card title={tr('ui.agent.toolsTab.everyTool')}>
+        <Check
+          checked={draft.allTools === true}
+          onChange={setAllTools}
+          label={tr('ui.agent.toolsTab.everyToolLabel')}
+          detail={tr('ui.agent.toolsTab.everyToolDetail')}
+        />
       </Card>
 
       <Card title={tr('ui.agent.toolsTab.askingForMore')}>

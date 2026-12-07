@@ -58,6 +58,8 @@ export interface AgentRecord {
   memory?: { read_global?: boolean; save_global?: boolean };
   /** Code mode (Run Code) and tools loaded on demand (Find Tools). */
   tool_mode?: { code?: boolean; on_demand?: boolean };
+  /** Every tool in the app, kept current (null: never decided). */
+  all_tools?: boolean | null;
   /** Where this agent's saves go when the page never set it (the server decides). */
   memory_saves_global?: boolean;
 }
@@ -85,6 +87,8 @@ export interface AgentDraft {
   backupModel: string;
   systemPrompt: string;
   tools: string[];
+  /** Every tool in the app, kept current as the app gains tools. */
+  allTools: boolean | null;
   toolPermissions: Record<string, ToolLevel>;
   permissionLevel: AgentLevel;
   reviewerMode: ReviewerMode;
@@ -135,6 +139,7 @@ export function draftFrom(agent: AgentRecord): AgentDraft {
     backupModel: agent.llm?.backup_model || '',
     systemPrompt: agent.system_prompt || '',
     tools: (agent.tools || []).map((t) => t.name),
+    allTools: agent.all_tools ?? null,
     toolPermissions: { ...(agent.tool_permissions || {}) },
     permissionLevel: agent.permission_level || 'auto',
     reviewerMode: (['off', 'unattended', 'always'].includes(reviewer.mode || '') ? reviewer.mode : '') as ReviewerMode,
@@ -212,6 +217,7 @@ export function payloadFrom(id: string, draft: AgentDraft, catalog: ToolInfo[], 
       ...(draft.maxTokens ? { max_tokens: Number(draft.maxTokens) } : {}),
     },
     tools,
+    all_tools: draft.allTools,
     // Levels for tools the agent no longer has are dropped, except MCP tools,
     // which aren't in the catalog but can still be set by name.
     tool_permissions: Object.fromEntries(
