@@ -1271,7 +1271,7 @@ async def _why_not_wake(user_key: str, agent_id: str, agent: Any, depth: int) ->
         return 'It only reads the board when it next works.'
     if depth >= agent_chats.MAX_DEPTH:
         return 'Asked from a chat agents started, too deep to start another.'
-    if agent_chats.running_agent_chats(user_key) >= agent_chats.MAX_RUNNING_PER_USER:
+    if agent_chats.running_agent_chats(user_key) >= agent_chats.max_running():
         return 'Too many agent chats were running.'
     if agent is None:
         return 'The agent no longer exists.'

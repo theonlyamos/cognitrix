@@ -8,7 +8,7 @@ reply is ready it can be sent back to the chat that started it, so two agents
 can talk with each other.
 
 Limits keep this from running away: chats started by agents can only nest
-``MAX_DEPTH`` levels, a person has at most ``MAX_RUNNING_PER_USER`` agent
+``MAX_DEPTH`` levels, a person has at most ``max_running()`` agent
 chats working at once, and each agent chat takes at most ``MAX_EXCHANGES``
 messages from agents (replies sent back count too).
 """
@@ -43,7 +43,20 @@ def background_turn_timeout() -> float | None:
     except (TypeError, ValueError):
         value = 0.0
     return value if value > 0 else None
-MAX_RUNNING_PER_USER = 5
+# Default for how many agent chats (helpers) one person has working at once;
+# Settings > Advanced > Main assistant changes it (max_running()).
+MAX_RUNNING_PER_USER = 10
+
+
+def max_running() -> int:
+    """How many agent chats one person may have working at once (1-50)."""
+    from cognitrix.app_settings import get as app_setting
+
+    try:
+        value = int(float(app_setting('COGNITRIX_MAX_HELPERS', '') or MAX_RUNNING_PER_USER))
+    except (TypeError, ValueError):
+        value = MAX_RUNNING_PER_USER
+    return max(1, min(50, value))
 MAX_EXCHANGES = 6
 MESSAGE_MAX_CHARS = 8000
 REPLY_PREVIEW_CHARS = 4000

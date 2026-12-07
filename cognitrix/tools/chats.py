@@ -150,10 +150,10 @@ async def _start(message: str, agent: str, report_back: bool, computer: str, dev
         if depth > agent_chats.MAX_DEPTH:
             raise AgentChatError(
                 'too_deep', 'This chat was itself started by an agent and cannot start more chats.')
-        if agent_chats.running_agent_chats(user_key) >= agent_chats.MAX_RUNNING_PER_USER:
+        if agent_chats.running_agent_chats(user_key) >= agent_chats.max_running():
             raise AgentChatError(
                 'too_many_chats',
-                f'{agent_chats.MAX_RUNNING_PER_USER} agent chats are already working. '
+                f'{agent_chats.max_running()} agent chats are already working. '
                 'Wait for one to finish (Check Chat).')
         ref = str(agent or '').strip()
         target = parent

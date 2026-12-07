@@ -230,7 +230,7 @@ async def test_running_agent_chats_are_capped(db, world, monkeypatch):
     from cognitrix.sessions import agent_chats
     from cognitrix.tools.chats import start_chat
 
-    monkeypatch.setattr(agent_chats, 'running_agent_chats', lambda _u: agent_chats.MAX_RUNNING_PER_USER)
+    monkeypatch.setattr(agent_chats, 'running_agent_chats', lambda _u: agent_chats.max_running())
     await _parent()
     assert (await _call(start_chat, message='x')).error.code == 'too_many_chats'
 

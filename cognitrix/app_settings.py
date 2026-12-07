@@ -354,6 +354,9 @@ def _registry() -> list[Setting]:
                 'It looks things up itself and hands the doing to helpers. Balanced reminds it after a few '
                 'doing steps of its own; Strict after one; Off never reminds it.', kind='select',
                 default='balanced', options=(('balanced', 'Balanced'), ('strict', 'Strict'), ('off', 'Off'))))
+    add(Setting('COGNITRIX_MAX_HELPERS', 'advanced', g, 'Helpers working at once',
+                'How many helper agents one person can have working at the same time (1 to 50).',
+                kind='number', default='10'))
 
     g = 'Safety'
     add(Setting('COGNITRIX_REVIEWER', 'advanced', g, 'Action reviewer',

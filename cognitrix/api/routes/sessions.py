@@ -1043,6 +1043,61 @@ async def get_chat_usage(
     return JSONResponse(await chat_usage.report(session, llm))
 
 
+@sessions_api.get('/{session_id}/helpers')
+async def get_chat_helpers(
+    session_id: str,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    """Helpers this chat handed work to (Delegate, Call Agent handoff, Start
+    Chat): their chats, newest first, and which are still working. Swarm
+    workers are left out: the Swarm card shows them."""
+    from cognitrix.session_ownership import OwnershipState
+    from cognitrix.sessions import index as chat_index
+    from cognitrix.sessions import runs as chat_runs
+
+    await _load_authorized_session(session_id, ctx)
+    user_id = principal_key(ctx.user)
+    run_key = str(getattr(ctx.user, 'id', None) or getattr(ctx.user, 'email', 'anon'))
+    # The chat index (one small row per chat), not the sessions: see all_chats.
+    bindings = {
+        binding.session_id: binding
+        for binding in await SessionOwnership.find({'user_id': user_id})
+        if binding.state == OwnershipState.ACTIVE
+    }
+    helpers = []
+    for row in await chat_index.rows_for(user_id, sorted(bindings)):
+        started = row.started_by or {}
+        if str(started.get('session_id') or '') != str(session_id) or started.get('swarm_id'):
+            continue
+        binding = bindings.get(row.session_id)
+        if binding is None or not ctx.agent_allowed(binding.agent_id):
+            continue
+        run = chat_runs.get_run(run_key, row.session_id)
+        helpers.append({
+            'id': row.session_id,
+            'title': row.custom_title or row.title,
+            'agent_id': row.agent_id or str(binding.agent_id or ''),
+            'started_at': row.started,
+            'updated_at': row.changed,
+            'running': bool(run is not None and run.running),
+        })
+    helpers.sort(key=lambda h: str(h.get('started_at') or ''), reverse=True)
+    helpers = helpers[:50]
+    from cognitrix.agents import Agent
+
+    names: dict[str, str] = {}
+    for helper in helpers:
+        agent_id = helper['agent_id']
+        if agent_id and agent_id not in names:
+            try:
+                agent = await Agent.get(agent_id)
+            except Exception:
+                agent = None
+            names[agent_id] = str(getattr(agent, 'name', '') or '') if agent is not None else ''
+        helper['agent_name'] = names.get(agent_id, '')
+    return {'helpers': helpers}
+
+
 @sessions_api.get('/{session_id}/changes')
 async def get_chat_changes(
     session_id: str,
