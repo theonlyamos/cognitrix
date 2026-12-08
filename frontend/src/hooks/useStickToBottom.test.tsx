@@ -38,10 +38,10 @@ describe('useStickToBottom', () => {
   });
 
   it('lets go on a small wheel nudge up before the scroll event lands', () => {
-    const { el, grow, stick } = setup();
+    const { el, grow, scrollTo, stick } = setup();
     grow(0);
     act(() => { fireEvent.wheel(el, { deltaY: -5 }); });
-    el.scrollTop = 595;
+    act(() => scrollTo(595)); // within the "near the end" band, but moving up
     grow(300);
     expect(el.scrollTop).toBe(595);
     expect(stick().atBottom).toBe(false);

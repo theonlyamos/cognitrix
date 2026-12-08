@@ -59,13 +59,14 @@ export function useStickToBottom(
     const onScroll = () => {
       const top = el.scrollTop;
       const height = el.scrollHeight;
-      if (distanceToEnd(el) <= NEAR_END) {
-        if (!following.current) setFollowing(true);
-      } else if (top < lastTop.current - 1 && height >= lastHeight) {
-        // Moved up while the content didn't shrink (shrinking can clamp the
-        // position on its own): that's the person. A smooth jump down to the
-        // end only ever moves down, so it keeps following.
+      // Moved up while the content didn't shrink (shrinking can clamp the
+      // position on its own): that's the person, even a nudge near the end.
+      // A smooth jump down to the end only ever moves down, so it keeps
+      // following; reaching the end moving down (or by a shrink) re-pins.
+      if (top < lastTop.current - 1 && height >= lastHeight) {
         if (following.current) setFollowing(false);
+      } else if (distanceToEnd(el) <= NEAR_END) {
+        if (!following.current) setFollowing(true);
       }
       lastTop.current = top;
       lastHeight = height;
