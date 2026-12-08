@@ -1239,3 +1239,50 @@ def test_team_chats_and_helpers_only_allow_once(monkeypatch):
     solo = SimpleNamespace(team_id=None, _folder_grant_sink=lambda f: 'sink')
     asyncio.run(Session._cli_approver(solo, agent, 'Claude Code', 'web', folders, ())('Read', {}))
     assert seen['on_grant'] == 'sink'
+
+
+async def test_lent_calls_keep_their_start_order_and_preambles():
+    """Calls the CLI runs side by side are saved as they start, each with the
+    words shown before it, and get their results by id when they finish."""
+    from types import SimpleNamespace
+
+    from cognitrix.sessions.base import Session, _ShownText
+
+    chat: list = []
+    fake = SimpleNamespace(id='chat-1', update_history=lambda m: chat.extend(m if isinstance(m, list) else [m]))
+    gates = {'Slow': asyncio.Event(), 'Fast': asyncio.Event()}
+
+    async def call_tools(calls, interface='web'):
+        await gates[calls[0]['name']].wait()
+        cid = calls[0]['tool_call_id']
+        return {'type': 'tool_calls_result', 'result': [
+            {'tool_call_id': cid, 'data': calls[0]['name'] + ' done', 'outcome': {'status': 'success'}}]}
+
+    def process_prompt(result):
+        return [{'role': 'tool', 'tool_call_id': r['tool_call_id'], 'content': r['data'], 'outcome': r['outcome']}
+                for r in result['result']]
+
+    agent = SimpleNamespace(id='a1', name='Pip', call_tools=call_tools, process_prompt=process_prompt)
+
+    async def output(x):
+        pass
+
+    shown = _ShownText()
+    call = Session._cli_tool_caller(fake, agent, 'web', output, None, [], (), True, False, '', shown)
+    shown.add('First the slow one.')
+    slow = asyncio.create_task(call('Slow', {}))
+    await asyncio.sleep(0)
+    shown.add('Now the fast one.')
+    fast = asyncio.create_task(call('Fast', {}))
+    await asyncio.sleep(0)
+    gates['Fast'].set()
+    await fast
+    gates['Slow'].set()
+    await slow
+
+    calls = [m for m in chat if m.get('tool_calls')]
+    assert [(m['tool_calls'][0]['name'], m['content']) for m in calls] == [
+        ('Slow', 'First the slow one.'), ('Fast', 'Now the fast one.')]
+    results = {m['tool_call_id']: m for m in chat if m.get('role') == 'tool'}
+    assert sorted(r['content'] for r in results.values()) == ['Fast done', 'Slow done']
+    assert all(r['outcome']['status'] == 'success' for r in results.values())

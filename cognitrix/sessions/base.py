@@ -2462,19 +2462,32 @@ class Session(Model):
             images_token, images = _misc.start_image_collection()
             item: dict[str, Any] = {}
             tool_call = {'name': name, 'tool_call_id': tcid, 'arguments': arguments}
+            saved_result: dict[str, Any] | None = None
+            if record_history:
+                # Saved as it starts, with the words shown before it, and
+                # stopped until it finishes (like the CLI's own cards): calls
+                # the CLI runs side by side keep the order they started in,
+                # and each result is filled in by its id. Reloading the chat
+                # rebuilds the tool cards from these.
+                saved_result = {'role': 'tool', 'tool_call_id': tcid, 'content': '',
+                                'outcome': {'status': 'stopped', 'text': ''}}
+                self.update_history([
+                    {'role': 'assistant', 'name': agent.name, 'type': 'tool_calls',
+                     'content': preamble, 'tool_calls': [dict(tool_call)]},
+                    saved_result,
+                ])
             try:
                 result = await agent.call_tools([tool_call], interface=interface)
                 if isinstance(result, dict) and result.get('result'):
                     item = result['result'][0]
-                    if record_history:
-                        # The call and its result go in together, so calls the
-                        # CLI runs side by side stay paired. Reloading the
-                        # chat rebuilds the tool cards from these.
-                        self.update_history({
-                            'role': 'assistant', 'name': agent.name, 'type': 'tool_calls',
-                            'content': preamble, 'tool_calls': [tool_call],
-                        })
-                        self.update_history(agent.process_prompt(result))
+                    if saved_result is not None:
+                        messages = agent.process_prompt(result)
+                        messages = messages if isinstance(messages, list) else [messages]
+                        done = next((m for m in messages if isinstance(m, dict)
+                                     and m.get('tool_call_id') == tcid), None)
+                        if done is not None:
+                            saved_result.clear()
+                            saved_result.update(done)
             finally:
                 reset_grant_sink(grant_token)
                 reset_execution_context(execution_token)
