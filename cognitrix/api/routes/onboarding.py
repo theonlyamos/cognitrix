@@ -292,6 +292,18 @@ async def create_default_assistant(
                                               authority_kind=authority_kind, authority_id=authority_id)
         except Exception:
             logger.exception('Could not turn on check-ins for assistant %s', agent.id)
+    # The assistant made here is the person's main assistant from the start,
+    # with check-ins on or not, and a new setup starts on Eager.
+    try:
+        from cognitrix.assistant import proactivity
+        from cognitrix.assistant.setup import mark_main
+
+        owner = agent_access.owner_key(ctx.user)
+        if not proactive:
+            await mark_main(agent, owner)
+        await proactivity.start_new_setup(owner)
+    except Exception:
+        logger.exception('Could not finish setting up assistant %s as the main one', agent.id)
     team_size = 0
     if setup.starter_team:
         try:

@@ -15,7 +15,8 @@ can only make things stricter than "ask a person" when it fails.
 Settings (Settings, Advanced, Safety; agents can override them):
 
 - ``COGNITRIX_REVIEWER``: ``off`` (default), ``unattended`` (task runs and
-  auto mode only) or ``always`` (also chat and CLI turns).
+  auto mode only) or ``always`` (also chat and CLI turns). With ``off``, a
+  main assistant's check-in that acts on its own is still reviewed.
 - ``COGNITRIX_REVIEWER_PROVIDER`` / ``COGNITRIX_REVIEWER_MODEL``: which model
   reviews. Defaults to ``AI_PROVIDER`` and that provider's default model.
 - ``COGNITRIX_REVIEWER_MAX_ALLOW``: highest risk the reviewer may allow on
@@ -125,7 +126,21 @@ def reviewer_mode() -> str:
     mode = app_setting('COGNITRIX_REVIEWER', '').strip().lower()
     if mode in ('1', 'true', 'yes', 'on'):
         return 'unattended'
-    return mode if mode in MODES else 'off'
+    mode = mode if mode in MODES else 'off'
+    if mode == 'off' and _acting_checkin():
+        # A main assistant's check-in that acts on its own, with nobody
+        # watching: a second model looks at each risky call. An agent's own
+        # reviewer setting (above) still wins.
+        return 'unattended'
+    return mode
+
+
+def _acting_checkin() -> bool:
+    try:
+        from cognitrix.safety.permissions import acting_checkin
+    except Exception:
+        return False
+    return bool(acting_checkin.get())
 
 
 def _max_allow() -> RiskLevel:
@@ -175,6 +190,9 @@ def _needs_person(risk: RiskAssessment) -> bool:
     # deleting, a password or card field): the yes is theirs to give. The chat's
     # own "auto-approve everything" setting is a separate, explicit choice.
     if 'browser_commit' in categories:
+        return True
+    # A message from a check-in to someone the person never wrote to.
+    if 'new_recipient' in categories:
         return True
     # The full shell only runs after a person approved that exact call, so
     # a reviewer "allow" could never let it run.

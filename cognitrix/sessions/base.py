@@ -1606,7 +1606,7 @@ class Session(Model):
                 return active_tools
             if set(self.loaded_tools or []) != turn_loaded:
                 self.loaded_tools = sorted(turn_loaded)
-            return _code_mode.sent_schemas(formatted_tools, turn_loaded)
+            return _code_mode.sent_schemas(formatted_tools, turn_loaded, agent)
 
         if not continuing:
             # The request is saved before any work starts, so a restart can

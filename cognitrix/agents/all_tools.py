@@ -118,29 +118,117 @@ def apply_main_defaults(agent: Any) -> bool:
     return changed
 
 
+_ONCE_FILE = 'main_assistant_setup.json'
+
+
+def _once_path():
+    from cognitrix.config import settings
+
+    return settings.workdir / _ONCE_FILE
+
+
+def _once_done() -> dict[str, list[str]]:
+    import json
+
+    try:
+        data = json.loads(_once_path().read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    return {k: [str(v) for v in vals] for k, vals in data.items() if isinstance(vals, list)} \
+        if isinstance(data, dict) else {}
+
+
+def _once_save(done: dict[str, list[str]]) -> None:
+    import json
+
+    try:
+        path = _once_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(done, indent=2, sort_keys=True), encoding='utf-8')
+    except OSError:
+        logger.warning('Could not record the main assistant setup', exc_info=True)
+
+
+async def _notify(owner: str, title: str, body: str, link: str) -> None:
+    try:
+        from cognitrix.tasks.automation import create_notification
+
+        await create_notification(owner, title, body, link=link, proactive=True)
+    except Exception:
+        logger.debug('Could not send the main assistant note', exc_info=True)
+
+
+async def _mark_first_main(owner: str) -> None:
+    """Once per person set up before the first sign-in marked a main assistant:
+    mark the agent that is clearly theirs, or ask them to pick one."""
+    from cognitrix.assistant.setup import first_main, mark_main
+
+    agent = await first_main(owner)
+    if agent is not None:
+        await mark_main(agent, owner)
+        await _notify(
+            owner, f'{agent.name} is now your main assistant',
+            'It has every tool in the app and hands bigger jobs to your other agents. '
+            "Pick another one on that agent's Check-ins tab.", f'/agents/{agent.id}')
+    else:
+        await _notify(
+            owner, 'Pick your main assistant',
+            "Your main assistant gets every tool in the app and leads your other agents. Open the agent you "
+            "talk to most and turn on \"This is my main assistant\" on its Check-ins tab.", '/agents')
+
+
+async def _offer_eager(owner: str, agent: Any) -> None:
+    """Once per person on the Balanced default: offer the Eager level that new setups start on."""
+    from cognitrix.assistant import proactivity
+
+    settings = await proactivity.get_settings(owner)
+    if settings.level != 'balanced':
+        return
+    await _notify(
+        owner, f'Let {agent.name} take more initiative?',
+        'New setups now start on Eager: it checks in more often and does more safe work on its own, with '
+        'a higher daily limit. Switch in Settings, Assistant if you want that too.', '/settings/assistant')
+
+
 async def upgrade_main_assistants() -> int:
     """At startup: every person's main assistant gets every tool (and home on
     the desktop app) once. A choice the person made later is kept, because
-    only never-decided settings change. Returns how many changed."""
-    from cognitrix.assistant.setup import main_assistant
+    only never-decided settings change. Only a marked main assistant counts
+    (never a guess); people set up before the first sign-in marked one get it
+    marked once, here. Returns how many changed."""
+    from cognitrix.assistant.setup import marked_main_assistant
     from cognitrix.models.agent import Agent
 
     owners = {str(a.owner_id) for a in await Agent.all() or []
               if getattr(a, 'owner_id', None) and not getattr(a, 'is_sub_agent', False)}
+    done = _once_done()
+    before = {k: list(v) for k, v in done.items()}
     changed = 0
     for owner in sorted(owners):
         try:
-            agent = await main_assistant(owner)
+            agent = await marked_main_assistant(owner)
+            if agent is None and owner not in done.get('marked', []):
+                done.setdefault('marked', []).append(owner)
+                await _mark_first_main(owner)
+                agent = await marked_main_assistant(owner)
             if agent is None:
                 continue
+            done.setdefault('marked', [])
+            if owner not in done['marked']:
+                done['marked'].append(owner)
             if apply_main_defaults(agent):
                 await agent.save()
                 changed += 1
             from cognitrix.assistant.setup import let_checkins_act
 
             await let_checkins_act(agent)
+            if owner not in done.get('eager_offer', []):
+                done.setdefault('eager_offer', []).append(owner)
+                await _offer_eager(owner, agent)
         except Exception:
             logger.exception('Could not update the main assistant of %s', owner)
+    if done != before:
+        _once_save(done)
     if changed:
         logger.info('Gave %s main assistant(s) every tool', changed)
     return changed

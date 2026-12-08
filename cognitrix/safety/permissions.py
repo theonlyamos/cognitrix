@@ -55,6 +55,12 @@ unattended_turn: ContextVar[bool] = ContextVar('permissions_unattended_turn', de
 # Why the current run may only read, or '' when it may act (see module doc).
 read_only_run: ContextVar[str] = ContextVar('permissions_read_only_run', default='')
 
+# True during a main assistant's check-in that may act on safe work
+# (tasks/standing.py ``acts``). Nobody watches it: the action reviewer looks at
+# its risky calls (safety/action_reviewer.py) and a message to someone the
+# person never wrote to waits for them (assistant/contacts.py).
+acting_checkin: ContextVar[bool] = ContextVar('permissions_acting_checkin', default=False)
+
 # True while the agent answers someone other than its person (a question from
 # a shared chat channel). On top of read-only, only GUEST_TOOLS run: nothing
 # that reaches the person's connected apps, memory, chats, tasks or screen.

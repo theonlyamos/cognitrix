@@ -545,7 +545,7 @@ async def grant_default_tools() -> int:
     import json
     import logging
 
-    from cognitrix.assistant.setup import main_assistant
+    from cognitrix.assistant.setup import marked_main_assistant
     from cognitrix.models.agent import Agent
     from cognitrix.tools.base import ToolManager
 
@@ -563,7 +563,7 @@ async def grant_default_tools() -> int:
     changed = 0
     for owner in sorted(owners):
         try:
-            agent = await main_assistant(owner)
+            agent = await marked_main_assistant(owner)
         except Exception:  # noqa: BLE001 - one person's agents must not stop the rest
             log.debug('Could not find the main assistant of %s', owner, exc_info=True)
             continue

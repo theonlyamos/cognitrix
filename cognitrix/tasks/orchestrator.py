@@ -1694,6 +1694,10 @@ async def run(
             standing_acts = bool(standing_settings.get('acts'))
             if not standing_acts:
                 read_only_run.set(standing.READ_ONLY_REASON)
+            else:
+                from cognitrix.safety.permissions import acting_checkin
+
+                acting_checkin.set(True)
             standing_offers = standing_settings['offers']
             context = await standing.run_context(task, standing_owner, run_rec)
             brief = f'{context}\n\n{brief}' if brief else context

@@ -61,8 +61,63 @@ async def enable_defaults(agent: Any, owner_key: str, *, requested_by: str | Non
     return True
 
 
+async def _own_agents(owner_key: str) -> list[Any]:
+    from cognitrix.agents import access as agent_access
+
+    return [a for a in await agent_access.visible_agents(owner_key)
+            if str(getattr(a, 'owner_id', '') or '') == owner_key and not getattr(a, 'is_sub_agent', False)]
+
+
+async def marked_main_assistant(owner_key: str) -> Any | None:
+    """The agent the person (or their first setup) marked as their main
+    assistant, or None. Only this one gets every tool and, on the desktop app,
+    the home folder (agents/all_tools.py): never a guess."""
+    from cognitrix.tasks import standing
+
+    for agent in await _own_agents(owner_key):
+        if standing.settings_of(agent)['primary']:
+            return agent
+    return None
+
+
+async def mark_main(agent: Any, owner_key: str) -> None:
+    """Make ``agent`` the person's main assistant (one per person)."""
+    from cognitrix.tasks import standing
+
+    current = standing.settings_of(agent)
+    await standing.clear_other_primaries(agent, owner_key)
+    if not current['primary']:
+        current['primary'] = True
+        await standing.save_settings(agent, current)
+
+
+# Descriptions the first-sign-in setup gave the assistant it made.
+_SETUP_DESCRIPTION_START = 'your personal assistant'
+
+
+async def first_main(owner_key: str) -> Any | None:
+    """For someone set up before the main assistant was marked at first sign-in:
+    the agent that is clearly theirs. Their only own agent, else the one the
+    setup made. None when it isn't clear: they pick it themselves."""
+    from cognitrix.agents.starter_team import SPECIALISTS
+
+    specialists = {s.name.lower() for s in SPECIALISTS}
+    own = [a for a in await _own_agents(owner_key) if str(a.name).strip().lower() not in specialists]
+    if len(own) == 1:
+        return own[0]
+    made_by_setup = [a for a in own
+                     if str(getattr(a, 'description', '') or '').strip().lower().startswith(_SETUP_DESCRIPTION_START)]
+    if len(made_by_setup) == 1:
+        return made_by_setup[0]
+    return None
+
+
 async def main_assistant(owner_key: str) -> Any | None:
-    """The person's main assistant: the one marked as such, else their first own agent."""
+    """The person's main assistant: the one marked as such, else their first own agent.
+
+    The fallback is for showing and offering things (the Dashboard banner,
+    chill mode). Granting every tool and home goes by
+    :func:`marked_main_assistant` alone."""
     from cognitrix.agents import access as agent_access
     from cognitrix.agents.starter_team import SPECIALISTS
     from cognitrix.tasks import standing
