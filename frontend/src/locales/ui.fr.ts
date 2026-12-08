@@ -2699,6 +2699,8 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.home.thatMessageCouldNotBe": "Ce message n'a pas pu être remplacé. Rechargez la discussion et réessayez.",
   "ui.home.theAgent": "L'agent",
   "ui.home.theAgentHasAlreadyRead": "L'agent a déjà lu ce message.",
+  "ui.home.jumpToLatest": "Aller au plus récent",
+  "ui.home.jumpToNeedsYou": "Attend votre réponse",
   "ui.home.thinking": "Réflexion…",
   "ui.home.thisChatIsIncognito": "Cette discussion est incognito.",
   "ui.home.thisChatIsStillWorking": "Cette discussion est encore en cours. Arrêtez-la d'abord.",

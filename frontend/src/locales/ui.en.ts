@@ -2698,6 +2698,8 @@ const uiEn = {
   "ui.home.thatMessageCouldNotBe": "That message could not be replaced. Reload the chat and try again.",
   "ui.home.theAgent": "The agent",
   "ui.home.theAgentHasAlreadyRead": "The agent has already read that message.",
+  "ui.home.jumpToLatest": "Jump to latest",
+  "ui.home.jumpToNeedsYou": "Needs your answer",
   "ui.home.thinking": "Thinking…",
   "ui.home.thisChatIsIncognito": "This chat is incognito.",
   "ui.home.thisChatIsStillWorking": "This chat is still working. Stop it first.",
