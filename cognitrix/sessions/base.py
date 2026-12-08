@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import Callable
 from contextvars import ContextVar
@@ -144,6 +145,52 @@ def _tool_preview(data: Any) -> str:
     if len(s) > _TOOL_PREVIEW_MAX:
         return s[:_TOOL_PREVIEW_MAX] + f"\n… (truncated, {len(s)} chars total)"
     return s
+
+
+class _ShownText:
+    """What a coding agent CLI turn has shown in the chat since its last tool card.
+
+    The live chat shows the CLI's words and tool cards in the order they come.
+    Each card is saved as it starts, so the words shown before it go into its
+    saved entry (the reply's preamble), and only the words after the last card
+    are saved as the final reply. Reloaded, the chat keeps the live order."""
+
+    _TAG = re.compile(r'</?think>')
+
+    def __init__(self) -> None:
+        self.parts: list[str] = []
+        self.taken = False
+
+    def add(self, chunk: str | None) -> None:
+        if chunk:
+            self.parts.append(chunk)
+
+    def take(self) -> str:
+        """The text shown since the last take, with its reasoning tags balanced."""
+        text, self.parts, self.taken = ''.join(self.parts), [], True
+        return self.balanced(text)
+
+    @classmethod
+    def balanced(cls, text: str) -> str:
+        out: list[str] = []
+        depth, last = 0, 0
+        for m in cls._TAG.finditer(text):
+            out.append(text[last:m.start()])
+            last = m.end()
+            if m.group() == '<think>':
+                if depth == 0:
+                    out.append('<think>')
+                depth += 1
+            elif depth:
+                depth -= 1
+                if depth == 0:
+                    out.append('</think>')
+            # A close with nothing open ended a block saved with the card before.
+        out.append(text[last:])
+        joined = ''.join(out)
+        if depth:
+            joined = joined.rstrip() + '\n</think>'
+        return re.sub(r'<think>\s*</think>', '', joined).strip()
 
 
 def _stopped_tool_messages(tool_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1668,8 +1715,10 @@ class Session(Model):
                         _picked[1].provider if _picked is not None and _picked[0] == agent.llm.id
                         else agent.llm.provider
                     ).lower()
+                    shown_text = None
                     if _harness.is_harness(_turn_provider):
                         from cognitrix.tools.utils import ToolExecutionContext as _TEC
+                        shown_text = _ShownText() if stream and record_history else None
                         _ctx = tool_context or _TEC()
                         _harness.turn.set(_harness.TurnInfo(
                             # Per chat and agent: teammates in a group chat share the
@@ -1681,8 +1730,8 @@ class Session(Model):
                             tools=tuple(formatted_tools),
                             call_tool=self._cli_tool_caller(
                                 agent, interface, output, tool_context, turn_folders, inherited_folders,
-                                record_history, turn_sandbox, browser_turn),
-                            show_tool=self._cli_tool_cards(agent, interface, output, record_history),
+                                record_history, turn_sandbox, browser_turn, shown_text),
+                            show_tool=self._cli_tool_cards(agent, interface, output, record_history, shown_text),
                             works_elsewhere=(
                                 str(turn_device.get('name') or 'your paired computer')
                                 if isinstance(turn_device, dict) and turn_device
@@ -1707,6 +1756,8 @@ class Session(Model):
                         async_iter = _single_resp()
 
                     async for response in async_iter:  # type: ignore[misc]
+                        if shown_text is not None:
+                            shown_text.add(response.current_chunk)
                         if stream:
                             if interface == 'cli':
                                 output(f"{response.current_chunk}", end="")
@@ -2027,6 +2078,10 @@ class Session(Model):
                             'type': 'text',
                             'content': response.llm_response
                         }
+                        if shown_text is not None and shown_text.taken:
+                            # The words before each tool card went in with it:
+                            # only what came after the last one is left.
+                            response_dict['content'] = shown_text.take()
                         self.update_history(response_dict)
 
                     if (
@@ -2289,7 +2344,8 @@ class Session(Model):
                 logger.warning('Could not report delivered messages', exc_info=True)
         return True
 
-    def _cli_tool_cards(self, agent: 'Agent', interface: str, output: Callable, record_history: bool | None):
+    def _cli_tool_cards(self, agent: 'Agent', interface: str, output: Callable, record_history: bool | None,
+                        shown_text: '_ShownText | None' = None):
         """Shows the tools a coding agent CLI runs itself (its commands, edits and
         MCP calls) as the same tool cards a model's tool calls get, and keeps
         them in the chat so they show again when it is opened later
@@ -2310,7 +2366,8 @@ class Session(Model):
                     # Saved as it starts, in the order the calls start, as stopped
                     # until it finishes: a turn stopped mid-call keeps its card.
                     call_entry = {
-                        'role': 'assistant', 'name': agent.name, 'type': 'tool_calls', 'content': '',
+                        'role': 'assistant', 'name': agent.name, 'type': 'tool_calls',
+                        'content': shown_text.take() if shown_text is not None else '',
                         'tool_calls': [{'name': card['name'], 'tool_call_id': cid,
                                         'arguments': card.get('params') or {}}],
                     }
@@ -2329,7 +2386,8 @@ class Session(Model):
                 if entries is None:
                     # Never shown starting: the call and its result go in together.
                     self.update_history([
-                        {'role': 'assistant', 'name': agent.name, 'type': 'tool_calls', 'content': '',
+                        {'role': 'assistant', 'name': agent.name, 'type': 'tool_calls',
+                         'content': shown_text.take() if shown_text is not None else '',
                          'tool_calls': [{'name': card['name'], 'tool_call_id': cid,
                                          'arguments': card.get('params') or first.get('params') or {}}]},
                         {'role': 'tool', 'tool_call_id': cid, 'content': result,
@@ -2346,7 +2404,8 @@ class Session(Model):
 
     def _cli_tool_caller(self, agent: 'Agent', interface: str, output: Callable, tool_context,
                          turn_folders: list, inherited_folders: tuple, record_history: bool | None = False,
-                         turn_sandbox: bool = False, browser_turn: str = ''):
+                         turn_sandbox: bool = False, browser_turn: str = '',
+                         shown_text: '_ShownText | None' = None):
         """Runs one of the agent's tools for a coding agent CLI (providers/harness.py).
 
         The CLI calls it over MCP while its turn runs. The call goes through
@@ -2376,6 +2435,8 @@ class Session(Model):
 
             tcid = f'cli_{_uuid.uuid4().hex[:16]}'
             shows_cards = interface in ('web', 'ws', 'task')
+            # The words the chat showed before this call go above its card.
+            preamble = shown_text.take() if shown_text is not None and record_history else ''
             if shows_cards:
                 await output({'type': 'tool', 'status': 'started', 'tool_name': name,
                               'tool_call_id': tcid, 'params': _tool_preview(arguments)})
@@ -2401,19 +2462,32 @@ class Session(Model):
             images_token, images = _misc.start_image_collection()
             item: dict[str, Any] = {}
             tool_call = {'name': name, 'tool_call_id': tcid, 'arguments': arguments}
+            saved_result: dict[str, Any] | None = None
+            if record_history:
+                # Saved as it starts, with the words shown before it, and
+                # stopped until it finishes (like the CLI's own cards): calls
+                # the CLI runs side by side keep the order they started in,
+                # and each result is filled in by its id. Reloading the chat
+                # rebuilds the tool cards from these.
+                saved_result = {'role': 'tool', 'tool_call_id': tcid, 'content': '',
+                                'outcome': {'status': 'stopped', 'text': ''}}
+                self.update_history([
+                    {'role': 'assistant', 'name': agent.name, 'type': 'tool_calls',
+                     'content': preamble, 'tool_calls': [dict(tool_call)]},
+                    saved_result,
+                ])
             try:
                 result = await agent.call_tools([tool_call], interface=interface)
                 if isinstance(result, dict) and result.get('result'):
                     item = result['result'][0]
-                    if record_history:
-                        # The call and its result go in together, so calls the
-                        # CLI runs side by side stay paired. Reloading the
-                        # chat rebuilds the tool cards from these.
-                        self.update_history({
-                            'role': 'assistant', 'name': agent.name, 'type': 'tool_calls',
-                            'content': '', 'tool_calls': [tool_call],
-                        })
-                        self.update_history(agent.process_prompt(result))
+                    if saved_result is not None:
+                        messages = agent.process_prompt(result)
+                        messages = messages if isinstance(messages, list) else [messages]
+                        done = next((m for m in messages if isinstance(m, dict)
+                                     and m.get('tool_call_id') == tcid), None)
+                        if done is not None:
+                            saved_result.clear()
+                            saved_result.update(done)
             finally:
                 reset_grant_sink(grant_token)
                 reset_execution_context(execution_token)

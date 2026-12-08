@@ -194,3 +194,20 @@ describe('TranscriptView live and Markdown output', () => {
     expect(container.querySelector('script')).not.toBeInTheDocument();
   });
 });
+
+describe('TranscriptView reasoning', () => {
+  it('leaves the model reasoning out of the words above a tool call', () => {
+    render(
+      <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <TranscriptView entries={[{
+          kind: 'tool_calls',
+          name: 'Pip',
+          content: '<think>Plan it out</think>\n\nChecking the files.',
+          tools: [{ name: 'Run command', args: '{}', status: 'done', result: 'a.py' }],
+        }]} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByText('Checking the files.')).toBeInTheDocument();
+    expect(screen.queryByText(/Plan it out/)).toBeNull();
+  });
+});

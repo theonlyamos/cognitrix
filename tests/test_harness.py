@@ -288,6 +288,19 @@ FAKE_CLAUDE = textwrap.dedent('''\
         call('t3', 'mcp__github__get_issue', {'n': 1}, 'Issue 1')
         out({'type': 'stream_event', 'event': {'type': 'message_start', 'message': {'usage': {
             'input_tokens': 6, 'cache_read_input_tokens': 52000}}}})
+    if os.environ.get('FAKE_ORDER'):
+        def say(text):
+            out({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': text}}})
+        say('Checking the files.')
+        out({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': 'o1', 'name': 'Bash', 'input': {'command': 'ls'}}]}})
+        out({'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': 'o1', 'content': 'a.py'}]}})
+        say('Found a.py, reading it.')
+        out({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': 'o2', 'name': 'Read', 'input': {'file_path': 'a.py'}}]}})
+        out({'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': 'o2', 'content': 'x = 4'}]}})
+        say('It sets x.')
+        out({'type': 'result', 'subtype': 'success', 'session_id': 'sess-1', 'result': 'It sets x.',
+             'usage': {'input_tokens': 10, 'output_tokens': 2}})
+        sys.exit(0)
     out({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'name': 'Read', 'input': {'file_path': 'a.py'}}]}})
     for word in ['Four', '.']:
         out({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': word}}})
@@ -966,6 +979,51 @@ def test_mcp_prefixed_lent_tool_names_are_known():
     assert not ht.is_lent('mcp_github_search')
 
 
+async def test_cli_words_and_cards_are_saved_in_the_order_they_showed(workdir, fake_claude, tmp_path, monkeypatch):
+    """Reloaded, a CLI chat shows its words and tool cards in the order they
+    streamed: each card's entry carries the words shown before it, and the
+    final reply only what came after the last card."""
+    from cognitrix.models.agent import Agent
+    from cognitrix.sessions.base import Session
+    from cognitrix.tools.utils import ToolExecutionContext
+
+    monkeypatch.setenv('FAKE_ORDER', '1')
+    agent = Agent(name='Pip', system_prompt='Test', tools=[], llm=_llm())
+    session = Session(agent_id=str(agent.id))
+
+    async def no_save(self):
+        return None
+
+    async def sink(event):
+        pass
+
+    monkeypatch.setattr(Session, 'save', no_save)
+    context = ToolExecutionContext(host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+                                   folders=(Folder(str(tmp_path), WRITE, 'work', True),))
+    await session('What is in a.py?', agent, 'web', True, sink, {'type': 'chat', 'action': 'x'}, True,
+                  tool_context=context)
+
+    rows = [(m.get('type') or m.get('role'), str(m.get('content') or ''))
+            for m in session.chat if str(m.get('role', '')).lower() in ('assistant', 'tool')]
+    assert [kind for kind, _ in rows] == ['tool_calls', 'tool', 'tool_calls', 'tool', 'text']
+    assert rows[0][1] == 'Checking the files.'
+    assert rows[2][1] == 'Found a.py, reading it.'
+    assert rows[4][1] == 'It sets x.'
+
+
+def test_shown_text_keeps_reasoning_tags_balanced():
+    from cognitrix.sessions.base import _ShownText
+
+    assert _ShownText.balanced('<think>plan') == '<think>plan\n</think>'
+    assert _ShownText.balanced('\n</think>\nAnswer') == 'Answer'
+    assert _ShownText.balanced('<think> </think>\nHi') == 'Hi'
+    shown = _ShownText()
+    shown.add('<think>Look')
+    assert shown.take() == '<think>Look\n</think>' and shown.taken
+    shown.add('\n</think>\nDone.')
+    assert shown.take() == 'Done.'
+
+
 async def test_cli_cards_are_saved_as_they_start_and_updated_by_id():
     from types import SimpleNamespace
 
@@ -1181,3 +1239,50 @@ def test_team_chats_and_helpers_only_allow_once(monkeypatch):
     solo = SimpleNamespace(team_id=None, _folder_grant_sink=lambda f: 'sink')
     asyncio.run(Session._cli_approver(solo, agent, 'Claude Code', 'web', folders, ())('Read', {}))
     assert seen['on_grant'] == 'sink'
+
+
+async def test_lent_calls_keep_their_start_order_and_preambles():
+    """Calls the CLI runs side by side are saved as they start, each with the
+    words shown before it, and get their results by id when they finish."""
+    from types import SimpleNamespace
+
+    from cognitrix.sessions.base import Session, _ShownText
+
+    chat: list = []
+    fake = SimpleNamespace(id='chat-1', update_history=lambda m: chat.extend(m if isinstance(m, list) else [m]))
+    gates = {'Slow': asyncio.Event(), 'Fast': asyncio.Event()}
+
+    async def call_tools(calls, interface='web'):
+        await gates[calls[0]['name']].wait()
+        cid = calls[0]['tool_call_id']
+        return {'type': 'tool_calls_result', 'result': [
+            {'tool_call_id': cid, 'data': calls[0]['name'] + ' done', 'outcome': {'status': 'success'}}]}
+
+    def process_prompt(result):
+        return [{'role': 'tool', 'tool_call_id': r['tool_call_id'], 'content': r['data'], 'outcome': r['outcome']}
+                for r in result['result']]
+
+    agent = SimpleNamespace(id='a1', name='Pip', call_tools=call_tools, process_prompt=process_prompt)
+
+    async def output(x):
+        pass
+
+    shown = _ShownText()
+    call = Session._cli_tool_caller(fake, agent, 'web', output, None, [], (), True, False, '', shown)
+    shown.add('First the slow one.')
+    slow = asyncio.create_task(call('Slow', {}))
+    await asyncio.sleep(0)
+    shown.add('Now the fast one.')
+    fast = asyncio.create_task(call('Fast', {}))
+    await asyncio.sleep(0)
+    gates['Fast'].set()
+    await fast
+    gates['Slow'].set()
+    await slow
+
+    calls = [m for m in chat if m.get('tool_calls')]
+    assert [(m['tool_calls'][0]['name'], m['content']) for m in calls] == [
+        ('Slow', 'First the slow one.'), ('Fast', 'Now the fast one.')]
+    results = {m['tool_call_id']: m for m in chat if m.get('role') == 'tool'}
+    assert sorted(r['content'] for r in results.values()) == ['Fast done', 'Slow done']
+    assert all(r['outcome']['status'] == 'success' for r in results.values())
