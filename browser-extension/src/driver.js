@@ -1,6 +1,6 @@
 // The tab driver: answers an agent's window tools in this browser, with tabs
 // as the windows. It works through the browser's debugger, attached to a tab
-// only while an agent is working in it, and only on sites the person allowed.
+// only while an agent is working in it, on any web page (sites.js neverAllowed keeps a few out).
 //
 // Which tabs: the ones the person shared from the side panel, and the ones the
 // agent opened itself. Which sites: the browser's own "always" list plus the
@@ -1029,14 +1029,6 @@ export async function handleMessage(message) {
     // A stopped run stays stopped while its other steps wind down (the Stop wears off by itself).
     if (stop && !run && (!stop.turn || !message.turn || stop.turn === String(message.turn))) stopped.delete(session);
     await releaseChat(session, run ? String(message.turn || '') : '');
-  } else if (message.type === 'grant') {
-    // The person answered a site request in Cognitrix with "Always on this browser",
-    // or took a site off the list there. The list itself lives here.
-    const site = cleanSite(message.host);
-    if (!site) return;
-    const sites = cleanSites((await load()).sites).filter((item) => item !== site);
-    if (message.scope === 'always') sites.push(site);
-    await save({ sites });
   }
 }
 

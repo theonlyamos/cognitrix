@@ -45,11 +45,6 @@ export async function listBrowsers(): Promise<PairedDevice[]> {
   return (await everyDevice()).filter((d) => d.client === 'browser');
 }
 
-/** Take a site off a browser's always-allowed list (the browser has to be online). */
-export async function removeBrowserSite(id: string, host: string): Promise<PairedDevice> {
-  return (await api.post<{ device: PairedDevice }>(`/browser/devices/${encodeURIComponent(id)}/sites/remove`, { host })).data.device;
-}
-
 export async function unpairDevice(id: string): Promise<void> {
   await api.delete(`/computer/devices/${encodeURIComponent(id)}`);
 }

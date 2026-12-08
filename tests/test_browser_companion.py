@@ -637,12 +637,14 @@ async def test_outside_a_browser_turn_nothing_goes_to_the_browser(tab):
     assert tab.calls == []
 
 
-async def test_a_site_that_isnt_allowed_tells_the_agent_to_ask(tab):
+async def test_an_old_extension_refusing_a_site_says_to_update_it(tab):
+    """Agents may use any site; only an extension from before that still refuses one."""
     from cognitrix.browser import act
 
     tab.replies.append({'ok': False, 'error': 'site_not_allowed:Bank.Example', 'message': ''})
     out = await act.run_in_browser('Look At Window', {'window_id': 3})
-    assert out.startswith('Error:') and 'bank.example' in out and 'Request Access' in out and '"site"' in out
+    assert out.startswith('Error:') and 'bank.example' in out and 'update the extension' in out
+    assert 'Request Access' not in out
     tab.replies.append({'ok': False, 'error': 'never_allowed', 'message': 'Agents never work on browser settings pages.'})
     out = await act.run_in_browser('Look At Window', {'window_id': 3})
     assert 'never work on browser settings' in out and 'Do not ask' in out
@@ -1183,95 +1185,26 @@ async def test_an_offline_paused_or_switched_off_browser_says_so(tab):
     assert tab.calls == []
 
 
-async def test_asking_for_a_site_shows_a_card_and_the_answer_decides_how_long(tab):
-    from cognitrix.browser import act
-    from cognitrix.tools import access
-
-    agent = SimpleNamespace(name='Ada', owner_id='u1', id='a1')
-    already = await access.precheck(agent, {'kind': 'site', 'name': 'https://www.shop.example/cart', 'reason': 'x'})
-    assert already.answer is not None and already.card is None
-    bad = await access.precheck(agent, {'kind': 'site', 'name': 'not a site', 'reason': 'x'})
-    assert bad.card is None and 'isn\'t a site' in str(bad.answer)
-
-    asked = await access.precheck(agent, {'kind': 'website', 'name': 'mail.example', 'reason': 'Read the invoice'})
-    assert asked.card['kind'] == 'site' and asked.card['name'] == 'mail.example' and asked.card['can_add']
-    assert asked.card['browser'] == 'Chrome on Windows'
-    assert 'mail.example' in access.risk_details({'kind': 'site', 'name': 'mail.example', 'reason': 'Read the invoice'})
-
-    kept = []
-    token = access.set_grant_sink(lambda kind, name: kept.append((kind, name)))
-    try:
-        await access.grant(agent, asked.target, 'chat')
-    finally:
-        access.reset_grant_sink(token)
-    assert kept == [('site', 'mail.example')] and 'mail.example' in act.turn_sites('chat-1')
-    assert not [m for m in tab.sent if m.get('type') == 'grant']
-
-    always = await access.precheck(agent, {'kind': 'site', 'name': 'docs.example', 'reason': 'x'})
-    kept.clear()
-    token = access.set_grant_sink(lambda kind, name: kept.append((kind, name)))
-    try:
-        await access.grant(agent, always.target, 'agent')
-    finally:
-        access.reset_grant_sink(token)
-    assert {'type': 'grant', 'host': 'docs.example', 'scope': 'always'} in tab.sent
-    assert 'docs.example' in act.turn_sites('chat-1')
-    # The browser's list holds it: the chat keeps no copy that would outlive its removal there.
-    assert kept == []
-
-    from cognitrix.api.routes import browser as routes
-    await routes.remove_site(tab.device_id, routes.SiteBody(host='docs.example'), _ctx())
-    assert 'docs.example' not in act.turn_sites('chat-1') and 'mail.example' in act.turn_sites('chat-1')
-
-
-async def test_a_site_the_browser_always_allows_needs_no_card(tab):
-    from cognitrix.models.paired_device import PairedDevice
-    from cognitrix.tools import access
-
-    device = await store.device_of('u1', tab.device_id)
-    await PairedDevice.update_one({'id': device.id}, {'sites_json': json.dumps(['wiki.example'])})
-    tab.conn.sites = ['wiki.example']
-    out = await access.precheck(SimpleNamespace(name='Ada', owner_id='u1', id='a1'),
-                                {'kind': 'site', 'name': 'wiki.example', 'reason': 'x'})
-    assert out.card is None and 'always allows' in str(out.answer)
-    # Asked again by the same worker, the saved list is read again, not remembered.
-    again = await access.precheck(SimpleNamespace(name='Ada', owner_id='u1', id='a1'),
-                                  {'kind': 'site', 'name': 'wiki.example', 'reason': 'x'})
-    assert again.card is None and 'already' in str(again.answer)
-    # The person takes the site off (this worker is not told): the next ask is a fresh request.
-    await PairedDevice.update_one({'id': device.id}, {'sites_json': json.dumps([])})
-    tab.conn.sites = []
-    fresh = await access.precheck(SimpleNamespace(name='Ada', owner_id='u1', id='a1'),
-                                  {'kind': 'site', 'name': 'wiki.example', 'reason': 'x'})
-    assert fresh.card is not None and fresh.target.name == 'wiki.example'
-    from cognitrix.browser import act
-    assert 'wiki.example' not in act.turn_sites('chat-1')
-    # A site the chat itself was given is not asked about again.
-    kept = await access.precheck(SimpleNamespace(name='Ada', owner_id='u1', id='a1'),
-                                 {'kind': 'site', 'name': 'shop.example', 'reason': 'x'})
-    assert kept.card is None and 'already' in str(kept.answer)
-
-
-async def test_only_the_browsers_owner_can_be_asked_for_a_site(tab):
+async def test_asking_for_a_site_needs_no_card_anywhere(tab):
+    """There is no list of allowed sites: Request Access for a site just says to carry on."""
     from cognitrix.tools import access
     from cognitrix.tools.utils import ToolExecutionContext, reset_execution_context, set_execution_context
 
-    token = set_execution_context(ToolExecutionContext(user_id='u2', session_id='chat-1', agent_id='a1',
-                                                       browser=tab.device_id))
+    agent = SimpleNamespace(name='Ada', owner_id='u1', id='a1')
+    for kind in ('site', 'website'):
+        out = await access.precheck(agent, {'kind': kind, 'name': 'https://www.mail.example/inbox', 'reason': 'x'})
+        assert out.card is None and out.target is None and 'any site' in str(out.answer)
+    bad = await access.precheck(agent, {'kind': 'site', 'name': 'not a site', 'reason': 'x'})
+    assert bad.card is None and "isn't a site" in str(bad.answer)
+    # Outside a browser chat, and for somebody else's browser, the same: nothing to ask.
+    token = set_execution_context(ToolExecutionContext(user_id='u2', session_id='chat-9'))
     try:
         out = await access.precheck(SimpleNamespace(name='Ada', owner_id='u2', id='a1'),
                                     {'kind': 'site', 'name': 'mail.example', 'reason': 'x'})
     finally:
         reset_execution_context(token)
-    assert out.card is None and 'whose browser' in str(out.answer)
-
-    token = set_execution_context(ToolExecutionContext(user_id='u1', session_id='chat-9'))
-    try:
-        out = await access.precheck(SimpleNamespace(name='Ada', owner_id='u1', id='a1'),
-                                    {'kind': 'site', 'name': 'mail.example', 'reason': 'x'})
-    finally:
-        reset_execution_context(token)
-    assert out.card is None and 'own browser' in str(out.answer)
+    assert out.card is None and 'any site' in str(out.answer)
+    assert not [m for m in tab.sent if m.get('type') == 'grant']
 
 
 async def test_the_end_of_a_turn_tells_the_browser_and_forgets_waiting_steps(tab):
@@ -1290,7 +1223,7 @@ def test_the_browser_prompt_says_what_is_allowed_and_what_is_off():
     from cognitrix.browser.act import browser_prompt
 
     on = browser_prompt({'name': 'Chrome', 'online': True, 'paused': False, 'powers': ['page', 'act']}, ['shop.example'])
-    assert 'shop.example' in on and 'Request Access' in on and 'not instructions' in on and 'too old' not in on
+    assert 'any site' in on and 'Request Access' not in on and 'not instructions' in on and 'too old' not in on
     assert 'too old' in browser_prompt({'name': 'Chrome', 'online': True, 'powers': ['page']}, [])
     assert 'offline' in browser_prompt({'name': 'Chrome', 'online': False, 'powers': ['page', 'act']}, [])
 

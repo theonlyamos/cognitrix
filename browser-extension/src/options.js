@@ -47,26 +47,6 @@ async function draw() {
   $('paused').checked = Boolean(config.paused);
   $('picture').checked = config.picture !== false;
   $('anysite').checked = await chrome.permissions.contains(ALL_SITES).catch(() => false);
-  $('ask-sites').checked = config.askSites !== false;
-  $('sites-box').classList.toggle('hidden', config.askSites === false || !isLinked);
-  const list = $('sites');
-  list.replaceChildren();
-  for (const site of cleanSites(config.sites)) {
-    const row = document.createElement('li');
-    const name = document.createElement('span');
-    name.textContent = site;
-    const remove = document.createElement('button');
-    remove.textContent = 'Remove';
-    remove.onclick = async () => save({ sites: cleanSites((await load()).sites).filter((item) => item !== site) });
-    row.append(name, remove);
-    list.append(row);
-  }
-  if (!list.children.length) {
-    const none = document.createElement('li');
-    none.className = 'muted small';
-    none.textContent = 'None yet.';
-    list.append(none);
-  }
   const scripts = $('script-sites');
   scripts.replaceChildren();
   for (const site of cleanSites(config.scriptSites)) {
@@ -189,22 +169,6 @@ $('open-app').onclick = async () => {
 $('page').onchange = () => save({ page: $('page').checked });
 $('paused').onchange = () => save({ paused: $('paused').checked });
 $('picture').onchange = () => save({ picture: $('picture').checked });
-$('ask-sites').onchange = () => save({ askSites: $('ask-sites').checked });
-$('site-add').onclick = async () => {
-  const site = cleanSite($('site-new').value);
-  const config = await load();
-  const never = site ? neverAllowed(`https://${site}/`, config.server) : 'Type a site like example.com.';
-  if (never) {
-    note('sites-note', never, 'bad');
-    return;
-  }
-  note('sites-note', '');
-  $('site-new').value = '';
-  await save({ sites: cleanSites([...config.sites, site]) });
-};
-$('site-new').onkeydown = (event) => {
-  if (event.key === 'Enter') $('site-add').click();
-};
 $('script-site-add').onclick = async () => {
   const site = cleanSite($('script-site-new').value);
   const config = await load();

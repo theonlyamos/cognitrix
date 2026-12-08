@@ -11,8 +11,6 @@ export const DEFAULTS = {
   page: true,        // "Ask about pages"
   picture: true,     // send a small picture of the tab with a page
   paused: false,
-  askSites: true,    // "Ask before a new site": agents only work on sites allowed here or in the chat
-  sites: [],         // with askSites: the sites agents are always allowed on in this browser
   scriptSites: [],   // sites where agents may also run page scripts (off everywhere until added)
   agentId: '',
   projectId: '',
