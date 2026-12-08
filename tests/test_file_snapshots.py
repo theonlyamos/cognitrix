@@ -282,3 +282,72 @@ async def test_deleting_a_chat_drops_its_changes(db, tmp_path):
     await Session.delete('s1')
     assert not await FileChange.find({'session_id': 's1'})
     assert not snapshots._manifest_path('s1').exists()
+
+
+# ---------------------------------------------------------------------------
+# A baseline never holds a turn (v0.7.21: every chat sat on "Thinking..."
+# while the main assistant's home folder was being copied)
+# ---------------------------------------------------------------------------
+
+def test_home_and_whole_drives_get_no_baseline(tmp_path, monkeypatch):
+    home = tmp_path / 'home' / 'me'
+    (home / 'project').mkdir(parents=True)
+    monkeypatch.setattr(snapshots.Path, 'home', classmethod(lambda cls: home))
+    assert snapshots.too_broad(str(home))
+    assert snapshots.too_broad(str(home.parent))
+    assert snapshots.too_broad(os.path.abspath(os.sep))
+    assert not snapshots.too_broad(str(home / 'project'))
+    assert snapshots._clean_roots([str(home), str(home / 'project')]) == [str(home / 'project')]
+
+
+async def test_home_folder_turn_starts_without_a_baseline(db, tmp_path, monkeypatch):
+    monkeypatch.setattr(snapshots.Path, 'home', classmethod(lambda cls: tmp_path))
+    session = _session(tmp_path)
+    snap = await turns.start(session, SimpleNamespace(id='a1'), 'web', ToolExecutionContext(user_id='u1'),
+                             _folder(tmp_path), (), False, None)
+    assert snap is not None
+    await turns.finish(snap)
+    assert not (tmp_path / 'history' / 'chats').exists()
+
+
+async def test_slow_baseline_lets_the_turn_go_on(db, tmp_path, monkeypatch):
+    import threading
+    import time
+
+    release = threading.Event()
+
+    def slow_begin(session_id, roots):
+        release.wait(5)
+        return {}
+
+    monkeypatch.setattr(snapshots, 'begin', slow_begin)
+    monkeypatch.setattr(turns, 'BEGIN_WAIT', 0.2)
+    started = time.monotonic()
+    snap = await turns.start(_session(tmp_path), SimpleNamespace(id='a1'), 'web',
+                             ToolExecutionContext(user_id='u1'), _folder(tmp_path), (), False, None)
+    release.set()
+    assert snap is None
+    assert time.monotonic() - started < 3
+
+
+def test_a_busy_baseline_is_skipped_not_waited_on(tmp_path, monkeypatch):
+    monkeypatch.setattr(snapshots, 'home', lambda: tmp_path / 'history')
+    monkeypatch.setattr(snapshots, 'LOCK_SECONDS', 0.1)
+    (tmp_path / 'work').mkdir()
+    lock = snapshots._chat_lock('busy')
+    with lock:
+        with pytest.raises(snapshots.Busy):
+            snapshots.begin('busy', [str(tmp_path / 'work')])
+        with pytest.raises(snapshots.Busy):
+            snapshots.finish('busy')
+
+
+def test_copying_stops_at_its_time_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(snapshots, 'home', lambda: tmp_path / 'history')
+    monkeypatch.setattr(snapshots, 'COPY_SECONDS', -1)
+    work = tmp_path / 'work'
+    work.mkdir()
+    (work / 'a.txt').write_text('hello')
+    snapshots.begin('late', [str(work)])
+    data = snapshots._load('late')
+    assert data['files'][str(work / 'a.txt')][2] == snapshots.UNKEPT

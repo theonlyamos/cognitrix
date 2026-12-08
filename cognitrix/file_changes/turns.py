@@ -23,6 +23,8 @@ from cognitrix.file_changes.models import LOCAL, PC, FileChange
 logger = logging.getLogger('cognitrix.log')
 
 PC_TEXT_CALLS = 80   # files whose texts a PC is asked for after one turn
+BEGIN_WAIT = 15      # seconds a turn waits for its baseline before it goes on without one
+FINISH_WAIT = 90     # seconds the end of a turn waits for the comparison
 
 
 @dataclass
@@ -74,15 +76,21 @@ async def start(session: Any, agent: Any, interface: str, tool_context: Any, tur
             snap.device_id = str(turn_device['id'])
             snap.device_ctx = {'session_id': snap.session_id, 'agent_id': snap.agent_id,
                                'task_id': snap.task_id or None, **_project_folders()}
-            out = await _pc_call(snap, {'action': 'begin'})
+            out = await asyncio.wait_for(_pc_call(snap, {'action': 'begin'}), timeout=BEGIN_WAIT)
             return snap if out is not None else None
         if turn_sandbox:
             return None
         snap.roots = _writable_roots(inherited_folders or turn_folders)
         if not snap.roots:
             return None
-        await asyncio.to_thread(snapshots.begin, snap.session_id, snap.roots)
+        # The baseline keeps being taken in the background when it is slow;
+        # this turn just isn't compared, and the next one is.
+        await asyncio.wait_for(asyncio.shield(asyncio.to_thread(snapshots.begin, snap.session_id, snap.roots)),
+                               timeout=BEGIN_WAIT)
         return snap
+    except asyncio.TimeoutError:
+        logger.info('The chat folders baseline is taking long; this turn goes on without it')
+        return None
     except Exception:
         logger.debug('Could not take the baseline of the chat folders', exc_info=True)
         return None
@@ -94,9 +102,11 @@ async def finish(snap: TurnSnapshot | None) -> int:
         return 0
     try:
         if snap.where == PC:
-            changes = await _pc_changes(snap)
+            changes = await asyncio.wait_for(_pc_changes(snap), timeout=FINISH_WAIT * 3)
         else:
-            changes = await asyncio.to_thread(snapshots.finish, snap.session_id, True, snap.roots)
+            changes = await asyncio.wait_for(
+                asyncio.shield(asyncio.to_thread(snapshots.finish, snap.session_id, True, snap.roots)),
+                timeout=FINISH_WAIT)
         await keep(snap, changes)
         return sum(1 for c in changes if not c.same)
     except Exception:
