@@ -339,6 +339,9 @@ def allow_in_chat(session_id: Any, host: str) -> None:
     turn = _turns.get(str(session_id))
     if turn is not None and host and host not in turn['sites']:
         turn['sites'].append(host)
+    offer = _offer.get()
+    if offer is not None and host and offer.get('key') == str(session_id) and host not in offer['sites']:
+        offer['sites'].append(host)  # kept if the window tools leave the browser and come back this turn
 
 
 async def allow_always(device_id: Any, host: str) -> bool:
@@ -688,6 +691,12 @@ def leave_offer(token: Any) -> None:
 
 def current_offer() -> dict[str, Any] | None:
     return _offer.get()
+
+
+def browser_now(ctx: Any) -> str:
+    """The person's browser this call's turn works in: the chat's, or the one the window
+    tools followed the agent into. '' when neither."""
+    return str(getattr(ctx, 'browser', None) or '') or offer_browser_id(_offer.get())
 
 
 def offer_browser_id(offer: dict[str, Any] | None) -> str:

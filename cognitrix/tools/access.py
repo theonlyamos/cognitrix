@@ -362,7 +362,8 @@ async def _site_precheck(agent: Any, name: str, reason: str, person: str | None)
     from cognitrix.tools.utils import current_execution_context
 
     ctx = current_execution_context()
-    device_id = getattr(ctx, 'browser', None)
+    # The chat's browser, or the one the window tools followed the agent into this turn.
+    device_id = act.browser_now(ctx)
     if not device_id:
         return Precheck(answer=ToolOutcome.failure(
             'no_browser', "Sites are only asked for in a chat that works in the person's own browser. Use your "
@@ -406,9 +407,10 @@ async def _grant_site(target: Target, how: str) -> ToolOutcome:
     ctx = current_execution_context()
     host = target.name
     kept = False
-    if how == 'agent' and getattr(ctx, 'browser', None):
+    device_id = act.browser_now(ctx)
+    if how == 'agent' and device_id:
         # "Always on this browser": the browser keeps its own list, so it has to be there to be told.
-        kept = await act.allow_always(ctx.browser, host)
+        kept = await act.allow_always(device_id, host)
     if kept:
         # The browser's own list holds it; the chat keeps no copy, so removing it there removes it.
         act.note_always(act.turn_key(ctx), host)

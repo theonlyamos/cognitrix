@@ -157,6 +157,33 @@ async def test_a_step_in_the_browser_that_pays_is_still_asked_before_it_runs(lin
         await act.switch_back(offer)
 
 
+async def test_a_new_site_can_be_asked_for_after_following_the_agent_in(linked):
+    """Request Access runs outside the window tools' own binding: it still finds the browser."""
+    from cognitrix.browser import act
+    from cognitrix.tools import access
+    from cognitrix.tools.access import Target
+    from cognitrix.tools.resilient_tool_wrapper import _follow_into_browser
+    from cognitrix.tools.utils import ToolExecutionContext, reset_execution_context, set_execution_context
+
+    offer = _offer(linked.device_id, prefer=True)
+    offer_token = act.enter_offer(offer)
+    token = set_execution_context(ToolExecutionContext(user_id='u1', session_id='chat-9', agent_id='a1'))
+    agent = SimpleNamespace(name='Ada', owner_id='u1')
+    try:
+        before = await access._site_precheck(agent, 'mail.example', 'read the receipt', 'u1')
+        assert before.answer is not None and before.answer.error.code == 'no_browser'  # not in the browser yet
+        reset_execution_context(await _follow_into_browser('List Windows', {'computer': 'browser'}))
+        asked = await access._site_precheck(agent, 'mail.example', 'read the receipt', 'u1')
+        assert asked.answer is None and asked.card['browser'] == 'Chrome on Windows'
+        out = await access._grant_site(Target(kind='site', name='mail.example', label='mail.example'), 'chat')
+        assert out.status == 'success'
+        assert 'mail.example' in act.turn_sites(offer['key']) and 'mail.example' in offer['sites']
+    finally:
+        reset_execution_context(token)
+        act.leave_offer(offer_token)
+        await act.switch_back(offer)
+
+
 async def test_a_task_step_finds_its_switched_turn_from_any_call(linked):
     from cognitrix.browser import act
 
