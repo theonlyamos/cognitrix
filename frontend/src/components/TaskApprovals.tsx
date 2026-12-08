@@ -25,6 +25,11 @@ interface TaskApprovalsProps {
 const POLL_MS = 3000;
 
 function preview(params: Record<string, unknown>): string {
+  // A page script is approved as a whole, so all of its code is shown (the box scrolls).
+  if (typeof params.code === 'string' && 'window_id' in params) {
+    const purpose = typeof params.purpose === 'string' && params.purpose.trim() ? `// ${params.purpose.trim()}\n` : '';
+    return purpose + params.code.trim();
+  }
   const text = JSON.stringify(params, null, 2);
   return text.length > 1200 ? `${text.slice(0, 1200)}\n…` : text;
 }

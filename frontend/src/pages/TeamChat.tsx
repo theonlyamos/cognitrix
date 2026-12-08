@@ -17,7 +17,7 @@ import { parseChatEntries, toChatMessages, type BackendChatEntry } from '@/lib/t
 import { cn } from '@/lib/utils';
 import { getSendKey, isSendKey } from '@/lib/preferences';
 import { SendKeyHint } from '@/components/SendKeyHint';
-import { useApprovalResponse, type ApprovalRequest } from '@/hooks/useApprovalResponse';
+import { scriptCode, useApprovalResponse, type ApprovalRequest } from '@/hooks/useApprovalResponse';
 import { useApprovalSeen } from '@/hooks/useApprovalSeen';
 import { setViewingChat } from '@/lib/chatPresence';
 import { CHATS_EDITED, chatsStale, setChatNav, type ChatsEditedDetail } from '@/lib/chatNav';
@@ -763,6 +763,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
                   { label: tr('ui.home.tool'), value: humanizeToolName(a.tool_name) },
                   { label: tr('ui.home.risk'), value: <span className={a.risk_level === 'high' || a.risk_level === 'critical' ? 'text-danger-ink' : undefined}>{a.risk_level}</span> },
                   ...(a.app ? [{ label: tr('ui.home.app'), value: a.app.label }] : []),
+                  ...(scriptCode(a) ? [{ label: tr('ui.home.script'), value: <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-md bg-panel-2 p-2 font-mono text-[11.5px] leading-snug">{scriptCode(a)}</pre> }] : []),
                 ]}
                 footer={(
                   <>

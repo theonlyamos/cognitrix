@@ -77,7 +77,9 @@ function ApprovalDetail({ item, onDone }: { item: InboxApproval; onDone: () => v
   });
 
   const params = item.params ?? {};
-  const command = typeof params.command === 'string' ? params.command : null;
+  const command = typeof params.command === 'string' ? params.command
+    // A page script: its code as written (what it is for is the card's subtitle).
+    : typeof params.code === 'string' && 'window_id' in params ? params.code.trim() : null;
   return (
     <div className="flex flex-col gap-4">
       <PanelCard

@@ -166,7 +166,7 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     await sync();
     return;
   }
-  if (!('page' in changes || 'paused' in changes || 'askSites' in changes || 'sites' in changes || 'scriptSites' in changes)) return;
+  if (!('page' in changes || 'paused' in changes)) return;
   const config = await load();
   if (config.paused || !canAct(config)) await releaseAll();
   else await settingsChanged(); // a script on a site that just lost its permission ends now

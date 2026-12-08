@@ -10,7 +10,7 @@ import { escapeHtml, renderMarkdown, withoutThinking } from '../src/lib/markdown
 import { doneText, sendBody, targetOf, webLink, whatIsSent } from '../src/lib/send.js';
 import { browserName, hostOf, isPlain, normalizeServer, originPattern, readable } from '../src/lib/server.js';
 import { fitSize } from '../src/lib/shot.js';
-import { cleanSite, cleanSites, isAllowed, neverAllowed, siteOf, siteOk } from '../src/lib/sites.js';
+import { cleanSite, cleanSites, neverAllowed, siteOf, siteOk } from '../src/lib/sites.js';
 import { hello, socketUrl, stateOf } from '../src/lib/socket.js';
 import { takeEvents } from '../src/lib/sse.js';
 import { forgetLink, linked, load, powers, takeIntent } from '../src/lib/store.js';
@@ -111,12 +111,11 @@ test('the connection says what this browser shares', () => {
   assert.equal(socketUrl('https://cog.example.com'), 'wss://cog.example.com/api/v1/computer/devices/connect');
   assert.equal(socketUrl('http://localhost:8000'), 'ws://localhost:8000/api/v1/computer/devices/connect');
   const config = { deviceToken: 'cgxd_x', page: true, paused: true, name: 'Chrome on Linux', server: 'https://c' };
+  // Any site goes: no list is reported, and Cognitrix is told so.
   assert.deepEqual(hello({ ...config, sites: ['GitHub.com', 'nope nope'] }, '0.2.0'), { type: 'hello', token: 'cgxd_x', protocol: 2,
-    client: 'browser', powers: ['page', 'act'], paused: true, sites: ['github.com'], ask_sites: true, folders: [], version: '0.2.0', platform: 'Chrome on Linux' });
+    client: 'browser', powers: ['page', 'act'], paused: true, sites: [], ask_sites: false, folders: [], version: '0.2.0', platform: 'Chrome on Linux' });
   assert.deepEqual(stateOf({ page: true, sites: ['a.example'] }),
-    { type: 'state', powers: ['page', 'act'], paused: false, sites: ['a.example'], ask_sites: true, folders: [] });
-  // "Ask before a new site" off is reported, so Cognitrix can say any site goes.
-  assert.equal(stateOf({ askSites: false }).ask_sites, false);
+    { type: 'state', powers: ['page', 'act'], paused: false, sites: [], ask_sites: false, folders: [] });
   // Agents can always work in tabs; "Ask about pages" only covers sending pages.
   assert.deepEqual(powers({ page: false }), ['act']);
   assert.equal(linked(config), true);
@@ -162,15 +161,6 @@ test('sites are named the way the server names them', () => {
   assert.equal(cleanSite('https://www.example.com:8443/path'), 'example.com:8443');
   assert.equal(cleanSite('not a site'), '');
   assert.deepEqual(cleanSites(['a.example', 'A.example', '', 'b.example/x', 5]), ['a.example', 'b.example']);
-});
-
-test('a site is allowed only by name: no subdomains, no other ports', () => {
-  assert.equal(isAllowed('github.com', ['github.com'], []), true);
-  assert.equal(isAllowed('github.com', [], ['github.com']), true);
-  assert.equal(isAllowed('gist.github.com', ['github.com'], []), false);
-  assert.equal(isAllowed('github.com.evil.example', ['github.com'], []), false);
-  assert.equal(isAllowed('github.com:8443', ['github.com'], []), false);
-  assert.equal(isAllowed('', ['github.com'], ['']), false);
 });
 
 test('some pages are never an agent\'s, whatever is allowed', () => {
@@ -363,14 +353,10 @@ test('a reply is shown without the model\'s thinking, also while it is still bei
   assert.equal(withoutThinking('No thinking here'), 'No thinking here');
 });
 
-test('an agent asks before a new site, unless the person turned that off', () => {
-  assert.equal(siteOk('shop.example', { askSites: false }), true);
-  assert.equal(siteOk('', { askSites: false }), false);
-  assert.equal(siteOk('shop.example', {}), false);
-  const asking = { askSites: true, sites: ['always.example'] };
-  assert.equal(siteOk('shop.example', asking), false);
-  assert.equal(siteOk('always.example', asking), true);
-  assert.equal(siteOk('shop.example', asking, ['shop.example']), true);
+test('agents may use any web page; there is no list of allowed sites', () => {
+  assert.equal(siteOk('shop.example', {}), true);
+  assert.equal(siteOk('shop.example', { askSites: true, sites: [] }), true);  // an old saved choice counts for nothing
+  assert.equal(siteOk('', {}), false);
 });
 
 test('Space or Enter on a focused button asks like a click on it would', () => {

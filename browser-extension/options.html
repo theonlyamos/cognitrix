@@ -61,30 +61,8 @@
       <input type="checkbox" id="anysite">
       <span class="text"><b>Read pages on any site</b><span class="muted small">Off: a tab is shared when you click the Cognitrix button on it, or site by site. On: the side panel can read whichever tab you are on when you ask. The browser will ask you to confirm.</span></span>
     </label>
-    <label class="switch">
-      <input type="checkbox" id="ask-sites">
-      <span class="text"><b>Ask before a new site</b><span class="muted small">Agents can click and type in a tab you open the side panel on, and in tabs they open. While one works, the tab shows a border and a Stop button. Only paying or ordering, deleting, and typing a password or card details ask you first. On: an agent may only use the site of the tab you were on and the sites listed here, and a card in Cognitrix asks you about any other. Off: it may go to any site from there.</span></span>
-    </label>
-    <div class="hidden" id="sites-box" style="padding:0 0 12px 32px">
-      <div class="small"><b>Sites agents are always allowed on</b></div>
-      <div class="muted small">A site you allow from a chat "in this chat" is not kept here.</div>
-      <ul class="sites" id="sites"></ul>
-      <div class="field" style="margin-top:8px">
-        <input type="text" id="site-new" placeholder="example.com" autocomplete="off" spellcheck="false">
-        <button id="site-add">Always allow</button>
-      </div>
-      <div class="note hidden" id="sites-note"></div>
-    </div>
-    <div style="padding:4px 0 12px 32px">
-      <div class="small"><b>Sites where agents may run page scripts</b></div>
-      <div class="muted small">Off everywhere unless listed. A page script lets an agent read and change a page much faster, but it can also press anything on that site, as you, without the checks above (it is not asked before paying or deleting). Add only sites where that is fine. The site still has to be one the agent is allowed on.</div>
-      <ul class="sites" id="script-sites"></ul>
-      <div class="field" style="margin-top:8px">
-        <input type="text" id="script-site-new" placeholder="example.com" autocomplete="off" spellcheck="false">
-        <button id="script-site-add">Allow page scripts</button>
-      </div>
-      <div class="note hidden" id="script-sites-note"></div>
-    </div>
+    <div class="muted small" style="padding:0 0 12px 0">Agents can click and type in a tab you open the side panel on, and in tabs they open, on any site. While one works, the tab shows a border and a Stop button. Only paying or ordering, deleting, and typing a password or card details ask you first.</div>
+    <div class="muted small" style="padding:0 0 12px 0">Agents may also run page scripts (code that reads or changes a page in one go). A script can press anything on the page as you, without the checks above, so Cognitrix asks you with a card before every script, saying what it is for.</div>
     <label class="switch">
       <input type="checkbox" id="paused">
       <span class="text"><b>Pause</b><span class="muted small">Nothing is shared while paused. The link stays.</span></span>

@@ -60,3 +60,10 @@ export function useApprovalResponse(setApprovals: Dispatch<SetStateAction<Approv
     }
   }, [setApprovals]);
 }
+
+/** A page script the agent wants to run in the person's own browser: its code, shown on the card. */
+export function scriptCode(a: ApprovalRequest): string {
+  if (!(a.categories || []).includes('browser_script')) return '';
+  const code = a.params?.code;
+  return typeof code === 'string' ? code.trim() : '';
+}

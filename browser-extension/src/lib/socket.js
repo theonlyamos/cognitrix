@@ -3,7 +3,6 @@
 // carries its switches (Ask about pages, paused). It is open while the side
 // panel is, and briefly after a switch changes.
 
-import { cleanSites } from './sites.js';
 import { forgetLink, linked, load, powers } from './store.js';
 
 export function socketUrl(server) {
@@ -13,7 +12,7 @@ export function socketUrl(server) {
 export function hello(config, version) {
   return {
     type: 'hello', token: config.deviceToken, protocol: 2, client: 'browser', powers: powers(config),
-    paused: Boolean(config.paused), sites: cleanSites(config.sites), ask_sites: config.askSites !== false,
+    paused: Boolean(config.paused), sites: [], ask_sites: false,  // agents may use any site
     folders: [], version, platform: config.name || 'Browser',
   };
 }
@@ -21,8 +20,8 @@ export function hello(config, version) {
 /** What the server is told when a switch or the site list changes. */
 export function stateOf(config) {
   return {
-    type: 'state', powers: powers(config), paused: Boolean(config.paused), sites: cleanSites(config.sites),
-    ask_sites: config.askSites !== false, folders: [],
+    type: 'state', powers: powers(config), paused: Boolean(config.paused), sites: [],
+    ask_sites: false, folders: [],
   };
 }
 

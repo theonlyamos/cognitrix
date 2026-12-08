@@ -355,9 +355,6 @@ async def connect(websocket: WebSocket) -> None:
         except Exception:
             pass
         hub.unregister(old)
-    # What it always allows may have changed while it was away: running turns follow.
-    from cognitrix.browser.act import sites_changed
-    sites_changed(device.id, sites)
     await conn.send({'type': 'welcome', 'protocol': PROTOCOL, 'device_id': str(device.id), 'name': device.name})
     last_touch = asyncio.get_running_loop().time()
     try:
@@ -377,9 +374,6 @@ async def connect(websocket: WebSocket) -> None:
                 conn.paused = bool(message.get('paused'))
                 if 'sites' in message:
                     conn.sites = clean_sites(message.get('sites'))
-                    # A site taken off the list in the extension: a running turn loses it at once.
-                    from cognitrix.browser.act import sites_changed
-                    sites_changed(device.id, conn.sites)
                 if 'ask_sites' in message:
                     conn.any_site = message.get('ask_sites') is False
                 await PairedDevice.update_one({'id': device.id}, {

@@ -272,7 +272,8 @@ def list_windows(search: str | None = None, computer: str = AGENT):
     Args:
         search (str, optional): Only windows whose title or app name contains this text.
         computer (str, optional): 'agent' (default) lists windows on your own sandboxed computer. 'person' lists
-            the person's own computer, only when they explicitly asked you to work on their computer.
+            the person's own computer, only when they explicitly asked you to work on their computer. 'browser'
+            lists the tabs of the person's own linked browser, when your instructions say it is linked.
     """
     def go(driver):
         windows = driver.list_windows(search)
@@ -300,6 +301,7 @@ def open_app(target: str, computer: str = AGENT):
             browser), or the full path of a file or folder.
         computer (str, optional): 'agent' (default) opens it on your own sandboxed computer. 'person' opens it
             on the person's own computer, only when they explicitly asked you to work on their computer.
+            'browser' opens a web address in a tab of the person's own linked browser.
     """
     def go(driver):
         win = driver.open(target)
@@ -338,7 +340,7 @@ def look_at_window(window_id: int, find: str | None = None, max_elements: int = 
         window_id (int): Window id from list_windows or open_app.
         find (str, optional): Only list controls whose name or value contains this text.
         max_elements (int, optional): Most controls to list (default 60).
-        computer (str, optional): Same as for list_windows: 'agent' (default) or 'person'.
+        computer (str, optional): Same as for list_windows: 'agent' (default), 'person' or 'browser'.
     """
     def go(driver):
         # Filtered here, not by the driver: a hidden value must not decide
@@ -403,7 +405,7 @@ async def show_screenshot(window_id: int, caption: str = '', computer: str = AGE
     Args:
         window_id (int): Window id from list_windows or open_app.
         caption (str, optional): One short line shown under the image.
-        computer (str, optional): Same as for list_windows: 'agent' (default) or 'person'.
+        computer (str, optional): Same as for list_windows: 'agent' (default), 'person' or 'browser'.
     """
     from cognitrix.produced_files import service
     from cognitrix.produced_files.sources import SourceError
@@ -493,7 +495,7 @@ def click_element(window_id: int, element: int, action: str = 'click', use_scree
         action (str, optional): click, select, toggle or expand. Default click.
         use_screen (bool, optional): Only after a result said this needs the screen: bring the window to the front
             for a moment and use the real mouse and keyboard, then put things back. The person is asked first.
-        computer (str, optional): Same as for list_windows: 'agent' (default) or 'person'.
+        computer (str, optional): Same as for list_windows: 'agent' (default), 'person' or 'browser'.
     """
     return _run(lambda d: _done(d.act_on_element(window_id, element, action, viewer=_viewer(parent),
                                                  use_screen=use_screen)), parent, computer)
@@ -508,7 +510,7 @@ def set_text(window_id: int, text: str, element: int | None = None, computer: st
             {{secret:NAME.password}} or {{secret:NAME}} (see list_credentials); it is filled in only on the
             sites that sign-in is saved for, and you never see the value.
         element (int, optional): Control number of the field from look_at_window; default is the focused field.
-        computer (str, optional): Same as for list_windows: 'agent' (default) or 'person'.
+        computer (str, optional): Same as for list_windows: 'agent' (default), 'person' or 'browser'.
     """
     def go(driver):
         filled = _with_saved_sign_ins(driver, window_id, text, parent, element=element)
@@ -534,7 +536,7 @@ def click_in_window(window_id: int, x: int, y: int, button: str = 'left', double
         double (bool, optional): Double-click. Default false.
         use_screen (bool, optional): Only after a result said this needs the screen: bring the window to the front
             for a moment and use the real mouse and keyboard, then put things back. The person is asked first.
-        computer (str, optional): Same as for list_windows: 'agent' (default) or 'person'.
+        computer (str, optional): Same as for list_windows: 'agent' (default), 'person' or 'browser'.
     """
     def go(driver):
         ix, iy = _image_point(driver, window_id, x, y)
@@ -558,7 +560,7 @@ def type_in_window(window_id: int, text: str, x: int | None = None, y: int | Non
         y (int, optional): Click here first (screenshot coordinates) to focus the field.
         use_screen (bool, optional): Only after a result said this needs the screen: bring the window to the front
             for a moment and use the real mouse and keyboard, then put things back. The person is asked first.
-        computer (str, optional): Same as for list_windows: 'agent' (default) or 'person'.
+        computer (str, optional): Same as for list_windows: 'agent' (default), 'person' or 'browser'.
     """
     def go(driver):
         ix = iy = None
@@ -587,7 +589,7 @@ def press_key_in_window(window_id: int, keys: str, use_screen: bool = False, com
         keys (str): Key name, or keys joined with + for a shortcut.
         use_screen (bool, optional): Only after a result said this needs the screen: bring the window to the front
             for a moment and use the real mouse and keyboard, then put things back. The person is asked first.
-        computer (str, optional): Same as for list_windows: 'agent' (default) or 'person'.
+        computer (str, optional): Same as for list_windows: 'agent' (default), 'person' or 'browser'.
     """
     return _run(lambda d: _done(d.press_key(window_id, keys, use_screen=use_screen)), parent, computer)
 
@@ -601,7 +603,7 @@ def scroll_window(window_id: int, direction: str = 'down', amount: int = 3, elem
         direction (str, optional): up, down, left or right. Default down.
         amount (int, optional): Steps to scroll (default 3).
         element (int, optional): Control number of the area to scroll; default is the main scrollable area.
-        computer (str, optional): Same as for list_windows: 'agent' (default) or 'person'.
+        computer (str, optional): Same as for list_windows: 'agent' (default), 'person' or 'browser'.
     """
     return _run(lambda d: _done(d.scroll(window_id, direction, amount, element, viewer=_viewer(parent))), parent, computer)
 
@@ -611,7 +613,8 @@ MAX_PAGE_RESULT_CHARS = 24_000
 
 
 @tool(category='system')
-def run_page_script(window_id: int, code: str, timeout_s: int = 10, *, parent: Any | None = None):
+def run_page_script(window_id: int, code: str, timeout_s: int = 10, purpose: str = '', *,
+                    parent: Any | None = None):
     """Run JavaScript in the web page a Chromium window on your own computer shows, and get back what it
     returns. Use it when the page itself knows the answer, or the window tools are slow or can't see it: read
     a long table or list, text scrolled out of view or a form's fields in one go; or find, fill, scroll to and
@@ -625,6 +628,9 @@ def run_page_script(window_id: int, code: str, timeout_s: int = 10, *, parent: A
         window_id (int): Id of a Chromium window on your computer, from list_windows or open_app.
         code (str): JavaScript, for example: return [...document.querySelectorAll('h2')].map(h => h.innerText)
         timeout_s (int, optional): Seconds to wait for the code to finish (default 10, at most 60).
+        purpose (str, optional): One sentence on what the script does, like "Read the order numbers and
+            totals from the orders table". In the person's own browser every script asks them first, and the
+            card shows this with the code.
     """
     import json
 

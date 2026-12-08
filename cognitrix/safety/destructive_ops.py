@@ -181,10 +181,10 @@ def _sandboxed_computer() -> bool:
     return sandbox_mode() is not None
 
 
-def _in_browser_turn() -> bool:
+def _in_browser_turn(tool_name: str = '', params: dict | None = None) -> bool:
     try:
         from cognitrix.browser.act import in_browser_turn
-        return in_browser_turn()
+        return in_browser_turn(tool_name, params)
     except Exception:
         return False
 
@@ -524,11 +524,16 @@ class DestructiveOpDetector:
                 RiskLevel.MEDIUM, ['person_takeover'],
                 f"Needs you to take over its computer: {reason}. Press Take over, do it on the screen, then "
                 'press Hand back; the agent waits until you do')
-        if name in _SANDBOX_WINDOW_TOOLS and _in_browser_turn():
+        if name in _SANDBOX_WINDOW_TOOLS and _in_browser_turn(name, params):
             # The person's own browser tab, on a site they allowed. A step that
             # sends, pays, deletes or submits came back for their OK first
             # (cognitrix/browser/act.py): this is that step, asked again.
             from cognitrix.browser import act
+            act.checked_in_browser(tool_name, params)
+            if name == 'run_page_script':
+                # Code in the person's own tab can press anything there as them, past the
+                # ask-first checks: every run is theirs to approve, with what it is for.
+                return RiskAssessment(RiskLevel.MEDIUM, [act.SCRIPT_CATEGORY], act.script_details(params))
             step = act.waiting_step(tool_name, params)
             if step:
                 return RiskAssessment(RiskLevel.MEDIUM, [act.COMMIT_CATEGORY],

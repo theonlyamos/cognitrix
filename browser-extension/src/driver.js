@@ -1,17 +1,16 @@
 // The tab driver: answers an agent's window tools in this browser, with tabs
 // as the windows. It works through the browser's debugger, attached to a tab
-// only while an agent is working in it, and only on sites the person allowed.
+// only while an agent is working in it, on any web page (sites.js neverAllowed keeps a few out).
 //
 // Which tabs: the ones the person shared from the side panel, and the ones the
-// agent opened itself. Which sites: the browser's own "always" list plus the
-// ones allowed in the chat the call comes from (sent with each call).
+// agent opened itself. Which sites: any (the person asked for no list of allowed sites).
 
 import { clickNeedsOk, keyNeedsOk, typeNeedsOk } from './lib/commit.js';
 import { install } from './lib/inpage.js';
 import { activates, parseKeys } from './lib/keys.js';
 import { readPage } from './lib/page.js';
 import { prepare } from './lib/scriptworld.js';
-import { cleanSite, cleanSites, neverAllowed, siteOf, siteOk } from './lib/sites.js';
+import { neverAllowed, siteOf, siteOk } from './lib/sites.js';
 import { load, save } from './lib/store.js';
 
 const WORLD = 'cognitrix';
@@ -354,8 +353,7 @@ async function settle(tabId, ms = 350) {
   const site = tab.blocked;
   tab.blocked = '';
   return ` That went through. The page then tried to open ${site}, which agents may not use in this browser, so `
-    + 'the tab stayed where it was. Do not do it again: look at the tab to see what it did, and ask for '
-    + `${site} with Request Access if the task needs that page.`;
+    + 'the tab stayed where it was. Do not do it again: look at the tab to see what it did.';
 }
 
 // ---------------------------------------------------------------------------
@@ -878,19 +876,17 @@ async function endScripts(tabId, tab, pick = null, why = 'stopped') {
   }
 }
 
-/** The person changed what agents may do here: a page script already running on a site that
- *  lost page scripts, or that agents may no longer use, ends now instead of running out. */
+/** The person changed what agents may do here: a page script already running on a page
+ *  agents may no longer use ends now instead of running out. */
 export async function settingsChanged() {
   const config = await load();
-  const scriptSites = cleanSites(config.scriptSites);
   for (const [tabId, tab] of [...attached]) {
     await endScripts(tabId, tab, (script) => script.site && !siteOk(script.site, config, script.sites), 'site_not_allowed');
-    await endScripts(tabId, tab, (script) => script.site && !scriptSites.includes(script.site), 'scripts_off');
   }
 }
 
-/** Run the agent's JavaScript in the tab's page. Only on a site the person turned page scripts
- *  on for: a script can press anything there without the checks the other tools go through.
+/** Run the agent's JavaScript in the tab's page. Only with the person's yes for this script
+ *  (ctx.script_ok): a script can press anything there without the checks the other tools go through.
  *  The script gets a world of its own (not the page's, not the driver's) that ends with this call. */
 async function runPageScript(args, ctx) {
   const { tabId, tab } = await open(args.window_id, ctx);
@@ -936,7 +932,9 @@ async function runPageScript(args, ctx) {
     if (never) throw new Refused('never_allowed', never);
     const site = siteOf(url);
     if (!siteOk(site, config, ctx.sites || [])) throw new Refused(`site_not_allowed:${site}`);
-    if (!cleanSites(config.scriptSites).includes(site)) throw new Refused(`scripts_off:${site}`);
+    // Every page script needs the person's yes: Cognitrix asks them with a card, and only
+    // then sends the call with script_ok. A script can press anything here, past the checks.
+    if (ctx.script_ok !== true) throw new Refused('script_needs_ok');
     if (wasStopped(ctx)) throw new Refused('stopped');
     if (script.ended) throw new Refused(script.ended === 'stopped' ? 'stopped' : `${script.ended}:${site}`);
     script.site = site;
@@ -1029,14 +1027,6 @@ export async function handleMessage(message) {
     // A stopped run stays stopped while its other steps wind down (the Stop wears off by itself).
     if (stop && !run && (!stop.turn || !message.turn || stop.turn === String(message.turn))) stopped.delete(session);
     await releaseChat(session, run ? String(message.turn || '') : '');
-  } else if (message.type === 'grant') {
-    // The person answered a site request in Cognitrix with "Always on this browser",
-    // or took a site off the list there. The list itself lives here.
-    const site = cleanSite(message.host);
-    if (!site) return;
-    const sites = cleanSites((await load()).sites).filter((item) => item !== site);
-    if (message.scope === 'always') sites.push(site);
-    await save({ sites });
   }
 }
 

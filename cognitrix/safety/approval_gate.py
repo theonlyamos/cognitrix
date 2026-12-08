@@ -35,7 +35,7 @@ _NEVER_AUTO_APPROVED = frozenset({'request_folder', 'copy_back_from_sandbox', 'r
 # the person's own browser that sends, pays, deletes or submits
 # (cognitrix/browser/act.py): "approve for session" would stop it asking.
 ALWAYS_ASK_CATEGORIES = frozenset({'screen_takeover', 'person_takeover', 'access_request', 'browser_commit',
-                                   'paired_approve'})
+                                   'browser_script', 'paired_approve'})
 
 # How long a request to take over the agent's computer waits for Take over or
 # Skip (other approvals wait the gate's usual timeout).
@@ -349,6 +349,11 @@ class ApprovalGate:
                 # No waiting step on record: nothing earlier may answer for it.
                 occurrence = (_browser_act.waiting_id(tool_call.tool_name, tool_call.params)
                               or f'none-{_uuid.uuid4().hex}')
+            elif 'browser_script' in (risk.categories or []):
+                import uuid as _uuid
+
+                # Every page script in the person's browser is asked about on its own.
+                occurrence = f'script-{_uuid.uuid4().hex}'
             # A person's earlier answer for this call in this run wins; the
             # reviewer never overrides a recorded denial.
             if ctx and ctx.get('run_id'):

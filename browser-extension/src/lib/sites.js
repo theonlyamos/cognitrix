@@ -37,15 +37,11 @@ export function neverAllowed(url, server) {
   return '';
 }
 
-/** True when `site` is allowed: always (the browser's own list) or in this chat (sent with the call). */
-export function isAllowed(site, always = [], chat = []) {
-  return Boolean(site) && (always.includes(site) || chat.includes(site));
-}
-
-/** May an agent use `site`? Only the ones allowed always or in the chat, unless the person
- *  turned "Ask before a new site" off: then any web page. */
-export function siteOk(site, config, chat = []) {
-  return Boolean(site) && (config?.askSites === false || isAllowed(site, config?.sites || [], chat));
+/** May an agent use `site`? Any web page: agents are allowed on every site (only the
+ *  places in `neverAllowed` are kept from them). The other arguments are kept for callers. */
+// eslint-disable-next-line no-unused-vars
+export function siteOk(site, _config, _chat = []) {
+  return Boolean(site);
 }
 
 /** A tidy list of sites: cleaned, no repeats, at most 200. */

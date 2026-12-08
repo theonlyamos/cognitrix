@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { errorMessage } from '@/lib/api';
-import { listBrowsers, listDevices, platformLabel, removeBrowserSite, unpairDevice, type PairedDevice } from '@/lib/devices';
+import { listBrowsers, listDevices, platformLabel, unpairDevice, type PairedDevice } from '@/lib/devices';
 import { Group, SettingRow, StatusPill, buttonClass, quietButtonClass } from '@/components/settings/ui';
 import { tr, trn } from '@/lib/i18n';
 import { PcScreen } from '@/components/PcScreen';
@@ -99,22 +99,11 @@ const BrowserIcon = () => (
 );
 
 /** One linked browser: status, what it shares, and unlink. */
-function BrowserRow({ device, onRemove, onChange }: { device: PairedDevice; onRemove: () => void; onChange: (next: PairedDevice) => void }) {
+function BrowserRow({ device, onRemove }: { device: PairedDevice; onRemove: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [confirm, setConfirm] = useState(false);
   const acts = device.powers.includes('act');
-  const sites = device.sites || [];
-  const ready = device.online && !device.paused;
-
-  const removeSite = async (host: string) => {
-    setError('');
-    try {
-      onChange(await removeBrowserSite(device.id, host));
-    } catch (err) {
-      setError(errorMessage(err, tr('ui.browsers.couldNotRemoveSite')));
-    }
-  };
 
   const unlink = async () => {
     setBusy(true);
@@ -158,35 +147,6 @@ function BrowserRow({ device, onRemove, onChange }: { device: PairedDevice; onRe
           )}
         </div>
       </div>
-      {acts && device.any_site && (
-        <p className="mt-2.5 pl-[30px] text-[12px] leading-snug text-fg-dim">{tr('ui.browsers.anySite')}</p>
-      )}
-      {acts && sites.length > 0 && (
-        <div className="mt-2.5 pl-[30px]">
-          <div className="text-[12px] font-medium text-fg-dim">{tr('ui.browsers.alwaysAllowedSites')}</div>
-          {sites.length > 0 ? (
-            <ul className="mt-1.5 flex flex-wrap gap-1.5">
-              {sites.map((host) => (
-                <li key={host} className="flex items-center gap-1 rounded-full border border-line bg-panel-2 py-0.5 pl-2.5 pr-1 text-[12.5px]">
-                  <span className="max-w-[16rem] truncate">{host}</span>
-                  <button
-                    type="button"
-                    disabled={!ready}
-                    onClick={() => void removeSite(host)}
-                    title={ready ? tr('ui.browsers.removeHost', { host }) : tr('ui.browsers.browserHasToBeOnline')}
-                    aria-label={tr('ui.browsers.removeHost', { host })}
-                    className="grid h-6 w-6 place-items-center rounded-full text-fg-dim hover:bg-panel hover:text-fg disabled:opacity-40"
-                  >
-                    <svg aria-hidden width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className="mt-1 text-[12px] leading-snug text-fg-dim">{tr('ui.browsers.noSitesYet')}</p>
-          )}
-        </div>
-      )}
       {confirm && <p className="mt-2 text-[12.5px]">{tr('ui.browsers.unlinkNameItIsSignedOut', { name: device.name })}</p>}
       {error && <p role="alert" className="mt-2 text-[12.5px] text-danger-ink">{error}</p>}
     </div>
@@ -213,7 +173,6 @@ function Browsers() {
               key={b.id}
               device={b}
               onRemove={() => setBrowsers((all) => (all || []).filter((x) => x.id !== b.id))}
-              onChange={(next) => setBrowsers((all) => (all || []).map((x) => (x.id === next.id ? next : x)))}
             />
           ))}
         </Group>

@@ -69,7 +69,25 @@ def tool_label(name: str) -> str:
     return str(name or 'a tool').replace('_', ' ')
 
 
+def script_preview(params: Any, limit: int = 600) -> str | None:
+    """A page script (Run Page Script) as a short text: what the agent says it is for,
+    then the code. None when the call is not one. Cut code says so, since the person is
+    asked to approve all of it."""
+    if not isinstance(params, dict) or 'window_id' not in params or not isinstance(params.get('code'), str):
+        return None
+    purpose = ' '.join(str(params.get('purpose') or '').split())[:300]
+    code = params['code'].strip()
+    head = f'What for: {purpose}\n' if purpose else "The agent didn't say what the script is for.\n"
+    room = max(120, limit - len(head))
+    if len(code) > room:
+        code = f'{code[:room]}…\n(cut here: the whole script is on its card in Cognitrix)'
+    return head + code
+
+
 def params_preview(params: Any, limit: int = 600) -> str:
+    script = script_preview(params, limit)
+    if script is not None:
+        return script
     command = params.get('command') if isinstance(params, dict) else None
     if isinstance(command, str):
         text = command

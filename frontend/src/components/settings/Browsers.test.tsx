@@ -39,19 +39,13 @@ describe('linked browsers', () => {
     expect(await screen.findByText('No browsers linked yet')).toBeInTheDocument();
   });
 
-  it('show the sites agents may always act on, and take one off', async () => {
-    const acting = { ...chrome, powers: ['page', 'act'], sites: ['shop.example', 'mail.example'] };
-    get.mockImplementation(() => Promise.resolve({
-      data: { devices: [acting] },
-    }));
-    post.mockResolvedValue({ data: { device: { ...acting, sites: ['mail.example'] } } });
+  it('list no sites: agents may use any site in a linked browser', async () => {
+    const acting = { ...chrome, powers: ['page', 'act'], sites: ['shop.example'] };
+    get.mockImplementation(() => Promise.resolve({ data: { devices: [acting] } }));
     render(<MemoryRouter><ComputersSettings /></MemoryRouter>);
-    expect(await screen.findByText('shop.example')).toBeInTheDocument();
-    expect(screen.getByText(/Agents work in tabs you open the side panel on/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Remove shop.example' }));
-    await waitFor(() => expect(post).toHaveBeenCalledWith('/browser/devices/b1/sites/remove', { host: 'shop.example' }));
-    await waitFor(() => expect(screen.queryByText('shop.example')).not.toBeInTheDocument());
-    expect(screen.getByText('mail.example')).toBeInTheDocument();
+    expect(await screen.findByText(/Agents work in tabs you open the side panel on/)).toBeInTheDocument();
+    expect(screen.queryByText('shop.example')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Remove/ })).not.toBeInTheDocument();
   });
 });
 

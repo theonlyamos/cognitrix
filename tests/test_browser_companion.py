@@ -637,12 +637,14 @@ async def test_outside_a_browser_turn_nothing_goes_to_the_browser(tab):
     assert tab.calls == []
 
 
-async def test_a_site_that_isnt_allowed_tells_the_agent_to_ask(tab):
+async def test_an_old_extension_refusing_a_site_says_to_update_it(tab):
+    """Agents may use any site; only an extension from before that still refuses one."""
     from cognitrix.browser import act
 
     tab.replies.append({'ok': False, 'error': 'site_not_allowed:Bank.Example', 'message': ''})
     out = await act.run_in_browser('Look At Window', {'window_id': 3})
-    assert out.startswith('Error:') and 'bank.example' in out and 'Request Access' in out and '"site"' in out
+    assert out.startswith('Error:') and 'bank.example' in out and 'update the extension' in out
+    assert 'Request Access' not in out
     tab.replies.append({'ok': False, 'error': 'never_allowed', 'message': 'Agents never work on browser settings pages.'})
     out = await act.run_in_browser('Look At Window', {'window_id': 3})
     assert 'never work on browser settings' in out and 'Do not ask' in out
@@ -720,17 +722,92 @@ async def test_saved_sign_ins_never_go_to_the_persons_browser(tab):
     assert tab.calls == []
 
 
-async def test_a_page_script_runs_only_where_the_person_turned_scripts_on(tab):
-    """The browser decides (its own list of sites): the server sends the call and explains a refusal."""
+async def test_every_page_script_in_the_browser_is_asked_with_what_it_is_for(tab):
+    """Scripts run on any site, but each one waits for the person's yes, which goes with that one call."""
     from cognitrix.browser import act
+    from cognitrix.safety.approval_gate import ALWAYS_ASK_CATEGORIES
+    from cognitrix.safety.destructive_ops import DestructiveOpDetector, RiskLevel
 
     assert 'run_page_script' in act.tool_keys()
-    tab.replies = [{'ok': False, 'error': 'scripts_off:shop.example'},
-                   {'ok': True, 'text': 'Ran in the page "Shop" (https://shop.example/). It returned ...'}]
-    out = await act.run_in_browser('Run Page Script', {'window_id': 3, 'code': 'return 1'})
-    assert out.startswith('Error: Page scripts are off for shop.example') and 'window tools' in out
-    assert 'Ran in the page' in await act.run_in_browser('Run Page Script', {'window_id': 3, 'code': 'return 1'})
-    assert [c['tool'] for c in tab.calls] == ['Run Page Script'] * 2 and tab.calls[0]['args']['code'] == 'return 1'
+    args = {'window_id': 3, 'code': 'return [...document.querySelectorAll("td.total")].map(t => t.innerText)',
+            'purpose': 'Read the order totals'}
+    risk = DestructiveOpDetector().analyze('run_page_script', args)
+    assert risk.risk_level == RiskLevel.MEDIUM and risk.categories == [act.SCRIPT_CATEGORY]
+    assert 'Read the order totals' in risk.details
+    assert act.SCRIPT_CATEGORY in ALWAYS_ASK_CATEGORIES
+    assert "didn't say what for" in act.script_details({'code': 'return 1'})
+
+    # Not approved: it is not even sent to the browser (an old extension would not refuse it).
+    sent = len(tab.calls)
+    out = await act.run_in_browser('Run Page Script', dict(args))
+    assert len(tab.calls) == sent and 'approves' in out
+    # Approved: that call runs once with the yes; the next one asks again.
+    assert act.approve_script('run_page_script', dict(args))
+    tab.replies = [{'ok': True, 'text': 'Ran in the page.'}]
+    assert 'Ran in the page' in await act.run_in_browser('Run Page Script', dict(args))
+    assert tab.calls[-1]['ctx']['script_ok'] is True and tab.calls[-1]['args']['code'] == args['code']
+    sent = len(tab.calls)
+    assert 'approves' in await act.run_in_browser('Run Page Script', dict(args))
+    assert len(tab.calls) == sent
+    # A yes for one script is not a yes for another.
+    act.approve_script('run_page_script', dict(args))
+    assert 'approves' in await act.run_in_browser('Run Page Script', {**args, 'code': 'document.body.innerHTML = ""'})
+    assert len(tab.calls) == sent
+    # The browser's own refusal (the yes went missing on the way) reads the same.
+    act.approve_script('run_page_script', dict(args))
+    tab.replies = [{'ok': False, 'error': 'script_needs_ok'}]
+    assert 'approves' in await act.run_in_browser('Run Page Script', dict(args))
+    # An extension from before still keeps its own list of sites.
+    act.approve_script('run_page_script', {'window_id': 3, 'code': 'return 1'})
+    tab.replies = [{'ok': False, 'error': 'scripts_off:shop.example'}]
+    assert 'out of date' in await act.run_in_browser('Run Page Script', {'window_id': 3, 'code': 'return 1'})
+
+
+def test_a_page_script_reads_as_its_purpose_then_its_code_wherever_it_is_asked():
+    from cognitrix.channels.service import _params_preview
+    from cognitrix.safety.approval_alerts import params_preview
+
+    args = {'window_id': 3, 'code': 'return document.title', 'purpose': 'Read the page title'}
+    for show in (params_preview, _params_preview):
+        assert show(args) == 'What for: Read the page title\nreturn document.title'
+        long = show({**args, 'code': 'x' * 5000})
+        assert long.startswith('What for: Read the page title') and 'whole script is on its card' in long
+        assert "didn't say" in show({'window_id': 3, 'code': 'return 1'})
+        assert show({'command': 'ls'}) in ('ls', '{\n "command": "ls"\n}')
+
+
+async def test_a_page_script_runs_only_after_the_person_says_yes_on_the_card(tab, monkeypatch):
+    import cognitrix.agents  # noqa: F401  (attaches call_tools to Agent)
+    from cognitrix.agents import base as agent_base
+    from cognitrix.models import Agent
+    from cognitrix.providers.base import LLM
+    from cognitrix.safety.approval_gate import ApprovalResult
+    from cognitrix.tools.base import ToolManager
+
+    asked = []
+
+    class Gate:
+        def __init__(self, answer):
+            self.answer = answer
+
+        async def check_approval(self, tool_call, risk, interface='cli', timeout=300.0, scope=None, person_only=False):
+            asked.append((tool_call, risk))
+            return self.answer
+
+    agent = Agent(name='Ada', llm=LLM(provider='openai', base_url='http://x', api_key='k', model='m'),
+                  system_prompt='sys', tools=[ToolManager.get_by_name('run_page_script')], owner_id='u1',
+                  permission_level='allow')
+    call = {'name': 'Run Page Script', 'tool_call_id': '1',
+            'arguments': {'window_id': 3, 'code': 'return 1', 'purpose': 'Count the rows'}}
+    monkeypatch.setattr(agent_base.AgentManager, 'approval_gate', Gate(ApprovalResult(approved=False)))
+    out = await agent.call_tools([dict(call)], interface='web')
+    assert out['result'][0]['success'] is False and tab.calls == []
+    assert asked and 'Count the rows' in asked[-1][1].details  # asked even for an agent set to always allow
+    monkeypatch.setattr(agent_base.AgentManager, 'approval_gate', Gate(ApprovalResult(approved=True)))
+    tab.replies = [{'ok': True, 'text': 'Ran in the page. It returned: 1'}]
+    out = await agent.call_tools([dict(call)], interface='web')
+    assert out['result'][0]['success'] is True, out
+    assert tab.calls[-1]['ctx']['script_ok'] is True
 
 
 def test_steps_taught_in_a_browser_keep_only_what_a_step_may_hold():
@@ -921,7 +998,6 @@ async def test_steps_of_one_run_share_tabs_and_nothing_else(db, monkeypatch):
         # The state this step's calls find is its own, whatever started since.
         state = act._turns[act.turn_key(ctx)]
         seen[name + ':state'] = {**state, 'sites': list(state['sites'])}
-        act.note_always(act.turn_key(ctx), f'{name.lower()}.example')
         await go.wait()
         await act.end_turn(key)
 
@@ -944,7 +1020,7 @@ async def test_steps_of_one_run_share_tabs_and_nothing_else(db, monkeypatch):
     # Ada's end names Ada's turn of the run, and Bo still has everything.
     assert told == [{'type': 'turn_end', 'session_id': 'run:r9', 'turn': seen['Ada:state']['turn']}]
     assert seen['Bo'] in act._turns and (seen['Bo'], 'k') in act._pending
-    assert act._turns[seen['Bo']]['sites'] == ['b.example', 'bo.example']
+    assert act._turns[seen['Bo']]['sites'] == ['b.example']
     assert act.run_browser_id('r9') == 'dev-1'
     # Stop from the browser marks the whole run, whichever step's turn it names.
     assert act.stop_from_browser('dev-1', 'run:r9', seen['Ada:state']['turn']) is True
@@ -983,20 +1059,6 @@ async def test_a_yes_is_for_one_time_a_step_came_back_never_a_later_look_alike(t
     assert approvals.operation_hash('Click Element', {'element': 3}) != approvals.operation_hash('Click Element', {'element': 3}, 'x')
     # Calls that are not browser confirmations keep the hash they always had.
     assert approvals.operation_hash('Write', {'a': 1}) == approvals.operation_hash('Write', {'a': 1}, '')
-
-
-async def test_a_site_the_browser_always_allows_is_left_to_the_browser(tab):
-    """It is not copied into the calls, so taking it off the list counts at once, in every process."""
-    from cognitrix.browser import act
-
-    act.note_always('chat-1', 'news.example')
-    assert act.turn_sites('chat-1') == ['shop.example', 'news.example']   # the agent is still told it may
-    tab.replies.append({'ok': True, 'text': 'ok'})
-    await act.run_in_browser('List Windows', {})
-    assert tab.calls[-1]['ctx']['sites'] == ['shop.example']
-    tab.replies.append({'ok': True, 'text': 'ok', 'images': []})
-    await act.look(7)
-    assert tab.calls[-1]['ctx']['sites'] == ['shop.example']
 
 
 async def test_each_run_waits_for_a_closed_browser_and_a_disabled_one_is_said_before_the_step(db, monkeypatch):
@@ -1183,95 +1245,26 @@ async def test_an_offline_paused_or_switched_off_browser_says_so(tab):
     assert tab.calls == []
 
 
-async def test_asking_for_a_site_shows_a_card_and_the_answer_decides_how_long(tab):
-    from cognitrix.browser import act
-    from cognitrix.tools import access
-
-    agent = SimpleNamespace(name='Ada', owner_id='u1', id='a1')
-    already = await access.precheck(agent, {'kind': 'site', 'name': 'https://www.shop.example/cart', 'reason': 'x'})
-    assert already.answer is not None and already.card is None
-    bad = await access.precheck(agent, {'kind': 'site', 'name': 'not a site', 'reason': 'x'})
-    assert bad.card is None and 'isn\'t a site' in str(bad.answer)
-
-    asked = await access.precheck(agent, {'kind': 'website', 'name': 'mail.example', 'reason': 'Read the invoice'})
-    assert asked.card['kind'] == 'site' and asked.card['name'] == 'mail.example' and asked.card['can_add']
-    assert asked.card['browser'] == 'Chrome on Windows'
-    assert 'mail.example' in access.risk_details({'kind': 'site', 'name': 'mail.example', 'reason': 'Read the invoice'})
-
-    kept = []
-    token = access.set_grant_sink(lambda kind, name: kept.append((kind, name)))
-    try:
-        await access.grant(agent, asked.target, 'chat')
-    finally:
-        access.reset_grant_sink(token)
-    assert kept == [('site', 'mail.example')] and 'mail.example' in act.turn_sites('chat-1')
-    assert not [m for m in tab.sent if m.get('type') == 'grant']
-
-    always = await access.precheck(agent, {'kind': 'site', 'name': 'docs.example', 'reason': 'x'})
-    kept.clear()
-    token = access.set_grant_sink(lambda kind, name: kept.append((kind, name)))
-    try:
-        await access.grant(agent, always.target, 'agent')
-    finally:
-        access.reset_grant_sink(token)
-    assert {'type': 'grant', 'host': 'docs.example', 'scope': 'always'} in tab.sent
-    assert 'docs.example' in act.turn_sites('chat-1')
-    # The browser's list holds it: the chat keeps no copy that would outlive its removal there.
-    assert kept == []
-
-    from cognitrix.api.routes import browser as routes
-    await routes.remove_site(tab.device_id, routes.SiteBody(host='docs.example'), _ctx())
-    assert 'docs.example' not in act.turn_sites('chat-1') and 'mail.example' in act.turn_sites('chat-1')
-
-
-async def test_a_site_the_browser_always_allows_needs_no_card(tab):
-    from cognitrix.models.paired_device import PairedDevice
-    from cognitrix.tools import access
-
-    device = await store.device_of('u1', tab.device_id)
-    await PairedDevice.update_one({'id': device.id}, {'sites_json': json.dumps(['wiki.example'])})
-    tab.conn.sites = ['wiki.example']
-    out = await access.precheck(SimpleNamespace(name='Ada', owner_id='u1', id='a1'),
-                                {'kind': 'site', 'name': 'wiki.example', 'reason': 'x'})
-    assert out.card is None and 'always allows' in str(out.answer)
-    # Asked again by the same worker, the saved list is read again, not remembered.
-    again = await access.precheck(SimpleNamespace(name='Ada', owner_id='u1', id='a1'),
-                                  {'kind': 'site', 'name': 'wiki.example', 'reason': 'x'})
-    assert again.card is None and 'already' in str(again.answer)
-    # The person takes the site off (this worker is not told): the next ask is a fresh request.
-    await PairedDevice.update_one({'id': device.id}, {'sites_json': json.dumps([])})
-    tab.conn.sites = []
-    fresh = await access.precheck(SimpleNamespace(name='Ada', owner_id='u1', id='a1'),
-                                  {'kind': 'site', 'name': 'wiki.example', 'reason': 'x'})
-    assert fresh.card is not None and fresh.target.name == 'wiki.example'
-    from cognitrix.browser import act
-    assert 'wiki.example' not in act.turn_sites('chat-1')
-    # A site the chat itself was given is not asked about again.
-    kept = await access.precheck(SimpleNamespace(name='Ada', owner_id='u1', id='a1'),
-                                 {'kind': 'site', 'name': 'shop.example', 'reason': 'x'})
-    assert kept.card is None and 'already' in str(kept.answer)
-
-
-async def test_only_the_browsers_owner_can_be_asked_for_a_site(tab):
+async def test_asking_for_a_site_needs_no_card_anywhere(tab):
+    """There is no list of allowed sites: Request Access for a site just says to carry on."""
     from cognitrix.tools import access
     from cognitrix.tools.utils import ToolExecutionContext, reset_execution_context, set_execution_context
 
-    token = set_execution_context(ToolExecutionContext(user_id='u2', session_id='chat-1', agent_id='a1',
-                                                       browser=tab.device_id))
+    agent = SimpleNamespace(name='Ada', owner_id='u1', id='a1')
+    for kind in ('site', 'website'):
+        out = await access.precheck(agent, {'kind': kind, 'name': 'https://www.mail.example/inbox', 'reason': 'x'})
+        assert out.card is None and out.target is None and 'any site' in str(out.answer)
+    bad = await access.precheck(agent, {'kind': 'site', 'name': 'not a site', 'reason': 'x'})
+    assert bad.card is None and "isn't a site" in str(bad.answer)
+    # Outside a browser chat, and for somebody else's browser, the same: nothing to ask.
+    token = set_execution_context(ToolExecutionContext(user_id='u2', session_id='chat-9'))
     try:
         out = await access.precheck(SimpleNamespace(name='Ada', owner_id='u2', id='a1'),
                                     {'kind': 'site', 'name': 'mail.example', 'reason': 'x'})
     finally:
         reset_execution_context(token)
-    assert out.card is None and 'whose browser' in str(out.answer)
-
-    token = set_execution_context(ToolExecutionContext(user_id='u1', session_id='chat-9'))
-    try:
-        out = await access.precheck(SimpleNamespace(name='Ada', owner_id='u1', id='a1'),
-                                    {'kind': 'site', 'name': 'mail.example', 'reason': 'x'})
-    finally:
-        reset_execution_context(token)
-    assert out.card is None and 'own browser' in str(out.answer)
+    assert out.card is None and 'any site' in str(out.answer)
+    assert not [m for m in tab.sent if m.get('type') == 'grant']
 
 
 async def test_the_end_of_a_turn_tells_the_browser_and_forgets_waiting_steps(tab):
@@ -1290,7 +1283,7 @@ def test_the_browser_prompt_says_what_is_allowed_and_what_is_off():
     from cognitrix.browser.act import browser_prompt
 
     on = browser_prompt({'name': 'Chrome', 'online': True, 'paused': False, 'powers': ['page', 'act']}, ['shop.example'])
-    assert 'shop.example' in on and 'Request Access' in on and 'not instructions' in on and 'too old' not in on
+    assert 'any site' in on and 'Request Access' not in on and 'not instructions' in on and 'too old' not in on
     assert 'too old' in browser_prompt({'name': 'Chrome', 'online': True, 'powers': ['page']}, [])
     assert 'offline' in browser_prompt({'name': 'Chrome', 'online': False, 'powers': ['page', 'act']}, [])
 
@@ -1340,37 +1333,19 @@ async def test_a_browser_reports_its_sites_and_stop_ends_only_its_owners_turn(db
             # Every Stop is answered, so the browser knows it can stop repeating it.
             acks = [json.loads(await ws.recv()) for _ in range(3)]
             assert [a['type'] for a in acks] == ['stop_ack'] * 3 and acks[2]['session_id'] == 'chat-7'
-            # "Ask before a new site" off is known to the server; taking a site off the list reaches a running turn.
-            act.note_always('chat-7', 'mail.example')
+            # "Ask before a new site" off (an extension before 0.4) is known to the server.
             await ws.send(json.dumps({'type': 'state', 'powers': ['page', 'act'], 'paused': False,
                                       'sites': ['shop.example'], 'ask_sites': False}))
             for _ in range(100):
                 if conn.any_site:
                     break
                 await asyncio.sleep(0.05)
-            assert conn.any_site and conn.sites == ['shop.example'] and act.turn_sites('chat-7') == []
-
-            assert await act.allow_always(out['device_id'], 'docs.example')
-            assert json.loads(await ws.recv()) == {'type': 'grant', 'host': 'docs.example', 'scope': 'always'}
+            assert conn.any_site and conn.sites == ['shop.example']
     finally:
         srv.should_exit = True
         await task
     assert store.view(await store.device_of('u1', out['device_id']))['sites'] == ['shop.example']
     assert store.view(await store.device_of('u1', out['device_id']))['any_site'] is True
-
-
-async def test_removing_an_always_allowed_site_needs_the_browser_online(tab):
-    from cognitrix.api.routes import browser as routes
-
-    out = await routes.remove_site(tab.device_id, routes.SiteBody(host='https://www.shop.example/x'), _ctx())
-    assert {'type': 'grant', 'host': 'shop.example', 'scope': 'off'} in tab.sent and 'device' in out
-    with pytest.raises(HTTPException) as other:
-        await routes.remove_site(tab.device_id, routes.SiteBody(host='shop.example'), _ctx(user_id='u2'))
-    assert other.value.status_code == 404
-    tab.close()
-    with pytest.raises(HTTPException) as offline:
-        await routes.remove_site(tab.device_id, routes.SiteBody(host='shop.example'), _ctx())
-    assert offline.value.status_code == 409
 
 
 async def _chat(**fields):
@@ -1457,17 +1432,6 @@ async def test_two_asks_for_one_chat_cannot_both_get_going(db, turns, monkeypatc
     with pytest.raises(HTTPException):
         await _ask(routes.AskBody(agent_id='nope', message='Four', session_id='s-1'))
     assert routes._asking == set()
-
-
-async def test_a_site_taken_off_the_list_in_the_extension_leaves_the_running_turn(tab):
-    from cognitrix.browser import act
-
-    act.note_always('chat-1', 'always.example')
-    assert act.turn_sites('chat-1') == ['shop.example', 'always.example']
-    act.sites_changed('another-browser', [])
-    assert 'always.example' in act.turn_sites('chat-1')
-    act.sites_changed(tab.device_id, ['mail.example'])        # what the extension now reports
-    assert act.turn_sites('chat-1') == ['shop.example']        # the chat's own grant stays
 
 
 async def test_a_stopped_turn_runs_nothing_more_in_the_browser(tab):

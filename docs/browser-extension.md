@@ -6,8 +6,8 @@ a project, a new task or a knowledge collection. It lives in
 `browser-extension/` and has no build step.
 
 Agents can also work in your tabs, clicking and typing as you would. That
-covers the tabs you open the side panel on and the sites you allow. See "Let
-an agent work in a tab".
+covers the tabs you open the side panel on and the tabs agents open, on any
+site. See "Let an agent work in a tab".
 
 ## Install
 
@@ -106,24 +106,10 @@ What keeps it in bounds:
   if that tab changes page or another tab comes to the front before it is
   sent, nothing is sent and the panel asks you to try again. Your other tabs
   are never listed.
-- **Sites.** The agent may only read and act on sites you allowed. Asking
-  from the side panel on a tab allows that tab's site for the chat. When it
-  needs another one, a link it pressed stays unopened and a card in the chat
-  asks: **Allow in this chat**, **Always on this browser** or **Deny**. The
-  always list lives in the extension (its settings page, and Settings >
-  Computers on the web, where you can remove a site while the browser is
-  online; removing one takes effect at once, also for a turn that is
-  running). A chat's own sites are dropped when the chat moves to another
-  browser or computer. Removing a site in the extension's own settings does
-  the same. Turn **Ask before a new site** off in the extension's settings to
-  let agents use any site without a card; Settings > Computers then says so. Cognitrix itself, the
-  extension stores and the browser's own pages can never be allowed.
-- **Embedded pages.** A page inside the page (an embedded frame) that shows
-  a site you have not allowed is blanked out of the picture the agent gets,
-  left out of the text, and cannot be clicked or typed into. What counts is
-  the page the frame shows now (after any redirect), at any depth; a frame
-  that cannot be checked is treated as not allowed, and if something cannot
-  be covered no picture is taken at all.
+- **Sites.** Agents may read and act on any site: there is no list of
+  allowed sites and no card to allow one. Cognitrix itself, the extension
+  stores and the browser's own pages stay out of reach (and embedded frames
+  showing them are blanked out of what the agent sees).
 - **Secrets.** What is in a password, card number, security code or one-time
   code field is never read out to the agent, and those fields are covered in
   the picture, also inside embedded pages the agent may see.
@@ -157,20 +143,20 @@ What keeps it in bounds:
 ### Page scripts
 
 A page script lets an agent read or change a page in one go instead of click
-by click. It is off on every site until you list the site under **Sites where
-agents may run page scripts** in the extension's settings. The reason it is
-per site: a script can press anything on that site as you, and the checks
+by click. Agents may run one on any site, but every script waits for your OK:
+a card in Cognitrix says what the agent says the script is for and shows its
+code, with **Approve** and **Deny** like any approval card. The reason it asks
+every time: a script can press anything on that site as you, and the checks
 above (ask before paying, deleting, typing a password or card number) cannot
-see inside a script. On a site that is not listed the agent is told to use
-the window tools instead. The site still has to be one the agent is allowed
-on. Which site a script runs on is judged by the page the script is in, not by
-the address the tab had a moment before.
+see inside a script. A yes covers that one script, once, in the browser it was
+asked for; the extension refuses a script the server did not send with that
+yes. The automatic action reviewer never answers it; only **Auto-approve
+everything**, which you switch on yourself, does.
 
 A script lives only as long as its call. When it returns, runs out of time, or
 you press Stop or Pause, anything it left waiting (a timer, a request, a
 listener) does not run, and its timers, listeners and observers are taken
-back out of the page. Taking the site off the page scripts list, or off the
-sites agents may use, ends a script that is running there as well, and Pause
+back out of the page. Pause
 is checked again at the moment a script would start. When two steps of a task
 work in the same tab, a step ending ends its own script only. The browser keeps
 every script's world until the page is left, so one loaded page takes up to 200
@@ -183,6 +169,23 @@ running. A script stuck in a loop that never ends can no longer touch the page
 once its time is up, but the tab may stay busy until you reload or close it.
 The agent is told to say so.
 
+## When an agent needs a browser
+
+A chat does not have to be set to your browser for an agent to use it. While your linked browser is
+open, unpaused and lets agents work in tabs, every chat's agent (one that has the window tools) can
+move into it by itself and back out again:
+
+- **Your browser is the one to use** when the agents' sandboxed computer is off, or the chat works on
+  your own computer (the computer chip in the chat box, or the agent's "on my computer" setting).
+  Opening a web address then opens it in a tab of your browser, with no step in between.
+- **Elsewhere** agents keep browsing on their own computer, and use your browser when you ask for it
+  ("in my browser", "on my main computer's browser"). They pass `computer='browser'` to the window tools.
+
+The window tools stay in your browser until the agent opens an app instead, names another computer,
+or finishes its reply; then the browser lets go of the tabs it used. Everything about agents working in
+tabs applies the same way: any site, paying, ordering,
+deleting and typing passwords or card details still ask, Pause and Stop work as usual.
+
 ## Tasks and schedules in your browser
 
 A task can work in one of your browsers. On the task's page, pick the browser
@@ -192,8 +195,7 @@ that browser, signed in as you. Commands and files stay on the agent's usual
 computer.
 
 - Picking the browser for the task is the permission: there is no extra
-  switch. A run may use the sites the browser always allows. For any other
-  site the run asks, and the card waits in your Inbox.
+  switch. A run may use any site.
 - Every step of a run sees the tabs the earlier steps opened.
 - Steps that pay, order or delete, and typing a password or card number,
   still ask first.
@@ -211,8 +213,6 @@ computer.
 - A step's "do this?" card for paying, ordering or deleting in a tab is yours
   to answer. The automatic action reviewer never answers it for you; only
   **Auto-approve everything**, which you switch on yourself, does.
-- Removing a site from the browser's always-allowed list takes effect on the
-  run's next step in a tab.
 - A task run started with an API key cannot use a browser, and a key cannot
   put a task on one, start one, or switch on or edit its schedule. This is
   checked wherever a run is queued, so it holds for every way of starting.
@@ -300,10 +300,10 @@ and a listing in the Edge Add-ons store.
   process (relay ops `status`, `call`, `tell`). `/browser/teach/draft` turns
   recorded steps (`src/lib/record.js`, cleaned by `cognitrix/browser/teach.py`)
   into a draft skill.
-- Acting: the server sends window tool calls over the device socket with the
-  chat's allowed sites; `src/driver.js` runs them through `chrome.debugger`
-  and is the one that checks the site and spots steps that need an OK. It
-  answers `site_not_allowed:<host>`, `needs_ok`, `never_allowed`, `tab_gone`,
+- Acting: the server sends window tool calls over the device socket;
+  `src/driver.js` runs them through `chrome.debugger` and is the one that
+  keeps agents off never-allowed pages and spots steps that need an OK. It
+  answers `needs_ok`, `never_allowed`, `tab_gone`,
   `stopped` or `look_again`. A `needs_ok` step is asked for when the agent
   repeats the call (risk category `browser_commit`, always asked). `debugger`
   and `tabGroups` are asked for when the extension is installed.
