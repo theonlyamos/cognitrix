@@ -36,7 +36,7 @@ class DeviceUnavailable(RuntimeError):
 
 
 # What a linked browser answers when it won't run a call (cognitrix/browser/act.py).
-_BROWSER_CODES = ('never_allowed', 'tab_gone', 'stopped', 'look_again', 'needs_ok')
+_BROWSER_CODES = ('never_allowed', 'tab_gone', 'stopped', 'look_again', 'needs_ok', 'script_needs_ok')
 
 
 @dataclass

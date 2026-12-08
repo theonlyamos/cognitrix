@@ -143,18 +143,20 @@ What keeps it in bounds:
 ### Page scripts
 
 A page script lets an agent read or change a page in one go instead of click
-by click. It is off on every site until you list the site under **Sites where
-agents may run page scripts** in the extension's settings. The reason it is
-per site: a script can press anything on that site as you, and the checks
+by click. Agents may run one on any site, but every script waits for your OK:
+a card in Cognitrix says what the agent says the script is for and shows its
+code, with **Approve** and **Deny** like any approval card. The reason it asks
+every time: a script can press anything on that site as you, and the checks
 above (ask before paying, deleting, typing a password or card number) cannot
-see inside a script. On a site that is not listed the agent is told to use
-the window tools instead. Which site a script runs on is judged by the page the script is in, not by
-the address the tab had a moment before.
+see inside a script. A yes covers that one script, once, in the browser it was
+asked for; the extension refuses a script the server did not send with that
+yes. The automatic action reviewer never answers it; only **Auto-approve
+everything**, which you switch on yourself, does.
 
 A script lives only as long as its call. When it returns, runs out of time, or
 you press Stop or Pause, anything it left waiting (a timer, a request, a
 listener) does not run, and its timers, listeners and observers are taken
-back out of the page. Taking the site off the page scripts list ends a script that is running there as well, and Pause
+back out of the page. Pause
 is checked again at the moment a script would start. When two steps of a task
 work in the same tab, a step ending ends its own script only. The browser keeps
 every script's world until the page is left, so one loaded page takes up to 200

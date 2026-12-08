@@ -722,17 +722,74 @@ async def test_saved_sign_ins_never_go_to_the_persons_browser(tab):
     assert tab.calls == []
 
 
-async def test_a_page_script_runs_only_where_the_person_turned_scripts_on(tab):
-    """The browser decides (its own list of sites): the server sends the call and explains a refusal."""
+async def test_every_page_script_in_the_browser_is_asked_with_what_it_is_for(tab):
+    """Scripts run on any site, but each one waits for the person's yes, which goes with that one call."""
     from cognitrix.browser import act
+    from cognitrix.safety.approval_gate import ALWAYS_ASK_CATEGORIES
+    from cognitrix.safety.destructive_ops import DestructiveOpDetector, RiskLevel
 
     assert 'run_page_script' in act.tool_keys()
-    tab.replies = [{'ok': False, 'error': 'scripts_off:shop.example'},
-                   {'ok': True, 'text': 'Ran in the page "Shop" (https://shop.example/). It returned ...'}]
-    out = await act.run_in_browser('Run Page Script', {'window_id': 3, 'code': 'return 1'})
-    assert out.startswith('Error: Page scripts are off for shop.example') and 'window tools' in out
-    assert 'Ran in the page' in await act.run_in_browser('Run Page Script', {'window_id': 3, 'code': 'return 1'})
-    assert [c['tool'] for c in tab.calls] == ['Run Page Script'] * 2 and tab.calls[0]['args']['code'] == 'return 1'
+    args = {'window_id': 3, 'code': 'return [...document.querySelectorAll("td.total")].map(t => t.innerText)',
+            'purpose': 'Read the order totals'}
+    risk = DestructiveOpDetector().analyze('run_page_script', args)
+    assert risk.risk_level == RiskLevel.MEDIUM and risk.categories == [act.SCRIPT_CATEGORY]
+    assert 'Read the order totals' in risk.details
+    assert act.SCRIPT_CATEGORY in ALWAYS_ASK_CATEGORIES
+    assert "didn't say what for" in act.script_details({'code': 'return 1'})
+
+    # Not approved: the browser is told so, and refuses.
+    tab.replies = [{'ok': False, 'error': 'script_needs_ok'}]
+    out = await act.run_in_browser('Run Page Script', dict(args))
+    assert tab.calls[-1]['ctx']['script_ok'] is False and 'approves' in out
+    # Approved: that call runs once with the yes; the next one asks again.
+    assert act.approve_script('run_page_script', dict(args))
+    tab.replies = [{'ok': True, 'text': 'Ran in the page.'}, {'ok': False, 'error': 'script_needs_ok'}]
+    assert 'Ran in the page' in await act.run_in_browser('Run Page Script', dict(args))
+    assert tab.calls[-1]['ctx']['script_ok'] is True and tab.calls[-1]['args']['code'] == args['code']
+    await act.run_in_browser('Run Page Script', dict(args))
+    assert tab.calls[-1]['ctx']['script_ok'] is False
+    # A yes for one script is not a yes for another.
+    act.approve_script('run_page_script', dict(args))
+    tab.replies = [{'ok': False, 'error': 'script_needs_ok'}]
+    await act.run_in_browser('Run Page Script', {**args, 'code': 'document.body.innerHTML = ""'})
+    assert tab.calls[-1]['ctx']['script_ok'] is False
+    # An extension from before still keeps its own list of sites.
+    tab.replies = [{'ok': False, 'error': 'scripts_off:shop.example'}]
+    assert 'out of date' in await act.run_in_browser('Run Page Script', {'window_id': 3, 'code': 'return 1'})
+
+
+async def test_a_page_script_runs_only_after_the_person_says_yes_on_the_card(tab, monkeypatch):
+    import cognitrix.agents  # noqa: F401  (attaches call_tools to Agent)
+    from cognitrix.agents import base as agent_base
+    from cognitrix.models import Agent
+    from cognitrix.providers.base import LLM
+    from cognitrix.safety.approval_gate import ApprovalResult
+    from cognitrix.tools.base import ToolManager
+
+    asked = []
+
+    class Gate:
+        def __init__(self, answer):
+            self.answer = answer
+
+        async def check_approval(self, tool_call, risk, interface='cli', timeout=300.0, scope=None, person_only=False):
+            asked.append((tool_call, risk))
+            return self.answer
+
+    agent = Agent(name='Ada', llm=LLM(provider='openai', base_url='http://x', api_key='k', model='m'),
+                  system_prompt='sys', tools=[ToolManager.get_by_name('run_page_script')], owner_id='u1',
+                  permission_level='allow')
+    call = {'name': 'Run Page Script', 'tool_call_id': '1',
+            'arguments': {'window_id': 3, 'code': 'return 1', 'purpose': 'Count the rows'}}
+    monkeypatch.setattr(agent_base.AgentManager, 'approval_gate', Gate(ApprovalResult(approved=False)))
+    out = await agent.call_tools([dict(call)], interface='web')
+    assert out['result'][0]['success'] is False and tab.calls == []
+    assert asked and 'Count the rows' in asked[-1][1].details  # asked even for an agent set to always allow
+    monkeypatch.setattr(agent_base.AgentManager, 'approval_gate', Gate(ApprovalResult(approved=True)))
+    tab.replies = [{'ok': True, 'text': 'Ran in the page. It returned: 1'}]
+    out = await agent.call_tools([dict(call)], interface='web')
+    assert out['result'][0]['success'] is True, out
+    assert tab.calls[-1]['ctx']['script_ok'] is True
 
 
 def test_steps_taught_in_a_browser_keep_only_what_a_step_may_hold():

@@ -3,7 +3,6 @@
 import { ApiError, forgetHere, link, unlink } from './lib/api.js';
 import { codeProblem, makeCodeInTab } from './lib/link.js';
 import { browserName, isPlain, normalizeServer, originPattern } from './lib/server.js';
-import { cleanSite, cleanSites, neverAllowed } from './lib/sites.js';
 import { linked, load, onChange, save } from './lib/store.js';
 
 const $ = (id) => document.getElementById(id);
@@ -47,24 +46,6 @@ async function draw() {
   $('paused').checked = Boolean(config.paused);
   $('picture').checked = config.picture !== false;
   $('anysite').checked = await chrome.permissions.contains(ALL_SITES).catch(() => false);
-  const scripts = $('script-sites');
-  scripts.replaceChildren();
-  for (const site of cleanSites(config.scriptSites)) {
-    const row = document.createElement('li');
-    const name = document.createElement('span');
-    name.textContent = site;
-    const remove = document.createElement('button');
-    remove.textContent = 'Remove';
-    remove.onclick = async () => save({ scriptSites: cleanSites((await load()).scriptSites).filter((item) => item !== site) });
-    row.append(name, remove);
-    scripts.append(row);
-  }
-  if (!scripts.children.length) {
-    const none = document.createElement('li');
-    none.className = 'muted small';
-    none.textContent = 'None: page scripts are off.';
-    scripts.append(none);
-  }
 }
 
 /** The typed server, allowed to be reached. Asked from a click so the browser can prompt. */
@@ -169,21 +150,6 @@ $('open-app').onclick = async () => {
 $('page').onchange = () => save({ page: $('page').checked });
 $('paused').onchange = () => save({ paused: $('paused').checked });
 $('picture').onchange = () => save({ picture: $('picture').checked });
-$('script-site-add').onclick = async () => {
-  const site = cleanSite($('script-site-new').value);
-  const config = await load();
-  const never = site ? neverAllowed(`https://${site}/`, config.server) : 'Type a site like example.com.';
-  if (never) {
-    note('script-sites-note', never, 'bad');
-    return;
-  }
-  note('script-sites-note', '');
-  $('script-site-new').value = '';
-  await save({ scriptSites: cleanSites([...(config.scriptSites || []), site]) });
-};
-$('script-site-new').onkeydown = (event) => {
-  if (event.key === 'Enter') $('script-site-add').click();
-};
 $('anysite').onchange = async () => {
   if ($('anysite').checked) {
     const ok = await chrome.permissions.request(ALL_SITES).catch(() => false);

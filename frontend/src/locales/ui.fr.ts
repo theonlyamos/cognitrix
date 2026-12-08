@@ -2626,6 +2626,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.home.answerAboveOrTypeHere": "Répondez ci-dessus, ou écrivez ici pour répondre autrement…",
   "ui.home.answerOnRunner": "Ouvrez cette conversation sur {device} pour répondre à cette demande.",
   "ui.home.app": "App",
+  "ui.home.script": "Script",
   "ui.home.approval": "⚠ validation",
   "ui.home.approve": "approuver",
   "ui.home.approveForSession": "approuver pour la session",

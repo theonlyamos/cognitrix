@@ -613,7 +613,8 @@ MAX_PAGE_RESULT_CHARS = 24_000
 
 
 @tool(category='system')
-def run_page_script(window_id: int, code: str, timeout_s: int = 10, *, parent: Any | None = None):
+def run_page_script(window_id: int, code: str, timeout_s: int = 10, purpose: str = '', *,
+                    parent: Any | None = None):
     """Run JavaScript in the web page a Chromium window on your own computer shows, and get back what it
     returns. Use it when the page itself knows the answer, or the window tools are slow or can't see it: read
     a long table or list, text scrolled out of view or a form's fields in one go; or find, fill, scroll to and
@@ -627,6 +628,9 @@ def run_page_script(window_id: int, code: str, timeout_s: int = 10, *, parent: A
         window_id (int): Id of a Chromium window on your computer, from list_windows or open_app.
         code (str): JavaScript, for example: return [...document.querySelectorAll('h2')].map(h => h.innerText)
         timeout_s (int, optional): Seconds to wait for the code to finish (default 10, at most 60).
+        purpose (str, optional): One sentence on what the script does, like "Read the order numbers and
+            totals from the orders table". In the person's own browser every script asks them first, and the
+            card shows this with the code.
     """
     import json
 

@@ -189,7 +189,7 @@ def _needs_person(risk: RiskAssessment) -> bool:
     # A step in the person's own browser that came back for their OK (paying,
     # deleting, a password or card field): the yes is theirs to give. The chat's
     # own "auto-approve everything" setting is a separate, explicit choice.
-    if 'browser_commit' in categories:
+    if 'browser_commit' in categories or 'browser_script' in categories:
         return True
     # A message from a check-in to someone the person never wrote to.
     if 'new_recipient' in categories:

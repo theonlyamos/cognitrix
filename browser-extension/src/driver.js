@@ -11,7 +11,7 @@ import { install } from './lib/inpage.js';
 import { activates, parseKeys } from './lib/keys.js';
 import { readPage } from './lib/page.js';
 import { prepare } from './lib/scriptworld.js';
-import { cleanSite, cleanSites, neverAllowed, siteOf, siteOk } from './lib/sites.js';
+import { neverAllowed, siteOf, siteOk } from './lib/sites.js';
 import { load, save } from './lib/store.js';
 
 const WORLD = 'cognitrix';
@@ -878,19 +878,17 @@ async function endScripts(tabId, tab, pick = null, why = 'stopped') {
   }
 }
 
-/** The person changed what agents may do here: a page script already running on a site that
- *  lost page scripts, or that agents may no longer use, ends now instead of running out. */
+/** The person changed what agents may do here: a page script already running on a page
+ *  agents may no longer use ends now instead of running out. */
 export async function settingsChanged() {
   const config = await load();
-  const scriptSites = cleanSites(config.scriptSites);
   for (const [tabId, tab] of [...attached]) {
     await endScripts(tabId, tab, (script) => script.site && !siteOk(script.site, config, script.sites), 'site_not_allowed');
-    await endScripts(tabId, tab, (script) => script.site && !scriptSites.includes(script.site), 'scripts_off');
   }
 }
 
-/** Run the agent's JavaScript in the tab's page. Only on a site the person turned page scripts
- *  on for: a script can press anything there without the checks the other tools go through.
+/** Run the agent's JavaScript in the tab's page. Only with the person's yes for this script
+ *  (ctx.script_ok): a script can press anything there without the checks the other tools go through.
  *  The script gets a world of its own (not the page's, not the driver's) that ends with this call. */
 async function runPageScript(args, ctx) {
   const { tabId, tab } = await open(args.window_id, ctx);
@@ -936,7 +934,9 @@ async function runPageScript(args, ctx) {
     if (never) throw new Refused('never_allowed', never);
     const site = siteOf(url);
     if (!siteOk(site, config, ctx.sites || [])) throw new Refused(`site_not_allowed:${site}`);
-    if (!cleanSites(config.scriptSites).includes(site)) throw new Refused(`scripts_off:${site}`);
+    // Every page script needs the person's yes: Cognitrix asks them with a card, and only
+    // then sends the call with script_ok. A script can press anything here, past the checks.
+    if (ctx.script_ok !== true) throw new Refused('script_needs_ok');
     if (wasStopped(ctx)) throw new Refused('stopped');
     if (script.ended) throw new Refused(script.ended === 'stopped' ? 'stopped' : `${script.ended}:${site}`);
     script.site = site;

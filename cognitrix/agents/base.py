@@ -1011,7 +1011,7 @@ class AgentManager:
                 # Request Access too: only a person gives an agent more access.
                 # And a step in the person's browser that sends, pays or deletes.
                 if decision.action == 'run' and {'screen_takeover', 'person_takeover', 'access_request',
-                                                 'browser_commit'} & set(
+                                                 'browser_commit', 'browser_script'} & set(
                         decision.risk.categories or []):
                     decision = ToolDecision('ask', decision.risk, decision.source, decision.reason)
                 # A check-in acting on its own never messages someone the
@@ -1092,6 +1092,10 @@ class AgentManager:
                         # The yes goes with this call, for the step it was asked about.
                         from cognitrix.browser import act as _browser_act
                         _browser_act.approve_step(tool.name, args)
+                    if 'browser_script' in (risk.categories or []):
+                        # The yes is for this page script, this once.
+                        from cognitrix.browser import act as _browser_act
+                        _browser_act.approve_script(tool.name, args)
 
                 # Who a message went to while the person was there (their own
                 # chat, or a card they answered): a check-in may write to them.

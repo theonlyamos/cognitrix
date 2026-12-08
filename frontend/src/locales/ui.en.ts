@@ -2624,6 +2624,7 @@ const uiEn = {
   "ui.home.alwaysAllowLabel": "always allow {label}",
   "ui.home.answerAboveOrTypeHere": "Answer above, or type here to reply instead…",
   "ui.home.app": "App",
+  "ui.home.script": "Script",
   "ui.home.approval": "⚠ approval",
   "ui.home.answerOnRunner": "Open this chat on {device} to answer this request.",
   "ui.home.approve": "approve",
