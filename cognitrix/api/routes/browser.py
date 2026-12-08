@@ -440,30 +440,3 @@ async def teach_draft(body: TeachBody, ctx: AuthContext = Depends(jwt_only)) -> 
     if await personal.name_taken(me, name):
         name = slug(f'{name}-{secrets.token_hex(2)}')
     return {'name': name, 'description': description, 'body': text, 'agent': str(getattr(agent, 'name', '') or '')}
-
-
-class SiteBody(BaseModel):
-    host: str = Field(min_length=1, max_length=300)
-
-
-@browser_api.post('/devices/{device_id}/sites/remove')
-async def remove_site(device_id: str, body: SiteBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
-    """Stop always allowing agents on a site in one of the person's linked
-    browsers (Settings, Computers). The browser keeps the list, so it has to
-    be online to be told."""
-    from cognitrix.browser import act
-    from cognitrix.computer.paired import is_browser
-    from cognitrix.computer.paired.store import device_of, view
-
-    device = await device_of(_user_id(ctx), device_id)
-    if device is None or not is_browser(device):
-        raise HTTPException(status_code=404, detail='No such browser')
-    host = act.clean_host(body.host)
-    if not host or not await act.forget_site(device.id, host):
-        raise HTTPException(status_code=409, detail={
-            'code': 'offline', 'message': f'{device.name} is not online. Open that browser, or remove the site in '
-                                          "the extension's settings there."})
-    # The browser reports its new list in a moment; show it without the site meanwhile.
-    out = view(device)
-    out['sites'] = [site for site in out.get('sites') or [] if site != host]
-    return {'device': out}

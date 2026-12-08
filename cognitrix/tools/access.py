@@ -369,29 +369,6 @@ async def _site_precheck(agent: Any, name: str, reason: str, person: str | None)
         f'Agents may work on any site, {host} included, with no need to ask. Carry on with the task.'))
 
 
-async def _grant_site(target: Target, how: str) -> ToolOutcome:
-    from cognitrix.browser import act
-    from cognitrix.tools.utils import current_execution_context
-
-    ctx = current_execution_context()
-    host = target.name
-    kept = False
-    device_id = act.browser_now(ctx)
-    if how == 'agent' and device_id:
-        # "Always on this browser": the browser keeps its own list, so it has to be there to be told.
-        kept = await act.allow_always(device_id, host)
-    if kept:
-        # The browser's own list holds it; the chat keeps no copy, so removing it there removes it.
-        act.note_always(act.turn_key(ctx), host)
-    else:
-        sink = _grant_sink.get()
-        if sink is not None:
-            sink('site', host)
-        act.allow_in_chat(act.turn_key(ctx), host)
-    where = 'from now on in that browser' if kept else 'in this chat'
-    return ToolOutcome.success(f'The person lets you work on {host} {where}. Carry on with the task.')
-
-
 def card_for(target: Target, reason: str, *, can_add: bool) -> dict[str, Any]:
     """What the approval card shows (the ``access`` part of the event)."""
     card: dict[str, Any] = {
@@ -479,8 +456,6 @@ async def _save_on_agent(agent: Any, target: Target) -> bool:
 
 async def grant(agent: Any, target: Target, how: str) -> ToolOutcome:
     """Give the agent the tool or app: in this chat, or saved on the agent."""
-    if target.kind == 'site':
-        return await _grant_site(target, how)
     if how == 'agent' and not _owns(agent, _person(agent)):
         how = 'chat'
     if target.kind == 'app' and not target.connected:

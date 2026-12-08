@@ -319,74 +319,8 @@ def turn_stopped(session_id: Any) -> bool:
     return bool((_turns.get(str(session_id)) or {}).get('stopped'))
 
 
-def sites_changed(device_id: Any, sites: list[str]) -> None:
-    """The browser's own always list is now ``sites``: turns running there lose
-    the sites they only had because the list held them."""
-    for turn in _turns.values():
-        if turn.get('device') != str(device_id):
-            continue
-        for host in [h for h in turn.get('always', ()) if h not in sites]:
-            turn['always'].discard(host)
-            if host in turn['sites']:
-                turn['sites'].remove(host)
-
-
 def turn_sites(session_id: Any) -> list[str]:
     return list((_turns.get(str(session_id)) or {}).get('sites') or [])
-
-
-def allow_in_chat(session_id: Any, host: str) -> None:
-    turn = _turns.get(str(session_id))
-    if turn is not None and host and host not in turn['sites']:
-        turn['sites'].append(host)
-    offer = _offer.get()
-    if offer is not None and host and offer.get('key') == str(session_id) and host not in offer['sites']:
-        offer['sites'].append(host)  # kept if the window tools leave the browser and come back this turn
-
-
-async def allow_always(device_id: Any, host: str) -> bool:
-    """Ask the browser to keep ``host`` as always allowed. False when it isn't
-    online to be told (its own list is the one that counts)."""
-    from cognitrix.computer.paired.hub import hub
-    return await hub.tell(device_id, {'type': 'grant', 'host': host, 'scope': 'always'})
-
-
-async def forget_site(device_id: Any, host: str) -> bool:
-    from cognitrix.computer.paired.hub import hub
-    told = await hub.tell(device_id, {'type': 'grant', 'host': host, 'scope': 'off'})
-    if told:
-        # Turns running in that browser lose it too (they were told it was always allowed).
-        for turn in _turns.values():
-            if turn.get('device') == str(device_id) and host in turn.get('always', ()):
-                turn['always'].discard(host)
-                if host in turn['sites']:
-                    turn['sites'].remove(host)
-    return told
-
-
-def always_noted(session_id: Any, host: str) -> bool:
-    """Is ``host`` in this turn only because the browser always allowed it when it was last asked?"""
-    turn = _turns.get(str(session_id)) or {}
-    return host in turn.get('always', ())
-
-
-def forget_always(session_id: Any, host: str) -> None:
-    """The browser no longer always allows ``host``: this turn stops saying it may use it."""
-    turn = _turns.get(str(session_id))
-    if turn is None:
-        return
-    turn.get('always', set()).discard(host)
-    if host in turn.get('sites', ()):
-        turn['sites'].remove(host)
-
-
-def note_always(session_id: Any, host: str) -> None:
-    """This turn may use ``host`` because the browser always allows it (not a grant of the chat's own)."""
-    turn = _turns.get(str(session_id))
-    if turn is not None:
-        turn.setdefault('always', set()).add(host)
-        if host not in turn['sites']:
-            turn['sites'].append(host)
 
 
 # --- steps that need the person's OK ----------------------------------------------------
@@ -490,12 +424,9 @@ def checked_in_browser(tool_name: Any, params: dict[str, Any] | None) -> None:
 
 
 def _own_sites(turn: dict[str, Any]) -> list[str]:
-    """The sites sent with a call: the ones allowed for this chat or run only.
-    A site the browser always allows is left to the browser's own list, read
-    there at every call, so taking it off that list counts at once, also for a
-    task step running in another process."""
-    always = turn.get('always') or ()
-    return [host for host in turn.get('sites') or [] if host not in always]
+    """The sites sent with a call: the ones the chat allowed before sites needed no
+    asking. Only an extension older than 0.4 reads them."""
+    return list(turn.get('sites') or [])
 
 
 # --- sending a tool call to the browser -------------------------------------------------

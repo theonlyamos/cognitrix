@@ -998,7 +998,6 @@ async def test_steps_of_one_run_share_tabs_and_nothing_else(db, monkeypatch):
         # The state this step's calls find is its own, whatever started since.
         state = act._turns[act.turn_key(ctx)]
         seen[name + ':state'] = {**state, 'sites': list(state['sites'])}
-        act.note_always(act.turn_key(ctx), f'{name.lower()}.example')
         await go.wait()
         await act.end_turn(key)
 
@@ -1021,7 +1020,7 @@ async def test_steps_of_one_run_share_tabs_and_nothing_else(db, monkeypatch):
     # Ada's end names Ada's turn of the run, and Bo still has everything.
     assert told == [{'type': 'turn_end', 'session_id': 'run:r9', 'turn': seen['Ada:state']['turn']}]
     assert seen['Bo'] in act._turns and (seen['Bo'], 'k') in act._pending
-    assert act._turns[seen['Bo']]['sites'] == ['b.example', 'bo.example']
+    assert act._turns[seen['Bo']]['sites'] == ['b.example']
     assert act.run_browser_id('r9') == 'dev-1'
     # Stop from the browser marks the whole run, whichever step's turn it names.
     assert act.stop_from_browser('dev-1', 'run:r9', seen['Ada:state']['turn']) is True
@@ -1060,20 +1059,6 @@ async def test_a_yes_is_for_one_time_a_step_came_back_never_a_later_look_alike(t
     assert approvals.operation_hash('Click Element', {'element': 3}) != approvals.operation_hash('Click Element', {'element': 3}, 'x')
     # Calls that are not browser confirmations keep the hash they always had.
     assert approvals.operation_hash('Write', {'a': 1}) == approvals.operation_hash('Write', {'a': 1}, '')
-
-
-async def test_a_site_the_browser_always_allows_is_left_to_the_browser(tab):
-    """It is not copied into the calls, so taking it off the list counts at once, in every process."""
-    from cognitrix.browser import act
-
-    act.note_always('chat-1', 'news.example')
-    assert act.turn_sites('chat-1') == ['shop.example', 'news.example']   # the agent is still told it may
-    tab.replies.append({'ok': True, 'text': 'ok'})
-    await act.run_in_browser('List Windows', {})
-    assert tab.calls[-1]['ctx']['sites'] == ['shop.example']
-    tab.replies.append({'ok': True, 'text': 'ok', 'images': []})
-    await act.look(7)
-    assert tab.calls[-1]['ctx']['sites'] == ['shop.example']
 
 
 async def test_each_run_waits_for_a_closed_browser_and_a_disabled_one_is_said_before_the_step(db, monkeypatch):
@@ -1348,37 +1333,19 @@ async def test_a_browser_reports_its_sites_and_stop_ends_only_its_owners_turn(db
             # Every Stop is answered, so the browser knows it can stop repeating it.
             acks = [json.loads(await ws.recv()) for _ in range(3)]
             assert [a['type'] for a in acks] == ['stop_ack'] * 3 and acks[2]['session_id'] == 'chat-7'
-            # "Ask before a new site" off is known to the server; taking a site off the list reaches a running turn.
-            act.note_always('chat-7', 'mail.example')
+            # "Ask before a new site" off (an extension before 0.4) is known to the server.
             await ws.send(json.dumps({'type': 'state', 'powers': ['page', 'act'], 'paused': False,
                                       'sites': ['shop.example'], 'ask_sites': False}))
             for _ in range(100):
                 if conn.any_site:
                     break
                 await asyncio.sleep(0.05)
-            assert conn.any_site and conn.sites == ['shop.example'] and act.turn_sites('chat-7') == []
-
-            assert await act.allow_always(out['device_id'], 'docs.example')
-            assert json.loads(await ws.recv()) == {'type': 'grant', 'host': 'docs.example', 'scope': 'always'}
+            assert conn.any_site and conn.sites == ['shop.example']
     finally:
         srv.should_exit = True
         await task
     assert store.view(await store.device_of('u1', out['device_id']))['sites'] == ['shop.example']
     assert store.view(await store.device_of('u1', out['device_id']))['any_site'] is True
-
-
-async def test_removing_an_always_allowed_site_needs_the_browser_online(tab):
-    from cognitrix.api.routes import browser as routes
-
-    out = await routes.remove_site(tab.device_id, routes.SiteBody(host='https://www.shop.example/x'), _ctx())
-    assert {'type': 'grant', 'host': 'shop.example', 'scope': 'off'} in tab.sent and 'device' in out
-    with pytest.raises(HTTPException) as other:
-        await routes.remove_site(tab.device_id, routes.SiteBody(host='shop.example'), _ctx(user_id='u2'))
-    assert other.value.status_code == 404
-    tab.close()
-    with pytest.raises(HTTPException) as offline:
-        await routes.remove_site(tab.device_id, routes.SiteBody(host='shop.example'), _ctx())
-    assert offline.value.status_code == 409
 
 
 async def _chat(**fields):
@@ -1465,17 +1432,6 @@ async def test_two_asks_for_one_chat_cannot_both_get_going(db, turns, monkeypatc
     with pytest.raises(HTTPException):
         await _ask(routes.AskBody(agent_id='nope', message='Four', session_id='s-1'))
     assert routes._asking == set()
-
-
-async def test_a_site_taken_off_the_list_in_the_extension_leaves_the_running_turn(tab):
-    from cognitrix.browser import act
-
-    act.note_always('chat-1', 'always.example')
-    assert act.turn_sites('chat-1') == ['shop.example', 'always.example']
-    act.sites_changed('another-browser', [])
-    assert 'always.example' in act.turn_sites('chat-1')
-    act.sites_changed(tab.device_id, ['mail.example'])        # what the extension now reports
-    assert act.turn_sites('chat-1') == ['shop.example']        # the chat's own grant stays
 
 
 async def test_a_stopped_turn_runs_nothing_more_in_the_browser(tab):
