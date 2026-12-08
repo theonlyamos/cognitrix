@@ -145,6 +145,8 @@ class Listing:
     """Full path -> (mtime_ns, size)."""
     clean: dict[str, str] = field(default_factory=dict)
     """Full path -> 'g:<blob>:<repo dir>' for files git has as they are (only with refs)."""
+    cloud: set[str] = field(default_factory=set)
+    """Files kept only in the cloud: noted by size and time, never opened."""
     full: bool = True
     """False when the listing stopped early (MAX_FILES or LIST_SECONDS)."""
     deadline: float = field(default_factory=lambda: time.monotonic() + LIST_SECONDS)
@@ -161,7 +163,8 @@ class Listing:
 
 
 # Windows: a file kept only in the cloud (OneDrive and the like). Opening it
-# downloads it, which can take minutes or wait on a sign-in, so it is left out.
+# downloads it, which can take minutes or wait on a sign-in, so it is only
+# noted by its size and time (the baseline still knows it existed).
 _CLOUD_ONLY = 0x1000 | 0x40000 | 0x400000   # OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS
 
 
@@ -174,9 +177,11 @@ def _stat_into(listing: Listing, path: str) -> None:
         st = os.stat(path)
     except OSError:
         return
-    if not os.path.isfile(path) or os.path.islink(path) or _cloud_only(st):
+    if not os.path.isfile(path) or os.path.islink(path):
         return
     listing.files[path] = (st.st_mtime_ns, st.st_size)
+    if _cloud_only(st):
+        listing.cloud.add(path)
 
 
 def _add_repo(where: str, listing: Listing, refs: bool) -> bool:
@@ -270,6 +275,8 @@ def _ref_for(path: str, size: int, listing: Listing, budget: list[int], roots: l
         return BIG
     if path in listing.clean:
         return listing.clean[path]
+    if path in listing.cloud:
+        return UNKEPT
     if budget[0] < size or time.monotonic() > until or not _inside(path, roots):
         return UNKEPT
     try:
@@ -469,7 +476,7 @@ def finish(session_id: str, with_text: bool = True, allowed: list[str] | None = 
         since = int(data.get('at_ns') or 0) if data.get('partial') else 0
         for path, (mtime, size) in listing.files.items():
             old = files.get(path)
-            if old is None and mtime < since:
+            if old is None and (mtime < since or path in listing.cloud):
                 continue
             if old is None or old[0] != mtime or old[1] != size:
                 candidates.add(path)

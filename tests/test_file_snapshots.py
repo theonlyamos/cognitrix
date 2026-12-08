@@ -351,3 +351,17 @@ def test_copying_stops_at_its_time_limit(tmp_path, monkeypatch):
     snapshots.begin('late', [str(work)])
     data = snapshots._load('late')
     assert data['files'][str(work / 'a.txt')][2] == snapshots.UNKEPT
+
+
+def test_cloud_only_files_are_noted_not_opened(tmp_path, monkeypatch):
+    monkeypatch.setattr(snapshots, 'home', lambda: tmp_path / 'history')
+    work = tmp_path / 'work'
+    work.mkdir()
+    placeholder = work / 'cloud.txt'
+    placeholder.write_text('in the cloud')
+    monkeypatch.setattr(snapshots, '_cloud_only', lambda st: True)
+    snapshots.begin('cloud', [str(work)])
+    entry = snapshots._load('cloud')['files'][str(placeholder)]
+    # Known to exist (so putting a change back never deletes it), text unknown.
+    assert entry[2] == snapshots.UNKEPT
+    assert not list((tmp_path / 'history' / 'blobs').glob('*/*'))
