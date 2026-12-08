@@ -86,6 +86,9 @@ class ResilientToolManager:
                 # from: the model, Run Code, or a coding agent CLI.
                 from cognitrix.tasks import evidence as step_evidence
                 said, said_token = step_evidence.listen()
+                # The window tools follow the agent into the person's linked browser
+                # when this call takes them there (cognitrix/browser/act.py, ``route``).
+                browser_token = await _follow_into_browser(tool.name, validated)
                 try:
                     remote = run_remote(tool, validated)
                     remote_text = await remote
@@ -102,6 +105,9 @@ class ResilientToolManager:
                     await step_evidence.note(tool.name, result, said.get('effect'))
                 finally:
                     step_evidence.heard(said, said_token)
+                    if browser_token is not None:
+                        from cognitrix.tools.utils import reset_execution_context
+                        reset_execution_context(browser_token)
                 await file_record.after(watch, file_record.succeeded(file_record.tool_text(result)))
                 file_turns.after_call(tool.name, validated, file_record.succeeded(file_record.tool_text(result)))
 
@@ -203,4 +209,25 @@ Provide corrected parameters as valid JSON only. If unrecoverable, return {{"_un
         except Exception as e:
             logger.error(f"Parameter recovery failed: {e}")
 
+        return None
+
+
+async def _follow_into_browser(tool_name: str, params: dict[str, Any]) -> Any:
+    """Bind the person's linked browser to this call when the window tools are in it
+    now; a token for ``reset_execution_context``, or None."""
+    try:
+        from cognitrix.browser import act
+        if act.current_offer() is None:
+            return None
+        from cognitrix.tools.utils import current_execution_context, set_execution_context
+        ctx = current_execution_context()
+        if getattr(ctx, 'browser', None) or getattr(ctx, 'device', None):
+            return None
+        device = await act.route(tool_name, params)
+        if not device:
+            return None
+        import dataclasses
+        return set_execution_context(dataclasses.replace(ctx, browser=device))
+    except Exception:
+        logger.debug('Could not route the call to the linked browser', exc_info=True)
         return None

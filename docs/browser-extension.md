@@ -183,6 +183,23 @@ running. A script stuck in a loop that never ends can no longer touch the page
 once its time is up, but the tab may stay busy until you reload or close it.
 The agent is told to say so.
 
+## When an agent needs a browser
+
+A chat does not have to be set to your browser for an agent to use it. While your linked browser is
+open, unpaused and lets agents work in tabs, every chat's agent (one that has the window tools) can
+move into it by itself and back out again:
+
+- **Your browser is the one to use** when the agents' sandboxed computer is off, or the chat works on
+  your own computer (the computer chip in the chat box, or the agent's "on my computer" setting).
+  Opening a web address then opens it in a tab of your browser, with no step in between.
+- **Elsewhere** agents keep browsing on their own computer, and use your browser when you ask for it
+  ("in my browser", "on my main computer's browser"). They pass `computer='browser'` to the window tools.
+
+The window tools stay in your browser until the agent opens an app instead, names another computer,
+or finishes its reply; then the browser lets go of the tabs it used. Everything about agents working in
+tabs applies the same way: only sites you allowed (it asks with a card for a new one), paying, ordering,
+deleting and typing passwords or card details still ask, Pause and Stop work as usual.
+
 ## Tasks and schedules in your browser
 
 A task can work in one of your browsers. On the task's page, pick the browser

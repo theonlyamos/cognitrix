@@ -316,11 +316,17 @@ def _with_app_screens(prompt, session_id: Any) -> Any:
     return [{'role': 'system', 'content': block}, *prompt]
 
 
-def _browser_block(turn_browser, browser_turn) -> str:
+# Window tools (lower case, spaces): an agent with any of them may be offered the person's browser.
+_WINDOW_TOOL_NAMES = frozenset({'list windows', 'open app', 'look at window', 'click element', 'set text',
+                                'click in window', 'type in window', 'press key in window', 'scroll window'})
+
+
+def _browser_block(turn_browser, browser_turn, offer_note: str = '') -> str:
     """What the agent is told when the chat works in the person's linked browser.
-    ``browser_turn`` is the key of the turn this session itself began there."""
+    ``browser_turn`` is the key of the turn this session itself began there.
+    ``offer_note``: what it is told about the browser it may switch to instead."""
     if not turn_browser or not browser_turn:
-        return ''
+        return offer_note
     from cognitrix.browser import act
     return act.browser_prompt(turn_browser, act.turn_sites(browser_turn))
 
@@ -1381,6 +1387,37 @@ class Session(Model):
             except Exception:
                 logger.debug('sandbox tools unavailable', exc_info=True)
 
+        # The person's own linked browser, when this chat doesn't already work in one:
+        # the window tools follow the agent into its tabs by themselves (cognitrix/browser/act.py,
+        # ``route``). It is the browser to use when the agents' sandboxed computer is off or the
+        # chat works on the person's own computer; elsewhere when the agent names it.
+        browser_offer: dict[str, Any] | None = None
+        browser_offer_note = ''
+        if turn_browser is None and turn_device is None and interface in ('web', 'ws', 'task') \
+                and not getattr(tool_context, 'restricted', False) and not getattr(tool_context, 'browser', None):
+            try:
+                have = {str(getattr(t, 'name', '')).lower().replace('_', ' ') for t in agent.tools}
+                if have & _WINDOW_TOOL_NAMES:
+                    from cognitrix.browser import act as _browser_act
+                    offer_user = getattr(tool_context, 'user_id', None) or self.user_id
+                    browsers = await _browser_act.usable_browsers(offer_user)
+                    if browsers:
+                        from cognitrix.common.sandbox_work import sandbox_choice
+                        from cognitrix.tools.base import ToolManager
+                        browser_offer = _browser_act.make_offer(
+                            _browser_act.work_id(self), getattr(agent, 'name', ''),
+                            _browser_act.chat_sites(getattr(self, 'granted_access', None)), browsers,
+                            prefer=not sandbox_choice(self.run_in_sandbox, agent)[0])
+                        browser_offer_note = _browser_act.offer_prompt(browser_offer)
+                        # What a chat in the browser gets: Request Access for its sites, Run Page Script.
+                        extra = [t for t in (ToolManager.get_by_name(n) for n in _browser_act.tool_keys())
+                                 if t is not None and t.name.lower() not in {str(x.name).lower() for x in agent.tools}]
+                        if extra:
+                            agent = agent.model_copy(update={'tools': [*agent.tools, *extra]})
+            except Exception:
+                logger.debug('Could not offer the linked browser', exc_info=True)
+                browser_offer, browser_offer_note = None, ''
+
         # Bash's background mode and the Coding Agent tool need the two
         # background helpers, and agents saved before Show Screenshot existed
         # still have the window tools it goes with. They get these for the
@@ -1574,7 +1611,7 @@ class Session(Model):
             except Exception:
                 logger.debug('Right-now note unavailable', exc_info=True)
         prompt = await agent.get_context_manager().build_prompt(agent, self)
-        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
+        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _browser_block(turn_browser, browser_turn, browser_offer_note))
         prompt = _right_now.with_user_note(prompt, right_now_note)
 
         # A swarm worker acts for its lead on one job: the tools that act in
@@ -1623,6 +1660,8 @@ class Session(Model):
         )
         turn_loaded: set[str] | None = set(self.loaded_tools or []) if on_demand else None
         loaded_token = _code_mode.loaded_this_turn.set(turn_loaded)
+        from cognitrix.browser import act as _offer_act
+        offer_token = _offer_act.enter_offer(browser_offer)
         if on_demand:
             find_note = _code_mode.find_tools_note(agent)
             prompt = _with_note(prompt, find_note)
@@ -1730,7 +1769,8 @@ class Session(Model):
                             tools=tuple(formatted_tools),
                             call_tool=self._cli_tool_caller(
                                 agent, interface, output, tool_context, turn_folders, inherited_folders,
-                                record_history, turn_sandbox, browser_turn, shown_text),
+                                record_history, turn_sandbox, browser_turn, shown_text,
+                                browser_offer=browser_offer),
                             show_tool=self._cli_tool_cards(agent, interface, output, record_history, shown_text),
                             works_elsewhere=(
                                 str(turn_device.get('name') or 'your paired computer')
@@ -2016,7 +2056,7 @@ class Session(Model):
                                 prompt = await agent.get_context_manager().build_prompt(agent, self)
                                 # Keep the folder list (including any just granted) on every request.
                                 round_note = '\n\n'.join(filter(None, (turn_note, _coordinator.nudge(agent, doing_so_far))))
-                                prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), round_note), _browser_block(turn_browser, browser_turn))
+                                prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), round_note), _browser_block(turn_browser, browser_turn, browser_offer_note))
                                 continue  # Continue the loop to re-prompt the LLM with the tool result
                             else:
                                 if interface == 'cli':
@@ -2064,7 +2104,7 @@ class Session(Model):
                                        'or give your final answer.]',
                         })
                         prompt = await agent.get_context_manager().build_prompt(agent, self)
-                        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
+                        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _browser_block(turn_browser, browser_turn, browser_offer_note))
                         prompt = _right_now.with_user_note(prompt, right_now_note)
                         continue
 
@@ -2118,7 +2158,7 @@ class Session(Model):
                         # answer: keep the turn going so it gets read now
                         # instead of waiting for another turn.
                         prompt = await agent.get_context_manager().build_prompt(agent, self)
-                        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
+                        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _browser_block(turn_browser, browser_turn, browser_offer_note))
                         prompt = _right_now.with_user_note(prompt, right_now_note)
                         continue
 
@@ -2238,6 +2278,12 @@ class Session(Model):
             logger.exception(e)
         finally:
             _code_mode.loaded_this_turn.reset(loaded_token)
+            _offer_act.leave_offer(offer_token)
+            if browser_offer is not None:
+                try:
+                    await _offer_act.switch_back(browser_offer)  # the reply ended: the browser lets go of its tabs
+                except Exception:
+                    logger.debug('Could not switch back from the linked browser', exc_info=True)
             _access_mod.reset_grant_sink(access_token)
             if file_snapshot is not None:
                 try:
@@ -2405,7 +2451,7 @@ class Session(Model):
     def _cli_tool_caller(self, agent: 'Agent', interface: str, output: Callable, tool_context,
                          turn_folders: list, inherited_folders: tuple, record_history: bool | None = False,
                          turn_sandbox: bool = False, browser_turn: str = '',
-                         shown_text: '_ShownText | None' = None):
+                         shown_text: '_ShownText | None' = None, browser_offer: dict | None = None):
         """Runs one of the agent's tools for a coding agent CLI (providers/harness.py).
 
         The CLI calls it over MCP while its turn runs. The call goes through
@@ -2458,6 +2504,8 @@ class Session(Model):
             artifact_token = set_session(str(self.id), str(agent.id), bound.user_id)
             execution_token = set_execution_context(bound)
             browser_token = _browser_act.enter_turn(_browser_turn) if _browser_id else None
+            # The person's browser the window tools may follow the agent into (resilient_tool_wrapper).
+            offer_token = _browser_act.enter_offer(browser_offer)
             evidence_token = _step_evidence.enter(_evidence)
             images_token, images = _misc.start_image_collection()
             item: dict[str, Any] = {}
@@ -2493,6 +2541,7 @@ class Session(Model):
                 reset_execution_context(execution_token)
                 if browser_token is not None:
                     _browser_act.leave_turn(browser_token)
+                _browser_act.leave_offer(offer_token)
                 _step_evidence.leave(evidence_token)
                 reset_session(artifact_token)
                 _misc.end_image_collection(images_token)

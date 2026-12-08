@@ -58,6 +58,13 @@ _approved: dict[tuple[str, str], tuple[str, str]] = {}
 _turn_var: ContextVar[str] = ContextVar('browser_turn', default='')
 
 
+# What the running turn may switch to with Use My Browser (``offer``), or None: the
+# person's linked browsers, and once the agent switched, the key of that browser turn.
+# Set for every turn (None when there is nothing to offer), so a helper agent never
+# picks up its caller's.
+_offer: ContextVar[dict[str, Any] | None] = ContextVar('browser_offer', default=None)
+
+
 # --- sites ------------------------------------------------------------------------------
 
 def clean_host(value: Any) -> str:
@@ -212,11 +219,16 @@ def turn_key(holder: Any = None) -> str:
         from cognitrix.tools.utils import current_execution_context
         holder = current_execution_context()
     own = work_id(holder)
-    key = _turn_var.get()
-    turn = _turns.get(key) if key else None
-    if turn is not None and turn.get('owner') == own:
-        if not hasattr(holder, 'browser') or str(getattr(holder, 'browser', None) or '') == turn.get('device'):
-            return key
+    offered = _offer.get()
+    # The turn's own key, or the one its agent switched to with Use My Browser (kept on
+    # the turn's offer, which every call of the turn sees, wherever it runs).
+    for key, loose in ((_turn_var.get(), False), ((offered or {}).get('key') or '', True)):
+        turn = _turns.get(key) if key else None
+        if turn is not None and turn.get('owner') == own:
+            # A call checked before it runs (the approval gate) has no browser bound yet.
+            named = str(getattr(holder, 'browser', None) or '')
+            if not hasattr(holder, 'browser') or named == turn.get('device') or (loose and not named):
+                return key
     return own
 
 
@@ -243,6 +255,8 @@ async def end_turn(key: Any) -> None:
     if turn is None:
         return
     try:
+        if turn.get('reset') is None:
+            raise ValueError('switched-to turn')
         _turn_var.reset(turn['reset'])
     except (ValueError, KeyError, RuntimeError):
         if _turn_var.get() == key:
@@ -421,9 +435,13 @@ def approve_step(tool_name: Any, params: dict[str, Any] | None, session_id: Any 
     return True
 
 
-def in_browser_turn() -> bool:
+def in_browser_turn(tool_name: Any = None, params: dict[str, Any] | None = None) -> bool:
+    """Whether this call works in the person's browser: the chat's, or the one the
+    window tools follow the agent into (``routed_browser``)."""
     from cognitrix.tools.utils import current_execution_context
-    return bool(getattr(current_execution_context(), 'browser', None))
+    if getattr(current_execution_context(), 'browser', None):
+        return True
+    return bool(tool_name and routed_browser(tool_name, params))
 
 
 def _own_sites(turn: dict[str, Any]) -> list[str]:
@@ -566,3 +584,213 @@ async def look(window_id: int) -> tuple[str, bytes | None] | str:
             except ValueError:
                 continue
     return text, None
+
+
+# --- the person's browser, when the agent needs one ----------------------------------------
+#
+# A chat that does not work in a linked browser can still use the person's: the
+# window tools follow the agent there by themselves, with no switch to press.
+# When the person's browser is the one to browse in (the agents' sandboxed
+# computer is off, or the chat works on the person's own computer), opening a web
+# address goes there, and the window tools stay there until the agent opens an
+# app instead, names another computer, or its reply ends. Elsewhere it goes there
+# when the agent names it (computer='browser'), which it does when the person asks
+# for their own browser. Everything a chat on the browser gets applies there: its
+# sites, the ask-first steps, Stop in the tab.
+
+_BROWSER_WORDS = frozenset({'browser', 'my browser', 'person browser', 'persons browser', 'linked browser',
+                            'the browser', 'their browser', 'own browser', 'chrome', 'edge', 'my chrome'})
+# Window tools, as their names read lower case with spaces.
+_WINDOW_KEYS = frozenset({*(name.lower() for name in BROWSER_TOOLS), 'show screenshot', 'run page script'})
+
+
+def _tool_key(name: Any) -> str:
+    return str(name or '').strip().lower().replace('_', ' ')
+
+
+def names_browser(value: Any) -> bool:
+    """A window tool's ``computer`` naming the person's linked browser."""
+    text = str(value or '').strip().lower().replace('_', ' ').replace("'s", 's')
+    return text in _BROWSER_WORDS or (text.endswith(' browser') and len(text) < 40)
+
+
+_FILE_ENDINGS = frozenset({'exe', 'app', 'lnk', 'msi', 'bat', 'cmd', 'sh', 'txt', 'md', 'pdf', 'doc', 'docx',
+                           'xls', 'xlsx', 'csv', 'ppt', 'pptx', 'png', 'jpg', 'jpeg', 'gif', 'svg', 'mp3', 'mp4',
+                           'zip', 'json', 'py', 'js', 'ts', 'html', 'htm', 'desktop', 'log', 'ini'})
+
+
+def is_web_address(target: Any) -> bool:
+    """What open_app was given is a web page (not an app, file or folder)."""
+    text = str(target or '').strip()
+    if not text or any(ch.isspace() for ch in text) or '\\' in text:
+        return False
+    lower = text.lower()
+    if lower.startswith(('http://', 'https://')):
+        return True
+    if lower.startswith(('/', '~', '.', 'file:')):
+        return False
+    head = lower.split('/')[0]
+    if head == 'localhost' or head.startswith('localhost:'):
+        return True
+    host, _, port = head.partition(':')
+    if port and not port.isdigit():
+        return False  # C:..., or another scheme
+    name, dot, ending = host.rpartition('.')
+    return bool(name and dot and ending.isalpha() and len(ending) >= 2 and ending not in _FILE_ENDINGS
+                and clean_host(text))
+
+
+def usable(view: dict[str, Any] | None) -> bool:
+    """A linked browser an agent can work in right now."""
+    return bool(view and view.get('online') and not view.get('paused') and ACT in (view.get('powers') or ()))
+
+
+async def usable_browsers(user_id: Any) -> list[dict[str, Any]]:
+    """The person's linked browsers agents can work in right now, last linked first."""
+    from cognitrix.browser import companion_on
+    if not user_id or not companion_on():
+        return []
+    from cognitrix.computer.paired import is_browser
+    from cognitrix.models.paired_device import PairedDevice
+    try:
+        rows = [d for d in await PairedDevice.find({'user_id': str(user_id)}) or [] if is_browser(d)]
+    except Exception:
+        logger.debug('Could not list the linked browsers', exc_info=True)
+        return []
+    rows.sort(key=lambda d: str(getattr(d, 'paired_at', '') or ''), reverse=True)
+    out = []
+    for row in rows:
+        found = await browser_view(user_id, row.id)
+        if usable(found):
+            out.append(found)
+    return out
+
+
+def make_offer(owner: Any, agent_name: Any, sites: list[str], browsers: list[dict[str, Any]], *,
+               prefer: bool) -> dict[str, Any]:
+    """The person's browser a turn's window tools may go to. ``prefer``: it is the one
+    to browse in (no sandboxed computer, or the chat works on the person's own computer)."""
+    return {'owner': str(owner), 'agent': str(agent_name or 'Agent'), 'sites': list(sites or []),
+            'browsers': [str(b['id']) for b in browsers if b.get('id')],
+            'names': [str(b.get('name') or 'a browser') for b in browsers], 'prefer': bool(prefer), 'key': ''}
+
+
+def enter_offer(offer: dict[str, Any] | None) -> Any:
+    return _offer.set(offer)
+
+
+def leave_offer(token: Any) -> None:
+    try:
+        _offer.reset(token)
+    except (ValueError, RuntimeError):
+        _offer.set(None)
+
+
+def current_offer() -> dict[str, Any] | None:
+    return _offer.get()
+
+
+def offer_browser_id(offer: dict[str, Any] | None) -> str:
+    """The browser the turn's window tools are in now, or ''."""
+    return turn_browser_id((offer or {}).get('key') or '') if offer else ''
+
+
+def _wanted(offer: dict[str, Any], tool_name: Any, params: dict[str, Any] | None) -> bool | None:
+    """Whether this call goes to the person's browser: True, False (it leaves it), or
+    None (it stays wherever the window tools are now)."""
+    key = _tool_key(tool_name)
+    if key not in _WINDOW_KEYS:
+        return None
+    params = params if isinstance(params, dict) else {}
+    computer = params.get('computer')
+    if names_browser(computer):
+        return True
+    if str(computer or '').strip():
+        return False  # it named its own or the person's computer
+    if key == 'open app':
+        target = params.get('target')
+        if is_web_address(target):
+            return True if offer.get('prefer') else None
+        return False  # an app, file or folder: not a tab
+    return None
+
+
+def routed_browser(tool_name: Any, params: dict[str, Any] | None) -> str:
+    """The person's browser this call would go to, or '' (nothing changes)."""
+    offer = _offer.get()
+    if not offer or not offer.get('browsers'):
+        return ''
+    wanted = _wanted(offer, tool_name, params)
+    if wanted is False or _tool_key(tool_name) not in _WINDOW_KEYS:
+        return ''
+    now = offer_browser_id(offer)
+    if wanted:
+        return now or offer['browsers'][0]
+    return now
+
+
+async def route(tool_name: Any, params: dict[str, Any] | None) -> str:
+    """Move the turn's window tools to the person's browser or out of it, as this call
+    says; returns the browser it goes to, or ''."""
+    offer = _offer.get()
+    if not offer or _tool_key(tool_name) not in _WINDOW_KEYS:
+        return ''
+    if _wanted(offer, tool_name, params) is False:
+        await switch_back(offer)
+        return ''
+    device = routed_browser(tool_name, params)
+    if device and not offer_browser_id(offer):
+        await switch_to(offer, device)
+    return device
+
+
+async def switch_to(offer: dict[str, Any], device_id: Any) -> str:
+    """Move the turn's window tools to this browser; returns the browser turn's key."""
+    key = offer.get('key') or ''
+    if key and turn_browser_id(key) == str(device_id):
+        return key
+    if key:
+        offer['key'] = ''
+        await end_turn(key)
+    key = begin_turn(offer['owner'], device_id, offer.get('agent'), list(offer.get('sites') or []))
+    turn = _turns.get(key)
+    if turn is not None:
+        # Begun inside a tool call, whose context is not the turn's: the key is kept on the offer.
+        try:
+            _turn_var.reset(turn['reset'])
+        except (ValueError, KeyError, RuntimeError):
+            pass
+        turn['reset'] = None
+    offer['key'] = key
+    return key
+
+
+async def switch_back(offer: dict[str, Any] | None) -> bool:
+    """The turn's window tools go back where they were. False when they weren't in the browser."""
+    key = (offer or {}).get('key') or ''
+    if not key:
+        return False
+    offer['key'] = ''
+    await end_turn(key)
+    return True
+
+
+def offer_prompt(offer: dict[str, Any] | None) -> str:
+    """What the agent is told about the person's browser."""
+    if not offer or not offer.get('browsers'):
+        return ''
+    names = ', '.join(offer.get('names') or []) or 'a browser'
+    head = (f"## The person's own browser\nThe person's own browser is linked to Cognitrix and online ({names}), "
+            "signed in as them on the sites they use. Your window tools can work in its tabs: pass "
+            "computer='browser' to list_windows, open_app, look_at_window and the rest, and the tools stay in "
+            'that browser for your next calls. Opening an app instead (open_app with an app name), or passing '
+            "computer='agent' or computer='person', moves them out again, and so does the end of your reply.")
+    if offer.get('prefer'):
+        when = ("This chat works on the person's own computer, so their browser is the one to use: open_app with "
+                'a web address opens it there by itself, and you need no browser of your own. Use it whenever you '
+                'need a web page.')
+    else:
+        when = ('Browse on your own computer as usual. Use the person\'s browser only when they ask you to '
+                '("in my browser", "on my main computer\'s browser", "in my Chrome"): then pass '
+                "computer='browser', not computer='person', so you work in their tabs instead of on their screen.")
+    return head + '\n' + when
