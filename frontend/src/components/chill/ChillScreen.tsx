@@ -1,5 +1,6 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { AppWindow, ChevronDown, ChevronUp, History, Monitor, MessageSquareText, Plus, SquareStack } from 'lucide-react';
+import { useStickToBottom } from '@/hooks/useStickToBottom';
 import { ChillTurnMarks } from '@/components/chill/ChillTurnMarks';
 import { turnTime, type ChillTurn } from '@/lib/chillTurns';
 import { useTurnPaging, type TurnDirection } from '@/components/chill/useTurnPaging';
@@ -193,12 +194,17 @@ export function ChillScreen(props: ChillScreenProps) {
   const sentPage = question ? splitPage(question) : null;
   const asked = sentPage ? splitQuotes(sentPage.text) : null;
   const first = (name || '').trim().split(/\s+/)[0];
-  const answerRef = useRef<HTMLDivElement>(null);
-  // Follow a reply as it streams in.
-  useEffect(() => {
-    const el = answerRef.current;
-    if (el && streaming) el.scrollTop = el.scrollHeight;
-  }, [answer, streaming]);
+  const answerRef = useRef<HTMLDivElement | null>(null);
+  // Follow a reply as it streams in, but only while the person is at its end:
+  // scrolling up lets go until they scroll back down.
+  const stick = useStickToBottom({ enabled: streaming });
+  const stickRef = stick.ref;
+  const setAnswerEl = useCallback((node: HTMLDivElement | null) => {
+    answerRef.current = node;
+    stickRef(node);
+  }, [stickRef]);
+  const stickNow = stick.stickNow;
+  useLayoutEffect(() => { stickNow(); }, [answer, stickNow]);
   const showListening = !!listening && !stage && (empty || listening.phase === 'hearing' || listening.phase === 'transcribing' || (!answer && !thinking));
 
   // Turn by turn: scroll, swipe or keys flip to the turn before or after.
@@ -224,6 +230,9 @@ export function ChillScreen(props: ChillScreenProps) {
     const el = answerRef.current;
     if (!el) return;
     el.scrollTop = cameFrom.current < 0 ? el.scrollHeight : 0;
+    // Back on the turn being written: follow it again.
+    if (streaming && turnIndex === lastTurn) stick.follow();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [turnIndex]);
   const turn = turns[turnIndex];
   const time = turnTime(turn?.at);
@@ -293,7 +302,7 @@ export function ChillScreen(props: ChillScreenProps) {
           ) : showListening ? (
             <div className="absolute inset-0 grid place-items-center px-4"><Listening listening={listening!} /></div>
           ) : (
-            <div ref={answerRef} role="log" aria-live="polite" className="absolute inset-0 overflow-y-auto overscroll-contain">
+            <div ref={setAnswerEl} role="log" aria-live="polite" className="absolute inset-0 overflow-y-auto overscroll-contain">
               <div key={turnIndex}
                 className={cn('mx-auto w-full max-w-[860px] px-1 pb-10 pt-4 sm:pt-10',
                   paging && cameFrom.current > 0 && 'chill-turn-down', paging && cameFrom.current < 0 && 'chill-turn-up')}>

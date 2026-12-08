@@ -2694,6 +2694,8 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.home.thatMessageCouldNotBe": "No se pudo reemplazar ese mensaje. Recarga el chat e inténtalo de nuevo.",
   "ui.home.theAgent": "El agente",
   "ui.home.theAgentHasAlreadyRead": "El agente ya leyó ese mensaje.",
+  "ui.home.jumpToLatest": "Ir a lo último",
+  "ui.home.jumpToNeedsYou": "Necesita tu respuesta",
   "ui.home.thinking": "Pensando…",
   "ui.home.thisChatIsIncognito": "Este chat es incógnito.",
   "ui.home.thisChatIsStillWorking": "Este chat sigue trabajando. Deténlo primero.",

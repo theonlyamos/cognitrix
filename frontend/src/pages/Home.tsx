@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChatHorizon } from '@/components/ThemeArtwork';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
 import { QuoteChips, SelectionReply } from '@/components/SelectionReply';
@@ -60,6 +60,7 @@ import { takeChatAutoSend, takeChatDraft } from '@/lib/chatDraft';
 import { createDraftStore, useDraftHasText } from '@/lib/composerDraft';
 import { DraftTextarea } from '@/components/DraftTextarea';
 import { useLatestCallback } from '@/hooks/useLatestCallback';
+import { useStickToBottom } from '@/hooks/useStickToBottom';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { CHATS_EDITED, chatHref, chatsStale, newChatHref, setChatNav, type ChatsEditedDetail } from '@/lib/chatNav';
 import { getSpeechPrefs, speakText, stopSpeaking } from '@/lib/speech';
@@ -182,7 +183,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // Bumped to make the resend effect look at resendRef again.
   const [resendTick, setResendTick] = useState(0);
   const [reworkError, setReworkError] = useState<string | null>(null);
-  const transcriptRef = useRef<HTMLDivElement>(null);
+  const transcriptRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const isPhone = useIsPhone();
@@ -1197,10 +1198,28 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     }
   }, [agents, agentId, chill]);
 
-  useEffect(() => {
-    const transcript = transcriptRef.current;
-    if (transcript) transcript.scrollTop = transcript.scrollHeight;
-  }, [messages, waiting, planning]);
+  // Follow new output (streamed text, cards, the thinking line) only while
+  // the person is at the bottom; scrolling up lets go until they come back
+  // down or press "Jump to latest". Another chat starts at its end.
+  const stick = useStickToBottom({ resetKey: activeSessionId });
+  const stickRef = stick.ref;
+  const setTranscript = useCallback((node: HTMLDivElement | null) => {
+    transcriptRef.current = node;
+    stickRef(node);
+  }, [stickRef]);
+  const stickNow = stick.stickNow;
+  useLayoutEffect(() => { stickNow(); }, [messages, waiting, planning, stickNow]);
+  // Sending something always brings the chat back to the bottom.
+  const lastSentRef = useRef<string | null>(null);
+  const stickFollow = stick.follow;
+  useLayoutEffect(() => {
+    let sent: string | null = null;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === 'user') { sent = messages[i].id; break; }
+    }
+    if (sent && lastSentRef.current !== null && sent !== lastSentRef.current) stickFollow();
+    lastSentRef.current = sent;
+  }, [messages, stickFollow]);
 
   // The composer grows to fit multi-line input itself (DraftTextarea).
 
@@ -3647,7 +3666,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
 
         {/* Stream */}
         <div
-          ref={transcriptRef}
+          ref={setTranscript}
           role="log"
           aria-live="polite"
           aria-relevant="additions text"
@@ -3734,6 +3753,24 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
 
         {!empty && (
           <div className="relative flex-none px-3 pb-4 pt-2 sm:px-6">
+            {!stick.atBottom && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-full z-10 flex justify-center pb-2">
+                <button
+                  type="button"
+                  onClick={() => stick.follow(true)}
+                  className={cn(
+                    'animate-rise pointer-events-auto flex min-h-11 items-center gap-1.5 whitespace-nowrap rounded-full border px-3 py-1.5 text-[12.5px] font-medium shadow-lg transition-colors md:min-h-0',
+                    question || approvals.length > 0
+                      ? 'border-accent bg-accent text-accent-foreground hover:opacity-90'
+                      : 'border-line bg-panel text-fg-dim hover:text-fg',
+                  )}
+                >
+                  {(question || approvals.length > 0) && <span aria-hidden className="h-[7px] w-[7px] rounded-full bg-current motion-safe:animate-pulse" />}
+                  {question || approvals.length > 0 ? tr('ui.home.jumpToNeedsYou') : tr('ui.home.jumpToLatest')}
+                  <svg aria-hidden width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 5v14" /><path d="m19 12-7 7-7-7" /></svg>
+                </button>
+              </div>
+            )}
             {composer}
           </div>
         )}
@@ -3850,7 +3887,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             onDeny={(id) => void respondApproval(id, false)}
             onShowWaiting={() => {
               if (!isWideScreen()) setSidebar(false);
-              window.setTimeout(() => transcriptRef.current?.scrollTo({ top: transcriptRef.current.scrollHeight }), 0);
+              window.setTimeout(() => stick.follow(true), 0);
             }}
             pages={chatItems?.pages ?? []}
             newPageIds={newPageIds}
