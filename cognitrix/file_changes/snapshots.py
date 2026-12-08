@@ -44,6 +44,8 @@ MAX_FILES = 30_000          # files listed per chat (every folder together)
 MAX_BASELINE_BYTES = 150 * 1024 * 1024   # copied per baseline; past it, files are noted only
 MAX_REPORT = 300            # changed files reported per turn
 LIST_SECONDS = 30           # a listing stops after this long (huge folders)
+COPY_SECONDS = 30           # copying texts into a baseline stops after this long
+LOCK_SECONDS = 20           # a turn waits this long for the chat's baseline, then goes on without it
 KEEP_DAYS = 30
 SKIP_DIRS = frozenset({
     'node_modules', 'venv', 'env', '__pycache__', 'site-packages', 'dist', 'build', 'target', 'coverage',
@@ -61,6 +63,10 @@ _locks: dict[str, threading.Lock] = {}
 _pruned_at = 0.0
 
 
+class Busy(Exception):
+    """Another turn of this chat still has its baseline."""
+
+
 def _chat_lock(session_id: str) -> threading.Lock:
     """One chat's baseline is read and written by one turn at a time; other
     chats don't wait for it."""
@@ -69,6 +75,21 @@ def _chat_lock(session_id: str) -> threading.Lock:
             for key in [k for k, v in _locks.items() if not v.locked()]:
                 _locks.pop(key, None)
         return _locks.setdefault(str(session_id), threading.Lock())
+
+
+class _held:
+    """The chat's baseline lock, waited for at most LOCK_SECONDS: a baseline
+    that is slow to take never holds a chat's later turns."""
+
+    def __init__(self, session_id: str):
+        self.lock = _chat_lock(session_id)
+
+    def __enter__(self) -> None:
+        if not self.lock.acquire(timeout=LOCK_SECONDS):
+            raise Busy()
+
+    def __exit__(self, *exc: Any) -> None:
+        self.lock.release()
 
 
 def home() -> Path:
@@ -124,15 +145,31 @@ class Listing:
     """Full path -> (mtime_ns, size)."""
     clean: dict[str, str] = field(default_factory=dict)
     """Full path -> 'g:<blob>:<repo dir>' for files git has as they are (only with refs)."""
+    cloud: set[str] = field(default_factory=set)
+    """Files kept only in the cloud: noted by size and time, never opened."""
     full: bool = True
     """False when the listing stopped early (MAX_FILES or LIST_SECONDS)."""
     deadline: float = field(default_factory=lambda: time.monotonic() + LIST_SECONDS)
+
+    def left(self, most: int) -> int:
+        """Seconds a git call may take: never far past the listing's deadline."""
+        return max(1, min(most, int(self.deadline - time.monotonic()) + 1))
 
     def stop(self) -> bool:
         if len(self.files) >= MAX_FILES or time.monotonic() > self.deadline:
             self.full = False
             return True
         return False
+
+
+# Windows: a file kept only in the cloud (OneDrive and the like). Opening it
+# downloads it, which can take minutes or wait on a sign-in, so it is only
+# noted by its size and time (the baseline still knows it existed).
+_CLOUD_ONLY = 0x1000 | 0x40000 | 0x400000   # OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS
+
+
+def _cloud_only(st: os.stat_result) -> bool:
+    return bool(getattr(st, 'st_file_attributes', 0) & _CLOUD_ONLY)
 
 
 def _stat_into(listing: Listing, path: str) -> None:
@@ -143,13 +180,15 @@ def _stat_into(listing: Listing, path: str) -> None:
     if not os.path.isfile(path) or os.path.islink(path):
         return
     listing.files[path] = (st.st_mtime_ns, st.st_size)
+    if _cloud_only(st):
+        listing.cloud.add(path)
 
 
 def _add_repo(where: str, listing: Listing, refs: bool) -> bool:
     """Files git keeps in ``where`` (tracked plus new, not ignored). False
     when git can't list them."""
-    names = _split(_run_git(['ls-files', '-co', '--exclude-standard', '-z'], where, timeout=120))
-    if not names and _run_git(['rev-parse', '--git-dir'], where, timeout=20) is None:
+    names = _split(_run_git(['ls-files', '-co', '--exclude-standard', '-z'], where, timeout=listing.left(120)))
+    if not names and _run_git(['rev-parse', '--git-dir'], where, timeout=listing.left(20)) is None:
         return False
     for rel in names:
         if listing.stop():
@@ -158,8 +197,9 @@ def _add_repo(where: str, listing: Listing, refs: bool) -> bool:
             continue
         _stat_into(listing, os.path.normpath(os.path.join(where, rel)))
     if refs:
-        dirty = set(_split(_run_git(['diff-files', '--name-only', '--relative', '-z'], where, timeout=120)))
-        for line in _split(_run_git(['ls-files', '-s', '-z'], where, timeout=120)):
+        dirty = set(_split(_run_git(['diff-files', '--name-only', '--relative', '-z'], where,
+                                    timeout=listing.left(120))))
+        for line in _split(_run_git(['ls-files', '-s', '-z'], where, timeout=listing.left(120))):
             head, _, rel = line.partition('\t')
             parts = head.split()
             if len(parts) < 3 or parts[2] != '0' or rel in dirty or not parts[0].startswith('100'):
@@ -229,12 +269,15 @@ def _store(data: bytes) -> str:
     return f'b:{sha}'
 
 
-def _ref_for(path: str, size: int, listing: Listing, budget: list[int], roots: list[str]) -> str:
+def _ref_for(path: str, size: int, listing: Listing, budget: list[int], roots: list[str],
+             until: float = float('inf')) -> str:
     if size > MAX_TEXT:
         return BIG
     if path in listing.clean:
         return listing.clean[path]
-    if budget[0] < size or not _inside(path, roots):
+    if path in listing.cloud:
+        return UNKEPT
+    if budget[0] < size or time.monotonic() > until or not _inside(path, roots):
         return UNKEPT
     try:
         with open(path, 'rb') as fh:
@@ -294,11 +337,27 @@ def _under(path: str, roots: list[str]) -> bool:
     return False
 
 
-def _clean_roots(roots: list[str]) -> list[str]:
+def too_broad(root: str) -> bool:
+    """The home folder, a folder that holds it, or a whole drive: far too
+    much to keep a baseline of (the main assistant works in home). Write and
+    Edit still record their own changes there."""
+    root = os.path.normcase(os.path.normpath(root))
+    if os.path.dirname(root) == root or os.path.splitdrive(root)[1] in ('', os.sep):
+        return True
+    try:
+        user_home = os.path.normcase(os.path.normpath(str(Path.home())))
+    except (OSError, RuntimeError, KeyError):
+        return False
+    return user_home == root or user_home.startswith(root.rstrip('\\/') + os.sep)
+
+
+def _clean_roots(roots: list[str], broad: bool = False) -> list[str]:
+    """Folders as one baseline keeps them: too broad ones left out (unless
+    ``broad``), and a folder inside another listed one dropped."""
     out: list[str] = []
     for r in roots:
         r = os.path.normpath(str(r or ''))
-        if r and os.path.isdir(r) and r not in out:
+        if r and (broad or not too_broad(r)) and os.path.isdir(r) and r not in out:
             out.append(r)
     # A folder inside another listed one is covered by it.
     return [r for r in out if not any(o != r and _under(r, [o]) for o in out)]
@@ -311,13 +370,14 @@ def begin(session_id: str, roots: list[str]) -> dict[str, Any]:
     if not session_id or not roots:
         return {'roots': 0}
     _maybe_prune()
-    with _chat_lock(session_id):
+    with _held(session_id):
         data = _load(session_id)
         known = [r for r in data['roots'] if r in roots]
         new = [r for r in roots if r not in data['roots']]
         files: dict[str, list] = data['files']
         touched = set(data['touched'])
         budget = [MAX_BASELINE_BYTES]
+        until = time.monotonic() + COPY_SECONDS
         # When a baseline listing stopped early, a file missing from it that
         # is older than this wasn't made by the turn.
         data['at_ns'] = time.time_ns() - 2_000_000_000
@@ -325,7 +385,7 @@ def begin(session_id: str, roots: list[str]) -> dict[str, Any]:
             listing = _listing(new, refs=True)
             for path, (mtime, size) in listing.files.items():
                 if path not in files:
-                    files[path] = [mtime, size, _ref_for(path, size, listing, budget, roots)]
+                    files[path] = [mtime, size, _ref_for(path, size, listing, budget, roots, until)]
             data['roots'] = [*data['roots'], *new]
             if not listing.full:
                 data['partial'] = True
@@ -336,7 +396,7 @@ def begin(session_id: str, roots: list[str]) -> dict[str, Any]:
                     continue
                 old = files.get(path)
                 if old is None or old[0] != mtime or old[1] != size:
-                    files[path] = [mtime, size, _ref_for(path, size, listing, budget, roots)]
+                    files[path] = [mtime, size, _ref_for(path, size, listing, budget, roots, until)]
             if listing.full:
                 for path in [p for p in files if p not in listing.files and p not in touched and _under(p, known)]:
                     files.pop(path, None)
@@ -392,10 +452,10 @@ def _current(path: str, roots: list[str]) -> tuple[bytes | None, bool]:
 def _allowed_roots(data: dict[str, Any], allowed: list[str] | None) -> list[str]:
     """The chat's baselined folders that may still be read: on a PC, only
     those it shares now (a folder unshared since is left alone)."""
-    roots = [r for r in data['roots'] if os.path.isdir(r)]
+    roots = [r for r in data['roots'] if os.path.isdir(r) and not too_broad(r)]
     if allowed is None:
         return roots
-    ok = _clean_roots(allowed)
+    ok = _clean_roots(allowed, broad=True)
     return [r for r in roots if _under(r, ok)]
 
 
@@ -404,7 +464,7 @@ def finish(session_id: str, with_text: bool = True, allowed: list[str] | None = 
     when the chat started, plus files that just went back (``same``)."""
     if not session_id:
         return []
-    with _chat_lock(session_id):
+    with _held(session_id):
         data = _load(session_id)
         roots = _allowed_roots(data, allowed)
         if not roots:
@@ -416,7 +476,7 @@ def finish(session_id: str, with_text: bool = True, allowed: list[str] | None = 
         since = int(data.get('at_ns') or 0) if data.get('partial') else 0
         for path, (mtime, size) in listing.files.items():
             old = files.get(path)
-            if old is None and mtime < since:
+            if old is None and (mtime < since or path in listing.cloud):
                 continue
             if old is None or old[0] != mtime or old[1] != size:
                 candidates.add(path)
@@ -493,7 +553,7 @@ def texts(session_id: str, path: str, allowed: list[str] | None = None) -> Chang
 
 
 def finish_one(session_id: str, path: str, allowed: list[str] | None = None) -> list[Change]:
-    with _chat_lock(session_id):
+    with _held(session_id):
         data = _load(session_id)
         path = os.path.normpath(path)
         roots = _allowed_roots(data, allowed)
