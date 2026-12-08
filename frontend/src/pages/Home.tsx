@@ -26,6 +26,7 @@ import { ChangesCards } from '@/components/changes/ChangesCard';
 import { ChangesPanel } from '@/components/changes/ChangesPanel';
 import { FileViewer } from '@/components/files/FileViewer';
 import { listFiles, onOpenFile, parseFileRefs, type ProducedFileDetails } from '@/lib/producedFiles';
+import { parseLookedPage } from '@/lib/pageContent';
 import { PanelButton, PanelCard } from '@/components/cards/PanelCard';
 import { ChatApprovalCard } from '@/components/ChatApprovalCard';
 import { AccessRequestCard } from '@/components/AccessRequestCard';
@@ -1626,6 +1627,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                 id: event.tool_call_id, result: event.result, artifacts: event.artifacts,
                 card: parseCard((event as { outcome?: { card?: unknown } }).outcome?.card) ?? undefined,
                 files: parseFileRefs((event as { outcome?: { files?: unknown } }).outcome?.files),
+                page: parseLookedPage((event as { outcome?: { page?: unknown } }).outcome?.page),
               });
               // A page was published: show it beside the chat (wide screens),
               // and tell an open viewer there is a new version.
@@ -2520,6 +2522,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     void sendRef.current(tr('ui.home.yesGoAheadStep', { step }), 'chat', null, { keepComposer: true });
   }, []);
   // A page published twice in one turn shows one card: the newest version's.
+  // So does a page in the person's browser the agent looked at more than once.
   const supersededCards = useMemo(() => {
     const hidden = new Map<string, string>();
     let latest = new Map<string, { messageId: string; toolId: string }>();
@@ -2527,10 +2530,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       if (message.role === 'user') { latest = new Map(); continue; }
       (message.tools ?? []).forEach((tool, index) => {
         const published = tool.status === 'done' ? publishedFrom(tool.name, tool.result ?? undefined) : null;
-        if (!published) return;
-        const before = latest.get(published.id);
+        const key = published ? `artifact:${published.id}`
+          : tool.status === 'done' && tool.page ? `page:${tool.page.url.split('#')[0]}` : '';
+        if (!key) return;
+        const before = latest.get(key);
         if (before) hidden.set(before.messageId, [hidden.get(before.messageId), before.toolId].filter(Boolean).join(','));
-        latest.set(published.id, { messageId: message.id, toolId: tool.id || String(index) });
+        latest.set(key, { messageId: message.id, toolId: tool.id || String(index) });
       });
     }
     return hidden;

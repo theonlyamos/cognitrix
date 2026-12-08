@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useCallback } from 'react';
 import type { Card } from '@/lib/cards';
+import type { SentPage } from '@/lib/pageContent';
 import type { ProducedFileRef } from '@/lib/producedFiles';
 
 export type ToolStatus = 'running' | 'done' | 'error' | 'stopped';
@@ -27,6 +28,8 @@ export interface ToolUse {
   card?: Card;
   /** Files the agent shared with Share File (lib/producedFiles). */
   files?: ProducedFileRef[];
+  /** A tab the agent looked at in the person's browser (lib/pageContent). */
+  page?: SentPage;
 }
 
 export interface ChatMessage {
@@ -62,7 +65,7 @@ interface SessionContextType {
   /** A tool started: append a running chip to the current tool row, or open one. */
   addToolCall: (name: string, opts?: { id?: string; params?: string }) => void;
   /** A tool finished: flip its most-recent running chip to done/error + result. */
-  resolveToolCall: (name: string, status: 'done' | 'error', opts?: { id?: string; result?: string; artifacts?: ToolArtifact[]; card?: Card; files?: ProducedFileRef[] }) => void;
+  resolveToolCall: (name: string, status: 'done' | 'error', opts?: { id?: string; result?: string; artifacts?: ToolArtifact[]; card?: Card; files?: ProducedFileRef[]; page?: SentPage }) => void;
   /** The files a turn made: shown under its final reply. */
   attachFilesMade: (files: ProducedFileRef[]) => void;
   /** Mark every still-running tool in the active transcript as user-stopped. */
@@ -159,7 +162,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
 
   // A tool finished: flip the matching running chip to done/error and attach its
   // result. Pair by tool_call_id when present, else by name (most recent running).
-  const resolveToolCall = useCallback((name: string, status: 'done' | 'error', opts?: { id?: string; result?: string; artifacts?: ToolArtifact[]; card?: Card; files?: ProducedFileRef[] }) => {
+  const resolveToolCall = useCallback((name: string, status: 'done' | 'error', opts?: { id?: string; result?: string; artifacts?: ToolArtifact[]; card?: Card; files?: ProducedFileRef[]; page?: SentPage }) => {
     setMessagesState(prev => {
       for (let i = prev.length - 1; i >= 0; i--) {
         const m = prev[i];
@@ -171,12 +174,12 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
           if (opts?.id ? t.id === opts.id : t.name === name) { hit = j; break; }
         }
         if (hit === -1) continue;
-        const tools = m.tools.map((t, j) => (j === hit ? { ...t, status, result: opts?.result, artifacts: opts?.artifacts, ...(opts?.card ? { card: opts.card } : {}), ...(opts?.files?.length ? { files: opts.files } : {}) } : t));
+        const tools = m.tools.map((t, j) => (j === hit ? { ...t, status, result: opts?.result, artifacts: opts?.artifacts, ...(opts?.card ? { card: opts.card } : {}), ...(opts?.files?.length ? { files: opts.files } : {}), ...(opts?.page ? { page: opts.page } : {}) } : t));
         const copy = [...prev];
         copy[i] = { ...m, tools };
         return copy;
       }
-      if (status !== 'error' && !opts?.artifacts?.length && !opts?.card && !opts?.files?.length) return prev;
+      if (status !== 'error' && !opts?.artifacts?.length && !opts?.card && !opts?.files?.length && !opts?.page) return prev;
       // Preserve terminal errors and artifact-bearing completions even if a
       // reconnect caused the matching `started` event to be missed.
       const chip: ToolUse = {
@@ -187,6 +190,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         artifacts: opts?.artifacts,
         ...(opts?.card ? { card: opts.card } : {}),
         ...(opts?.files?.length ? { files: opts.files } : {}),
+        ...(opts?.page ? { page: opts.page } : {}),
       };
       const last = prev[prev.length - 1];
       if (last && last.role === 'tool') {

@@ -3890,6 +3890,8 @@ const uiEn = {
   "ui.sentPage.aPage": "A page",
   "ui.sentPage.addressOnly": "address only",
   "ui.sentPage.close": "Close",
+  "ui.sentPage.inYourBrowser": "in your browser",
+  "ui.sentPage.openThePage": "Open the page",
   "ui.sentPage.pageAndSelection": "page text and your selection",
   "ui.sentPage.pageText": "page text",
   "ui.sentPage.pictureOfThePage": "Picture of the page",
