@@ -88,7 +88,7 @@ async def start(session: Any, agent: Any, interface: str, tool_context: Any, tur
         await asyncio.wait_for(asyncio.shield(asyncio.to_thread(snapshots.begin, snap.session_id, snap.roots)),
                                timeout=BEGIN_WAIT)
         return snap
-    except asyncio.TimeoutError:
+    except TimeoutError:
         logger.info('The chat folders baseline is taking long; this turn goes on without it')
         return None
     except Exception:
