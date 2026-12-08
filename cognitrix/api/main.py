@@ -101,6 +101,13 @@ async def lifespan(app: FastAPI):
             import logging
             logging.getLogger('cognitrix.log').exception('Could not give main assistants their new tools')
         try:
+            # Main assistants get every tool (and home on the desktop app) once.
+            from ..agents.all_tools import upgrade_main_assistants
+            await upgrade_main_assistants()
+        except Exception:
+            import logging
+            logging.getLogger('cognitrix.log').exception('Could not give main assistants every tool')
+        try:
             # Paired PCs connect to this (web) process.
             from cognitrix.computer.paired.hub import hub as _paired_hub
             _paired_hub.serving = True

@@ -1515,8 +1515,20 @@ class Session(Model):
                 turn_note = '\n\n'.join(filter(None, (turn_note, await _team_note(agent))))
             except Exception:
                 logger.debug('Project team note unavailable', exc_info=True)
+        # What is going on for the person right now (main assistant only): on
+        # their latest message, worked out once per turn (agents/right_now.py).
+        from cognitrix.agents import right_now as _right_now
+        right_now_note = ''
+        if interface in ('web', 'ws', 'cli') and not getattr(self, 'started_by', None):
+            try:
+                right_now_note = await _right_now.note(
+                    agent, str(self.id), getattr(tool_context, 'user_id', None) or self.user_id,
+                    tool_context=tool_context, session=self)
+            except Exception:
+                logger.debug('Right-now note unavailable', exc_info=True)
         prompt = await agent.get_context_manager().build_prompt(agent, self)
         prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
+        prompt = _right_now.with_user_note(prompt, right_now_note)
 
         # A swarm worker acts for its lead on one job: the tools that act in
         # the person's name (memory, follow-ups, email...) stay with the agent
@@ -1577,6 +1589,8 @@ class Session(Model):
         from cognitrix.tools import access as _access_mod
         access_token = _access_mod.set_grant_sink(self._access_grant_sink())
         tools_seen = len(agent.tools)
+        # Doing calls the assistant made itself this reply (agents/coordinator.py).
+        doing_so_far = 0
 
         def _sent_tools() -> list[dict[str, Any]] | None:
             nonlocal formatted_tools, active_tools, tools_seen
@@ -1592,7 +1606,7 @@ class Session(Model):
                 return active_tools
             if set(self.loaded_tools or []) != turn_loaded:
                 self.loaded_tools = sorted(turn_loaded)
-            return _code_mode.sent_schemas(formatted_tools, turn_loaded)
+            return _code_mode.sent_schemas(formatted_tools, turn_loaded, agent)
 
         if not continuing:
             # The request is saved before any work starts, so a restart can
@@ -1813,6 +1827,8 @@ class Session(Model):
                             from cognitrix.tools import misc as _misc
                             images_token, round_images = _misc.start_image_collection()
                             try:
+                                from cognitrix.agents import coordinator as _coordinator
+                                doing_so_far += _coordinator.doing_calls(response.tool_calls)
                                 result: dict[Any, Any] | str = await agent.call_tools(
                                     response.tool_calls,
                                     interface=interface,
@@ -1948,7 +1964,8 @@ class Session(Model):
 
                                 prompt = await agent.get_context_manager().build_prompt(agent, self)
                                 # Keep the folder list (including any just granted) on every request.
-                                prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
+                                round_note = '\n\n'.join(filter(None, (turn_note, _coordinator.nudge(agent, doing_so_far))))
+                                prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), round_note), _browser_block(turn_browser, browser_turn))
                                 continue  # Continue the loop to re-prompt the LLM with the tool result
                             else:
                                 if interface == 'cli':
@@ -1997,6 +2014,7 @@ class Session(Model):
                         })
                         prompt = await agent.get_context_manager().build_prompt(agent, self)
                         prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
+                        prompt = _right_now.with_user_note(prompt, right_now_note)
                         continue
 
                     # Persist the final assistant text only when this response did
@@ -2046,6 +2064,7 @@ class Session(Model):
                         # instead of waiting for another turn.
                         prompt = await agent.get_context_manager().build_prompt(agent, self)
                         prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _browser_block(turn_browser, browser_turn))
+                        prompt = _right_now.with_user_note(prompt, right_now_note)
                         continue
 
                     if not called_tools:

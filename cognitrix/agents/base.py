@@ -1014,6 +1014,16 @@ class AgentManager:
                                                  'browser_commit'} & set(
                         decision.risk.categories or []):
                     decision = ToolDecision('ask', decision.risk, decision.source, decision.reason)
+                # A check-in acting on its own never messages someone the
+                # person hasn't written to: that waits for them.
+                from cognitrix.assistant import contacts as _contacts
+
+                message_names = (str(assigned_tool.name), str(target_name or ''))
+                new_people = await _contacts.new_people(
+                    str(getattr(self.agent, 'owner_id', '') or ''), message_names, args, decision.risk)
+                if new_people:
+                    risk = _contacts.asking(decision.risk, new_people)
+                    decision = ToolDecision('ask', risk, decision.source, decision.reason)
 
                 if decision.action == 'ask':
                     risk = decision.risk
@@ -1082,6 +1092,20 @@ class AgentManager:
                         # The yes goes with this call, for the step it was asked about.
                         from cognitrix.browser import act as _browser_act
                         _browser_act.approve_step(tool.name, args)
+
+                # Who a message went to while the person was there (their own
+                # chat, or a card they answered): a check-in may write to them.
+                try:
+                    from cognitrix.assistant import contacts as _contacts
+                    from cognitrix.safety.permissions import acting_checkin, is_unattended
+
+                    attended = not is_unattended(interface) and not acting_checkin.get()
+                    if (attended or person_approved) and _contacts.is_message(
+                            (str(assigned_tool.name), str(target_name or '')), risk):
+                        await _contacts.remember(str(getattr(self.agent, 'owner_id', '') or ''),
+                                                 _contacts.recipients(args))
+                except Exception:
+                    logger.debug('Could not record message recipients', exc_info=True)
 
                 status_print(f"\nRunning tool '{tool.name.title()}' with parameters: {args}")
 

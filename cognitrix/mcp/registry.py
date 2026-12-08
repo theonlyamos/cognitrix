@@ -144,13 +144,16 @@ async def resolve(ref: str, owner_key: str | None) -> MCPServerConfig | None:
 async def agent_servers(agent: Any, *, enabled_only: bool = True) -> list[MCPServerConfig]:
     """The servers an agent may use right now, from its ``mcp_servers`` list."""
     refs = list(getattr(agent, 'mcp_servers', None) or [])
-    if not refs:
-        return []
     owner_key = getattr(agent, 'owner_id', None) or None
+    # An agent with every tool (agents/all_tools.py) gets every server its
+    # owner may use, so a newly connected app reaches it without a change.
+    everything = await visible_servers(owner_key) if getattr(agent, 'all_tools', None) else []
+    if not refs and not everything:
+        return []
     servers: list[MCPServerConfig] = []
     seen: set[str] = set()
-    for ref in refs:
-        config = await resolve(str(ref), owner_key)
+    picked = [await resolve(str(ref), owner_key) for ref in refs]
+    for config in [*picked, *everything]:
         if config is None or config.key in seen:
             continue
         if enabled_only and not config.enabled:

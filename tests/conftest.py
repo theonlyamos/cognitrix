@@ -164,6 +164,15 @@ def _app_settings_per_test(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _main_assistant_setup_per_test(monkeypatch, tmp_path):
+    """Which people had their main assistant marked once is per test."""
+    from cognitrix.agents import all_tools
+
+    monkeypatch.setattr(all_tools, '_once_path', lambda: tmp_path / 'main_assistant_setup.json')
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _secrets_key(monkeypatch):
     """Encrypt saved secrets with a test key, not a file in the real home folder."""
     from cognitrix.common import secret_box

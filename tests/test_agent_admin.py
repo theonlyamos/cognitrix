@@ -1,0 +1,166 @@
+"""Create / Update / Delete Agent (tools/agent_admin.py): the main assistant builds its team."""
+import pytest
+
+from cognitrix.tools.utils import ToolExecutionContext, reset_execution_context, set_execution_context
+
+
+@pytest.fixture
+async def db(tmp_path):
+    from odbms import DBMS
+
+    from cognitrix.config import _ensure_schema
+
+    await DBMS.initialize_async('sqlite', database=str(tmp_path / 'agent_admin.db'))
+    await _ensure_schema()
+    token = set_execution_context(ToolExecutionContext(user_id='u1'))
+    yield
+    reset_execution_context(token)
+
+
+def _llm():
+    from cognitrix.providers.base import LLM
+
+    return LLM(provider='openai', base_url='http://x', api_key='k', model='m')
+
+
+async def _creator(**kw):
+    from cognitrix.agents import Agent
+    from cognitrix.tools.base import ToolManager
+
+    tools = [ToolManager.get_by_name(n) for n in ('Read', 'Search', 'Write', 'Bash', 'Create Agent')]
+    agent = Agent(name='Main', llm=_llm(), system_prompt='sys', tools=[t for t in tools if t], owner_id='u1', **kw)
+    await agent.save()
+    return agent
+
+
+def _text(result):
+    return getattr(result, 'content', None) or getattr(result, 'text', None) or str(result)
+
+
+async def test_create_agent_makes_a_visible_agent_with_only_creator_tools(db):
+    from cognitrix.agents import Agent
+    from cognitrix.tools.agent_admin import create_agent
+
+    main = await _creator(permission_level='ask')
+    text = _text(await create_agent.run(name='Invoice Checker', description='Checks invoices against orders',
+                                        tools=['read', 'computer'], permission_level='allow', parent=main))
+    assert 'Created agent "Invoice Checker"' in text
+    made = next(a for a in await Agent.all() if a.name == 'Invoice Checker')
+    held = {t.name for t in main.tools}
+    assert made.tools and {t.name for t in made.tools} <= held
+    assert 'Bash' not in {t.name for t in made.tools}
+    assert made.permission_level == 'ask'  # never looser than its creator
+    assert made.owner_id == 'u1' and not made.is_sub_agent and made.parent_id == main.id
+    assert made.llm.model == 'm'
+
+
+async def test_create_agent_refuses_duplicates_and_missing_description(db):
+    from cognitrix.tools.agent_admin import create_agent
+
+    main = await _creator()
+    assert 'one-line description' in _text(await create_agent.run(name='X', description=' ', parent=main))
+    await create_agent.run(name='Helper', description='Helps', parent=main)
+    assert 'already an agent' in _text(await create_agent.run(name='helper', description='Helps', parent=main))
+
+
+async def test_create_agent_respects_the_agent_page_switch(db):
+    from cognitrix.tools.agent_admin import create_agent
+
+    main = await _creator(can_create_sub_agents=False)
+    assert "isn't allowed" in _text(await create_agent.run(name='Y', description='d', parent=main))
+
+
+async def test_update_agent_changes_own_agents_but_not_itself(db):
+    from cognitrix.agents import Agent
+    from cognitrix.tools.agent_admin import create_agent, update_agent
+
+    main = await _creator()
+    await create_agent.run(name='Writer', description='Writes', parent=main)
+    text = _text(await update_agent.run(agent='Writer', description='Writes reports', instructions='Be brief.',
+                                        parent=main))
+    assert 'description' in text and 'instructions' in text
+    writer = next(a for a in await Agent.all() if a.name == 'Writer')
+    assert writer.description == 'Writes reports' and writer.system_prompt == 'Be brief.'
+    assert "can't change itself" in _text(await update_agent.run(agent='Main', name='Boss', parent=main))
+
+
+def test_delete_agent_always_asks_first():
+    from cognitrix.tools.base import ToolManager
+
+    tool = ToolManager.get_by_name('delete_agent')
+    assert tool is not None and getattr(tool, 'approval_mode', None) == 'always'
+
+
+async def test_create_task_can_make_and_assign_a_new_agent(db):
+    from cognitrix.agents import Agent
+    from cognitrix.tasks.base import Task
+    from cognitrix.tools.management import create_task
+
+    main = await _creator()
+    result = await create_task.run(title='Check invoices', description='Check this month\'s invoices',
+                                   new_agent={'name': 'Invoice Checker', 'description': 'Checks invoices',
+                                              'tools': ['read']}, parent=main)
+    assert 'Created agent "Invoice Checker"' in _text(result)
+    made = next(a for a in await Agent.all() if a.name == 'Invoice Checker')
+    task = next(t for t in await Task.all() if t.title == 'Check invoices')
+    assert task.assigned_agents == [str(made.id)]
+    clash = await create_task.run(title='T2', description='d', agent_refs=['Main'],
+                                  new_agent={'name': 'Other', 'description': 'd'}, parent=main)
+    assert 'not both' in _text(clash)
+
+
+async def test_agents_are_not_made_from_turns_someone_else_started(db):
+    from cognitrix.safety.approval_gate import web_turn_ctx
+    from cognitrix.tools.agent_admin import create_agent
+
+    main = await _creator()
+    token = web_turn_ctx.set({'origin': 'channel:telegram'})
+    try:
+        assert 'chat app' in _text(await create_agent.run(name='Z', description='d', parent=main))
+    finally:
+        web_turn_ctx.reset(token)
+
+
+async def test_no_creator_means_no_tools(db):
+    from cognitrix.agents import Agent
+    from cognitrix.tools.agent_admin import create_agent
+
+    await create_agent.run(name='Orphan', description='d', model='openai/m', tools=['all'])
+    made = [a for a in await Agent.all() if a.name == 'Orphan']
+    assert not made or not made[0].tools
+
+
+async def test_creator_limits_carry_to_agents_it_makes_and_changes(db):
+    from cognitrix.agents import Agent
+    from cognitrix.tools.agent_admin import create_agent, update_agent
+
+    main = await _creator(permission_level='ask', tool_permissions={'Write': 'deny', 'Bash': 'ask'})
+    await create_agent.run(name='Maker', description='Makes things', tools=['read', 'edit', 'code'], parent=main)
+    made = next(a for a in await Agent.all() if a.name == 'Maker')
+    names = {t.name for t in made.tools}
+    assert 'Write' not in names  # set to never for the creator: not its to give
+    assert 'Bash' in names and made.tool_permissions.get('Bash') == 'ask'
+
+    loose = Agent(name='Loose', llm=_llm(), system_prompt='sys', tools=[], owner_id='u1', permission_level='allow')
+    await loose.save()
+    await update_agent.run(agent='Loose', add_tools=['Bash', 'Write'], parent=main)
+    loose = await Agent.get(loose.id)
+    assert {t.name for t in loose.tools} == {'Bash'}
+    assert loose.tool_permissions.get('Bash') == 'ask' and loose.permission_level == 'ask'
+
+
+async def test_named_apps_come_with_their_connections(db, monkeypatch):
+    from types import SimpleNamespace
+
+    from cognitrix.mcp import registry
+    from cognitrix.tools.agent_admin import _app_servers
+
+    async def servers(_agent, **_kw):
+        return [SimpleNamespace(id='s1', name='Outlook'), SimpleNamespace(id='s2', name='Linear')]
+
+    monkeypatch.setattr(registry, 'agent_servers', servers)
+    main = await _creator()
+    assert await _app_servers(main, ['read', 'app:outlook']) == ['s1']
+    assert await _app_servers(main, ['all']) == ['s1', 's2']
+    assert await _app_servers(main, ['read']) == []
+    assert await _app_servers(None, ['app:outlook']) == []

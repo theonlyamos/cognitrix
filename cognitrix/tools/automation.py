@@ -192,6 +192,35 @@ async def offer_help(title: str, why: str, plan: str) -> ToolOutcome:
     return ToolOutcome.success('Offer sent. The person will accept or dismiss it in their Inbox.')
 
 
+@tool(category=AUTOMATION_TOOL_CATEGORY, retryable=False, max_attempts=1,
+      approval_mode='assigned_only')
+async def report_done(title: str, what: str, undo: str) -> ToolOutcome:
+    """Record something you did for the person in this check-in. It shows on their Dashboard under
+    "Done for you" for a week, with an Undo button that asks you to undo it.
+    title: a few words, e.g. "Filed 12 receipts into Expenses/2026".
+    what: what you did, with where (files, threads, tasks), in a sentence or two.
+    undo: how to undo it, written so you can follow it later without this check-in's context.
+    Only works during a standing check-in that may act."""
+    from cognitrix.tasks import standing
+
+    title = str(title or '').strip()[:standing.OFFER_TITLE_MAX]
+    what = str(what or '').strip()[:standing.OFFER_DETAILS_MAX]
+    undo = str(undo or '').strip()[:standing.OFFER_PLAN_MAX]
+    if not title:
+        return ToolOutcome.failure('done_incomplete', 'Say what you did in the title')
+    try:
+        task, run = await _current_task()
+    except _NotInTask as exc:
+        return _not_in_task(exc)
+    agent = await standing.standing_agent(task)
+    if agent is None:
+        return ToolOutcome.failure('not_a_check_in', 'Report Done only works during a standing check-in.')
+    result = await standing.record_done(task, run, agent, title, what, undo)
+    if isinstance(result, str):
+        return ToolOutcome.failure('done_refused', result)
+    return ToolOutcome.success('Recorded. It shows under "Done for you" on the Dashboard.')
+
+
 BRIEF_TOOL_CATEGORY = 'brief'
 
 

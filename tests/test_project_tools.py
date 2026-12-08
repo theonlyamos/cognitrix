@@ -241,7 +241,7 @@ async def test_main_assistant_gets_the_tools_once(monkeypatch, tmp_path):
 
     monkeypatch.setattr(Agent, 'all', staticmethod(all_agents))
     monkeypatch.setattr(Agent, 'get', staticmethod(get))
-    monkeypatch.setattr(setup, 'main_assistant', pick)
+    monkeypatch.setattr(setup, 'marked_main_assistant', pick)
     monkeypatch.setattr(templates, '_grants_path', lambda: tmp_path / 'grants.json')
 
     assert await templates.grant_default_tools() == 1

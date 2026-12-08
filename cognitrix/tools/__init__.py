@@ -9,6 +9,7 @@ from cognitrix.tools.share_file import share_file
 from cognitrix.tools.automation import (
     notify_me,
     offer_help,
+    report_done,
     publish_brief,
     read_notes,
     schedule_next_check,
@@ -85,6 +86,8 @@ from cognitrix.tools.sandbox_work import (
     switch_computer_for_code,
 )
 from cognitrix.tools.swarm import done_with_files, spawn_workers, swarm, swarm_team
+from cognitrix.tools.delegate import delegate
+from cognitrix.tools.agent_admin import create_agent, delete_agent, update_agent
 from cognitrix.tools.theme import set_theme
 from cognitrix.tools.triggers import (
     add_task_trigger,
@@ -106,7 +109,6 @@ from cognitrix.tools.misc import (
     bash_output,
     call_agent,
     coding_agent,
-    create_agent,
     hot_key,
     key_press,
     kill_shell,
@@ -145,16 +147,16 @@ __all__ = [
     'Search',
     'Tavily_Search',
     'open_file',
-    'create_agent', 'call_agent', 'create_new_team', 'create_task', 'assign_task', 'update_task', 'delete_task',
+    'create_agent', 'update_agent', 'delete_agent', 'call_agent', 'create_new_team', 'create_task', 'assign_task', 'update_task', 'delete_task',
     'list_tasks', 'get_task', 'start_task', 'cancel_task_run', 'generate_image', 'list_agents',
     'add_task_trigger', 'list_task_triggers', 'update_task_trigger', 'delete_task_trigger',
     'bash', 'bash_output', 'kill_shell', 'coding_agent',
     'ToolCallResult', 'list_mcp_tools', 'run_mcp_tool',
     'load_skill', 'propose_skill', 'ask_user',
-    'read_notes', 'update_notes', 'schedule_next_check', 'notify_me', 'offer_help',
+    'read_notes', 'update_notes', 'schedule_next_check', 'notify_me', 'offer_help', 'report_done',
     'request_folder', 'request_access',
     'start_chat', 'check_chat', 'message_chat', 'run_on_device',
-    'spawn_workers', 'swarm', 'swarm_team', 'done_with_files', 'board',
+    'spawn_workers', 'swarm', 'swarm_team', 'done_with_files', 'board', 'delegate',
     'memory', 'follow_up_later', 'publish_brief', 'search_chats', 'read_chat', 'set_theme', 'search_knowledge', 'learn_from_website', 'send_email',
     'join_meeting', 'meeting_transcript', 'say_in_meeting', 'leave_meeting', 'upcoming_calls',
     'steer_meeting', 'search_meetings',

@@ -96,3 +96,25 @@ async def test_call_agent_stays_unsaved_for_api_keys_and_incognito(tmp_path, mon
     rows = await ChatIndex.find({'agent_id': 'agent-2'})
     assert list(rows) == []
     assert all(s.agent_id != 'agent-2' for s in await Session.all())
+
+
+async def test_helpers_route_lists_chats_this_chat_handed_work_to(tmp_path, monkeypatch):
+    from cognitrix.api.routes import sessions as routes
+    from cognitrix.tools.misc import call_agent
+
+    await _initialize_routes_db(tmp_path)
+    await _patch_target(monkeypatch)
+    _fake_turn(monkeypatch, {})
+    parent_chat = await _owned_session('user-1', 'agent-1', chat=[
+        {'role': 'user', 'type': 'text', 'content': 'Get a draft written'}])
+    other_chat = await _owned_session('user-1', 'agent-1', chat=[])
+    token = set_execution_context(ToolExecutionContext(
+        session_id=str(parent_chat.id), user_id='user-1', agent_id='agent-1'))
+    try:
+        await call_agent.run(name='Writer', task='Write the draft', parent=SimpleNamespace(id='agent-1', name='Planner'))
+    finally:
+        reset_execution_context(token)
+
+    helpers = (await routes.get_chat_helpers(str(parent_chat.id), _ctx('user-1')))['helpers']
+    assert [(h['title'], h['agent_id'], h['running']) for h in helpers] == [('Write the draft', 'agent-2', False)]
+    assert (await routes.get_chat_helpers(str(other_chat.id), _ctx('user-1')))['helpers'] == []

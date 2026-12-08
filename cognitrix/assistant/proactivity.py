@@ -32,6 +32,9 @@ logger = logging.getLogger('cognitrix.log')
 
 LEVELS = ('off', 'brief', 'balanced', 'eager')
 DEFAULT_LEVEL = 'balanced'
+# What a new setup starts on (first sign-in). People set up earlier keep
+# Balanced and are offered the switch once (agents/all_tools.py).
+NEW_SETUP_LEVEL = 'eager'
 DEFAULT_QUIET_START = '21:00'
 DEFAULT_QUIET_END = '08:00'
 DEFAULT_BRIEF_TIME = '08:00'
@@ -39,6 +42,8 @@ DEFAULT_MAX_PUSHES = 2
 MAX_PUSHES_LIMIT = 20
 DEFAULT_DAILY_TOKENS = 200_000
 """Roughly a brief and a handful of check-ins on a small model."""
+NEW_SETUP_DAILY_TOKENS = 500_000
+"""Eager checks in more often and acts, so a new setup gets more room."""
 MAX_DAILY_TOKENS = 5_000_000
 INACTIVE_DAYS = 7
 """After this long without opening the app, proactive work pauses."""
@@ -203,6 +208,18 @@ async def get_settings(user_id: str) -> ProactivitySettings:
         if getattr(row, field, None) is None:
             setattr(row, field, default)
     return row
+
+
+async def start_new_setup(user_id: str) -> ProactivitySettings:
+    """A person's first setup: Eager, with the daily limit to match. A level
+    they already chose is kept."""
+    try:
+        row = await ProactivitySettings.find_one({'user_id': str(user_id)})
+    except Exception:
+        row = None
+    if row is not None:
+        return await get_settings(user_id)
+    return await save_settings(user_id, level=NEW_SETUP_LEVEL, daily_tokens=NEW_SETUP_DAILY_TOKENS)
 
 
 def _clock(value: Any, label: str) -> str:

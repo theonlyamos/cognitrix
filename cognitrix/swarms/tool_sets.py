@@ -50,7 +50,9 @@ PERSONAL = frozenset({'memory', 'follow up later', 'search chats', 'read chat', 
                       'publish brief', 'manage paired computers'})
 
 # The lead's own swarm tools; a worker gets Swarm Team instead.
-LEAD_ONLY = frozenset({'spawn workers', 'swarm'})
+# Delegate too: helpers do their job themselves, so work never fans out
+# more than one level from the person's assistant (tools/delegate.py).
+LEAD_ONLY = frozenset({'spawn workers', 'swarm', 'delegate'})
 
 # What each kind of job gets when the lead names no tools.
 KIND_TOOLS: dict[str, tuple[str, ...]] = {

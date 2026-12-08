@@ -122,7 +122,7 @@ async def run(user_key: str, post: BoardPost, command: BoardCommand, author: Any
         reason = 'The agent that runs this command no longer exists.'
     elif author.depth >= agent_chats.MAX_DEPTH:
         reason = 'Asked from a chat agents started, too deep to start another.'
-    elif agent_chats.running_agent_chats(user_key) >= agent_chats.MAX_RUNNING_PER_USER:
+    elif agent_chats.running_agent_chats(user_key) >= agent_chats.max_running():
         reason = 'Too many agent chats were running.'
     elif author.kind != 'person' and not await service._take_wake(user_key):
         reason = "Today's limit of chats the board may start is used up."

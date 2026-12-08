@@ -47,27 +47,6 @@ async def test_create_agent_classmethod_temperature_is_optional(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_create_agent_tool_passes_model_and_temperature(monkeypatch):
-    from cognitrix.tools.misc import create_agent
-
-    captured = {}
-
-    async def fake_create(**kwargs):
-        captured.update(kwargs)
-        return None  # error path — we only assert the passthrough
-
-    monkeypatch.setattr('cognitrix.agents.Agent.create_agent', staticmethod(fake_create))
-
-    await create_agent.run(name='X', provider='google', description='d', tools=[], model='m1', temperature=0.9)
-    assert captured['model'] == 'm1' and captured['temperature'] == 0.9
-
-    captured.clear()
-    await create_agent.run(name='Y', provider='google', description='d', tools=[])
-    # Omitted -> '' model / None temperature so the classmethod uses provider defaults.
-    assert captured['model'] == '' and captured['temperature'] is None
-
-
-@pytest.mark.asyncio
 async def test_list_agents_tool_formats_agents(monkeypatch):
     from cognitrix.tools.misc import list_agents
 

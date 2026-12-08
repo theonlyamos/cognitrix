@@ -186,6 +186,7 @@ async def create_task(title: str, description: str, steps: list[str] | None = No
                       schedule_enabled: bool | None = None, swarm: bool = False,
                       report_to: str | None = None, report_only_on: str | None = None,
                       done_when: str | None = None, triggers: list[dict] | None = None,
+                      new_agent: dict | None = None,
                       *, parent=None) -> ToolOutcome:
     """Create a task, optionally assign it, schedule it, or queue it once now. A task that starts now or
     runs on a schedule needs an agent to run it: pass agent_refs or team_ref, or leave both out to have
@@ -198,7 +199,9 @@ async def create_task(title: str, description: str, steps: list[str] | None = No
     "always" (default), "failure", or "changed" (only when the result differs from the last one).
     done_when says what a finished result must have (e.g. "a table of 5 vendors with prices and links"):
     each run's result is checked against it and sent back for fixing when it falls short.
-    triggers (see its schema) makes events start runs too."""
+    triggers (see its schema) makes events start runs too.
+    new_agent makes a saved agent for this task and assigns it, in one step: the same fields as Create Agent
+    (name, description, tools, instructions, model, kind, folders). Use it when no agent you have fits."""
     from cognitrix.tasks.base import Task
     from cognitrix.tasks.scheduler import compute_next_run, normalize_schedule_at, validate_schedule
     _require_scope('write')
@@ -211,6 +214,12 @@ async def create_task(title: str, description: str, steps: list[str] | None = No
         return ToolOutcome.failure('invalid_task', 'Task title and description are required')
     if team_ref and agent_refs:
         return ToolOutcome.failure('invalid_assignment', 'Specify agents or a team, not both')
+    made_note = ''
+    if new_agent is not None:
+        if team_ref or agent_refs:
+            return ToolOutcome.failure('invalid_assignment', 'Give new_agent or agents/a team, not both')
+        if not isinstance(new_agent, dict) or not str(new_agent.get('name') or '').strip():
+            return ToolOutcome.failure('invalid_agent', 'new_agent needs at least a name and a description')
     from cognitrix.tasks import reports
     reason = reports.validate_report_fields(report_to, report_only_on)
     if reason:
@@ -228,6 +237,14 @@ async def create_task(title: str, description: str, steps: list[str] | None = No
             'cannot_report_back', 'Results can only come back to you from a chat or a task run '
                                   'with a signed-in person. Leave report_to out, or use "person".')
     try:
+        if new_agent is not None:
+            from cognitrix.tools.agent_admin import create_agent as _create_agent
+            allowed = ('name', 'description', 'tools', 'instructions', 'model', 'kind', 'folders', 'permission_level')
+            made = await _create_agent.run(**{k: v for k, v in new_agent.items() if k in allowed}, parent=parent)
+            made_note = getattr(made, 'content', None) or getattr(made, 'text', None) or str(made)
+            if not str(made_note).startswith('Created agent'):
+                return ToolOutcome.failure('agent_not_made', str(made_note))
+            agent_refs = [str(new_agent['name']).strip()]
         agents = await _agents(agent_refs)
         team = await _team(team_ref) if team_ref else None
         agent_ids = [str(agent.id) for agent in agents]
@@ -278,6 +295,8 @@ async def create_task(title: str, description: str, steps: list[str] | None = No
         await task.save()
         warnings = []
         lines = [f"Task '{task.title}' created."]
+        if made_note:
+            lines.insert(0, str(made_note).split(' Give it work')[0])
         if triggers:
             from cognitrix.tools.triggers import add_triggers
             added, trigger_warnings = await add_triggers(task, triggers, parent)

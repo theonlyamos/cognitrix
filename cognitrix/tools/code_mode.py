@@ -45,7 +45,24 @@ CORE_TOOL_NAMES = frozenset({
     'find tools', 'run code', 'ask user', 'request folder', 'request access', 'load skill', 'show card',
     # Artifacts are how agents hand over work, so they are always at hand.
     'publish artifact', 'read artifact', 'list artifacts', 'share file',
+    # A coordinator hands work over on every job: searching for its
+    # delegation tools first would cost a step each time.
+    'delegate', 'list agents', 'create agent',
 })
+
+# Also up front for an agent with every tool in the app (the main
+# assistant): what it uses to look things up itself before it hands the
+# doing to others. Everything else it finds with Find Tools.
+ALL_TOOLS_ESSENTIALS = frozenset({
+    'read', 'glob', 'grep', 'search', 'tavily search', 'webfetch', 'memory', 'search chats', 'create task',
+})
+
+
+def core_names(agent: Any = None) -> frozenset[str]:
+    """The tools sent up front in on-demand mode for ``agent``."""
+    if getattr(agent, 'all_tools', None) is True:
+        return CORE_TOOL_NAMES | ALL_TOOLS_ESSENTIALS
+    return CORE_TOOL_NAMES
 
 # Below this many tools, loading on demand saves too little to be worth a step.
 ON_DEMAND_MIN_TOOLS = int(app_setting('COGNITRIX_ON_DEMAND_MIN_TOOLS', '12') or 12)
@@ -85,11 +102,18 @@ def js_name(name: str) -> str:
 def tool_mode(agent: Any) -> dict[str, bool]:
     """The agent's two switches. Both are on unless the agent turned one off:
     a missing key means on, so agents saved before these became the default
-    (stored as ``{}``) get them too, and only an explicit ``False`` is off."""
+    (stored as ``{}``) get them too, and only an explicit ``False`` is off.
+
+    An agent with every tool in the app always loads them on demand: sending
+    well over a hundred tool descriptions on every step would crowd out the
+    work and cost a lot."""
     raw = getattr(agent, 'tool_mode', None) or {}
     if not isinstance(raw, dict):
         raw = {}
-    return {key: bool(raw.get(key, True)) for key in ('code', 'on_demand')}
+    mode = {key: bool(raw.get(key, True)) for key in ('code', 'on_demand')}
+    if getattr(agent, 'all_tools', None) is True:
+        mode['on_demand'] = True
+    return mode
 
 
 def normalize_tool_mode(value: Any) -> dict[str, bool]:
@@ -151,15 +175,16 @@ def turn_tools(agent: Any) -> list:
     return out
 
 
-def sent_schemas(formatted: list[dict[str, Any]], loaded: set[str] | None) -> list[dict[str, Any]]:
+def sent_schemas(formatted: list[dict[str, Any]], loaded: set[str] | None,
+                 agent: Any = None) -> list[dict[str, Any]]:
     """The tool schemas to send this step.
 
-    With on-demand loading (``loaded`` is a set) only the core tools and the
-    ones already loaded go out; otherwise every schema does.
+    With on-demand loading (``loaded`` is a set) only the core tools (for
+    ``agent``) and the ones already loaded go out; otherwise every schema does.
     """
     if loaded is None:
         return formatted
-    keep = CORE_TOOL_NAMES | {_key(n) for n in loaded}
+    keep = core_names(agent) | {_key(n) for n in loaded}
     return [f for f in formatted if _key(_schema_name(f)) in keep]
 
 
@@ -243,18 +268,27 @@ def _agent_schemas(agent: Any) -> list[dict[str, Any]]:
 
 def find_tools_note(agent: Any) -> str:
     """A system-prompt line naming the tools that aren't loaded yet."""
+    core = core_names(agent)
     others = [
         js_name(_schema_name(s)) for s in _agent_schemas(agent)
-        if _key(_schema_name(s)) not in CORE_TOOL_NAMES
+        if _key(_schema_name(s)) not in core
     ]
     if not others:
         return ''
-    return (
+    note = (
         "Tools load on demand: only a few tools are described to you up front. Your other tools are: "
         + ', '.join(sorted(others))
         + ". Call find_tools with keywords or exact names to load the ones you need before using them"
         + (" (or call them from run_code)." if tool_mode(agent)['code'] and code_mode_available() else ".")
     )
+    if getattr(agent, 'all_tools', None) is True:
+        note += (
+            " You have every tool in the app, so when a job needs something your loaded tools don't do "
+            "(email, calendar, screen control, meetings, payments, projects, tasks, apps and more), search "
+            "for it with find_tools first. Never tell the person you can't do something before you have "
+            "searched your tools for it."
+        )
+    return note
 
 
 @tool(category=CODE_MODE_CATEGORY, retryable=False, max_attempts=1)
@@ -274,7 +308,8 @@ async def find_tools(query: str = '', names: list[str] | None = None, *, parent=
     names = [str(n) for n in (names or []) if str(n).strip()]
     if not query.strip() and not names:
         return ToolOutcome.failure('missing_query', 'Give keywords (query) or exact tool names (names).')
-    schemas = [s for s in _agent_schemas(parent) if _key(_schema_name(s)) not in CORE_TOOL_NAMES]
+    core = core_names(parent)
+    schemas = [s for s in _agent_schemas(parent) if _key(_schema_name(s)) not in core]
     matches = _search(schemas, query, names, limit=8)
     if not matches:
         text = 'No matching tools. Your tools are: ' + ', '.join(sorted(js_name(_schema_name(s)) for s in schemas))

@@ -3,7 +3,7 @@ from collections.abc import Callable
 from enum import Enum
 from typing import Any
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from cognitrix.db import Model
 from cognitrix.models.tool import Tool
@@ -56,6 +56,14 @@ class Agent(Model):
 
     tools: list[Tool] = Field(default=[])
     """List of tools to be use by the agent"""
+
+    all_tools: bool | None = None
+    """Every tool in the app, kept current (cognitrix/agents/all_tools.py).
+    True: ``tools`` is worked out again whenever the agent is loaded, so tools
+    added in later releases reach it without a migration, and every connected
+    app and MCP server its owner has counts as its own. False: the picked
+    ``tools`` list. None: never decided (the main assistant is switched on
+    once at startup)."""
 
     def get_context_manager(self) -> 'BaseContextManager':
         """Get context manager, creating lazily to avoid slow startup."""
@@ -167,6 +175,14 @@ class Agent(Model):
     sees the person's global memories) and save_global (bool: its saves go to
     global memory; unset means only the person's first agent does). See
     cognitrix/memory/saved.py."""
+
+    @model_validator(mode='after')
+    def _expand_all_tools(self):
+        if self.all_tools:
+            from cognitrix.agents.all_tools import resolve_tools
+
+            self.tools = resolve_tools(self.tools)
+        return self
 
     @field_validator('description', 'sub_agent_model', mode='before')
     @classmethod

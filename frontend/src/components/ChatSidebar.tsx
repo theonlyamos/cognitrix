@@ -21,12 +21,14 @@ import type { AppViewSummary } from '@/lib/appViews';
 import { modelName, statusLabel } from '@/lib/plain';
 import { tr } from '@/lib/i18n';
 import { ChatTokenStats, tokenSummary, useChatTokenUsage } from '@/components/ChatTokenStats';
+import { ChatHelpersList, helperSummary, useChatHelpers } from '@/components/ChatHelpers';
 import type { ChangeSource } from '@/lib/fileChanges';
 import { Counts, PathText, StatusBadge, WherePill } from '@/components/changes/DiffParts';
 
-export type SidebarSection = 'swarm' | 'computer' | 'changes' | 'waiting' | 'artifacts' | 'apps' | 'files' | 'activity' | 'folders' | 'tokens' | 'about';
+export type SidebarSection = 'helpers' | 'swarm' | 'computer' | 'changes' | 'waiting' | 'artifacts' | 'apps' | 'files' | 'activity' | 'folders' | 'tokens' | 'about';
 
 export const SIDEBAR_SECTIONS: { id: SidebarSection; label: string }[] = [
+  { id: 'helpers', get label() { return tr('ui.chatHelpers.handedOff'); } },
   { id: 'swarm', get label() { return tr('ui.chatSidebar.swarm'); } },
   { id: 'computer', get label() { return tr('ui.chatSidebar.computer'); } },
   { id: 'changes', get label() { return tr('ui.fileChanges.changes'); } },
@@ -174,6 +176,7 @@ export function ChatSidebar(props: ChatSidebarProps) {
   const [customizing, setCustomizing] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
   const tokenUsage = useChatTokenUsage(props.sessionId, props.busy);
+  const chatHelpers = useChatHelpers(props.sessionId, props.busy);
 
   useEffect(() => {
     if (!customizing) return;
@@ -262,6 +265,9 @@ export function ChatSidebar(props: ChatSidebarProps) {
       </header>
 
       <div className="min-h-0 flex-1 overscroll-contain overflow-y-auto">
+        {section('helpers', helperSummary(chatHelpers.helpers), (
+          <ChatHelpersList helpers={chatHelpers.helpers} onOpen={(id) => props.onOpenChat?.(id)} onStop={(id) => { void chatHelpers.stop(id); }} />
+        ), chatHelpers.helpers.length > 0)}
         {section('swarm', swarmsRunning ? statusLabel('running') : swarms.length || '', (
             <div className="flex flex-col gap-2">
               {swarms.slice(0, 5).map((swarm) => (

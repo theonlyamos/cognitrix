@@ -227,23 +227,26 @@ def _build_llm(setup: AssistantSetup) -> LLM:
 
 
 async def _create_assistant(user: User, name: str, llm: LLM) -> Agent:
-    from cognitrix.tools.base import ToolManager
-
     agent = Agent(
         name=name,
         llm=llm,
         system_prompt=default_assistant_prompt(getattr(user, 'name', None)),
         description=DEFAULT_ASSISTANT_DESCRIPTION,
-        # Publish Brief is given to morning-brief runs only (tasks/orchestrator.py).
-        # The tailnet device tools are added by hand to the agents that should have them.
-        tools=[t for t in ToolManager.list_all_tools()
-               if t.name != 'Publish Brief' and t.category != 'tailnet'],
+        # Every tool in the app, kept current as the app gains tools
+        # (agents/all_tools.py), plus home on the desktop app below.
+        all_tools=True,
         owner_id=agent_access.owner_key(user),
         memory={'save_global': True},
         # Run Code and tools on demand are on by default (tools/code_mode.py):
         # with every tool, the model gets only the core ones up front and
         # looks up the rest when a job needs them.
     )
+    from cognitrix.agents.all_tools import home_folders
+
+    home = home_folders()
+    if home:
+        agent.folders = home
+        agent.code_on_my_computer = True
     await agent.save()
     logger.info('Created default assistant %s for user %s', agent.id, agent.owner_id)
     return agent
@@ -289,6 +292,18 @@ async def create_default_assistant(
                                               authority_kind=authority_kind, authority_id=authority_id)
         except Exception:
             logger.exception('Could not turn on check-ins for assistant %s', agent.id)
+    # The assistant made here is the person's main assistant from the start,
+    # with check-ins on or not, and a new setup starts on Eager.
+    try:
+        from cognitrix.assistant import proactivity
+        from cognitrix.assistant.setup import mark_main
+
+        owner = agent_access.owner_key(ctx.user)
+        if not proactive:
+            await mark_main(agent, owner)
+        await proactivity.start_new_setup(owner)
+    except Exception:
+        logger.exception('Could not finish setting up assistant %s as the main one', agent.id)
     team_size = 0
     if setup.starter_team:
         try:

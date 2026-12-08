@@ -1593,54 +1593,6 @@ def mouse_scroll(x: int, y: int, amount: int, computer: str = 'agent'):
 
 
 @tool(category='system')
-async def create_agent(name: str, provider: str, description: str, tools: list[str], model: str | None = None, temperature: float | None = None, *, parent: Any | None = None):
-    """Use this tool to create sub agents for specific tasks.
-
-    Args:
-        name (str): The name of the agent
-        provider (str): The name of the provider to use. Select from [openai, google, anthropic, groq, together, clarifai].
-        description (str): Prompt describing the agent's role and functionalities. Should include the agent's role, capabilities and any other info the agent needs to be able to complete it's task. Be as thorough as possible.
-        tools (list): Tools the agent needs to complete it's tasks if any.
-        model (str, optional): Model id to use. Omit to use the provider's default model.
-        temperature (float, optional): Sampling temperature. Omit to use the provider's default temperature.
-
-    Returns:
-        str: A message indicating whether the the sub agent was created or not.
-    """
-
-    # Local import to avoid circular-import issues.
-    from cognitrix.agents import Agent  # noqa: WPS433  (allow internal import)
-
-    choice = str(getattr(parent, 'sub_agent_model', '') or '').strip() if parent is not None else ''
-    if parent is not None and getattr(parent, 'can_create_sub_agents', True) is False:
-        return {'status': 'error', 'message': "This agent isn't allowed to create sub-agents"}
-    if choice and getattr(parent, 'llm', None) is not None:
-        # The person picked the helpers' model on the agent page.
-        provider = parent.llm.provider
-        model = parent.llm.model if choice == 'same' else choice
-
-    agent = await Agent.create_agent(  # type: ignore[attr-defined]
-        name=name,
-        system_prompt=description,
-        provider=provider,
-        model=model or '',
-        temperature=temperature,
-        is_sub_agent=True if parent else False,
-        parent_id=parent.id if parent else None,
-        tools=tools
-    )
-
-    if agent:
-        agent.system_prompt = description
-        # A web user's agents are theirs; CLI-created agents stay shared.
-        agent.owner_id = current_execution_context().user_id
-        await agent.save()
-        return {'status': 'success', 'message': f'Agent "{name}" created successfully'}
-
-    return {'status': 'error', 'message': f'Error creating agent "{name}"'}
-
-
-@tool(category='system')
 async def list_agents(*, parent: Any | None = None):
     """List the saved agents available to delegate tasks to (e.g. with call_agent).
 
@@ -1768,8 +1720,8 @@ async def _handoff_chat(authority):
         return None, 'this is an incognito chat'
     if getattr(current, 'group_chat', False):
         return None, 'group chats cannot receive handed-off answers'
-    if agent_chats.running_agent_chats(str(authority.user_id)) >= agent_chats.MAX_RUNNING_PER_USER:
-        return None, f'{agent_chats.MAX_RUNNING_PER_USER} agent chats are already working'
+    if agent_chats.running_agent_chats(str(authority.user_id)) >= agent_chats.max_running():
+        return None, f'{agent_chats.max_running()} agent chats are already working'
     return current, ''
 
 
@@ -2059,8 +2011,8 @@ async def call_agent(name: str, task: str, mode: str = 'wait', wait_minutes: int
             # Checked again with no await before the run is registered, so
             # hand-offs started at the same time can't pass the cap together.
             if saved is not None and (agent_chats.running_agent_chats(str(authority.user_id))
-                                      >= agent_chats.MAX_RUNNING_PER_USER):
-                note += (f"(Hand-off isn't possible here: {agent_chats.MAX_RUNNING_PER_USER} agent chats are "
+                                      >= agent_chats.max_running()):
+                note += (f"(Hand-off isn't possible here: {agent_chats.max_running()} agent chats are "
                         'already working. Waited for the answer instead.)\n\n')
             elif saved is not None:
                 _start_handoff(authority, agent, saved, current, task, child_context, depth)
