@@ -128,3 +128,39 @@ async def test_no_creator_means_no_tools(db):
     await create_agent.run(name='Orphan', description='d', model='openai/m', tools=['all'])
     made = [a for a in await Agent.all() if a.name == 'Orphan']
     assert not made or not made[0].tools
+
+
+async def test_creator_limits_carry_to_agents_it_makes_and_changes(db):
+    from cognitrix.agents import Agent
+    from cognitrix.tools.agent_admin import create_agent, update_agent
+
+    main = await _creator(permission_level='ask', tool_permissions={'Write': 'deny', 'Bash': 'ask'})
+    await create_agent.run(name='Maker', description='Makes things', tools=['read', 'edit', 'code'], parent=main)
+    made = next(a for a in await Agent.all() if a.name == 'Maker')
+    names = {t.name for t in made.tools}
+    assert 'Write' not in names  # set to never for the creator: not its to give
+    assert 'Bash' in names and made.tool_permissions.get('Bash') == 'ask'
+
+    loose = Agent(name='Loose', llm=_llm(), system_prompt='sys', tools=[], owner_id='u1', permission_level='allow')
+    await loose.save()
+    await update_agent.run(agent='Loose', add_tools=['Bash', 'Write'], parent=main)
+    loose = await Agent.get(loose.id)
+    assert {t.name for t in loose.tools} == {'Bash'}
+    assert loose.tool_permissions.get('Bash') == 'ask' and loose.permission_level == 'ask'
+
+
+async def test_named_apps_come_with_their_connections(db, monkeypatch):
+    from types import SimpleNamespace
+
+    from cognitrix.mcp import registry
+    from cognitrix.tools.agent_admin import _app_servers
+
+    async def servers(_agent, **_kw):
+        return [SimpleNamespace(id='s1', name='Outlook'), SimpleNamespace(id='s2', name='Linear')]
+
+    monkeypatch.setattr(registry, 'agent_servers', servers)
+    main = await _creator()
+    assert await _app_servers(main, ['read', 'app:outlook']) == ['s1']
+    assert await _app_servers(main, ['all']) == ['s1', 's2']
+    assert await _app_servers(main, ['read']) == []
+    assert await _app_servers(None, ['app:outlook']) == []

@@ -104,7 +104,7 @@ async def list_mcp_tools(query: str = '', server: str = '', *, parent: "Agent") 
     from cognitrix.mcp.client import get_dynamic_client
     from cognitrix.mcp.registry import SIGN_IN_NEEDED, matches, prepare, prepare_key
 
-    if not parent.mcp_servers:
+    if not parent.mcp_servers and not getattr(parent, 'all_tools', None):
         return ("This agent does not have permission to access any MCP servers. To use a connected app, "
                 "ask the person for it with Request Access (kind 'app').")
     servers = await _permitted(parent)

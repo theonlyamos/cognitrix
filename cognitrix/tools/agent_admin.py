@@ -67,12 +67,58 @@ def _pick_tools(creator: Any, wanted: list[str] | str | None) -> tuple[list[Any]
         wanted = [w for w in wanted.replace(',', ' ').split() if w]
     words = check(wanted) or ['read', 'web']
     # No known creator: nothing to hand on (never every tool).
-    held = list(getattr(creator, 'tools', None) or []) if creator is not None else []
+    from cognitrix.safety.permissions import tool_level
+
+    # Tools the creator has set to never are not its to hand on.
+    held = [t for t in (getattr(creator, 'tools', None) or [])
+            if tool_level(creator, getattr(t, 'name', '')) != 'deny'] if creator is not None else []
     may_edit = any(w in ('edit', 'code', 'all') for w in words)
     tools, missing = select(held, words, may_edit=may_edit)
     # select() keeps the creator's always-kept helpers; a set name the creator
     # has no tool of is reported, not silently dropped.
     return tools, missing
+
+
+def _carry_limits(creator: Any, tools: list[Any], current: dict[str, str] | None = None) -> dict[str, str]:
+    """Per-tool settings for an agent given ``tools`` by ``creator``: where the
+    creator's own setting for a tool is stricter (ask first, told, hand to the
+    person), the agent gets the creator's, as swarm workers do."""
+    from cognitrix.safety.permissions import tool_key, tool_level
+    from cognitrix.swarms.tool_sets import _STRICT
+
+    perms = dict(current or {})
+    if creator is None:
+        return perms
+    for given in tools:
+        name = str(getattr(given, 'name', '') or '')
+        theirs = tool_level(creator, name)
+        mine = next((lvl for key, lvl in perms.items() if tool_key(key) == tool_key(name)), 'auto')
+        if _STRICT.get(theirs, 1) > _STRICT.get(mine, 1):
+            perms = {k: v for k, v in perms.items() if tool_key(k) != tool_key(name)}
+            perms[name] = theirs
+    return perms
+
+
+async def _app_servers(creator: Any, wanted: list[str] | str | None) -> list[str]:
+    """Connection ids for the "app:<name>" words in ``wanted``, from the
+    connections the creator itself may use (every one for "all")."""
+    from cognitrix.mcp import registry
+    from cognitrix.swarms.tool_sets import check
+
+    if isinstance(wanted, str):
+        wanted = [w for w in wanted.replace(',', ' ').split() if w]
+    words = check(wanted)
+    apps = [w[4:].strip().lower() for w in words if w.startswith('app:') and w[4:].strip()]
+    if creator is None or not (apps or 'all' in words):
+        return []
+    refs: list[str] = []
+    for config in await registry.agent_servers(creator):
+        name = str(config.name or '').strip().lower()
+        if 'all' in words or any(name == a or name.startswith(a) for a in apps):
+            ref = str(config.id or config.name)
+            if ref not in refs:
+                refs.append(ref)
+    return refs
 
 
 def _folders(wanted: list[str] | None) -> list[dict[str, Any]] | None:
@@ -196,6 +242,7 @@ async def create_agent(name: str, description: str, tools: list[str] | None = No
         level = _level(parent, permission_level)
         picked_tools, missing = _pick_tools(parent, tools)
         default_folders = _folders(folders)
+        servers = await _app_servers(parent, tools)
         model_choice = _model(parent, model, kind, provider)
     except ValueError as exc:
         return ToolOutcome.failure('invalid_agent', str(exc))
@@ -221,6 +268,8 @@ async def create_agent(name: str, description: str, tools: list[str] | None = No
         description=description,
         tools=picked_tools,
         all_tools=False,
+        mcp_servers=servers,
+        tool_permissions=_carry_limits(parent, picked_tools),
         folders=default_folders,
         permission_level=level,
         owner_id=ctx.user_id,
@@ -317,6 +366,14 @@ async def update_agent(agent: str, description: str | None = None, instructions:
         new = [t for t in extra if _key(t.name) not in have]
         target.tools = [*target.tools, *new]
         if new:
+            # No way around the caller's own limits: a tool it must ask for
+            # stays ask-first on the agent it is given to, and the agent's
+            # overall level is never looser than the caller's.
+            target.tool_permissions = _carry_limits(parent, new, dict(target.tool_permissions or {}))
+            target.permission_level = _level(parent, str(getattr(target, 'permission_level', '') or 'auto'))
+            for ref in await _app_servers(parent, add_tools):
+                if ref not in (target.mcp_servers or []):
+                    target.mcp_servers = [*(target.mcp_servers or []), ref]
             changed.append(f'added {", ".join(t.name for t in new)}')
     if remove_tools:
         drop = {_key(n) for n in remove_tools}

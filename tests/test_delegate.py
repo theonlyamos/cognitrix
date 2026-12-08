@@ -156,3 +156,38 @@ def test_new_prompt_says_look_yourself_hand_over_the_doing():
     # The wording it replaces still upgrades untouched assistants.
     previous = _EARLIER_DEFAULT_PROMPTS[-1].replace('{user_name}', 'Ada')
     assert upgraded_default_prompt(previous) == prompt
+
+
+async def test_temporary_worker_only_changes_the_shared_folders(calls, monkeypatch, tmp_path):
+    import importlib
+
+    from cognitrix.common.folders import Folder
+    from cognitrix.tools.utils import (
+        ToolExecutionContext,
+        current_execution_context,
+        reset_execution_context,
+        set_execution_context,
+    )
+
+    mod = importlib.import_module('cognitrix.tools.delegate')
+    home, project = tmp_path / 'home', tmp_path / 'home' / 'project'
+    project.mkdir(parents=True)
+    seen = {}
+
+    async def spawn(**kw):
+        seen['folders'] = current_execution_context().folders
+        return SimpleNamespace(content='swarm started')
+
+    monkeypatch.setattr(mod, '_spawn_workers', spawn)
+    token = set_execution_context(ToolExecutionContext(
+        user_id='u1', folders=(Folder(str(home), 'write', 'Home', True),)))
+    try:
+        await _delegate(job='Translate the readme here. Send back the file name.', needs=['edit'],
+                        share_folders=[str(project)], parent=_agent('Main'))
+        # The caller's own turn is unchanged afterwards.
+        assert [f.writable for f in current_execution_context().folders] == [True]
+    finally:
+        reset_execution_context(token)
+    writable = [str(f.root) for f in seen['folders'] if f.writable]
+    assert writable == [str(project.resolve())]
+    assert any(not f.writable and str(f.root) == str(home.resolve()) for f in seen['folders'])

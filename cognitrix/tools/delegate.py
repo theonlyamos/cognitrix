@@ -210,7 +210,25 @@ async def delegate(job: str, needs: list[str] | None = None, agent: str = '', mo
         worker['model'] = model
     if effort:
         worker['effort'] = effort
-    result = await _spawn_workers(workers=[worker], title=_title(job), parent=parent)
+    token = None
+    if folders:
+        # The same sharing rule as Call Agent: the worker may change the
+        # folders named here, and only read the caller's others.
+        import dataclasses
+
+        from cognitrix.tools.misc import _shared_folders
+        from cognitrix.tools.utils import reset_execution_context, set_execution_context
+
+        share, why_not = _shared_folders(authority, folders)
+        if share is None:
+            return ToolOutcome.failure('cannot_share', f"Can't share those folders: {why_not or 'none of them are yours to change'}.")
+        if share.folders and not share.device:
+            token = set_execution_context(dataclasses.replace(authority, folders=tuple(share.folders)))
+    try:
+        result = await _spawn_workers(workers=[worker], title=_title(job), parent=parent)
+    finally:
+        if token is not None:
+            reset_execution_context(token)
     if mode == 'wait':
         note = ('Delegated to a temporary worker. It works in the background, so its answer arrives in this chat '
                 'when it is done, not as this result.')
