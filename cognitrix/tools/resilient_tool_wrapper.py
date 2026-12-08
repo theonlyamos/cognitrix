@@ -88,7 +88,10 @@ class ResilientToolManager:
                 said, said_token = step_evidence.listen()
                 # The window tools follow the agent into the person's linked browser
                 # when this call takes them there (cognitrix/browser/act.py, ``route``).
-                browser_token = await _follow_into_browser(tool.name, validated)
+                browser_token, left = await _follow_into_browser(tool.name, validated)
+                if left:
+                    step_evidence.heard(said, said_token)
+                    return ToolResult(success=False, error=left, attempts=attempt)
                 try:
                     remote = run_remote(tool, validated)
                     remote_text = await remote
@@ -214,20 +217,24 @@ Provide corrected parameters as valid JSON only. If unrecoverable, return {{"_un
 
 async def _follow_into_browser(tool_name: str, params: dict[str, Any]) -> Any:
     """Bind the person's linked browser to this call when the window tools are in it
-    now; a token for ``reset_execution_context``, or None."""
+    now. Returns a token for ``reset_execution_context`` (or None), and what to answer
+    instead of running the call ('' to run it): it was checked as work in a browser
+    tab, and the window tools have left the browser since."""
+    from cognitrix.browser import act
     try:
-        from cognitrix.browser import act
         if act.current_offer() is None:
-            return None
+            return None, ''
         from cognitrix.tools.utils import current_execution_context, set_execution_context
         ctx = current_execution_context()
         if getattr(ctx, 'browser', None) or getattr(ctx, 'device', None):
-            return None
+            return None, ''
         device = await act.route(tool_name, params)
         if not device:
-            return None
+            return None, ''
         import dataclasses
-        return set_execution_context(dataclasses.replace(ctx, browser=device))
+        return set_execution_context(dataclasses.replace(ctx, browser=device)), ''
+    except act.LeftBrowser as left:
+        return None, str(left)
     except Exception:
         logger.debug('Could not route the call to the linked browser', exc_info=True)
-        return None
+        return None, ''

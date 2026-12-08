@@ -470,6 +470,25 @@ def in_browser_turn(tool_name: Any = None, params: dict[str, Any] | None = None)
     return bool(tool_name and routed_browser(tool_name, params))
 
 
+class LeftBrowser(Exception):
+    """A call that was checked as work in a browser tab no longer goes to the browser."""
+
+
+LEFT_BROWSER = ("Error: Your window tools left the person's browser before this call ran (an earlier call in the "
+                "same batch moved them out), so it was not run. Call list_windows to see where you are, then "
+                'call again.')
+
+
+def checked_in_browser(tool_name: Any, params: dict[str, Any] | None) -> None:
+    """The safety check just treated this call as work in a tab of the person's browser
+    the window tools followed the agent into. Several calls of one batch are checked
+    before the first runs, and an earlier one can move the tools out again: ``route``
+    then refuses this one instead of letting it land on a real screen unchecked."""
+    offer = _offer.get()
+    if offer is not None and offer.get('key'):
+        offer.setdefault('checked', set()).add(_call_key(tool_name, params))
+
+
 def _own_sites(turn: dict[str, Any]) -> list[str]:
     """The sites sent with a call: the ones allowed for this chat or run only.
     A site the browser always allows is left to the browser's own list, read
@@ -550,6 +569,9 @@ async def run_in_browser(tool_name: str, params: dict[str, Any]) -> str | None:
         and time.time() - script_yes[1] < _PENDING_TTL_S
     conn = hub.get(device_id)
     name = (conn.name if conn else None) or 'The browser'
+    if tool_name == SCRIPT_TOOL and not script_ok:
+        # Not sent at all: an extension from before 0.4 doesn't know to refuse it.
+        return _refused('script_needs_ok', '', name, tool_name)
     if turn.get('stopped'):
         return _refused('stopped', '', name, tool_name)
     from cognitrix.tasks import evidence
@@ -634,7 +656,9 @@ async def look(window_id: int) -> tuple[str, bytes | None] | str:
 # sites, the ask-first steps, Stop in the tab.
 
 _BROWSER_WORDS = frozenset({'browser', 'my browser', 'person browser', 'persons browser', 'linked browser',
-                            'the browser', 'their browser', 'own browser', 'chrome', 'edge', 'my chrome'})
+                            'the browser', 'their browser', 'chrome', 'edge', 'my chrome'})
+# A ``computer`` that ends in "browser" but means the agent's own one, on its sandboxed computer.
+_OWN_BROWSER_WORDS = frozenset({'agent', 'agents', 'sandbox', 'sandboxed', 'your', 'own', 'its'})
 # Window tools, as their names read lower case with spaces.
 _WINDOW_KEYS = frozenset({*(name.lower() for name in BROWSER_TOOLS), 'show screenshot', 'run page script'})
 
@@ -645,13 +669,21 @@ def _tool_key(name: Any) -> str:
 
 def names_browser(value: Any) -> bool:
     """A window tool's ``computer`` naming the person's linked browser."""
-    text = str(value or '').strip().lower().replace('_', ' ').replace("'s", 's')
-    return text in _BROWSER_WORDS or (text.endswith(' browser') and len(text) < 40)
+    text = str(value or '').strip().lower().replace('_', ' ').replace('-', ' ').replace("'s", 's')
+    if text in _BROWSER_WORDS:
+        return True
+    # "the person's browser", "main computer browser"... but never the agent's own one.
+    return (text.endswith(' browser') and len(text) < 40
+            and not any(word in text.split() for word in _OWN_BROWSER_WORDS))
 
 
 _FILE_ENDINGS = frozenset({'exe', 'app', 'lnk', 'msi', 'bat', 'cmd', 'sh', 'txt', 'md', 'pdf', 'doc', 'docx',
                            'xls', 'xlsx', 'csv', 'ppt', 'pptx', 'png', 'jpg', 'jpeg', 'gif', 'svg', 'mp3', 'mp4',
-                           'zip', 'json', 'py', 'js', 'ts', 'html', 'htm', 'desktop', 'log', 'ini'})
+                           'zip', 'json', 'py', 'js', 'ts', 'html', 'htm', 'desktop', 'log', 'ini', 'yaml', 'yml',
+                           'xml', 'toml', 'cfg', 'conf', 'rtf', 'odt', 'ods', 'odp', 'tex', 'wav', 'mov', 'avi',
+                           'mkv', 'webp', 'bmp', 'ico', 'tar', 'gz', 'rar', 'jar', 'dll', 'bin', 'iso', 'dmg',
+                           'deb', 'rpm', 'apk', 'sql', 'db', 'cpp', 'java', 'php', 'css', 'tsx', 'jsx', 'ipynb',
+                           'epub', 'psd', 'rst', 'bak', 'tmp'})
 
 
 def is_web_address(target: Any) -> bool:
@@ -776,10 +808,16 @@ async def route(tool_name: Any, params: dict[str, Any] | None) -> str:
     offer = _offer.get()
     if not offer or _tool_key(tool_name) not in _WINDOW_KEYS:
         return ''
+    checked = offer.get('checked') or set()
+    call = _call_key(tool_name, params)
+    was_checked = call in checked
+    checked.discard(call)
     if _wanted(offer, tool_name, params) is False:
         await switch_back(offer)
         return ''
     device = routed_browser(tool_name, params)
+    if not device and was_checked:
+        raise LeftBrowser(LEFT_BROWSER)
     if device and not offer_browser_id(offer):
         await switch_to(offer, device)
     return device

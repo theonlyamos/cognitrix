@@ -56,7 +56,8 @@ def test_web_addresses_are_told_from_apps_and_files():
 
     for web in ('https://x.com', 'x.com', 'github.com/a/b', 'localhost:3000', 'www.bbc.co.uk/news'):
         assert is_web_address(web), web
-    for other in ('notepad', 'notepad.exe', 'Google Chrome', 'C:/Users/a', '/usr/bin/x', 'report.pdf', '1.2.3.4', ''):
+    for other in ('notepad', 'notepad.exe', 'Google Chrome', 'C:/Users/a', '/usr/bin/x', 'report.pdf', 'notes.yaml',
+                  'readme.rst', '1.2.3.4', ''):
         assert not is_web_address(other), other
 
 
@@ -83,6 +84,9 @@ def test_which_calls_go_to_the_browser():
             assert act.routed_browser('open_app', {'target': 'Notepad'}) == ''
             assert act.routed_browser('list_windows', {}) == ''  # nothing moved yet
             assert act.routed_browser('bash', {'computer': 'browser'}) == ''  # not a window tool
+            # The agent's own browser is not the person's.
+            assert act.routed_browser('list_windows', {'computer': 'agent browser'}) == ''
+            assert act.routed_browser('list_windows', {'computer': 'sandbox_browser'}) == ''
         finally:
             act.leave_offer(token)
     assert act.routed_browser('list_windows', {'computer': 'browser'}) == ''  # no linked browser offered
@@ -102,8 +106,8 @@ async def test_the_window_tools_follow_the_agent_in_and_out(linked):
     offer_token = act.enter_offer(offer)
     token = set_execution_context(ToolExecutionContext(user_id='u1', session_id='chat-9', agent_id='a1'))
     try:
-        assert await _follow_into_browser('List Windows', {}) is None  # not in the browser yet
-        bound = await _follow_into_browser('Open App', {'target': 'shop.example/orders'})
+        assert await _follow_into_browser('List Windows', {}) == (None, '')  # not in the browser yet
+        bound, _left = await _follow_into_browser('Open App', {'target': 'shop.example/orders'})
         assert bound is not None and current_execution_context().browser == linked.device_id
         assert act.in_browser_turn('open_app', {'target': 'shop.example'})
         assert await act.run_in_browser('Open App', {'target': 'shop.example/orders'}) == 'done'
@@ -111,21 +115,51 @@ async def test_the_window_tools_follow_the_agent_in_and_out(linked):
         call = linked.calls[-1]
         assert call['ctx']['session_id'] == 'chat-9' and call['ctx']['sites'] == ['shop.example']
         # It stays there for calls that don't say where.
-        bound = await _follow_into_browser('Click Element', {'window_id': 3, 'element': 4})
+        bound, _left = await _follow_into_browser('Click Element', {'window_id': 3, 'element': 4})
         assert current_execution_context().browser == linked.device_id
         assert act.turn_key() == offer['key']
         reset_execution_context(bound)
         # Opening an app moves the tools out, and the browser lets go of the tabs.
-        assert await _follow_into_browser('Open App', {'target': 'Notepad'}) is None
+        assert await _follow_into_browser('Open App', {'target': 'Notepad'}) == (None, '')
         assert act.offer_browser_id(offer) == ''
         assert [m['session_id'] for m in _turn_ends(linked)] == ['chat-9']
         assert not act.in_browser_turn('list_windows', {})
         # And naming it brings them back; naming the agent's own computer leaves again.
-        bound = await _follow_into_browser('List Windows', {'computer': 'browser'})
+        bound, _left = await _follow_into_browser('List Windows', {'computer': 'browser'})
         assert bound is not None
         reset_execution_context(bound)
-        assert await _follow_into_browser('List Windows', {'computer': 'agent'}) is None
+        assert await _follow_into_browser('List Windows', {'computer': 'agent'}) == (None, '')
         assert act.offer_browser_id(offer) == ''
+    finally:
+        reset_execution_context(token)
+        act.leave_offer(offer_token)
+        await act.switch_back(offer)
+
+
+async def test_a_call_checked_as_a_tab_is_not_run_on_a_real_screen_after_the_tools_left(linked):
+    """The calls of one batch are all checked before the first runs. One checked as work in a
+    browser tab must not land on the person's screen because an earlier call opened an app."""
+    from cognitrix.browser import act
+    from cognitrix.safety.destructive_ops import DestructiveOpDetector
+    from cognitrix.tools.resilient_tool_wrapper import _follow_into_browser
+    from cognitrix.tools.utils import ToolExecutionContext, reset_execution_context, set_execution_context
+
+    offer = _offer(linked.device_id, prefer=True)
+    offer_token = act.enter_offer(offer)
+    token = set_execution_context(ToolExecutionContext(user_id='u1', session_id='chat-9', agent_id='a1'))
+    try:
+        bound, _left = await _follow_into_browser('Open App', {'target': 'shop.example'})
+        reset_execution_context(bound)
+        click = {'window_id': 3, 'x': 10, 'y': 20}
+        # The batch [open Notepad, click] is checked while the tools are in the browser...
+        assert DestructiveOpDetector().analyze('click_in_window', click).categories == [act.TAB_CATEGORY]
+        # ...then Notepad opens, which moves them out, and the click is refused, not run.
+        assert await _follow_into_browser('Open App', {'target': 'Notepad'}) == (None, '')
+        bound, left = await _follow_into_browser('Click In Window', click)
+        assert bound is None and "left the person's browser" in left
+        # Called again, it is checked for where it really goes, and runs there.
+        assert DestructiveOpDetector().analyze('click_in_window', click).categories != [act.TAB_CATEGORY]
+        assert await _follow_into_browser('Click In Window', click) == (None, '')
     finally:
         reset_execution_context(token)
         act.leave_offer(offer_token)
@@ -144,7 +178,7 @@ async def test_a_step_in_the_browser_that_pays_is_still_asked_before_it_runs(lin
     try:
         risk = DestructiveOpDetector().analyze('open_app', {'target': 'https://shop.example'})
         assert risk.categories == [act.TAB_CATEGORY]  # the person's tab, not their screen
-        bound = await _follow_into_browser('Click Element', {'window_id': 1, 'element': 9, 'computer': 'browser'})
+        bound, _left = await _follow_into_browser('Click Element', {'window_id': 1, 'element': 9, 'computer': 'browser'})
         linked.replies.append({'ok': False, 'error': 'needs_ok', 'message': 'Press "Pay now" on shop.example'})
         assert 'needs the person' in await act.run_in_browser('Click Element', {'window_id': 1, 'element': 9})
         reset_execution_context(bound)

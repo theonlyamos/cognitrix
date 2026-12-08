@@ -529,6 +529,7 @@ class DestructiveOpDetector:
             # sends, pays, deletes or submits came back for their OK first
             # (cognitrix/browser/act.py): this is that step, asked again.
             from cognitrix.browser import act
+            act.checked_in_browser(tool_name, params)
             if name == 'run_page_script':
                 # Code in the person's own tab can press anything there as them, past the
                 # ask-first checks: every run is theirs to approve, with what it is for.

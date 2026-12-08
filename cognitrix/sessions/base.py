@@ -1409,8 +1409,10 @@ class Session(Model):
                             _browser_act.chat_sites(getattr(self, 'granted_access', None)), browsers,
                             prefer=not sandbox_choice(self.run_in_sandbox, agent)[0])
                         browser_offer_note = _browser_act.offer_prompt(browser_offer)
-                        # What a chat in the browser gets: Request Access for its sites, Run Page Script.
-                        extra = [t for t in (ToolManager.get_by_name(n) for n in _browser_act.tool_keys())
+                        # The rest of what a chat in the browser gets (Run Page Script, Show Screenshot).
+                        # Not Request Access: sites need no asking, and it would let the agent ask for more.
+                        extra = [t for t in (ToolManager.get_by_name(n) for n in _browser_act.tool_keys()
+                                             if n != 'request_access')
                                  if t is not None and t.name.lower() not in {str(x.name).lower() for x in agent.tools}]
                         if extra:
                             agent = agent.model_copy(update={'tools': [*agent.tools, *extra]})

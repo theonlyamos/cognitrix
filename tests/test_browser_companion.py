@@ -737,25 +737,43 @@ async def test_every_page_script_in_the_browser_is_asked_with_what_it_is_for(tab
     assert act.SCRIPT_CATEGORY in ALWAYS_ASK_CATEGORIES
     assert "didn't say what for" in act.script_details({'code': 'return 1'})
 
-    # Not approved: the browser is told so, and refuses.
-    tab.replies = [{'ok': False, 'error': 'script_needs_ok'}]
+    # Not approved: it is not even sent to the browser (an old extension would not refuse it).
+    sent = len(tab.calls)
     out = await act.run_in_browser('Run Page Script', dict(args))
-    assert tab.calls[-1]['ctx']['script_ok'] is False and 'approves' in out
+    assert len(tab.calls) == sent and 'approves' in out
     # Approved: that call runs once with the yes; the next one asks again.
     assert act.approve_script('run_page_script', dict(args))
-    tab.replies = [{'ok': True, 'text': 'Ran in the page.'}, {'ok': False, 'error': 'script_needs_ok'}]
+    tab.replies = [{'ok': True, 'text': 'Ran in the page.'}]
     assert 'Ran in the page' in await act.run_in_browser('Run Page Script', dict(args))
     assert tab.calls[-1]['ctx']['script_ok'] is True and tab.calls[-1]['args']['code'] == args['code']
-    await act.run_in_browser('Run Page Script', dict(args))
-    assert tab.calls[-1]['ctx']['script_ok'] is False
+    sent = len(tab.calls)
+    assert 'approves' in await act.run_in_browser('Run Page Script', dict(args))
+    assert len(tab.calls) == sent
     # A yes for one script is not a yes for another.
     act.approve_script('run_page_script', dict(args))
+    assert 'approves' in await act.run_in_browser('Run Page Script', {**args, 'code': 'document.body.innerHTML = ""'})
+    assert len(tab.calls) == sent
+    # The browser's own refusal (the yes went missing on the way) reads the same.
+    act.approve_script('run_page_script', dict(args))
     tab.replies = [{'ok': False, 'error': 'script_needs_ok'}]
-    await act.run_in_browser('Run Page Script', {**args, 'code': 'document.body.innerHTML = ""'})
-    assert tab.calls[-1]['ctx']['script_ok'] is False
+    assert 'approves' in await act.run_in_browser('Run Page Script', dict(args))
     # An extension from before still keeps its own list of sites.
+    act.approve_script('run_page_script', {'window_id': 3, 'code': 'return 1'})
     tab.replies = [{'ok': False, 'error': 'scripts_off:shop.example'}]
     assert 'out of date' in await act.run_in_browser('Run Page Script', {'window_id': 3, 'code': 'return 1'})
+
+
+def test_a_page_script_reads_as_its_purpose_then_its_code_wherever_it_is_asked():
+    from cognitrix.channels.service import _params_preview
+    from cognitrix.safety.approval_alerts import params_preview
+
+    args = {'window_id': 3, 'code': 'return document.title', 'purpose': 'Read the page title'}
+    for show in (params_preview, _params_preview):
+        assert show(args) == 'What for: Read the page title\nreturn document.title'
+        long = show({**args, 'code': 'x' * 5000})
+        assert long.startswith('What for: Read the page title') and 'whole script is on its card' in long
+        assert "didn't say" in show({'window_id': 3, 'code': 'return 1'})
+        assert show({'command': 'ls'}) in ('ls', '{\n "command": "ls"\n}')
 
 
 async def test_a_page_script_runs_only_after_the_person_says_yes_on_the_card(tab, monkeypatch):

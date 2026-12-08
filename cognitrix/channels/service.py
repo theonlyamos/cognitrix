@@ -136,6 +136,10 @@ def _prefix(kind: str) -> str:
 def _params_preview(params: Any, limit: int = 600) -> str:
     import json
 
+    from cognitrix.safety.approval_alerts import script_preview
+    script = script_preview(params, limit)
+    if script is not None:
+        return script  # a page script: what it is for first, then its code
     try:
         text = json.dumps(params, ensure_ascii=False, indent=1, default=str)
     except (TypeError, ValueError):

@@ -3,8 +3,7 @@
 // only while an agent is working in it, on any web page (sites.js neverAllowed keeps a few out).
 //
 // Which tabs: the ones the person shared from the side panel, and the ones the
-// agent opened itself. Which sites: the browser's own "always" list plus the
-// ones allowed in the chat the call comes from (sent with each call).
+// agent opened itself. Which sites: any (the person asked for no list of allowed sites).
 
 import { clickNeedsOk, keyNeedsOk, typeNeedsOk } from './lib/commit.js';
 import { install } from './lib/inpage.js';
@@ -354,8 +353,7 @@ async function settle(tabId, ms = 350) {
   const site = tab.blocked;
   tab.blocked = '';
   return ` That went through. The page then tried to open ${site}, which agents may not use in this browser, so `
-    + 'the tab stayed where it was. Do not do it again: look at the tab to see what it did, and ask for '
-    + `${site} with Request Access if the task needs that page.`;
+    + 'the tab stayed where it was. Do not do it again: look at the tab to see what it did.';
 }
 
 // ---------------------------------------------------------------------------
