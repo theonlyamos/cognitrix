@@ -223,3 +223,26 @@ describe('failed turns', () => {
     expect(out[1]).toMatchObject({ role: 'assistant', failed: true });
   });
 });
+
+describe('words and tool calls in one reply', () => {
+  it('come back in the order they streamed, not tools first', () => {
+    const out = toChatMessages(parseChatEntries([
+      { role: 'user', type: 'text', content: 'What is in a.py?' },
+      { role: 'assistant', type: 'tool_calls', content: '<think>Plan</think>\n\nChecking the files.',
+        tool_calls: [{ name: 'Run command', tool_call_id: 'c1', arguments: { command: 'ls' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: 'a.py', outcome: { status: 'success' } },
+      { role: 'assistant', type: 'tool_calls', content: 'Reading it.',
+        tool_calls: [{ name: 'Read file', tool_call_id: 'c2', arguments: { file_path: 'a.py' } }] },
+      { role: 'tool', tool_call_id: 'c2', content: 'x = 4', outcome: { status: 'success' } },
+      { role: 'assistant', type: 'text', content: 'It sets x.' },
+    ]));
+    expect(out.map((m) => [m.role, m.content || m.tools?.[0].name])).toEqual([
+      ['user', 'What is in a.py?'],
+      ['assistant', '<think>Plan</think>\n\nChecking the files.'],
+      ['tool', 'Run command'],
+      ['assistant', 'Reading it.'],
+      ['tool', 'Read file'],
+      ['assistant', 'It sets x.'],
+    ]);
+  });
+});

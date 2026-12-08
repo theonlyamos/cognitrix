@@ -19,6 +19,10 @@ const GUTTER = 'pt-0.5 font-mono text-[11px] tracking-[0.06em] break-words';
 
 const speaker = (name?: string) => (name ? name.toUpperCase() : 'AGENT');
 
+/** The model's reasoning (<think> blocks) is not part of what it said. */
+const said = (text: string) =>
+  text.replace(/<think>[\s\S]*?<\/think>/g, '').replace(/<think>[\s\S]*$/, '').trim();
+
 const isImageGenerationTool = (name: string) => (
   name.replace(/_/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase() === 'generate image'
 );
@@ -33,6 +37,8 @@ export function TranscriptView({ entries, live }: { entries: TranscriptEntry[]; 
           case 'user':
           case 'assistant': {
             const isUser = e.kind === 'user';
+            const content = isUser ? e.content : said(e.content);
+            if (!isUser && !content && !e.live && !e.filesMade?.length) return null;
             return (
               <div key={i} className={ROW}>
                 <div
@@ -43,18 +49,18 @@ export function TranscriptView({ entries, live }: { entries: TranscriptEntry[]; 
                 </div>
                 <div className="min-w-0">
                   {isUser ? (
-                    <div className="whitespace-pre-wrap break-words leading-relaxed">{e.content}</div>
+                    <div className="whitespace-pre-wrap break-words leading-relaxed">{content}</div>
                   ) : e.live ? (
                     <div className="whitespace-pre-wrap break-words leading-relaxed">
-                      {e.content}
+                      {content}
                       <span className="caret" />
                     </div>
                   ) : (
                     <div className="md break-words">
                       <Suspense fallback={
-                        <div className="whitespace-pre-wrap break-words leading-relaxed">{e.content}</div>
+                        <div className="whitespace-pre-wrap break-words leading-relaxed">{content}</div>
                       }>
-                        <MarkdownMessage content={e.content} />
+                        <MarkdownMessage content={content} />
                       </Suspense>
                     </div>
                   )}
@@ -73,8 +79,8 @@ export function TranscriptView({ entries, live }: { entries: TranscriptEntry[]; 
               <div key={i} className={ROW}>
                 <div className={cn(GUTTER, 'text-fg-dim')}>{speaker(e.name)}</div>
                 <div className="min-w-0 space-y-1.5">
-                  {e.content.trim() && (
-                    <div className="whitespace-pre-wrap break-words leading-relaxed">{e.content}</div>
+                  {said(e.content) && (
+                    <div className="whitespace-pre-wrap break-words leading-relaxed">{said(e.content)}</div>
                   )}
                   {e.tools.map((tool, toolIndex) => (
                     <div key={tool.id || toolIndex} className="space-y-2">
