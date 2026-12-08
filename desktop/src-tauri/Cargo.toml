@@ -1,6 +1,6 @@
 [package]
 name = "cognitrix-desktop"
-version = "0.7.22"
+version = "0.7.23"
 description = "Cognitrix desktop app"
 authors = ["theonlyamos"]
 license = "Apache-2.0"
