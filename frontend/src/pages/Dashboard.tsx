@@ -96,7 +96,6 @@ interface UsageSummary {
   prices_available: boolean;
   total: Totals;
   by_day: (Totals & { day: string })[];
-  by_model: (Totals & { provider: string; model: string })[];
 }
 
 const ACTIVE_RUN = new Set(['queued', 'running', 'cancelling']);
@@ -842,56 +841,6 @@ export default function Dashboard() {
                 )}
               </Card>
 
-              {/* Usage */}
-              <Card title={tr('ui.dashboard.usage14Days')} icon={Coins} action={<CardLink to="/settings/usage">{tr('ui.dashboard.details')}</CardLink>}>
-                {usage.loading && !usage.data ? (
-                  <Skeleton rows={2} />
-                ) : usage.error || !usage.data ? (
-                  <Quiet icon={Coins}>{tr('ui.dashboard.usageIsnTAvailableHere')}</Quiet>
-                ) : (
-                  <div className="p-4">
-                    <div className="flex items-baseline justify-between gap-2">
-                      <span className="text-[22px] font-semibold tabular-nums tracking-tight">{fmt(amount(usage.data.total))}</span>
-                      <span className="font-mono text-[10.5px] text-fg-dim">{tr('ui.dashboard.tokensTokens', { tokens: formatTokens(tokensOf(usage.data.total)) })}</span>
-                    </div>
-                    <ul className="mt-3 flex h-16 items-end gap-[3px]" aria-label={tr('ui.dashboard.usagePerDay')}>
-                      {(() => {
-                        const peak = Math.max(...days.map(amount), 0);
-                        return days.map((d, i) => (
-                          <li key={d.day} className="group flex h-full min-w-0 flex-1 items-end" title={`${d.day}: ${fmt(amount(d))}`}>
-                            <span className="sr-only">
-                              {d.day}: {fmt(amount(d))}
-                            </span>
-                            <span
-                              aria-hidden="true"
-                              className={cn('w-full rounded-[3px] transition-colors', i === days.length - 1 ? 'bg-accent' : 'bg-accent-ink/25 group-hover:bg-accent-ink/50 dark:bg-accent/45 dark:group-hover:bg-accent/80')}
-                              style={{ height: peak > 0 && amount(d) > 0 ? `${Math.max(6, (amount(d) / peak) * 100)}%` : '3px' }}
-                            />
-                          </li>
-                        ));
-                      })()}
-                    </ul>
-                    {usage.data.by_model.length > 0 && (
-                      <ul className="mt-4 space-y-2.5">
-                        {usage.data.by_model.slice(0, 3).map((m) => {
-                          const share = amount(usage.data!.total) > 0 ? amount(m) / amount(usage.data!.total) : 0;
-                          return (
-                            <li key={`${m.provider}:${m.model}`}>
-                              <div className="flex items-center justify-between gap-2 text-[12px]">
-                                <span className="truncate text-fg">{modelName(m.model)}</span>
-                                <span className="flex-none font-mono text-fg-dim">{Math.round(share * 100)}%</span>
-                              </div>
-                              <div className="mt-1 h-1 overflow-hidden rounded-full bg-panel-2">
-                                <div className="h-full rounded-full bg-accent-ink/70" style={{ width: `${Math.max(2, share * 100)}%` }} />
-                              </div>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    )}
-                  </div>
-                )}
-              </Card>
             </div>
           </div>
         </div>
