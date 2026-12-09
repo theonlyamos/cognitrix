@@ -1,5 +1,6 @@
 import type { ChatMessage, ToolArtifact } from '@/context/SessionContext';
 import { parseCard, type Card } from '@/lib/cards';
+import { parseLookedPage, type SentPage } from '@/lib/pageContent';
 import { parseFileRefs, type ProducedFileRef } from '@/lib/producedFiles';
 
 import { dateLocale, tr } from '@/lib/i18n';
@@ -15,7 +16,7 @@ export interface BackendChatEntry {
   content?: unknown;
   tool_calls?: { name?: string; arguments?: unknown; tool_call_id?: string | null }[];
   tool_call_id?: string | null;
-  outcome?: { status?: unknown; artifacts?: unknown; card?: unknown; files?: unknown };
+  outcome?: { status?: unknown; artifacts?: unknown; card?: unknown; files?: unknown; page?: unknown };
   artifact?: unknown;
   duration?: number;
   /** turn_timing: when the reply finished (ISO, UTC). Older rows lack it. */
@@ -41,6 +42,7 @@ export type TranscriptTool = {
   artifacts?: ToolArtifact[];
   card?: Card;
   files?: ProducedFileRef[];
+  page?: SentPage;
 };
 
 export type TranscriptEntry =
@@ -142,7 +144,7 @@ export function parseChatEntries(chat: BackendChatEntry[] | null | undefined): T
   const out: TranscriptEntry[] = [];
   // Tool results are separate `role: 'tool'` messages; index them by
   // tool_call_id so each tool call can carry its own result for display.
-  const resultsById: Record<string, { content: string; status: 'done' | 'error' | 'stopped'; artifacts?: ToolArtifact[]; card?: Card; files?: ProducedFileRef[] }> = {};
+  const resultsById: Record<string, { content: string; status: 'done' | 'error' | 'stopped'; artifacts?: ToolArtifact[]; card?: Card; files?: ProducedFileRef[]; page?: SentPage }> = {};
   for (const m of chat || []) {
     if (String(m.role || '').toLowerCase() === 'tool' && m.tool_call_id) {
       const outcomeStatus = m.outcome?.status;
@@ -156,6 +158,7 @@ export function parseChatEntries(chat: BackendChatEntry[] | null | undefined): T
         artifacts: safeArtifacts(m.outcome?.artifacts),
         card: parseCard(m.outcome?.card) ?? undefined,
         files: parseFileRefs(m.outcome?.files),
+        page: parseLookedPage(m.outcome?.page),
       };
     }
   }
@@ -220,6 +223,7 @@ export function parseChatEntries(chat: BackendChatEntry[] | null | undefined): T
             artifacts: result?.artifacts,
             ...(result?.card ? { card: result.card } : {}),
             ...(result?.files ? { files: result.files } : {}),
+            ...(result?.page ? { page: result.page } : {}),
           };
         }),
       });
@@ -296,6 +300,7 @@ export function toChatMessages(
             artifacts: t.artifacts,
             ...(t.card ? { card: t.card } : {}),
             ...(t.files ? { files: t.files } : {}),
+            ...(t.page ? { page: t.page } : {}),
           })),
         });
     }

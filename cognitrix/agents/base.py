@@ -304,6 +304,9 @@ async def _hide_saved_secrets(outcome: ToolOutcome) -> ToolOutcome:
     data['warnings'] = [redact(w, secrets_map) for w in data.get('warnings') or []]
     if data.get('error'):
         data['error']['message'] = redact(data['error']['message'], secrets_map)
+    if isinstance(data.get('page'), dict):
+        data['page'] = {**data['page'], 'title': redact(str(data['page'].get('title') or ''), secrets_map),
+                        'url': redact(str(data['page'].get('url') or ''), secrets_map)}
     return ToolOutcome.model_validate(data)
 
 

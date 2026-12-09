@@ -128,6 +128,9 @@ class ChatRun:
     on_finish: list[Callable[['ChatRun'], None]] = field(default_factory=list)
     # Messages the model has already read this turn, oldest first.
     read: list[InboxMessage] = field(default_factory=list)
+    # Messages handed to a coding agent CLI that hasn't said yet it took them
+    # (reserve/confirm/put_back): still waiting, and they count toward MAX_INBOX.
+    in_flight: list[InboxMessage] = field(default_factory=list)
     _changed: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
 
     @property
@@ -173,7 +176,7 @@ class ChatRun:
         text = (content or '').strip()
         if not text:
             raise ValueError('Message is empty')
-        if len(self.inbox) >= MAX_INBOX:
+        if len(self.inbox) + len(self.in_flight) >= MAX_INBOX:
             raise InboxFull('Too many messages are already waiting for this chat')
         message = InboxMessage(content=text[:MAX_INBOX_CHARS], source=source)
         self.inbox.append(message)
@@ -195,6 +198,27 @@ class ChatRun:
         self.read.extend(taken)
         return taken
 
+    def reserve(self) -> list[InboxMessage]:
+        """Everything waiting, oldest first, for a coding agent CLI to take: held
+        apart (not withdrawable, still counted and shown as waiting) until
+        ``confirm`` (it read them) or ``put_back`` (it didn't)."""
+        taken, self.inbox = self.inbox, []
+        self.in_flight.extend(taken)
+        return taken
+
+    def confirm(self, messages: list[InboxMessage]) -> None:
+        ids = {m.id for m in messages}
+        self.in_flight = [m for m in self.in_flight if m.id not in ids]
+        self.read.extend(messages)
+
+    def put_back(self, messages: list[InboxMessage]) -> None:
+        """Reserved messages the CLI didn't take: they wait again, first."""
+        if not messages:
+            return
+        ids = {m.id for m in messages}
+        self.in_flight = [m for m in self.in_flight if m.id not in ids]
+        self.inbox = [*messages, *self.inbox]
+
     def finish(self, terminal: dict[str, Any]) -> None:
         """Record the single terminal event and mark the run ended.
 
@@ -207,6 +231,8 @@ class ChatRun:
         if not self.running:
             return
         terminal = dict(terminal)
+        # Handed to a CLI that never said it took them: not known to be read.
+        self.inbox, self.in_flight = [*self.in_flight, *self.inbox], []
         # Notes that only mattered while this turn ran (someone waits for a
         # file it holds: the end of the turn frees the file anyway) never
         # start another turn.
@@ -243,7 +269,7 @@ class ChatRun:
             'started_at': self.started_at,
             'prompt': self.prompt,
             'history_len': self.history_len,
-            'inbox': [m.as_dict() for m in self.inbox],
+            'inbox': [m.as_dict() for m in (*self.in_flight, *self.inbox)],
         }
 
     async def follow(self, idle_timeout: float = 15.0) -> AsyncIterator[Any]:

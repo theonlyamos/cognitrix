@@ -1,4 +1,5 @@
 import { lazy, memo, Suspense, useEffect, useRef, useState } from 'react';
+import { BookmarkPlus, Check, Copy, GitBranch, LoaderCircle, Pencil, RefreshCw, Volume2, VolumeOff } from 'lucide-react';
 import { ArtifactPreview } from '@/components/ArtifactPreview';
 import { AnsweredQuestions, answeredSummary } from '@/components/AnsweredQuestions';
 import { ArtifactCard } from '@/components/artifacts/ArtifactCard';
@@ -55,7 +56,8 @@ interface ChatMessageRowProps {
   onPlaybook?: () => void;
   /** Say yes to the "Next step: …" a reply ends with (the latest reply only). */
   onNextStep?: (step: string) => void;
-  /** Tool call ids (comma separated) whose page card a later version in the same turn replaces. */
+  /** Tool call ids (comma separated) whose card a later one in the same turn replaces: a page
+   *  published again, or a page in the person's browser looked at again. */
   supersededCards?: string;
 }
 
@@ -73,7 +75,8 @@ function UserText({ content }: { content: string }) {
 }
 
 const actionClass =
-  'min-h-11 px-1 font-mono text-[10.5px] text-fg-dim transition-colors hover:text-fg md:min-h-0';
+  'inline-flex min-h-11 min-w-11 items-center justify-center rounded-md text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg focus-visible:text-fg md:min-h-0 md:min-w-0 md:p-1';
+const iconProps = { size: 14, strokeWidth: 1.75, 'aria-hidden': true } as const;
 
 /** Reasoning the model streamed inside <think> tags is not part of the answer. */
 export const withoutThinking = (text: string) =>
@@ -149,6 +152,8 @@ function CopyButton({ text }: { text: string }) {
     <button
       type="button"
       className={actionClass}
+      aria-label={copied ? tr('ui.chatMessageRow.copied') : tr('ui.chatMessageRow.copy')}
+      title={copied ? tr('ui.chatMessageRow.copied') : tr('ui.chatMessageRow.copy')}
       onClick={() => {
         void navigator.clipboard?.writeText(withoutThinking(text)).then(() => {
           setCopied(true);
@@ -156,7 +161,7 @@ function CopyButton({ text }: { text: string }) {
         }).catch(() => {});
       }}
     >
-      {copied ? tr('ui.chatMessageRow.copied') : tr('ui.chatMessageRow.copy')}
+      {copied ? <Check {...iconProps} className="text-accent-ink" /> : <Copy {...iconProps} />}
     </button>
   );
 }
@@ -166,15 +171,21 @@ function ListenButton({ id, text }: { id: string; text: string }) {
   const speech = useSpeechState();
   const mine = speech.id === id;
   const active = mine && speech.phase !== 'idle';
+  const loading = active && speech.phase === 'loading';
+  const label = active ? (loading ? tr('ui.chatMessageRow.loadingStop') : tr('ui.chatMessageRow.stop')) : tr('ui.chatMessageRow.listen');
   return (
     <>
       <button
         type="button"
-        className={actionClass}
+        className={cn(actionClass, active && 'text-accent-ink')}
         aria-pressed={active}
+        aria-label={label}
+        title={label}
         onClick={() => (active ? stopSpeaking() : void speakText(id, text))}
       >
-        {active ? (speech.phase === 'loading' ? tr('ui.chatMessageRow.loadingStop') : tr('ui.chatMessageRow.stop')) : tr('ui.chatMessageRow.listen')}
+        {loading ? <LoaderCircle {...iconProps} className="animate-spin" />
+          : active ? <VolumeOff {...iconProps} />
+          : <Volume2 {...iconProps} />}
       </button>
       {mine && speech.error && <span role="alert" className="font-mono text-[10.5px] text-danger-ink">{speech.error}</span>}
     </>
@@ -259,6 +270,8 @@ export const ChatMessageRow = memo(function ChatMessageRow({
               {tool.status === 'running' && isShowCard(tool.name) && <InfoCardPending />}
               {tool.status === 'done' && <AppCard toolName={tool.name} result={tool.result} />}
               {tool.status === 'done' && !!tool.files?.length && <FileCards files={tool.files} caption={tool.files[0].caption} />}
+              {/* The tab the agent looked at in the person's browser: the newest look at each page in a turn. */}
+              {tool.status === 'done' && tool.page && !supersededCards?.split(',').includes(tool.id || String(index)) && <SentPageCard page={tool.page} className="mt-0 max-w-md" />}
               {tool.artifacts?.map((artifact) => (
                 <ArtifactPreview
                   key={artifact.id}
@@ -404,22 +417,30 @@ export const ChatMessageRow = memo(function ChatMessageRow({
             </span>
           )}
           {reply.trim() && !(isLast && streaming) && (
-          <>
+          <span className="-ml-1 inline-flex flex-wrap items-center gap-0.5">
             <CopyButton text={message.content} />
             {!isUser && <ListenButton id={message.id} text={message.content} />}
             {isUser && onEdit && (
-              <button type="button" className={actionClass} onClick={() => onEdit(message)}>{tr('ui.chatMessageRow.edit')}</button>
+              <button type="button" className={actionClass} aria-label={tr('ui.chatMessageRow.edit')} title={tr('ui.chatMessageRow.edit')} onClick={() => onEdit(message)}>
+                <Pencil {...iconProps} />
+              </button>
             )}
             {!isUser && onRegenerate && (
-              <button type="button" className={actionClass} onClick={onRegenerate}>{tr('ui.chatMessageRow.regenerate')}</button>
+              <button type="button" className={actionClass} aria-label={tr('ui.chatMessageRow.regenerate')} title={tr('ui.chatMessageRow.regenerate')} onClick={onRegenerate}>
+                <RefreshCw {...iconProps} />
+              </button>
             )}
             {!isUser && onBranch && (
-              <button type="button" className={actionClass} title={tr('ui.chatMessageRow.startANewChatFrom')} onClick={() => onBranch(message)}>{tr('ui.chatMessageRow.branch')}</button>
+              <button type="button" className={actionClass} aria-label={tr('ui.chatMessageRow.branch')} title={`${tr('ui.chatMessageRow.branch')}: ${tr('ui.chatMessageRow.startANewChatFrom')}`} onClick={() => onBranch(message)}>
+                <GitBranch {...iconProps} />
+              </button>
             )}
             {!isUser && onPlaybook && (
-              <button type="button" className={actionClass} title={tr('ui.chatMessageRow.saveTheStepsThatWorked')} onClick={onPlaybook}>{tr('ui.chatMessageRow.saveAsPlaybook')}</button>
+              <button type="button" className={actionClass} aria-label={tr('ui.chatMessageRow.saveAsPlaybook')} title={`${tr('ui.chatMessageRow.saveAsPlaybook')}: ${tr('ui.chatMessageRow.saveTheStepsThatWorked')}`} onClick={onPlaybook}>
+                <BookmarkPlus {...iconProps} />
+              </button>
             )}
-          </>
+          </span>
           )}
         </div>
       )}

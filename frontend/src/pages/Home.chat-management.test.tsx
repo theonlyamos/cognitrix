@@ -87,7 +87,7 @@ describe('Home edit and regenerate', () => {
   it('regenerates the last reply by rewinding to the last question', async () => {
     renderHome();
     await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c1/chat'));
-    const regenerate = await screen.findAllByRole('button', { name: 'regenerate' });
+    const regenerate = await screen.findAllByRole('button', { name: 'Regenerate' });
     expect(regenerate).toHaveLength(1);
     await userEvent.click(regenerate[0]);
     await waitFor(() => expect(apiPost).toHaveBeenCalledWith(
@@ -103,7 +103,7 @@ describe('Home edit and regenerate', () => {
     renderHome();
     await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c1/chat'));
     const first = (await screen.findByText('First question')).closest('.group\\/msg') as HTMLElement;
-    await userEvent.click(within(first).getByRole('button', { name: 'edit' }));
+    await userEvent.click(within(first).getByRole('button', { name: 'Edit' }));
     const box = screen.getByLabelText('Message the agent');
     expect(box).toHaveValue('First question');
     expect(screen.getByText(/Editing an earlier message/)).toBeInTheDocument();
