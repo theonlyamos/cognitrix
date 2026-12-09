@@ -1414,6 +1414,9 @@ class LLMManager:
                 content = delta.content if hasattr(delta, 'content') else None
                 # Accumulate delta.tool_calls
                 delta_tc = getattr(delta, 'tool_calls', None) or []
+                if delta_tc:
+                    # Thinking ends where the first tool call starts.
+                    response.end_reasoning()
                 for dtc in delta_tc:
                     idx = getattr(dtc, 'index', None)
                     if idx is None and isinstance(dtc, dict):
@@ -1527,6 +1530,7 @@ class LLMManager:
             if reasoning:
                 llm_resp.add_reasoning_chunk(reasoning)
                 llm_resp.add_chunk(f'<think>{reasoning}</think>\n\n{content}')
+                llm_resp.thinking_embedded = True
             else:
                 llm_resp.add_chunk(content)
             if native_tool_calls:

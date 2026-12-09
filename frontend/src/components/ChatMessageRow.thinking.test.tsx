@@ -36,10 +36,10 @@ describe('thinking in a reply', () => {
 });
 
 describe('finished thinking', () => {
-  it('says how long the model thought when the time was saved', async () => {
+  it('says how long the model thought when the server timed it', async () => {
     render(
       <ChatMessageRow
-        message={{ id: 'a3', role: 'assistant', content: '<think>Weigh the sources</think>\n\nIn many cases, yes.', thinkingMs: 14_200 }}
+        message={{ id: 'a3', role: 'assistant', content: 'In many cases, yes.', thinking: 'Weigh the sources', thinkingMs: 14_200 }}
         isLast
         streaming={false}
       />,
@@ -50,10 +50,33 @@ describe('finished thinking', () => {
     expect(screen.getByText('Weigh the sources')).toBeTruthy();
   });
 
+  it('says only "Thinking" without a server time', () => {
+    render(
+      <ChatMessageRow
+        message={{ id: 'a5', role: 'assistant', content: '<think>Plan</think>\nDone.' }}
+        isLast
+        streaming={false}
+      />,
+    );
+    expect(screen.getByRole('button', { name: /^Thinking$/ })).toBeTruthy();
+    expect(screen.queryByText(/Thought for/)).toBeNull();
+  });
+
+  it('shows saved words as they are, even when they mention a think tag', () => {
+    render(
+      <ChatMessageRow
+        message={{ id: 'a6', role: 'assistant', content: 'Wrap it in a <think> tag.', thinking: 'Explain the tag' }}
+        isLast
+        streaming={false}
+      />,
+    );
+    expect(screen.getByText(/Wrap it in a <think> tag\./)).toBeTruthy();
+  });
+
   it('still shows the thinking of a step that went straight to its tools', () => {
     render(
       <ChatMessageRow
-        message={{ id: 'a4', role: 'assistant', content: '<think>Search first</think>\n\n', thinkingMs: 3000 }}
+        message={{ id: 'a4', role: 'assistant', content: '', thinking: 'Search first', thinkingMs: 3000 }}
         isLast={false}
         streaming={false}
       />,

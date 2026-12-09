@@ -12,6 +12,19 @@ logging.basicConfig(
 )
 logger = logging.getLogger('cognitrix.log')
 
+# Set by the provider adapters only; a JSON answer never overwrites them.
+_PROVIDER_FIELDS = frozenset({
+    'thinking', 'thinking_started', 'thinking_ms', 'thinking_embedded',
+    'chunks', 'reasoning_chunks', 'current_chunk', 'llm_response',
+})
+
+# Chat history keys kept for the chat window only: never part of a model
+# request, so never counted toward one either (tasks/accounting.py).
+DISPLAY_ONLY_KEYS = ('reasoning', 'reasoning_ms')
+THINKING_ENTRY = 'thinking'
+"""Chat history type of a round that only thought (no words, no tool calls)."""
+
+
 class LLMResponse(Model):
     """Class to handle llm responses (now expects JSON output)"""
     __table_name__ = 'llm_responses'
@@ -56,10 +69,15 @@ class LLMResponse(Model):
     task_description: str | None = None
     steps: list[str] | None = None
     reasoning: str | None = None
-    reasoning_started: float | None = None
+    thinking: str | None = None
+    """The provider's reasoning as it streamed. Kept apart from ``reasoning``,
+    which a JSON answer can set (see _parse_structure)."""
+    thinking_started: float | None = None
     """When the first reasoning chunk came (time.monotonic())."""
-    reasoning_ms: int | None = None
+    thinking_ms: int | None = None
     """How long the model thought before its first word or tool call."""
+    thinking_embedded: bool = False
+    """The adapter put the reasoning into the reply text in <think> tags."""
     name: str | None = None
     description: str | None = None
     tools: list[str] | None = None
@@ -84,29 +102,31 @@ class LLMResponse(Model):
 
     def add_reasoning_chunk(self, chunk: str):
         """Accumulate reasoning; caller sets current_chunk to incremental display."""
-        if self.reasoning_started is None:
-            self.reasoning_started = time.monotonic()
+        if self.thinking_started is None:
+            self.thinking_started = time.monotonic()
         self.reasoning_chunks.append(chunk)
         self.reasoning = (self.reasoning or '') + chunk
+        self.thinking = (self.thinking or '') + chunk
 
     def end_reasoning(self) -> None:
-        """Note how long the model thought, once: at its first word, or when
-        the reply ends in tool calls with no words at all."""
-        if self.reasoning_started is not None and self.reasoning_ms is None:
-            self.reasoning_ms = int((time.monotonic() - self.reasoning_started) * 1000)
+        """Note how long the model thought, once: at its first word or the
+        start of its first tool call, whichever comes first."""
+        if self.thinking_started is not None and self.thinking_ms is None:
+            self.thinking_ms = int((time.monotonic() - self.thinking_started) * 1000)
 
     def saved_reasoning(self) -> dict[str, Any]:
         """The reasoning to save with this reply's chat entry, so a reloaded chat
-        still shows it. Empty when the reply text already holds it in <think>
-        tags (the non-streaming paths) or there was none. Saved apart from the
-        content: what goes back to the model is only the content."""
-        text = (self.reasoning or '').strip()
-        if not text or '<think>' in (self.llm_response or ''):
+        still shows it. Empty when the adapter already put it in the reply text
+        (the non-streaming paths) or there was none. Saved apart from the
+        content: what goes back to the model is only the content (see
+        DISPLAY_ONLY_KEYS)."""
+        text = (self.thinking or '').strip()
+        if not text or self.thinking_embedded:
             return {}
         self.end_reasoning()
         out: dict[str, Any] = {'reasoning': text}
-        if self.reasoning_ms:
-            out['reasoning_ms'] = self.reasoning_ms
+        if self.thinking_ms:
+            out['reasoning_ms'] = self.thinking_ms
         return out
 
     def parse_llm_response(self):
@@ -142,7 +162,7 @@ class LLMResponse(Model):
                 # Map JSON fields to attributes (tool_calls come from the native
                 # provider path, not content).
                 for key, value in data.items():
-                    if key in ('tool_call', 'tool_calls'):
+                    if key in ('tool_call', 'tool_calls') or key in _PROVIDER_FIELDS:
                         continue
                     setattr(self, key, value)
                 self.result = data.get('result') or data.get('response') or self.result

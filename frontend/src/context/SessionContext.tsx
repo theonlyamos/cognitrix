@@ -51,7 +51,10 @@ export interface ChatMessage {
   failed?: boolean;
   /** The turn's final reply: the files the turn made (shelf and picked results). */
   filesMade?: ProducedFileRef[];
-  /** How long the model thought before this reply (ms), when it was saved. */
+  /** The model's thinking for this reply, saved apart from its words (older
+   *  and coding agent CLI replies keep theirs inline in <think> tags). */
+  thinking?: string;
+  /** How long the model thought before this reply (ms), as the server timed it. */
   thinkingMs?: number;
 }
 
@@ -77,6 +80,8 @@ interface SessionContextType {
   clearMessages: () => void;
   /** A turn ended: stamp its final reply with how long it took. */
   markTurnDuration: () => void;
+  /** The server's time for the thinking of the reply being written now. */
+  markThinkingTime: (ms: number) => void;
   setMessages: (messages: ChatMessage[]) => void;
   setAgentId: (agentId: string | null) => void;
   setIsStreaming: (isStreaming: boolean) => void;
@@ -262,6 +267,17 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
+  const markThinkingTime = useCallback((ms: number) => {
+    if (!Number.isFinite(ms) || ms < 0) return;
+    // It comes right after the reply's first words (or before its tools): the
+    // reply it times is the last row.
+    setMessagesState(prev => {
+      const last = prev[prev.length - 1];
+      if (!last || last.role !== 'assistant' || last.thinkingMs === ms) return prev;
+      return [...prev.slice(0, -1), { ...last, thinkingMs: ms }];
+    });
+  }, []);
+
   const attachFilesMade = useCallback((files: ProducedFileRef[]) => {
     if (!files.length) return;
     setMessagesState(prev => {
@@ -299,6 +315,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       failRunningTools,
       clearMessages,
       markTurnDuration,
+      markThinkingTime,
       setMessages: setMessagesState,
       setAgentId,
       setIsStreaming,

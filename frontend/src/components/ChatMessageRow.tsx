@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useState } from 'react';
 import { BookmarkPlus, Check, Copy, GitBranch, LoaderCircle, Pencil, RefreshCw, Volume2, VolumeOff } from 'lucide-react';
 import { ArtifactPreview } from '@/components/ArtifactPreview';
 import { AnsweredQuestions, answeredSummary } from '@/components/AnsweredQuestions';
@@ -103,22 +103,12 @@ const fmtThought = (ms: number) => (ms < 60_000 ? `${Math.max(1, Math.round(ms /
  */
 function ThinkingBlock({ text, live, ms }: { text: string; live: boolean; ms?: number }) {
   const [open, setOpen] = useState(false);
-  // Timed here while it streams; a reloaded reply brings its saved time.
-  const started = useRef<number | null>(live ? Date.now() : null);
-  const [timed, setTimed] = useState<number | undefined>(undefined);
-  useEffect(() => {
-    if (live) {
-      if (started.current === null) started.current = Date.now();
-    } else if (started.current !== null) {
-      setTimed(Date.now() - started.current);
-      started.current = null;
-    }
-  }, [live]);
-  const took = ms ?? timed;
+  // The time comes from the server, so a page that joined mid-reply shows
+  // the whole of it; without one the line just says "Thinking".
   const label = live
     ? tr('ui.home.thinking')
-    : took !== undefined && took >= 1000
-      ? tr('ui.chatMessageRow.thoughtFor', { time: fmtThought(took) })
+    : ms !== undefined && ms >= 1000
+      ? tr('ui.chatMessageRow.thoughtFor', { time: fmtThought(ms) })
       : tr('ui.chatMessageRow.thoughtProcess');
   return (
     <div className="mb-2">
@@ -155,7 +145,7 @@ function CopyButton({ text }: { text: string }) {
       aria-label={copied ? tr('ui.chatMessageRow.copied') : tr('ui.chatMessageRow.copy')}
       title={copied ? tr('ui.chatMessageRow.copied') : tr('ui.chatMessageRow.copy')}
       onClick={() => {
-        void navigator.clipboard?.writeText(withoutThinking(text)).then(() => {
+        void navigator.clipboard?.writeText(text).then(() => {
           setCopied(true);
           window.setTimeout(() => setCopied(false), 1500);
         }).catch(() => {});
@@ -303,9 +293,13 @@ export const ChatMessageRow = memo(function ChatMessageRow({
 
   const isUser = message.role === 'user';
   // What the model wrote for the person, without its reasoning.
-  const reply = isUser ? message.content : withoutThinking(message.content);
+  // A reply whose thinking was saved apart holds only its words: shown as they
+  // are, even when they mention a <think> tag.
+  const reply = isUser || message.thinking ? message.content : withoutThinking(message.content);
   const filesMade = !isUser ? message.filesMade ?? [] : [];
-  const reasoning = isUser ? '' : thinkingText(message.content);
+  // Saved apart from the words (API replies), or inline in <think> tags
+  // (streaming now, coding agent CLIs, older chats).
+  const reasoning = isUser ? '' : message.thinking?.trim() || thinkingText(message.content);
   // A step that only thought before its tool calls still shows its thinking.
   if (message.role === 'assistant' && !reply && !reasoning.trim() && !(isLast && streaming) && !filesMade.length) return null;
   // Still inside a <think> block: the reasoning is what's streaming now.
@@ -418,7 +412,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
           )}
           {reply.trim() && !(isLast && streaming) && (
           <span className="-ml-1 inline-flex flex-wrap items-center gap-0.5">
-            <CopyButton text={message.content} />
+            <CopyButton text={reply} />
             {!isUser && <ListenButton id={message.id} text={message.content} />}
             {isUser && onEdit && (
               <button type="button" className={actionClass} aria-label={tr('ui.chatMessageRow.edit')} title={tr('ui.chatMessageRow.edit')} onClick={() => onEdit(message)}>

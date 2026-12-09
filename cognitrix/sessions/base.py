@@ -16,6 +16,7 @@ from cognitrix.db import Model
 from cognitrix.errors import ExecutionControlError
 from cognitrix.providers.base import LLMResponse
 from cognitrix.safety.approval_gate import OPERATION_BLOCKED_PREFIX
+from cognitrix.utils.llm_response import THINKING_ENTRY
 
 # from cognitrix.teams.base import Team
 
@@ -1858,9 +1859,17 @@ class Session(Model):
 
                         async_iter = _single_resp()
 
+                    timed_thinking: set[int] = set()
                     async for response in async_iter:  # type: ignore[misc]
                         if shown_text is not None:
                             shown_text.add(response.current_chunk)
+                        thought_ms = getattr(response, 'thinking_ms', None)
+                        if (stream and interface != 'cli' and thought_ms is not None
+                                and id(response) not in timed_thinking):
+                            # The server's own time, so a page that joined mid-reply
+                            # (or replays the run) still shows how long it thought.
+                            timed_thinking.add(id(response))
+                            await output({'type': 'thinking_time', 'ms': thought_ms})
                         if stream:
                             if interface == 'cli':
                                 output(f"{response.current_chunk}", end="")
@@ -2162,6 +2171,14 @@ class Session(Model):
                         and not self.__dict__.get('_empty_nudged') and record_history
                     ):
                         self.__dict__['_empty_nudged'] = True
+                        if shown_text is None and response.saved_reasoning():
+                            # It thought but said nothing: keep the thinking the
+                            # chat showed. Its own entry type, which no provider
+                            # formatter sends back to the model.
+                            self.update_history({
+                                'role': 'assistant', 'name': agent.name, 'type': THINKING_ENTRY,
+                                'content': '', **response.saved_reasoning(),
+                            })
                         self.update_history({
                             'role': 'User', 'type': 'text',
                             'content': '[System: your last reply was empty. Continue the task, '

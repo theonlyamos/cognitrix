@@ -449,6 +449,9 @@ async def stream(
             elif kind == 'content_block_start':
                 block = event.content_block
                 if block.type == 'tool_use':
+                    # Thinking ends where the first tool call starts, not
+                    # after its arguments are written.
+                    response.end_reasoning()
                     calls[event.index] = {'id': block.id, 'name': block.name, 'json': ''}
             elif kind == 'content_block_delta':
                 delta = event.delta

@@ -47,8 +47,8 @@ export type TranscriptTool = {
 
 export type TranscriptEntry =
   | { kind: 'user'; content: string; steered?: boolean; at?: string }
-  | { kind: 'assistant'; content: string; name?: string; live?: boolean; at?: string; durationMs?: number; filesMade?: ProducedFileRef[]; failed?: boolean; thinkingMs?: number }
-  | { kind: 'tool_calls'; content: string; name?: string; tools: TranscriptTool[]; thinkingMs?: number }
+  | { kind: 'assistant'; content: string; name?: string; live?: boolean; at?: string; durationMs?: number; filesMade?: ProducedFileRef[]; failed?: boolean; thinking?: string; thinkingMs?: number }
+  | { kind: 'tool_calls'; content: string; name?: string; tools: TranscriptTool[]; thinking?: string; thinkingMs?: number }
   | { kind: 'tool_result'; content: string }
   | { kind: 'image'; artifact: ToolArtifact }
   | { kind: 'timing'; label: string; tokens?: string }
@@ -180,12 +180,13 @@ export function parseChatEntries(chat: BackendChatEntry[] | null | undefined): T
   for (const m of chat || []) {
     const role = String(m.role || '').toLowerCase();
     const type = m.type || '';
-    // Reasoning saved apart from the reply goes back in <think> tags, the
-    // way it streamed, so the reloaded chat shows the same folded block.
+    const content = asText(m.content);
+    // Thinking saved apart from the reply stays apart: the folded block shows
+    // it, while copy, export, read-aloud and Chill use only the words.
     const reasoning = role === 'assistant' && typeof m.reasoning === 'string' ? m.reasoning.trim() : '';
-    const content = reasoning ? `<think>${reasoning}</think>\n\n${asText(m.content)}` : asText(m.content);
-    const thought = reasoning && typeof m.reasoning_ms === 'number' && m.reasoning_ms > 0
-      ? { thinkingMs: m.reasoning_ms } : {};
+    const thought = reasoning
+      ? { thinking: reasoning, ...(typeof m.reasoning_ms === 'number' && m.reasoning_ms > 0 ? { thinkingMs: m.reasoning_ms } : {}) }
+      : {};
 
     if (role === 'user' && type === 'summary') {
       out.push({ kind: 'summary', content });
@@ -228,7 +229,8 @@ export function parseChatEntries(chat: BackendChatEntry[] | null | undefined): T
         }),
       });
     } else if (role === 'assistant') {
-      if (content.trim()) out.push({ kind: 'assistant', content, name: m.name || undefined, ...thought, ...(m.turn_error ? { failed: true } : {}) });
+      // A round that only thought (type 'thinking') has no words, only its thinking.
+      if (content.trim() || reasoning) out.push({ kind: 'assistant', content, name: m.name || undefined, ...thought, ...(m.turn_error ? { failed: true } : {}) });
     } else if (role === 'tool') {
       if (!m.tool_call_id || !pairedResultIds.has(m.tool_call_id)) {
         out.push({ kind: 'tool_result', content });
@@ -279,13 +281,20 @@ export function toChatMessages(
         ...(e.durationMs !== undefined ? { durationMs: e.durationMs } : {}),
         ...(e.filesMade ? { filesMade: e.filesMade } : {}),
         ...(e.failed ? { failed: true } : {}),
+        ...(e.thinking ? { thinking: e.thinking } : {}),
         ...(e.thinkingMs ? { thinkingMs: e.thinkingMs } : {}),
       });
     }
     else if (e.kind === 'tool_calls') {
       // The assistant's preamble (if any) first, then the tools it invoked as a
       // chip row — matches how the live stream renders a tool round.
-      if (e.content.trim()) out.push({ id: `hist-${out.length}`, role: 'assistant', content: e.content, ...who(e.name), ...(e.thinkingMs ? { thinkingMs: e.thinkingMs } : {}) });
+      if (e.content.trim() || e.thinking) {
+        out.push({
+          id: `hist-${out.length}`, role: 'assistant', content: e.content, ...who(e.name),
+          ...(e.thinking ? { thinking: e.thinking } : {}),
+          ...(e.thinkingMs ? { thinkingMs: e.thinkingMs } : {}),
+        });
+      }
       if (e.tools.length)
         out.push({
           id: `hist-${out.length}`,
