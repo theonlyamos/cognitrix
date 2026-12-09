@@ -180,6 +180,10 @@ class _CliSteering:
         text = STEER_NOTE + '\n\n'.join(m.content for m in messages)
         try:
             sent = bool(await send(text))
+        except asyncio.CancelledError:
+            # Stopped mid-hand-over: they wait again, so the turn's end returns them unsent.
+            run.put_back(messages)
+            raise
         except Exception:  # noqa: BLE001 - they wait for the turn's end instead
             logger.warning('Could not hand a message to the coding agent mid-turn', exc_info=True)
             sent = False

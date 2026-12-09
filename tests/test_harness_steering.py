@@ -372,3 +372,28 @@ async def test_the_chat_saves_a_delivered_message_where_the_cli_read_it(monkeypa
         assert delivered and delivered[0]['ids'] == [run.read[0].id]
     finally:
         chat_runs.current_run.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_a_message_stopped_mid_hand_over_is_not_lost():
+    from cognitrix.sessions import runs as chat_runs
+    from cognitrix.sessions.base import Session, _CliSteering
+
+    session = Session(agent_id='a1')
+    run = chat_runs.ChatRun(user_key='u', agent_id='a1', session_id=str(session.id), steerable=True)
+    run.steer('Wait for me.')
+    token = chat_runs.current_run.set(run)
+    try:
+        async def stopped(_text):
+            raise asyncio.CancelledError
+
+        async def output(_event):
+            pass
+
+        steering = _CliSteering(session, object(), 'web', output, {}, None)
+        with pytest.raises(asyncio.CancelledError):
+            await steering.deliver(stopped)
+        run.finish({'type': 'turn_stopped', 'content': ''})
+        assert [m['content'] for m in run.unsent] == ['Wait for me.']
+    finally:
+        chat_runs.current_run.reset(token)
