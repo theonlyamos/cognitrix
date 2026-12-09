@@ -1,22 +1,26 @@
 """Messages the person sends while a coding agent CLI works reach the CLI
 mid-turn (steering), not only when its turn ends.
 
-Claude Code reads them on its stdin (stream-json, kept open until its turn
-ends), Codex gets them with app-server ``turn/steer``, and the ACP CLIs have
-their prompt stopped between tool calls and go on with the message."""
+Claude Code reads them on its stdin (stream-json, kept open while it works)
+and replays each as it reads it; Codex gets them with app-server
+``turn/steer``; the ACP CLIs have their prompt stopped between tool calls and
+go on with the message. A message counts as read only once the CLI shows it
+took it; otherwise it waits again for the turn's end."""
 
 import asyncio
 import json
+import os
+import stat
+import sys
 import textwrap
 
 import pytest
 
-from cognitrix.common.folders import WRITE, Folder
+from cognitrix.common.folders import READ, WRITE, Folder
 from cognitrix.common.process_security import HostProcessMode
 from cognitrix.providers import harness as h
 from cognitrix.providers import harness_rpc as rpc
 from cognitrix.providers.base import STEER_NOTE
-from tests.test_harness import fake_claude  # noqa: F401 - fixture
 from tests.test_harness_rpc import FAKE_ACP, FAKE_CODEX, _launcher, _turn
 
 
@@ -29,24 +33,115 @@ def workdir(tmp_path, monkeypatch):
 
 
 class StubSteer:
-    """What the chat hands the CLI (sessions/base.py _CliSteering), recorded."""
+    """What the chat hands the CLI (sessions/base.py _CliSteering), recorded.
 
-    def __init__(self, *messages: str):
+    Each argument is one message waiting. ``one_at_a_time``: the next waits
+    until the one before was read (a person writing again after seeing it)."""
+
+    def __init__(self, *messages: str, one_at_a_time: bool = False):
         self.messages = list(messages)
-        self.sent: list[str] = []
-        self.refused = 0
+        self.one_at_a_time = one_at_a_time
+        self.out: list[list[str]] = []
+        self.read: list[str] = []
+        self.refused: list[str] = []
 
     def waiting(self) -> bool:
-        return bool(self.messages)
+        return bool(self.messages) and not (self.one_at_a_time and self.out)
 
-    async def deliver(self, send) -> int:
-        text = STEER_NOTE + '\n\n'.join(self.messages)
-        if not await send(text):
-            self.refused += 1
-            return 0
-        self.sent.append(text)
-        taken, self.messages = len(self.messages), []
-        return taken
+    def take(self):
+        if not self.messages:
+            return None
+        taken = [self.messages.pop(0)] if self.one_at_a_time else self.messages[:]
+        if not self.one_at_a_time:
+            self.messages = []
+        self.out.append(taken)
+        return taken, STEER_NOTE + '\n\n'.join(taken)
+
+    def refuse(self, messages):
+        self.out.remove(messages)
+        self.refused += messages
+        self.messages = [*messages, *self.messages]
+
+    async def confirm(self, messages):
+        self.out.remove(messages)
+        self.read += messages
+
+
+# --- Claude Code ----------------------------------------------------------------------
+
+FAKE_CLAUDE = textwrap.dedent('''\
+    import json, os, sys, time
+    log = open(os.environ['FAKE_LOG'], 'a')
+    mode = os.environ.get('FAKE_MODE', 'fold')
+    def out(o):
+        print(json.dumps(o), flush=True)
+    def take():
+        line = sys.stdin.readline()
+        m = json.loads(line)
+        text = m['message']['content'][0]['text']
+        # --replay-user-messages: what it reads comes back as it reads it.
+        out({'type': 'user', 'message': {'role': 'user', 'content': m['message']['content']}, 'isReplay': True})
+        return text
+    def say(text):
+        out({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': text}}})
+    def tool(cid):
+        out({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': cid, 'name': 'Bash', 'input': {'command': 'make'}}]}})
+    def done(cid):
+        out({'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': cid, 'content': 'built'}]}})
+    def result(text, usage, model_usage):
+        out({'type': 'result', 'subtype': 'success', 'session_id': 'sess-1', 'result': text, 'usage': usage,
+             'modelUsage': model_usage})
+    log.write(json.dumps({'argv': sys.argv[1:]}) + '\\n'); log.flush()
+    first = take()
+    out({'type': 'system', 'subtype': 'init', 'session_id': 'sess-1', 'model': 'claude-sonnet-5-5'})
+    if mode == 'noack':
+        # Reads the request, then fails (signed out) without reading what came next.
+        tool('n1')
+        time.sleep(1.5)
+        out({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True, 'session_id': 'sess-1',
+             'result': 'Not logged in', 'usage': {}})
+        sys.exit(1)
+    tool('s1')
+    if mode == 'fold':
+        steer = take()
+        done('s1')
+        say('Heard: ' + steer.splitlines()[-1])
+        result('done', {'input_tokens': 10, 'output_tokens': 2},
+               {'claude-sonnet-5-5': {'inputTokens': 10, 'outputTokens': 2}})
+    else:  # 'late': the message is read only after this turn ends, as one more turn
+        time.sleep(1.2)  # Cognitrix writes the message meanwhile; it waits in the pipe
+        done('s1')
+        say('First answer.')
+        result('First answer.', {'input_tokens': 5, 'output_tokens': 1},
+               {'claude-sonnet-5-5': {'inputTokens': 5, 'outputTokens': 1}})
+        steer = take()
+        tool('s2')
+        again = take()  # a second message, sent while this second turn works
+        done('s2')
+        # No streamed text this time: the answer is only in the result.
+        result('Second answer: ' + steer.splitlines()[-1] + ' / ' + again.splitlines()[-1],
+               {'input_tokens': 9, 'output_tokens': 3},
+               {'claude-sonnet-5-5': {'inputTokens': 14, 'outputTokens': 4}})  # the process's running total
+    rest = sys.stdin.read()  # until Cognitrix closes stdin
+    log.write(json.dumps({'eof': True, 'rest': rest}) + '\\n')
+''')
+
+
+@pytest.fixture
+def fake_claude(tmp_path, monkeypatch):
+    script = tmp_path / 'fake_claude.py'
+    script.write_text(FAKE_CLAUDE)
+    if os.name == 'nt':
+        launcher = tmp_path / 'claude.cmd'
+        launcher.write_text(f'@"{sys.executable}" "{script}" %*\n')
+    else:
+        launcher = tmp_path / 'claude'
+        launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
+        launcher.chmod(launcher.stat().st_mode | stat.S_IEXEC)
+    log = tmp_path / 'calls.jsonl'
+    monkeypatch.setenv('COGNITRIX_CLAUDE_CODE_PATH', str(launcher))
+    monkeypatch.setenv('FAKE_LOG', str(log))
+    return log
 
 
 async def _claude_turn(folder, messages, steer=None):
@@ -64,51 +159,98 @@ async def _claude_turn(folder, messages, steer=None):
         h.turn.reset(token)
 
 
-# --- Claude Code ----------------------------------------------------------------------
+def _log(path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
 
-def test_claude_code_reads_a_message_sent_while_it_works(workdir, fake_claude, tmp_path, monkeypatch):  # noqa: F811
-    monkeypatch.setenv('FAKE_STEER', '1')
+
+def test_claude_code_reads_a_message_sent_while_it_works(workdir, fake_claude, tmp_path):
     folder = Folder(str(tmp_path), WRITE, 'work', True)
     steer = StubSteer('Use the release build.')
-    shown, last = asyncio.run(_claude_turn(folder, [{'role': 'user', 'content': 'Build it'}], steer))
+    _shown, last = asyncio.run(_claude_turn(folder, [{'role': 'user', 'content': 'Build it'}], steer))
     assert last.error is None, last.error
     # Read in the same turn, after the tool call it was in: the reply answers it.
     assert 'Heard: Use the release build.' in last.llm_response
-    assert steer.sent and steer.sent[0].startswith(STEER_NOTE)
-    logged = [json.loads(line) for line in fake_claude.read_text().splitlines()]
-    call, end = logged[0], logged[-1]
-    assert call['argv'][call['argv'].index('--input-format') + 1] == 'stream-json'
+    assert steer.read == ['Use the release build.'] and steer.refused == []
+    logged = _log(fake_claude)
+    argv = logged[0]['argv']
+    assert argv[argv.index('--input-format') + 1] == 'stream-json' and '--replay-user-messages' in argv
     # stdin was closed once its turn ended, so it exited instead of waiting.
-    assert end == {'steer': steer.sent[0], 'eof': True, 'rest': ''}
+    assert logged[-1] == {'eof': True, 'rest': ''}
 
 
-def test_a_steered_turn_still_resumes_next_time(workdir, fake_claude, tmp_path, monkeypatch):  # noqa: F811
-    monkeypatch.setenv('FAKE_STEER', '1')
+def test_a_message_it_never_read_waits_again(workdir, fake_claude, tmp_path, monkeypatch):
+    # Written to its stdin, then it failed before reading it: not delivered.
+    monkeypatch.setenv('FAKE_MODE', 'noack')
     folder = Folder(str(tmp_path), WRITE, 'work', True)
-    asyncio.run(_claude_turn(folder, [{'role': 'user', 'content': 'Build it'}], StubSteer('Release build.')))
-    monkeypatch.delenv('FAKE_STEER')
-    # The chat now has the steered message as one of the person's.
-    later = [{'role': 'user', 'content': 'Build it'}, {'role': 'user', 'content': STEER_NOTE + 'Release build.'},
-             {'role': 'assistant', 'content': 'Heard it.'}, {'role': 'user', 'content': 'Now test it'}]
-    asyncio.run(_claude_turn(folder, later))
-    second = [json.loads(line) for line in fake_claude.read_text().splitlines() if '"argv"' in line][-1]
-    assert second['argv'][second['argv'].index('--resume') + 1] == 'sess-1'
-    assert second['stdin'] == 'Now test it'
+    steer = StubSteer('Also run the linter.')
+    _shown, last = asyncio.run(_claude_turn(folder, [{'role': 'user', 'content': 'Build it'}], steer))
+    assert last.error
+    assert steer.read == [] and steer.refused == ['Also run the linter.']
 
 
-def test_no_message_waiting_leaves_the_turn_as_it_was(workdir, fake_claude, tmp_path):  # noqa: F811
+def test_a_message_read_after_its_turn_ends_gets_one_more_steerable_turn(workdir, fake_claude, tmp_path,
+                                                                       monkeypatch):
+    monkeypatch.setenv('FAKE_MODE', 'late')
+    from cognitrix.providers import base
+
+    recorded = []
+    monkeypatch.setattr(base, 'record_usage', lambda u: recorded.append(dict(u)))
     folder = Folder(str(tmp_path), WRITE, 'work', True)
+    steer = StubSteer('Use port 8080.', 'And log it.', one_at_a_time=True)
+    _shown, last = asyncio.run(_claude_turn(folder, [{'role': 'user', 'content': 'Build it'}], steer))
+    assert last.error is None, last.error
+    # stdin stayed open after the first result: the second message reached the second turn.
+    assert steer.read == ['Use port 8080.', 'And log it.'] and steer.refused == []
+    # Each result's answer counts: the second one only came in its result.
+    assert 'First answer.' in last.llm_response
+    assert 'Second answer: Use port 8080. / And log it.' in last.llm_response
+    assert _log(fake_claude)[-1] == {'eof': True, 'rest': ''}
+    # Per-turn usage adds up; per-model usage is the process's running total, kept as is.
+    assert last.usage['prompt_tokens'] == 14 and last.usage['completion_tokens'] == 4
+    assert sum(u.get('prompt_tokens', 0) for u in recorded) == 14
+
+
+def test_no_message_waiting_leaves_the_turn_as_it_was(workdir, tmp_path, monkeypatch):
+    from tests.test_harness import FAKE_CLAUDE as PLAIN
+
+    script = tmp_path / 'plain.py'
+    script.write_text(PLAIN)
+    launcher = tmp_path / 'claude'
+    launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
+    launcher.chmod(launcher.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv('COGNITRIX_CLAUDE_CODE_PATH', str(launcher))
+    monkeypatch.setenv('FAKE_LOG', str(tmp_path / 'plain.log'))
+    if os.name == 'nt':
+        pytest.skip('sh launcher')
     steer = StubSteer()
-    _shown, last = asyncio.run(_claude_turn(folder, [{'role': 'user', 'content': 'Hi'}], steer))
-    assert last.llm_response == 'Four.' and steer.sent == []
+    _shown, last = asyncio.run(_claude_turn(Folder(str(tmp_path), WRITE, 'work', True),
+                                            [{'role': 'user', 'content': 'Hi'}], steer))
+    assert last.llm_response == 'Four.' and steer.read == []
+
+
+def test_steering_reaches_only_the_call_it_was_given_to(workdir, tmp_path):
+    # A later call in the same turn (the chat's summary on the same CLI) must not read the inbox.
+    info = h.TurnInfo(session_id='c', folders=(), host_process_mode=HostProcessMode.DENY,
+                      steer=StubSteer('x'))
+    token = h.turn.set(info)
+    try:
+        async def one():
+            from cognitrix.providers.base import LLM
+            async for _ in h.stream(LLM(provider='claude-code', model='sonnet'), [{'role': 'user', 'content': 'x'}]):
+                pass
+        asyncio.run(one())  # refused at once (no shell here); it still took the steering
+    finally:
+        h.turn.reset(token)
+    assert info.steer is None
 
 
 # --- Codex ----------------------------------------------------------------------------
 
 FAKE_CODEX_STEER = textwrap.dedent('''\
-    import json, sys
+    import json, os, sys
     log = open(sys.argv[1], 'a')
     log.write(json.dumps(sys.argv[2:]) + '\\n')
+    mode = os.environ.get('FAKE_MODE', 'take')
     def send(o):
         sys.stdout.write(json.dumps(o) + '\\n'); sys.stdout.flush()
     def read():
@@ -118,6 +260,10 @@ FAKE_CODEX_STEER = textwrap.dedent('''\
         m = json.loads(line)
         log.write(json.dumps(m) + '\\n'); log.flush()
         return m
+    base = {'threadId': 'T1', 'turnId': 'U1'}
+    def finish(text):
+        send({'method': 'item/completed', 'params': {**base, 'item': {'id': 'm', 'type': 'agentMessage', 'text': text}}})
+        send({'method': 'turn/completed', 'params': {'threadId': 'T1', 'turn': {'id': 'U1', 'status': 'completed'}}})
     while True:
         m = read()
         method, rid, p = m.get('method'), m.get('id'), m.get('params') or {}
@@ -127,26 +273,34 @@ FAKE_CODEX_STEER = textwrap.dedent('''\
             send({'id': rid, 'result': {'thread': {'id': 'T1'}}})
         elif method == 'turn/start':
             send({'id': rid, 'result': {'turn': {'id': 'U1', 'status': 'inProgress', 'items': []}}})
-            base = {'threadId': 'T1', 'turnId': 'U1'}
-            send({'method': 'item/started', 'params': {**base, 'item': {'id': 'i1', 'type': 'commandExecution', 'command': 'make'}}})
-            while True:
+            if mode == 'late':
+                # Its answer is out before the message arrives; then it says no.
+                send({'method': 'item/completed', 'params': {**base, 'item': {'id': 'm', 'type': 'agentMessage',
+                      'text': 'Tests passed.'}}})
+            else:
+                send({'method': 'item/started', 'params': {**base, 'item': {'id': 'i1', 'type': 'commandExecution', 'command': 'make'}}})
+            s = read()
+            while s.get('method') != 'turn/steer':
                 s = read()
-                if s.get('method') == 'turn/steer':
-                    break
-            if s['params'].get('expectedTurnId') != 'U1':
-                send({'id': s['id'], 'error': {'code': -32600, 'message': 'turn mismatch'}})
+            if mode in ('refuse', 'late'):
+                send({'id': s['id'], 'error': {'code': -32600, 'message': 'activeTurnNotSteerable'}})
+                if mode == 'late':
+                    send({'method': 'turn/completed', 'params': {'threadId': 'T1', 'turn': {'id': 'U1', 'status': 'completed'}}})
+                    continue
+                # Anything more would be a retry: give it a moment to arrive.
+                import select
+                if select.select([sys.stdin], [], [], 1.5)[0]:
+                    read()
+                finish('Done.')
                 continue
             send({'id': s['id'], 'result': {'turnId': 'U1'}})
-            heard = s['params']['input'][0]['text'].splitlines()[-1]
             send({'method': 'item/completed', 'params': {**base, 'item': {'id': 'i1', 'type': 'commandExecution',
                   'command': 'make', 'status': 'completed', 'exitCode': 0, 'aggregatedOutput': 'built'}}})
-            send({'method': 'item/completed', 'params': {**base, 'item': {'id': 'm', 'type': 'agentMessage',
-                  'text': 'Heard: ' + heard}}})
-            send({'method': 'turn/completed', 'params': {'threadId': 'T1', 'turn': {'id': 'U1', 'status': 'completed'}}})
+            finish('Heard: ' + s['params']['input'][0]['text'].splitlines()[-1])
 ''')
 
 
-async def _rpc_turn(tmp_path, key, mode, steer):
+async def _rpc_turn(tmp_path, key, mode, steer, folders=None):
     from cognitrix.providers.base import LLM
 
     asked = []
@@ -155,7 +309,8 @@ async def _rpc_turn(tmp_path, key, mode, steer):
         asked.append(name)
         return True, ''
 
-    token = h.turn.set(h.TurnInfo(session_id='chat-1', folders=(Folder(str(tmp_path), WRITE, 'work', True),),
+    token = h.turn.set(h.TurnInfo(session_id='chat-1',
+                                  folders=folders or (Folder(str(tmp_path), WRITE, 'work', True),),
                                   host_process_mode=HostProcessMode.TRUSTED_LOCAL, approve=approve, steer=steer))
     try:
         last = None
@@ -174,12 +329,38 @@ async def test_codex_takes_the_message_into_its_running_turn(workdir, tmp_path, 
     steer = StubSteer('Skip the docs.')
     last, _asked = await _rpc_turn(tmp_path, 'codex', mode, steer)
     assert last.error is None, last.error
-    assert 'Heard: Skip the docs.' in last.llm_response
+    assert 'Heard: Skip the docs.' in last.llm_response and steer.read == ['Skip the docs.']
     sent = [json.loads(line) for line in log.read_text().splitlines()[1:]]
     steered = next(m for m in sent if m.get('method') == 'turn/steer')
     assert steered['params']['threadId'] == 'T1' and steered['params']['expectedTurnId'] == 'U1'
     # No second turn: the message went into the one running.
     assert [m.get('method') for m in sent].count('turn/start') == 1
+
+
+@pytest.mark.asyncio
+async def test_codex_turning_a_message_down_is_not_retried(workdir, tmp_path, monkeypatch):
+    launcher, log = _launcher(tmp_path, 'codex', FAKE_CODEX_STEER)
+    monkeypatch.setenv('COGNITRIX_CODEX_PATH', str(launcher))
+    monkeypatch.setenv('FAKE_MODE', 'refuse')
+    steer = StubSteer('Skip the docs.')
+    last, _asked = await _rpc_turn(tmp_path, 'codex', 'edit', steer)
+    assert last.error is None, last.error
+    sent = [json.loads(line) for line in log.read_text().splitlines()[1:]]
+    assert [m.get('method') for m in sent].count('turn/steer') == 1
+    # It waits for the turn's end instead (the chat sends it as the next turn).
+    assert steer.read == [] and steer.messages == ['Skip the docs.']
+
+
+@pytest.mark.asyncio
+async def test_codex_answer_stays_the_answer_when_a_late_message_is_refused(workdir, tmp_path, monkeypatch):
+    launcher, _log = _launcher(tmp_path, 'codex', FAKE_CODEX_STEER)
+    monkeypatch.setenv('COGNITRIX_CODEX_PATH', str(launcher))
+    monkeypatch.setenv('FAKE_MODE', 'late')
+    steer = StubSteer('One more thing.')
+    last, _asked = await _rpc_turn(tmp_path, 'codex', 'edit', steer)
+    assert last.error is None, last.error
+    assert last.llm_response == 'Tests passed.'
+    assert steer.messages == ['One more thing.']
 
 
 @pytest.mark.asyncio
@@ -195,34 +376,37 @@ async def test_codex_full_runs_use_the_app_server_without_asking(workdir, tmp_pa
     started = next(m for m in sent if m.get('method') == 'turn/start')['params']
     assert thread['approvalPolicy'] == 'never' and thread['sandbox'] == 'danger-full-access'
     assert started['approvalPolicy'] == 'never' and started['sandboxPolicy'] == {'type': 'dangerFullAccess'}
-    # Nothing goes to the person; whatever it asks anyway is allowed.
+    # Nothing goes to the person; what it asks anyway is answered in the chat's folders.
     assert asked == [] and 'cmd=accept edit=accept' in last.llm_response
 
 
+SILENT = textwrap.dedent('''\
+    import sys, time
+    sys.stdin.readline()
+    time.sleep(30)
+''')
+
+
 @pytest.mark.asyncio
-async def test_codex_refusing_the_message_leaves_it_waiting():
-    class Peer:
-        closed = False
+async def test_a_protocol_start_that_times_out_fails_the_turn(workdir, tmp_path, monkeypatch):
+    launcher, _log = _launcher(tmp_path, 'codex', SILENT)
+    monkeypatch.setenv('COGNITRIX_CODEX_PATH', str(launcher))
+    real = rpc.Peer.request
 
-        async def request(self, method, params, timeout=None):
-            raise rpc.RpcError('activeTurnNotSteerable')
-
-    turn = rpc.CodexTurn(label='Codex', emit=lambda _e: None, approve=None)
-    assert not turn.can_steer() and not await turn.steer('x')
-    turn.peer, turn.turn_id, turn.thread_id = Peer(), 'U1', 'T1'
-    turn._done = asyncio.get_running_loop().create_future()
-    assert turn.can_steer()
-    assert await turn.steer('x') is False  # the chat puts it back; the turn's end sends it
-    turn._done.set_result('completed')
-    assert not turn.can_steer()
+    async def quick(self, method, params=None, timeout=None):
+        return await real(self, method, params, timeout=0.3 if timeout else None)
+    monkeypatch.setattr(rpc.Peer, 'request', quick)
+    last, _asked = await _turn(tmp_path, 'codex', {}, mode='full')
+    assert last.error and 'TimeoutError' in last.error
 
 
 # --- ACP CLIs ---------------------------------------------------------------------------
 
 FAKE_ACP_STEER = textwrap.dedent('''\
-    import json, sys
+    import json, os, sys
     log = open(sys.argv[1], 'a')
     log.write(json.dumps(sys.argv[2:]) + '\\n')
+    mode = os.environ.get('FAKE_MODE', 'take')
     def send(o):
         o['jsonrpc'] = '2.0'
         sys.stdout.write(json.dumps(o) + '\\n'); sys.stdout.flush()
@@ -254,7 +438,14 @@ FAKE_ACP_STEER = textwrap.dedent('''\
                 update({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'Built. '}})
                 while read().get('method') != 'session/cancel':
                     pass
-                send({'id': rid, 'result': {'stopReason': 'cancelled', 'usage': {'inputTokens': 5, 'outputTokens': 1}}})
+                # A call that started as the cancel arrived, never finished.
+                update({'sessionUpdate': 'tool_call', 'toolCallId': 'c2', 'title': 'make test', 'kind': 'execute',
+                        'status': 'in_progress', 'rawInput': {'command': 'make test'}})
+                send({'id': rid, 'result': {'stopReason': 'cancelled', 'usage': {
+                    'inputTokens': 5, 'outputTokens': 1, 'cachedReadTokens': 100, 'cachedWriteTokens': 20,
+                    'thoughtTokens': 4}}})
+            elif mode == 'fail':
+                send({'id': rid, 'error': {'code': -32603, 'message': 'model overloaded'}})
             else:
                 update({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text',
                         'text': 'Heard: ' + said.splitlines()[-1]}})
@@ -262,45 +453,63 @@ FAKE_ACP_STEER = textwrap.dedent('''\
 ''')
 
 
+async def _yes(_name, _params):
+    return True, ''
+
+
 @pytest.mark.parametrize('key', sorted(rpc.ACP_KEYS))
 @pytest.mark.asyncio
 async def test_acp_cli_goes_on_with_the_message_in_the_same_session(workdir, tmp_path, monkeypatch, key):
     launcher, log = _launcher(tmp_path, key, FAKE_ACP_STEER)
     monkeypatch.setenv(f"COGNITRIX_{key.upper().replace('-', '_')}_PATH", str(launcher))
+    cards = []
+
+    async def show(card):
+        cards.append((card['status'], card.get('params', {}).get('command'), card.get('result')))
     steer = StubSteer('Use port 8080.')
-    last, _asked = await _rpc_turn(tmp_path, key, 'edit', steer)
+    from cognitrix.providers.base import LLM
+    token = h.turn.set(h.TurnInfo(session_id='chat-1', folders=(Folder(str(tmp_path), WRITE, 'work', True),),
+                                  host_process_mode=HostProcessMode.TRUSTED_LOCAL, steer=steer, show_tool=show,
+                                  approve=_yes))
+    try:
+        last = None
+        async for item in h.stream(LLM(provider=key, model='', harness_mode='edit'),
+                                   [{'role': 'user', 'content': 'go'}]):
+            last = item
+    finally:
+        h.turn.reset(token)
     assert last.error is None, last.error
-    assert last.llm_response.endswith('Heard: Use port 8080.')
+    assert last.llm_response.endswith('Heard: Use port 8080.') and steer.read == ['Use port 8080.']
     sent = [json.loads(line) for line in log.read_text().splitlines()[1:]]
     prompts = [m['params'] for m in sent if m.get('method') == 'session/prompt']
     assert len(prompts) == 2 and prompts[1]['sessionId'] == 'S1'
     assert prompts[1]['prompt'][0]['text'].startswith(STEER_NOTE)
     assert [m.get('method') for m in sent].count('session/new') == 1
-    # Both prompts' usage counts.
-    assert last.usage['prompt_tokens'] == 12 and last.usage['completion_tokens'] == 4
-
-
-@pytest.mark.parametrize('key', sorted(rpc.ACP_KEYS))
-@pytest.mark.asyncio
-async def test_acp_full_runs_use_protocol_mode_and_ask_nobody(workdir, tmp_path, monkeypatch, key):
-    launcher, log = _launcher(tmp_path, key, FAKE_ACP)
-    monkeypatch.setenv(f"COGNITRIX_{key.upper().replace('-', '_')}_PATH", str(launcher))
-    last, asked = await _turn(tmp_path, key, {'Bash': False}, mode='full')
-    assert last.error is None, last.error
-    assert asked == [] and 'cmd=once edit=once own=once' in last.llm_response
-
-
-def test_opencode_full_runs_allow_everything_in_protocol_mode():
-    _argv, env, _servers = h.rpc_command('opencode', 'opencode', model='', effort='', cwd='/w', tools_url=None,
-                                         settings_file=None, extra_dirs=[], mode='full')
-    assert set(json.loads(env['OPENCODE_CONFIG_CONTENT'])['permission'].values()) == {'allow'}
-    _argv, env, _servers = h.rpc_command('opencode', 'opencode', model='', effort='', cwd='/w', tools_url=None,
-                                         settings_file=None, extra_dirs=[])
-    assert json.loads(env['OPENCODE_CONFIG_CONTENT'])['permission']['bash'] == 'ask'
+    # Both prompts' usage counts, with cached reads/writes and thinking.
+    assert last.usage['prompt_tokens'] == 5 + 100 + 20 + 7
+    assert last.usage['completion_tokens'] == 1 + 4 + 3
+    assert last.usage['cache_write_tokens'] == 20 and last.usage['cached_tokens'] == 100
+    # The call the cancel cut short says it stopped, not done.
+    assert ('error', 'make test', 'Stopped before it finished.') in cards
+    assert not any(c[0] == 'done' and c[1] == 'make test' for c in cards)
 
 
 @pytest.mark.asyncio
-async def test_acp_waits_for_a_running_tool_call_or_an_open_question():
+async def test_acp_usage_of_a_stopped_prompt_counts_when_the_next_fails(workdir, tmp_path, monkeypatch):
+    launcher, _log = _launcher(tmp_path, 'opencode', FAKE_ACP_STEER)
+    monkeypatch.setenv('COGNITRIX_OPENCODE_PATH', str(launcher))
+    monkeypatch.setenv('FAKE_MODE', 'fail')
+    from cognitrix.providers import base
+
+    recorded = []
+    monkeypatch.setattr(base, 'record_usage', lambda u: recorded.append(dict(u)))
+    last, _asked = await _rpc_turn(tmp_path, 'opencode', 'edit', StubSteer('Use port 8080.'))
+    assert last.error and 'overloaded' in last.error
+    assert sum(u.get('prompt_tokens', 0) for u in recorded) == 125
+
+
+@pytest.mark.asyncio
+async def test_acp_message_counts_as_sent_only_once_the_new_prompt_went_out():
     class Peer:
         closed = False
         notes: list = []
@@ -319,15 +528,76 @@ async def test_acp_waits_for_a_running_tool_call_or_an_open_question():
     turn._asking = 1
     assert not turn.can_steer()
     turn._asking = 0
-    assert await turn.steer('x') and Peer.notes == ['session/cancel'] and turn._follow_ups == ['x']
-    await turn.cancel()  # the person pressed Stop: nothing more is sent after it
+    steering = asyncio.ensure_future(turn.steer('x', timeout=5))
+    await asyncio.sleep(0.05)
+    assert Peer.notes == ['session/cancel'] and not steering.done()
+    # Stop pressed before the old prompt ended: the new one never goes out.
+    await turn.cancel()
+    for _text, future in turn._follow_ups:
+        future.set_result(False)  # what _run's cleanup does as the stopped prompt returns
+    assert await steering is False
     assert not turn.can_steer()
+
+
+def test_acp_usage_reads_every_field():
+    assert rpc.acp_usage({'inputTokens': 10, 'outputTokens': 5, 'cachedReadTokens': 30, 'cachedWriteTokens': 7,
+                          'thoughtTokens': 2}) == {'prompt_tokens': 47, 'completion_tokens': 7,
+                                                   'cached_tokens': 30, 'cache_write_tokens': 7}
+
+
+@pytest.mark.parametrize('key', sorted(rpc.ACP_KEYS))
+@pytest.mark.asyncio
+async def test_acp_full_runs_use_protocol_mode_and_ask_nobody(workdir, tmp_path, monkeypatch, key):
+    launcher, _log = _launcher(tmp_path, key, FAKE_ACP)
+    monkeypatch.setenv(f"COGNITRIX_{key.upper().replace('-', '_')}_PATH", str(launcher))
+    last, asked = await _turn(tmp_path, key, {'Bash': False}, mode='full')
+    assert last.error is None, last.error
+    assert asked == [] and 'cmd=once edit=once own=once' in last.llm_response
+
+
+def test_opencode_full_runs_keep_the_chats_folders_as_limits():
+    _argv, env, _servers = h.rpc_command('opencode', 'opencode', model='', effort='', cwd='/w', tools_url=None,
+                                         settings_file=None, extra_dirs=['/other'], mode='full')
+    permission = json.loads(env['OPENCODE_CONFIG_CONTENT'])['permission']
+    assert permission['edit'] == permission['bash'] == 'allow'
+    # Only the chat's other folders are open; anything else is asked (and answered by full_approver).
+    assert permission['external_directory'] == {'*': 'ask', '/other/**': 'allow'}
+    _argv, env, _servers = h.rpc_command('opencode', 'opencode', model='', effort='', cwd='/w', tools_url=None,
+                                         settings_file=None, extra_dirs=[])
+    assert json.loads(env['OPENCODE_CONFIG_CONTENT'])['permission']['bash'] == 'ask'
+
+
+@pytest.mark.asyncio
+async def test_full_runs_never_write_a_read_only_folder(tmp_path):
+    work, notes = tmp_path / 'work', tmp_path / 'notes'
+    answer = h.full_approver(str(work), [work, notes], [work])
+    assert (await answer('Bash', {'command': 'make'}))[0]
+    assert (await answer('Write', {'file_path': 'src/a.py'}))[0]
+    assert not (await answer('Write', {'file_path': str(notes / 'a.md')}))[0]
+    assert not (await answer('Delete', {'file_path': str(tmp_path / 'elsewhere.txt')}))[0]
+    assert (await answer('Read', {'paths': [str(notes / 'a.md')]}))[0]
+    assert not (await answer('Read', {'paths': ['/etc/passwd']}))[0]
+
+
+@pytest.mark.asyncio
+async def test_a_full_opencode_run_refuses_edits_in_a_read_only_sibling_folder(workdir, tmp_path, monkeypatch):
+    # FAKE_ACP asks to edit a file in the folder it is pointed at: here, a read-only one.
+    work, notes = tmp_path / 'work', tmp_path / 'notes'
+    work.mkdir()
+    notes.mkdir()
+    source = FAKE_ACP.replace("'rawInput': {'file_path': 'x/notes.md'}", f"'rawInput': {{'file_path': {str(notes / 'n.md')!r}}}")
+    launcher, _log = _launcher(tmp_path, 'opencode', source)
+    monkeypatch.setenv('COGNITRIX_OPENCODE_PATH', str(launcher))
+    folders = (Folder(str(work), WRITE, 'work', True), Folder(str(notes), READ, 'notes', False))
+    last, asked = await _rpc_turn(tmp_path, 'opencode', 'full', None, folders=folders)
+    assert last.error is None, last.error
+    assert 'cmd=once edit=no' in last.llm_response and asked == []
 
 
 # --- the chat side ----------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_the_chat_saves_a_delivered_message_where_the_cli_read_it(monkeypatch):
+async def test_the_chat_saves_a_read_message_where_the_cli_read_it(monkeypatch):
     from cognitrix.sessions import runs as chat_runs
     from cognitrix.sessions.base import Session, _CliSteering, _ShownText
 
@@ -336,64 +606,59 @@ async def test_the_chat_saves_a_delivered_message_where_the_cli_read_it(monkeypa
     run.steer('Use the release build.')
     token = chat_runs.current_run.set(run)
     try:
-        events = []
+        events, order = [], []
 
         async def output(event):
             events.append(event)
+            order.append(event.get('type'))
+
+        async def checkpoint():
+            order.append('saved')
 
         class Agent:
             name = 'Pip'
 
         shown = _ShownText()
         shown.add('Building now.')
-        steering = _CliSteering(session, Agent(), 'web', output, {'action': 'x'}, shown)
+        steering = _CliSteering(session, Agent(), 'web', output, {'action': 'x'}, shown, checkpoint=checkpoint)
         assert steering.waiting()
 
         # Turned down: it waits again, nothing saved.
-        async def refuse(_text):
-            return False
-        assert await steering.deliver(refuse) == 0
+        messages, text = steering.take()
+        assert text == STEER_NOTE + 'Use the release build.'
+        assert not steering.waiting() and run.summary()['inbox'][0]['content'] == 'Use the release build.'
+        steering.refuse(messages)
         assert [m.content for m in run.inbox] == ['Use the release build.'] and run.read == []
         assert session.chat == []
 
-        got = []
-
-        async def take(text):
-            got.append(text)
-            return True
-        assert await steering.deliver(take) == 1
-        assert got == [STEER_NOTE + 'Use the release build.']
+        messages, _text = steering.take()
+        await steering.confirm(messages)
         assert not steering.waiting() and [m.content for m in run.read] == ['Use the release build.']
+        assert run.in_flight == []
         kinds = [(m.get('role'), m.get('type'), m.get('content')) for m in session.chat]
         # The words shown before it, then the message.
         assert kinds[-2:] == [('assistant', 'text', 'Building now.'),
                               ('User', 'steer', 'Use the release build.')]
+        # Saved before the page hears it was delivered.
+        assert order == ['saved', 'message_delivered']
         delivered = [e for e in events if e.get('type') == 'message_delivered']
-        assert delivered and delivered[0]['ids'] == [run.read[0].id]
+        assert delivered[0]['ids'] == [run.read[0].id]
     finally:
         chat_runs.current_run.reset(token)
 
 
-@pytest.mark.asyncio
-async def test_a_message_stopped_mid_hand_over_is_not_lost():
+def test_messages_on_their_way_count_toward_the_inbox_limit():
     from cognitrix.sessions import runs as chat_runs
-    from cognitrix.sessions.base import Session, _CliSteering
 
-    session = Session(agent_id='a1')
-    run = chat_runs.ChatRun(user_key='u', agent_id='a1', session_id=str(session.id), steerable=True)
-    run.steer('Wait for me.')
-    token = chat_runs.current_run.set(run)
-    try:
-        async def stopped(_text):
-            raise asyncio.CancelledError
-
-        async def output(_event):
-            pass
-
-        steering = _CliSteering(session, object(), 'web', output, {}, None)
-        with pytest.raises(asyncio.CancelledError):
-            await steering.deliver(stopped)
-        run.finish({'type': 'turn_stopped', 'content': ''})
-        assert [m['content'] for m in run.unsent] == ['Wait for me.']
-    finally:
-        chat_runs.current_run.reset(token)
+    run = chat_runs.ChatRun(user_key='u', agent_id='a', session_id='s', steerable=True)
+    for i in range(chat_runs.MAX_INBOX):
+        run.steer(f'm{i}')
+    taken = run.reserve()
+    with pytest.raises(chat_runs.InboxFull):
+        run.steer('one too many')
+    run.put_back(taken)
+    assert len(run.inbox) == chat_runs.MAX_INBOX and run.in_flight == []
+    # Never confirmed when the turn ends: they come back unsent.
+    taken = run.reserve()
+    run.finish({'type': 'turn_stopped', 'content': ''})
+    assert len(run.unsent) == chat_runs.MAX_INBOX
