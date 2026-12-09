@@ -341,6 +341,11 @@ class AcpTurn:
         self.peer: Peer | None = None
         self._calls: dict[str, dict[str, Any]] = {}  # tool call id -> what its updates said so far
         self._lent: set[str] = set()
+        self._prompting = False  # a session/prompt is running
+        self._asking = 0  # permission requests waiting for an answer
+        self._follow_ups: list[str] = []  # messages to send once the cancelled prompt returns
+        self._stopped = False
+        self._usage: dict[str, int] = {}
 
     # The CLI asks us things: permissions, and (unadvertised) file/terminal access.
     async def on_request(self, method: str, params: Any) -> Any:
@@ -350,7 +355,11 @@ class AcpTurn:
                 return acp_answer(params.get('options'), True)
             if self.approve is None:
                 return acp_answer(params.get('options'), False)
-            allowed, _why = await self.approve(name, shown)
+            self._asking += 1
+            try:
+                allowed, _why = await self.approve(name, shown)
+            finally:
+                self._asking -= 1
             return acp_answer(params.get('options'), bool(allowed))
         raise RpcError(f'Method not found: {method}', -32601)
 
@@ -403,6 +412,8 @@ class AcpTurn:
             if own or harness_tools.is_lent(title.split(' ')[0] if title else '', '', self.lent):
                 self._lent.add(cid)
         if cid in self._lent:
+            if status in ('completed', 'failed'):
+                self._calls.pop(cid, None)
             return None
         params = {'title': title, **raw} if title else dict(raw)
         # A known kind names the card; anything else goes by its title.
@@ -477,17 +488,30 @@ class AcpTurn:
         if (caps.get('promptCapabilities') or {}).get('image'):
             prompt += [{'type': 'image', 'mimeType': i.mime, 'data': i.data}
                        for i in images if getattr(i, 'inline', False)]
-        result = await peer.request('session/prompt', {'sessionId': self.session_id, 'prompt': prompt})
-        result = result or {}
-        usage = result.get('usage') if isinstance(result.get('usage'), dict) else None
-        if usage:
-            # The CLIs report cached tokens apart from inputTokens.
-            cached = int(usage.get('cachedReadTokens') or 0)
-            self.emit([self.Event(usage={
-                'prompt_tokens': int(usage.get('inputTokens') or 0) + cached,
-                'completion_tokens': int(usage.get('outputTokens') or 0),
-                'cached_tokens': int(usage.get('cachedReadTokens') or 0),
-            })])
+        while True:
+            self._prompting = True
+            try:
+                result = await peer.request('session/prompt', {'sessionId': self.session_id, 'prompt': prompt})
+            finally:
+                self._prompting = False
+            result = result or {}
+            usage = result.get('usage') if isinstance(result.get('usage'), dict) else None
+            if usage:
+                # The CLIs report cached tokens apart from inputTokens.
+                cached = int(usage.get('cachedReadTokens') or 0)
+                for ours, value in (('prompt_tokens', int(usage.get('inputTokens') or 0) + cached),
+                                    ('completion_tokens', int(usage.get('outputTokens') or 0)),
+                                    ('cached_tokens', cached)):
+                    self._usage[ours] = self._usage.get(ours, 0) + value
+            if not self._follow_ups or self._stopped:
+                break
+            # Steered (see steer): the session goes on with the person's message.
+            # Calls the stopped prompt left open won't be reported now.
+            prompt = [{'type': 'text', 'text': '\n\n'.join(self._follow_ups)}]
+            self._follow_ups = []
+            self._calls.clear()
+        if self._usage:
+            self.emit([self.Event(usage=dict(self._usage))])
         stop = str(result.get('stopReason') or 'end_turn')
         if stop == 'refusal':
             self.emit([self.Event(error=f'{self.label} refused to continue.')])
@@ -509,8 +533,31 @@ class AcpTurn:
         except RpcError as exc:
             self.emit([self.Event(activity=f'Could not pick the model {model!r} ({exc}); using its default.\n')])
 
+    def can_steer(self) -> bool:
+        """Between tool calls of a running prompt, with nothing waiting for an answer."""
+        return (self.peer is not None and not self.peer.closed and self._prompting and not self.finished
+                and not self._stopped and not self._asking and not self._calls)
+
+    async def steer(self, text: str) -> bool:
+        """Get a message the person sent into the running turn.
+
+        ACP has no way to add to a running prompt, so the prompt is cancelled
+        between tool calls (what the model had started writing is dropped) and
+        the session goes on at once with the message as its next prompt: the
+        same session, with everything the turn did so far."""
+        if not self.can_steer():
+            return False
+        self._follow_ups.append(text)
+        try:
+            self.peer.notify('session/cancel', {'sessionId': self.session_id})
+        except Closed:
+            self._follow_ups.remove(text)
+            return False
+        return True
+
     async def cancel(self) -> None:
         """Stop a turn that is still running (the chat was stopped)."""
+        self._stopped = True
         if self.peer is not None and self.session_id and not self.finished and not self.peer.closed:
             try:
                 self.peer.notify('session/cancel', {'sessionId': self.session_id})
@@ -524,13 +571,16 @@ class AcpTurn:
 CODEX_EFFORTS = frozenset({'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'})
 # Codex asks (on-request), the person answers (not Codex's own auto reviewer).
 _CODEX_ASKING = {'approvalPolicy': 'on-request', 'approvalsReviewer': 'user'}
+_CODEX_NEVER = {'approvalPolicy': 'never'}
 
 
 class CodexTurn:
     """One turn with ``codex app-server``: a thread per chat, approvals as cards."""
 
-    def __init__(self, *, label: str, emit: Emit, approve: Approver | None, event_type: Any = None):
+    def __init__(self, *, label: str, emit: Emit, approve: Approver | None, event_type: Any = None,
+                 mode: str = 'ask'):
         self.label = label
+        self.mode = mode
         self.emit = emit
         self.approve = approve
         self.Event = event_type
@@ -694,7 +744,17 @@ class CodexTurn:
             await peer.request('initialize', {
                 'clientInfo': {'name': 'cognitrix', 'title': 'Cognitrix', 'version': '1'}}, timeout=120)
             peer.notify('initialized', {})
-            thread_opts = {'cwd': cwd, 'sandbox': 'workspace-write' if roots else 'read-only', **_CODEX_ASKING,
+            # 'full' runs ask about nothing, as their one-shot command didn't;
+            # they are here so the person can steer them.
+            asking = _CODEX_NEVER if self.mode == 'full' else _CODEX_ASKING
+            if self.mode == 'full':
+                sandbox, policy = 'danger-full-access', {'type': 'dangerFullAccess'}
+            elif not roots:
+                sandbox, policy = 'read-only', {'type': 'readOnly'}
+            else:
+                sandbox = 'workspace-write'
+                policy = {'type': 'workspaceWrite', 'writableRoots': roots, 'networkAccess': False}
+            thread_opts = {'cwd': cwd, 'sandbox': sandbox, **asking,
                            **({'model': model} if model else {})}
             if resume:
                 try:
@@ -711,9 +771,8 @@ class CodexTurn:
             self.emit([self.Event(session=self.thread_id)])
             turn_opts = {
                 'threadId': self.thread_id,
-                **_CODEX_ASKING,
-                'sandboxPolicy': ({'type': 'workspaceWrite', 'writableRoots': roots, 'networkAccess': False}
-                                  if roots else {'type': 'readOnly'}),
+                **asking,
+                'sandboxPolicy': policy,
                 **({'effort': effort} if effort in CODEX_EFFORTS else {}),
             }
             pictures = [{'type': 'localImage', 'path': i.path} for i in images if getattr(i, 'inline', False)]
@@ -735,6 +794,25 @@ class CodexTurn:
         finally:
             self.finished = True
 
+    def can_steer(self) -> bool:
+        return (self.peer is not None and not self.peer.closed and bool(self.turn_id) and not self.finished
+                and self._done is not None and not self._done.done())
+
+    async def steer(self, text: str) -> bool:
+        """Add the person's message to the running turn (``turn/steer``): Codex
+        reads it after its current step. False when the turn can't take it
+        (it just ended, or it is a review or compaction turn)."""
+        if not self.can_steer():
+            return False
+        try:
+            await self.peer.request('turn/steer', {
+                'threadId': self.thread_id, 'expectedTurnId': self.turn_id,
+                'input': [{'type': 'text', 'text': text}]}, timeout=30)
+        except (RpcError, Closed, TimeoutError) as exc:
+            logger.info('Codex did not take a message mid-turn (%s); it waits for the turn to end', exc)
+            return False
+        return True
+
     async def cancel(self) -> None:
         if self.peer is not None and self.turn_id and not self.finished and not self.peer.closed:
             try:
@@ -745,10 +823,10 @@ class CodexTurn:
 
 
 def driver_for(key: str, *, label: str, emit: Emit, approve: Approver | None,
-               lent: frozenset[str] = frozenset(), event_type: Any = None):
-    """The protocol driver for one 'ask' turn with this CLI."""
+               lent: frozenset[str] = frozenset(), event_type: Any = None, mode: str = 'ask'):
+    """The protocol driver for one turn with this CLI."""
     if key == 'codex':
-        return CodexTurn(label=label, emit=emit, approve=approve, event_type=event_type)
+        return CodexTurn(label=label, emit=emit, approve=approve, event_type=event_type, mode=mode)
     if key in ACP_KEYS:
         return AcpTurn(key=key, label=label, emit=emit, approve=approve, lent=lent, event_type=event_type)
     raise ValueError(f'{key} has no protocol mode')

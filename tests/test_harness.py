@@ -258,7 +258,14 @@ def test_remembered_sessions_match_harness_model_and_folder(workdir):
 
 FAKE_CLAUDE = textwrap.dedent('''\
     import json, os, sys
-    prompt = sys.stdin.read()
+    # Claude Code reads stream-json: one message per line, stdin open while it works.
+    first = sys.stdin.readline()
+    try:
+        blocks = json.loads(first)['message']['content']
+        texts = [b['text'] for b in blocks if b.get('type') == 'text']
+        prompt = texts[0] if len(blocks) == 1 and texts else first
+    except (ValueError, KeyError, TypeError):
+        prompt = first
     added = ''
     if '--append-system-prompt-file' in sys.argv:
         with open(sys.argv[sys.argv.index('--append-system-prompt-file') + 1], encoding='utf-8') as fh:
@@ -288,6 +295,18 @@ FAKE_CLAUDE = textwrap.dedent('''\
         call('t3', 'mcp__github__get_issue', {'n': 1}, 'Issue 1')
         out({'type': 'stream_event', 'event': {'type': 'message_start', 'message': {'usage': {
             'input_tokens': 6, 'cache_read_input_tokens': 52000}}}})
+    if os.environ.get('FAKE_STEER'):
+        # Works on a tool, reads a message the person sent meanwhile, answers it in the same turn.
+        out({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': 's1', 'name': 'Bash', 'input': {'command': 'make'}}]}})
+        steer = json.loads(sys.stdin.readline())['message']['content'][0]['text']
+        out({'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': 's1', 'content': 'built'}]}})
+        out({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': 'Heard: ' + steer.splitlines()[-1]}}})
+        out({'type': 'result', 'subtype': 'success', 'session_id': 'sess-1', 'result': 'done',
+             'usage': {'input_tokens': 10, 'output_tokens': 2}})
+        rest = sys.stdin.read()  # until Cognitrix closes stdin at the end of the turn
+        with open(os.environ['FAKE_LOG'], 'a') as fh:
+            fh.write(json.dumps({'steer': steer, 'eof': True, 'rest': rest}) + '\\n')
+        sys.exit(0)
     if os.environ.get('FAKE_ORDER'):
         def say(text):
             out({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': text}}})
@@ -662,7 +681,7 @@ async def test_bridge_serves_tools_and_keeps_the_turn_context():
 
 FAKE_TOOL_USER = textwrap.dedent('''\
     import json, sys, urllib.request
-    sys.stdin.read()
+    sys.stdin.readline()  # stream-json: one message per line
     argv = sys.argv[1:]
     url = json.load(open(argv[argv.index('--mcp-config') + 1]))['mcpServers']['cognitrix']['url']
     def rpc(method, params):

@@ -195,6 +195,15 @@ class ChatRun:
         self.read.extend(taken)
         return taken
 
+    def put_back(self, messages: list[InboxMessage]) -> None:
+        """Return messages taken with take_inbox that could not be delivered
+        after all (a coding agent CLI turned them down): they wait again, first."""
+        if not messages:
+            return
+        ids = {m.id for m in messages}
+        self.read = [m for m in self.read if m.id not in ids]
+        self.inbox = [*messages, *self.inbox]
+
     def finish(self, terminal: dict[str, Any]) -> None:
         """Record the single terminal event and mark the run ended.
 
