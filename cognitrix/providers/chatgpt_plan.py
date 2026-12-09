@@ -1152,6 +1152,8 @@ async def respond(llm: Any, params: dict[str, Any], client: Any = None) -> LLMRe
         text = last.llm_response or ''
         out = LLMResponse()
         out.add_reasoning_chunk(last.thinking)
+        # The stream timed it; this whole reply is built after the fact.
+        out.thinking_started, out.thinking_ms = None, last.thinking_ms
         out.add_chunk(f'<think>{last.thinking}</think>\n\n{text}')
         out.thinking_embedded = True
         out.tool_calls = last.tool_calls

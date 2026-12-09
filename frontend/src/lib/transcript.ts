@@ -47,8 +47,8 @@ export type TranscriptTool = {
 
 export type TranscriptEntry =
   | { kind: 'user'; content: string; steered?: boolean; at?: string }
-  | { kind: 'assistant'; content: string; name?: string; live?: boolean; at?: string; durationMs?: number; filesMade?: ProducedFileRef[]; failed?: boolean; thinking?: string; thinkingMs?: number }
-  | { kind: 'tool_calls'; content: string; name?: string; tools: TranscriptTool[]; thinking?: string; thinkingMs?: number }
+  | { kind: 'assistant'; content: string; name?: string; live?: boolean; at?: string; durationMs?: number; filesMade?: ProducedFileRef[]; failed?: boolean; thinking?: string; thinkingMs?: number; plain?: boolean }
+  | { kind: 'tool_calls'; content: string; name?: string; tools: TranscriptTool[]; thinking?: string; thinkingMs?: number; plain?: boolean }
   | { kind: 'tool_result'; content: string }
   | { kind: 'image'; artifact: ToolArtifact }
   | { kind: 'timing'; label: string; tokens?: string }
@@ -185,7 +185,7 @@ export function parseChatEntries(chat: BackendChatEntry[] | null | undefined): T
     // it, while copy, export, read-aloud and Chill use only the words.
     const reasoning = role === 'assistant' && typeof m.reasoning === 'string' ? m.reasoning.trim() : '';
     const thought = reasoning
-      ? { thinking: reasoning, ...(typeof m.reasoning_ms === 'number' && m.reasoning_ms > 0 ? { thinkingMs: m.reasoning_ms } : {}) }
+      ? { thinking: reasoning, plain: true, ...(typeof m.reasoning_ms === 'number' && m.reasoning_ms > 0 ? { thinkingMs: m.reasoning_ms } : {}) }
       : {};
 
     if (role === 'user' && type === 'summary') {
@@ -283,6 +283,7 @@ export function toChatMessages(
         ...(e.failed ? { failed: true } : {}),
         ...(e.thinking ? { thinking: e.thinking } : {}),
         ...(e.thinkingMs ? { thinkingMs: e.thinkingMs } : {}),
+        ...(e.plain ? { plain: true } : {}),
       });
     }
     else if (e.kind === 'tool_calls') {
@@ -293,6 +294,7 @@ export function toChatMessages(
           id: `hist-${out.length}`, role: 'assistant', content: e.content, ...who(e.name),
           ...(e.thinking ? { thinking: e.thinking } : {}),
           ...(e.thinkingMs ? { thinkingMs: e.thinkingMs } : {}),
+          ...(e.plain ? { plain: true } : {}),
         });
       }
       if (e.tools.length)

@@ -402,7 +402,7 @@ async def respond(client: Any, params: dict[str, Any], fallback: Fallback | None
             text = _refusal_text(message)
         response.finish_reason = _STOP_REASONS.get(message.stop_reason or '', message.stop_reason)
         if reasoning:
-            response.add_reasoning_chunk(reasoning)
+            response.add_whole_reasoning(reasoning)
         response.add_chunk(text)
         if calls:
             response.tool_calls = _finish_tool_calls(calls, message.stop_reason == 'max_tokens')

@@ -157,7 +157,7 @@ function CopyButton({ text }: { text: string }) {
 }
 
 /** Read a reply aloud, or stop reading it. */
-function ListenButton({ id, text }: { id: string; text: string }) {
+function ListenButton({ id, text, plain }: { id: string; text: string; plain?: boolean }) {
   const speech = useSpeechState();
   const mine = speech.id === id;
   const active = mine && speech.phase !== 'idle';
@@ -171,7 +171,7 @@ function ListenButton({ id, text }: { id: string; text: string }) {
         aria-pressed={active}
         aria-label={label}
         title={label}
-        onClick={() => (active ? stopSpeaking() : void speakText(id, text))}
+        onClick={() => (active ? stopSpeaking() : void speakText(id, text, null, { plain }))}
       >
         {loading ? <LoaderCircle {...iconProps} className="animate-spin" />
           : active ? <VolumeOff {...iconProps} />
@@ -295,11 +295,11 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   // What the model wrote for the person, without its reasoning.
   // A reply whose thinking was saved apart holds only its words: shown as they
   // are, even when they mention a <think> tag.
-  const reply = isUser || message.thinking ? message.content : withoutThinking(message.content);
+  const reply = isUser || message.plain ? message.content : withoutThinking(message.content);
   const filesMade = !isUser ? message.filesMade ?? [] : [];
   // Saved apart from the words (API replies), or inline in <think> tags
   // (streaming now, coding agent CLIs, older chats).
-  const reasoning = isUser ? '' : message.thinking?.trim() || thinkingText(message.content);
+  const reasoning = isUser ? '' : message.thinking?.trim() || (message.plain ? '' : thinkingText(message.content));
   // A step that only thought before its tool calls still shows its thinking.
   if (message.role === 'assistant' && !reply && !reasoning.trim() && !(isLast && streaming) && !filesMade.length) return null;
   // Still inside a <think> block: the reasoning is what's streaming now.
@@ -413,7 +413,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
           {reply.trim() && !(isLast && streaming) && (
           <span className="-ml-1 inline-flex flex-wrap items-center gap-0.5">
             <CopyButton text={reply} />
-            {!isUser && <ListenButton id={message.id} text={message.content} />}
+            {!isUser && <ListenButton id={message.id} text={message.content} plain={message.plain} />}
             {isUser && onEdit && (
               <button type="button" className={actionClass} aria-label={tr('ui.chatMessageRow.edit')} title={tr('ui.chatMessageRow.edit')} onClick={() => onEdit(message)}>
                 <Pencil {...iconProps} />

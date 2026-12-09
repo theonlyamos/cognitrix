@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useCallback } from 'react';
 import type { Card } from '@/lib/cards';
 import type { SentPage } from '@/lib/pageContent';
+import { withSavedReply, withThinkingTime, type SavedReply } from '@/lib/savedReply';
 import type { ProducedFileRef } from '@/lib/producedFiles';
 
 export type ToolStatus = 'running' | 'done' | 'error' | 'stopped';
@@ -56,6 +57,11 @@ export interface ChatMessage {
   thinking?: string;
   /** How long the model thought before this reply (ms), as the server timed it. */
   thinkingMs?: number;
+  /** The content is only the reply's words, as saved: no inline <think> tags
+   *  to take out (a literal tag in it is part of what was said). */
+  plain?: boolean;
+  /** The server saved this step: new words start a new row. */
+  closed?: boolean;
 }
 
 interface SessionContextType {
@@ -82,6 +88,8 @@ interface SessionContextType {
   markTurnDuration: () => void;
   /** The server's time for the thinking of the reply being written now. */
   markThinkingTime: (ms: number) => void;
+  /** The server saved the step being written (a `reply_saved` event). */
+  markReplySaved: (saved: SavedReply) => void;
   setMessages: (messages: ChatMessage[]) => void;
   setAgentId: (agentId: string | null) => void;
   setIsStreaming: (isStreaming: boolean) => void;
@@ -112,8 +120,8 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     setMessagesState(prev => {
       if (prev.length === 0) return prev;
       const last = prev[prev.length - 1];
-      if (last.role !== 'assistant') {
-        // Create new assistant message if last was user
+      if (last.role !== 'assistant' || last.closed) {
+        // A new assistant message after the person's, or after a saved step
         return [...prev, {
           id: Date.now().toString(),
           role: 'assistant',
@@ -268,14 +276,11 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const markThinkingTime = useCallback((ms: number) => {
-    if (!Number.isFinite(ms) || ms < 0) return;
-    // It comes right after the reply's first words (or before its tools): the
-    // reply it times is the last row.
-    setMessagesState(prev => {
-      const last = prev[prev.length - 1];
-      if (!last || last.role !== 'assistant' || last.thinkingMs === ms) return prev;
-      return [...prev.slice(0, -1), { ...last, thinkingMs: ms }];
-    });
+    setMessagesState(prev => withThinkingTime(prev, ms));
+  }, []);
+
+  const markReplySaved = useCallback((saved: SavedReply) => {
+    setMessagesState(prev => withSavedReply(prev, saved));
   }, []);
 
   const attachFilesMade = useCallback((files: ProducedFileRef[]) => {
@@ -316,6 +321,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       clearMessages,
       markTurnDuration,
       markThinkingTime,
+      markReplySaved,
       setMessages: setMessagesState,
       setAgentId,
       setIsStreaming,

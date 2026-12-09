@@ -245,3 +245,89 @@ async def test_a_round_that_only_thought_is_kept_across_the_empty_reply_retry(mo
     assert len(prompts) == 3
     assert 'Still unsure' not in _flat(prompts[2])
     assert session.chat[-2]['content'] == 'Yes.' or any(m.get('content') == 'Yes.' for m in session.chat)
+
+
+# --- second review ------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_agent_messaging_gets_the_answer_when_the_reply_thought_first(monkeypatch):
+    from cognitrix.agents.base import AgentManager
+    from cognitrix.models.agent import Message
+
+    agent, _prompts = _patch_turn(monkeypatch, [('Weigh it', 'Mostly true.', False)])
+    session = Session(agent_id='a1')
+    session.id = 's1'
+    reply = await AgentManager(agent).process_message(
+        Message(sender='Ama', receiver='Assistant', content='is it true?'), session)
+    assert reply.llm_response.endswith('Mostly true.')
+    assert not session.last_turn_error
+
+
+@pytest.mark.asyncio
+async def test_each_saved_step_is_sent_live_and_closes_its_row(monkeypatch):
+    agent, _prompts = _patch_turn(monkeypatch, [
+        ('Look it up', '', True), ('Still unsure', '', False), ('Now sure', 'Yes. Use <think> tags.', False),
+    ])
+    _session, events = await _turn(agent)
+
+    saved = [e for e in events if e.get('type') == 'reply_saved']
+    assert [(e['words'], e.get('thinking')) for e in saved] == [
+        ('', 'Look it up'), ('', 'Still unsure'), ('Yes. Use <think> tags.', 'Now sure'),
+    ]
+    # The thinking-only round is closed before the retry's words stream in.
+    kinds = [e.get('type') for e in events if e.get('type') in ('reply_saved', 'generate')]
+    unsure = [i for i, e in enumerate(events) if e.get('type') == 'reply_saved' and e.get('thinking') == 'Still unsure'][0]
+    assert any(e.get('type') == 'generate' and 'Now sure' in str(e.get('content')) for e in events[unsure:])
+    assert 'reply_saved' in kinds
+    # Collectors of reply text pass these events by.
+    assert all('content' not in e for e in saved)
+
+
+@pytest.mark.asyncio
+async def test_a_reply_that_came_whole_stays_untimed(clock):
+    message = NS(
+        content=[NS(type='thinking', thinking='Search'), NS(type='tool_use', id='t', name='w', input={})],
+        stop_reason='tool_use',
+        usage=NS(input_tokens=3, cache_read_input_tokens=0, cache_creation_input_tokens=0, output_tokens=7),
+    )
+
+    class Messages:
+        async def create(self, **params):
+            return message
+
+    reply = await native.respond(NS(messages=Messages()), {'model': 'm', 'messages': []})
+    clock.now += 6  # whatever runs before the step is saved
+    assert reply.saved_reasoning() == {'reasoning': 'Search'}
+
+
+class _TimedChunks:
+    def __init__(self, clock, timed):
+        self.clock, self.timed = clock, list(timed)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if not self.timed:
+            raise StopAsyncIteration
+        seconds, chunk = self.timed.pop(0)
+        self.clock.now += seconds
+        return chunk
+
+
+@pytest.mark.asyncio
+async def test_openai_stream_with_thinking_and_a_tool_call_in_one_delta(clock):
+    call = NS(index=0, id='c1', function=NS(name='w', arguments='{}'), extra_content=None)
+    together = NS(choices=[NS(delta=NS(content=None, tool_calls=[call], reasoning_content='Search'),
+                              finish_reason=None)], usage=None)
+    trailer = NS(choices=[NS(delta=NS(content=None, tool_calls=None), finish_reason='tool_calls')], usage=None)
+
+    class Completions:
+        async def create(self, **params):
+            return _TimedChunks(clock, [(0, together), (9, trailer)])
+
+    last = None
+    async for r in LLMManager._handle_streaming_response(NS(chat=NS(completions=Completions())), {}):
+        last = r
+    assert last.tool_calls
+    assert last.saved_reasoning() == {'reasoning': 'Search'}  # 0 ms: ended as it arrived

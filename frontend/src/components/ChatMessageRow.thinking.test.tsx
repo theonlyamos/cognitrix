@@ -65,7 +65,7 @@ describe('finished thinking', () => {
   it('shows saved words as they are, even when they mention a think tag', () => {
     render(
       <ChatMessageRow
-        message={{ id: 'a6', role: 'assistant', content: 'Wrap it in a <think> tag.', thinking: 'Explain the tag' }}
+        message={{ id: 'a6', role: 'assistant', content: 'Wrap it in a <think> tag.', thinking: 'Explain the tag', plain: true }}
         isLast
         streaming={false}
       />,

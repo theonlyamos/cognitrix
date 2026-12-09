@@ -108,6 +108,13 @@ class LLMResponse(Model):
         self.reasoning = (self.reasoning or '') + chunk
         self.thinking = (self.thinking or '') + chunk
 
+    def add_whole_reasoning(self, text: str) -> None:
+        """Reasoning that came in one piece with the whole reply (a call that
+        did not stream): there is no telling how long it took, so it stays
+        untimed instead of timing whatever runs before it is saved."""
+        self.add_reasoning_chunk(text)
+        self.thinking_started = None
+
     def end_reasoning(self) -> None:
         """Note how long the model thought, once: at its first word or the
         start of its first tool call, whichever comes first."""

@@ -8,6 +8,7 @@ import { useSession, type ChatMessage, type ToolArtifact, type ToolUse } from '@
 import { useSSE, type SSEEvent } from '@/hooks/useSSE';
 import { useEventStream } from '@/hooks/useEventStream';
 import { fetchChatRuns, useChatRuns } from '@/hooks/useChatRuns';
+import { parseSavedReply } from '@/lib/savedReply';
 import { useResource } from '@/hooks/useResource';
 import { api, errorMessage } from '@/lib/api';
 import { desktop } from '@/lib/desktop';
@@ -160,7 +161,7 @@ const humanizeToolName = (name: string) => name.replace(/_/g, ' ');
 export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const chillRef = useRef(chill);
   chillRef.current = chill;
-  const { messages, addMessage, attachArtifactsToLatestUser: attachArtifactsToLatestUserFromSession, addArtifactsToLastUser, appendToLastMessage, setIsStreaming, addToolCall, resolveToolCall, attachFilesMade, stopRunningTools, failRunningTools, markTurnDuration, markThinkingTime, clearMessages, setMessages } = useSession();
+  const { messages, addMessage, attachArtifactsToLatestUser: attachArtifactsToLatestUserFromSession, addArtifactsToLastUser, appendToLastMessage, setIsStreaming, addToolCall, resolveToolCall, attachFilesMade, stopRunningTools, failRunningTools, markTurnDuration, markThinkingTime, markReplySaved, clearMessages, setMessages } = useSession();
   const attachArtifactsToLatestUser = attachArtifactsToLatestUserFromSession ?? addArtifactsToLastUser;
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
@@ -1565,6 +1566,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           if (typeof ms === 'number') markThinkingTime(ms);
           break;
         }
+        case 'reply_saved': {
+          const saved = parseSavedReply(event as { words?: unknown; thinking?: unknown; ms?: unknown });
+          if (saved) markReplySaved(saved);
+          break;
+        }
         case 'files_made': {
           // The files this turn made: under the reply (picked results as cards, the rest on a shelf).
           const made = parseFileRefs((event as { files?: unknown }).files);
@@ -1701,7 +1707,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           break;
       }
     },
-    [appendToLastMessage, attachArtifactsToLatestUser, addMessage, addToolCall, resolveToolCall, attachFilesMade, markThinkingTime, agentId, finishTurn, refetchConvos, showArtifact, showAppView, takeUnsent],
+    [appendToLastMessage, attachArtifactsToLatestUser, addMessage, addToolCall, resolveToolCall, attachFilesMade, markThinkingTime, markReplySaved, agentId, finishTurn, refetchConvos, showArtifact, showAppView, takeUnsent],
   );
 
   // Open the stream once we know which agent to use (or that there are none),
