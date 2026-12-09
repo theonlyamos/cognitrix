@@ -28,7 +28,7 @@ describe('reply time and duration', () => {
     );
     expect(screen.getByText('took 13s')).toBeTruthy();
     expect(screen.getByTitle('Answered in 13s')).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'regenerate' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Regenerate' })).toBeTruthy();
   });
 });
 
