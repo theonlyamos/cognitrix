@@ -626,6 +626,11 @@ async def _chat_turn(peer: str, args: dict[str, Any], send) -> dict[str, Any]:
     fast = args.get('fast_mode')
     timezone = args.get('timezone')
     model = args.get('chat_model') if isinstance(args.get('chat_model'), dict) else None
+    if model is not None:
+        # The chat box's model is the chat's model here too ({}: the agent's own).
+        from cognitrix.providers import chat_model as _chat_model
+
+        _chat_model.remember(session, agent, model or None)
     attended = args.get('attended')
     caller_limit = args.get('caller_limit')
     if not isinstance(attended, bool) or not isinstance(caller_limit, str) or (attended and caller_limit):

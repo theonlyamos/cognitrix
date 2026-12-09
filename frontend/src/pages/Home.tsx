@@ -646,6 +646,21 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       return;
     }
     setChatModel(saved && saved.provider && saved.model ? saved : null);
+    // The chat's own record wins: the agent may have switched its model
+    // (Switch Model), here or in another window, since this browser last saw it.
+    const sid = activeSessionId;
+    api.get<{ chat_model: ChatModel | Record<string, never> | null }>(`/sessions/${encodeURIComponent(sid)}/model`)
+      .then(({ data }) => {
+        if (modelSidRef.current !== sid || !data || data.chat_model == null) return;
+        const next = 'provider' in data.chat_model && data.chat_model.provider && data.chat_model.model
+          ? data.chat_model as ChatModel : null;
+        setChatModel(next);
+        try {
+          if (next) localStorage.setItem(`chatModel:${sid}`, JSON.stringify(next));
+          else localStorage.removeItem(`chatModel:${sid}`);
+        } catch { /* not persisted */ }
+      })
+      .catch(() => { /* the remembered pick stands */ });
   }, [activeSessionId]);
   useEffect(() => {
     if (!activeRef.current) setChatModel(null);
@@ -1603,6 +1618,15 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           if (event.content) appendToLastMessage(event.content);
           finishTurn();
           break;
+        case 'chat_model': {
+          // The agent switched this chat's model (Switch Model): the chat box follows.
+          const moved = event as unknown as { session_id?: string; chat_model?: ChatModel | null };
+          if (!moved.session_id || moved.session_id === activeRef.current) {
+            changeChatModel(moved.chat_model && moved.chat_model.provider && moved.chat_model.model
+              ? { provider: moved.chat_model.provider, model: moved.chat_model.model } : null);
+          }
+          break;
+        }
         case 'status':
           // transient indicator (e.g. "Planning multi-step task…") — NOT a message
           if (event.content) setPlanning(event.content);
@@ -2025,7 +2049,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           ...(swarmRef.current && executionMode === 'chat' && !incognitoRef.current
             ? { swarm: swarmPickedRef.current ? true : 'default' } : {}),
           ...(reasoningRef.current ? { reasoning_effort: reasoningRef.current } : {}),
-          ...(chatModelRef.current ? { model: chatModelRef.current } : {}),
+          // In a chat that exists, null says "the agent's own model": it also
+          // undoes a switch the agent made itself.
+          ...(chatModelRef.current ? { model: chatModelRef.current } : activeSessionId ? { model: null } : {}),
           ...(fastChoiceRef.current !== null ? { fast_mode: fastChoiceRef.current } : {}),
           ...(!activeRef.current && draftFoldersRef.current ? { folders: draftFoldersRef.current } : {}),
           ...(!activeRef.current && incognitoRef.current ? { incognito: true } : {}),

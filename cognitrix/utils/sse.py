@@ -872,6 +872,12 @@ class SSEManager:
                 })
                 return
 
+            if 'chat_model' in action and isinstance(action.get('chat_model'), dict):
+                # What the chat box shows is the chat's model from now on (the
+                # agent's own Switch Model and other surfaces read it).
+                from cognitrix.providers import chat_model as _chat_model
+
+                _chat_model.remember(session, self.agent, action['chat_model'] or None)
             if run_on:
                 options = {k: action[k] for k in ('reasoning_effort', 'fast_mode', 'timezone', 'chat_model', 'swarm')
                            if action.get(k) is not None}

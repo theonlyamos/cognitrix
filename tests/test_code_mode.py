@@ -248,7 +248,7 @@ async def test_on_demand_turn_sends_core_tools_then_the_loaded_ones(monkeypatch)
 
     await session('add 1 and 2', agent, 'cli', False, lambda *a, **k: None, None, True)
 
-    assert sent[0] == ['Find_Tools', 'Load_Skill']
+    assert sent[0] == ['Find_Tools', 'Load_Skill', 'Switch_Model']
     assert 'Add_Numbers' in sent[1] and 'List_Files' not in sent[1]
     assert session.loaded_tools == ['Add_Numbers']
     assert ('add', {'a': 1, 'b': 2}) in CALLS
@@ -260,7 +260,7 @@ async def test_on_demand_turn_sends_core_tools_then_the_loaded_ones(monkeypatch)
     # The next turn starts with the tool it loaded before.
     sent.clear()
     await session('again', agent, 'cli', False, lambda *a, **k: None, None, True)
-    assert sent[0] == ['Add_Numbers', 'Find_Tools', 'Load_Skill']
+    assert sent[0] == ['Add_Numbers', 'Find_Tools', 'Load_Skill', 'Switch_Model']
 
 
 async def test_hyphenated_tool_names_are_reachable_by_their_script_alias():

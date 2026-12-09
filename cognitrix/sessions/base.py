@@ -589,6 +589,12 @@ class Session(Model):
     visitor_key: str | None = None
     """Hash of the visitor token that may read and continue a public-link chat."""
 
+    chat_model: dict[str, Any] | None = None
+    """The model this chat runs on when it isn't the agent's own:
+    {provider, model, agent_id}, picked in the chat box or by the agent
+    (Switch Model). {} once set back to the agent's own; None when never set.
+    See cognitrix/providers/chat_model.py."""
+
     token_usage: dict[str, Any] | None = None
     """Tokens this chat's turns used, by model, for the chat's side panel:
     {models, last_turn, context}. See cognitrix/usage/chat.py."""
@@ -1003,6 +1009,10 @@ class Session(Model):
             turn_project = None
         project_token = project_context.set_project(turn_project)
         live_token = live_session.set(self)
+        # A model switch made during the turn (the chat's model, Switch Model)
+        # ends with it: the next turn reads the chat's model again.
+        from cognitrix.providers.base import turn_llm_override
+        override_token = turn_llm_override.set(turn_llm_override.get())
         try:
             from cognitrix.safety.caller_limits import of_turn as _caller_limit
             limit = _caller_limit(kwargs.get('tool_context'))
@@ -1018,6 +1028,7 @@ class Session(Model):
             async with device_turns.hold(self):
                 return await self._run_turn(message, agent, *args, **kwargs)
         finally:
+            turn_llm_override.reset(override_token)
             live_session.reset(live_token)
             project_context.reset(project_token)
             usage.reset_sink(sink_token)
@@ -1036,6 +1047,12 @@ class Session(Model):
             persist_history = save_history
         if compact_history is None:
             compact_history = persist_history
+        # The chat's model, before anything sized to it (compaction, budgets).
+        try:
+            from cognitrix.providers import chat_model as _chat_model
+            _chat_model.follow(self, agent, mid_turn=False)
+        except Exception:
+            logger.debug('Could not follow the chat model', exc_info=True)
 
         # Add timing for turn duration
         turn_start_time = time.monotonic()
@@ -1114,6 +1131,23 @@ class Session(Model):
             agent = with_trigger_tools(agent)
         except Exception:
             logger.debug('Trigger tools unavailable', exc_info=True)
+
+        # Switch Model: every agent can move its chat up to a stronger model
+        # for hard work or down to a cheaper one, like the chat box picker.
+        # Not for a chat on a public link (the visitor's chat runs on the
+        # owner's keys at the model the owner set).
+        if getattr(getattr(agent, 'llm', None), 'supports_tool_use', False) and not getattr(self, 'public_link_id', None):
+            try:
+                from cognitrix.safety.permissions import is_denied
+                from cognitrix.tools.base import ToolManager
+
+                if not any(str(getattr(t, 'name', '')).lower() == 'switch model' for t in agent.tools) \
+                        and not is_denied(agent, 'Switch Model'):
+                    switch_tool = ToolManager.get_by_name('switch_model')
+                    if switch_tool:
+                        agent = agent.model_copy(update={'tools': [*agent.tools, switch_tool]})
+            except Exception:
+                logger.debug('Switch Model tool unavailable', exc_info=True)
 
         # Memory (save, update, forget what the agent remembers about the
         # person) and Search Chats / Read Chat (look through past chats) are
@@ -1807,6 +1841,13 @@ class Session(Model):
                     # and resumes its own session (providers/harness.py).
                     from cognitrix.providers import harness as _harness
                     from cognitrix.providers.base import turn_llm_override as _turn_override
+                    # The chat's model (picked in the chat box, or by the agent
+                    # with Switch Model a step ago): this call goes to it.
+                    try:
+                        from cognitrix.providers import chat_model as _chat_model
+                        _chat_model.follow(self, agent, mid_turn=tool_rounds > 0)
+                    except Exception:
+                        logger.debug('Could not follow the chat model', exc_info=True)
                     # A CLI picked for this chat in the model picker counts too.
                     _picked = _turn_override.get()
                     _turn_provider = str(
