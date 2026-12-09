@@ -147,6 +147,63 @@ def _tool_preview(data: Any) -> str:
     return s
 
 
+class _CliSteering:
+    """Hands messages the person sends while a coding agent CLI turn runs to the
+    CLI itself, mid-turn (providers/harness.py ``TurnInfo.steer``).
+
+    ``take`` holds what waits apart (still counted and shown as waiting) while
+    the CLI is handed it. Once the CLI shows it read them, ``confirm`` saves them
+    in the chat where it did, after the words it showed before, saves the chat
+    and tells the page; ``refuse`` (it didn't take them, or the turn ended
+    first) lets them wait again, so the turn's end returns them as before."""
+
+    def __init__(self, session: 'Session', agent: 'Agent', interface: str, output: Callable,
+                 wsquery: dict[str, str] | None, shown_text: '_ShownText | None',
+                 checkpoint: Callable[[], Any] | None = None) -> None:
+        self.session = session
+        self.agent = agent
+        self.interface = interface
+        self.output = output
+        self.wsquery = wsquery
+        self.shown_text = shown_text
+        self.checkpoint = checkpoint
+        self.run = session._steering_run()
+
+    def _live(self):
+        run = self.run
+        return run if run is not None and run.running else None
+
+    def waiting(self) -> bool:
+        run = self._live()
+        return bool(run is not None and run.inbox)
+
+    def take(self) -> tuple[list[Any], str] | None:
+        """(the messages, the text to hand the CLI), or None when nothing waits."""
+        from cognitrix.providers.base import STEER_NOTE
+
+        run = self._live()
+        if run is None or not run.inbox:
+            return None
+        messages = run.reserve()
+        return messages, STEER_NOTE + '\n\n'.join(m.content for m in messages)
+
+    def refuse(self, messages: list[Any]) -> None:
+        if self.run is not None:
+            self.run.put_back(messages)
+
+    async def confirm(self, messages: list[Any]) -> None:
+        if self.run is not None:
+            self.run.confirm(messages)
+        if self.shown_text is not None and self.shown_text.parts:
+            # The words shown before the message go in before it, as shown.
+            before = self.shown_text.take()
+            if before.strip():
+                self.session.update_history({'role': 'assistant', 'name': self.agent.name,
+                                             'type': 'text', 'content': before})
+        await self.session._record_steering(messages, self.interface, self.output, self.wsquery,
+                                            saved=self.checkpoint)
+
+
 class _ShownText:
     """What a coding agent CLI turn has shown in the chat since its last tool card.
 
@@ -1782,6 +1839,10 @@ class Session(Model):
                                                        interface, turn_folders, inherited_folders),
                             documents=tuple(_ctx.document_capabilities or ()),
                             chat=str(self.id),
+                            # Messages sent while it works reach the CLI mid-turn.
+                            steer=(_CliSteering(self, agent, interface, output, wsquery, shown_text,
+                                                checkpoint=lambda: self._checkpoint(interface, persist_history))
+                                   if record_history and self._steering_run() is not None else None),
                         ))
 
                     from cognitrix.providers import backup as _backup
@@ -2369,7 +2430,13 @@ class Session(Model):
         run = self._steering_run()
         if run is None or not run.inbox:
             return False
-        messages = run.take_inbox()
+        await self._record_steering(run.take_inbox(), interface, output, wsquery)
+        return True
+
+    async def _record_steering(self, messages: list[Any], interface: str, output: Callable,
+                               wsquery: dict[str, str] | None, saved: Callable[[], Any] | None = None) -> None:
+        """Save messages the model has now read and tell the page they were
+        delivered (after ``saved()``, which can save the chat first)."""
         for message in messages:
             self.update_history({
                 'role': 'User',
@@ -2380,6 +2447,8 @@ class Session(Model):
                 'steer_id': message.id,
                 'source': message.source,
             })
+        if saved is not None:
+            await saved()
         if interface != 'cli':
             try:
                 await output({
@@ -2390,7 +2459,6 @@ class Session(Model):
                 })
             except Exception:
                 logger.warning('Could not report delivered messages', exc_info=True)
-        return True
 
     def _cli_tool_cards(self, agent: 'Agent', interface: str, output: Callable, record_history: bool | None,
                         shown_text: '_ShownText | None' = None):
