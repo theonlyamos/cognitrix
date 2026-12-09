@@ -48,6 +48,8 @@ export interface ChatMessage {
   failed?: boolean;
   /** The turn's final reply: the files the turn made (shelf and picked results). */
   filesMade?: ProducedFileRef[];
+  /** How long the model thought before this reply (ms), when it was saved. */
+  thinkingMs?: number;
 }
 
 interface SessionContextType {

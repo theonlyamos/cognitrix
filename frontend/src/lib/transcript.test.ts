@@ -246,3 +246,29 @@ describe('words and tool calls in one reply', () => {
     ]);
   });
 });
+
+describe('saved reasoning', () => {
+  it('puts a reply\'s saved thinking back in <think> tags with its time', () => {
+    const messages = toChatMessages(parseChatEntries([
+      { role: 'user', type: 'text', content: 'Is it true?' },
+      {
+        role: 'assistant', type: 'tool_calls', content: '', reasoning: 'Look it up first', reasoning_ms: 2500,
+        tool_calls: [{ name: 'web_search', arguments: { q: 'x' }, tool_call_id: 'c1' }],
+      },
+      { role: 'tool', tool_call_id: 'c1', content: 'found' },
+      { role: 'assistant', type: 'text', content: 'Mostly true.', reasoning: 'The source agrees', reasoning_ms: 14000 },
+    ]));
+    expect(messages[1]).toMatchObject({ role: 'assistant', content: '<think>Look it up first</think>\n\n', thinkingMs: 2500 });
+    expect(messages[2].role).toBe('tool');
+    expect(messages[3]).toMatchObject({ content: '<think>The source agrees</think>\n\nMostly true.', thinkingMs: 14000 });
+  });
+
+  it('leaves replies without saved thinking as they were', () => {
+    const [, reply] = toChatMessages(parseChatEntries([
+      { role: 'user', type: 'text', content: 'hi' },
+      { role: 'assistant', type: 'text', content: 'Hello.' },
+    ]));
+    expect(reply.content).toBe('Hello.');
+    expect(reply.thinkingMs).toBeUndefined();
+  });
+});

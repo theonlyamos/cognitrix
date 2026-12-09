@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useState } from 'react';
+import { lazy, memo, Suspense, useEffect, useRef, useState } from 'react';
 import { ArtifactPreview } from '@/components/ArtifactPreview';
 import { AnsweredQuestions, answeredSummary } from '@/components/AnsweredQuestions';
 import { ArtifactCard } from '@/components/artifacts/ArtifactCard';
@@ -89,24 +89,49 @@ const thinkingText = (text: string) => {
   return parts.join('\n\n');
 };
 
+/** "14s", "2m 05s": how long the model thought, rounded to whole seconds. */
+const fmtThought = (ms: number) => (ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))}s` : fmtTook(ms));
+
 /**
- * The model's reasoning, folded under one line. While it is still thinking
- * the line shows the same moving bars as the wait before the first word;
- * either way a press opens the full text.
+ * The model's reasoning, folded under one quiet line. While it is still
+ * thinking the line shows the same moving bars as the wait before the first
+ * word; once done it says how long it thought ("Thought for 14s"). Either way
+ * a press opens the full text.
  */
-function ThinkingBlock({ text, live }: { text: string; live: boolean }) {
+function ThinkingBlock({ text, live, ms }: { text: string; live: boolean; ms?: number }) {
   const [open, setOpen] = useState(false);
+  // Timed here while it streams; a reloaded reply brings its saved time.
+  const started = useRef<number | null>(live ? Date.now() : null);
+  const [timed, setTimed] = useState<number | undefined>(undefined);
+  useEffect(() => {
+    if (live) {
+      if (started.current === null) started.current = Date.now();
+    } else if (started.current !== null) {
+      setTimed(Date.now() - started.current);
+      started.current = null;
+    }
+  }, [live]);
+  const took = ms ?? timed;
+  const label = live
+    ? tr('ui.home.thinking')
+    : took !== undefined && took >= 1000
+      ? tr('ui.chatMessageRow.thoughtFor', { time: fmtThought(took) })
+      : tr('ui.chatMessageRow.thoughtProcess');
   return (
     <div className="mb-2">
       <button
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className="inline-flex min-h-11 items-center gap-2.5 text-[13px] text-fg-dim transition-colors hover:text-fg md:min-h-0"
+        className="inline-flex min-h-11 items-center gap-2 text-[13px] text-fg-dim transition-colors hover:text-fg md:min-h-0"
         title={open ? tr('ui.chatMessageRow.hideThinking') : tr('ui.chatMessageRow.showThinking')}
       >
-        {live && <span aria-hidden className="think-bars"><i /><i /><i /><i /></span>}
-        <span>{live ? tr('ui.home.thinking') : tr('ui.chatMessageRow.thoughtProcess')}</span>
+        {live ? (
+          <span aria-hidden className="think-bars"><i /><i /><i /><i /></span>
+        ) : (
+          <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z" /></svg>
+        )}
+        <span>{label}</span>
         <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={cn('transition-transform', open && 'rotate-90')}><path d="m9 18 6-6-6-6" /></svg>
       </button>
       {open && (
@@ -267,8 +292,9 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   // What the model wrote for the person, without its reasoning.
   const reply = isUser ? message.content : withoutThinking(message.content);
   const filesMade = !isUser ? message.filesMade ?? [] : [];
-  if (message.role === 'assistant' && !reply && !(isLast && streaming) && !filesMade.length) return null;
   const reasoning = isUser ? '' : thinkingText(message.content);
+  // A step that only thought before its tool calls still shows its thinking.
+  if (message.role === 'assistant' && !reply && !reasoning.trim() && !(isLast && streaming) && !filesMade.length) return null;
   // Still inside a <think> block: the reasoning is what's streaming now.
   const thinkingNow = isLast && streaming && /<think>(?![\s\S]*<\/think>)/.test(message.content);
 
@@ -317,7 +343,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
           </>
         ) : isLast && streaming ? (
           <>
-            {(reasoning || thinkingNow) && <ThinkingBlock text={reasoning} live={thinkingNow || !reply} />}
+            {(reasoning || thinkingNow) && <ThinkingBlock text={reasoning} live={thinkingNow || !reply} ms={message.thinkingMs} />}
             {(reply || !thinkingNow) && (
               <div className="whitespace-pre-wrap break-words leading-relaxed" data-reply-source="">
                 {reply}
@@ -327,7 +353,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
           </>
         ) : (
           <>
-            {reasoning && <ThinkingBlock text={reasoning} live={false} />}
+            {reasoning && <ThinkingBlock text={reasoning} live={false} ms={message.thinkingMs} />}
             <div className="md break-words" data-reply-source="">
               <Suspense fallback={<div className="whitespace-pre-wrap break-words leading-relaxed">{reply}</div>}>
                 <MarkdownMessage content={step ? step.rest : reply} />

@@ -1833,6 +1833,7 @@ class Session(Model):
                                     'type': 'tool_calls',
                                     'content': response.llm_response or '',
                                     'tool_calls': response.tool_calls,
+                                    **(response.saved_reasoning() if shown_text is None else {}),
                                 })
                                 # Saved before the tools run: after a restart
                                 # the turn knows these were started, and marks
@@ -2118,7 +2119,9 @@ class Session(Model):
                             'role': 'assistant',
                             'name': agent.name,
                             'type': 'text',
-                            'content': response.llm_response
+                            'content': response.llm_response,
+                            # Coding agent CLIs keep theirs in <think> tags in the content.
+                            **(response.saved_reasoning() if shown_text is None else {}),
                         }
                         if shown_text is not None and shown_text.taken:
                             # The words before each tool card went in with it:
