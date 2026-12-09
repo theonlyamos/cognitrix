@@ -65,6 +65,10 @@ _turn_var: ContextVar[str] = ContextVar('browser_turn', default='')
 # Set for every turn (None when there is nothing to offer), so a helper agent never
 # picks up its caller's.
 _offer: ContextVar[dict[str, Any] | None] = ContextVar('browser_offer', default=None)
+# The page the last Look At Window in the person's browser showed (title, address,
+# picture id), for the page card under that call in the chat: see ``take_page``.
+_page_seen: ContextVar[dict[str, str] | None] = ContextVar('browser_page_seen', default=None)
+_LOOK_HEAD = re.compile(r'^Tab \d+ ("(?:[^"\\]|\\.)*") at (\S+)$')
 
 
 # --- sites ------------------------------------------------------------------------------
@@ -519,6 +523,8 @@ async def run_in_browser(tool_name: str, params: dict[str, Any]) -> str | None:
             from cognitrix.tools.misc import queue_image
             for image in images:
                 queue_image(image)
+        if tool_name == 'Look At Window':
+            _page_seen.set(_page_card(text, images, getattr(ctx, 'user_id', None)))
         # The browser says what the call did: a click that only answered with advice
         # changed nothing, and the step's record must not count it as done.
         # An older companion does not say. Its action calls then count as unknown, not
@@ -537,6 +543,33 @@ async def run_in_browser(tool_name: str, params: dict[str, Any]) -> str | None:
                     'now with exactly the same arguments: that call shows them a card to approve, so do not ask '
                     'them in words. If that is not what you meant to do, look at the window again instead.')
         return _refused(code, detail, name, tool_name)
+
+
+def _page_card(text: str, images: list[str], user_id: Any) -> dict[str, str] | None:
+    """What the chat's page card shows for a look at a tab: its title, its
+    address and a small copy of the screenshot. None when the answer isn't a look."""
+    from cognitrix.browser import clean_url, shots
+
+    match = _LOOK_HEAD.match(str(text or '').split('\n', 1)[0])
+    if not match:
+        return None
+    try:
+        title = str(json.loads(match.group(1)))
+    except ValueError:
+        return None
+    url = clean_url(match.group(2))
+    if not url:
+        return None
+    shot = shots.save_look(str(user_id), images[0]) if images and user_id else ''
+    return {'url': url, 'title': ' '.join(title.split())[:300], 'shot': shot}
+
+
+def take_page() -> dict[str, str] | None:
+    """The page the call that just ran in the person's browser looked at, once."""
+    page = _page_seen.get()
+    if page is not None:
+        _page_seen.set(None)
+    return page
 
 
 async def look(window_id: int) -> tuple[str, bytes | None] | str:

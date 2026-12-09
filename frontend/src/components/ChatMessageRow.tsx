@@ -55,7 +55,8 @@ interface ChatMessageRowProps {
   onPlaybook?: () => void;
   /** Say yes to the "Next step: …" a reply ends with (the latest reply only). */
   onNextStep?: (step: string) => void;
-  /** Tool call ids (comma separated) whose page card a later version in the same turn replaces. */
+  /** Tool call ids (comma separated) whose card a later one in the same turn replaces: a page
+   *  published again, or a page in the person's browser looked at again. */
   supersededCards?: string;
 }
 
@@ -234,6 +235,8 @@ export const ChatMessageRow = memo(function ChatMessageRow({
               {tool.status === 'running' && isShowCard(tool.name) && <InfoCardPending />}
               {tool.status === 'done' && <AppCard toolName={tool.name} result={tool.result} />}
               {tool.status === 'done' && !!tool.files?.length && <FileCards files={tool.files} caption={tool.files[0].caption} />}
+              {/* The tab the agent looked at in the person's browser: the newest look at each page in a turn. */}
+              {tool.status === 'done' && tool.page && !supersededCards?.split(',').includes(tool.id || String(index)) && <SentPageCard page={tool.page} className="mt-0 max-w-md" />}
               {tool.artifacts?.map((artifact) => (
                 <ArtifactPreview
                   key={artifact.id}

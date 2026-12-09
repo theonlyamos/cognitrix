@@ -3838,6 +3838,8 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.sentPage.aPage": "Una página",
   "ui.sentPage.addressOnly": "solo la dirección",
   "ui.sentPage.close": "Cerrar",
+  "ui.sentPage.inYourBrowser": "en tu navegador",
+  "ui.sentPage.openThePage": "Abrir la página",
   "ui.sentPage.pageAndSelection": "texto de la página y tu selección",
   "ui.sentPage.pageText": "texto de la página",
   "ui.sentPage.pictureOfThePage": "Imagen de la página",

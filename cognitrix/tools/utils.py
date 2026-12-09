@@ -209,6 +209,8 @@ class ToolOutcome(BaseModel):
     """A checked card (cognitrix/cards) the chat draws under the tool call."""
     files: list[dict[str, Any]] = Field(default_factory=list)
     """Files the agent shared (cognitrix/produced_files), drawn as preview cards."""
+    page: dict[str, str] | None = None
+    """A tab the agent looked at in the person's browser (url, title, shot), drawn as a page card."""
 
     @model_serializer(mode='wrap')
     def _skip_missing_card(self, handler):
@@ -218,6 +220,8 @@ class ToolOutcome(BaseModel):
             data.pop('card', None)
         if isinstance(data, dict) and not data.get('files'):
             data.pop('files', None)
+        if isinstance(data, dict) and data.get('page') is None:
+            data.pop('page', None)
         return data
 
     @classmethod

@@ -93,13 +93,16 @@ class ResilientToolManager:
                     step_evidence.heard(said, said_token)
                     return ToolResult(success=False, error=left, attempts=attempt)
                 try:
+                    from cognitrix.browser.act import take_page
+                    take_page()   # nothing left over from an earlier call
                     remote = run_remote(tool, validated)
                     remote_text = await remote
                     if remote_text is not None:
                         await step_evidence.note(tool.name, remote_text, said.get('effect'))
                         await file_record.after(watch, file_record.succeeded(remote_text))
                         file_turns.after_call(tool.name, validated, file_record.succeeded(remote_text))
-                        return ToolResult(success=True, data=file_turns.with_notes(remote_text), attempts=attempt)
+                        return ToolResult(success=True, data=file_turns.with_notes(_with_page(tool.name, remote_text)),
+                                          attempts=attempt)
                     operation = tool.run(**validated)
                     if accounting is not None:
                         result = await accounting.wait_within_wall(operation)
@@ -213,6 +216,17 @@ Provide corrected parameters as valid JSON only. If unrecoverable, return {{"_un
             logger.error(f"Parameter recovery failed: {e}")
 
         return None
+
+
+def _with_page(tool_name: str, text: Any) -> Any:
+    """A look at a tab in the person's browser comes back with the page it showed
+    (title, address, picture), so the chat draws a page card under the call."""
+    from cognitrix.browser.act import take_page
+    page = take_page()
+    if not page or not isinstance(text, str) or text.startswith('Error'):
+        return text
+    from cognitrix.tools.utils import ToolCallResult, ToolOutcome
+    return ToolCallResult(tool_name=tool_name, content=text, outcome=ToolOutcome.success(text, page=page))
 
 
 async def _follow_into_browser(tool_name: str, params: dict[str, Any]) -> Any:
