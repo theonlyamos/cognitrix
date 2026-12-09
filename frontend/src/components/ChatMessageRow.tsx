@@ -1,5 +1,5 @@
 import { lazy, memo, Suspense, useState } from 'react';
-import { BookmarkPlus, Check, Copy, GitBranch, LoaderCircle, Pencil, RefreshCw, Square, Volume2 } from 'lucide-react';
+import { BookmarkPlus, Check, Copy, GitBranch, LoaderCircle, Pencil, RefreshCw, Volume2, VolumeOff } from 'lucide-react';
 import { ArtifactPreview } from '@/components/ArtifactPreview';
 import { AnsweredQuestions, answeredSummary } from '@/components/AnsweredQuestions';
 import { ArtifactCard } from '@/components/artifacts/ArtifactCard';
@@ -158,7 +158,7 @@ function ListenButton({ id, text }: { id: string; text: string }) {
         onClick={() => (active ? stopSpeaking() : void speakText(id, text))}
       >
         {loading ? <LoaderCircle {...iconProps} className="animate-spin" />
-          : active ? <Square {...iconProps} fill="currentColor" />
+          : active ? <VolumeOff {...iconProps} />
           : <Volume2 {...iconProps} />}
       </button>
       {mine && speech.error && <span role="alert" className="font-mono text-[10.5px] text-danger-ink">{speech.error}</span>}
