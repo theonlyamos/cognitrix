@@ -569,7 +569,8 @@ async def test_switch_model_refuses_in_a_fixed_turn():
     from cognitrix.providers import base, chat_model
     from cognitrix.tools.switch_model import switch_model
 
-    agent = SimpleNamespace(id='a1', llm=base.LLM(provider='openai', model='gpt-6.2-sol'), tools=[])
+    agent = SimpleNamespace(id='a1', llm=base.LLM(provider='openai', model='gpt-6.2-sol', api_key='k',
+                                                  base_url='http://example.invalid'), tools=[])
     token = chat_model.fixed.set(True)
     try:
         outcome = await switch_model.run(model='anthropic/claude-opus-5-5', parent=agent)
