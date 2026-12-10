@@ -55,7 +55,8 @@ HISTORY_CHARS = 1500
 CODE_NOTE = (
     '\n\n---\nYou are working in your own copy of the project at {path} (a git worktree on its own branch). '
     'Make the change there: other attempts at the same job work in copies of their own, and the results are '
-    'compared. Make sensible assumptions instead of asking questions. Finish with a short summary of what you '
+    'compared. Do the whole job yourself in this turn: when your turn ends, your copy is tested and judged as '
+    'it stands. Make sensible assumptions instead of asking questions. Finish with a short summary of what you '
     'changed and how you checked it.'
 )
 
@@ -298,6 +299,16 @@ async def resolve(user_key: str, spec: dict[str, Any], rules: dict[str, Any] | N
     }
 
 
+HANDOFF_TOOLS = frozenset({
+    'delegate', 'swarm', 'spawn workers', 'swarm team', 'call agent', 'coding agent', 'create agent',
+    'create task', 'assign task', 'start task', 'follow up later', 'schedule next check',
+})
+"""Tools that hand the job to another agent, model or a later turn. A
+contender's answer has to be its own model's work, finished in its turn: a
+helper on another model would win under its name, and work that lands after
+the turn ends is never tested or judged."""
+
+
 async def _agent_for(user_key: str, contender: dict[str, Any], rules: dict[str, Any] | None) -> Any:
     """The contender's agent on the model it started the match on, checked
     again against the person's rules (they may have changed)."""
@@ -316,7 +327,9 @@ async def _agent_for(user_key: str, contender: dict[str, Any], rules: dict[str, 
             raise ArenaError('bad_model', str(exc)) from None
     llm = _pinned(llm)
     _check_runnable(str(getattr(llm, 'provider', '') or '').lower(), rules)
-    return agent.model_copy(update={'llm': llm})
+    tools = [t for t in (getattr(agent, 'tools', None) or [])
+             if str(getattr(t, 'name', '') or '').strip().lower() not in HANDOFF_TOOLS]
+    return agent.model_copy(update={'llm': llm, 'tools': tools})
 
 
 def _sandboxed(agent: Any) -> bool:
@@ -580,6 +593,25 @@ def _partial(run: Any) -> str:
         elif event.get('type') == 'generate' and isinstance(event.get('content'), str):
             parts.append(event['content'])
     return _strip(''.join(parts))
+
+
+def _waiting_approval(run: Any, mid: str) -> dict[str, Any] | None:
+    """The approval a contender's turn waits on, if any. Its chat is hidden, so
+    the match page shows the card, and the Inbox links to the match."""
+    from cognitrix.safety import approval_alerts
+
+    for event in reversed(list(getattr(run, 'events', None) or [])):
+        if event.get('type') != 'approval_request':
+            continue
+        rid = str(event.get('request_id') or '')
+        entry = approval_alerts._pending().get(rid)
+        if not rid or not approval_alerts.still_pending(rid) or entry is None:
+            return None
+        entry['href'] = f'/arena/{mid}'
+        return {'id': rid, 'tool': approval_alerts.tool_label(str(event.get('tool_name') or '')),
+                'preview': approval_alerts.params_preview(event.get('params') or {}, 400),
+                'risk': str(event.get('risk_level') or ''), 'needs_device': bool(entry.get('needs_device'))}
+    return None
 
 
 def _tool_calls(run: Any) -> int:
@@ -1101,6 +1133,9 @@ def public_match(match: ArenaMatch) -> dict[str, Any]:
                 reply['tool_calls'] = _tool_calls(live.get('run'))
                 reply['seconds'] = round(time.monotonic() - live['clock'], 1)
                 reply['tokens'] = int(live['usage']['tokens'])
+                waiting = _waiting_approval(live.get('run'), str(match.id))
+                if waiting:
+                    reply['approval'] = waiting
     return {
         'id': str(match.id), 'title': match.title, 'kind': match.kind, 'category': match.category,
         'blind': match.blind, 'revealed': match.revealed or not match.blind, 'judge': match.judge,

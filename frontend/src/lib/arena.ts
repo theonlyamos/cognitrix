@@ -22,6 +22,8 @@ export interface ArenaReply {
   tool_calls?: number;
   stats?: ArenaStats;
   tests?: ArenaTests;
+  /** The turn waits on the person's OK for a tool call (its chat is hidden). */
+  approval?: { id: string; tool: string; preview: string; risk: string; needs_device: boolean };
 }
 
 export interface ArenaJudge {
@@ -165,6 +167,8 @@ export const arenaApi = {
   merge: (id: string, label: string, commit: string) =>
     api.post<ArenaMatch & { merge_summary: string }>(`/arena/matches/${id}/merge`, { label, commit }).then((r) => r.data),
   rematch: (id: string) => api.post<ArenaMatch>(`/arena/matches/${id}/rematch`).then((r) => r.data),
+  answerApproval: (requestId: string, approved: boolean) =>
+    api.post('/agents/approval', { request_id: requestId, approved }).then((r) => r.data),
   discard: (id: string) => api.post<ArenaMatch>(`/arena/matches/${id}/discard`).then((r) => r.data),
   remove: (id: string) => api.delete(`/arena/matches/${id}`),
   diff: (id: string, label: string) => api.get<{ label: string; diff: string }>(`/arena/matches/${id}/diff/${label}`).then((r) => r.data),

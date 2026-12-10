@@ -155,13 +155,20 @@ def copy_for(repo: str, match_id: str, label: str, base: str) -> dict[str, Any]:
     raise CodeError(f'Could not make a copy of the project for contender {label}: {why}')
 
 
+# Caches and build leftovers a contender's own test runs make: never part of its
+# answer, even in a project whose .gitignore doesn't list them.
+JUNK = ('__pycache__', '*.pyc', '.pytest_cache', '.mypy_cache', '.ruff_cache', 'node_modules', '.venv',
+        '.tox', '.coverage', '.DS_Store', '.cache')
+_JUNK_SPECS = tuple(spec for name in JUNK for spec in (f':(exclude,glob)**/{name}', f':(exclude,glob)**/{name}/**'))
+
+
 def snapshot(tree: dict[str, Any], message: str = 'Arena contender changes') -> str:
     """Commit whatever the contender left and return the commit (its work as of now)."""
     path = str(tree.get('path') or '')
     if not path or not Path(path).is_dir():
         return str(tree.get('commit') or tree.get('base') or '')
-    git(path, 'add', '-A')
-    if git(path, 'status', '--porcelain').stdout.strip():
+    git(path, 'add', '-A', '--', '.', *_JUNK_SPECS)
+    if git(path, 'diff', '--cached', '--quiet', check=False).returncode:
         git(path, *_WHO, 'commit', '-q', '--no-verify', '-m', message[:200])
     return git(path, 'rev-parse', 'HEAD').stdout.strip()
 

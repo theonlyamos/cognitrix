@@ -438,3 +438,58 @@ def test_arena_chats_keep_their_marker_in_the_chat_index():
     chat = SimpleNamespace(started_by={'agent_id': '', 'arena_id': 'm1', 'contender': 'A'})
     assert _started_by(chat)['arena_id'] == 'm1' and is_arena_chat(chat)
     assert not is_arena_chat(SimpleNamespace(started_by=None))
+
+
+def test_waiting_approval_shows_on_the_match_and_links_the_inbox_there():
+    from types import SimpleNamespace
+
+    from cognitrix.safety import approval_gate
+
+    rid = 'web-approval-test'
+    approval_gate._WEB_PENDING[rid] = {'future': None, 'user_key': 'u', 'tool_name': 'run_tests',
+                                       'href': '/home?chat=c1', 'needs_device': False}
+    try:
+        run = SimpleNamespace(events=[{'type': 'approval_request', 'request_id': rid, 'tool_name': 'run_tests',
+                                       'params': {'command': 'pytest -q'}, 'risk_level': 'medium'}])
+        waiting = service._waiting_approval(run, 'm1')
+        assert waiting and waiting['id'] == rid and waiting['tool'] == 'run tests'
+        assert 'pytest -q' in waiting['preview']
+        assert approval_gate._WEB_PENDING[rid]['href'] == '/arena/m1'
+    finally:
+        approval_gate._WEB_PENDING.pop(rid, None)
+    assert service._waiting_approval(run, 'm1') is None
+
+
+def test_contenders_cannot_hand_the_job_to_another_agent(monkeypatch):
+    names = ['Read', 'Edit', 'Bash', 'Delegate', 'Swarm', 'Call Agent', 'Coding Agent', 'Create Task']
+    agent = SimpleNamespace(llm=None, tools=[SimpleNamespace(name=n) for n in names])
+    agent.model_copy = lambda update: SimpleNamespace(**{**vars(agent), **update})
+
+    async def find(user_key, agent_id=''):
+        return agent
+
+    import cognitrix.agents.access as access
+    monkeypatch.setattr(access, 'find_visible_agent', find)
+    monkeypatch.setattr(service, '_check_runnable', lambda provider, rules: None)
+    import asyncio
+    picked = asyncio.run(service._agent_for('u', {'agent_id': 'a'}, None))
+    assert [t.name for t in picked.tools] == ['Read', 'Edit', 'Bash']
+
+
+def test_snapshot_leaves_out_caches_the_tests_made(tmp_path):
+    repo = tmp_path / 'r'
+    repo.mkdir()
+    subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+    (repo / 'a.py').write_text('x')
+    subprocess.run(['git', '-C', str(repo), 'add', '-A'], check=True)
+    subprocess.run(['git', '-C', str(repo), '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'i'],
+                   check=True)
+    (repo / 'a.py').write_text('y')
+    (repo / '__pycache__').mkdir()
+    (repo / '__pycache__' / 'a.cpython-313.pyc').write_text('z')
+    (repo / '.pytest_cache').mkdir()
+    (repo / '.pytest_cache' / 'v').write_text('1')
+    sha = code_mod.snapshot({'path': str(repo)})
+    files = subprocess.run(['git', '-C', str(repo), 'show', '--name-only', '--format=', sha],
+                           capture_output=True, text=True, check=True).stdout.split()
+    assert files == ['a.py']

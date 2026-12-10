@@ -175,7 +175,7 @@ export default function ArenaMatch() {
             const done = roundFinished(round) && !(round === last && running);
             return (
               <div key={round.index} className="space-y-3">
-                <RoundView match={m} round={round} shown={shown} />
+                <RoundView match={m} round={round} shown={shown} onAnswered={() => void refetch({ silent: true })} />
                 {done && (
                   <VoteBar
                     match={m}
@@ -271,7 +271,9 @@ function statusLabel(reply: ArenaReply | undefined): string {
   }
 }
 
-function RoundView({ match, round, shown }: { match: Match; round: ArenaRound; shown: string }) {
+function RoundView({ match, round, shown, onAnswered }: {
+  match: Match; round: ArenaRound; shown: string; onAnswered: () => void;
+}) {
   const winner = sealed(match, round) ? '' : roundWinner(round);
   const cols = match.contenders.length;
   return (
@@ -287,6 +289,7 @@ function RoundView({ match, round, shown }: { match: Match; round: ArenaRound; s
             contender={c}
             reply={round.replies[c.label]}
             won={winner === c.label}
+            onAnswered={onAnswered}
             className={shown === c.label ? '' : 'hidden md:flex'}
           />
         ))}
@@ -295,8 +298,9 @@ function RoundView({ match, round, shown }: { match: Match; round: ArenaRound; s
   );
 }
 
-function Column({ match, contender, reply, won, className }: {
+function Column({ match, contender, reply, won, className, onAnswered }: {
   match: Match; contender: ArenaContender; reply: ArenaReply | undefined; won: boolean; className?: string;
+  onAnswered: () => void;
 }) {
   const running = reply?.status === 'running';
   const text = running ? reply?.live ?? '' : reply?.reply ?? '';
@@ -331,6 +335,7 @@ function Column({ match, contender, reply, won, className }: {
         {text ? <div className="md break-words"><MarkdownMessage content={text} /></div> : running ? (
           <p className="text-[13px] text-fg-dim">{reply?.tool_calls ? tr('ui.arenaMatch.workingToolCallsToolCalls', { tool_calls: reply.tool_calls }) : tr('ui.arenaMatch.thinking')}</p>
         ) : null}
+        {reply?.approval && <ApprovalBox approval={reply.approval} onAnswered={onAnswered} />}
         {reply?.error && <p className="mt-2 text-[13px] text-danger-ink">{reply.error}</p>}
       </div>
       <footer className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-line px-3.5 py-2 font-mono text-[11.5px] text-fg-dim">
@@ -345,6 +350,34 @@ function Column({ match, contender, reply, won, className }: {
         )}
       </footer>
     </article>
+  );
+}
+
+/** A contender's turn waits on the person: its chat is hidden, so the card is here. */
+function ApprovalBox({ approval, onAnswered }: { approval: NonNullable<ArenaReply['approval']>; onAnswered: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const answer = async (approved: boolean) => {
+    setBusy(true);
+    setError('');
+    try {
+      await arenaApi.answerApproval(approval.id, approved);
+      onAnswered();
+    } catch (err) {
+      setError(errorMessage(err, tr('ui.arenaMatch.couldNotAnswerTheApproval')));
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="mt-3 space-y-2 rounded-lg border border-accent/40 bg-accent/5 p-3" role="group" aria-label={tr('ui.arenaMatch.waitsForYourOk')}>
+      <p className="text-[13px] font-medium">{tr('ui.arenaMatch.wantsToRunTool', { tool: approval.tool })}</p>
+      {approval.preview && <pre className="max-h-32 overflow-auto whitespace-pre-wrap rounded bg-panel-2 px-2 py-1.5 font-mono text-[11.5px]">{approval.preview}</pre>}
+      <div className="flex gap-2">
+        <Button size="sm" disabled={busy} onClick={() => void answer(true)}>{tr('ui.arenaMatch.allow')}</Button>
+        <Button size="sm" variant="ghost" disabled={busy} onClick={() => void answer(false)}>{tr('ui.arenaMatch.deny')}</Button>
+      </div>
+      {error && <p role="alert" className="text-[12.5px] text-danger-ink">{error}</p>}
+    </div>
   );
 }
 
