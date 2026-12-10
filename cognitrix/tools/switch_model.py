@@ -102,4 +102,5 @@ async def switch_model(model: str = '', reason: str = '', *, parent: Any | None 
     why = f' ({reason.strip()})' if str(reason or '').strip() else ''
     logger.info('Agent %s switched chat %s from %s to %s%s', getattr(agent, 'name', ''),
                 getattr(session, 'id', ''), now, key, why)
-    return ToolOutcome.success(f'Switched this chat to {key[0]}/{key[1]}{why}, {when}.{back}')
+    trial = '' if later else ' If the first call on it fails, the chat goes back on its own and you are told.'
+    return ToolOutcome.success(f'Switched this chat to {key[0]}/{key[1]}{why}, {when}.{trial}{back}')
