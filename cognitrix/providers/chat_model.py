@@ -38,6 +38,11 @@ _SIZE_RANK = {'small': 0, 'medium': 1, 'large': 2}
 # retry in usage/harness_limits.py): the chat's model doesn't replace it.
 pinned: contextvars.ContextVar[bool] = contextvars.ContextVar('chat_model_pinned', default=False)
 
+# Set by a caller whose turn must stay on the model it started on (an Arena
+# contender, arena/service.py): the chat's model is not followed, and Switch
+# Model is neither offered nor carried out, so the answer is that model's own.
+fixed: contextvars.ContextVar[bool] = contextvars.ContextVar('chat_model_fixed', default=False)
+
 _TRIAL = '_chat_model_trial'
 
 
@@ -119,6 +124,8 @@ def follow(session: Any, agent: Any, *, mid_turn: bool) -> bool:
     from cognitrix.providers.base import build_turn_llm, turn_llm_override
 
     llm = getattr(agent, 'llm', None)
+    if fixed.get():
+        return False
     if llm is None or getattr(session, 'chat_model', None) is None:
         # Never set on this chat: whatever the message brought stays.
         return False

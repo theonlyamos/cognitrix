@@ -493,3 +493,87 @@ def test_snapshot_leaves_out_caches_the_tests_made(tmp_path):
     files = subprocess.run(['git', '-C', str(repo), 'show', '--name-only', '--format=', sha],
                            capture_output=True, text=True, check=True).stdout.split()
     assert files == ['a.py']
+
+
+@pytest.mark.asyncio
+async def test_a_contender_turn_stays_on_its_model_through_tool_steps_and_follow_ups(monkeypatch):
+    """Two fake providers: the contender runs on one, the chat's model (as if picked
+    in its chat box) and Switch Model point at the other. Every call stays put."""
+    import cognitrix.agents  # noqa: F401  (attaches call_tools to Agent)
+    from cognitrix.models.agent import Agent
+    from cognitrix.providers import base, catalog, chat_model, harness
+    from cognitrix.sessions.base import Session
+    from cognitrix.utils.llm_response import LLMResponse
+
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'sk-ant-test')
+    monkeypatch.setenv('OPENAI_API_KEY', 'sk-test')
+    monkeypatch.setattr(catalog, '_usable', lambda provider, model='': provider in ('openai', 'anthropic'))
+    monkeypatch.setattr(harness, 'installed', lambda: {})
+
+    agent = Agent(name='Contender', system_prompt='Test', tools=[], tool_mode={'on_demand': False, 'code': False},
+                  llm=base.LLM(provider='openai', base_url='http://example.invalid', api_key='k', model='gpt-6.2-sol'))
+    session = Session(agent_id=str(agent.id))
+    # The other fake provider, set as the chat's model.
+    session.chat_model = {'provider': 'anthropic', 'model': 'claude-opus-5-5', 'agent_id': ''}
+    seen: list[tuple[str, str]] = []
+    offered: list[bool] = []
+    results: list[str] = []
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kwargs):
+        seen.append((llm.provider, llm.model))
+        offered.append(any(t['function']['name'] == 'Switch_Model' for t in tools or []))
+        for message in prompt if isinstance(prompt, list) else []:
+            if isinstance(message, dict) and message.get('role') == 'tool':
+                results.append(str(message.get('content') or ''))
+        response = LLMResponse()
+        step = len(seen) % 3
+        if step == 1:
+            # Tries to move up anyway (a tool it isn't offered).
+            response.tool_calls = [{'name': 'switch_model', 'tool_call_id': f'c{len(seen)}',
+                                    'arguments': {'model': 'anthropic/claude-opus-5-5', 'reason': 'hard'}}]
+        elif step == 2:
+            response.tool_calls = [{'name': 'switch_model', 'tool_call_id': f'd{len(seen)}',
+                                    'arguments': {'model': 'stronger'}}]
+        else:
+            response.add_chunk('done')
+        return response
+
+    async def fake_save(self):
+        return None
+
+    async def fake_compact(self, agent):
+        return False
+
+    monkeypatch.setattr('cognitrix.providers.base.LLMManager.generate_response', staticmethod(fake_generate))
+    monkeypatch.setattr(Session, 'save', fake_save)
+    monkeypatch.setattr(Session, '_maybe_compact_turn', fake_compact)
+
+    token = chat_model.fixed.set(True)
+    try:
+        await session('first round', agent, 'cli', False, lambda *a, **k: None, None, True)
+        await session('follow-up round', agent, 'cli', False, lambda *a, **k: None, None, True)
+    finally:
+        chat_model.fixed.reset(token)
+    assert len(seen) == 6
+    assert set(seen) == {('openai', 'gpt-6.2-sol')}
+    assert not any(offered)
+    assert session.chat_model['model'] == 'claude-opus-5-5'  # the chat's pick is left as it was, just not followed
+
+    # Outside an Arena turn the same chat follows its model again (control).
+    await session('normal chat', agent, 'cli', False, lambda *a, **k: None, None, True)
+    assert seen[6:] and set(seen[6:]) == {('anthropic', 'claude-opus-5-5')}
+
+
+@pytest.mark.asyncio
+async def test_switch_model_refuses_in_a_fixed_turn():
+    from cognitrix.providers import base, chat_model
+    from cognitrix.tools.switch_model import switch_model
+
+    agent = SimpleNamespace(id='a1', llm=base.LLM(provider='openai', model='gpt-6.2-sol', api_key='k',
+                                                  base_url='http://example.invalid'), tools=[])
+    token = chat_model.fixed.set(True)
+    try:
+        outcome = await switch_model.run(model='anthropic/claude-opus-5-5', parent=agent)
+    finally:
+        chat_model.fixed.reset(token)
+    assert 'stay on the model' in str(getattr(outcome, 'error', '') or outcome)

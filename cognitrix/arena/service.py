@@ -301,7 +301,7 @@ async def resolve(user_key: str, spec: dict[str, Any], rules: dict[str, Any] | N
 
 HANDOFF_TOOLS = frozenset({
     'delegate', 'swarm', 'spawn workers', 'swarm team', 'call agent', 'coding agent', 'create agent',
-    'create task', 'assign task', 'start task', 'follow up later', 'schedule next check',
+    'create task', 'assign task', 'start task', 'follow up later', 'schedule next check', 'switch model',
 })
 """Tools that hand the job to another agent, model or a later turn. A
 contender's answer has to be its own model's work, finished in its turn: a
@@ -561,9 +561,14 @@ async def _launch(match: ArenaMatch, contender: dict[str, Any], index: int, text
     def setup() -> None:
         from cognitrix.providers import backup
 
+        from cognitrix.providers import chat_model
+
         usage.set_owner(user_key, str(agent.id))
         usage.set_sink(count)
         backup.worker_rules.set(rules or None)
+        # The whole turn stays on the contender's model: no Switch Model, and a
+        # model picked in its chat box (it can be opened once names show) is not followed.
+        chat_model.fixed.set(True)
 
     async def done(status: str, reply: str) -> None:
         await _turn_ended(mid, label, index, status, reply)

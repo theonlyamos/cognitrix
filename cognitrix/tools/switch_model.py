@@ -67,6 +67,9 @@ async def switch_model(model: str = '', reason: str = '', *, parent: Any | None 
     agent = parent
     if agent is None or getattr(agent, 'llm', None) is None:
         return ToolOutcome.failure('no_agent', 'Switch Model only works inside an agent chat.')
+    if chat_model.fixed.get():
+        return ToolOutcome.failure('fixed_model', 'This turn has to stay on the model it started on '
+                                                  '(an Arena match compares that model). Carry on with it.')
     session = live_session.get()
     now = chat_model.current(session, agent)
     if not str(model or '').strip():
