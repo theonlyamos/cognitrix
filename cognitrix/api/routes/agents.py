@@ -1248,7 +1248,7 @@ async def agent_overview(agent_id: str, ctx: AuthContext = Depends(get_auth_cont
 
     from cognitrix.agents.access import can_view
     from cognitrix.agents.access import is_admin as _is_admin
-    from cognitrix.api.routes.sessions import _session_summary, _visible_remote_sessions
+    from cognitrix.api.routes.sessions import _session_summary, _visible_remote_sessions, is_arena_chat
     from cognitrix.api.routes.tasks import _run_visible
     from cognitrix.session_ownership import principal_key
     from cognitrix.tasks import approvals
@@ -1265,7 +1265,8 @@ async def agent_overview(agent_id: str, ctx: AuthContext = Depends(get_auth_cont
     try:
         sessions = await _visible_remote_sessions(list(await Session.find({'agent_id': agent_id})), ctx)
         chats = [_session_summary(s) for s in sessions
-                 if not s.task_id and not getattr(s, 'group_chat', False) and not getattr(s, 'incognito', False)]
+                 if not s.task_id and not getattr(s, 'group_chat', False) and not getattr(s, 'incognito', False)
+                 and not is_arena_chat(s)]
     except Exception:
         logger.exception('Could not list chats for agent %s', agent_id)
     for chat in chats:
