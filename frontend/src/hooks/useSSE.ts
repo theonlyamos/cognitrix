@@ -19,6 +19,9 @@ const CHAT_EVENT_TYPES = new Set([
   'run_resync',
   // The agent switched the chat's model (Switch Model): the picker follows.
   'chat_model',
+  // A reply step's thinking time and its saved form (sessions/base.py).
+  'thinking_time',
+  'reply_saved',
 ]);
 
 export interface SSEEvent {

@@ -1762,6 +1762,7 @@ const uiEn = {
   "ui.chatMessageRow.stop": "Stop",
   "ui.chatMessageRow.stopped": "Stopped",
   "ui.chatMessageRow.tellTheAgentToGo": "Tell the agent to go ahead",
+  "ui.chatMessageRow.thoughtFor": "Thought for {time}",
   "ui.chatMessageRow.thoughtProcess": "Thinking",
   "ui.chatMessageRow.took": "took {time}",
   "ui.chatMessageRow.toolSteps": "Tool steps",

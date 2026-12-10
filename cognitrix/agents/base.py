@@ -419,7 +419,11 @@ class AgentManager:
 
         async def generate_response(data: dict[str, Any]):
             nonlocal result
-            result += data['content']
+            # Only the reply's text: the session also sends events without any
+            # (thinking times, saved-step notices, tool activity).
+            content = data.get('content') if isinstance(data, dict) else None
+            if isinstance(content, str):
+                result += content
 
         if session:
             await session(message.content, self.agent, 'task', True, generate_response, {'type': 'start_task', 'action': 'process_message'})

@@ -210,4 +210,20 @@ describe('TranscriptView reasoning', () => {
     expect(screen.getByText('Checking the files.')).toBeInTheDocument();
     expect(screen.queryByText(/Plan it out/)).toBeNull();
   });
+
+  it('keeps a saved answer whole when it quotes a think tag', () => {
+    render(
+      <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <TranscriptView entries={[{
+          kind: 'tool_calls',
+          name: 'Pip',
+          content: 'Wrap it as <think>plan</think> then run it.',
+          thinking: 'Look up the tag first',
+          plain: true,
+          tools: [{ name: 'Run command', args: '{}', status: 'done', result: 'ok' }],
+        }]} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByText('Wrap it as <think>plan</think> then run it.')).toBeInTheDocument();
+  });
 });

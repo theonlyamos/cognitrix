@@ -70,6 +70,22 @@ describe('TeamChat and the app sidebar', () => {
     expect(screen.queryByText(detail)).not.toBeInTheDocument();
   });
 
+  it('times the first speaker\'s thinking while the next one works', async () => {
+    renderTeamChat();
+    await screen.findByText('Draft the launch post');
+    act(() => {
+      stream.emit({ data: { type: 'group_speaker', name: 'Writer' } });
+      stream.emit({ data: { type: 'generate', content: '<think>Plan the post' } });
+      stream.emit({ data: { type: 'generate', content: '\n</think>\nDraft ready.' } });
+      stream.emit({ data: { type: 'thinking_time', ms: 23_000 } });
+      stream.emit({ data: { type: 'reply_saved', words: 'Draft ready.', thinking: 'Plan the post', ms: 23_000 } });
+      stream.emit({ data: { type: 'group_speaker', name: 'Editor' } });
+      stream.emit({ data: { type: 'generate', content: 'Reading it now' } });
+    });
+    expect(await screen.findByRole('button', { name: /Thought for 23s/ })).toBeVisible();
+    expect(screen.getByText('Draft ready.')).toBeVisible();
+  });
+
   it('leaves the chat on screen when the sidebar deletes it', async () => {
     renderTeamChat();
     expect(await screen.findByText('Draft the launch post')).toBeInTheDocument();

@@ -402,7 +402,7 @@ async def respond(client: Any, params: dict[str, Any], fallback: Fallback | None
             text = _refusal_text(message)
         response.finish_reason = _STOP_REASONS.get(message.stop_reason or '', message.stop_reason)
         if reasoning:
-            response.add_reasoning_chunk(reasoning)
+            response.add_whole_reasoning(reasoning)
         response.add_chunk(text)
         if calls:
             response.tool_calls = _finish_tool_calls(calls, message.stop_reason == 'max_tokens')
@@ -448,7 +448,12 @@ async def stream(
                 start_usage = event.message.usage
             elif kind == 'content_block_start':
                 block = event.content_block
-                if block.type == 'tool_use':
+                if block.type == 'thinking':
+                    response.start_reasoning()
+                elif block.type == 'tool_use':
+                    # Thinking ends where the first tool call starts, not
+                    # after its arguments are written.
+                    response.end_reasoning()
                     calls[event.index] = {'id': block.id, 'name': block.name, 'json': ''}
             elif kind == 'content_block_delta':
                 delta = event.delta

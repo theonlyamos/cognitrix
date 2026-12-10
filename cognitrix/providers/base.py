@@ -1467,6 +1467,11 @@ class LLMManager:
                         tool_call_accum[idx]['tool_call_id'] = tc_id
                 if reasoning:
                     response.add_reasoning_chunk(reasoning)
+                if delta_tc:
+                    # Thinking ends where the first tool call starts (after the
+                    # reasoning in this same delta, if any, has started the clock).
+                    response.end_reasoning()
+                if reasoning:
                     if not in_reasoning:
                         response.current_chunk = '<think>' + reasoning
                         in_reasoning = True
@@ -1551,8 +1556,9 @@ class LLMManager:
             llm_resp = LLMResponse()
             llm_resp.finish_reason = finish_reason
             if reasoning:
-                llm_resp.add_reasoning_chunk(reasoning)
+                llm_resp.add_whole_reasoning(reasoning)
                 llm_resp.add_chunk(f'<think>{reasoning}</think>\n\n{content}')
+                llm_resp.thinking_embedded = True
             else:
                 llm_resp.add_chunk(content)
             if native_tool_calls:
