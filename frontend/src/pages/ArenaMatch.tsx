@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   EyeOff, Eye, FolderGit2, GitBranch, Gavel, GitMerge, GitCompare, RotateCcw, Square, Trash2, Trophy, Send, X,
@@ -19,12 +19,12 @@ import { tr } from '@/lib/i18n';
 
 /** Blind and not voted yet: the judge's pick waits, so it can't sway the vote. */
 function sealed(match: Match, round: ArenaRound | undefined): boolean {
-  return match.blind && !match.revealed && !round?.vote;
+  return Boolean(round?.judge?.sealed) || (match.blind && !match.revealed && !round?.vote);
 }
 
 function busyNow(match: Match | null): boolean {
   if (!match) return false;
-  if (match.status === 'running') return true;
+  if (match.status === 'running' || match.status === 'starting') return true;
   return match.rounds.some((r) => r.judge?.status === 'running');
 }
 
@@ -33,76 +33,117 @@ function busyNow(match: Match | null): boolean {
 export default function ArenaMatch() {
   const { matchId = '' } = useParams();
   const navigate = useNavigate();
-  const { data, loading, error, refetch } = useResource<Match>(`/arena/matches/${matchId}`);
+  const path = `/arena/matches/${matchId}`;
+  const { data, loading, error, refetch, loadedPath } = useResource<Match>(path);
   const [match, setMatch] = useState<Match | null>(null);
   const [shown, setShown] = useState('A');
   const [actionError, setActionError] = useState('');
   const [busy, setBusy] = useState('');
+  // The match this page shows now; answers for an earlier one are dropped.
+  const current = useRef(matchId);
 
-  useEffect(() => { if (data) setMatch(data); }, [data]);
+  // A new match id: forget everything about the old one.
+  useEffect(() => {
+    current.current = matchId;
+    setMatch(null);
+    setShown('A');
+    setActionError('');
+    setBusy('');
+  }, [matchId]);
 
-  // Poll while answers or the judge are being written.
+  useEffect(() => {
+    if (data && loadedPath === path && data.id === matchId) setMatch(data);
+  }, [data, loadedPath, path, matchId]);
+
+  // Poll while answers or the judge are being written: the next poll starts
+  // only after the last one answered, so a slow server never drops snapshots.
   const live = busyNow(match);
   useEffect(() => {
     if (!live) return;
-    const timer = window.setInterval(() => void refetch({ silent: true }), 1500);
-    return () => window.clearInterval(timer);
+    let stopped = false;
+    let timer = 0;
+    const tick = async () => {
+      await refetch({ silent: true });
+      if (!stopped) timer = window.setTimeout(tick, 1500);
+    };
+    timer = window.setTimeout(tick, 1500);
+    return () => { stopped = true; window.clearTimeout(timer); };
   }, [live, refetch]);
 
-  const act = async (name: string, work: () => Promise<Match>, fallback: string) => {
+  const act = async (name: string, work: () => Promise<Match>, fallback: string): Promise<boolean> => {
+    const id = current.current;
     setBusy(name);
     setActionError('');
     try {
-      setMatch(await work());
+      const next = await work();
+      if (current.current === id && next.id === id) setMatch(next);
+      return true;
     } catch (err) {
-      setActionError(errorMessage(err, fallback));
+      if (current.current === id) setActionError(errorMessage(err, fallback));
+      return false;
     } finally {
-      setBusy('');
+      if (current.current === id) setBusy('');
     }
   };
 
-  if (loading && !match) return <LoadingState label={tr('ui.arenaMatch.loadingMatch')} />;
-  if (error && !match) return <ErrorState message={error} onRetry={() => refetch()} />;
-  if (!match) return null;
+  const shownMatch = match && match.id === matchId ? match : null;
+  if (loading && !shownMatch) return <LoadingState label={tr('ui.arenaMatch.loadingMatch')} />;
+  if (error && !shownMatch) return <ErrorState message={error} onRetry={() => refetch()} />;
+  if (!shownMatch) return null;
+  const m = shownMatch;
 
-  const last = match.rounds[match.rounds.length - 1];
-  const finished = roundFinished(last) && match.status !== 'running';
+  const last = m.rounds[m.rounds.length - 1];
+  const running = m.status === 'running' || m.status === 'starting';
 
   const remove = async () => {
     if (!window.confirm(tr('ui.arenaMatch.deleteThisMatchItsVotes'))) return;
     try {
-      await arenaApi.remove(match.id);
+      await arenaApi.remove(m.id);
       navigate('/arena');
     } catch (err) {
       setActionError(errorMessage(err, tr('ui.arenaMatch.couldNotDeleteTheMatch')));
     }
   };
 
-  const rematch = () => {
+  const rematch = async () => {
+    const picks = m.contenders.map((c) => pickFromKey(c.key));
+    if (m.contenders.some((c) => c.hidden) || !picks.every(Boolean)) {
+      // Names still hidden: the server knows the lineup, so it starts the
+      // rematch itself and the names stay hidden.
+      setBusy('rematch');
+      setActionError('');
+      try {
+        const next = await arenaApi.rematch(m.id);
+        navigate(`/arena/matches/${next.id}`);
+      } catch (err) {
+        setActionError(errorMessage(err, tr('ui.arenaMatch.couldNotStartTheRematch')));
+        setBusy('');
+      }
+      return;
+    }
     const prefill: MatchPrefill = {
-      prompt: match.rounds[0]?.prompt ?? '',
-      kind: match.kind,
-      folder: match.folder,
-      test_command: match.test_command,
-      category: match.category === 'general' ? '' : match.category,
-      blind: match.blind,
-      judge: match.judge === 'ai',
+      prompt: m.rounds[0]?.prompt ?? '',
+      kind: m.kind,
+      folder: m.folder,
+      test_command: m.test_command,
+      category: m.category === 'general' ? '' : m.category,
+      blind: m.blind,
+      judge: m.judge === 'ai',
+      contenders: picks as NonNullable<(typeof picks)[number]>[],
     };
-    const picks = match.contenders.map((c) => pickFromKey(c.key));
-    if (picks.every(Boolean)) prefill.contenders = picks as NonNullable<(typeof picks)[number]>[];
     try { sessionStorage.setItem('arena.prefill', JSON.stringify(prefill)); } catch { /* ignore */ }
     navigate('/arena?tab=matches&new=1');
   };
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <PageHeader title={match.title} trail={[{ label: tr('ui.arenaMatch.arena'), to: '/arena' }]}>
-        {match.status === 'running' && (
-          <Button size="sm" variant="outline" disabled={busy === 'stop'} onClick={() => act('stop', () => arenaApi.stop(match.id), tr('ui.arenaMatch.couldNotStopTheRound'))}>
+      <PageHeader title={m.title} trail={[{ label: tr('ui.arenaMatch.arena'), to: '/arena' }]}>
+        {m.status === 'running' && (
+          <Button size="sm" variant="outline" disabled={busy === 'stop'} onClick={() => act('stop', () => arenaApi.stop(m.id), tr('ui.arenaMatch.couldNotStopTheRound'))}>
             <Square size={13} aria-hidden />{tr('ui.arenaMatch.stop')}
           </Button>
         )}
-        <Button size="sm" variant="ghost" onClick={rematch} aria-label={tr('ui.arenaMatch.rematch')}>
+        <Button size="sm" variant="ghost" disabled={busy === 'rematch'} onClick={() => void rematch()} aria-label={tr('ui.arenaMatch.rematch')}>
           <RotateCcw size={14} aria-hidden /><span className="hidden sm:inline">{tr('ui.arenaMatch.rematch')}</span>
         </Button>
         <Button size="sm" variant="ghost" onClick={remove} aria-label={tr('ui.arenaMatch.deleteMatch')}>
@@ -112,11 +153,11 @@ export default function ArenaMatch() {
 
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto w-full max-w-7xl space-y-5 px-4 py-5 md:px-6">
-          <Chips match={match} />
+          <Chips match={m} />
 
           {/* Phone: one contender at a time. */}
           <div role="tablist" aria-label={tr('ui.arenaMatch.contenders')} className="flex gap-1 rounded-lg bg-panel-2 p-1 md:hidden">
-            {match.contenders.map((c) => (
+            {m.contenders.map((c) => (
               <button
                 key={c.label}
                 type="button"
@@ -130,36 +171,42 @@ export default function ArenaMatch() {
             ))}
           </div>
 
-          {match.rounds.map((round) => (
-            <RoundView key={round.index} match={match} round={round} shown={shown} />
-          ))}
+          {m.rounds.map((round) => {
+            const done = roundFinished(round) && !(round === last && running);
+            return (
+              <div key={round.index} className="space-y-3">
+                <RoundView match={m} round={round} shown={shown} />
+                {done && (
+                  <VoteBar
+                    match={m}
+                    round={round}
+                    busy={busy === `vote:${round.index}`}
+                    onVote={(choice) => act(`vote:${round.index}`, () => arenaApi.vote(m.id, round.index, choice), tr('ui.arenaMatch.couldNotSaveYourVote'))}
+                  />
+                )}
+                <JudgeCard
+                  match={m}
+                  round={round}
+                  finished={done}
+                  busy={busy === `judge:${round.index}`}
+                  onAsk={() => act(`judge:${round.index}`, () => arenaApi.judge(m.id, round.index), tr('ui.arenaMatch.couldNotAskTheJudge'))}
+                />
+              </div>
+            );
+          })}
 
-          {last && finished && (
-            <VoteBar
-              match={match}
-              round={last}
-              busy={busy === 'vote'}
-              onVote={(choice) => act('vote', () => arenaApi.vote(match.id, last.index, choice), tr('ui.arenaMatch.couldNotSaveYourVote'))}
-            />
-          )}
-
-          {last && <JudgeCard
-            match={match}
-            round={last}
-            finished={finished}
-            busy={busy === 'judge'}
-            onAsk={() => act('judge', () => arenaApi.judge(match.id, last.index), tr('ui.arenaMatch.couldNotAskTheJudge'))}
-          />}
-
-          {match.kind === 'code' && last && (
+          {m.kind === 'code' && last && (
             <CodeResults
-              match={match}
-              finished={finished}
+              match={m}
+              finished={roundFinished(last) && !running}
               busy={busy}
-              onMerge={(label) => act('merge', () => arenaApi.merge(match.id, label), tr('ui.arenaMatch.couldNotMerge'))}
+              onMerge={(c) => {
+                if (!window.confirm(tr('ui.arenaMatch.mergeNameIntoBranch', { name: c.name, branch: m.target_branch || '' }))) return;
+                void act('merge', () => arenaApi.merge(m.id, c.label, c.commit ?? ''), tr('ui.arenaMatch.couldNotMerge'));
+              }}
               onDiscard={() => {
                 if (!window.confirm(tr('ui.arenaMatch.removeEveryContenderSCopy'))) return;
-                void act('discard', () => arenaApi.discard(match.id), tr('ui.arenaMatch.couldNotRemoveTheCopies'));
+                void act('discard', () => arenaApi.discard(m.id), tr('ui.arenaMatch.couldNotRemoveTheCopies'));
               }}
             />
           )}
@@ -168,11 +215,12 @@ export default function ArenaMatch() {
         </div>
       </div>
 
-      {match.status !== 'stopped' && (
+      {m.status !== 'stopped' && (
         <FollowUp
-          match={match}
-          disabled={match.status === 'running'}
-          onSend={(text) => act('follow', () => arenaApi.followUp(match.id, text), tr('ui.arenaMatch.couldNotSendTheFollow'))}
+          key={m.id}
+          match={m}
+          disabled={running}
+          onSend={(text) => act('follow', () => arenaApi.followUp(m.id, text), tr('ui.arenaMatch.couldNotSendTheFollow'))}
           busy={busy === 'follow'}
         />
       )}
@@ -202,7 +250,12 @@ function Chips({ match }: { match: Match }) {
           {match.revealed ? tr('ui.arenaMatch.namesShown') : tr('ui.arenaMatch.blind')}
         </Chip>
       )}
-      {match.test_command && <Chip><code className="font-mono text-[12px]">{match.test_command}</code></Chip>}
+      {match.kind === 'code' && match.target_branch && (
+        <Chip icon={<GitMerge size={13} aria-hidden />}>{tr('ui.arenaMatch.mergesIntoBranch', { branch: match.target_branch })}</Chip>
+      )}
+      {match.test_command && (
+        <Chip><span title={tr('ui.arenaMatch.testCommandRunsHere')}><code className="font-mono text-[12px]">{match.test_command}</code></span></Chip>
+      )}
     </div>
   );
 }
@@ -238,9 +291,6 @@ function RoundView({ match, round, shown }: { match: Match; round: ArenaRound; s
           />
         ))}
       </div>
-      {round.vote && match.rounds.length > 1 && round !== match.rounds[match.rounds.length - 1] && (
-        <p className="text-[12.5px] text-fg-dim">{tr('ui.arenaMatch.youVotedChoicetext', { choiceText: choiceText(round.vote, match) })}</p>
-      )}
     </section>
   );
 }
@@ -347,14 +397,14 @@ function VoteBar({ match, round, busy, onVote }: {
       <div className="grid grid-cols-2 gap-2 sm:flex">
         {two ? (
           <>
-            {button(a.label, `${a.hidden ? 'A' : a.name} is better`, true)}
+            {button(a.label, tr('ui.arenaMatch.nameIsBetter', { name: a.hidden ? a.label : a.name }), true)}
             {button('tie', tr('ui.arena.common.tie'))}
             {button('bad', tr('ui.arenaMatch.bothBad'))}
-            {button(b.label, `${b.hidden ? 'B' : b.name} is better`, true)}
+            {button(b.label, tr('ui.arenaMatch.nameIsBetter', { name: b.hidden ? b.label : b.name }), true)}
           </>
         ) : (
           <>
-            {match.contenders.map((c) => button(c.label, `${c.hidden ? c.label : c.name} wins`, true))}
+            {match.contenders.map((c) => button(c.label, tr('ui.arenaMatch.nameWins', { name: c.hidden ? c.label : c.name }), true))}
             {button('tie', tr('ui.arena.common.tie'))}
             {button('bad', tr('ui.arenaMatch.allBad'))}
           </>
@@ -405,7 +455,7 @@ function JudgeCard({ match, round, finished, busy, onAsk }: {
       </div>
     );
   }
-  const winnerName = judge.winner === 'tie' ? 'a tie' : (match.contenders.find((c) => c.label === judge.winner)?.name ?? judge.winner);
+  const winnerName = judge.winner === 'tie' ? tr('ui.arena.common.tie') : (match.contenders.find((c) => c.label === judge.winner)?.name ?? judge.winner);
   const scores = Object.entries(judge.scores ?? {});
   return (
     <section aria-label={tr('ui.arenaMatch.judgeSVerdict')} className="rounded-[10px] border border-line bg-panel p-4">
@@ -426,7 +476,7 @@ function JudgeCard({ match, round, finished, busy, onAsk }: {
 }
 
 function CodeResults({ match, finished, busy, onMerge, onDiscard }: {
-  match: Match; finished: boolean; busy: string; onMerge: (label: string) => void; onDiscard: () => void;
+  match: Match; finished: boolean; busy: string; onMerge: (contender: ArenaContender) => void; onDiscard: () => void;
 }) {
   const [picking, setPicking] = useState(false);
   const [comparing, setComparing] = useState(false);
@@ -435,6 +485,7 @@ function CodeResults({ match, finished, busy, onMerge, onDiscard }: {
   const winnerContender = match.contenders.find((c) => c.label === winner);
   const merged = match.contenders.find((c) => c.merged);
   const copiesLeft = match.contenders.some((c) => c.copy && !c.copy.removed);
+  const removeFailed = match.contenders.some((c) => c.copy?.remove_error);
 
   return (
     <section aria-label={tr('ui.arenaMatch.results')} className="space-y-3">
@@ -478,7 +529,7 @@ function CodeResults({ match, finished, busy, onMerge, onDiscard }: {
                         <Trophy size={11} aria-hidden />{tr('ui.arenaMatch.winner')}
                       </span>
                     ) : picking && copiesLeft && finished ? (
-                      <Button size="sm" variant="outline" disabled={busy === 'merge'} onClick={() => onMerge(c.label)}>{tr('ui.arenaMatch.mergeThis')}</Button>
+                      <Button size="sm" variant="outline" disabled={busy === 'merge'} onClick={() => onMerge(c)}>{tr('ui.arenaMatch.mergeThis')}</Button>
                     ) : null}
                   </td>
                 </tr>
@@ -489,12 +540,13 @@ function CodeResults({ match, finished, busy, onMerge, onDiscard }: {
       </div>
 
       {merged && <p className="text-[13.5px]">{tr('ui.arenaMatch.mergedNameSBranchInto', { name: merged.name })}</p>}
+      {removeFailed && <p className="text-[13px] text-danger-ink">{tr('ui.arenaMatch.someCopiesCouldNotBeRemoved')}</p>}
       {!merged && !copiesLeft && match.status === 'stopped' && <p className="text-[13.5px] text-fg-dim">{tr('ui.arenaMatch.theCopiesWereRemovedWithout')}</p>}
 
       {copiesLeft && finished && (
         <div className="flex flex-wrap gap-2">
           {winnerContender && (
-            <Button size="sm" disabled={busy === 'merge'} onClick={() => onMerge(winnerContender.label)}>
+            <Button size="sm" disabled={busy === 'merge'} onClick={() => onMerge(winnerContender)}>
               <GitMerge size={14} aria-hidden />{tr('ui.arenaMatch.mergeNameSBranch', { name: winnerContender.name })}
             </Button>
           )}
@@ -558,15 +610,15 @@ function Diffs({ match, onClose }: { match: Match; onClose: () => void }) {
 }
 
 function FollowUp({ match, disabled, busy, onSend }: {
-  match: Match; disabled: boolean; busy: boolean; onSend: (text: string) => Promise<void> | void;
+  match: Match; disabled: boolean; busy: boolean; onSend: (text: string) => Promise<boolean>;
 }) {
   const [text, setText] = useState('');
   const submit = async (e?: FormEvent) => {
     e?.preventDefault();
     if (!text.trim() || disabled || busy) return;
     const sent = text.trim();
-    setText('');
-    await onSend(sent);
+    // Keep the draft until the server took it, so a refused send loses nothing.
+    if (await onSend(sent)) setText((now) => (now.trim() === sent ? '' : now));
   };
   return (
     <form onSubmit={submit} className="flex-none border-t border-line bg-bg px-4 py-3 md:px-6">

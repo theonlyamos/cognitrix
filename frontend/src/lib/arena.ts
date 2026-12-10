@@ -30,6 +30,8 @@ export interface ArenaJudge {
   scores?: Record<string, number>;
   verdict?: string;
   by?: string;
+  /** Blind and not voted yet: the pick stays hidden until the person votes. */
+  sealed?: boolean;
 }
 
 export interface ArenaRound {
@@ -56,7 +58,9 @@ export interface ArenaContender {
   stats: ArenaStats | null;
   tests: ArenaTests | null;
   merged: boolean;
-  copy: { path: string; branch: string; removed: boolean } | null;
+  /** The commit of this contender's latest finished answer: what a merge lands. */
+  commit?: string;
+  copy: { path: string; branch: string; removed: boolean; remove_error?: boolean } | null;
 }
 
 export interface ArenaMatch {
@@ -67,9 +71,11 @@ export interface ArenaMatch {
   blind: boolean;
   revealed: boolean;
   judge: 'off' | 'ai';
-  status: 'running' | 'ready' | 'stopped';
+  status: 'starting' | 'running' | 'ready' | 'stopped';
   folder: string;
   test_command: string;
+  /** Code matches: the branch a merge goes into. */
+  target_branch?: string;
   set_id: string;
   created: string;
   updated: string;
@@ -124,7 +130,10 @@ export interface ArenaSet {
   name: string;
   category: string;
   prompts: string[];
-  last_run: { status?: string; matches?: string[]; total?: number; started?: string; finished?: string; error?: string };
+  last_run: {
+    status?: string; matches?: string[]; total?: number; started?: string; finished?: string; error?: string;
+    judge_failed?: number;
+  };
   created: string;
 }
 
@@ -153,16 +162,17 @@ export const arenaApi = {
     api.post<ArenaMatch>(`/arena/matches/${id}/vote`, { round, choice }).then((r) => r.data),
   judge: (id: string, round: number) => api.post<ArenaMatch>(`/arena/matches/${id}/judge`, { round }).then((r) => r.data),
   stop: (id: string) => api.post<ArenaMatch>(`/arena/matches/${id}/stop`).then((r) => r.data),
-  merge: (id: string, label: string) =>
-    api.post<ArenaMatch & { merge_summary: string }>(`/arena/matches/${id}/merge`, { label }).then((r) => r.data),
+  merge: (id: string, label: string, commit: string) =>
+    api.post<ArenaMatch & { merge_summary: string }>(`/arena/matches/${id}/merge`, { label, commit }).then((r) => r.data),
+  rematch: (id: string) => api.post<ArenaMatch>(`/arena/matches/${id}/rematch`).then((r) => r.data),
   discard: (id: string) => api.post<ArenaMatch>(`/arena/matches/${id}/discard`).then((r) => r.data),
   remove: (id: string) => api.delete(`/arena/matches/${id}`),
   diff: (id: string, label: string) => api.get<{ label: string; diff: string }>(`/arena/matches/${id}/diff/${label}`).then((r) => r.data),
   saveSet: (body: { name: string; category: string; prompts: string[] }, id?: string) =>
     (id ? api.put<ArenaSet>(`/arena/sets/${id}`, body) : api.post<ArenaSet>('/arena/sets', body)).then((r) => r.data),
   removeSet: (id: string) => api.delete(`/arena/sets/${id}`),
-  runSet: (id: string, contenders: ContenderPick[], blind: boolean) =>
-    api.post<{ last_run: ArenaSet['last_run'] }>(`/arena/sets/${id}/run`, { contenders, blind }).then((r) => r.data),
+  runSet: (id: string, contenders: ContenderPick[]) =>
+    api.post<{ last_run: ArenaSet['last_run'] }>(`/arena/sets/${id}/run`, { contenders }).then((r) => r.data),
 };
 
 /** The winner of a round: the person's vote first, else the judge's pick. */

@@ -1,6 +1,6 @@
 import { X } from 'lucide-react';
 import { Select } from '@/lib/components/ui/select';
-import { LETTERS, MAX_CONTENDERS, type ArenaOptions, type ContenderPick } from '@/lib/arena';
+import { MAX_CONTENDERS, type ArenaOptions, type ContenderPick } from '@/lib/arena';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 
@@ -26,10 +26,10 @@ export default function ContenderPicker({ options, value, onChange }: {
               aria-hidden
               className="flex h-7 w-7 flex-none items-center justify-center rounded-full bg-panel-2 font-mono text-[12px] font-semibold text-fg"
             >
-              {LETTERS[index]}
+              {index + 1}
             </span>
             <Select
-              aria-label={tr('ui.arena.contenderPicker.contenderItemAgent', { item: LETTERS[index] })}
+              aria-label={tr('ui.arena.contenderPicker.contenderItemAgent', { item: index + 1 })}
               value={pick.agent_id}
               onChange={(e) => set(index, { agent_id: e.target.value })}
               className="min-w-0 flex-1"
@@ -40,7 +40,7 @@ export default function ContenderPicker({ options, value, onChange }: {
               ))}
             </Select>
             <Select
-              aria-label={tr('ui.arena.contenderPicker.contenderItemModel', { item: LETTERS[index] })}
+              aria-label={tr('ui.arena.contenderPicker.contenderItemModel', { item: index + 1 })}
               value={pick.model}
               onChange={(e) => set(index, { model: e.target.value })}
               className="min-w-0 flex-1"
@@ -72,7 +72,7 @@ export default function ContenderPicker({ options, value, onChange }: {
               type="button"
               onClick={() => remove(index)}
               disabled={value.length <= 2}
-              aria-label={tr('ui.arena.contenderPicker.removeContenderItem', { item: LETTERS[index] })}
+              aria-label={tr('ui.arena.contenderPicker.removeContenderItem', { item: index + 1 })}
               className={cn(
                 'flex h-9 w-9 flex-none items-center justify-center rounded-lg text-fg-dim hover:bg-panel-2 hover:text-fg',
                 value.length <= 2 && 'invisible',

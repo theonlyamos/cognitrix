@@ -215,6 +215,7 @@ function PromptSets({ options }: { options: ArenaOptions | null }) {
       </div>
       {editing !== null && (
         <SetForm
+          key={editing === 'new' ? 'new' : editing.id}
           initial={editing === 'new' ? null : editing}
           onDone={() => { setEditing(null); void sets.refetch({ silent: true }); }}
           onCancel={() => setEditing(null)}
@@ -232,7 +233,8 @@ function PromptSets({ options }: { options: ArenaOptions | null }) {
               <div className="min-w-0 flex-1">
                 <p className="truncate text-[14.5px] font-medium">{set.name}</p>
                 <p className="text-[12.5px] text-fg-dim">
-                  {tr('ui.arena.lengthPromptsCategorylabelValueValue2', { length: set.prompts.length, categoryLabel: categoryLabel(set.category), value: set.last_run?.status === 'running' && tr('ui.arena.runningLengthOfTotal', { length: set.last_run.matches?.length ?? 0, total: set.last_run.total ?? set.prompts.length }), value2: set.last_run?.status === 'done' && tr('ui.arena.lastRunFinishedWhen', { when: when(set.last_run.finished ?? '') }), value3: set.last_run?.status === 'failed' && tr('ui.arena.lastRunStoppedError', { error: set.last_run.error ?? '' }) })}
+                  {tr('ui.arena.lengthPromptsCategorylabelValueValue2', { length: set.prompts.length, categoryLabel: categoryLabel(set.category), value: set.last_run?.status === 'running' && tr('ui.arena.runningLengthOfTotal', { length: set.last_run.matches?.length ?? 0, total: set.last_run.total ?? set.prompts.length }), value2: set.last_run?.status === 'done' && tr('ui.arena.lastRunFinishedWhen', { when: when(set.last_run.finished ?? '') }), value3: (set.last_run?.status === 'failed' || set.last_run?.status === 'stopped') && tr('ui.arena.lastRunStoppedError', { error: set.last_run.error ?? '' }) })}
+                  {set.last_run?.judge_failed ? <span className="text-danger-ink">{tr('ui.arena.judgeFailedCount', { count: set.last_run.judge_failed })}</span> : null}
                 </p>
               </div>
               <Button size="sm" disabled={set.last_run?.status === 'running' || !options} onClick={() => setRunning(running === set.id ? '' : set.id)}>
@@ -295,7 +297,6 @@ function SetForm({ initial, onDone, onCancel }: { initial: ArenaSet | null; onDo
 
 function RunSet({ set, options, onDone }: { set: ArenaSet; options: ArenaOptions; onDone: () => void }) {
   const [contenders, setContenders] = useState<ContenderPick[]>(() => defaultContenders(options));
-  const [blind, setBlind] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -303,7 +304,7 @@ function RunSet({ set, options, onDone }: { set: ArenaSet; options: ArenaOptions
     setBusy(true);
     setError('');
     try {
-      await arenaApi.runSet(set.id, contenders, blind);
+      await arenaApi.runSet(set.id, contenders);
       onDone();
     } catch (err) {
       setError(errorMessage(err, tr('ui.arena.couldNotStartTheRun')));
@@ -314,11 +315,7 @@ function RunSet({ set, options, onDone }: { set: ArenaSet; options: ArenaOptions
   return (
     <div className="mt-4 space-y-3 border-t border-line pt-4">
       <ContenderPicker options={options} value={contenders} onChange={setContenders} />
-      <label className="flex items-center gap-2 text-[13.5px]">
-        <input type="checkbox" checked={blind} onChange={(e) => setBlind(e.target.checked)} className="h-4 w-4 accent-[rgb(var(--accent-rgb))]" />
-        {tr('ui.arena.blind')}
-      </label>
-      <p className="text-[12.5px] text-fg-dim">{tr('ui.arena.theAiJudgePicksA')}</p>
+      <p className="text-[12.5px] text-fg-dim">{tr('ui.arena.theAiJudgeNamesShown')}</p>
       {error && <p role="alert" className="text-[13px] text-danger-ink">{error}</p>}
       <div className="flex justify-end">
         <Button size="sm" onClick={run} disabled={busy}>{busy ? tr('ui.arena.starting') : tr('ui.arena.runLengthPrompts', { length: set.prompts.length })}</Button>

@@ -149,7 +149,7 @@ export default function NewMatchForm({ options, prefill, onCancel }: {
             <span className="text-[13px] font-medium">{tr('ui.arena.newMatchForm.testCommandOptional')}</span>
             <Input value={testCommand} onChange={(e) => setTestCommand(e.target.value)} placeholder="pytest -q" />
             <span className="block text-[12px] text-fg-dim">
-              {options.commands ? tr('ui.arena.newMatchForm.runsInEachCopyAfter') : tr('ui.arena.newMatchForm.testsOnlyRunInThe')}
+              {options.commands ? tr('ui.arena.newMatchForm.runsOnThisComputerInEachCopy') : tr('ui.arena.newMatchForm.testsOnlyRunInThe')}
             </span>
           </label>
         </div>
