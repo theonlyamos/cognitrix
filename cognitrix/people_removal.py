@@ -245,6 +245,13 @@ async def remove(user: Any, *, new_owner: str | None) -> dict[str, Any]:
     except Exception:
         logger.exception('Removing a person: could not delete their Fish voices')
 
+    try:
+        from cognitrix.arena import service as arena
+
+        await arena.forget_user(key)  # their code matches' copies of projects
+    except Exception:
+        logger.exception('Removing a person: could not remove their arena copies')
+
     for module, name, field in PRIVATE:
         try:
             model = _model(module, name)

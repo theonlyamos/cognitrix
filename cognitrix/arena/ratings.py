@@ -24,6 +24,8 @@ def outcomes(match: Any) -> list[tuple[str, dict[str, dict[str, Any]], str, floa
     """(when, contenders in the round by label, result, k) for each decided
     round of a match: result is a label, 'tie' or 'bad'."""
     contenders = {c['label']: c for c in match.contender_list() if c.get('key')}
+    # A blind match nobody has voted on yet keeps the judge's pick sealed, here too.
+    sealed = bool(getattr(match, 'blind', False)) and not getattr(match, 'revealed', False)
     out = []
     for rnd in match.round_list():
         present = {label: contenders[label] for label in (rnd.get('replies') or {}) if label in contenders}
@@ -33,7 +35,7 @@ def outcomes(match: Any) -> list[tuple[str, dict[str, dict[str, Any]], str, floa
         vote = str(rnd.get('vote') or '')
         if vote and (vote in present or vote in ('tie', 'bad')):
             out.append((when, present, vote, VOTE_K))
-        winner = str((rnd.get('judge') or {}).get('winner') or '')
+        winner = '' if sealed else str((rnd.get('judge') or {}).get('winner') or '')
         if winner and (winner in present or winner == 'tie'):
             out.append((when, present, winner, JUDGE_K))
     return out
@@ -59,15 +61,13 @@ def board(matches: Iterable[Any], category: str = '') -> list[dict[str, Any]]:
 
     for when, present, result, k in events:
         players = list(present.values())
-        for c in players:
-            r = row(c)
-            r['last'] = max(r['last'], when)
-            r['votes' if k == VOTE_K else 'verdicts'] += 1
-        # One contender may appear twice in a match (same model twice): it plays no game against itself.
+        # One contender may appear twice in a match (same model twice): it plays
+        # no game against itself, and a round with nobody else counts nothing.
         pairs = [(a, b) for a, b in combinations(players, 2) if a['key'] != b['key']]
         changes: dict[str, float] = {}
+        played: dict[str, str] = {}
+        """key -> 'win', 'loss' or 'tie' for this round (once per key)."""
         for a, b in pairs:
-            ra, rb = rows[a['key']]['rating'], rows[b['key']]['rating']
             if result in ('tie', 'bad'):
                 score = 0.5
             elif result == a['label']:
@@ -76,20 +76,22 @@ def board(matches: Iterable[Any], category: str = '') -> list[dict[str, Any]]:
                 score = 0.0
             else:
                 continue  # the winner is a third contender: these two drew no game against each other
+            ra, rb = row(a)['rating'], row(b)['rating']
             delta = k * (score - _expected(ra, rb))
             changes[a['key']] = changes.get(a['key'], 0.0) + delta
             changes[b['key']] = changes.get(b['key'], 0.0) - delta
+            for c, s in ((a, score), (b, 1.0 - score)):
+                outcome = 'tie' if s == 0.5 else ('win' if s == 1.0 else 'loss')
+                if played.get(c['key']) != 'win':
+                    played[c['key']] = outcome
         for key, delta in changes.items():
             rows[key]['rating'] += delta
-        for c in players:
-            r = rows[c['key']]
+        for key, outcome in played.items():
+            r = rows[key]
+            r['last'] = max(r['last'], when)
+            r['votes' if k == VOTE_K else 'verdicts'] += 1
             r['games'] += 1
-            if result in ('tie', 'bad'):
-                r['ties'] += 1
-            elif result == c['label']:
-                r['wins'] += 1
-            else:
-                r['losses'] += 1
+            r[{'win': 'wins', 'loss': 'losses', 'tie': 'ties'}[outcome]] += 1
     out = sorted(rows.values(), key=lambda r: (-r['rating'], -r['wins'], r['name']))
     for i, r in enumerate(out, 1):
         r['rank'] = i

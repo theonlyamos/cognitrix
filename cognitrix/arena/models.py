@@ -16,8 +16,8 @@ from cognitrix.db import Model
 
 KINDS = ('chat', 'code')
 CATEGORIES = ('general', 'code', 'writing', 'research')
-MATCH_STATUSES = ('running', 'ready', 'stopped')
-"""running: a round is being answered; ready: every contender of the last
+MATCH_STATUSES = ('starting', 'running', 'ready', 'stopped')
+"""starting: its chats and copies are being made; running: a round is being answered; ready: every contender of the last
 round has ended (waiting for a vote or a follow-up); stopped: ended for good."""
 VOTES = ('tie', 'bad')
 """Besides a contender's letter: a tie, or "both (all) bad"."""
@@ -55,6 +55,10 @@ class ArenaMatch(Model):
     """code: the project folder (a git repository) the copies come from."""
     test_command: str = ''
     """code: run in each copy after a round (only where commands may run)."""
+    target_branch: str = ''
+    """code: the project's branch when the match started; the winner is merged there only."""
+    base_commit: str = ''
+    """code: the one commit every contender's copy starts from."""
     set_id: str = ''
     """Started by a prompt set run."""
     contenders: str = '[]'
@@ -72,7 +76,7 @@ class ArenaMatch(Model):
             return info.field_name == 'blind'
         return bool(value)
 
-    @field_validator('title', 'kind', 'category', 'judge', 'status', 'folder', 'test_command', 'set_id',
+    @field_validator('title', 'kind', 'category', 'judge', 'status', 'folder', 'test_command', 'target_branch', 'base_commit', 'set_id',
                      'contenders', 'rounds', 'created', 'updated', mode='before')
     @classmethod
     def _texts(cls, value):

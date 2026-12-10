@@ -7,6 +7,7 @@ GET    /api/arena/matches/{id}               one match, with answers being writt
 POST   /api/arena/matches/{id}/follow-up     another round for every contender
 POST   /api/arena/matches/{id}/vote          vote on a round (a letter, tie, bad, or '' to take it back)
 POST   /api/arena/matches/{id}/judge         ask the judge model about a round
+POST   /api/arena/matches/{id}/rematch           the same lineup and first prompt again
 POST   /api/arena/matches/{id}/stop          stop the round being answered
 POST   /api/arena/matches/{id}/merge         code: merge a contender's branch, remove the copies
 GET    /api/arena/matches/{id}/diff/{label} code: what a contender changed
@@ -65,6 +66,8 @@ class RoundRef(BaseModel):
 
 class Pick(BaseModel):
     label: str
+    commit: str = ''
+    """The commit the person looked at: the merge is refused when the contender's change is newer."""
 
 
 class PromptSet(BaseModel):
@@ -75,7 +78,6 @@ class PromptSet(BaseModel):
 
 class RunSet(BaseModel):
     contenders: list[Contender]
-    blind: bool = True
 
 
 def _owner(ctx: AuthContext) -> str:
@@ -146,10 +148,19 @@ async def vote(match_id: str, body: Vote, ctx: AuthContext = Depends(jwt_only)):
 @arena_api.post('/matches/{match_id}/judge')
 async def judge(match_id: str, body: RoundRef, ctx: AuthContext = Depends(jwt_only)):
     try:
-        await service.judge_round(_owner(ctx), match_id, body.round)
+        await service.request_judge(_owner(ctx), match_id, body.round)
     except service.ArenaError as exc:
         raise _fail(exc) from None
     return await _view(ctx, match_id)
+
+
+@arena_api.post('/matches/{match_id}/rematch')
+async def rematch(match_id: str, ctx: AuthContext = Depends(jwt_only)):
+    try:
+        match = await service.rematch(_owner(ctx), match_id)
+    except service.ArenaError as exc:
+        raise _fail(exc) from None
+    return await _view(ctx, str(match.id))
 
 
 @arena_api.post('/matches/{match_id}/stop')
@@ -164,7 +175,7 @@ async def stop(match_id: str, ctx: AuthContext = Depends(jwt_only)):
 @arena_api.post('/matches/{match_id}/merge')
 async def merge(match_id: str, body: Pick, ctx: AuthContext = Depends(jwt_only)):
     try:
-        ok, summary = await service.merge(_owner(ctx), match_id, body.label)
+        ok, summary = await service.merge(_owner(ctx), match_id, body.label, body.commit)
     except service.ArenaError as exc:
         raise _fail(exc) from None
     if not ok:
@@ -240,7 +251,7 @@ async def remove_set(set_id: str, ctx: AuthContext = Depends(jwt_only)):
 @arena_api.post('/sets/{set_id}/run')
 async def run_set(set_id: str, body: RunSet, ctx: AuthContext = Depends(jwt_only)):
     try:
-        state = await service.run_set(_owner(ctx), set_id, _specs(body.contenders), blind=body.blind)
+        state = await service.run_set(_owner(ctx), set_id, _specs(body.contenders))
     except service.ArenaError as exc:
         raise _fail(exc) from None
     return {'last_run': state}
