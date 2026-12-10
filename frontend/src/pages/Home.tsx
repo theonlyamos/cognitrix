@@ -158,6 +158,14 @@ interface Skill {
 
 const humanizeToolName = (name: string) => name.replace(/_/g, ' ');
 
+/** Keep a chat's model in this browser too (shown at once when the chat opens). */
+function rememberChatModel(sid: string, next: ChatModel | null) {
+  try {
+    if (next) localStorage.setItem(`chatModel:${sid}`, JSON.stringify(next));
+    else localStorage.removeItem(`chatModel:${sid}`);
+  } catch { /* not persisted */ }
+}
+
 export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const chillRef = useRef(chill);
   chillRef.current = chill;
@@ -623,17 +631,29 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     if (left) api.delete(`/sessions/${encodeURIComponent(left)}`).catch(() => {});
   }, []);
   // ── Model for this chat ──
-  // Picked in the chat box; sent with each message, never saved on the
-  // agent. Remembered per chat in this browser.
+  // The chat's model lives on the server (the person's pick here, or the
+  // agent's own Switch Model). This page shows it and sends a model only
+  // when the person changed the picker since the last message: an ordinary
+  // send leaves the chat on whatever it is on now, so a stale tab, a send
+  // before the lookup answered, or a switch this page hasn't seen never
+  // undoes the agent's choice. Remembered per chat in this browser too.
   const [chatModel, setChatModel] = useState<ChatModel | null>(null);
   const chatModelRef = useRef<ChatModel | null>(null);
   chatModelRef.current = chatModel;
+  // The person changed the picker and that hasn't gone with a message yet.
+  const modelEditedRef = useRef(false);
+  // Bumped by every change (the person's or the agent's): a lookup that
+  // started before one is out of date and must not replace it.
+  const modelVersionRef = useRef(0);
   const modelSidRef = useRef<string | null>(null);
   useEffect(() => {
     const previous = modelSidRef.current;
     modelSidRef.current = activeSessionId;
     if (!activeSessionId) {
-      if (previous) setChatModel(null);
+      if (previous) {
+        setChatModel(null);
+        modelEditedRef.current = false;
+      }
       return;
     }
     let saved: ChatModel | null = null;
@@ -642,24 +662,61 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       saved = raw ? JSON.parse(raw) : null;
     } catch { /* not remembered */ }
     if (!previous && !saved && chatModelRef.current) {
-      // A new chat's first message: keep what was picked for it.
-      try { localStorage.setItem(`chatModel:${activeSessionId}`, JSON.stringify(chatModelRef.current)); } catch { /* not persisted */ }
+      // A new chat's first message: it carried what was picked for it.
+      rememberChatModel(activeSessionId, chatModelRef.current);
+      modelEditedRef.current = false;
       return;
     }
-    setChatModel(saved && saved.provider && saved.model ? saved : null);
+    const remembered = saved && saved.provider && saved.model ? saved : null;
+    setChatModel(remembered);
+    modelEditedRef.current = false;
+    // The chat's own record wins: the agent may have switched its model
+    // (Switch Model), here or in another window, since this browser last saw it.
+    const sid = activeSessionId;
+    const version = ++modelVersionRef.current;
+    api.get<{ chat_model: ChatModel | Record<string, never> | null }>(`/sessions/${encodeURIComponent(sid)}/model`)
+      .then(({ data }) => {
+        if (modelSidRef.current !== sid || modelVersionRef.current !== version || !data) return;
+        if (data.chat_model == null) {
+          // A chat from before the server kept it: this browser's pick goes
+          // with the next message, once, so the server has it too.
+          if (remembered) modelEditedRef.current = true;
+          return;
+        }
+        const next = 'provider' in data.chat_model && data.chat_model.provider && data.chat_model.model
+          ? { provider: data.chat_model.provider, model: data.chat_model.model } : null;
+        setChatModel(next);
+        rememberChatModel(sid, next);
+      })
+      .catch(() => { /* the chat's model stays as the server has it */ });
   }, [activeSessionId]);
   useEffect(() => {
-    if (!activeRef.current) setChatModel(null);
+    if (!activeRef.current) {
+      setChatModel(null);
+      modelEditedRef.current = false;
+    }
   }, [agentId]);
+  // The person picked a model (or the agent's own) in the chat box.
   const changeChatModel = (next: ChatModel | null) => {
+    modelVersionRef.current += 1;
+    modelEditedRef.current = true;
+    chatModelRef.current = next;
     setChatModel(next);
     const sid = activeRef.current;
-    if (!sid) return;
-    try {
-      if (next) localStorage.setItem(`chatModel:${sid}`, JSON.stringify(next));
-      else localStorage.removeItem(`chatModel:${sid}`);
-    } catch { /* not persisted */ }
+    if (sid) rememberChatModel(sid, next);
   };
+  // The agent switched this chat's model: the picker follows, and nothing is
+  // sent back (it is already the chat's model).
+  const followChatModel = useCallback((sid: string | undefined, next: ChatModel | null) => {
+    const chat = sid || activeRef.current;
+    if (!chat) return;
+    rememberChatModel(chat, next);
+    if (chat !== activeRef.current) return;
+    modelVersionRef.current += 1;
+    modelEditedRef.current = false;
+    chatModelRef.current = next;
+    setChatModel(next);
+  }, []);
   // Fast mode for this chat, for agents on a CLI that has one. null follows
   // the agent's own setting; a choice here is remembered per chat.
   const [fastChoice, setFastChoice] = useState<boolean | null>(null);
@@ -1614,6 +1671,13 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           if (event.content) appendToLastMessage(event.content);
           finishTurn();
           break;
+        case 'chat_model': {
+          // The agent switched this chat's model (Switch Model): the chat box follows.
+          const moved = event as unknown as { session_id?: string; chat_model?: ChatModel | null };
+          followChatModel(moved.session_id, moved.chat_model && moved.chat_model.provider && moved.chat_model.model
+            ? { provider: moved.chat_model.provider, model: moved.chat_model.model } : null);
+          break;
+        }
         case 'status':
           // transient indicator (e.g. "Planning multi-step task…") — NOT a message
           if (event.content) setPlanning(event.content);
@@ -1707,7 +1771,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           break;
       }
     },
-    [appendToLastMessage, attachArtifactsToLatestUser, addMessage, addToolCall, resolveToolCall, attachFilesMade, markThinkingTime, markReplySaved, agentId, finishTurn, refetchConvos, showArtifact, showAppView, takeUnsent],
+    [appendToLastMessage, attachArtifactsToLatestUser, addMessage, addToolCall, resolveToolCall, attachFilesMade, markThinkingTime, markReplySaved, agentId, finishTurn, refetchConvos, showArtifact, showAppView, takeUnsent, followChatModel],
   );
 
   // Open the stream once we know which agent to use (or that there are none),
@@ -2036,7 +2100,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           ...(swarmRef.current && executionMode === 'chat' && !incognitoRef.current
             ? { swarm: swarmPickedRef.current ? true : 'default' } : {}),
           ...(reasoningRef.current ? { reasoning_effort: reasoningRef.current } : {}),
-          ...(chatModelRef.current ? { model: chatModelRef.current } : {}),
+          // Only a pick the person made since the last message goes with it
+          // (null: back to the agent's own model). Otherwise the chat stays on
+          // its model, which the agent may have switched itself.
+          ...(!activeSessionId
+            ? (chatModelRef.current ? { model: chatModelRef.current } : {})
+            : modelEditedRef.current ? { model: chatModelRef.current } : {}),
           ...(fastChoiceRef.current !== null ? { fast_mode: fastChoiceRef.current } : {}),
           ...(!activeRef.current && draftFoldersRef.current ? { folders: draftFoldersRef.current } : {}),
           ...(!activeRef.current && incognitoRef.current ? { incognito: true } : {}),
@@ -2064,6 +2133,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         } else {
           await api.post('/agents/chat', payload);
         }
+        // The pick went with it: the server keeps it from here.
+        if ('model' in payload) modelEditedRef.current = false;
         window.setTimeout(() => void refreshRuns(), 600);
         return true;
       } catch {

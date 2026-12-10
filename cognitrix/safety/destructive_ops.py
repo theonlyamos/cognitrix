@@ -91,6 +91,7 @@ _KNOWN_LOW = frozenset({
     # a task's triggers: adding, changing, pausing or resuming one (removing one asks)
     'add_task_trigger', 'list_task_triggers', 'update_task_trigger',
     'check_plan_limits',  # reads the coding agent CLIs' plan limits
+    'switch_model',  # moves this chat to another model, as the chat box picker does
     'list_tailnet_devices',  # reads the tailnet's machine list (Run On Tailnet Device always asks, below)
     'run_mcp_tool',  # the MCP action itself is checked in the agent loop
     # always-on agents: notes and alerts go to the run's own owner

@@ -1023,6 +1023,23 @@ async def get_chat(
     return JSONResponse(session.chat)
 
 
+@sessions_api.get('/{session_id}/model')
+async def get_chat_model(
+    session_id: str,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    """The chat's model for the chat box picker: {provider, model} when it
+    isn't the agent's own, {} when it is, null when the chat never set one
+    (the browser's remembered pick stands)."""
+    _, session = await _load_authorized_session(session_id, ctx)
+    value = getattr(session, 'chat_model', None)
+    if not isinstance(value, dict):
+        return JSONResponse({'chat_model': None})
+    if not value.get('provider') or not value.get('model'):
+        return JSONResponse({'chat_model': {}})
+    return JSONResponse({'chat_model': {'provider': str(value['provider']), 'model': str(value['model'])}})
+
+
 @sessions_api.get('/{session_id}/usage')
 async def get_chat_usage(
     session_id: str,

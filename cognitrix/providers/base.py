@@ -642,6 +642,19 @@ def effective_turn_llm(llm: Any) -> Any:
     return llm
 
 
+def check_pick(provider: Any, model: Any) -> None:
+    """ValueError unless provider/model could be picked for a chat at all
+    (whether this device can run it is build_turn_llm's question)."""
+    from cognitrix.providers.harness import is_harness
+
+    provider = str(provider or '').strip().lower()
+    model = str(model or '').strip()
+    if provider not in CHAT_MODEL_PROVIDERS and not is_harness(provider):
+        raise ValueError(f'{provider or "That provider"} can not be picked for a chat.')
+    if not model or len(model) > 200:
+        raise ValueError('Pick a model.')
+
+
 def build_turn_llm(base: 'LLM', provider: str, model: str) -> 'LLM':
     """The LLM for a turn that runs on another provider/model than the agent's.
 
@@ -674,6 +687,14 @@ def build_turn_llm(base: 'LLM', provider: str, model: str) -> 'LLM':
         backup_provider=base.backup_provider,
         backup_model=base.backup_model,
     )
+
+
+_THINK_BLOCK = re.compile(r'<think>.*?(?:</think>|$)\s*', re.DOTALL)
+
+
+def strip_thinking(text: str) -> str:
+    """``text`` without its <think>...</think> blocks (an unclosed one runs to the end)."""
+    return _THINK_BLOCK.sub('', text).strip()
 
 
 def normalize_reasoning_effort(value: Any) -> str:
@@ -1105,6 +1126,11 @@ class LLMManager:
             elif msg_type in ('text', 'summary', 'progress_summary', 'media_context'):
                 # Summaries and turn-local media instructions are text messages
                 # with distinct internal types so context shaping can preserve them.
+                if role == 'assistant' and isinstance(content, str) and '<think>' in content:
+                    # Thinking shown in the chat (some replies carry it inline) is
+                    # never sent back: only the answer, whichever model reads it
+                    # next (the chat may have moved to another provider).
+                    content = strip_thinking(content)
                 msg = {'role': role, 'content': content}
                 # Add tool_call_id for tool role messages (OpenAI format)
                 if role == 'tool' and tool_call_id:

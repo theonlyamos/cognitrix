@@ -368,6 +368,20 @@ async def _check_mcp_servers(agent: Agent) -> None:
             agent.tools = [*(agent.tools or []), tool]
 
 
+async def _runs_elsewhere(session_id: object) -> bool:
+    """True when this chat's turns run on another of the person's devices."""
+    if not session_id:
+        return False
+    try:
+        from cognitrix.devices import turns as device_turns
+        from cognitrix.sessions.base import Session
+
+        session = await Session.get(str(session_id))
+        return bool(session is not None and device_turns.runs_elsewhere(session))
+    except Exception:  # noqa: BLE001 - checked here instead
+        return False
+
+
 def _check_folders(agent: Agent, data: dict, existing: Agent | None) -> None:
     """Validate an agent's default working folders.
 
@@ -747,15 +761,24 @@ async def chat_endpoint(request: Request, user=Depends(get_current_user)):
             )
 
         chat_model = None
-        if data.get('model'):
+        if 'model' in data and data.get('model') is None and data.get('session_id'):
+            # The chat box is on the agent's own model: the chat goes back to it
+            # (after the agent itself switched it, say).
+            chat_model = {}
+        elif data.get('model'):
             # {provider, model} picked in the chat window for this message.
             picked = data.get('model')
             if not isinstance(picked, dict):
                 manager.finish_turn()
                 raise HTTPException(status_code=400, detail='model must be {provider, model}')
-            from ...providers.base import build_turn_llm
+            from ...providers.base import build_turn_llm, check_pick
             try:
-                build_turn_llm(agent.llm, picked.get('provider'), picked.get('model'))
+                if await _runs_elsewhere(data.get('session_id')):
+                    # The device that runs this chat checks the pick with its
+                    # own keys and CLIs (devices/turns.py): this one may lack them.
+                    check_pick(picked.get('provider'), picked.get('model'))
+                else:
+                    build_turn_llm(agent.llm, picked.get('provider'), picked.get('model'))
             except ValueError as exc:
                 manager.finish_turn()
                 raise HTTPException(status_code=400, detail=str(exc)) from None
@@ -797,7 +820,7 @@ async def chat_endpoint(request: Request, user=Depends(get_current_user)):
                 **({'swarm': True if data.get('swarm') is True else 'default'} if data.get('swarm') else {}),
                 'reasoning_effort': normalize_reasoning_effort(data.get('reasoning_effort')),
                 **({'fast_mode': data['fast_mode']} if isinstance(data.get('fast_mode'), bool) else {}),
-                **({'chat_model': chat_model} if chat_model else {}),
+                **({'chat_model': chat_model} if chat_model is not None else {}),
                 'execution_mode': execution_mode.value,
                 'timezone': _request_timezone(),
                 **({'folders': folders} if folders is not None else {}),

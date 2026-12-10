@@ -299,6 +299,27 @@ def _keep_grants(session: Session, agent_id: str, scratch: Any) -> None:
     session.granted_access = stored
 
 
+def _member_model(session: Session, agent_id: str) -> dict[str, Any] | None:
+    """The model a teammate's turns in this team chat run on (Switch Model):
+    kept per teammate on the shared chat, like grants."""
+    stored = getattr(session, 'chat_model', None)
+    if not isinstance(stored, dict):
+        return None
+    value = (stored.get('members') or {}).get(agent_id)
+    return dict(value) if isinstance(value, dict) else None
+
+
+def _keep_member_model(session: Session, agent_id: str, scratch: Any) -> None:
+    """Save a teammate's model choice from its turn on the shared team chat."""
+    value = getattr(scratch, 'chat_model', None)
+    if not isinstance(value, dict) or value == _member_model(session, agent_id):
+        return
+    stored = dict(getattr(session, 'chat_model', None) or {})
+    members = dict(stored.get('members') or {})
+    members[agent_id] = value
+    session.chat_model = {'members': members}
+
+
 async def run_group_turn(
     session: Session,
     team: Team,
@@ -335,6 +356,8 @@ async def run_group_turn(
             # What the person allowed this agent with Request Access in this
             # team chat (each teammate has its own).
             granted_access=_agent_grants(session, agent_id),
+            # The model this teammate moved its turns to (Switch Model).
+            chat_model=_member_model(session, agent_id),
         )
         return agent, group_agent, scratch, trigger, len(scratch.chat)
 
@@ -357,6 +380,7 @@ async def run_group_turn(
                 'timestamp': stamp,
             })
         _keep_grants(session, str(agent.id), scratch)
+        _keep_member_model(session, str(agent.id), scratch)
         await asyncio.shield(session.save())
         return produced
 
