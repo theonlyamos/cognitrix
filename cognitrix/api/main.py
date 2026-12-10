@@ -88,6 +88,13 @@ async def lifespan(app: FastAPI):
             import logging
             logging.getLogger('cognitrix.log').exception('Could not pick up running swarms')
         try:
+            # Arena rounds that were being answered when the engine stopped end as stopped.
+            from ..arena.service import recover as recover_arena
+            await recover_arena()
+        except Exception:
+            import logging
+            logging.getLogger('cognitrix.log').exception('Could not tidy up arena matches')
+        try:
             from ..agents.templates import upgrade_default_assistants
             await upgrade_default_assistants()
         except Exception:

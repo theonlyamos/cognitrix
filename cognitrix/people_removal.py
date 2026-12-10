@@ -76,6 +76,8 @@ PRIVATE = (
     ('cognitrix.swarms.models', 'SwarmSettings', 'user_id'),
     ('cognitrix.swarms.models', 'SwarmWorker', 'user_id'),
     ('cognitrix.swarms.models', 'SwarmRun', 'user_id'),
+    ('cognitrix.arena.models', 'ArenaMatch', 'user_id'),
+    ('cognitrix.arena.models', 'ArenaPromptSet', 'user_id'),
     ('cognitrix.meetings.notes', 'MeetingNote', 'user_id'),
     ('cognitrix.artifact_pages.models', 'ArtifactConsent', 'user_id'),
     ('cognitrix.artifact_pages.models', 'ArtifactData', 'user_id'),

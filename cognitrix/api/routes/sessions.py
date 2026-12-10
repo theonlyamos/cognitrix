@@ -467,8 +467,9 @@ async def all_chats(ctx: AuthContext = Depends(get_auth_context)):
         binding = bindings.get(row.session_id)
         if binding is None or not ctx.agent_allowed(binding.agent_id):
             continue
-        if (row.started_by or {}).get('swarm_id'):
+        if (row.started_by or {}).get('swarm_id') or (row.started_by or {}).get('arena_id'):
             # A swarm can have dozens of workers; their chats open from its card.
+            # Arena contenders' chats open from the match (names stay hidden until a vote).
             continue
         chats.append({
             'id': row.session_id,
