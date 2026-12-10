@@ -73,6 +73,17 @@ describe('finished thinking', () => {
     expect(screen.getByText(/Wrap it in a <think> tag\./)).toBeTruthy();
   });
 
+  it('rounds a sub-second think up instead of reading as still thinking', () => {
+    render(
+      <ChatMessageRow
+        message={{ id: 'a7', role: 'assistant', content: 'Next.', thinking: 'Try another source', thinkingMs: 762, plain: true }}
+        isLast={false}
+        streaming={false}
+      />,
+    );
+    expect(screen.getByRole('button', { name: /Thought for 1s/ })).toBeTruthy();
+  });
+
   it('still shows the thinking of a step that went straight to its tools', () => {
     render(
       <ChatMessageRow

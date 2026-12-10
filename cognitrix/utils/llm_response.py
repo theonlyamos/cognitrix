@@ -73,7 +73,8 @@ class LLMResponse(Model):
     """The provider's reasoning as it streamed. Kept apart from ``reasoning``,
     which a JSON answer can set (see _parse_structure)."""
     thinking_started: float | None = None
-    """When the first reasoning chunk came (time.monotonic())."""
+    """When the model began thinking (time.monotonic()): the start of its
+    thinking block where the provider says so, else the first reasoning chunk."""
     thinking_ms: int | None = None
     """How long the model thought before its first word or tool call."""
     thinking_embedded: bool = False
@@ -108,6 +109,13 @@ class LLMResponse(Model):
         self.reasoning = (self.reasoning or '') + chunk
         self.thinking = (self.thinking or '') + chunk
 
+    def start_reasoning(self) -> None:
+        """The provider opened a thinking block. Anthropic's summarized thinking
+        arrives in one burst just before the answer, long after the model began
+        thinking, so the clock starts here rather than at the first chunk."""
+        if self.thinking_started is None:
+            self.thinking_started = time.monotonic()
+
     def add_whole_reasoning(self, text: str) -> None:
         """Reasoning that came in one piece with the whole reply (a call that
         did not stream): there is no telling how long it took, so it stays
@@ -118,7 +126,7 @@ class LLMResponse(Model):
     def end_reasoning(self) -> None:
         """Note how long the model thought, once: at its first word or the
         start of its first tool call, whichever comes first."""
-        if self.thinking_started is not None and self.thinking_ms is None:
+        if self.thinking_started is not None and self.thinking_ms is None and self.thinking:
             self.thinking_ms = int((time.monotonic() - self.thinking_started) * 1000)
 
     def saved_reasoning(self) -> dict[str, Any]:

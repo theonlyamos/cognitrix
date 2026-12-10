@@ -143,6 +143,30 @@ async def test_a_tool_only_step_stops_the_clock_where_the_tool_call_starts(clock
     assert last.saved_reasoning() == {'reasoning': 'Search', 'reasoning_ms': 1000}
 
 
+@pytest.mark.asyncio
+async def test_summarized_thinking_is_timed_from_the_start_of_its_block(clock):
+    # Seen live on claude-opus-5-5: the thinking block opens at once, but the
+    # summary arrives in one burst ~2s later, just before the answer.
+    events = _Events(clock, [
+        (0, NS(type='message_start', message=NS(usage=NS(
+            input_tokens=5, cache_read_input_tokens=0, cache_creation_input_tokens=0, output_tokens=1)))),
+        (0, NS(type='content_block_start', index=0, content_block=NS(type='thinking'))),
+        (2.4, NS(type='content_block_delta', index=0, delta=NS(type='thinking_delta', thinking='Factor it'))),
+        (0.01, NS(type='content_block_start', index=1, content_block=NS(type='text'))),
+        (0, NS(type='content_block_delta', index=1, delta=NS(type='text_delta', text='No.'))),
+        (0, NS(type='message_delta', delta=NS(stop_reason='end_turn'), usage=NS(output_tokens=9))),
+    ])
+
+    class Messages:
+        async def create(self, **params):
+            return events
+
+    last = None
+    async for item in native.stream(NS(messages=Messages()), {'model': 'm', 'messages': []}):
+        last = item
+    assert last.saved_reasoning() == {'reasoning': 'Factor it', 'reasoning_ms': 2410}
+
+
 def _patch_turn(monkeypatch, steps):
     """Fake streamed model: each step is (thinking, text, tool?)."""
     probe = Tool(name='probe', description='Probe', parameters={})

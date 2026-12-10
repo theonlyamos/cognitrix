@@ -107,7 +107,7 @@ function ThinkingBlock({ text, live, ms }: { text: string; live: boolean; ms?: n
   // the whole of it; without one the line just says "Thinking".
   const label = live
     ? tr('ui.home.thinking')
-    : ms !== undefined && ms >= 1000
+    : ms !== undefined && ms > 0
       ? tr('ui.chatMessageRow.thoughtFor', { time: fmtThought(ms) })
       : tr('ui.chatMessageRow.thoughtProcess');
   return (

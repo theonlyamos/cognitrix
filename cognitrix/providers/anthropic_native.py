@@ -448,7 +448,9 @@ async def stream(
                 start_usage = event.message.usage
             elif kind == 'content_block_start':
                 block = event.content_block
-                if block.type == 'tool_use':
+                if block.type == 'thinking':
+                    response.start_reasoning()
+                elif block.type == 'tool_use':
                     # Thinking ends where the first tool call starts, not
                     # after its arguments are written.
                     response.end_reasoning()
