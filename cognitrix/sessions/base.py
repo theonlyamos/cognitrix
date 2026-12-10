@@ -16,6 +16,7 @@ from cognitrix.db import Model
 from cognitrix.errors import ExecutionControlError
 from cognitrix.providers.base import LLMResponse
 from cognitrix.safety.approval_gate import OPERATION_BLOCKED_PREFIX
+from cognitrix.utils.llm_response import THINKING_ENTRY
 
 # from cognitrix.teams.base import Team
 
@@ -248,6 +249,19 @@ class _ShownText:
         if depth:
             joined = joined.rstrip() + '\n</think>'
         return re.sub(r'<think>\s*</think>', '', joined).strip()
+
+
+def _saved_reply_event(entry: dict[str, Any]) -> dict[str, Any]:
+    """Tells a live chat window the step it is showing was saved, as saved:
+    the words apart from the thinking (which streamed inline in <think> tags).
+    It closes that step's row, so the next words start a new one. No
+    'content' key, so collectors of reply text pass it by."""
+    event: dict[str, Any] = {'type': 'reply_saved', 'words': str(entry.get('content') or '')}
+    if entry.get('reasoning'):
+        event['thinking'] = entry['reasoning']
+    if entry.get('reasoning_ms'):
+        event['ms'] = entry['reasoning_ms']
+    return event
 
 
 def _stopped_tool_messages(tool_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1858,9 +1872,20 @@ class Session(Model):
 
                         async_iter = _single_resp()
 
+                    timed_thinking: set[int] = set()
+                    # A streamed API turn in a chat window (not a coding agent
+                    # CLI, whose words are saved with its tool cards).
+                    live_api_steps = stream and interface != 'cli' and shown_text is None
                     async for response in async_iter:  # type: ignore[misc]
                         if shown_text is not None:
                             shown_text.add(response.current_chunk)
+                        thought_ms = getattr(response, 'thinking_ms', None)
+                        if (stream and interface != 'cli' and thought_ms is not None
+                                and id(response) not in timed_thinking):
+                            # The server's own time, so a page that joined mid-reply
+                            # (or replays the run) still shows how long it thought.
+                            timed_thinking.add(id(response))
+                            await output({'type': 'thinking_time', 'ms': thought_ms})
                         if stream:
                             if interface == 'cli':
                                 output(f"{response.current_chunk}", end="")
@@ -1888,13 +1913,17 @@ class Session(Model):
                             # Unconditional (like the tool-results append below): the
                             # loop needs both in history to rebuild the next prompt.
                             if record_history:
-                                self.update_history({
+                                step_entry = {
                                     'role': 'assistant',
                                     'name': agent.name,
                                     'type': 'tool_calls',
                                     'content': response.llm_response or '',
                                     'tool_calls': response.tool_calls,
-                                })
+                                    **(response.saved_reasoning() if shown_text is None else {}),
+                                }
+                                self.update_history(step_entry)
+                                if live_api_steps:
+                                    await output(_saved_reply_event(step_entry))
                                 # Saved before the tools run: after a restart
                                 # the turn knows these were started, and marks
                                 # them interrupted instead of silently
@@ -2161,6 +2190,18 @@ class Session(Model):
                         and not self.__dict__.get('_empty_nudged') and record_history
                     ):
                         self.__dict__['_empty_nudged'] = True
+                        if shown_text is None and response.saved_reasoning():
+                            # It thought but said nothing: keep the thinking the
+                            # chat showed. Its own entry type, which no provider
+                            # formatter sends back to the model.
+                            thought_entry = {
+                                'role': 'assistant', 'name': agent.name, 'type': THINKING_ENTRY,
+                                'content': '', **response.saved_reasoning(),
+                            }
+                            self.update_history(thought_entry)
+                            if live_api_steps:
+                                # Ends this round's row: the retry writes a new one.
+                                await output(_saved_reply_event(thought_entry))
                         self.update_history({
                             'role': 'User', 'type': 'text',
                             'content': '[System: your last reply was empty. Continue the task, '
@@ -2179,13 +2220,17 @@ class Session(Model):
                             'role': 'assistant',
                             'name': agent.name,
                             'type': 'text',
-                            'content': response.llm_response
+                            'content': response.llm_response,
+                            # Coding agent CLIs keep theirs in <think> tags in the content.
+                            **(response.saved_reasoning() if shown_text is None else {}),
                         }
                         if shown_text is not None and shown_text.taken:
                             # The words before each tool card went in with it:
                             # only what came after the last one is left.
                             response_dict['content'] = shown_text.take()
                         self.update_history(response_dict)
+                        if live_api_steps:
+                            await output(_saved_reply_event(response_dict))
 
                     if (
                         not called_tools

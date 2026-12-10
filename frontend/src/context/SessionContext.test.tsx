@@ -130,3 +130,21 @@ describe('SessionContext tool calls', () => {
     ]);
   });
 });
+
+describe('SessionContext thinking time', () => {
+  it('puts the server\'s thinking time on the reply being written, not on rows before it', () => {
+    const { result } = renderHook(() => useSession(), { wrapper });
+
+    act(() => {
+      result.current.addMessage('user', 'Is it true?');
+      result.current.markThinkingTime(5000);
+    });
+    expect(result.current.messages[0].thinkingMs).toBeUndefined();
+
+    act(() => {
+      result.current.addMessage('assistant', '<think>Check</think>\nYes');
+      result.current.markThinkingTime(23_000);
+    });
+    expect(result.current.messages[1].thinkingMs).toBe(23_000);
+  });
+});

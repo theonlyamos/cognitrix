@@ -1763,6 +1763,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.chatMessageRow.stop": "Detener",
   "ui.chatMessageRow.stopped": "Detenido",
   "ui.chatMessageRow.tellTheAgentToGo": "Dile al agente que continúe",
+  "ui.chatMessageRow.thoughtFor": "Pensó durante {time}",
   "ui.chatMessageRow.thoughtProcess": "Razonamiento",
   "ui.chatMessageRow.took": "tardó {time}",
   "ui.chatMessageRow.toolSteps": "Pasos de herramientas",

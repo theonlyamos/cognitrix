@@ -17,6 +17,9 @@ const CHAT_EVENT_TYPES = new Set([
   'turn_stopped',
   'attachments_ingested',
   'run_resync',
+  // A reply step's thinking time and its saved form (sessions/base.py).
+  'thinking_time',
+  'reply_saved',
 ]);
 
 export interface SSEEvent {

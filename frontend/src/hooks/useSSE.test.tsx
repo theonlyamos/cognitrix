@@ -149,4 +149,28 @@ describe('useSSE cleanup', () => {
     expect(readers).toHaveLength(3);
     unmount();
   });
+
+  it('forwards a step\'s thinking time and saved form to the chat', async () => {
+    const encoder = new TextEncoder();
+    const events = [
+      { type: 'generate', content: '<think>Check\n</think>\nYes', session_id: 's1' },
+      { type: 'thinking_time', ms: 23000, session_id: 's1' },
+      { type: 'reply_saved', words: 'Yes', thinking: 'Check', ms: 23000, session_id: 's1' },
+      { type: 'turn_complete', session_id: 's1' },
+    ];
+    const reader = {
+      cancel: vi.fn().mockResolvedValue(undefined),
+      read: vi.fn()
+        .mockResolvedValueOnce({ done: false, value: encoder.encode(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('')) })
+        .mockResolvedValueOnce({ done: true, value: undefined }),
+    };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, body: { getReader: () => reader } }));
+    localStorage.setItem('token', 'test-token');
+    const onMessage = vi.fn();
+
+    renderHook(() => useSSE({ onMessage, autoReconnect: false }));
+
+    await waitFor(() => expect(onMessage).toHaveBeenCalledTimes(4));
+    expect(onMessage.mock.calls.map(([e]) => e.type)).toEqual(['generate', 'thinking_time', 'reply_saved', 'turn_complete']);
+  });
 });

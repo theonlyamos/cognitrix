@@ -92,24 +92,39 @@ const thinkingText = (text: string) => {
   return parts.join('\n\n');
 };
 
+/** "14s", "2m 05s": how long the model thought, rounded to whole seconds. */
+const fmtThought = (ms: number) => (ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))}s` : fmtTook(ms));
+
 /**
- * The model's reasoning, folded under one line. While it is still thinking
- * the line shows the same moving bars as the wait before the first word;
- * either way a press opens the full text.
+ * The model's reasoning, folded under one quiet line. While it is still
+ * thinking the line shows the same moving bars as the wait before the first
+ * word; once done it says how long it thought ("Thought for 14s"). Either way
+ * a press opens the full text.
  */
-function ThinkingBlock({ text, live }: { text: string; live: boolean }) {
+function ThinkingBlock({ text, live, ms }: { text: string; live: boolean; ms?: number }) {
   const [open, setOpen] = useState(false);
+  // The time comes from the server, so a page that joined mid-reply shows
+  // the whole of it; without one the line just says "Thinking".
+  const label = live
+    ? tr('ui.home.thinking')
+    : ms !== undefined && ms > 0
+      ? tr('ui.chatMessageRow.thoughtFor', { time: fmtThought(ms) })
+      : tr('ui.chatMessageRow.thoughtProcess');
   return (
     <div className="mb-2">
       <button
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className="inline-flex min-h-11 items-center gap-2.5 text-[13px] text-fg-dim transition-colors hover:text-fg md:min-h-0"
+        className="inline-flex min-h-11 items-center gap-2 text-[13px] text-fg-dim transition-colors hover:text-fg md:min-h-0"
         title={open ? tr('ui.chatMessageRow.hideThinking') : tr('ui.chatMessageRow.showThinking')}
       >
-        {live && <span aria-hidden className="think-bars"><i /><i /><i /><i /></span>}
-        <span>{live ? tr('ui.home.thinking') : tr('ui.chatMessageRow.thoughtProcess')}</span>
+        {live ? (
+          <span aria-hidden className="think-bars"><i /><i /><i /><i /></span>
+        ) : (
+          <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z" /></svg>
+        )}
+        <span>{label}</span>
         <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={cn('transition-transform', open && 'rotate-90')}><path d="m9 18 6-6-6-6" /></svg>
       </button>
       {open && (
@@ -130,7 +145,7 @@ function CopyButton({ text }: { text: string }) {
       aria-label={copied ? tr('ui.chatMessageRow.copied') : tr('ui.chatMessageRow.copy')}
       title={copied ? tr('ui.chatMessageRow.copied') : tr('ui.chatMessageRow.copy')}
       onClick={() => {
-        void navigator.clipboard?.writeText(withoutThinking(text)).then(() => {
+        void navigator.clipboard?.writeText(text).then(() => {
           setCopied(true);
           window.setTimeout(() => setCopied(false), 1500);
         }).catch(() => {});
@@ -142,7 +157,7 @@ function CopyButton({ text }: { text: string }) {
 }
 
 /** Read a reply aloud, or stop reading it. */
-function ListenButton({ id, text }: { id: string; text: string }) {
+function ListenButton({ id, text, plain }: { id: string; text: string; plain?: boolean }) {
   const speech = useSpeechState();
   const mine = speech.id === id;
   const active = mine && speech.phase !== 'idle';
@@ -156,7 +171,7 @@ function ListenButton({ id, text }: { id: string; text: string }) {
         aria-pressed={active}
         aria-label={label}
         title={label}
-        onClick={() => (active ? stopSpeaking() : void speakText(id, text))}
+        onClick={() => (active ? stopSpeaking() : void speakText(id, text, null, { plain }))}
       >
         {loading ? <LoaderCircle {...iconProps} className="animate-spin" />
           : active ? <VolumeOff {...iconProps} />
@@ -278,10 +293,15 @@ export const ChatMessageRow = memo(function ChatMessageRow({
 
   const isUser = message.role === 'user';
   // What the model wrote for the person, without its reasoning.
-  const reply = isUser ? message.content : withoutThinking(message.content);
+  // A reply whose thinking was saved apart holds only its words: shown as they
+  // are, even when they mention a <think> tag.
+  const reply = isUser || message.plain ? message.content : withoutThinking(message.content);
   const filesMade = !isUser ? message.filesMade ?? [] : [];
-  if (message.role === 'assistant' && !reply && !(isLast && streaming) && !filesMade.length) return null;
-  const reasoning = isUser ? '' : thinkingText(message.content);
+  // Saved apart from the words (API replies), or inline in <think> tags
+  // (streaming now, coding agent CLIs, older chats).
+  const reasoning = isUser ? '' : message.thinking?.trim() || (message.plain ? '' : thinkingText(message.content));
+  // A step that only thought before its tool calls still shows its thinking.
+  if (message.role === 'assistant' && !reply && !reasoning.trim() && !(isLast && streaming) && !filesMade.length) return null;
   // Still inside a <think> block: the reasoning is what's streaming now.
   const thinkingNow = isLast && streaming && /<think>(?![\s\S]*<\/think>)/.test(message.content);
 
@@ -330,7 +350,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
           </>
         ) : isLast && streaming ? (
           <>
-            {(reasoning || thinkingNow) && <ThinkingBlock text={reasoning} live={thinkingNow || !reply} />}
+            {(reasoning || thinkingNow) && <ThinkingBlock text={reasoning} live={thinkingNow || !reply} ms={message.thinkingMs} />}
             {(reply || !thinkingNow) && (
               <div className="whitespace-pre-wrap break-words leading-relaxed" data-reply-source="">
                 {reply}
@@ -340,7 +360,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
           </>
         ) : (
           <>
-            {reasoning && <ThinkingBlock text={reasoning} live={false} />}
+            {reasoning && <ThinkingBlock text={reasoning} live={false} ms={message.thinkingMs} />}
             <div className="md break-words" data-reply-source="">
               <Suspense fallback={<div className="whitespace-pre-wrap break-words leading-relaxed">{reply}</div>}>
                 <MarkdownMessage content={step ? step.rest : reply} />
@@ -392,8 +412,8 @@ export const ChatMessageRow = memo(function ChatMessageRow({
           )}
           {reply.trim() && !(isLast && streaming) && (
           <span className="-ml-1 inline-flex flex-wrap items-center gap-0.5">
-            <CopyButton text={message.content} />
-            {!isUser && <ListenButton id={message.id} text={message.content} />}
+            <CopyButton text={reply} />
+            {!isUser && <ListenButton id={message.id} text={message.content} plain={message.plain} />}
             {isUser && onEdit && (
               <button type="button" className={actionClass} aria-label={tr('ui.chatMessageRow.edit')} title={tr('ui.chatMessageRow.edit')} onClick={() => onEdit(message)}>
                 <Pencil {...iconProps} />
