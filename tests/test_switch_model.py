@@ -19,6 +19,7 @@ def _session(value=None):
 def _keys(monkeypatch):
     # OpenAI and Anthropic have keys; Google has none; Claude Code is installed.
     monkeypatch.setenv('ANTHROPIC_API_KEY', 'sk-ant-test')
+    monkeypatch.setenv('OPENAI_API_KEY', 'sk-test')
     monkeypatch.setattr(catalog, '_usable', lambda provider, model='': provider in ('openai', 'anthropic'))
     monkeypatch.setattr(harness, 'installed', lambda: {'claude-code': '/bin/claude'})
     # The desktop app's engine: coding agent CLIs may run here.
