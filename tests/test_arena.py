@@ -196,6 +196,7 @@ async def test_code_match_counts_changes_runs_tests_and_merges_the_winner(tmp_pa
     assert a['tests']['ok'] is True and a['tests']['passed'] == 5
     assert view['rounds'][0]['replies']['A']['stats']['files'] == 1
 
+    assert "+" in await service.diff_of("u1", str(match.id), "B")
     ok, summary = await service.merge('u1', str(match.id), 'A')
     assert ok, summary
     assert (repo / 'app.py').read_text() == 'x = 1\ny = "A"\n'

@@ -43,6 +43,8 @@ const ProjectDetail = lazy(() => import('@/pages/ProjectDetail'));
 const Meetings = lazy(() => import('@/pages/Meetings'));
 const Board = lazy(() => import('@/pages/Board'));
 const Payments = lazy(() => import('@/pages/Payments'));
+const Arena = lazy(() => import('@/pages/Arena'));
+const ArenaMatch = lazy(() => import('@/pages/ArenaMatch'));
 const Settings = lazy(() => import('@/pages/Settings'));
 const QuickAsk = lazy(() => import('@/pages/QuickAsk'));
 const SharedChat = lazy(() => import('@/pages/SharedChat'));
@@ -152,6 +154,8 @@ function AppRoutes() {
           <Route path="/meetings" element={<Meetings />} />
           <Route path="/board" element={<Board />} />
           <Route path="/payments" element={<Payments />} />
+          <Route path="/arena" element={<Arena />} />
+          <Route path="/arena/:matchId" element={<ArenaMatch />} />
           <Route path="/notifications" element={<Navigate to="/inbox?tab=recent" replace />} />
           <Route path="/settings" element={<Settings />} />
           <Route path="/settings/:section" element={<Settings />} />

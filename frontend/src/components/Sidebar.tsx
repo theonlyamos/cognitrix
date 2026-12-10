@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   House as DashboardIcon, Bot as BotIcon, ListChecks as ListChecksIcon,
   LibraryBig as LibraryIcon, Mic as MicIcon, CreditCard as CardIcon, FolderKanban as ProjectsIcon,
-  Plus as PlusIcon, MessagesSquare as BoardIcon, Search as SearchIcon, Ellipsis as MoreIcon, PanelLeft as PanelLeftIcon, type LucideIcon,
+  Plus as PlusIcon, MessagesSquare as BoardIcon, Search as SearchIcon, Swords as ArenaIcon, Ellipsis as MoreIcon, PanelLeft as PanelLeftIcon, type LucideIcon,
 } from 'lucide-react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useOptionalNotifications } from '@/context/NotificationsContext';
@@ -15,7 +15,7 @@ import { newChatHref } from '@/lib/chatNav';
 import { useT, type MessageKey, tr } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 
-type NavItem = { path: string; label: MessageKey; icon: LucideIcon };
+type NavItem = { path: string; label: MessageKey; icon: LucideIcon; badge?: MessageKey };
 
 // The everyday places. Chats are the list below, so there is no Chat item;
 // the inbox is the bell at the bottom, next to the account.
@@ -25,6 +25,7 @@ const NAV: NavItem[] = [
   { path: '/projects', label: 'nav.projects', icon: ProjectsIcon },
   { path: '/apps', label: 'nav.apps', icon: LibraryIcon },
   { path: '/tasks', label: 'nav.tasks', icon: ListChecksIcon },
+  { path: '/arena', label: 'nav.arena', icon: ArenaIcon, badge: 'nav.new' },
 ];
 // Behind "More".
 const MORE: NavItem[] = [
@@ -109,6 +110,11 @@ export default function Sidebar({ mobileOpen = false, onNavigate, onOpenSearch }
           <Icon className="h-[17px] w-[17px]" strokeWidth={1.9} aria-hidden="true" />
         </span>
         <span className={cn('flex-1 truncate', slim('md:sr-only'))}>{label}</span>
+        {item.badge && (
+          <span className={cn('flex-none rounded-full bg-accent px-1.5 py-px text-[10.5px] font-semibold text-accent-foreground', slim('md:hidden'))}>
+            {t(item.badge)}
+          </span>
+        )}
       </Link>
     );
   };

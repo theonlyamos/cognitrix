@@ -15,6 +15,8 @@ const es: Messages = {
   'nav.apps': 'Biblioteca',
   'nav.knowledge': 'Conocimiento',
   'nav.board': 'Tablón de mensajes',
+  'nav.arena': 'Arena',
+  'nav.new': 'Nuevo',
   'nav.meetings': 'Reuniones',
   'nav.payments': 'Pagos',
   'nav.settings': 'Ajustes',

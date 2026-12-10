@@ -709,6 +709,20 @@ async def _remove_copies(match: ArenaMatch) -> list[dict[str, Any]]:
     return contenders
 
 
+async def diff_of(user_key: str, match_id: str, label: str) -> str:
+    """What one contender changed in its copy so far (code matches)."""
+    match = await _need(user_key, match_id)
+    if match.kind != 'code':
+        raise ArenaError('not_code', 'Only code matches have changes to compare.')
+    contender = next((c for c in match.contender_list() if c.get('label') == label), None)
+    if contender is None:
+        raise ArenaError('contender_not_found', 'That contender is not in this match.')
+    tree = contender.get('worktree') or {}
+    if not tree.get('path') or tree.get('removed'):
+        return ''
+    return await asyncio.to_thread(code_mod.diff, tree, 200_000)
+
+
 async def merge(user_key: str, match_id: str, label: str) -> tuple[bool, str]:
     """Merge one contender's branch into the project, then remove every copy."""
     async with _lock(match_id):
@@ -817,7 +831,8 @@ def match_summary(match: ArenaMatch) -> dict[str, Any]:
     rounds = match.round_list()
     last = rounds[-1] if rounds else {}
     contenders = [public_contender(match, c) for c in match.contender_list()]
-    winner = _round_winner(last)
+    # Blind and not voted yet: the judge's pick waits, so it can't sway the vote.
+    winner = '' if _hidden(match) and not last.get('vote') else _round_winner(last)
     return {
         'id': str(match.id), 'title': match.title, 'kind': match.kind, 'category': match.category,
         'status': match.status, 'created': match.created, 'rounds': len(rounds), 'set_id': match.set_id,

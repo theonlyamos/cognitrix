@@ -9,6 +9,7 @@ POST   /api/arena/matches/{id}/vote          vote on a round (a letter, tie, bad
 POST   /api/arena/matches/{id}/judge         ask the judge model about a round
 POST   /api/arena/matches/{id}/stop          stop the round being answered
 POST   /api/arena/matches/{id}/merge         code: merge a contender's branch, remove the copies
+GET    /api/arena/matches/{id}/diff/{label} code: what a contender changed
 POST   /api/arena/matches/{id}/discard       code: remove every copy, merge nothing
 DELETE /api/arena/matches/{id}
 GET    /api/arena/leaderboard?category=      my ratings
@@ -169,6 +170,15 @@ async def merge(match_id: str, body: Pick, ctx: AuthContext = Depends(jwt_only))
     if not ok:
         raise HTTPException(status_code=409, detail=summary)
     return {**await _view(ctx, match_id), 'merge_summary': summary}
+
+
+@arena_api.get('/matches/{match_id}/diff/{label}')
+async def diff(match_id: str, label: str, ctx: AuthContext = Depends(jwt_only)):
+    try:
+        text = await service.diff_of(_owner(ctx), match_id, label.upper()[:1])
+    except service.ArenaError as exc:
+        raise _fail(exc) from None
+    return {'label': label.upper()[:1], 'diff': text}
 
 
 @arena_api.post('/matches/{match_id}/discard')
