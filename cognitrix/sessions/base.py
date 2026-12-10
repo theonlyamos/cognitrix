@@ -1151,7 +1151,10 @@ class Session(Model):
         # for hard work or down to a cheaper one, like the chat box picker.
         # Not for a chat on a public link (the visitor's chat runs on the
         # owner's keys at the model the owner set).
-        if getattr(getattr(agent, 'llm', None), 'supports_tool_use', False) and not getattr(self, 'public_link_id', None):
+        # Nor for a turn that must stay on its model (an Arena contender).
+        from cognitrix.providers.chat_model import fixed as _fixed_model
+        if getattr(getattr(agent, 'llm', None), 'supports_tool_use', False) and not getattr(self, 'public_link_id', None) \
+                and not _fixed_model.get():
             try:
                 from cognitrix.safety.permissions import is_denied
                 from cognitrix.tools.base import ToolManager
