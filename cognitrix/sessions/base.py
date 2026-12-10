@@ -1029,6 +1029,7 @@ class Session(Model):
                 return await self._run_turn(message, agent, *args, **kwargs)
         finally:
             turn_llm_override.reset(override_token)
+            self.__dict__.pop('_chat_model_pinned_at', None)
             live_session.reset(live_token)
             project_context.reset(project_token)
             usage.reset_sink(sink_token)
@@ -1889,6 +1890,8 @@ class Session(Model):
                     from cognitrix.providers import backup as _backup
                     _backup.show_notice.set(True)
                     # The prompt is now a complete history, not a single message
+                    from cognitrix.providers import chat_model as _chat_model
+                    _called_model = _chat_model.running(agent)
                     llm_result = await agent.llm(prompt, stream=stream, tools=_sent_tools())
 
                     if stream:
@@ -2146,6 +2149,14 @@ class Session(Model):
                                 if record_history:
                                     await self._take_steering(interface, output, wsquery)
 
+                                # A model switch made in this round (Switch Model)
+                                # applies now, so compaction and the next prompt
+                                # are sized to the model that will read them.
+                                try:
+                                    _chat_model.follow(self, agent, mid_turn=True)
+                                except Exception:
+                                    logger.debug('Could not follow the chat model', exc_info=True)
+
                                 if record_history:
                                     try:
                                         await self._maybe_compact_turn(agent)
@@ -2182,6 +2193,15 @@ class Session(Model):
                     # Deny-loop breaker fired inside the stream loop: end the turn.
                     if stop_turn:
                         break
+
+                    # A model the agent just switched to failed its first call
+                    # (a misspelt name, say): the chat goes back and the agent
+                    # is told, instead of every later message failing too.
+                    _went_back = _chat_model.end_trial(
+                        self, agent, _called_model, failed=bool(response and getattr(response, 'error', None)))
+                    if _went_back:
+                        prompt = [*prompt, {'role': 'user', 'type': 'text', 'content': _went_back}]
+                        continue
 
                     # Provider/transport error: already surfaced to the user above;
                     # don't persist it as a normal answer or re-prompt the tool loop.

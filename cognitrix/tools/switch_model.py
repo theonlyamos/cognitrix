@@ -25,7 +25,10 @@ async def _tell_chat_window(session: Any, agent: Any) -> None:
 
     ctx = web_turn_ctx.get(None) or {}
     emit = ctx.get('emit')
-    if emit is None:
+    # Only into this chat's own stream: a helper agent (Call Agent) has its own
+    # chat but inherits its caller's stream, which would tag the event with the
+    # caller's chat. Its picker reads the chat's model when it opens instead.
+    if emit is None or str(ctx.get('session_id') or '') != str(getattr(session, 'id', '') or ''):
         return
     picked = chat_model.stored(session, agent)
     try:
@@ -84,7 +87,14 @@ async def switch_model(model: str = '', reason: str = '', *, parent: Any | None 
             build_turn_llm(agent.llm, *target)
         except ValueError as exc:
             return ToolOutcome.failure('cannot_use', str(exc))
+    else:
+        why = chat_model.allowed_here(own[0]) or chat_model._budget_refusal(*own)
+        if why:
+            return ToolOutcome.failure('cannot_use', why)
+    before = getattr(session, 'chat_model', None)
     chat_model.remember(session, agent, {'provider': key[0], 'model': key[1]} if target else None)
+    # The first call on it shows the model works; if it fails, the chat goes back.
+    chat_model.start_trial(session, before, key)
     await _tell_chat_window(session, agent)
     later = is_harness(now[0]) or is_harness(key[0])
     when = 'from the next message' if later else 'from your next step'

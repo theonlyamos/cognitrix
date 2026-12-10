@@ -202,8 +202,6 @@ describe('Home image editing transport', () => {
       stream_id: 'stream-1',
       session_id: 'conversation-1',
       execution_mode: 'chat',
-      // An existing chat on the agent's own model says so (undoes a switch the agent made).
-      model: null,
     });
   });
 

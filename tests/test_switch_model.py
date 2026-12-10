@@ -21,6 +21,8 @@ def _keys(monkeypatch):
     monkeypatch.setenv('ANTHROPIC_API_KEY', 'sk-ant-test')
     monkeypatch.setattr(catalog, '_usable', lambda provider, model='': provider in ('openai', 'anthropic'))
     monkeypatch.setattr(harness, 'installed', lambda: {'claude-code': '/bin/claude'})
+    # The desktop app's engine: coding agent CLIs may run here.
+    monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
     token = base.turn_llm_override.set(None)
     yield
     base.turn_llm_override.reset(token)
@@ -190,14 +192,204 @@ async def test_a_turn_moves_to_the_new_model_at_its_next_step_and_keeps_it(monke
     async def fake_save(self):
         return None
 
+    sized_for: list[str] = []
+
+    async def fake_compact(self, agent):
+        sized_for.append(base.effective_turn_llm(agent.llm).model)
+        return False
+
     monkeypatch.setattr('cognitrix.providers.base.LLMManager.generate_response', staticmethod(fake_generate))
     monkeypatch.setattr(Session, 'save', fake_save)
+    monkeypatch.setattr(Session, '_maybe_compact_turn', fake_compact)
 
     await session('prove it', agent, 'cli', False, lambda *a, **k: None, None, True)
     assert seen == [('openai', 'gpt-6.2-sol'), ('anthropic', 'claude-opus-5-5')]
+    # Compaction after the switching round was sized to the new model.
+    assert sized_for == ['claude-opus-5-5']
     # The switch ends with the turn in memory but stays on the chat...
     assert base.effective_turn_llm(agent.llm) is agent.llm
     assert session.chat_model['model'] == 'claude-opus-5-5'
     # ...so the next message starts on it.
     await session('and again', agent, 'cli', False, lambda *a, **k: None, None, True)
     assert seen[-1] == ('anthropic', 'claude-opus-5-5')
+
+
+# ── Review fixes ──
+
+
+def test_size_words_never_go_the_wrong_way(monkeypatch):
+    rows = [catalog.Choice('anthropic', 'claude-haiku-5-5', 'small', price_in=1, price_out=5),
+            catalog.Choice('anthropic', 'claude-opus-5-5', 'large', price_in=5, price_out=25)]
+    monkeypatch.setattr(catalog, 'menu', lambda *a, **k: list(rows))
+    agent = _agent('ollama', 'llama-local')  # no catalog rows of its own
+    small, large = ('anthropic', 'claude-haiku-5-5'), ('anthropic', 'claude-opus-5-5')
+    assert 'already the cheapest' in chat_model.resolve('cheaper', agent, small)
+    assert 'already the strongest' in chat_model.resolve('stronger', agent, large)
+    assert chat_model.resolve('stronger', agent, small) == large
+    assert chat_model.resolve('cheaper', agent, large) == small
+
+
+def test_going_back_to_an_own_cli_waits_for_the_next_message():
+    agent = _agent('claude-code', 'opus')
+    base.turn_llm_override.set((agent.llm.id, base.build_turn_llm(agent.llm, 'openai', 'gpt-6.2-sol')))
+    session = _session({})
+    assert not chat_model.follow(session, agent, mid_turn=True)
+    assert _now(agent) == ('openai', 'gpt-6.2-sol')
+    assert chat_model.follow(session, agent, mid_turn=False)
+    assert _now(agent) == ('claude-code', 'opus')
+
+
+def test_swarm_worker_rules_hold_for_switches():
+    from cognitrix.providers import backup
+
+    agent = _agent()
+    token = backup.worker_rules.set({'blocked': ['anthropic']})
+    try:
+        assert 'swarm workers' in chat_model.resolve('anthropic/claude-opus-5-5', agent, ('openai', 'gpt-6.2-sol'))
+        assert all(c.provider != 'anthropic' for c in chat_model.menu(agent))
+        chat_model.follow(_session({'provider': 'anthropic', 'model': 'claude-opus-5-5', 'agent_id': 'a1'}),
+                          agent, mid_turn=False)
+        assert _now(agent) == ('openai', 'gpt-6.2-sol')
+    finally:
+        backup.worker_rules.reset(token)
+
+
+def test_a_guest_turn_never_moves_to_a_cli():
+    from cognitrix.safety.permissions import guest_run
+
+    agent = _agent()
+    token = guest_run.set(True)
+    try:
+        chat_model.follow(_session({'provider': 'claude-code', 'model': 'opus', 'agent_id': 'a1'}),
+                          agent, mid_turn=False)
+        assert _now(agent) == ('openai', 'gpt-6.2-sol')
+        assert 'limited access' in chat_model.resolve('claude-code/opus', agent, ('openai', 'gpt-6.2-sol'))
+    finally:
+        guest_run.reset(token)
+
+
+def test_a_pinned_retry_keeps_its_model_until_the_agent_switches():
+    agent = _agent('claude-code', 'opus')
+    session = _session({})
+    base.turn_llm_override.set((agent.llm.id, base.build_turn_llm(agent.llm, 'claude-code', 'sonnet')))
+    token = chat_model.pinned.set(True)
+    try:
+        assert not chat_model.follow(session, agent, mid_turn=False)
+        assert _now(agent) == ('claude-code', 'sonnet')
+        chat_model.remember(session, agent, {'provider': 'openai', 'model': 'gpt-6.2-sol'})
+        assert chat_model.follow(session, agent, mid_turn=False)
+        assert _now(agent) == ('openai', 'gpt-6.2-sol')
+    finally:
+        chat_model.pinned.reset(token)
+
+
+def test_a_failed_first_call_goes_back_and_says_so():
+    agent = _agent()
+    session = _session({})
+    chat_model.remember(session, agent, {'provider': 'anthropic', 'model': 'claude-opuss-5-5'})
+    chat_model.start_trial(session, {}, ('anthropic', 'claude-opuss-5-5'))
+    chat_model.follow(session, agent, mid_turn=True)
+    # The call that made the switch was on the old model: still on trial.
+    assert chat_model.end_trial(session, agent, ('openai', 'gpt-6.2-sol'), failed=False) == ''
+    note = chat_model.end_trial(session, agent, ('anthropic', 'claude-opuss-5-5'), failed=True)
+    assert 'went back to openai/gpt-6.2-sol' in note
+    assert session.chat_model == {} and _now(agent) == ('openai', 'gpt-6.2-sol')
+
+
+def test_a_pick_survives_device_sync_renaming_the_chats_agent():
+    agent = _agent(agent_id='merged')
+    session = SimpleNamespace(id='s1', agent_id='merged',
+                              chat_model={'provider': 'anthropic', 'model': 'claude-opus-5-5', 'agent_id': 'old'})
+    assert chat_model.stored(session, agent) == {'provider': 'anthropic', 'model': 'claude-opus-5-5'}
+
+
+def test_usable_follows_this_caller(monkeypatch):
+    from cognitrix.providers import chatgpt_plan
+    from cognitrix.tasks import accounting
+    from cognitrix.tasks.budget import UnknownModelPricing
+
+    agent = _agent()
+    # The agent's own provider with only the agent's key still counts.
+    monkeypatch.setattr(catalog, '_usable', lambda provider, model='': False)
+    assert chat_model.resolve('openai/gpt-5.4-mini', agent, ('openai', 'gpt-6.2-sol')) == ('openai', 'gpt-5.4-mini')
+    # Someone else's ChatGPT plan.
+    monkeypatch.setattr(chatgpt_plan, 'status', lambda: {'signed_in': True})
+
+    def not_yours(owner):
+        raise chatgpt_plan.ChatGPTPlanError('not yours')
+
+    monkeypatch.setattr(chatgpt_plan, 'check_owner', not_yours)
+    assert 'no working key' in chat_model.resolve('chatgpt/gpt-6.2-sol', agent, ('openai', 'gpt-6.2-sol'))
+    # A server that doesn't run CLIs.
+    monkeypatch.delenv('COGNITRIX_DESKTOP')
+    assert 'does not run coding agent CLIs' in chat_model.resolve('claude-code/opus', agent, ('openai', 'x'))
+
+    # A task with a cost cap and no price for the model.
+    class Ledger:
+        def price_for(self, provider, model):
+            raise UnknownModelPricing('no price')
+
+    monkeypatch.setattr(accounting, 'current_task_accounting', lambda: SimpleNamespace(ledger=Ledger()))
+    assert 'cost limit' in chat_model.resolve('openai/gpt-5.4-mini', agent, ('openai', 'gpt-6.2-sol'))
+
+
+@pytest.mark.asyncio
+async def test_a_helpers_switch_does_not_reach_its_callers_chat_box():
+    from cognitrix.safety.approval_gate import web_turn_ctx
+    from cognitrix.sessions.base import live_session
+
+    agent, helper_chat = _agent(), SimpleNamespace(id='helper', chat_model=None)
+    events = []
+
+    async def emit(event):
+        events.append(event)
+
+    live = live_session.set(helper_chat)
+    web = web_turn_ctx.set({'emit': emit, 'session_id': 'caller'})
+    try:
+        out = await _call(model='anthropic/claude-opus-5-5', parent=agent)
+        assert out.status == 'success' and helper_chat.chat_model['model'] == 'claude-opus-5-5'
+        assert events == []
+    finally:
+        web_turn_ctx.reset(web)
+        live_session.reset(live)
+
+
+def test_team_chats_keep_each_speakers_pick():
+    from cognitrix.teams import group_chat
+
+    shared = SimpleNamespace(chat_model=None)
+    speaker = SimpleNamespace(chat_model={'provider': 'anthropic', 'model': 'claude-opus-5-5', 'agent_id': 'a1'})
+    group_chat._keep_member_model(shared, 'a1', speaker)
+    group_chat._keep_member_model(shared, 'a2', SimpleNamespace(chat_model={}))
+    assert group_chat._member_model(shared, 'a1')['model'] == 'claude-opus-5-5'
+    assert group_chat._member_model(shared, 'a2') == {}
+    assert group_chat._member_model(shared, 'a3') is None
+
+
+def test_thinking_shown_inline_is_never_sent_to_the_next_model():
+    llm = base.LLM(provider='anthropic', model='claude-opus-5-5', api_key='k')
+    sent = base.LLMManager.format_query(llm, [
+        {'role': 'User', 'type': 'text', 'content': 'hi'},
+        {'role': 'Assistant', 'type': 'text', 'content': '<think>MARKER plan</think>\n\nThe answer.'},
+    ])
+    assert sent[-1]['content'] == 'The answer.'
+    assert 'MARKER' not in str(sent)
+
+
+@pytest.mark.asyncio
+async def test_a_task_prompt_is_sized_to_the_switched_model():
+    from cognitrix.tasks.context import TaskContextManager
+
+    agent = _agent()
+    agent.llm.context_window = 200_000
+    session = SimpleNamespace(chat=[{'role': 'User', 'type': 'text', 'content': 'x' * 40_000}
+                                    for _ in range(4)])
+    manager = TaskContextManager(SimpleNamespace(system_prompt='s', name='n'))
+    full = await manager.build_prompt(agent, session)
+    small = base.build_turn_llm(agent.llm, 'anthropic', 'tiny')
+    small.context_window = 30_000
+    small.max_tokens = 1_000
+    base.turn_llm_override.set((agent.llm.id, small))
+    trimmed = await manager.build_prompt(agent, session)
+    assert len(trimmed) < len(full)
