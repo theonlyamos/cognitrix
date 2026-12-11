@@ -6,19 +6,31 @@ import { Button } from '@/lib/components/ui/button';
 import { Input } from '@/lib/components/ui/input';
 import { PageHeader, LoadingState, ErrorState, EmptyState } from '@/components/list-ui';
 import { ChatRowMenu } from '@/components/ChatRowMenu';
+import { AgentBadge } from '@/components/StartChat';
 import { NewProjectDialog } from '@/components/projects/ProjectForm';
+import { StateTag } from '@/components/projects/ProjectBits';
 import { listDevices, type PairedDevice } from '@/lib/devices';
+import type { AgentAvatar } from '@/lib/agentAvatar';
 import { timeAgo } from '@/lib/agentDraft';
+import { chatHref } from '@/lib/chatNav';
 import { tr, trn } from '@/lib/i18n';
-import { computerLabel, deleteProject, listProjects, newProjectChatHref, projectSwatch, updateProject, type Project } from '@/lib/projects';
+import {
+  computerLabel, deleteProject, listProjectsWithWaiting, newProjectChatHref, projectSwatch, updateProject, waitingText,
+  type Project, type ProjectWaiting,
+} from '@/lib/projects';
+import { cn } from '@/lib/utils';
 
-interface Named { id: string; name: string }
+interface Named { id: string; name: string; avatar?: AgentAvatar | null }
+type Filter = 'active' | 'pinned' | 'archived';
+const STRIP = 3;
 
-/** Projects: cards for each project. Projects are not in the sidebar; this page manages them. */
+/** Projects: what's waiting on you across every project first, then one wide row per project. */
 export default function Projects() {
   const navigate = useNavigate();
-  const [archived, setArchived] = useState(false);
+  const [filter, setFilter] = useState<Filter>('active');
+  const archived = filter === 'archived';
   const [projects, setProjects] = useState<Project[] | null>(null);
+  const [waiting, setWaiting] = useState<ProjectWaiting[]>([]);
   const [error, setError] = useState('');
   const [query, setQuery] = useState('');
   const [creating, setCreating] = useState(false);
@@ -28,7 +40,9 @@ export default function Projects() {
   const load = async () => {
     setError('');
     try {
-      setProjects(await listProjects(archived));
+      const data = await listProjectsWithWaiting(archived);
+      setProjects(data.projects);
+      setWaiting(data.waiting);
     } catch (e) {
       setError(errorMessage(e));
     }
@@ -39,11 +53,14 @@ export default function Projects() {
     listDevices().then(setDevices).catch(() => {});
   }, []);
 
-  const agentName = useMemo(() => new Map(agents.map((a) => [a.id, a.name])), [agents]);
+  const agentOf = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
+  const byId = useMemo(() => new Map((projects ?? []).map((p) => [p.id, p])), [projects]);
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return (projects ?? []).filter((p) => !q || p.name.toLowerCase().includes(q) || p.description.toLowerCase().includes(q));
-  }, [projects, query]);
+    return (projects ?? [])
+      .filter((p) => filter !== 'pinned' || p.pinned)
+      .filter((p) => !q || p.name.toLowerCase().includes(q) || p.description.toLowerCase().includes(q));
+  }, [projects, query, filter]);
 
   const change = async (p: Project, patch: Parameters<typeof updateProject>[1]) => {
     try {
@@ -64,87 +81,156 @@ export default function Projects() {
   };
 
   const count = projects?.length ?? 0;
+  const pinnedCount = (projects ?? []).filter((p) => p.pinned).length;
+  const strip = archived ? [] : waiting.filter((w) => byId.has(w.project_id || ''));
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-bg text-fg">
       <PageHeader title={tr('ui.projects.projects')} subtitle={trn(count, 'ui.projects.count_one', 'ui.projects.count_other')}>
+        <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={tr('ui.projects.search')}
+          aria-label={tr('ui.projects.search')} className="hidden h-8 w-[220px] md:block" />
         <Button size="sm" onClick={() => setCreating(true)}><Plus size={15} strokeWidth={2.2} aria-hidden className="mr-1.5 flex-none" />{tr('ui.projects.newProject')}</Button>
       </PageHeader>
-      <div className="flex flex-none flex-wrap items-center gap-2 border-b border-line px-4 py-2.5 md:px-6">
-        <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={tr('ui.projects.search')}
-          aria-label={tr('ui.projects.search')} className="h-9 w-full max-w-[260px] md:h-8" />
-        <div role="tablist" className="ml-auto flex rounded-lg border border-line p-0.5 text-[12px]">
-          {[false, true].map((a) => (
-            <button key={String(a)} role="tab" aria-selected={archived === a} type="button" onClick={() => setArchived(a)}
-              className={`min-h-9 rounded-md px-3 md:min-h-7 ${archived === a ? 'bg-panel-2 font-medium text-fg' : 'text-fg-dim hover:text-fg'}`}>
-              {a ? tr('ui.projects.archived') : tr('ui.projects.active')}
-            </button>
-          ))}
-        </div>
-      </div>
       <div className="flex-1 overflow-y-auto">
-        {error && <p role="alert" className="border-b border-line px-6 py-2 text-[12.5px] text-danger-ink">{error}</p>}
-        {projects === null && !error ? (
-          <LoadingState label={tr('ui.projects.loading')} />
-        ) : projects === null ? (
-          <ErrorState message={error} onRetry={() => void load()} />
-        ) : projects.length === 0 ? (
-          <EmptyState
-            icon={<ProjectIcon className="h-5 w-5" />}
-            title={archived ? tr('ui.projects.noArchived') : tr('ui.projects.noProjectsYet')}
-            desc={tr('ui.projects.emptyDesc')}
-            action={!archived ? <Button onClick={() => setCreating(true)}>{tr('ui.projects.createFirst')}</Button> : undefined}
-          />
-        ) : (
-          <ul className="grid gap-3 p-4 sm:grid-cols-2 md:p-6 xl:grid-cols-3">
-            {shown.map((p) => {
-              const chats = typeof p.chats === 'number' ? p.chats : 0;
-              const where = computerLabel(p, devices);
-              const names = p.agents.map((id) => agentName.get(id)).filter(Boolean) as string[];
-              return (
-                <li key={p.id} className="group relative flex min-h-[150px] flex-col rounded-xl border border-line bg-panel transition-colors hover:border-fg-dim">
-                  <Link to={`/projects/${p.id}`} className="flex flex-1 flex-col gap-2 p-4 pr-12">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span className="h-2.5 w-2.5 flex-none rounded-full" style={{ background: projectSwatch(p) }} />
-                      <span className="truncate text-[15px] font-semibold group-hover:text-accent-ink">{p.name}</span>
-                      {p.pinned && <PinIcon aria-label={tr('ui.projects.pinned')} className="h-3 w-3 flex-none text-fg-dim" />}
-                    </div>
-                    <p className="line-clamp-2 min-h-[2.6em] text-[12.5px] leading-snug text-fg-dim">
-                      {p.description || p.instructions.split('\n')[0] || tr('ui.projects.noDescription')}
-                    </p>
-                    <div className="mt-auto flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-fg-dim">
-                      <span>{trn(chats, 'ui.projects.chats_one', 'ui.projects.chats_other')}</span>
-                      <span className="inline-flex items-center gap-1">
-                        {where.pc ? <PcIcon className="h-3 w-3" /> : <BoxIcon className="h-3 w-3" />}{where.label}
+        <div className="mx-auto flex w-full max-w-[1200px] flex-col gap-5 px-4 py-4 md:px-6 md:py-5">
+          {error && <p role="alert" className="text-[12.5px] text-danger-ink">{error}</p>}
+
+          {strip.length > 0 && (
+            <section aria-label={tr('ui.projects.needsYou')} className="space-y-2.5">
+              <div className="flex items-center gap-2">
+                <h2 className="text-[13.5px] font-semibold">{tr('ui.projects.needsYou')}</h2>
+                <span className="rounded-md bg-warn/20 px-1.5 font-mono text-[11px] text-warn-ink">{strip.length}</span>
+                <span className="text-[12px] text-fg-dim">{tr('ui.projects.acrossProjects')}</span>
+              </div>
+              <ul className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-1 md:mx-0 md:grid md:grid-cols-3 md:overflow-visible md:px-0">
+                {strip.slice(0, STRIP).map((w) => {
+                  const p = byId.get(w.project_id || '')!;
+                  return (
+                    <li key={w.id} className="flex w-[270px] flex-none flex-col gap-2 rounded-xl border border-line border-l-[3px] border-l-warn bg-panel p-3 md:w-auto">
+                      <span className="flex min-w-0 items-center gap-1.5 font-mono text-[11px] text-fg-dim">
+                        <span className="h-1.5 w-1.5 flex-none rounded-full" style={{ background: projectSwatch(p) }} />
+                        <span className="truncate">{p.name}</span>
                       </span>
-                      {names.length > 0 && <span className="truncate">{names.slice(0, 3).join(', ')}{names.length > 3 ? ` +${names.length - 3}` : ''}</span>}
-                      {p.last_active && <span>{timeAgo(p.last_active)}</span>}
-                    </div>
-                  </Link>
-                  <div className="absolute right-2 top-2.5">
-                    <ChatRowMenu compact label={tr('ui.projects.moreFor', { name: p.name })} actions={[
-                      { label: tr('ui.projects.newChat'), onSelect: () => navigate(newProjectChatHref(p)) },
-                      { label: p.pinned ? tr('ui.projects.unpin') : tr('ui.projects.pin'), onSelect: () => void change(p, { pinned: !p.pinned }) },
-                      { label: p.archived ? tr('ui.projects.unarchive') : tr('ui.projects.archive'), onSelect: () => void change(p, { archived: !p.archived }) },
-                      { label: tr('ui.projects.delete'), danger: true, onSelect: () => void remove(p) },
-                    ]} />
-                  </div>
-                </li>
-              );
-            })}
-            {!archived && (
-              <li>
-                <button type="button" onClick={() => setCreating(true)}
-                  className="flex h-full min-h-[150px] w-full flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-line text-[13px] text-fg-dim hover:border-fg-dim hover:text-fg">
-                  <span className="text-xl leading-none">+</span>{tr('ui.projects.newProject')}
+                      <span className="line-clamp-2 text-[13px] leading-snug">{waitingText(w)}</span>
+                      <Button asChild size="sm" variant="outline" className="mt-auto self-start">
+                        <Link to={chatHref({ id: w.session_id, kind: 'agent' })}>{w.kind === 'question' ? tr('ui.projects.answer') : tr('ui.projects.review')}</Link>
+                      </Button>
+                    </li>
+                  );
+                })}
+              </ul>
+              {strip.length > STRIP && (
+                <p className="font-mono text-[11px] text-fg-dim">{tr('ui.projects.moreWaiting', { n: strip.length - STRIP })}</p>
+              )}
+            </section>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div role="tablist" aria-label={tr('ui.projects.show')} className="flex flex-wrap gap-1.5">
+              {(['active', 'pinned', 'archived'] as Filter[]).map((f) => (
+                <button key={f} role="tab" aria-selected={filter === f} type="button" onClick={() => setFilter(f)}
+                  className={cn('min-h-9 rounded-full border px-3 text-[12.5px] md:min-h-7',
+                    filter === f ? 'border-fg bg-fg text-bg' : 'border-line bg-panel text-fg-dim hover:text-fg')}>
+                  {f === 'active' ? tr('ui.projects.active') : f === 'pinned' ? tr('ui.projects.pinned') : tr('ui.projects.archived')}
+                  {f === 'active' && !archived && projects !== null && <span className="ml-1.5 font-mono text-[11px] opacity-70">{count}</span>}
+                  {f === 'pinned' && pinnedCount > 0 && <span className="ml-1.5 font-mono text-[11px] opacity-70">{pinnedCount}</span>}
                 </button>
-              </li>
-            )}
-          </ul>
-        )}
+              ))}
+            </div>
+            <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={tr('ui.projects.search')}
+              aria-label={tr('ui.projects.search')} className="ml-auto h-9 w-full max-w-[220px] md:hidden" />
+          </div>
+
+          {projects === null && !error ? (
+            <LoadingState label={tr('ui.projects.loading')} />
+          ) : projects === null ? (
+            <ErrorState message={error} onRetry={() => void load()} />
+          ) : shown.length === 0 && !query ? (
+            <EmptyState
+              icon={<ProjectIcon className="h-5 w-5" />}
+              title={archived ? tr('ui.projects.noArchived') : filter === 'pinned' ? tr('ui.projects.noPinned') : tr('ui.projects.noProjectsYet')}
+              desc={tr('ui.projects.emptyDesc')}
+              action={filter === 'active' ? <Button onClick={() => setCreating(true)}>{tr('ui.projects.createFirst')}</Button> : undefined}
+            />
+          ) : (
+            <ul className="flex flex-col gap-2.5">
+              {shown.map((p) => (
+                <ProjectRow key={p.id} project={p} agentOf={agentOf} devices={devices}
+                  onChat={() => navigate(newProjectChatHref(p))}
+                  actions={[
+                    { label: tr('ui.projects.newChat'), onSelect: () => navigate(newProjectChatHref(p)) },
+                    { label: p.pinned ? tr('ui.projects.unpin') : tr('ui.projects.pin'), onSelect: () => void change(p, { pinned: !p.pinned }) },
+                    { label: p.archived ? tr('ui.projects.unarchive') : tr('ui.projects.archive'), onSelect: () => void change(p, { archived: !p.archived }) },
+                    { label: tr('ui.projects.delete'), danger: true, onSelect: () => void remove(p) },
+                  ]} />
+              ))}
+              {shown.length === 0 && <li className="py-8 text-center text-[13px] text-fg-dim">{tr('ui.projects.noMatches')}</li>}
+            </ul>
+          )}
+        </div>
       </div>
       {creating && (
         <NewProjectDialog onClose={() => setCreating(false)} onCreated={(p) => { setCreating(false); navigate(`/projects/${p.id}`); }} />
       )}
     </div>
+  );
+}
+
+function ProjectRow({ project: p, agentOf, devices, onChat, actions }: {
+  project: Project;
+  agentOf: Map<string, Named>;
+  devices: PairedDevice[];
+  onChat: () => void;
+  actions: Parameters<typeof ChatRowMenu>[0]['actions'];
+}) {
+  const chats = typeof p.chats === 'number' ? p.chats : 0;
+  const running = p.running ?? 0;
+  const waiting = typeof p.waiting === 'number' ? p.waiting : 0;
+  const where = computerLabel(p, devices);
+  const team = p.agents.map((id) => agentOf.get(id)).filter(Boolean) as Named[];
+  return (
+    <li className="group relative flex flex-col gap-3 rounded-xl border border-line border-l-4 bg-panel p-3.5 transition-colors hover:border-fg-dim md:flex-row md:items-center md:gap-5 md:px-5"
+      style={{ borderLeftColor: projectSwatch(p) }}>
+      <Link to={`/projects/${p.id}`} className="min-w-0 md:flex-1 md:basis-[220px]">
+        <span className="flex min-w-0 items-center gap-1.5 pr-10 md:pr-0">
+          <span className="truncate text-[15px] font-semibold group-hover:text-accent-ink">{p.name}</span>
+          {p.pinned && <PinIcon aria-label={tr('ui.projects.pinned')} className="h-3 w-3 flex-none text-fg-dim" />}
+        </span>
+        <span className="mt-0.5 block truncate text-[12.5px] text-fg-dim">
+          {p.description || p.instructions.split('\n')[0] || tr('ui.projects.noDescription')}
+        </span>
+      </Link>
+      <div className="flex flex-wrap items-center gap-1.5 md:w-[180px] md:flex-none">
+        {running > 0 && <StateTag state="running" label={tr('ui.projects.runningCount', { n: running })} />}
+        {waiting > 0 && <StateTag state="waiting" label={tr('ui.projects.needYouCount', { n: waiting })} />}
+        {!running && !waiting && <StateTag state="" label={tr('ui.projects.quiet')} />}
+      </div>
+      <span className="font-mono text-[11px] text-fg-dim md:w-[64px] md:flex-none">{trn(chats, 'ui.projects.chats_one', 'ui.projects.chats_other')}</span>
+      <div className="flex min-w-0 items-center gap-3 md:w-[170px] md:flex-none md:flex-col md:items-start md:gap-1">
+        {team.length > 0 && (
+          <span className="flex items-center" title={team.map((a) => a.name).join(', ')}>
+            {team.slice(0, 4).map((a, i) => (
+              <AgentBadge key={a.id} name={a.name} avatar={a.avatar} className={cn(i > 0 && '-ml-1 ring-2 ring-panel')} />
+            ))}
+            {team.length > 4 && <span className="ml-1 font-mono text-[10.5px] text-fg-dim">+{team.length - 4}</span>}
+            <span className="sr-only">{team.map((a) => a.name).join(', ')}</span>
+          </span>
+        )}
+        <span className="inline-flex min-w-0 items-center gap-1 font-mono text-[11px] text-fg-dim">
+          {where.pc ? <PcIcon className="h-3 w-3 flex-none" /> : <BoxIcon className="h-3 w-3 flex-none" />}<span className="truncate">{where.label}</span>
+        </span>
+      </div>
+      <span className="hidden font-mono text-[11px] text-fg-dim md:block md:w-[80px] md:flex-none">{p.last_active ? timeAgo(p.last_active) : ''}</span>
+      <div className="flex items-center gap-2 md:flex-none">
+        <span className="font-mono text-[11px] text-fg-dim md:hidden">{p.last_active ? timeAgo(p.last_active) : ''}</span>
+        <span className="grow md:hidden" />
+        {!p.archived && (
+          <Button size="sm" variant="outline" onClick={onChat}><Plus size={14} aria-hidden className="mr-1" />{tr('ui.projects.chat')}</Button>
+        )}
+        <Button asChild size="sm"><Link to={`/projects/${p.id}`}>{tr('ui.projects.open')}</Link></Button>
+      </div>
+      <div className="absolute right-2 top-2.5 md:static md:-mr-2 md:flex-none">
+        <ChatRowMenu compact label={tr('ui.projects.moreFor', { name: p.name })} actions={actions} />
+      </div>
+    </li>
   );
 }

@@ -303,3 +303,37 @@ async def test_deleting_a_project_with_its_chats_removes_their_cli_copies(client
     assert (await client.http.delete(f"/projects/{p['id']}?delete_chats=true")).status_code == 200
     assert await Session.get(session.id) is None
     assert not copies.exists()
+
+
+async def test_project_chat_states_and_waiting(client, monkeypatch):
+    """Lists and the project page show which chats are running and which wait on the person."""
+    from cognitrix.api.routes import projects as routes
+    from cognitrix.safety import approval_gate
+    from cognitrix.sessions.base import Session
+
+    p = (await client.http.post('/projects', json={'name': 'Shop'})).json()
+    busy, asking, quiet = Session(agent_id='a1', user_id='u1'), Session(agent_id='a1', user_id='u1'), Session(agent_id='a1', user_id='u1')
+    for s in (busy, asking, quiet):
+        await s.save()
+        assert (await client.http.put(f'/projects/chats/{s.id}', json={'project_id': p['id']})).status_code == 200
+    monkeypatch.setattr(routes, '_running', lambda key, sid: key == 'u1' and sid == str(busy.id))
+    future = asyncio.get_running_loop().create_future()
+    monkeypatch.setitem(approval_gate._WEB_PENDING, 'web-approval-x', {
+        'future': future, 'session_id': str(asking.id), 'tool_name': 'Bash', 'agent_name': 'Coder',
+        'risk_level': 'medium', 'created_at': '2026-12-11T06:00:00Z'})
+    # Someone else's chat waiting is never counted.
+    monkeypatch.setitem(approval_gate._WEB_PENDING, 'web-approval-y', {
+        'future': asyncio.get_running_loop().create_future(), 'session_id': 'not-mine'})
+
+    listed = (await client.http.get('/projects')).json()
+    row = next(x for x in listed['projects'] if x['id'] == p['id'])
+    assert (row['chats'], row['running'], row['waiting']) == (3, 1, 1)
+    assert [(w['project_id'], w['tool_name']) for w in listed['waiting']] == [(p['id'], 'Bash')]
+
+    one = (await client.http.get(f"/projects/{p['id']}")).json()
+    states = {c['id']: c['state'] for c in one['chats']}
+    assert states == {str(busy.id): 'running', str(asking.id): 'waiting', str(quiet.id): ''}
+    assert [w['agent_name'] for w in one['waiting']] == ['Coder']
+
+    future.set_result(True)  # answered: no longer waiting
+    assert (await client.http.get(f"/projects/{p['id']}")).json()['waiting'] == []

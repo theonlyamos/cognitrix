@@ -3,6 +3,9 @@ import { api, errorMessage } from '@/lib/api';
 import { Button } from '@/lib/components/ui/button';
 import { Input } from '@/lib/components/ui/input';
 import FolderChips from '@/components/FolderChips';
+import { Box as BoxIcon, Check, Folder, Monitor as PcIcon, Plus, Users } from 'lucide-react';
+import { AgentBadge } from '@/components/StartChat';
+import type { AgentAvatar } from '@/lib/agentAvatar';
 import { listDevices, type PairedDevice } from '@/lib/devices';
 import { tr } from '@/lib/i18n';
 import {
@@ -12,13 +15,14 @@ import {
 import { cn } from '@/lib/utils';
 
 interface Named { id: string; name: string }
+interface NamedAgent extends Named { avatar?: AgentAvatar | null }
 
 export function useProjectOptions() {
-  const [agents, setAgents] = useState<Named[]>([]);
+  const [agents, setAgents] = useState<NamedAgent[]>([]);
   const [collections, setCollections] = useState<Named[]>([]);
   const [devices, setDevices] = useState<PairedDevice[]>([]);
   useEffect(() => {
-    api.get<Named[]>('/agents').then((r) => setAgents((r.data ?? []).map((a) => ({ id: a.id, name: a.name })))).catch(() => {});
+    api.get<Named[]>('/agents').then((r) => setAgents(((r.data ?? []) as NamedAgent[]).map((a) => ({ id: a.id, name: a.name, avatar: a.avatar ?? null })))).catch(() => {});
     api.get<Named[] | { collections: Named[] }>('/knowledge').then((r) => {
       const data = r.data as Named[] | { collections: Named[] } | undefined;
       setCollections(Array.isArray(data) ? data : data?.collections ?? []);
@@ -29,7 +33,6 @@ export function useProjectOptions() {
 }
 
 const textareaClass = 'w-full rounded-lg border border-line bg-bg px-3 py-2 text-[13px] leading-relaxed text-fg placeholder:text-fg-dim focus:border-accent focus:outline-none';
-const selectClass = 'h-9 w-full rounded-lg border border-line bg-bg px-2 text-[13px] text-fg';
 
 export function Field({ label, hint, children, htmlFor }: { label: string; hint?: string; children: ReactNode; htmlFor?: string }) {
   return (
@@ -41,13 +44,18 @@ export function Field({ label, hint, children, htmlFor }: { label: string; hint?
   );
 }
 
+/** A part of the settings, so pages can show them in cards or steps. */
+export type FieldsSection = 'all' | 'general' | 'instructions' | 'agents' | 'computer' | 'knowledge';
+
 /** The project's settings: used by New project and the project's Settings tab. */
-export function ProjectFields({ value, onChange, options, compact = false }: {
+export function ProjectFields({ value, onChange, options, compact = false, section = 'all' }: {
   value: ProjectInput;
   onChange: (next: ProjectInput) => void;
   options: ReturnType<typeof useProjectOptions>;
   compact?: boolean;
+  section?: FieldsSection;
 }) {
+  const show = (part: FieldsSection) => section === 'all' || section === part;
   const ids = useId();
   const set = (patch: ProjectInput) => onChange({ ...value, ...patch });
   const agents = value.agents ?? [];
@@ -59,6 +67,7 @@ export function ProjectFields({ value, onChange, options, compact = false }: {
 
   return (
     <div className="space-y-4">
+      {show('general') && <>
       <Field label={tr('ui.projects.name')} htmlFor={`${ids}-name`}>
         <Input id={`${ids}-name`} value={value.name ?? ''} maxLength={80} onChange={(e) => set({ name: e.target.value })}
           placeholder={tr('ui.projects.namePlaceholder')} />
@@ -81,11 +90,15 @@ export function ProjectFields({ value, onChange, options, compact = false }: {
           ))}
         </div>
       </div>
+      </>}
+      {show('instructions') && (
       <Field label={tr('ui.projects.instructions')} hint={tr('ui.projects.instructionsHint')} htmlFor={`${ids}-instr`}>
         <textarea id={`${ids}-instr`} rows={compact ? 4 : 6} value={value.instructions ?? ''} maxLength={20000}
           onChange={(e) => set({ instructions: e.target.value })} className={textareaClass}
           placeholder={tr('ui.projects.instructionsPlaceholder')} />
       </Field>
+      )}
+      {show('agents') && (
       <div className="space-y-1.5">
         <span className="block text-[12.5px] font-medium text-fg">{tr('ui.projects.agents')}</span>
         <p className="text-[11.5px] text-fg-dim">{tr('ui.projects.agentsHint')}</p>
@@ -94,8 +107,9 @@ export function ProjectFields({ value, onChange, options, compact = false }: {
             const on = agents.includes(a.id);
             return (
               <button key={a.id} type="button" aria-pressed={on} onClick={() => set({ agents: toggle(agents, a.id) })}
-                className={cn('min-h-9 rounded-full border px-3 text-[12.5px] transition md:min-h-7',
+                className={cn('inline-flex min-h-9 items-center gap-1.5 rounded-full border pl-1.5 pr-3 text-[12.5px] transition md:min-h-7',
                   on ? 'border-accent bg-accent/10 text-accent-ink' : 'border-line text-fg-dim hover:border-fg-dim hover:text-fg')}>
+                <AgentBadge name={a.name} avatar={a.avatar} size="sm" />
                 {on && agents[0] === a.id ? `${a.name} · ${tr('ui.projects.default')}` : a.name}
               </button>
             );
@@ -103,14 +117,31 @@ export function ProjectFields({ value, onChange, options, compact = false }: {
           {options.agents.length === 0 && <span className="text-[12px] text-fg-dim">{tr('ui.projects.noAgents')}</span>}
         </div>
       </div>
-      <Field label={tr('ui.projects.computer')} hint={tr('ui.projects.computerHint')} htmlFor={`${ids}-pc`}>
-        <select id={`${ids}-pc`} className={selectClass} value={computer}
-          onChange={(e) => set({ computer: e.target.value, pc_folders: [] })}>
-          <option value="sandbox">{tr('ui.projects.sharedSandbox')}</option>
-          <option value="">{tr('ui.projects.eachAgentsOwn')}</option>
-          {options.devices.map((d) => <option key={d.id} value={d.id}>{d.name}{d.online ? '' : ` (${tr('ui.projects.offline')})`}</option>)}
-        </select>
-      </Field>
+      )}
+      {show('computer') && <>
+      <div className="space-y-1.5">
+        <span id={`${ids}-pc`} className="block text-[12.5px] font-medium text-fg">{tr('ui.projects.computer')}</span>
+        <div role="radiogroup" aria-labelledby={`${ids}-pc`} className="grid gap-2 sm:grid-cols-3">
+          {[
+            { id: 'sandbox', icon: BoxIcon, label: tr('ui.projects.sharedSandbox'), sub: tr('ui.projects.sharedSandboxSub') },
+            ...options.devices.map((d) => ({ id: d.id, icon: PcIcon, label: d.name, sub: d.online ? tr('ui.projects.pairedOnline') : tr('ui.projects.offline') })),
+            { id: '', icon: Users, label: tr('ui.projects.eachAgentsOwn'), sub: tr('ui.projects.eachAgentsOwnSub') },
+          ].map((c) => {
+            const on = computer === c.id;
+            const Icon = c.icon;
+            return (
+              <button key={c.id || 'own'} type="button" role="radio" aria-checked={on} onClick={() => set({ computer: c.id, pc_folders: [] })}
+                className={cn('flex flex-col items-start gap-1 rounded-xl border bg-bg p-2.5 text-left transition-colors',
+                  on ? 'border-accent shadow-[0_0_0_1px_rgb(var(--accent-rgb))]' : 'border-line hover:border-fg-dim')}>
+                <Icon className="h-4 w-4 text-fg-dim" aria-hidden />
+                <span className="text-[12.5px] font-medium text-fg">{c.label}</span>
+                <span className="font-mono text-[10.5px] text-fg-dim">{c.sub}</span>
+              </button>
+            );
+          })}
+        </div>
+        <p className="text-[11.5px] leading-relaxed text-fg-dim">{tr('ui.projects.computerHint')}</p>
+      </div>
       {device ? (
         <div className="space-y-1.5">
           <span className="block text-[12.5px] font-medium text-fg">{tr('ui.projects.foldersOnPc', { name: device.name })}</span>
@@ -132,6 +163,8 @@ export function ProjectFields({ value, onChange, options, compact = false }: {
           <FolderChips folders={value.folders ?? []} onChange={(folders) => set({ folders })} emptyLabel={tr('ui.projects.noFolders')} />
         </div>
       )}
+      </>}
+      {show('knowledge') && <>
       {options.collections.length > 0 && (
         <div className="space-y-1.5">
           <span className="block text-[12.5px] font-medium text-fg">{tr('ui.projects.knowledge')}</span>
@@ -165,6 +198,7 @@ export function ProjectFields({ value, onChange, options, compact = false }: {
           <span className="block text-[11.5px] text-fg-dim">{tr('ui.projects.watchPrsHint')}</span>
         </span>
       </label>
+      </>}
     </div>
   );
 }
@@ -192,13 +226,23 @@ function Modal({ title, onClose, children, footer, wide = false }: { title: stri
   );
 }
 
+const STEPS: { section: FieldsSection; label: () => string }[] = [
+  { section: 'general', label: () => tr('ui.projects.stepBasics') },
+  { section: 'agents', label: () => tr('ui.projects.stepAgents') },
+  { section: 'computer', label: () => tr('ui.projects.stepComputer') },
+];
+
+/** New project in three short steps: name, who works on it (and how), where the work runs. */
 export function NewProjectDialog({ onClose, onCreated }: { onClose: () => void; onCreated: (project: Project) => void }) {
   const options = useProjectOptions();
   const [value, setValue] = useState<ProjectInput>({ computer: 'sandbox', use_account_memory: true });
+  const [step, setStep] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const named = Boolean(value.name?.trim());
+  const last = step === STEPS.length - 1;
   const create = async () => {
-    if (!value.name?.trim()) return;
+    if (!named) return;
     setBusy(true);
     setError('');
     try {
@@ -213,14 +257,59 @@ export function NewProjectDialog({ onClose, onCreated }: { onClose: () => void; 
     <Modal wide title={tr('ui.projects.newProject')} onClose={onClose} footer={(
       <>
         {error && <p role="alert" className="mr-auto text-[12px] text-danger-ink">{error}</p>}
-        <Button type="button" variant="outline" size="sm" onClick={onClose}>{tr('ui.projects.cancel')}</Button>
-        <Button type="button" size="sm" disabled={busy || !value.name?.trim()} onClick={() => void create()}>
-          {busy ? tr('ui.projects.creating') : tr('ui.projects.createProject')}
-        </Button>
+        {step === 0 ? (
+          <Button type="button" variant="outline" size="sm" onClick={onClose}>{tr('ui.projects.cancel')}</Button>
+        ) : (
+          <Button type="button" variant="outline" size="sm" onClick={() => setStep(step - 1)}>{tr('ui.projects.back')}</Button>
+        )}
+        {!last && named && (
+          <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => void create()}>{tr('ui.projects.createNow')}</Button>
+        )}
+        {last ? (
+          <Button type="button" size="sm" disabled={busy || !named} onClick={() => void create()}>
+            {busy ? tr('ui.projects.creating') : tr('ui.projects.createProject')}
+          </Button>
+        ) : (
+          <Button type="button" size="sm" disabled={!named} onClick={() => setStep(step + 1)}>
+            {tr('ui.projects.nextStep', { step: STEPS[step + 1].label() })}
+          </Button>
+        )}
       </>
     )}>
-      <ProjectFields value={value} onChange={setValue} options={options} />
-      <p className="mt-3 text-[11.5px] text-fg-dim">{tr('ui.projects.readsAgentsMd')}</p>
+      <ol className="mb-4 flex flex-wrap items-center gap-2" aria-label={tr('ui.projects.steps')}>
+        {STEPS.map((s, i) => (
+          <li key={s.section} className="flex items-center gap-2">
+            <button type="button" disabled={!named && i > 0} onClick={() => setStep(i)} aria-current={i === step ? 'step' : undefined}
+              className={cn('flex items-center gap-1.5 text-[12.5px]', i === step ? 'font-medium text-fg' : 'text-fg-dim hover:text-fg disabled:hover:text-fg-dim')}>
+              <span className={cn('grid h-5 w-5 place-items-center rounded-md font-mono text-[10.5px]',
+                i < step ? 'bg-accent/25 text-accent-ink' : i === step ? 'bg-accent text-accent-foreground' : 'bg-panel-2 text-fg-dim')}>
+                {i < step ? <Check className="h-3 w-3" aria-hidden /> : i + 1}
+              </span>
+              {s.label()}
+            </button>
+            {i < STEPS.length - 1 && <span aria-hidden className="h-px w-6 bg-line" />}
+          </li>
+        ))}
+      </ol>
+      <ProjectFields value={value} onChange={setValue} options={options} section={STEPS[step].section} />
+      {step === 1 && (
+        <div className="mt-4">
+          <ProjectFields value={value} onChange={setValue} options={options} section="instructions" compact />
+        </div>
+      )}
+      {last && (
+        <p className="mt-3 flex items-start gap-1.5 text-[11.5px] text-fg-dim">
+          <Folder className="mt-px h-3.5 w-3.5 flex-none" aria-hidden />{tr('ui.projects.readsAgentsMd')}
+        </p>
+      )}
+      {last && options.collections.length > 0 && (
+        <div className="mt-4 border-t border-line pt-4">
+          <ProjectFields value={value} onChange={setValue} options={options} section="knowledge" />
+        </div>
+      )}
+      {step === 0 && (
+        <p className="mt-3 flex items-center gap-1.5 text-[11.5px] text-fg-dim"><Plus className="h-3.5 w-3.5" aria-hidden />{tr('ui.projects.changeLater')}</p>
+      )}
     </Modal>
   );
 }

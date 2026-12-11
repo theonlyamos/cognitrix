@@ -3,11 +3,13 @@ instructions, agents, folders, knowledge, memories and a computer.
 
 Browser sessions only.
 
-    GET    /projects                         the person's projects (?archived=true for archived ones)
+    GET    /projects                         the person's projects (?archived=true for archived ones),
+                                             each with chats, last_active, running and waiting counts
     POST   /projects                         create {name, description?, instructions?, color?, agents?,
                                              folders?, knowledge?, computer?, pc_folders?, use_account_memory?,
                                              watch_prs?}
-    GET    /projects/{id}                    one project with its chats and tasks
+    GET    /projects/{id}                    one project with its chats (each with a state) and tasks,
+                                             plus waiting: approvals and questions its chats are waiting on
     PATCH  /projects/{id}                    change any of the fields above, pinned, archived
     DELETE /projects/{id}                    remove it (?delete_chats=true also deletes its chats)
     PUT    /projects/chats/{session_id}      move a chat {project_id | null}
@@ -81,6 +83,58 @@ class MemoryBody(BaseModel):
     content: str
 
 
+def _run_key(ctx: AuthContext) -> str:
+    """The key chat runs, approvals and questions are kept under (as in routes/sessions.py)."""
+    return str(getattr(ctx.user, 'id', None) or getattr(ctx.user, 'email', 'anon'))
+
+
+def _running(run_key: str, session_id: str) -> bool:
+    from cognitrix.sessions import runs as chat_runs
+
+    run = chat_runs.get_run(run_key, session_id)
+    return bool(run and run.running)
+
+
+def _waiting(run_key: str, session_ids: set[str]) -> dict[str, list[dict[str, Any]]]:
+    """Approvals and questions each of these chats is waiting on the person for.
+
+    Only for chats the caller owns (the ids come from their own chat index)."""
+    out: dict[str, list[dict[str, Any]]] = {}
+    if not session_ids:
+        return out
+    try:
+        from cognitrix.safety import approval_gate
+
+        for request_id, entry in list(approval_gate._WEB_PENDING.items()):
+            session_id = str(entry.get('session_id') or '')
+            future = entry.get('future')
+            if session_id not in session_ids or (future is not None and future.done()):
+                continue
+            out.setdefault(session_id, []).append({
+                'id': request_id,
+                'kind': 'approval',
+                'session_id': session_id,
+                'tool_name': str(entry.get('tool_name') or ''),
+                'agent_name': str(entry.get('agent_name') or ''),
+                'risk_level': str(entry.get('risk_level') or ''),
+                'created_at': entry.get('created_at'),
+            })
+    except Exception:
+        logger.debug('Could not read waiting approvals', exc_info=True)
+    try:
+        from cognitrix.questions import broker
+
+        for session_id in session_ids:
+            if broker.pending_question(run_key, session_id) is not None:
+                out.setdefault(session_id, []).append({
+                    'id': f'question-{session_id}', 'kind': 'question', 'session_id': session_id,
+                    'tool_name': '', 'agent_name': '', 'risk_level': '', 'created_at': None,
+                })
+    except Exception:
+        logger.debug('Could not read waiting questions', exc_info=True)
+    return out
+
+
 async def _chats_of(user_id: str, project_id: str) -> list[dict[str, Any]]:
     from cognitrix.sessions.index import KIND_AGENT, KIND_TEAM, ChatIndex
 
@@ -119,14 +173,31 @@ async def list_projects(archived: bool = False, ctx: AuthContext = Depends(jwt_o
     rows = await store.projects_of(owner, archived=archived)
     from cognitrix.sessions.index import ChatIndex
 
+    run_key = _run_key(ctx)
+    empty = {'chats': 0, 'last_active': '', 'running': 0, 'waiting': 0}
     counts: dict[str, dict[str, Any]] = {}
+    project_of: dict[str, str] = {}
+    titles: dict[str, str] = {}
     for row in await ChatIndex.find({'user_id': owner}) or []:
         if not row.project_id or row.incognito or row.archived:
             continue
-        entry = counts.setdefault(row.project_id, {'chats': 0, 'last_active': ''})
+        entry = counts.setdefault(row.project_id, dict(empty))
         entry['chats'] += 1
         entry['last_active'] = max(entry['last_active'], row.changed or '')
-    return {'projects': [store.view(p, counts.get(str(p.id), {'chats': 0, 'last_active': ''})) for p in rows]}
+        if _running(run_key, row.session_id):
+            entry['running'] += 1
+        project_of[row.session_id] = row.project_id
+        titles[row.session_id] = row.custom_title or row.title
+    waiting = _waiting(run_key, set(project_of))
+    shown = {str(p.id) for p in rows}
+    items: list[dict[str, Any]] = []
+    for session_id, found in waiting.items():
+        counts[project_of[session_id]]['waiting'] += 1
+        if project_of[session_id] in shown:
+            items += [{**item, 'project_id': project_of[session_id], 'chat_title': titles.get(session_id, '')}
+                      for item in found]
+    items.sort(key=lambda i: str(i.get('created_at') or ''), reverse=True)
+    return {'projects': [store.view(p, counts.get(str(p.id), dict(empty))) for p in rows], 'waiting': items}
 
 
 @projects_api.post('')
@@ -143,7 +214,13 @@ async def get_project(project_id: str, ctx: AuthContext = Depends(jwt_only)) -> 
     row = await _mine(ctx, project_id)
     owner = _owner(ctx)
     chats = await _chats_of(owner, str(row.id))
-    return store.view(row, {'chats': chats, 'tasks': await _tasks_of(owner, str(row.id))})
+    run_key = _run_key(ctx)
+    waiting = _waiting(run_key, {c['id'] for c in chats})
+    titles = {c['id']: c['title'] for c in chats}
+    for chat in chats:
+        chat['state'] = 'waiting' if chat['id'] in waiting else 'running' if _running(run_key, chat['id']) else ''
+    items = [{**item, 'chat_title': titles.get(sid, '')} for sid, rows in waiting.items() for item in rows]
+    return store.view(row, {'chats': chats, 'tasks': await _tasks_of(owner, str(row.id)), 'waiting': items})
 
 
 @projects_api.patch('/{project_id}')
