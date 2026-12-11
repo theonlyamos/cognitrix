@@ -672,7 +672,7 @@ class SkillExecutor:
         from cognitrix.models import Agent
 
         parent_context = current_execution_context()
-        child_context = delegated_execution_context(parent_context)
+        child_context = delegated_execution_context(parent_context, look_only=True)
         parent_tools = list(self.agent_manager.agent.tools)
         parent_tool_names = {tool.name for tool in parent_tools}
 

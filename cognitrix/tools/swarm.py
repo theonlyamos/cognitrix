@@ -180,14 +180,15 @@ async def spawn_workers(
     for a list of similar items, and more than 10 only for wide research: every worker is a full model run.
     Call it one of three ways: workers=[...] for separate parts; items=[...] with brief="... {item} ..." for
     the same job per item; attempts=3 with brief="..." to give one job to several workers and have a judge
-    pick the best. Workers are read-only unless a worker sets may_edit.
+    pick the best. Every worker works in your folders, sandbox or the person's computer and can change files and
+    run commands there; may_edit marks the parts that are expected to, so each gets a copy of its own to work in.
     A worker can be a saved agent (role = its name), a copy of you (no role), or a temporary worker you make up
     for this job: give it instructions, and pick its model, effort and tools. Pick per job: kind="extract" or
     "research" runs on a cheap small model, "review" or "reason" on a large one from another maker than yours,
     "code" on a medium coding model. Leave model and effort out and they are picked from kind. Swarm (action
     "models") lists every model you can use, with prices.
 
-    :param workers: Separate parts, a list of objects: brief (required; the worker sees nothing else, so give the goal, the files or sources, what is known, exactly what to send back and what not to do), name, role (a saved agent's name from List Agents, or a made-up role), instructions (makes it a temporary worker: who it is and how it works, in place of your own prompt), kind (research, extract, code, review, write, vision or reason), model ("auto", "small", "medium", "large", "same" for yours, or "provider/model" from any provider you can use), effort (auto, low, medium, high, xhigh), tools (sets: read, web, code, computer, knowledge, artifacts, media, app:<connected app>, all; or tool names; only tools you have), max_tokens (soft cap, 0 for none), persona (one line), may_edit (true lets it change files), depends_on (names of workers that must finish first; it is given their summaries).
+    :param workers: Separate parts, a list of objects: brief (required; the worker sees nothing else, so give the goal, the files or sources, what is known, exactly what to send back and what not to do), name, role (a saved agent's name from List Agents, or a made-up role), instructions (makes it a temporary worker: who it is and how it works, in place of your own prompt), kind (research, extract, code, review, write, vision or reason), model ("auto", "small", "medium", "large", "same" for yours, or "provider/model" from any provider you can use), effort (auto, low, medium, high, xhigh), tools (sets: read, web, code, computer, knowledge, artifacts, media, app:<connected app>, all; or tool names; only tools you have), max_tokens (soft cap, 0 for none), persona (one line), may_edit (true for a part that changes files: it gets a copy of its own to work in), depends_on (names of workers that must finish first; it is given their summaries).
     :param title: A short name for the whole job, shown to the person.
     :param items: The items to fan out over, one worker each. Use with brief.
     :param brief: The job for each item (write {item} where the item goes), or the job every attempt gets.

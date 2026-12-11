@@ -57,10 +57,12 @@ def test_paths_outside_every_folder_are_refused(two_folders):
         F.resolve_path('../outside/secret.txt')
 
 
-def test_writes_need_a_read_and_write_folder(two_folders):
+def test_a_look_only_folder_refuses_writes(two_folders):
+    # No setting makes a folder read only any more; a limited turn (an API key's
+    # helper, a public link) can still be handed one to look in.
     project, notes, _ = two_folders
     assert F.resolve_path('new.txt', write=True) == (project / 'new.txt').resolve()
-    with pytest.raises(F.FolderReadOnly, match="'notes' is read only"):
+    with pytest.raises(F.FolderReadOnly, match="may only look at 'notes'"):
         F.resolve_path(str(notes / 'install.md'), write=True)
 
 
@@ -84,10 +86,10 @@ async def test_file_tools_follow_folder_access(two_folders):
     read_notes = await Read.run(file_path=str(notes / 'install.md'))
     assert 'step one' in read_notes.content
     refused = await Write.run(file_path=str(notes / 'new.md'), content='x')
-    assert 'read only' in refused.content
+    assert 'may only look' in refused.content
     assert not (notes / 'new.md').exists()
     edit = await Edit.run(file_path=str(notes / 'install.md'), old_string='one', new_string='two')
-    assert 'read only' in edit.content
+    assert 'may only look' in edit.content
     assert (notes / 'install.md').read_text() == 'step one\n'
     written = await Write.run(file_path='out.txt', content='done')
     assert (project / 'out.txt').read_text() == 'done', written.content
@@ -139,7 +141,7 @@ def test_request_folder_always_asks(two_folders):
 
     risk = DestructiveOpDetector().analyze('Request Folder', {'path': '/x', 'access': 'write'})
     assert risk.risk_level.value == 'medium'
-    assert 'read & write' in risk.details
+    assert 'work in the folder' in risk.details and 'read' not in risk.details
 
 
 def test_validate_folder_refuses_protected_and_missing_places(two_folders, tmp_path, monkeypatch):
@@ -182,11 +184,18 @@ def test_normalize_keeps_one_primary_and_drops_duplicates(two_folders):
     assert F.normalize_folders([{'path': '/does/not/exist'}], validate=False) == []
 
 
-def test_sub_agents_get_read_only_folders(two_folders):
+def test_sub_agents_get_the_callers_folders_as_they_are(two_folders):
+    import dataclasses
+
     from cognitrix.tools.utils import current_execution_context, delegated_execution_context
 
-    child = delegated_execution_context(current_execution_context())
-    assert child.folders and all(not f.writable for f in child.folders)
+    caller = current_execution_context()
+    child = delegated_execution_context(caller)
+    assert child.folders == caller.folders
+    assert child.host_process_mode == caller.host_process_mode
+    # A call made with an API key stays look-only.
+    limited = delegated_execution_context(dataclasses.replace(caller, api_key_id='key-1'))
+    assert limited.folders and all(not f.writable for f in limited.folders)
 
 
 def test_merge_folder_adds_or_upgrades(two_folders):
@@ -208,8 +217,8 @@ async def test_request_folder_grants_through_the_running_chat(two_folders):
         result = await request_folder.run(path=str(outside), access='read', reason='need it')
         assert 'Added' in result.content
         assert granted and granted[0].path == str(outside.resolve())
-        same = await request_folder.run(path=str(notes), access='read')
-        assert 'already available' in same.content
+        same = await request_folder.run(path=str(two_folders[0]), access='read')
+        assert 'already one of' in same.content
     finally:
         F.reset_grant_sink(token)
     no_chat = await request_folder.run(path=str(outside))
@@ -218,8 +227,9 @@ async def test_request_folder_grants_through_the_running_chat(two_folders):
 
 def test_folder_prompt_lists_access_and_primary(two_folders):
     text = F.folder_prompt(F.active_folders())
-    assert 'project' in text and 'read & write, primary' in text
-    assert 'notes' in text and 'read only' in text
+    assert 'project' in text and 'primary' in text
+    assert 'read & write' not in text and 'read only' not in text
+    assert 'notes' in text and 'look only in this turn' in text
 
 
 def test_no_folders_means_the_app_working_folder(tmp_path, monkeypatch):
@@ -255,7 +265,8 @@ def test_chats_copy_agent_defaults_or_get_a_scratch_folder(tmp_path, monkeypatch
     # Agent defaults are copied once; later agent changes don't move the chat.
     agent = SimpleNamespace(folders=[{'path': str(tmp_path / 'repo'), 'access': 'read'}])
     s2 = Session(agent_id='a')
-    assert s2._turn_folders(agent, 'web')[0].access == 'read'
+    # A folder saved as read only before the setting went away is writable now.
+    assert s2._turn_folders(agent, 'web')[0].access == 'write'
     agent.folders = []
     assert s2._turn_folders(agent, 'web')[0].name == 'repo'
 

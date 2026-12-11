@@ -440,6 +440,66 @@ def send_turn(
     return run_in_background(user_key, agent, session, text, on_done=done, recovery_kind='agent')
 
 
+QUEUE_WAIT_SECONDS = 24 * 3600.0
+_QUEUE_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}
+_QUEUED: set[asyncio.Task] = set()
+
+
+def queued_for(user_key: str, session_id: str) -> int:
+    """Agent messages waiting for this chat's turn to end."""
+    return sum(1 for task in _QUEUED if task.get_name() == f'queued:{user_key}:{session_id}' and not task.done())
+
+
+def steer_turn(user_key: str, session: Any, text: str, caller_limit: str | None = None) -> bool:
+    """Put an agent's message into a chat's running turn, the way a person's
+    message sent mid-turn is. False when the turn can't take it (it does not
+    read messages, or too many are waiting); the caller queues it then."""
+    run = chat_runs.get_run(user_key, str(session.id))
+    if run is None or not run.can_steer_report(caller_limit):
+        return False
+    try:
+        return run.steer(text, source='agent') is not None
+    except Exception:
+        logger.debug('Could not steer a message into chat %s', session.id, exc_info=True)
+        return False
+
+
+def queue_turn(user_key: str, agent: Any, session: Any, text: str) -> asyncio.Task:
+    """Send an agent's message to a chat once its running turn ends. Queued
+    messages for one chat go in the order they were sent."""
+    from cognitrix.sessions.base import Session
+
+    sid = str(session.id)
+    key = (user_key, sid)
+    lock = _QUEUE_LOCKS.get(key)
+    if lock is None:
+        lock = _QUEUE_LOCKS[key] = asyncio.Lock()
+
+    async def later() -> None:
+        async with lock:
+            waited = 0.0
+            while is_running(user_key, sid) and waited < QUEUE_WAIT_SECONDS:
+                await asyncio.sleep(REPORT_POLL_SECONDS)
+                waited += REPORT_POLL_SECONDS
+            if is_running(user_key, sid):
+                return
+            fresh = await Session.get(sid)
+            if fresh is None or str(fresh.user_id or '') != user_key:
+                return
+            run = send_turn(user_key, agent, fresh, text)
+            # Hold the queue until this turn is registered as running, so the
+            # next queued message waits for it instead of racing it.
+            for _ in range(50):
+                if is_running(user_key, sid) or not getattr(run, 'running', True):
+                    break
+                await asyncio.sleep(0.02)
+
+    task = asyncio.create_task(later(), name=f'queued:{user_key}:{sid}')
+    _QUEUED.add(task)
+    task.add_done_callback(_QUEUED.discard)
+    return task
+
+
 async def report_back(user_key: str, agent: Any, session: Any, status: str, reply: str) -> None:
     """Send a chat's reply to the chat that started it, as a new turn there."""
     from cognitrix.agents.access import find_visible_agent

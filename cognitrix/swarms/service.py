@@ -17,7 +17,6 @@ person), tokens per swarm, one level deep (a worker cannot start a swarm).
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import hashlib
 import json
 import logging
@@ -615,7 +614,9 @@ file_turns.register('swarm', _worker_working, _tell_worker)
 
 
 def _editor(swarm_id: str, worker: SwarmWorker, *, shares: bool) -> tuple[str, str] | None:
-    return (f'swarm:{swarm_id}', worker.name) if shares and worker.may_edit else None
+    # Every worker may change files, so every worker that shares the folders
+    # takes its turn on a file.
+    return (f'swarm:{swarm_id}', worker.name) if shares else None
 
 
 async def claim_file(path: str, *, wait: float | None = None) -> str:
@@ -720,7 +721,8 @@ async def start_swarm(
         limits={k: limits[k] for k in ('concurrency', 'per_person', 'max_workers', 'token_budget')},
         task_id=str(task_id or ''), run_id=str(run_id or ''), step_index=step_index, started_at=now_iso(),
         project_id=str(project_id or ''), status='drafting' if planned and not inline else 'running',
-        target=await _lead_target(str(user_key), str(session_id or ''), sandbox=bool(sandbox)),
+        target=await _lead_target(str(user_key), str(session_id or ''), sandbox=bool(sandbox),
+                                  work_as=_lead_work_folder(lead) if sandbox else ''),
     )
     await swarm.save()
     folder = swarms_root() / str(swarm.id)
@@ -991,11 +993,21 @@ async def _plan_agent_by_id(swarm: SwarmRun, team: list[Any], lead: Any, agent_i
     return agent, str(agent.name)
 
 
-async def _lead_target(user_key: str, session_id: str, *, sandbox: bool) -> dict[str, Any]:
+def _lead_work_folder(lead: Any) -> str:
+    """Whose sandbox work folder the lead's turn uses (read inside that turn)."""
+    from cognitrix.common.sandbox_work import work_agent
+
+    return str(work_agent(getattr(lead, 'id', None)) or '')
+
+
+async def _lead_target(user_key: str, session_id: str, *, sandbox: bool, work_as: str = '') -> dict[str, Any]:
     """Where the lead chat works now, kept for every worker turn: its project,
     its paired PC (never a linked browser) and whether code runs in the
     sandbox (the lead turn's own choice, so an explicit "this machine" stays)."""
     out: dict[str, Any] = {'sandbox': bool(sandbox)}
+    if sandbox and work_as:
+        # Workers share the lead's sandbox work folder: its copy of the project.
+        out['work_as'] = work_as
     if not session_id:
         return out
     from cognitrix.sessions.base import Session
@@ -1561,7 +1573,7 @@ def worker_brief(swarm: SwarmRun, worker: SwarmWorker, by_name: dict[str, SwarmW
         '- Stay inside your job. Other workers are doing the other parts.',
         '- Do what the job needs and no more: stop looking things up once you can answer it well. '
         'Every extra step costs tokens.',
-        edit_note or '- You may read the working folders but not change files or run commands.',
+        edit_note or '- You may change files and run commands in the working folders when the job needs it.',
         '- Finish with your complete result as your reply. Begin it with a short summary block the lead '
         'can act on without opening the rest:\n'
         '  Summary:\n'
@@ -1639,7 +1651,7 @@ async def _start_worker(live: _Live, swarm: SwarmRun, worker: SwarmWorker,
     if live.inline:
         fetched = await asyncio.to_thread(fetch_cache.seen, str(swarm.folder or ''))
         text = worker_brief(swarm, worker, by_name, edit_note=(
-            '- You may change files in the working folders for this job.' if worker.may_edit else ''),
+            '- You may change files in the working folders for this job.'),
             decisions=decisions, fetched=fetched)
         task = asyncio.get_running_loop().create_task(_run_inline(live, swarm, worker, text))
         live.tasks[worker.name] = task
@@ -1669,6 +1681,7 @@ async def _start_worker(live: _Live, swarm: SwarmRun, worker: SwarmWorker,
         'via': 'swarm', 'swarm_id': str(swarm.id), 'worker': worker.name, 'role': worker.role,
         # Personal tools the lead gave this worker by name (swarms/tool_sets.py).
         'keep_tools': tool_sets.named_personal(worker.tools),
+        **({'work_as': str(target['work_as'])} if target.get('work_as') else {}),
     }
     session = await agent_chats.create_chat(swarm.user_id, agent, started_by, folders=folders,
                                             caller_limit=await _caller_limit(swarm))
@@ -1682,8 +1695,8 @@ async def _start_worker(live: _Live, swarm: SwarmRun, worker: SwarmWorker,
         # swarm began in): its instructions, knowledge, board channel, shared
         # sandbox or paired PC.
         changes['project_id'] = project_id
-    if pc and worker.may_edit:
-        # An editing worker works on the lead's paired PC like the lead does.
+    if pc:
+        # A worker works on the lead's paired PC like the lead does.
         changes['computer'] = pc
     try:
         from cognitrix.common.folders import scratch_folder
@@ -1705,9 +1718,7 @@ async def _start_worker(live: _Live, swarm: SwarmRun, worker: SwarmWorker,
     fetched = await asyncio.to_thread(fetch_cache.seen, str(swarm.folder or ''))
     text = worker_brief(swarm, worker, by_name, edit_note=edit_note, decisions=decisions, board=True,
                         fetched=fetched)
-    # A worker that may not edit only looks at the lead's PC, read only.
-    device = '' if worker.may_edit else pc
-    _run_chat_turn(live, swarm, worker, agent, session, text, device=device)
+    _run_chat_turn(live, swarm, worker, agent, session, text)
 
 
 async def _warms_cache(swarm: SwarmRun, worker: SwarmWorker) -> bool:
@@ -1894,7 +1905,7 @@ def _launch(live: _Live, worker: SwarmWorker, agent: Any) -> tuple[Any, dict[str
 
     rules = live.rules or {}
     agent = worker_agent(agent, worker, live.lead)
-    look_only = not worker.may_edit
+    look_only = False  # every worker may change files
     model = _override(worker)
     noted: dict[str, Any] | None = None
     llm = getattr(agent, 'llm', None)
@@ -2055,7 +2066,7 @@ def _set_worker_limits(scope: Any, rules: dict[str, Any]) -> None:
 def _run_chat_turn(live: _Live, swarm: SwarmRun, worker: SwarmWorker, agent: Any, session: Any, text: str,
                    *, device: str = '') -> None:
     from cognitrix.sessions import agent_chats
-    from cognitrix.tools.utils import HostProcessMode, ToolExecutionContext, signed_in_host_process_mode
+    from cognitrix.tools.utils import ToolExecutionContext, signed_in_host_process_mode
 
     swarm_id, name = str(swarm.id), worker.name
     ran, model, failure, noted = _launch(live, worker, agent)
@@ -2091,9 +2102,10 @@ def _run_chat_turn(live: _Live, swarm: SwarmRun, worker: SwarmWorker, agent: Any
 
     ctx = ToolExecutionContext(
         session_id=str(session.id), user_id=swarm.user_id, agent_id=str(agent.id),
-        host_process_mode=signed_in_host_process_mode() if worker.may_edit else HostProcessMode.DENY,
-        device=device or None, device_read_only=bool(device),
-        read_only=not worker.may_edit,
+        # A worker has the lead's access: it may change files and run commands
+        # wherever the job runs (this computer, the sandbox or a paired PC).
+        host_process_mode=signed_in_host_process_mode(),
+        device=device or None,
     )
     run = agent_chats.run_in_background(
         swarm.user_id, agent, session, text, on_done=done, setup=setup, tool_context=ctx, swarm_id=swarm_id)
@@ -2139,7 +2151,7 @@ async def _worker_folders(swarm: SwarmRun, worker: SwarmWorker, by_name: dict[st
     of its brief that says what it may change. Worktrees are only made when
     the worker works on this server's folders (not a paired PC or the
     sandbox, where a copy here would hold none of its changes)."""
-    from cognitrix.common.folders import READ, WRITE
+    from cognitrix.common.folders import WRITE
 
     folders = [dict(f) for f in (swarm.folders or []) if isinstance(f, dict)]
     # Branches of the workers this one waited for that changed files.
@@ -2157,16 +2169,18 @@ async def _worker_folders(swarm: SwarmRun, worker: SwarmWorker, by_name: dict[st
              if (d.worktree or {}).get('changed') and not d.worktree.get('merged')
              and not d.worktree.get('dropped') and d.worktree.get('branch')]
     tree: dict[str, Any] = dict(worker.worktree or {})
+    folders = [{**f, 'access': WRITE} for f in folders]
     if not worker.may_edit:
+        # Not expected to change files (may_edit says who gets a copy of its
+        # own, not who may write): it works in the shared folders, or in a
+        # copy holding the unmerged work it waited for.
         if on_server and bring and not tree:
-            # A checker of work that is not merged yet looks at a copy with it in.
-            tree = await _make_tree(swarm, worker, folders, bring, access=READ)
+            tree = await _make_tree(swarm, worker, folders, bring, access=WRITE)
         if not tree:
-            return [{**f, 'access': READ} for f in folders] or None, {}, ''
-        out = [{**f, 'path': tree['path'], 'access': READ} if str(f.get('path')) == tree.get('folder')
-               else {**f, 'access': READ} for f in folders]
-        return out, tree, (f'- You may read files but not change them. The project at {tree["path"]} holds the '
-                           f'changes of {", ".join(worker.depends_on)} that are not merged yet.')
+            return folders or None, {}, ''
+        out = [{**f, 'path': tree['path']} if str(f.get('path')) == tree.get('folder') else f for f in folders]
+        return out, tree, (f'- The project at {tree["path"]} is a copy that holds the changes of '
+                           f'{", ".join(worker.depends_on)} that are not merged yet. You may change files there.')
     writable = [f for f in folders if str(f.get('access')) == WRITE]
     if not writable:
         return folders or None, {}, ('- You may change files, but this chat has no folder it can write to '
@@ -2179,7 +2193,7 @@ async def _worker_folders(swarm: SwarmRun, worker: SwarmWorker, by_name: dict[st
             if str(f.get('path')) == tree.get('folder'):
                 out.append({**f, 'path': tree['path'], 'access': WRITE})
             else:
-                out.append({**f, 'access': READ})
+                out.append(f)
         note = (f'- You may change files. You work in your own copy of the project at {tree["path"]} '
                 f'(git branch {tree["branch"]}), so other workers cannot clash with you. It starts from the '
                 'last commit: changes that were not committed are not in it. Your changes are committed '
@@ -2452,9 +2466,7 @@ async def _continue_chat(live: _Live, swarm: SwarmRun, worker: SwarmWorker, text
                 return False
             await SwarmWorker.update_one({'id': worker.id}, {'worktree': tree})
         worker.worktree = tree
-    # Where it worked before, not where the lead chat is now.
-    pc = '' if worker.may_edit else str((await _target(swarm)).get('computer') or '')
-    _run_chat_turn(live, swarm, worker, agent, session, text, device=pc)
+    _run_chat_turn(live, swarm, worker, agent, session, text)
     return True
 
 
@@ -2514,7 +2526,7 @@ async def _run_inline(live: _Live, swarm: SwarmRun, worker: SwarmWorker, text: s
     from cognitrix import usage
     from cognitrix.sessions.base import Session
     from cognitrix.tools.swarm import SWARM_TOOL_CATEGORIES
-    from cognitrix.tools.utils import HostProcessMode, current_execution_context
+    from cognitrix.tools.utils import current_execution_context
 
     name = worker.name
     status, chunks = 'complete', []
@@ -2548,12 +2560,6 @@ async def _run_inline(live: _Live, swarm: SwarmRun, worker: SwarmWorker, text: s
         scope = tool_sets.scope(worker.tools, kind=worker.kind, may_edit=worker.may_edit,
                                 temporary=worker.temporary, held=list(getattr(agent, 'tools', None) or []))
         ctx = live.ctx or current_execution_context()
-        if not worker.may_edit:
-            from cognitrix.common.folders import read_only
-
-            # Look only, the sandbox included (its tools check read_only).
-            ctx = dataclasses.replace(ctx, host_process_mode=HostProcessMode.DENY, read_only=True,
-                                      folders=read_only(ctx.folders) if ctx.folders else ())
         usage.set_sink(count)  # this task has its own copy of the context
         file_turns.current.set(_editor(str(swarm.id), worker, shares=True))
         from cognitrix.providers.base import turn_reasoning_effort
@@ -3552,7 +3558,7 @@ async def _worker_desktops(swarm: SwarmRun, workers: list[SwarmWorker]) -> dict[
 
     The same rule the engine follows (projects/context.py sandbox_identity):
     a project on one shared sandbox works on the project's desktop, any other
-    worker on its own agent's. An editing worker on the lead's paired PC has
+    worker on its own agent's. A worker on the lead's paired PC has
     no sandbox desktop."""
     if swarm.status != 'running' or not any(w.status in _ON_SCREEN for w in workers):
         return {}
@@ -3574,7 +3580,7 @@ async def _worker_desktops(swarm: SwarmRun, workers: list[SwarmWorker]) -> dict[
     for worker in workers:
         if worker.status not in _ON_SCREEN:
             continue
-        if target.get('computer') and worker.may_edit:
+        if target.get('computer'):
             continue
         out[worker.name] = shared or desktop_name(worker.agent_id or swarm.agent_id)
     return out
@@ -3606,7 +3612,7 @@ async def _plan_note(swarm: SwarmRun, worker: SwarmWorker) -> str:
         from cognitrix.agents.access import find_visible_agent
 
         agent = await find_visible_agent(swarm.user_id, agent_id=worker.agent_id or swarm.agent_id)
-        return _stand_in_note(agent, look_only=not worker.may_edit) if agent is not None else ''
+        return _stand_in_note(agent) if agent is not None else ''
     except Exception:
         logger.debug('Could not check the agent of %s', worker.name, exc_info=True)
         return ''

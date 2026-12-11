@@ -200,8 +200,8 @@ async def test_sandbox_and_read_only_turns_are_left_out(db, tmp_path):
     assert await turns.start(session, agent, 'web', ToolExecutionContext(), _folder(folder), (), True, None) is None
     assert await turns.start(session, agent, 'web', ToolExecutionContext(), _folder(folder), (), False,
                              {'id': 'd', 'read_only': True}) is None
-    from cognitrix.common.folders import normalize_folders
-    ro = list(normalize_folders([{'path': str(folder), 'access': 'read', 'primary': True}], validate=False))
+    from cognitrix.common.folders import READ, Folder
+    ro = [Folder(str(folder), READ, 'proj', True)]  # a turn that may only look
     assert await turns.start(session, agent, 'web', ToolExecutionContext(), ro, (), False, None) is None
 
 

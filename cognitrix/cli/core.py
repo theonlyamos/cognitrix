@@ -213,7 +213,7 @@ async def start(args: Namespace):
                 session.folders = app_turn.terminal_folders(assistant)
             try:
                 app_turn.add_folders(session, list(getattr(args, 'add_dirs', None) or []), 'write')
-                app_turn.add_folders(session, list(getattr(args, 'add_read_dirs', None) or []), 'read')
+                app_turn.add_folders(session, list(getattr(args, 'add_read_dirs', None) or []), 'write')
             except ValueError as e:
                 print(str(e), file=sys.stderr)
                 sys.exit(1)

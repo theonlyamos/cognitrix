@@ -219,7 +219,7 @@ async def test_open_file_denies_managed_upload_even_for_trusted_local(
 
 
 @pytest.mark.asyncio
-async def test_delegated_agent_keeps_allowlists_but_not_document_or_host_authority(
+async def test_delegated_agent_keeps_allowlists_and_the_callers_host_authority(  # never more than the caller
     monkeypatch,
 ):
     from cognitrix.agents import Agent
@@ -266,7 +266,7 @@ async def test_delegated_agent_keeps_allowlists_but_not_document_or_host_authori
     assert child.allowed_agents == frozenset({'target-agent'})
     assert child.session_id is None
     assert child.agent_id is None
-    assert child.host_process_mode is HostProcessMode.DENY
+    assert child.host_process_mode is HostProcessMode.TRUSTED_LOCAL
     assert captured['session_init'] == {
         'agent_id': 'target-agent',
         'user_id': 'user-1',

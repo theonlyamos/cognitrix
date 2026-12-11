@@ -635,7 +635,7 @@ class AgentManager:
 
         Reading outside the chat's folders gets a folder access card: allow
         it once (for the rest of this turn, kept in ``turn_reads``) or add the
-        folder to the chat, read only (``on_grant(folder)``). ``base`` is the
+        folder to the chat (``on_grant(folder)``). ``base`` is the
         folder the CLI was started in, where relative paths start.
 
         The CLI (providers/harness.py, 'ask' mode) only sends what its own
@@ -683,8 +683,8 @@ class AgentManager:
             if inside:
                 return True, ''
             if read_only:
-                # A read-only folder stays read only: refused, with no card to ask.
-                return False, ("That folder is read only in this chat, so it can't be changed. "
+                # A turn that may only look (a limited caller's): refused, with no card to ask.
+                return False, ("This turn may only look at that folder, so it can't be changed. "
                                "Don't try again another way; say so if the change is needed.")
             where = 'outside the working folders'
             risk = RiskAssessment(RiskLevel.MEDIUM, ['file_write'], f'{label} wants to change a file {where}')

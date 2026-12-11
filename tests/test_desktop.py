@@ -151,9 +151,12 @@ def test_signed_in_chats_get_the_shell_only_in_the_desktop_app(monkeypatch):
     monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
     ctx = signed_in.tool_execution_context()
     assert ctx.host_process_mode is HostProcessMode.TRUSTED_LOCAL
-    # API keys and delegated sub-agents never get it.
+    # API keys never get it. A helper agent gets what its caller has, never more.
     assert with_key.tool_execution_context().host_process_mode is HostProcessMode.DENY
-    assert delegated_execution_context(ctx).host_process_mode is HostProcessMode.DENY
+    assert delegated_execution_context(ctx).host_process_mode is HostProcessMode.TRUSTED_LOCAL
+    assert delegated_execution_context(with_key.tool_execution_context()).host_process_mode is HostProcessMode.DENY
+    # A skill that runs on another agent still only looks.
+    assert delegated_execution_context(ctx, look_only=True).host_process_mode is HostProcessMode.DENY
 
 
 @pytest.mark.asyncio

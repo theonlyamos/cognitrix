@@ -65,7 +65,7 @@ interface Props {
 }
 
 /**
- * Working folders as chips: click a chip to switch read only / read & write,
+ * Working folders as chips (every folder can be read and changed): click a chip to
  * make it primary or remove it; "+ folder" adds one (native picker in the
  * desktop app, typed path in a browser).
  */
@@ -74,7 +74,6 @@ export default function FolderChips({ folders, onChange, emptyLabel, disabled, c
   const [open, setOpen] = useState(false);
   const [menu, setMenu] = useState<string | null>(null);
   const [path, setPath] = useState('');
-  const [allowWrite, setAllowWrite] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [browsing, setBrowsing] = useState(false);
@@ -124,7 +123,7 @@ export default function FolderChips({ folders, onChange, emptyLabel, disabled, c
     setError('');
     setBusy(true);
     try {
-      const checked = await checkFolder(value, allowWrite ? 'write' : 'read');
+      const checked = await checkFolder(value);
       rememberFolder(checked.path);
       const rest = folders.filter((f) => f.path !== checked.path);
       await onChange(withPrimary([...rest, { ...checked, primary: rest.length === 0 }]));
@@ -176,10 +175,6 @@ export default function FolderChips({ folders, onChange, emptyLabel, disabled, c
               className="rounded border border-line px-2.5 text-[12px] hover:bg-panel-2 disabled:opacity-60">{tr('ui.folderChips.add')}</button>
           </form>
           </>)}
-          <label className="flex items-center gap-2 px-1 text-[12px] text-fg-dim">
-            <input type="checkbox" checked={allowWrite} onChange={(e) => setAllowWrite(e.target.checked)} className="accent-[var(--accent)]" />
-            {tr('ui.folderChips.allowWritingOtherwiseReadOnly')}
-          </label>
         </div>
   );
 
@@ -197,7 +192,7 @@ export default function FolderChips({ folders, onChange, emptyLabel, disabled, c
           aria-haspopup="dialog"
           aria-expanded={open}
           aria-label={main ? tr('ui.folderChips.foldersMapChange', { map: folders.map(folderName).join(', ') }) : tr('ui.folderChips.addAFolder')}
-          title={folders.length ? folders.map((f) => `${f.path} (${f.access === 'write' ? 'read & write' : 'read only'})`).join('\n') : tr('ui.folderChips.theAgentWorksInA')}
+          title={folders.length ? folders.map((f) => f.path).join('\n') : tr('ui.folderChips.theAgentWorksInA')}
           data-empty={main ? undefined : ''}
           className={cn(composerBtn, open && 'bg-panel-2 text-fg')}
         >
@@ -238,7 +233,6 @@ export default function FolderChips({ folders, onChange, emptyLabel, disabled, c
                     <p className="px-2 py-1.5 text-[12.5px] text-fg-dim">{tr('ui.folderChips.noneYetTheAgentWorks')}</p>
                   )}
                   {folders.map((f) => {
-                    const write = f.access === 'write';
                     return (
                       <div key={f.path} className="group flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-panel-2">
                         <span className="text-fg-dim"><FolderIcon size={15} /></span>
@@ -256,16 +250,6 @@ export default function FolderChips({ folders, onChange, emptyLabel, disabled, c
                             </button>
                           )}
                         </span>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void update(folders.map((x) => x.path === f.path ? { ...x, access: write ? 'read' : 'write' } : x))}
-                          title={write ? tr('ui.folderChips.readWriteClickToMake') : tr('ui.folderChips.readOnlyClickToAllow')}
-                          aria-label={tr('ui.folderChips.foldernameValueSwitch', { folderName: folderName(f), value: write ? 'read and write' : 'read only' })}
-                          className={cn('min-h-9 rounded-md border border-line px-2 font-mono text-[10.5px] transition-colors hover:border-fg-dim md:min-h-6', write ? 'text-accent-ink' : 'text-[var(--syn-alt)]')}
-                        >
-                          {write ? tr('ui.folderChips.write') : tr('ui.folderChips.read')}
-                        </button>
                         <button type="button" disabled={busy} onClick={() => void update(folders.filter((x) => x.path !== f.path))}
                           aria-label={tr('ui.folderChips.removeFoldername', { folderName: folderName(f) })} title={tr('ui.folderChips.remove')}
                           className="grid h-9 w-9 place-items-center rounded-md text-fg-dim hover:bg-panel hover:text-danger-ink md:h-6 md:w-6">
@@ -298,31 +282,25 @@ export default function FolderChips({ folders, onChange, emptyLabel, disabled, c
         </span>
       )}
       {folders.map((f) => {
-        const write = f.access === 'write';
         return (
           <div key={f.path} className="relative">
             <button
               type="button"
               disabled={disabled}
               onClick={() => { setAdding(false); setMenu(menu === f.path ? null : f.path); }}
-              title={`${f.path}\n${write ? 'Read & write' : 'Read only'}${f.primary ? ' · primary (shell starts here)' : ''}`}
+              title={`${f.path}${f.primary ? '\nprimary (shell starts here)' : ''}`}
               aria-haspopup="menu"
               aria-expanded={menu === f.path}
               className="flex min-h-8 items-center gap-1.5 rounded-full border border-line bg-panel px-2.5 py-0.5 text-[11.5px] text-fg transition-colors hover:border-fg-dim disabled:opacity-60"
             >
-              <span aria-hidden className={cn('h-1.5 w-1.5 rounded-full', write ? 'bg-accent' : 'bg-[var(--syn-alt)]')} />
+              <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-accent" />
               <span className="max-w-[12rem] truncate">{folderName(f)}</span>
-              <span className={cn('font-mono text-[10px]', write ? 'text-accent-ink' : 'text-[var(--syn-alt)]')}>{write ? tr('ui.folderChips.write') : tr('ui.folderChips.read')}</span>
               {f.primary && folders.length > 1 && <span className="font-mono text-[10px] text-fg-dim">{tr('ui.folderChips.primary_f37a')}</span>}
             </button>
             {menu === f.path && (
               <div role="menu" className="absolute bottom-full left-0 z-30 mb-1.5 w-64 rounded-lg border border-line bg-panel p-1.5 shadow-lg">
                 <div className="truncate px-2 py-1 font-mono text-[10.5px] text-fg-dim" title={f.path}>{f.path}</div>
                 <AgentsMdNote path={f.path} className="px-2 pb-1" />
-                <button role="menuitem" type="button" className="w-full rounded px-2 py-1.5 text-left text-[12.5px] hover:bg-panel-2"
-                  onClick={() => { setMenu(null); void update(folders.map((x) => x.path === f.path ? { ...x, access: write ? 'read' : 'write' } : x)); }}>
-                  {write ? tr('ui.folderChips.makeReadOnly') : tr('ui.folderChips.allowWritingReadWrite')}
-                </button>
                 {!f.primary && (
                   <button role="menuitem" type="button" className="w-full rounded px-2 py-1.5 text-left text-[12.5px] hover:bg-panel-2"
                     onClick={() => { setMenu(null); void update(withPrimary(folders, f.path)); }}>

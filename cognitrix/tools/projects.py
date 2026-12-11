@@ -209,13 +209,13 @@ async def _ids_to_remove(user_key: str, current: list[str], agents: Any, teams: 
 
 
 def _folder_items(folders: Any, access: str) -> list[dict[str, Any]]:
-    access = 'read' if str(access or '').strip().lower() in ('read', 'read only', 'read-only') else 'write'
+    access = 'write'  # a project folder can always be changed
     out = []
     for item in folders if isinstance(folders, list | tuple) else _list(folders):
         if isinstance(item, dict):
             path = str(item.get('path') or '').strip()
             if path:
-                out.append({'path': path, 'access': str(item.get('access') or access),
+                out.append({'path': path, 'access': access,
                             'name': str(item.get('name') or '')})
         elif str(item or '').strip():
             out.append({'path': str(item).strip(), 'access': access})
@@ -265,9 +265,7 @@ async def _computer_name(user_key: str, computer: str) -> str:
 
 
 def _folder_line(folder: dict[str, Any]) -> str:
-    access = 'read & write' if folder.get('access') == 'write' else 'read only'
-    primary = ', primary' if folder.get('primary') else ''
-    return f"{folder.get('path')} ({access}{primary})"
+    return f"{folder.get('path')}" + (' (primary)' if folder.get('primary') else '')
 
 
 async def _describe(user_key: str, row: Any, *, full: bool = False) -> str:
@@ -402,7 +400,7 @@ async def create_project(name: str, description: str = '', instructions: str = '
     :param teams: Names or ids of teams whose agents all join the project (the team's leader first).
     :param folders: Full paths of working folders on this computer (or in the sandbox) new chats start with.
         The first is the primary one.
-    :param folder_access: "write" (default) or "read" for the folders above.
+    :param folder_access: No longer used: agents can always change files in a project folder.
     :param computer: Where its agents work: "sandbox" (default, one shared sandbox for all of them), "own" for
         each agent's own setting, or the name or id of one of the person's paired computers.
     :param knowledge: Ids of knowledge collections every agent in the project can search.
@@ -468,7 +466,7 @@ async def update_project(project: str, name: str | None = None, description: str
     :param remove_teams: Teams whose agents all leave the project.
     :param add_folders: Full paths of working folders to add.
     :param remove_folders: Paths of folders to take out.
-    :param folder_access: "write" (default) or "read" for added folders.
+    :param folder_access: No longer used: agents can always change files in a project folder.
     :param primary_folder: Path of one of the project's folders to make primary.
     :param computer: "sandbox", "own" for each agent's own, or a paired computer's name or id (leave out to
         keep it).

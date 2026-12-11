@@ -70,6 +70,32 @@ def _project_of(current: Any) -> str:
     return str(getattr(current, 'project_id', None) or '')
 
 
+def _computer_of(current: Any, ctx: Any) -> str:
+    """The paired PC the starting turn works on ('' for none). Read from the
+    turn, not the chat: a chat's computer can also be a linked browser, which
+    is never handed on."""
+    return str(getattr(ctx, 'device', None) or '')
+
+
+def _sandbox_switch(current: Any, ctx: Any) -> dict[str, Any] | None:
+    """The starting chat's "run in sandbox" choice, for a chat it starts."""
+    if getattr(ctx, 'sandbox', False):
+        return {'run_in_sandbox': True}
+    choice = getattr(current, 'run_in_sandbox', None)
+    return None if choice is None else {'run_in_sandbox': bool(choice)}
+
+
+def _work_as(ctx: Any) -> dict[str, str]:
+    """For a chat this turn starts while it works in the sandbox: whose
+    sandbox work folder the new chat shares (common/sandbox_work.py)."""
+    if not getattr(ctx, 'sandbox', False):
+        return {}
+    from cognitrix.common.sandbox_work import work_agent
+
+    host = str(work_agent(getattr(ctx, 'agent_id', None)) or '')
+    return {'work_as': host} if host else {}
+
+
 def _shared_folders(current: Any, ctx: Any) -> list[dict[str, Any]] | None:
     """The starting chat's real working folders (not its private scratch folder).
 
@@ -118,7 +144,9 @@ def _message(text: Any) -> str:
 async def start_chat(message: str, agent: str = '', report_back: bool = True, computer: str = '',
                      device: str = '', *, parent=None) -> ToolOutcome:
     """Start a new chat that works on its own in the background, with yourself or another agent.
-    Use it to hand off a separate piece of work, or to talk with another agent.
+    Use it to hand off a separate piece of work, or to talk with another agent. (Delegate with mode "chat"
+    does the same; this name stays for now.) The chat works in your folders, sandbox or the person's
+    computer, with your access.
     The person sees the chat in their chat list and can open it.
 
     :param message: The first message, with everything the chat needs to know to do the work.
@@ -193,6 +221,8 @@ async def _start(message: str, agent: str, report_back: bool, computer: str, dev
             'report_back': bool(report_back),
             'exchanges': 1,
             **({'project_team': True} if project is not None and project_team else {}),
+            # A chat started in another project works in that project's place.
+            **(_work_as(ctx) if project is None else {}),
         }
         if project is not None:
             from cognitrix.projects.store import new_chat_settings
@@ -208,10 +238,14 @@ async def _start(message: str, agent: str, report_back: bool, computer: str, dev
                 from cognitrix.computer.paired.store import device_of
                 device = await device_of(user_key, on)
         else:
+            # The new chat works where this one works: the same folders,
+            # project and computer (its sandbox switch, or its paired PC
+            # unless another was named).
+            on = str(device.id) if device is not None else ('' if runs_on else _computer_of(current, ctx))
             session = await agent_chats.create_chat(
                 user_key, target, started_by, folders=_shared_folders(current, ctx),
-                computer=str(device.id) if device is not None else '', project_id=_project_of(current),
-                runs_on=runs_on)
+                computer=on, project_id=_project_of(current),
+                runs_on=runs_on, extra=_sandbox_switch(current, ctx))
     except AgentChatError as exc:
         return _failure(exc)
 
@@ -253,7 +287,8 @@ def _group_device(user_key: str, ref: str) -> str:
 @tool(category=CHAT_TOOL_CATEGORY, retryable=False, max_attempts=1, supported_interfaces=['web'])
 async def run_on_device(task: str = '', device: str = '', agent: str = '', report_back: bool = True, *,
                         parent=None) -> ToolOutcome:
-    """Run a piece of work on another of the person's own devices (their device group: for example their home
+    """(Delegate with `device` does the same; this name stays for now.)
+    Run a piece of work on another of the person's own devices (their device group: for example their home
     PC, laptop or a cloud VM), for work that needs that device's folders, apps or keys. It starts a chat there
     that works in the background; the person sees it in their chat list. Call it with no task to list the
     devices and which are online.
@@ -303,12 +338,19 @@ async def check_chat(chat_id: str, *, parent=None) -> ToolOutcome:
 
 
 @tool(category=CHAT_TOOL_CATEGORY, retryable=False, max_attempts=1, supported_interfaces=['web'])
-async def message_chat(chat_id: str, message: str, *, parent=None) -> ToolOutcome:
+async def message_chat(chat_id: str, message: str, mode: str = 'steer', *, parent=None) -> ToolOutcome:
     """Send another message to a chat you started, for example to answer it or ask a follow-up.
-    It runs in the background like the first message did.
+    It works whether or not the chat is busy. When the chat is idle the message starts a new turn in the
+    background. When it is still working, `mode` decides what happens, the same two ways a person has:
+
+    - steer (default): the message goes into the turn that is running, and the agent reads it at its next
+      step and adjusts. Use it to correct, add to or redirect work in progress.
+    - queue: the message waits and is sent as a new turn once the running turn ends. Use it for a follow-up
+      that should not interrupt.
 
     :param chat_id: The chat id that Start Chat returned.
     :param message: What to say.
+    :param mode: steer or queue. Only matters while the chat is working.
     """
     from cognitrix.agents.access import find_visible_agent
     from cognitrix.safety.caller_limits import of_turn
@@ -316,14 +358,26 @@ async def message_chat(chat_id: str, message: str, *, parent=None) -> ToolOutcom
     try:
         user_key = _who()
         text = _message(message)
+        how = str(mode or 'steer').strip().lower()
+        if how not in ('steer', 'queue'):
+            raise AgentChatError('bad_mode', 'mode is steer or queue.')
         session = await _own_chat(user_key, chat_id, parent)
-        if agent_chats.is_running(user_key, str(session.id)):
-            raise AgentChatError('chat_busy', 'That chat is still working. Wait for its reply first.')
         target = await find_visible_agent(user_key, agent_id=str(session.agent_id or ''))
         if target is None:
             raise AgentChatError('agent_not_found', 'The agent in that chat no longer exists.')
         await agent_chats.bump_exchanges(session, caller_limit=of_turn())
     except AgentChatError as exc:
         return _failure(exc)
-    agent_chats.send_turn(user_key, target, session, f'{_agent_name(parent)} (agent):\n\n{text}')
-    return ToolOutcome.success(f'Sent. Chat {session.id} is working on it in the background.')
+    said = f'{_agent_name(parent)} (agent):\n\n{text}'
+    sid = str(session.id)
+    busy = agent_chats.is_running(user_key, sid) or agent_chats.queued_for(user_key, sid) > 0
+    if not busy:
+        agent_chats.send_turn(user_key, target, session, said)
+        return ToolOutcome.success(f'Sent. Chat {sid} is working on it in the background.')
+    if how == 'steer' and agent_chats.is_running(user_key, sid) and agent_chats.steer_turn(
+            user_key, session, said, of_turn()):
+        return ToolOutcome.success(
+            f'Sent into the turn chat {sid} is working on. It reads the message at its next step.')
+    agent_chats.queue_turn(user_key, target, session, said)
+    note = '' if how == 'queue' else ' Its running turn can\'t take messages, so yours was queued instead.'
+    return ToolOutcome.success(f'Queued. Chat {sid} gets the message as soon as its running turn ends.{note}')

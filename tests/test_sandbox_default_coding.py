@@ -198,7 +198,7 @@ def test_review_card_has_copy_back_buttons():
 
 def test_prompt_gives_each_folders_sandbox_path():
     text = sw.sandbox_prompt([Folder('/home/me/proj', 'write', 'proj', True)], 'Agent 7', 'alice')
-    assert '/home/me/proj (read & write) -> /home/agent/work/agent-7/proj' in text
+    assert '/home/me/proj -> /home/agent/work/agent-7/proj' in text
     assert 'Switch Computer For Code' in text
 
 

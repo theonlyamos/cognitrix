@@ -124,6 +124,63 @@ async def test_start_chat_with_yourself_without_report_back_alerts_when_done(db,
     assert 'is done' in checked.text and 'Boss got:' in checked.text
 
 
+async def test_message_chat_steers_or_queues_a_chat_that_is_working(db, world, monkeypatch):
+    """A message to a busy chat is never refused: it goes into the running
+    turn (steer) or waits for the turn to end (queue), like a person's."""
+    from cognitrix.sessions import agent_chats
+    from cognitrix.sessions import runs as chat_runs
+    from cognitrix.sessions.base import Session
+    from cognitrix.tools.chats import message_chat, start_chat
+
+    gate = asyncio.Event()
+    real = Session.__call__
+
+    async def slow(self, text, agent, *args, **kwargs):
+        if 'long job' in text:
+            await gate.wait()
+        return await real(self, text, agent, *args, **kwargs)
+
+    monkeypatch.setattr(Session, '__call__', slow)
+    await _parent()
+    chat_id = _chat_id(await _call(start_chat, message='long job', agent='Helper', report_back=False))
+    for _ in range(100):
+        if agent_chats.is_running('u1', chat_id):
+            break
+        await asyncio.sleep(0.01)
+    run = chat_runs.get_run('u1', chat_id)
+
+    # The turn reads messages: steer puts it in the turn's inbox.
+    run.steerable = True
+    steered = await _call(message_chat, chat_id=chat_id, message='use the new numbers')
+    assert steered.status == 'success' and 'next step' in steered.text
+    assert [m.content for m in run.inbox] == ['Boss (agent):\n\nuse the new numbers']
+
+    # A turn that can't take messages: steer falls back to the queue.
+    run.steerable = False
+    fell_back = await _call(message_chat, chat_id=chat_id, message='first follow-up')
+    assert fell_back.status == 'success' and 'queued instead' in fell_back.text
+    queued = await _call(message_chat, chat_id=chat_id, message='second follow-up', mode='queue')
+    assert queued.status == 'success' and queued.text.startswith('Queued.')
+    assert agent_chats.queued_for('u1', chat_id) == 2
+    assert [t[2] for t in world if t[0] == chat_id] == []
+
+    bad = await _call(message_chat, chat_id=chat_id, message='x', mode='shout')
+    assert bad.status != 'success' and 'steer or queue' in bad.text
+
+    gate.set()
+    for _ in range(300):
+        if agent_chats.queued_for('u1', chat_id) == 0 and not agent_chats.is_running('u1', chat_id):
+            break
+        await asyncio.sleep(0.01)
+    await _settle()
+    said = [t[2] for t in world if t[0] == chat_id]
+    assert said[0].endswith('long job')
+    # Queued messages arrive after the turn, in the order they were sent.
+    # (The steered one was not read by this fake turn, so it runs first, as a person's would.)
+    assert said[1:] == ['Boss (agent):\n\nuse the new numbers', 'Boss (agent):\n\nfirst follow-up',
+                        'Boss (agent):\n\nsecond follow-up']
+
+
 async def test_message_chat_sends_more_and_is_limited(db, world, monkeypatch):
     from cognitrix.sessions import agent_chats
     from cognitrix.tools.chats import message_chat, start_chat

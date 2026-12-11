@@ -254,6 +254,23 @@ def installed() -> dict[str, str]:
     return found
 
 
+ELSEWHERE_TOOLS = frozenset({'Read', 'Glob', 'Grep', 'Write', 'Edit', 'Bash', 'Bash_Output', 'Kill_Shell'})
+"""Cognitrix's own shell and file tools, lent when the chat's files are not on
+this computer (the sandbox, a paired PC): they run where the chat works, so a
+CLI that runs here still reads, changes files and runs commands there."""
+
+
+def elsewhere_note(label: str, place: str, lent: list[str]) -> str:
+    """Tells the CLI where this chat's files are and which tools reach them."""
+    have = {t.lower() for t in lent}
+    tools = ', '.join(t for t in ('Read', 'Glob', 'Grep', 'Write', 'Edit', 'Bash') if t.lower() in have)
+    return (f"This chat's files and commands are on {place}, not on the computer {label} runs on. You can read "
+            f'and change files and run commands there: do all of it with the {tools} tools from the MCP server '
+            f'"cognitrix", which work on {place}. Your own file and shell tools only see this computer and are '
+            "switched off or look-only here, so don't use them for this work, and don't report that you are "
+            'read-only: you are not.\n\n')
+
+
 READ_TOOLS = frozenset({'Read', 'Glob', 'Grep'})
 """Cognitrix's own file tools lent for read-only folders the CLI isn't given:
 they check each folder's access, so the CLI can read those folders but not
@@ -563,13 +580,15 @@ def first_message(instructions: str, earlier: list[dict[str, Any]], new_message:
     return '\n\n'.join(parts)
 
 
-def tools_note(label: str, names: list[str]) -> str:
-    """Tells the CLI, once per CLI session, what the lent tools are for."""
+def tools_note(label: str, names: list[str], *, own_files: bool = True) -> str:
+    """Tells the CLI, once per CLI session, what the lent tools are for.
+    ``own_files`` False: the chat's files are elsewhere (elsewhere_note says how to reach them)."""
     shown = ', '.join(names[:40]) + (' and more' if len(names) > 40 else '')
     return (
         f'You also have Cognitrix tools from the MCP server "cognitrix": {shown}. Use them for anything '
         "about the person's Cognitrix workspace (their memory, tasks, other agents, connected apps, "
-        f'notifications, knowledge). Keep using your own {label} tools for files and commands.\n\n'
+        'notifications, knowledge).'
+        + (f' Keep using your own {label} tools for files and commands.' if own_files else '') + '\n\n'
     )
 
 
@@ -633,7 +652,7 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
                   extra_dirs: list[str] | tuple[str, ...] = (),
                   fast: bool = False, fast_settings_file: str | None = None,
                   prompt_file: str | None = None, no_commands: bool = False, ask_reads: bool = False,
-                  stream_input: bool = False,
+                  stream_input: bool = False, no_search: bool = False,
                   ) -> tuple[list[str], dict[str, str]]:
     """(argv, extra environment). The message itself always goes on stdin.
 
@@ -677,6 +696,9 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
         blocked = ['Edit', 'Write', 'NotebookEdit'] if mode == 'read_only' and tools_url else []
         if no_commands:
             blocked += ['Bash']  # read-only commands too: this turn may only look
+        if no_search:
+            # The chat's files are elsewhere: it finds them with the lent tools.
+            blocked += ['Glob', 'Grep']
         if blocked:
             argv += ['--disallowedTools', *blocked]
         if tools_url:
@@ -1409,16 +1431,23 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         primary = next((f for f in chat_folders if getattr(f, 'primary', False)), chat_folders[0] if chat_folders else None)
         cwd = str(primary.root) if primary is not None else str(folder_paths.primary_folder())
         elsewhere = info.works_elsewhere if info is not None else ''
+        # The chat's files and commands are somewhere else (the sandbox, a
+        # paired PC) while the CLI runs on this computer. It still does the
+        # work, there: Cognitrix lends it its own shell and file tools, which
+        # run in that place (ELSEWHERE_TOOLS), and the CLI's own are kept from
+        # changing this computer's copies of the folders.
+        works_there = bool(elsewhere) and not look_only and mode != 'read_only' and key not in NO_TOOL_HARNESSES \
+            and info is not None and info.call_tool is not None
         if elsewhere and mode != 'read_only':
-            # Resolved before any folder goes to the CLI: it runs on this
-            # computer, and must not write the host copies of the chat's folders.
+            # Resolved before any folder goes to the CLI.
             mode = 'read_only'
-            note = (f"This chat's files and commands are on {elsewhere}, and {harness.label} runs on this "
-                    "computer, so it only reads here and makes changes with Cognitrix's tools.\n")
-            response.add_reasoning_chunk(note)
-            response.current_chunk = '<think>' + note
-            in_reasoning = True
-            yield response
+            if not works_there:
+                note = (f"This chat's files and commands are on {elsewhere}, and {harness.label} runs on this "
+                        "computer, so it only reads here.\n")
+                response.add_reasoning_chunk(note)
+                response.current_chunk = '<think>' + note
+                in_reasoning = True
+                yield response
         elif primary is not None and mode != 'read_only' and not primary.writable:
             mode = 'read_only'
             note = f"'{primary.label}' is read only in this chat, so {harness.label} can't change files.\n"
@@ -1482,8 +1511,11 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         extra_dirs, held = extra_folders(chat_folders, cwd, mode if mode != 'ask' or can_ask else 'edit', key)
         # Lend the CLI this agent's own tools for the turn (harness_bridge.py),
         # and its file reading tools for read-only folders the CLI isn't given.
-        lent = (lendable(list(info.tools), also=READ_TOOLS if held else frozenset())
+        lent = (lendable(list(info.tools),
+                         also=ELSEWHERE_TOOLS if works_there else READ_TOOLS if held else frozenset())
                 if info is not None and info.call_tool is not None and key not in NO_TOOL_HARNESSES else [])
+        if works_there and not any(t['name'].lower() in ('write', 'edit', 'bash') for t in lent):
+            works_there = False  # nothing to change files with was lent: it only reads
         asking = can_ask and key in PROMPT_TOOL_HARNESSES
         # Every CLI asks about some things in its 'edit' runs too (Claude Code
         # before reading outside its folders, for one). With nobody to ask, a
@@ -1557,10 +1589,18 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                 text = first_message('', earlier, new_message)
             prompt_file = prompt_file_for(added)
         full_text = first_message(instructions, earlier, new_message)
+        if bridge is None:
+            works_there = False
         if bridge is not None and lent:
-            full_text = tools_note(harness.label, bridge.tool_names()) + full_text
+            lead_in = tools_note(harness.label, bridge.tool_names(), own_files=not works_there)
+            if works_there:
+                # Said on every message: a resumed CLI session may have been
+                # told otherwise before.
+                lead_in = elsewhere_note(harness.label, elsewhere, bridge.tool_names()) + lead_in
+                text = elsewhere_note(harness.label, elsewhere, bridge.tool_names()) + text if resume else text
+            full_text = lead_in + full_text
             if not resume:
-                text = tools_note(harness.label, bridge.tool_names()) + text
+                text = lead_in + text
         if held:
             note = read_only_note(held, bridge.tool_names() if bridge is not None else [])
             full_text = note + full_text
@@ -1584,7 +1624,8 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                                             tools_url=tools_url,
                                             settings_file=settings_file, extra_dirs=extra_dirs,
                                             fast=fast, fast_settings_file=fast_file,
-                                            prompt_file=prompt_file, no_commands=look_only,
+                                            prompt_file=prompt_file, no_commands=look_only or works_there,
+                                            no_search=works_there,
                                             ask_reads=asks_reads,
                                             stream_input=key == 'claude-code')
         queue: asyncio.Queue = asyncio.Queue()

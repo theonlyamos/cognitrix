@@ -59,10 +59,11 @@ class ToolExecutionContext:
     # Set on the PC itself while it runs a call from the server: only the
     # folders its owner shared count (no apps folder, no app working folder).
     device_host: bool = False
-    # A helper agent of a chat on a PC: it may look at the PC, never change it.
+    # A turn that may look at the PC but never change it (a helper of a
+    # caller with limits of its own).
     device_read_only: bool = False
-    # A swarm worker that may only look (no edit in its spec): files stay as
-    # they are wherever it works, the shared sandbox included.
+    # A turn that may only look: files stay as they are wherever it works,
+    # the sandbox included.
     read_only: bool = False
     # A linked browser (cognitrix/browser/act.py): the id of the person's
     # browser this turn's window tools work in. Not handed on to helper agents.
@@ -119,28 +120,38 @@ def signed_in_host_process_mode() -> HostProcessMode:
 
 def delegated_execution_context(
     parent: ToolExecutionContext | None = None,
+    *,
+    look_only: bool = False,
 ) -> ToolExecutionContext:
-    """Retain caller/API policy while dropping all turn-scoped capabilities.
+    """The authority of an agent another agent hands work to.
 
-    Constructing a fresh context is intentional: any future capability fields
-    default to their non-authorizing value instead of becoming transitively
-    delegated by a broad ``dataclasses.replace``.
+    A helper works where its caller works, with the same access: the same
+    folders, the same right to run commands, the same sandbox or paired PC.
+    It never gets more than the caller has. Turn-scoped capabilities (the
+    files attached to the caller's message, its linked browser) are dropped:
+    constructing a fresh context is intentional, so a future capability
+    field defaults to its non-authorizing value instead of being handed on.
+
+    A caller with limits of its own (an API key) keeps the old rule: its
+    helpers only look. So does a skill that runs on another agent
+    (``look_only``, skills/executor.py): a skill's text is not the person's
+    agent handing over its own work.
     """
     source = parent or current_execution_context()
+    limited = look_only or source.restricted
     return ToolExecutionContext(
         user_id=source.user_id,
         api_key_id=source.api_key_id,
         scopes=source.scopes,
         allowed_agents=source.allowed_agents,
         allowed_teams=source.allowed_teams,
-        host_process_mode=HostProcessMode.DENY,
-        # Sub-agents may look at the same folders but never change them.
-        folders=_read_only_folders(source.folders),
-        # A helper of a chat that works in the sandbox works there too.
+        host_process_mode=HostProcessMode.DENY if limited else source.host_process_mode,
+        folders=_read_only_folders(source.folders) if limited else tuple(source.folders or ()),
+        # A helper of a chat that works in the sandbox works there too...
         sandbox=source.sandbox,
-        # ...and a helper of a chat on a paired PC looks at that PC, read only.
+        # ...and a helper of a chat on a paired PC works on that PC.
         device=source.device,
-        device_read_only=bool(source.device),
+        device_read_only=bool(source.device) if limited else source.device_read_only,
         read_only=source.read_only,
     )
 

@@ -1652,13 +1652,22 @@ async def _helper_chat(authority, agent, parent, folders: tuple[Any, ...] = ()):
     None (the helper runs unsaved) for API-key callers, turns with no
     signed-in person, and calls from an incognito chat. Every call gets its
     own fresh chat, so nothing is shared across people or conversations.
-    ``folders`` are the folders the caller shared with the helper: the chat
-    shows them, so the person can see what the helper was let work in.
+    ``folders`` are the caller's working folders, which the helper works in
+    too: the chat shows them. The chat also joins the caller's project and
+    keeps its computer (the sandbox switch or a paired PC), so the project's
+    instructions, knowledge and shared sandbox apply to the helper as well.
     """
     if authority.restricted or not authority.user_id:
         return None
     from cognitrix.sessions import agent_chats  # noqa: WPS433
     from cognitrix.sessions.base import Session  # noqa: WPS433
+    from cognitrix.tools.chats import (  # noqa: WPS433
+        _computer_of,
+        _project_of,
+        _sandbox_switch,
+        _shared_folders,
+        _work_as,
+    )
 
     current = await Session.get(authority.session_id) if authority.session_id else None
     if current is not None and getattr(current, 'incognito', False):
@@ -1670,10 +1679,13 @@ async def _helper_chat(authority, agent, parent, folders: tuple[Any, ...] = ()):
         'depth': agent_chats.depth_of(current) + 1 if current is not None else 1,
         'report_back': False,
         'via': 'call_agent',
+        **_work_as(authority),
     }
     return await agent_chats.create_chat(
         str(authority.user_id), agent, started_by,
-        folders=folder_paths.folders_to_dicts(folders) if folders else None)
+        folders=_shared_folders(current, authority) if folders else None,
+        computer=_computer_of(current, authority), project_id=_project_of(current),
+        extra=_sandbox_switch(current, authority))
 
 
 # How long Call Agent waits by default, and at most, before it gives up on
@@ -1768,142 +1780,9 @@ def _start_handoff(authority, agent, saved, current, task: str, child_context, d
                 user_key, caller_id, f'{agent.name} finished a handed-off job',
                 'The chat that asked for it was busy. Open it and ask for the result.')
 
-    # Not tracked for pick-up after a restart: a resumed turn would run with
-    # full authority instead of a helper's read-only one.
+    # Not tracked for pick-up after a restart.
     agent_chats.run_in_background(
         user_key, agent, saved, task, on_done=done, setup=setup, tool_context=child_context)
-
-
-_SHARE_ALL = ('all', '*', 'everything')
-_SHARE_PRIMARY = ('primary', '.', './', 'this', 'current')
-
-
-@dataclass(frozen=True)
-class _FolderShare:
-    """What a caller shares with the agent it calls: the helper's folder
-    list (shared ones read & write, the rest read only), a line for the
-    caller, and whether the helper may work on the caller's paired PC."""
-
-    folders: tuple[Any, ...] = ()
-    summary: str = ''
-    device: bool = False
-
-
-def _share_entries(share) -> list[str]:
-    if share is None:
-        return []
-    if isinstance(share, str):
-        share = [share]
-    try:
-        items = list(share)
-    except TypeError:
-        items = [share]
-    return [str(x).strip() for x in items if str(x or '').strip()]
-
-
-def _shared_folders(authority, share) -> tuple[_FolderShare | None, str]:
-    """Work out what the caller shares with the agent it calls.
-
-    The caller can only share what it may change itself in this chat: a
-    folder it has read & write (or a folder inside one), never a read only
-    one, and nothing at all when it is itself a read-only helper. The shared
-    folders become read & write for the helper; everything else the caller
-    can see stays read only. Returns (None, '') when nothing is shared, or
-    (None, why) when the request can't be met.
-    """
-    entries = _share_entries(share)
-    if not entries:
-        return None, ''
-    if getattr(authority, 'device_read_only', False):
-        return None, "you can only look at these files yourself, so you can't share them for changes"
-    if getattr(authority, 'device', None):
-        # A chat on the person's paired PC: the PC's own shared folders and
-        # powers decide what anyone may do there, the helper included.
-        return _FolderShare(
-            folders=folder_paths.read_only(authority.folders) if authority.folders else (),
-            summary="the person's PC, with the same folders and powers you have there", device=True), ''
-
-    from cognitrix.common.folders import WRITE, Folder, is_blocked, legacy_default_folders
-
-    mine = tuple(authority.folders) or legacy_default_folders()
-    primary = next((f for f in mine if f.primary), mine[0])
-    writable = [f for f in mine if f.writable]
-    picked: list[Any] = []
-
-    def add(folder) -> None:
-        if all(folder_paths._norm(f.root) != folder_paths._norm(folder.root) for f in picked):
-            picked.append(folder)
-
-    for entry in entries:
-        low = entry.lower()
-        if low in _SHARE_ALL:
-            if not writable:
-                return None, 'none of your working folders are read & write in this chat'
-            for f in writable:
-                add(f)
-            continue
-        named = [f for f in mine if low in (f.label.lower(), (f.name or '').lower())]
-        if low in _SHARE_PRIMARY:
-            named = [primary]
-        if named:
-            folder = named[0]
-        else:
-            try:
-                path = folder_paths.lexical_path(entry, primary.root)
-            except Exception:
-                return None, f"'{entry}' is not a folder path"
-            outer = folder_paths.folder_for(path, mine)
-            if outer is None:
-                return None, (f"'{entry}' is not in your working folders "
-                              f"({', '.join(f.label for f in mine)}); you can only share folders you work in")
-            # Symlinks are followed, as for any file tool: a link can't lead
-            # the helper somewhere the caller can't change.
-            real = Path(os.path.realpath(os.fspath(path)))
-            real_outer = folder_paths.folder_for(real, mine)
-            if real_outer is None:
-                return None, f"'{entry}' leads outside your working folders"
-            for f in (outer, real_outer):
-                if not f.writable:
-                    return None, f"'{f.label}' is read only for you, so you can't share it for changes"
-            if folder_paths._norm(path) == folder_paths._norm(outer.root):
-                folder = outer
-            else:
-                if not real.is_dir():
-                    return None, f"'{entry}' is not a folder"
-                if is_blocked(real) and not is_blocked(real_outer.root):
-                    return None, f"'{entry}' is in a protected location"
-                folder = Folder(path=str(real), access=WRITE, name=real.name or str(real))
-        if not folder.writable:
-            return None, f"'{folder.label}' is read only for you, so you can't share it for changes"
-        add(folder)
-
-    if not picked:
-        return None, ''
-    shared_keys = {folder_paths._norm(f.root) for f in picked}
-    lead = folder_paths._norm(picked[0].root)
-    out: list[Any] = [Folder(f.path, WRITE, f.name, folder_paths._norm(f.root) == lead) for f in picked]
-    for f in mine:
-        if folder_paths._norm(f.root) not in shared_keys:
-            out.append(Folder(f.path, folder_paths.READ, f.name, False))
-    if len(out) > folder_paths.MAX_FOLDERS:
-        # Never trim: a dropped read only folder nested in a shared one would
-        # become writable through it.
-        return None, f'that makes more than {folder_paths.MAX_FOLDERS} folders; share fewer'
-    summary = ', '.join(f'{f.label} ({f.path})' for f in picked)
-    return _FolderShare(folders=tuple(out), summary=summary), ''
-
-
-def _sharing_context(child_context, authority, share: _FolderShare):
-    """The helper's authority with the shared folders: read & write there and
-    the caller's own right to run commands (never more), approvals as usual."""
-    import dataclasses
-
-    return dataclasses.replace(
-        child_context,
-        folders=share.folders,
-        host_process_mode=authority.host_process_mode,
-        device_read_only=False if share.device else child_context.device_read_only,
-    )
 
 
 # Waits for another agent's whole reply, whose own tool calls need slots:
@@ -1911,14 +1790,14 @@ def _sharing_context(child_context, authority, share: _FolderShare):
 @tool(category='system', occupies_execution_slot=False)
 async def call_agent(name: str, task: str, mode: str = 'wait', wait_minutes: int = CALL_AGENT_WAIT_MINUTES,
                      share_folders: list[str] | None = None, *, interface: str = 'task', parent=None):
-    """Give a job to another agent. It can read your working folders but cannot change files or run commands, unless you share folders with it: share_folders lets it change files and run commands there, like you (for example give a coder the project folder you are working in). You can only share folders you can change yourself in this chat, and its risky actions still ask the person. Pick the mode by how long the job takes. mode 'wait' (default): the answer is this tool's result; use it for quick asks you need before you can go on, like a lookup, a short question, a second opinion or a quick review. mode 'handoff': returns at once while the agent works in the background, and its answer arrives in this chat as a new message when it is done; use it for anything that takes more than a few minutes (research, a long document, a big review) or to run several jobs at the same time. After a hand-off, carry on with other work, or tell the person what is running and end your turn; don't wait or poll for it.
+    """Give a job to another agent. It works where you work, with the same access you have: the same working folders (it can change files and run commands there like you), the same project, and the same sandbox or computer. Its risky actions still ask the person. Pick the mode by how long the job takes. mode 'wait' (default): the answer is this tool's result; use it for quick asks you need before you can go on, like a lookup, a short question, a second opinion or a quick review. mode 'handoff': returns at once while the agent works in the background, and its answer arrives in this chat as a new message when it is done; use it for anything that takes more than a few minutes (research, a long document, a big review) or to run several jobs at the same time. After a hand-off, carry on with other work, or tell the person what is running and end your turn; don't wait or poll for it.
 
     Args:
         name (str): Name of the agent to call
         task (str): The job, with everything the agent needs to know: it sees only this
         mode (str): 'wait' (default) or 'handoff'
         wait_minutes (int): In wait mode, how long to wait for the answer before the job is stopped (default 10, at most 30)
-        share_folders (list[str]): Folders the agent may change and run commands in: paths or names of your read & write working folders, a folder inside one, 'primary' for your primary folder, or 'all'. Leave empty for read only
+        share_folders (list[str]): No longer needed: the agent always gets your working folders
 
     Returns:
         str: The agent's answer (wait), or a note that the job was handed off (handoff)
@@ -1961,16 +1840,12 @@ async def call_agent(name: str, task: str, mode: str = 'wait', wait_minutes: int
         if not authority.agent_allowed(str(agent.id)):
             # Keep target existence opaque to restricted credentials.
             return f"Error calling agent: {name} was not found or is not allowed"
-        share, why_not = _shared_folders(authority, share_folders)
-        if why_not:
-            return f"Error calling agent: can't share those folders: {why_not}"
+        # The helper works where the caller works, with the caller's access
+        # and never more (tools/utils.py delegated_execution_context).
         child_context = delegated_execution_context(authority)
         # Preserve identity when there is no turn-scoped authority to drop.
         if child_context == authority:
             child_context = authority
-        if share is not None:
-            child_context = _sharing_context(child_context, authority, share)
-            note = f'({name} could change files and run commands in: {share.summary}.)\n\n'
 
         current = None
         if mode == 'handoff':
@@ -2000,7 +1875,7 @@ async def call_agent(name: str, task: str, mode: str = 'wait', wait_minutes: int
                 else 'task'
             )
         try:
-            saved = await _helper_chat(authority, agent, parent, share.folders if share is not None else ())
+            saved = await _helper_chat(authority, agent, parent, tuple(child_context.folders or ()))
         except Exception:
             logger.exception('Could not save a chat for Call Agent; running it unsaved')
             saved = None
@@ -2023,9 +1898,20 @@ async def call_agent(name: str, task: str, mode: str = 'wait', wait_minutes: int
                 note += ("(Hand-off isn't possible here: the job's chat could not be saved. "
                         'Waited for the answer instead.)\n\n')
 
+        if saved is not None and not authority.restricted:
+            # The helper's turn is a turn of its own chat, like any chat an
+            # agent starts (sessions/agent_chats.py).
+            import dataclasses  # noqa: WPS433
+
+            child_context = dataclasses.replace(child_context, session_id=str(saved.id), agent_id=str(agent.id))
+
         async def run_helper():
             if saved is None:
-                session = Session(agent_id=str(agent.id), user_id=authority.user_id)
+                from cognitrix.tools.chats import _work_as  # noqa: WPS433
+
+                shared_work = _work_as(authority)
+                session = Session(agent_id=str(agent.id), user_id=authority.user_id,
+                                  **({'started_by': shared_work} if shared_work else {}))
                 await session(
                     task,
                     agent,
