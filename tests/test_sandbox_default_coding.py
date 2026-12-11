@@ -283,3 +283,37 @@ def test_helpers_share_the_leads_work_folder_but_not_its_cd(monkeypatch):
     assert [c['cwd'] for c in calls] == ['/home/agent/work/lead', '/home/agent/work/lead',
                                          '/home/agent/work/lead/chat-a-dir']
     assert sw.work_identity('helper-agent') == 'helper-agent'
+
+
+def test_file_paths_start_where_the_chats_own_commands_start(ctx, monkeypatch):
+    """Read, Write, Edit, Glob and Grep resolve a relative path in the chat's
+    own folder (where its last command ended), like its commands do, not in
+    the folder another chat sharing the work folder last went to."""
+    sent = []
+
+    def fake_call(self, method, path, body=None, **kw):
+        sent.append(dict(body or {}))
+        return {'ok': True, 'cwd': '/home/agent/work/a/someone-else'}
+
+    monkeypatch.setattr(sw.SandboxWork, '_call', fake_call)
+    monkeypatch.setattr(sw, '_chat_cwd', {('u', 'a', 'lead'): '/home/agent/work/a/proj/src'})
+    work = sw.SandboxWork('u', 'a')
+
+    ctx(user_id='u', agent_id='a', session_id='lead')
+    work.files('read', path='app.py')
+    assert sent[-1]['path'] == '/home/agent/work/a/proj/src/app.py'
+    work.files('grep', pattern='x', path=None)
+    assert sent[-1]['path'] == '/home/agent/work/a/proj/src'
+    work.files('write', path='/tmp/x.txt', content='')
+    assert sent[-1]['path'] == '/tmp/x.txt'
+    assert work.where()['cwd'] == '/home/agent/work/a/proj/src'
+
+    # Another chat in the same work folder has made no cd: the work folder.
+    ctx(user_id='u', agent_id='b', session_id='helper')
+    work.files('edit', path='notes.md', old='a', new='b')
+    assert sent[-1]['path'] == '/home/agent/work/a/notes.md'
+
+    # Outside a chat nothing changes.
+    ctx(user_id='u', agent_id='a')
+    work.files('read', path='app.py')
+    assert sent[-1]['path'] == 'app.py'

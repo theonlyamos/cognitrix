@@ -672,11 +672,32 @@ class SandboxWork:
         return list(self._call('GET', '/jobs').get('jobs') or [])
 
     # -- files ---------------------------------------------------------------
+    def _chat_base(self) -> str | None:
+        """Where this chat's relative paths start: where its last command
+        ended (see ``run``), else the work folder. None outside a chat, where
+        the sandbox's own remembered folder applies."""
+        session = _turn_session()
+        if not session:
+            return None
+        return _chat_cwd.get((str(self.user_id), self.agent, session)) or self.root
+
     def files(self, op: str, **body: Any) -> dict:
+        base = self._chat_base()
+        if base is not None and op != 'where':
+            # Relative paths start where this chat's commands start, not where
+            # another chat sharing the work folder last went.
+            path = str(body.get('path') or '')
+            if not path or path == '.':
+                if op in ('glob', 'grep', 'find'):
+                    body['path'] = base
+            elif not path.startswith(('/', '~')):
+                body['path'] = f'{base}/{path}'
         return self._call('POST', f'/files/{op}', body, timeout=180)
 
     def where(self) -> dict:
-        return self.files('where')
+        out = self.files('where')
+        base = self._chat_base()
+        return out if base is None else {**out, 'cwd': base}
 
     # -- projects -------------------------------------------------------------
     def import_folder(self, folder: Path, name: str, replace: bool = False) -> dict:
