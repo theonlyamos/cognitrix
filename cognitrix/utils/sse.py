@@ -839,7 +839,7 @@ class SSEManager:
                 return
             if run_on and action.get('execution_mode') == 'task':
                 terminal = {'type': 'error', 'session_id': session.id, 'content': (
-                    f'Tasks are created on this device. To start one, {device_turns.PICK_HERE}.')}
+                    f'Tasks are created on this device. To start a task, {device_turns.PICK_HERE}.')}
                 return
             if run_on and getattr(session, 'computer', None):
                 terminal = {'type': 'error', 'session_id': session.id, 'content': (
