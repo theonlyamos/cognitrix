@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   Box as BoxIcon, Brain, ChevronDown, ChevronLeft, ChevronRight, FileDiff, GitPullRequest, Home as HomeIcon, ListChecks,
   MessageCircle, Monitor as PcIcon, Plus, Settings as SettingsIcon, Users,
@@ -17,6 +17,7 @@ import { StateTag } from '@/components/projects/ProjectBits';
 import { timeAgo } from '@/lib/agentDraft';
 import { chatHref } from '@/lib/chatNav';
 import { useChatChanges } from '@/lib/fileChanges';
+import { useLiveRefresh } from '@/lib/useLiveRefresh';
 import { tr, trn } from '@/lib/i18n';
 import {
   computerLabel, deleteProject, getProject, listProjects, moveChatToProject, newProjectChatHref, projectChanges, projectSwatch,
@@ -57,10 +58,18 @@ interface MemoryRow { id: string; content: string; updated: string; pending: boo
 interface ProjectPulls { pull_requests: PullRequestWatch[]; watch_prs: boolean; github_connected: boolean }
 type Options = ReturnType<typeof useProjectOptions>;
 
+
 /** One project: its own menu on the left (or pills on a phone), an Overview of what needs you,
  *  and its chats, file changes, pull requests, tasks, memories and settings. */
 export default function ProjectDetail() {
-  const { projectId = '', tab: rawTab } = useParams();
+  const { projectId = '' } = useParams();
+  // A fresh page per project: nothing loaded for, picked in or saved from one project
+  // (memories, pull requests, the agent for new chats, a save still in flight) reaches another.
+  return <ProjectPage key={projectId} projectId={projectId} />;
+}
+
+function ProjectPage({ projectId }: { projectId: string }) {
+  const { tab: rawTab } = useParams();
   const tab: Tab = TABS.find((t) => t === rawTab) ?? 'overview';
   const navigate = useNavigate();
   const options = useProjectOptions();
@@ -71,6 +80,9 @@ export default function ProjectDetail() {
   const [pulls, setPulls] = useState<ProjectPulls | null>(null);
   const [pullsError, setPullsError] = useState('');
   const [memories, setMemories] = useState<MemoryRow[] | null>(null);
+  // Sources the Overview needs before it can say nothing waits on the person.
+  const [changesError, setChangesError] = useState('');
+  const [memoriesError, setMemoriesError] = useState('');
 
   const load = useCallback(async () => {
     setError('');
@@ -80,13 +92,14 @@ export default function ProjectDetail() {
       setError(errorMessage(e));
     }
   }, [projectId]);
-  useEffect(() => { setProject(null); void load(); }, [load]);
+  useEffect(() => { void load(); }, [load]);
 
   const loadChanges = useCallback(async () => {
     try {
       setChanges(await projectChanges(projectId));
-    } catch {
-      setChanges({ chats: [], files: 0, added: 0, removed: 0, pending: 0 });
+      setChangesError('');
+    } catch (e) {
+      setChangesError(errorMessage(e));
     }
   }, [projectId]);
   const loadPulls = useCallback(async () => {
@@ -102,11 +115,14 @@ export default function ProjectDetail() {
     try {
       const { data } = await api.get<{ memories: MemoryRow[] }>(`/projects/${projectId}/memories`);
       setMemories(data?.memories ?? []);
-    } catch {
-      setMemories([]);
+      setMemoriesError('');
+    } catch (e) {
+      setMemoriesError(errorMessage(e));
     }
   }, [projectId]);
   useEffect(() => { void loadChanges(); void loadPulls(); void loadMemories(); }, [loadChanges, loadPulls, loadMemories]);
+  // Chats start, finish and stop to ask while the page is open.
+  useLiveRefresh(() => { void load(); void loadChanges(); void loadMemories(); });
 
   const agentOf = useMemo(() => new Map(options.agents.map((a) => [a.id, a])), [options.agents]);
   if (error && !project) return <ErrorState message={error} onRetry={() => void load()} />;
@@ -115,7 +131,10 @@ export default function ProjectDetail() {
   const chats = Array.isArray(project.chats) ? project.chats : [];
   const waiting = Array.isArray(project.waiting) ? project.waiting : [];
   const go = (t: Tab) => navigate(t === 'overview' ? `/projects/${project.id}` : `/projects/${project.id}/${t}`);
-  const startChat = () => navigate(newProjectChatHref(project, newAgent || undefined));
+  const goChanges = (sessionId: string) => navigate(`/projects/${project.id}/changes?chat=${encodeURIComponent(sessionId)}`);
+  // Only an agent of this project starts its chats.
+  const chatAgent = project.agents.includes(newAgent) ? newAgent : project.agents[0] ?? '';
+  const startChat = () => navigate(newProjectChatHref(project, chatAgent || undefined));
   const counts: Partial<Record<Tab, number>> = {
     chats: chats.length,
     changes: changes?.pending ?? 0,
@@ -179,7 +198,7 @@ export default function ProjectDetail() {
                   return a ? <AgentBadge key={id} name={a.name} avatar={a.avatar} size="sm" className={cn(i > 0 && '-ml-1 ring-2 ring-panel')} /> : null;
                 })}
               </span>
-              <select value={newAgent || project.agents[0]} onChange={(e) => setNewAgent(e.target.value)} aria-label={tr('ui.projects.chatWith')}
+              <select value={chatAgent} onChange={(e) => setNewAgent(e.target.value)} aria-label={tr('ui.projects.chatWith')}
                 className="h-7 max-w-[140px] bg-transparent text-[12.5px] outline-none">
                 {project.agents.map((id) => <option key={id} value={id}>{agentOf.get(id)?.name || id}</option>)}
               </select>
@@ -190,13 +209,14 @@ export default function ProjectDetail() {
         <div className="min-h-0 flex-1 overflow-y-auto">
           {tab === 'overview' && (
             <OverviewTab project={project} chats={chats} waiting={waiting} changes={changes} memories={memories}
-              agentOf={agentOf} options={options} onTab={go} onNew={startChat} onMemories={loadMemories} />
+              loadError={changesError || memoriesError} onRetry={() => { void loadChanges(); void loadMemories(); }}
+              agentOf={agentOf} options={options} onTab={go} onChanges={goChanges} onNew={startChat} onMemories={loadMemories} />
           )}
           {tab === 'chats' && <ChatsTab project={project} chats={chats} agentOf={agentOf} onChanged={load} onNew={startChat} />}
-          {tab === 'changes' && <ChangesTab changes={changes} agentOf={agentOf} onRefresh={loadChanges} />}
+          {tab === 'changes' && <ChangesTab changes={changes} error={changesError} agentOf={agentOf} onRefresh={loadChanges} />}
           {tab === 'pulls' && <PullRequestsTab data={pulls} error={pullsError} onReload={loadPulls} />}
           {tab === 'tasks' && <TasksTab project={project} />}
-          {tab === 'memory' && <MemoryTab projectId={project.id} rows={memories} onChanged={loadMemories} />}
+          {tab === 'memory' && <MemoryTab projectId={project.id} rows={memories} loadError={memoriesError} onChanged={loadMemories} />}
           {tab === 'settings' && (
             <SettingsTab project={project} options={options} onSaved={setProject} onDeleted={() => navigate('/projects')} />
           )}
@@ -342,9 +362,11 @@ function ChatRow({ chat, agentOf }: { chat: ProjectChat; agentOf: Map<string, Op
 
 interface Need { key: string; tone: 'warn' | 'danger'; icon: typeof HomeIcon; title: string; sub: string; action: string; to?: string; onClick?: () => void }
 
-function OverviewTab({ project, chats, waiting, changes, memories, agentOf, options, onTab, onNew, onMemories }: {
+function OverviewTab({ project, chats, waiting, changes, memories, loadError, onRetry, agentOf, options, onTab, onChanges, onNew, onMemories }: {
   project: Project; chats: ProjectChat[]; waiting: ProjectWaiting[]; changes: ProjectChanges | null; memories: MemoryRow[] | null;
-  agentOf: Map<string, Options['agents'][number]>; options: Options; onTab: (t: Tab) => void; onNew: () => void; onMemories: () => void;
+  loadError: string; onRetry: () => void;
+  agentOf: Map<string, Options['agents'][number]>; options: Options; onTab: (t: Tab) => void; onChanges: (sessionId: string) => void;
+  onNew: () => void; onMemories: () => void;
 }) {
   const [busy, setBusy] = useState('');
   const settle = async (id: string, keep: boolean) => {
@@ -366,7 +388,7 @@ function OverviewTab({ project, chats, waiting, changes, memories, agentOf, opti
     ...(changes?.chats ?? []).filter((c) => c.pending > 0).map((c): Need => ({
       key: `changes-${c.session_id}`, tone: 'warn', icon: FileDiff,
       title: trn(c.pending, 'ui.projects.needChanges_one', 'ui.projects.needChanges_other'),
-      sub: c.title || tr('ui.projects.untitled'), action: tr('ui.projects.review'), onClick: () => onTab('changes'),
+      sub: c.title || tr('ui.projects.untitled'), action: tr('ui.projects.review'), onClick: () => onChanges(c.session_id),
     })),
   ];
   const pendingMemories = (memories ?? []).filter((m) => m.pending);
@@ -385,8 +407,18 @@ function OverviewTab({ project, chats, waiting, changes, memories, agentOf, opti
               <span className="rounded-md bg-warn/25 px-1.5 font-mono text-[11px] text-warn-ink">{needs.length + pendingMemories.length}</span>
             )}
           </div>
+          {loadError && (
+            <p role="alert" className="flex flex-wrap items-center gap-2 rounded-xl border border-danger-ink/40 px-4 py-3 text-[12.5px] text-danger-ink">
+              {tr('ui.projects.couldNotCheck', { error: loadError })}
+              <button type="button" onClick={onRetry} className="font-medium underline-offset-2 hover:underline">{tr('ui.projects.retry')}</button>
+            </p>
+          )}
           {needs.length + pendingMemories.length === 0 ? (
-            <p className="rounded-xl border border-dashed border-line px-4 py-3 text-[12.5px] text-fg-dim">{tr('ui.projects.nothingWaiting')}</p>
+            loadError ? null : changes === null || memories === null ? (
+              <p className="rounded-xl border border-dashed border-line px-4 py-3 text-[12.5px] text-fg-dim">{tr('ui.projects.loading')}</p>
+            ) : (
+              <p className="rounded-xl border border-dashed border-line px-4 py-3 text-[12.5px] text-fg-dim">{tr('ui.projects.nothingWaiting')}</p>
+            )
           ) : (
             <ul className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-1 sm:mx-0 sm:grid sm:grid-cols-2 sm:overflow-visible sm:px-0 2xl:grid-cols-3">
               {needs.map((n) => {
@@ -524,22 +556,18 @@ function ChatsTab({ project, chats, agentOf, onChanged, onNew }: {
 /* --------------------------------------------------------------- changes */
 
 /** Every chat's file changes: chats on the left as cards, the picked chat's files and diffs beside them. */
-function ChangesTab({ changes, agentOf, onRefresh }: {
-  changes: ProjectChanges | null; agentOf: Map<string, Options['agents'][number]>; onRefresh: () => void;
+function ChangesTab({ changes, error, agentOf, onRefresh }: {
+  changes: ProjectChanges | null; error: string; agentOf: Map<string, Options['agents'][number]>; onRefresh: () => void;
 }) {
-  const [selected, setSelected] = useState<string | null>(null);
-  const [expanded, setExpanded] = useState(true);
-  const navigate = useNavigate();
+  const [params, setParams] = useSearchParams();
   const chats = changes?.chats ?? [];
-  const current = selected ?? chats.find((c) => c.pending > 0)?.session_id ?? chats[0]?.session_id ?? null;
-  const state = useChatChanges(current, false);
-  // An answer here changes the project's totals too.
-  const act: typeof state.act = async (body) => {
-    const ok = await state.act(body);
-    onRefresh();
-    return ok;
-  };
+  // A Review card names its chat (?chat=); otherwise the first chat with changes to review.
+  const asked = params.get('chat');
+  const current = (asked && chats.some((c) => c.session_id === asked) ? asked : null)
+    ?? chats.find((c) => c.pending > 0)?.session_id ?? chats[0]?.session_id ?? null;
+  const pick = (sessionId: string) => setParams((p) => { const next = new URLSearchParams(p); next.set('chat', sessionId); return next; }, { replace: true });
 
+  if (changes === null && error) return <ErrorState message={error} onRetry={onRefresh} />;
   if (changes === null) return <LoadingState label={tr('ui.projects.loading')} />;
   if (chats.length === 0) {
     return (
@@ -550,19 +578,20 @@ function ChangesTab({ changes, agentOf, onRefresh }: {
     );
   }
   return (
-    <div className="flex h-full min-h-[480px] flex-col gap-4 px-4 py-4 md:flex-row md:px-6 md:py-5">
-      <aside className="flex-none space-y-2.5 md:w-[300px] md:overflow-y-auto">
+    // Side by side only once the diff has room beside the chat list (the app and project menus take ~470px).
+    <div className="flex h-full min-h-[480px] flex-col gap-4 px-4 py-4 md:px-6 md:py-5 xl:flex-row">
+      <aside className="flex-none space-y-2.5 xl:w-[280px] xl:overflow-y-auto">
         <p className="font-mono text-[11px] text-fg-dim md:hidden">
           {trn(changes.files, 'ui.projects.files_one', 'ui.projects.files_other')} · <span className="text-success-ink">+{changes.added}</span>{' '}
           <span className="text-danger-ink">−{changes.removed}</span> · {tr('ui.projects.pendingCount', { n: changes.pending })}
         </p>
-        <ul className="space-y-2">
+        <ul className="grid gap-2 sm:grid-cols-2 xl:grid-cols-1">
           {chats.map((c) => {
             const agent = c.agent_id ? agentOf.get(c.agent_id) : undefined;
             const on = c.session_id === current;
             return (
               <li key={c.session_id}>
-                <button type="button" onClick={() => setSelected(c.session_id)} aria-current={on ? 'true' : undefined}
+                <button type="button" onClick={() => pick(c.session_id)} aria-current={on ? 'true' : undefined}
                   className={cn('flex w-full items-center gap-2.5 rounded-xl border bg-panel px-3 py-2.5 text-left transition-colors',
                     on ? 'border-accent shadow-[0_0_0_1px_rgb(var(--accent-rgb))]' : 'border-line hover:border-fg-dim')}>
                   <AgentBadge name={agent?.name || '?'} avatar={agent?.avatar} />
@@ -581,18 +610,31 @@ function ChangesTab({ changes, agentOf, onRefresh }: {
         </ul>
       </aside>
       <div className="min-h-[420px] min-w-0 flex-1 overflow-hidden rounded-xl border border-line bg-panel">
-        {current && (
-          <ChangesPanel
-            key={current}
-            state={{ ...state, act }}
-            expanded={expanded}
-            onToggleExpand={() => setExpanded((v) => !v)}
-            onClose={() => navigate(chatHref({ id: current, kind: 'agent' }))}
-            onCopyBack={() => navigate(chatHref({ id: current, kind: 'agent' }))}
-          />
-        )}
+        {/* Keyed by chat: what is shown, kept or undone always belongs to the chat picked. */}
+        {current && <ChatChanges key={current} sessionId={current} onRefresh={onRefresh} />}
       </div>
     </div>
+  );
+}
+
+function ChatChanges({ sessionId, onRefresh }: { sessionId: string; onRefresh: () => void }) {
+  const [expanded, setExpanded] = useState(true);
+  const navigate = useNavigate();
+  const state = useChatChanges(sessionId, false);
+  // An answer here changes the project's totals too.
+  const act: typeof state.act = async (body) => {
+    const ok = await state.act(body);
+    onRefresh();
+    return ok;
+  };
+  return (
+    <ChangesPanel
+      state={{ ...state, act }}
+      expanded={expanded}
+      onToggleExpand={() => setExpanded((v) => !v)}
+      onClose={() => navigate(chatHref({ id: sessionId, kind: 'agent' }))}
+      onCopyBack={() => navigate(chatHref({ id: sessionId, kind: 'agent' }))}
+    />
   );
 }
 
@@ -665,7 +707,9 @@ function TasksTab({ project }: { project: Project }) {
 
 /* ---------------------------------------------------------------- memory */
 
-function MemoryTab({ projectId, rows, onChanged }: { projectId: string; rows: MemoryRow[] | null; onChanged: () => void }) {
+function MemoryTab({ projectId, rows, loadError, onChanged }: {
+  projectId: string; rows: MemoryRow[] | null; loadError: string; onChanged: () => void;
+}) {
   const [text, setText] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState('');
@@ -716,7 +760,12 @@ function MemoryTab({ projectId, rows, onChanged }: { projectId: string; rows: Me
       </form>
       {error && <p role="alert" className="text-[12px] text-danger-ink">{error}</p>}
       <ul className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-panel">
-        {rows === null ? (
+        {rows === null && loadError ? (
+          <li role="alert" className="px-4 py-3 text-[13px] text-danger-ink">
+            {loadError}{' '}
+            <button type="button" onClick={onChanged} className="font-medium underline-offset-2 hover:underline">{tr('ui.projects.retry')}</button>
+          </li>
+        ) : rows === null ? (
           <li className="px-4 py-3 text-[13px] text-fg-dim">{tr('ui.projects.loading')}</li>
         ) : kept.length === 0 ? (
           <li className="px-4 py-3 text-[13px] text-fg-dim">{tr('ui.projects.noMemories')}</li>
@@ -754,18 +803,19 @@ function SettingsTab({ project, options, onSaved, onDeleted }: {
   });
   const [value, setValue] = useState<ProjectInput>(initial);
   const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState('');
+  // 'saved' shows only until the next edit; a failed save's message stays until the next try.
+  const [note, setNote] = useState<{ kind: 'saved' | 'error'; text: string } | null>(null);
   const [at, setAt] = useState<string>('general');
   const keep = (p: Project) => onSaved({ ...project, ...p, chats: project.chats, tasks: project.tasks, waiting: project.waiting });
   const dirty = JSON.stringify(value) !== JSON.stringify(initial());
   const save = async () => {
     setBusy(true);
-    setNote('');
+    setNote(null);
     try {
       keep(await updateProject(project.id, value));
-      setNote(tr('ui.projects.saved'));
+      setNote({ kind: 'saved', text: tr('ui.projects.saved') });
     } catch (e) {
-      setNote(errorMessage(e));
+      setNote({ kind: 'error', text: errorMessage(e) });
     } finally {
       setBusy(false);
     }
@@ -807,8 +857,8 @@ function SettingsTab({ project, options, onSaved, onDeleted }: {
           </div>
         </section>
         <div className="sticky bottom-3 z-10 flex flex-wrap items-center gap-2 rounded-xl border border-line bg-panel/95 px-3.5 py-2.5 shadow-panel backdrop-blur">
-          <span role="status" className="min-w-0 flex-1 truncate text-[12.5px] text-fg-dim">{note || (dirty ? tr('ui.projects.unsaved') : tr('ui.projects.allSaved'))}</span>
-          <Button size="sm" variant="outline" disabled={!dirty} onClick={() => { setValue(initial()); setNote(''); }}>{tr('ui.projects.reset')}</Button>
+          <span role="status" className="min-w-0 flex-1 truncate text-[12.5px] text-fg-dim">{note?.kind === 'error' ? note.text : dirty ? tr('ui.projects.unsaved') : note?.text || tr('ui.projects.allSaved')}</span>
+          <Button size="sm" variant="outline" disabled={!dirty} onClick={() => { setValue(initial()); setNote(null); }}>{tr('ui.projects.reset')}</Button>
           <Button size="sm" disabled={busy || !dirty || !value.name?.trim()} onClick={() => void save()}>{busy ? tr('ui.projects.saving') : tr('ui.projects.save')}</Button>
         </div>
       </div>

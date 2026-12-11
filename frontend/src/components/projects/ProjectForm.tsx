@@ -129,14 +129,18 @@ export function ProjectFields({ value, onChange, options, compact = false, secti
           ].map((c) => {
             const on = computer === c.id;
             const Icon = c.icon;
+            // Native radios: arrow keys move between computers. Picking the computer already
+            // chosen keeps its folder list (an empty list on a PC means every folder it shares).
             return (
-              <button key={c.id || 'own'} type="button" role="radio" aria-checked={on} onClick={() => set({ computer: c.id, pc_folders: [] })}
-                className={cn('flex flex-col items-start gap-1 rounded-xl border bg-bg p-2.5 text-left transition-colors',
+              <label key={c.id || 'own'}
+                className={cn('relative flex cursor-pointer flex-col items-start gap-1 rounded-xl border bg-bg p-2.5 text-left transition-colors focus-within:ring-2 focus-within:ring-accent/60',
                   on ? 'border-accent shadow-[0_0_0_1px_rgb(var(--accent-rgb))]' : 'border-line hover:border-fg-dim')}>
+                <input type="radio" name={`${ids}-computer`} value={c.id} checked={on} className="sr-only"
+                  onChange={() => { if (!on) set({ computer: c.id, pc_folders: [] }); }} />
                 <Icon className="h-4 w-4 text-fg-dim" aria-hidden />
                 <span className="text-[12.5px] font-medium text-fg">{c.label}</span>
                 <span className="font-mono text-[10.5px] text-fg-dim">{c.sub}</span>
-              </button>
+              </label>
             );
           })}
         </div>
@@ -302,7 +306,8 @@ export function NewProjectDialog({ onClose, onCreated }: { onClose: () => void; 
           <Folder className="mt-px h-3.5 w-3.5 flex-none" aria-hidden />{tr('ui.projects.readsAgentsMd')}
         </p>
       )}
-      {last && options.collections.length > 0 && (
+      {last && (
+        // The memory and pull-request switches show even with no knowledge collections.
         <div className="mt-4 border-t border-line pt-4">
           <ProjectFields value={value} onChange={setValue} options={options} section="knowledge" />
         </div>

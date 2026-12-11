@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Box as BoxIcon, FolderKanban as ProjectIcon, Monitor as PcIcon, Pin as PinIcon, Plus } from 'lucide-react';
 import { api, errorMessage } from '@/lib/api';
@@ -13,6 +13,7 @@ import { listDevices, type PairedDevice } from '@/lib/devices';
 import type { AgentAvatar } from '@/lib/agentAvatar';
 import { timeAgo } from '@/lib/agentDraft';
 import { chatHref } from '@/lib/chatNav';
+import { useLiveRefresh } from '@/lib/useLiveRefresh';
 import { tr, trn } from '@/lib/i18n';
 import {
   computerLabel, deleteProject, listProjectsWithWaiting, newProjectChatHref, projectSwatch, updateProject, waitingText,
@@ -37,17 +38,24 @@ export default function Projects() {
   const [agents, setAgents] = useState<Named[]>([]);
   const [devices, setDevices] = useState<PairedDevice[]>([]);
 
-  const load = async () => {
-    setError('');
+  // Only the newest request's answer is shown (switching Active/Archived, or a refresh, mid-flight).
+  const request = useRef(0);
+  const load = async (quiet = false) => {
+    const mine = ++request.current;
+    if (!quiet) setError('');
     try {
       const data = await listProjectsWithWaiting(archived);
+      if (mine !== request.current) return;
       setProjects(data.projects);
       setWaiting(data.waiting);
+      setError('');
     } catch (e) {
-      setError(errorMessage(e));
+      if (mine === request.current && !quiet) setError(errorMessage(e));
     }
   };
   useEffect(() => { setProjects(null); void load(); }, [archived]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Chats start, finish and stop to ask while the list is open.
+  useLiveRefresh(() => { void load(true); });
   useEffect(() => {
     api.get<Named[]>('/agents').then((r) => setAgents(r.data ?? [])).catch(() => {});
     listDevices().then(setDevices).catch(() => {});
@@ -188,10 +196,10 @@ function ProjectRow({ project: p, agentOf, devices, onChat, actions }: {
   const where = computerLabel(p, devices);
   const team = p.agents.map((id) => agentOf.get(id)).filter(Boolean) as Named[];
   return (
-    <li className="group relative flex flex-col gap-3 rounded-xl border border-line border-l-4 bg-panel p-3.5 transition-colors hover:border-fg-dim md:flex-row md:items-center md:gap-5 md:px-5"
+    <li className="group relative flex flex-col gap-3 rounded-xl border border-line border-l-4 bg-panel p-3.5 transition-colors hover:border-fg-dim sm:flex-row sm:flex-wrap sm:items-center sm:gap-x-4 xl:flex-nowrap xl:px-5"
       style={{ borderLeftColor: projectSwatch(p) }}>
-      <Link to={`/projects/${p.id}`} className="min-w-0 md:flex-1 md:basis-[220px]">
-        <span className="flex min-w-0 items-center gap-1.5 pr-10 md:pr-0">
+      <Link to={`/projects/${p.id}`} className="min-w-0 sm:basis-full xl:min-w-[180px] xl:flex-1 xl:basis-[220px]">
+        <span className="flex min-w-0 items-center gap-1.5 pr-10 xl:pr-0">
           <span className="truncate text-[15px] font-semibold group-hover:text-accent-ink">{p.name}</span>
           {p.pinned && <PinIcon aria-label={tr('ui.projects.pinned')} className="h-3 w-3 flex-none text-fg-dim" />}
         </span>
@@ -199,13 +207,13 @@ function ProjectRow({ project: p, agentOf, devices, onChat, actions }: {
           {p.description || p.instructions.split('\n')[0] || tr('ui.projects.noDescription')}
         </span>
       </Link>
-      <div className="flex flex-wrap items-center gap-1.5 md:w-[180px] md:flex-none">
+      <div className="flex flex-wrap items-center gap-1.5 xl:w-[160px] xl:flex-none">
         {running > 0 && <StateTag state="running" label={tr('ui.projects.runningCount', { n: running })} />}
-        {waiting > 0 && <StateTag state="waiting" label={tr('ui.projects.needYouCount', { n: waiting })} />}
+        {waiting > 0 && <StateTag state="waiting" label={trn(waiting, 'ui.projects.needYouCount_one', 'ui.projects.needYouCount_other')} />}
         {!running && !waiting && <StateTag state="" label={tr('ui.projects.quiet')} />}
       </div>
-      <span className="font-mono text-[11px] text-fg-dim md:w-[64px] md:flex-none">{trn(chats, 'ui.projects.chats_one', 'ui.projects.chats_other')}</span>
-      <div className="flex min-w-0 items-center gap-3 md:w-[170px] md:flex-none md:flex-col md:items-start md:gap-1">
+      <span className="font-mono text-[11px] text-fg-dim xl:w-[64px] xl:flex-none">{trn(chats, 'ui.projects.chats_one', 'ui.projects.chats_other')}</span>
+      <div className="flex min-w-0 items-center gap-3 xl:w-[150px] xl:flex-none xl:flex-col xl:items-start xl:gap-1">
         {team.length > 0 && (
           <span className="flex items-center" title={team.map((a) => a.name).join(', ')}>
             {team.slice(0, 4).map((a, i) => (
@@ -219,16 +227,16 @@ function ProjectRow({ project: p, agentOf, devices, onChat, actions }: {
           {where.pc ? <PcIcon className="h-3 w-3 flex-none" /> : <BoxIcon className="h-3 w-3 flex-none" />}<span className="truncate">{where.label}</span>
         </span>
       </div>
-      <span className="hidden font-mono text-[11px] text-fg-dim md:block md:w-[80px] md:flex-none">{p.last_active ? timeAgo(p.last_active) : ''}</span>
-      <div className="flex items-center gap-2 md:flex-none">
-        <span className="font-mono text-[11px] text-fg-dim md:hidden">{p.last_active ? timeAgo(p.last_active) : ''}</span>
-        <span className="grow md:hidden" />
+      <span className="hidden font-mono text-[11px] text-fg-dim 2xl:block 2xl:w-[80px] 2xl:flex-none">{p.last_active ? timeAgo(p.last_active) : ''}</span>
+      <div className="flex items-center gap-2 sm:ml-auto xl:ml-0 xl:flex-none">
+        <span className="font-mono text-[11px] text-fg-dim 2xl:hidden">{p.last_active ? timeAgo(p.last_active) : ''}</span>
+        <span className="grow sm:hidden" />
         {!p.archived && (
           <Button size="sm" variant="outline" onClick={onChat}><Plus size={14} aria-hidden className="mr-1" />{tr('ui.projects.chat')}</Button>
         )}
         <Button asChild size="sm"><Link to={`/projects/${p.id}`}>{tr('ui.projects.open')}</Link></Button>
       </div>
-      <div className="absolute right-2 top-2.5 md:static md:-mr-2 md:flex-none">
+      <div className="absolute right-2 top-2.5 xl:static xl:-mr-2 xl:flex-none">
         <ChatRowMenu compact label={tr('ui.projects.moreFor', { name: p.name })} actions={actions} />
       </div>
     </li>
