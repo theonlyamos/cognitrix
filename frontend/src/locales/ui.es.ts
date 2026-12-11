@@ -2673,6 +2673,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.fileChanges.acceptFile": "Aceptar archivo",
   "ui.fileChanges.acceptTheRest": "Aceptar el resto",
   "ui.fileChanges.accepted": "Aceptado",
+  "ui.fileChanges.committedNotCopied": "Confirmado en el sandbox · sin copiar",
   "ui.fileChanges.acceptedOf": "{accepted} de {total} archivos aceptados",
   "ui.fileChanges.added": "Añadido",
   "ui.fileChanges.alreadySavedOn": "Ya guardado en {place}",

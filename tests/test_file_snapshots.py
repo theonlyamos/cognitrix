@@ -463,7 +463,7 @@ def test_pc_only_checks_shared_folders(tmp_path):
                              'c1') == {'paths': [str(folder / 'a.txt')]}
 
 
-async def test_sandbox_changes_committed_in_the_copy_are_hidden(db, tmp_path, monkeypatch):
+async def test_sandbox_commits_stay_listed_until_copied_back(db, tmp_path, monkeypatch):
     ran = []
 
     class FakeWork:
@@ -485,5 +485,6 @@ async def test_sandbox_changes_committed_in_the_copy_are_hidden(db, tmp_path, mo
     folder = tmp_path / 'proj'
     folder.mkdir()
     [src] = (await service.chat_changes(_session(folder)))['sources']
-    assert [f['path'] for f in src['files']] == ['b.py', 'c.py']
+    # Committed in the sandbox isn't on the computer yet: still listed, marked.
+    assert [(f['path'], f['committed']) for f in src['files']] == [('a.py', True), ('b.py', False), ('c.py', False)]
     assert ran == [(True, '/home/agent/work/proj')]

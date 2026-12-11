@@ -4,7 +4,7 @@ import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 import type { ChangeSource, ChatChangesState, Hunk } from '@/lib/fileChanges';
 import { savedOn } from '@/lib/fileChanges';
-import { Counts, FileDiff, PathText, StateChip, StatusBadge, WherePill } from '@/components/changes/DiffParts';
+import { CommittedChip, Counts, FileDiff, PathText, StateChip, StatusBadge, WherePill } from '@/components/changes/DiffParts';
 
 const VIEW_STORE = 'changes.view';
 const iconButton = 'grid h-9 w-9 flex-none place-items-center rounded-md text-fg-dim hover:bg-panel-2 hover:text-fg md:h-8 md:w-8';
@@ -112,6 +112,7 @@ export function ChangesPanel({ state, initialSource, initialPath, onBack, onClos
             <StatusBadge status={f.status} />
             <PathText path={f.path} gone={f.status === 'deleted'} />
             <span className="ml-auto flex flex-none items-center gap-2">
+              <CommittedChip file={f} />
               <StateChip state={f.state} />
               <Counts added={f.added} removed={f.removed} />
             </span>
