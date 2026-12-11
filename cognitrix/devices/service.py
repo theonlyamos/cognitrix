@@ -101,6 +101,10 @@ class DeviceSync:
         self.fails: dict[str, int] = {}
         self.last_error: dict[str, str] = {}
         self.codes: dict[str, float] = {}
+        # code -> the invitation it belongs to, and the latest invitation:
+        # whoever made a code answers and cancels only its own requests.
+        self.invites: dict[str, str] = {}
+        self.invite = ''
         self.bad_tries: list[float] = []
         self.requests: dict[str, dict[str, Any]] = {}
         self.join: dict[str, Any] = {}
@@ -141,6 +145,10 @@ class DeviceSync:
         # ``cognitrix pair``: this process only pairs and syncs, then ends, so
         # it takes no work from the other devices (devices/cli.py).
         self.pairing_only = False
+        # The app answers ``cognitrix pair`` run in a terminal here while it
+        # runs (devices/control.py). Off for test services on their own database.
+        self.serve_control = db_path is None
+        self._control: Any = None
 
     # -- life ------------------------------------------------------------------
 
@@ -167,10 +175,18 @@ class DeviceSync:
         if self._started:
             return
         self._started = True
-        if not self.claim():
+        claimed = self.claim()
+        if not claimed:
             # Still started: the app must not lose sync to a stray command.
             logger.warning("Another Cognitrix process is syncing this install's devices; "
                            'two at once can miss changes until the next start.')
+        await self._start_sync()
+        # Only once the saved group is back (or being finished in the
+        # background): a pair command can't race the start.
+        if claimed and self.serve_control and not self.pairing_only:
+            await self._start_control()
+
+    async def _start_sync(self) -> None:
         try:
             self.db_path()
         except DeviceError as exc:
@@ -265,8 +281,22 @@ class DeviceSync:
         for peer, channel in list(self.channels.items()):
             await self._close_channel(peer, channel)
         await self._stop_listener()
+        if self._control is not None:
+            control, self._control = self._control, None
+            await control.stop()
         self._started = False
         self._run_lock.release()
+
+    async def _start_control(self) -> None:
+        from cognitrix.devices.control import ControlServer
+
+        control = ControlServer(self)
+        try:
+            await control.start()
+        except Exception:  # noqa: BLE001 - pairing from a terminal is extra; sync goes on without it
+            logger.exception('`pair` from a terminal will not reach this app')
+            return
+        self._control = control
 
     def _settings(self) -> dict[str, Any]:
         return self.home.settings()
@@ -1180,14 +1210,22 @@ class DeviceSync:
             code = new_code()
             # One open code at a time; a group change clears it.
             self.codes = {code: time.time() + CODE_TTL_S}
+            self.invite = secrets.token_hex(8)
+            self.invites = {code: self.invite}
         return {'code': code, 'expires_in': CODE_TTL_S, 'addresses': self.my_addresses(), 'port': self.port,
-                'name': self.home.identity().name}
+                'name': self.home.identity().name, 'invite': self.invite}
 
-    async def cancel_codes(self) -> None:
+    async def cancel_codes(self, invite: str | None = None) -> None:
         """Stop showing the code. A group that never got a second device is
-        let go too, so this device can join another one instead."""
-        self.codes.clear()
+        let go too, so this device can join another one instead. With
+        ``invite``, only while that is still the latest invitation: a code made
+        since (in Settings or another terminal) stays."""
         async with self._group_lock:
+            if invite is not None and invite != self.invite:
+                return
+            self.codes.clear()
+            self.invites.clear()
+            self.invite = ''
             if await self._solo_group():
                 await self._forget_group()
 
@@ -1230,6 +1268,7 @@ class DeviceSync:
             await pairing.channel.close()
             return ws
         self.codes.pop(used, None)
+        invite = self.invites.pop(used, '')
         group_at_start = (self.home.group() or {}).get('id')
         generation = self.generation
         request_id = secrets.token_hex(8)
@@ -1238,7 +1277,7 @@ class DeviceSync:
         self.requests[request_id] = {
             'id': request_id, 'device': peer.get('device'), 'name': str(peer.get('name') or '')[:60],
             'platform': str(peer.get('platform') or '')[:40], 'version': str(peer.get('version') or '')[:40],
-            'check': pairing.check, 'at': int(now), 'future': decided,
+            'check': pairing.check, 'at': int(now), 'future': decided, 'invite': invite,
             'address': request.remote or '',
         }
         try:
@@ -1287,10 +1326,13 @@ class DeviceSync:
     def pending_requests(self) -> list[dict[str, Any]]:
         return [{k: v for k, v in r.items() if k != 'future'} for r in self.requests.values()]
 
-    def decide(self, request_id: str, allow: bool) -> None:
+    def decide(self, request_id: str, allow: bool, invite: str | None = None) -> None:
         req = self.requests.get(request_id)
         if not req:
             raise DeviceError('That request is gone. Ask the other device to try again.', 404)
+        if invite is not None and req.get('invite') != invite:
+            # Never allow a device that used another code than the one shown.
+            raise DeviceError('That request came with another pairing code.', 409)
         if not req['future'].done():
             req['future'].set_result(bool(allow))
 
@@ -1322,7 +1364,7 @@ class DeviceSync:
                 # Only this device in it (a code shown, nobody joined): let it go.
                 self.codes.clear()
                 await self._forget_group()
-            self.join = {'state': 'connecting', 'address': address, 'at': int(time.time()),
+            self.join = {'state': 'connecting', 'id': secrets.token_hex(8), 'address': address, 'at': int(time.time()),
                          'user': str(user_id), 'fresh': bool(fresh)}
         task = asyncio.create_task(self._join(user_id, address, code, fresh))
         self.join['task'] = task
@@ -1334,7 +1376,9 @@ class DeviceSync:
             return {}
         return {k: v for k, v in self.join.items() if k not in ('task', 'user')}
 
-    def cancel_join(self, user_id: str | None = None) -> None:
+    def cancel_join(self, user_id: str | None = None, join_id: str | None = None) -> None:
+        if join_id is not None and self.join.get('id') != join_id:
+            return  # that join is over; another may be under way
         if user_id is not None and self.join and self.join.get('user') != str(user_id):
             raise DeviceError('Another person on this device started that pairing.', 403)
         if self.join.get('state') == 'finalizing':
@@ -1478,18 +1522,27 @@ class DeviceSync:
         await self._share_keys()
         self._wake.set()
 
-    async def leave(self, user_id: str) -> list[str]:
-        """Leave the group. Returns the names of devices that weren't online to
-        hear it: they keep listing this one until it is removed there."""
+    async def leave(self, user_id: str, group_id: str | None = None) -> list[str]:
+        """Leave the group. Returns the names of devices that didn't confirm
+        hearing it: they keep listing this one until it is removed there.
+        With ``group_id``, only that group (what the person was shown)."""
         self._check_owner(user_id)
-        if self.home.group().get('fresh_pending'):
+        group = self.home.group()
+        if group_id is not None and group.get('id') != group_id:
+            raise DeviceError('This device is in another device group now. Check it again before leaving.', 409)
+        if group.get('fresh_pending'):
             raise DeviceError('This device is finishing its fresh join.', 409)
+        if group and not group.get('removed') and self.engine is None and not self._leave_operation:
+            # Without its database the departure can't be recorded or sent:
+            # the keys and membership stay until it can.
+            raise DeviceError(self.unavailable or "Device sync isn't running for this group here, so the other "
+                              "devices couldn't hear that it left. Start Cognitrix and try again.", 409)
         if self._leave_operation:
             owner, task = self._leave_operation
             if owner != user_id:
                 raise DeviceError("This device's departure belongs to another person on it.", 403)
         else:
-            task = asyncio.create_task(self._leave_current_group(user_id, self.generation))
+            task = asyncio.create_task(self._leave_current_group(user_id, self.generation, group_id))
             self._leave_operation = (user_id, task)
             task.add_done_callback(self._leave_finished)
         # The departure may already be on another device when an HTTP client disconnects.
@@ -1500,9 +1553,11 @@ class DeviceSync:
         if not task.cancelled() and (error := task.exception()) is not None:
             logger.error('Could not finish leaving the device group', exc_info=error)
 
-    async def _leave_current_group(self, user_id: str, generation: int) -> list[str]:
+    async def _leave_current_group(self, user_id: str, generation: int, group_id: str | None = None) -> list[str]:
         async with self._group_lock:
             self._check_owner(user_id)
+            if group_id is not None and self.home.group().get('id') != group_id:
+                raise DeviceError('This device is in another device group now. Check it again before leaving.', 409)
             if generation != self.generation:
                 raise DeviceError('The device group changed before this device could leave.', 409)
             return await self._leave_group()
@@ -1709,6 +1764,7 @@ class DeviceSync:
         }
         if not out['mine']:
             return out
+        out['group_id'] = str(group.get('id') or '') if group else ''
         out['requests'] = self.pending_requests()
         out['code_open'] = bool(self._open_codes())
         if self.engine is None:
