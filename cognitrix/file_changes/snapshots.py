@@ -574,6 +574,126 @@ def finish_one(session_id: str, path: str, allowed: list[str] | None = None) -> 
         return [change]
 
 
+# ---------------------------------------------------------------------------
+# Committed changes
+# ---------------------------------------------------------------------------
+
+def _repo_top(folder: str, tops: dict[str, str | None]) -> str | None:
+    """The git work tree ``folder`` is in (None outside one)."""
+    if folder not in tops:
+        out = _run_git(['rev-parse', '--show-toplevel'], folder, timeout=20)
+        top = out.decode('utf-8', 'replace').strip() if out else ''
+        tops[folder] = os.path.normpath(top) if top else None
+    return tops[folder]
+
+
+def _existing_dir(path: str) -> str:
+    """The nearest folder of ``path`` that is still there (a deleted file's
+    folder can be gone too)."""
+    d = os.path.dirname(path)
+    while d and not os.path.isdir(d):
+        parent = os.path.dirname(d)
+        if parent == d:
+            return ''
+        d = parent
+    return d
+
+
+def committed(paths: list[str], allowed: list[str] | None = None) -> list[str]:
+    """The paths (as given) whose file is exactly as git's last commit has
+    it: tracked with nothing staged or unstaged, or deleted with the deletion
+    committed. A file outside a git repository, ignored by git, or not yet
+    added is never committed. ``allowed``: only files under these folders are
+    looked at (a PC's shared folders)."""
+    roots = None if allowed is None else _clean_roots(allowed, broad=True)
+    tops: dict[str, str | None] = {}
+    by_top: dict[str, list[tuple[str, str]]] = {}
+    for given in paths:
+        if not isinstance(given, str) or not given:
+            continue
+        path = os.path.normpath(given)
+        if roots is not None and not _under(path, roots):
+            continue
+        if os.path.lexists(path) and (_linked(path) or not os.path.isfile(path)):
+            continue
+        folder = _existing_dir(path)
+        top = _repo_top(folder, tops) if folder else None
+        if not top:
+            continue
+        try:
+            rel = os.path.relpath(os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path)),
+                                  os.path.realpath(top))
+        except ValueError:
+            continue
+        if rel == os.curdir or rel.startswith(os.pardir):
+            continue
+        by_top.setdefault(top, []).append((given, rel.replace(os.sep, '/')))
+    out: list[str] = []
+    for top, items in by_top.items():
+        rels = [rel for _, rel in items]
+        tracked: set[str] = set()
+        dirty: set[str] = set()
+        ok = True
+        for chunk in [rels[i:i + 200] for i in range(0, len(rels), 200)]:
+            listed = _run_git(['--literal-pathspecs', 'ls-files', '-z', '--', *chunk], top, timeout=30)
+            status = _run_git(['--literal-pathspecs', 'status', '--porcelain=v1', '-z', '--no-renames',
+                               '--untracked-files=no', '--', *chunk], top, timeout=60)
+            if listed is None or status is None:
+                ok = False
+                break
+            tracked |= set(_split(listed))
+            dirty |= {entry[3:] for entry in _split(status) if len(entry) > 3}
+        if not ok:
+            continue
+        for given, rel in items:
+            if rel in dirty:
+                continue
+            if os.path.lexists(os.path.normpath(given)):
+                if rel in tracked:
+                    out.append(given)
+            elif rel not in tracked and _run_git(['--literal-pathspecs', 'rev-list', '-1', 'HEAD', '--', rel], top,
+                                                 timeout=30):
+                # Gone, and git's history had it: the deletion was committed.
+                out.append(given)
+    return out
+
+
+def drop_committed(session_id: str, paths: list[str], allowed: list[str] | None = None) -> list[str]:
+    """The paths that are committed (``committed``), each made part of the
+    chat's baseline again as it is now, so a later turn compares with the
+    commit and doesn't bring the change back. Nothing while a turn of the
+    chat holds its baseline."""
+    try:
+        with _held(session_id):
+            done = committed(paths, allowed)
+            if not done:
+                return []
+            data = _load(session_id)
+            roots = [r for r in data['roots'] if os.path.isdir(r)]
+            files: dict[str, list] = data['files']
+            touched = set(data['touched'])
+            budget = [MAX_BASELINE_BYTES]
+            changed = False
+            for given in done:
+                path = os.path.normpath(given)
+                touched.discard(path)
+                if not _under(path, roots):
+                    continue
+                changed = True
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    files.pop(path, None)
+                    continue
+                files[path] = [st.st_mtime_ns, st.st_size, _ref_for(path, st.st_size, Listing(), budget, roots)]
+            if changed or set(data['touched']) != touched:
+                data['touched'] = sorted(touched)
+                _save(session_id, data)
+            return done
+    except Busy:
+        return []
+
+
 def forget(session_id: str) -> None:
     """Drop a chat's baseline (the chat was deleted)."""
     with _chat_lock(session_id):
@@ -631,8 +751,12 @@ PC_ANSWER = 190_000   # chars of one whole answer (the hub cuts at 200,000)
 
 def pc_call(args: dict[str, Any], roots: list[str], session_id: str) -> dict[str, Any]:
     """On the PC: 'begin' (baseline the shared writable folders), 'finish'
-    (changed files, without texts) or 'texts' (one file's texts)."""
+    (changed files, without texts), 'texts' (one file's texts) or
+    'committed' (which of the chat's changed files git has committed since)."""
     action = str(args.get('action') or '')
+    if action == 'committed':
+        paths = [p for p in (args.get('paths') or []) if isinstance(p, str)][:2000]
+        return {'paths': drop_committed(session_id, paths, allowed=roots)}
     if action == 'begin':
         return begin(session_id, roots)
     if action == 'finish':
