@@ -26,22 +26,29 @@ import { cn } from '@/lib/utils';
 
 const TABS = ['overview', 'chats', 'changes', 'pulls', 'tasks', 'memory', 'settings'] as const;
 type Tab = typeof TABS[number];
-const TAB_LABEL: Record<Tab, () => string> = {
-  overview: () => tr('ui.projects.tabOverview'),
-  chats: () => tr('ui.projects.tabChats'),
-  changes: () => tr('ui.projects.tabChanges'),
-  pulls: () => tr('ui.projects.tabPullRequests'),
-  tasks: () => tr('ui.projects.tabTasks'),
-  memory: () => tr('ui.projects.tabMemory'),
-  settings: () => tr('ui.projects.tabSettings'),
-};
-const TAB_HINT: Partial<Record<Tab, () => string>> = {
-  chats: () => tr('ui.projects.chatsHint'),
-  changes: () => tr('ui.projects.changesHint'),
-  pulls: () => tr('ui.projects.watchPrsHint'),
-  tasks: () => tr('ui.projects.tasksHint'),
-  memory: () => tr('ui.projects.memoryHint'),
-};
+/** A tab's menu label (a switch, so a tab name from the URL never picks a property). */
+function tabLabel(t: Tab): string {
+  switch (t) {
+    case 'chats': return tr('ui.projects.tabChats');
+    case 'changes': return tr('ui.projects.tabChanges');
+    case 'pulls': return tr('ui.projects.tabPullRequests');
+    case 'tasks': return tr('ui.projects.tabTasks');
+    case 'memory': return tr('ui.projects.tabMemory');
+    case 'settings': return tr('ui.projects.tabSettings');
+    default: return tr('ui.projects.tabOverview');
+  }
+}
+/** The line under a tab's title, or '' for tabs that show the project's own description. */
+function tabHint(t: Tab): string {
+  switch (t) {
+    case 'chats': return tr('ui.projects.chatsHint');
+    case 'changes': return tr('ui.projects.changesHint');
+    case 'pulls': return tr('ui.projects.watchPrsHint');
+    case 'tasks': return tr('ui.projects.tasksHint');
+    case 'memory': return tr('ui.projects.memoryHint');
+    default: return '';
+  }
+}
 const TAB_ICON: Record<Tab, typeof HomeIcon> = {
   overview: HomeIcon, chats: MessageCircle, changes: FileDiff, pulls: GitPullRequest, tasks: ListChecks, memory: Brain, settings: SettingsIcon,
 };
@@ -54,7 +61,7 @@ type Options = ReturnType<typeof useProjectOptions>;
  *  and its chats, file changes, pull requests, tasks, memories and settings. */
 export default function ProjectDetail() {
   const { projectId = '', tab: rawTab } = useParams();
-  const tab: Tab = (TABS as readonly string[]).includes(rawTab || '') ? rawTab as Tab : 'overview';
+  const tab: Tab = TABS.find((t) => t === rawTab) ?? 'overview';
   const navigate = useNavigate();
   const options = useProjectOptions();
   const [project, setProject] = useState<Project | null>(null);
@@ -139,7 +146,7 @@ export default function ProjectDetail() {
             <button key={t} role="tab" type="button" aria-selected={tab === t} onClick={() => go(t)}
               className={cn('min-h-9 flex-none whitespace-nowrap rounded-full border px-3 text-[12.5px]',
                 tab === t ? 'border-fg bg-fg text-bg' : 'border-line bg-panel text-fg-dim')}>
-              {TAB_LABEL[t]()}
+              {tabLabel(t)}
               {(counts[t] ?? 0) > 0 && <span className="ml-1.5 font-mono text-[11px] opacity-70">{counts[t]}</span>}
             </button>
           ))}
@@ -148,10 +155,10 @@ export default function ProjectDetail() {
         <header className="app-page-header hidden min-h-[62px] flex-none items-center gap-3 border-b border-line px-6 py-2.5 md:flex">
           <div className="min-w-0 flex-1">
             <h1 className="truncate text-[19px] font-semibold tracking-tight">
-              <span className="sr-only">{project.name}: </span>{TAB_LABEL[tab]()}
+              <span className="sr-only">{project.name}: </span>{tabLabel(tab)}
             </h1>
             <p className="truncate font-mono text-[11px] text-fg-dim">
-              {tab === 'overview' ? (project.description || project.instructions.split('\n')[0] || project.name) : TAB_HINT[tab]?.() ?? project.name}
+              {tab === 'overview' ? (project.description || project.instructions.split('\n')[0] || project.name) : tabHint(tab) || project.name}
             </p>
           </div>
           {tab === 'changes' && changes && changes.files > 0 && (
@@ -266,7 +273,7 @@ function ProjectRail({ project, tab, counts, pendingChanges, chats, agentOf, opt
               className={cn('flex min-h-8 items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px]',
                 tab === t ? 'bg-panel-2 font-medium text-fg' : 'text-fg hover:bg-panel-2/60')}>
               <Icon className="h-[15px] w-[15px] flex-none text-fg-dim" aria-hidden />
-              <span className="flex-1">{TAB_LABEL[t]()}</span>
+              <span className="flex-1">{tabLabel(t)}</span>
               {t === 'changes' && pendingChanges > 0 ? (
                 <span className="rounded-md bg-warn/25 px-1.5 font-mono text-[10.5px] text-warn-ink">{pendingChanges}</span>
               ) : n > 0 && t !== 'changes' ? (
