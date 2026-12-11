@@ -102,6 +102,11 @@ def get_arguments():
 
     add_pair_parser(subparsers)
 
+    # Update a server's install (uv, pipx or pip) and restart its service (cognitrix/self_update.py).
+    from cognitrix.self_update import add_parser as add_update_parser
+
+    add_update_parser(subparsers)
+
     # The message board from any agent that can run a command (cognitrix/board/cli.py).
     from cognitrix.board.cli import add_parser as add_board_parser
 
