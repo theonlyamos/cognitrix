@@ -1011,8 +1011,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const [draftComputer, setDraftComputer] = useState<string | null>(null);
   const draftComputerRef = useRef<string | null>(null);
   draftComputerRef.current = draftComputer;
+  // The person picked the draft's computer (the usual one included): it goes with the
+  // first message, over a project's computer.
+  const draftComputerPickedRef = useRef(false);
   useEffect(() => {
-    if (!busyRef.current) setDraftComputer(null);
+    if (!busyRef.current) { setDraftComputer(null); draftComputerPickedRef.current = false; }
   }, [activeSessionId]);
   useEffect(() => {
     setChatComputerState(null);
@@ -1056,20 +1059,34 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       setSavedRunsOn({ sid: activeSessionId, view: r });
     }).catch(() => {});
   }, [activeSessionId, inDeviceGroup, busy, incognito]);
-  const changeRunsOn = async (id: string | null) => {
+  // One pick in the computer chip: the chat's computer and the device that runs it,
+  // saved in one request, so the two never disagree. Every pick is sent (a pick of
+  // the saved value also clears a failed save), saves go in order, and Send waits
+  // for them.
+  const changeChoice = async (computer: string | null, device: string | null) => {
     const sid = activeRef.current;
-    if (!sid) { setDraftRunsOn(id); return; }
+    if (!sid) {
+      setDraftComputer(computer);
+      draftComputerPickedRef.current = true;
+      setDraftRunsOn(device);
+      return;
+    }
     const seq = ++runsOnSeq.current;
+    ++computerSeq.current;
     setSavingRunsOn(sid);
     failedRunsOnSave.current = null;
     setSteerError(null);
     try {
-      const view = await devicesApi.setRunsOn(sid, id);
-      if (activeRef.current === sid && runsOnSeq.current === seq) setSavedRunsOn({ sid, view });
+      const view = await devicesApi.setRunsOn(sid, device, computer);
+      if (activeRef.current === sid && runsOnSeq.current === seq) {
+        setSavedRunsOn({ sid, view });
+        setChatComputerState(view.computer ?? null);
+      }
     } catch (error) {
       if (activeRef.current === sid) {
         failedRunsOnSave.current = sid;
         setSteerError(errorMessage(error, tr('ui.runsOn.saveFailed')));
+        refreshComputer(sid);
       }
     } finally {
       setSavingRunsOn((current) => current === sid ? null : current);
@@ -1118,8 +1135,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     const p = projectsList.find((x) => x.id === draftProject);
     if (!p) return;
     if (p.folders?.length) setDraftFolders(p.folders);
-    if (p.computer === 'sandbox') { setDraftSandbox(true); setDraftComputer(null); }
-    else if (p.computer) setDraftComputer(p.computer);
+    if (p.computer === 'sandbox') { setDraftSandbox(true); setDraftComputer(null); draftComputerPickedRef.current = false; }
+    else if (p.computer) { setDraftComputer(p.computer); draftComputerPickedRef.current = false; }
   }, [draftProject, projectsList, agentId, activeSessionId]);
   const chatProjectId = activeSessionId
     ? (allChatsData?.find((c) => c.id === activeSessionId)?.project_id
@@ -1244,6 +1261,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       }
     } else {
       setDraftComputer(id);
+      draftComputerPickedRef.current = true;
     }
   }, [refreshComputer]);
 
@@ -2110,7 +2128,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           ...(!activeRef.current && draftFoldersRef.current ? { folders: draftFoldersRef.current } : {}),
           ...(!activeRef.current && incognitoRef.current ? { incognito: true } : {}),
           ...(!activeRef.current && draftSandboxRef.current !== null ? { run_in_sandbox: draftSandboxRef.current } : {}),
-          ...(!activeRef.current && draftComputerRef.current ? { computer: draftComputerRef.current } : {}),
+          ...(!activeRef.current && (draftComputerRef.current || draftComputerPickedRef.current)
+            ? { computer: draftComputerRef.current } : {}),
           ...(!activeRef.current && draftProjectRef.current ? { project_id: draftProjectRef.current } : {}),
           ...(!activeSessionId && !incognitoRef.current && draftRunsOn ? { runs_on: draftRunsOn } : {}),
           // Only a switch the person set goes with the message (a new chat's
@@ -2910,7 +2929,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               runsOn={inDeviceGroup && !incognito ? {
                 devices: groupDevices,
                 value: runsOn,
-                onChange: (id) => void changeRunsOn(id),
+                onPick: (computer, id) => void changeChoice(computer, id),
                 runningOn: chatRunsOn?.running_on,
                 disabled: savingChatDevice,
               } : undefined}

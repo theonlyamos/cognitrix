@@ -279,7 +279,7 @@ async def _turn(
             # linked browser or worker coordination. Rebuilding owner defaults on
             # another machine would lose those limits.
             raise AgentChatError('device_context', 'This turn uses permissions or resources specific to this '
-                                 'device. Pick "This device" in Runs on to continue.')
+                                 f'device. To continue, {device_turns.PICK_HERE}.')
         if setup is not None:
             timeout = setup() or timeout
         if run_on:

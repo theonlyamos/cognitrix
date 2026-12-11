@@ -155,6 +155,8 @@ async def test_a_chat_turn_runs_on_the_picked_device_and_streams_back(paired, mo
     assert not _still_relevant({'type': 'approval_request', 'request_id': 'ap-1'}, owner)
     terminal = await turn
     assert asked[0]['session_id'] == 'chat-1' and asked[0]['text'] == 'hi' and asked[0]['reasoning_effort'] == 'high'
+    # Where the tools work goes with the turn: here, the sender's usual computer.
+    assert 'computer' in asked[0] and asked[0]['computer'] is None
     # Idle pings stay between the devices; the rest shows here as it came.
     assert [e['type'] for e in shown] == ['approval_request', 'text']
     assert terminal['type'] == 'turn_complete' and terminal['session_id'] == 'chat-1'
@@ -188,7 +190,8 @@ async def test_a_turn_sent_here_executes_locally_without_changing_its_pin(paired
     sa, sb = paired
     monkeypatch.setattr(service_module, '_service', sb)
     # A valid call runs on its destination even when the persistent pick differs.
-    chat = _chat(sb.engine.owner, runs_on=sa.home.identity().id)
+    chat = _chat(sb.engine.owner, runs_on=sa.home.identity().id, computer='browser-on-c', granted_access=None)
+    monkeypatch.setattr(Session, 'update_one', AsyncMock())
     seen = []
 
     class Run:
@@ -212,9 +215,11 @@ async def test_a_turn_sent_here_executes_locally_without_changing_its_pin(paired
 
     terminal = await calls.OPS['chat_turn'](sa.home.identity().id, {
         'session_id': chat.id, 'agent_id': chat.agent_id, 'history_revision': turns._history_revision(chat),
-        'text': 'hi', 'attended': False, 'caller_limit': '',
+        'text': 'hi', 'attended': False, 'caller_limit': '', 'computer': None,
     }, AsyncMock())
     assert seen == [(True, sa.home.identity().id)]
+    # The sender's usual computer: this device's own pick for the chat isn't used.
+    assert chat.computer is None
     assert terminal['type'] == 'turn_complete' and terminal['reply'] == 'done'
 
 
@@ -225,6 +230,8 @@ async def test_an_offline_device_says_so_instead_of_running(paired, monkeypatch)
     sa.channels.pop(sb.home.identity().id)
     terminal = await turns.forward(sb.home.identity().id, chat, 'hi', lambda e: None)
     assert terminal['type'] == 'error' and 'VPS is offline' in terminal['content']
+    # The way back names the computer chip, not the old Runs on menu.
+    assert 'This Computer in the chat box computer chip' in terminal['content'] and 'Runs on' not in terminal['content']
 
 
 async def test_only_group_devices_can_be_picked_and_a_held_chat_is_busy(paired, monkeypatch):
@@ -317,3 +324,86 @@ async def test_agents_name_another_device_by_name_or_id(paired, monkeypatch):
     with pytest.raises(AgentChatError) as other:
         _group_device('someone-else', 'vps')
     assert other.value.code == 'no_devices'
+
+
+async def test_the_receiver_uses_the_computer_the_sender_picked(paired, monkeypatch):
+    """Picking a device in the computer chip is one choice: the device running the
+    turn doesn't use a computer it saved for the chat itself (a linked browser on
+    a third computer, say)."""
+    from unittest.mock import AsyncMock
+
+    from cognitrix.computer.paired import store
+    from cognitrix.sessions.base import Session
+
+    sa, sb = paired
+    monkeypatch.setattr(service_module, '_service', sb)
+    owner = sb.engine.owner
+    save = AsyncMock()
+    monkeypatch.setattr(Session, 'update_one', save)
+    lent = {'dev:' + sa.home.identity().id: SimpleNamespace(id='dev:' + sa.home.identity().id, client='device')}
+
+    async def device_of(user_id, device_id):
+        return lent.get(device_id)
+
+    monkeypatch.setattr(store, 'device_of', device_of)
+    chat = _chat(owner, computer='browser-on-c', granted_access={'sites': ['example.com'], 'tools': ['x']})
+    await turns._follow_computer(chat, owner, None)
+    assert chat.computer is None and chat.granted_access == {'tools': ['x']}
+    save.assert_awaited_once_with({'id': 'chat-1'}, {'computer': None, 'granted_access': {'tools': ['x']}})
+
+    # This device lent to the sender is this device's usual computer here.
+    chat = _chat(owner, computer=None, granted_access=None)
+    save.reset_mock()
+    await turns._follow_computer(chat, owner, 'dev:' + sb.home.identity().id)
+    assert chat.computer is None
+    save.assert_not_awaited()
+    # Another device of the group, lent here too, is kept; a browser known only there is not.
+    await turns._follow_computer(chat, owner, 'dev:' + sa.home.identity().id)
+    assert chat.computer == 'dev:' + sa.home.identity().id
+    await turns._follow_computer(chat, owner, 'browser-on-a')
+    assert chat.computer is None
+
+
+async def test_the_computer_chip_saves_the_computer_and_device_together(paired, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from fastapi import HTTPException
+
+    from cognitrix.api.routes import devices, sessions
+    from cognitrix.computer.paired import store
+    from cognitrix.sessions.base import Session
+
+    sa, sb = paired
+    monkeypatch.setattr(service_module, '_service', sa)
+    owner = sa.engine.owner
+    ctx = SimpleNamespace(user=SimpleNamespace(id=owner))
+    chat = Session(id='chat-1', user_id=owner, agent_id='agent-1', computer='pc-1')
+    monkeypatch.setattr(sessions, '_load_authorized_session', AsyncMock(return_value=(None, chat)))
+    save = AsyncMock()
+    monkeypatch.setattr(Session, 'update_one', save)
+
+    async def device_of(user_id, device_id):
+        return SimpleNamespace(id=device_id, client='pc') if device_id == 'pc-1' else None
+
+    monkeypatch.setattr(store, 'device_of', device_of)
+    vps = sb.home.identity().id
+    # The device alone is refused while a PC is picked, and nothing is saved.
+    with pytest.raises(HTTPException):
+        await devices.put_runs_on(chat.id, devices.RunsOnBody(device=vps), ctx)
+    save.assert_not_awaited()
+    # Both in one request: the PC is cleared and the chat runs on the VPS.
+    view = await devices.put_runs_on(chat.id, devices.RunsOnBody(device=vps, computer=None), ctx)
+    assert view['runs_on'] == vps and view['computer'] is None
+    assert chat.computer is None and chat.runs_on == vps
+    # A PC with another device is refused as a whole: the device stays as it was.
+    save.reset_mock()
+    with pytest.raises(HTTPException):
+        await devices.put_runs_on(chat.id, devices.RunsOnBody(device=vps, computer='pc-1'), ctx)
+    save.assert_not_awaited()
+    assert chat.computer is None
+    # Back to a PC: runs where messages are sent from again.
+    view = await devices.put_runs_on(chat.id, devices.RunsOnBody(device=None, computer='pc-1'), ctx)
+    assert view == {**view, 'runs_on': None, 'computer': 'pc-1'}
+    with pytest.raises(HTTPException) as missing:
+        await devices.put_runs_on(chat.id, devices.RunsOnBody(device=None, computer='gone'), ctx)
+    assert missing.value.status_code == 404

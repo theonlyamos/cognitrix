@@ -120,8 +120,8 @@ describe('Home edit and regenerate', () => {
 });
 
 describe('Home chat device selection', () => {
-  // The computer chip names the device running the chat only when it isn't this one.
-  const HERE = /^Computer: [^·]+$/;
+  // The computer chip names the device running the chat instead of the usual computer.
+  const HERE = /^Computer: (Sandbox|This Computer)$/;
   const route = '/devices/chats/c1/runs-on';
   const devices = [
     { id: 'laptop', name: 'Laptop', this: true, online: true },
@@ -149,7 +149,7 @@ describe('Home chat device selection', () => {
 
   it('starts a fresh chat on the sending device after viewing a remote chat', async () => {
     openWithTarget('remote');
-    await screen.findByRole('button', { name: /^Computer: Remote · / });
+    await screen.findByRole('button', { name: /^Computer: Remote$/ });
     await userEvent.click(screen.getByRole('link', { name: 'Start a fresh chat' }));
     await screen.findByRole('button', { name: HERE });
     await userEvent.type(screen.getByLabelText('Message the agent'), 'fresh draft{enter}');
@@ -172,9 +172,9 @@ describe('Home chat device selection', () => {
   it('clears a removed pin even when only this device remains in the group', async () => {
     apiPut.mockResolvedValue({ data: { runs_on: null, running_on: null } });
     openWithTarget('removed', [devices[0]]);
-    await userEvent.click(await screen.findByRole('button', { name: /^Computer: Removed device · / }));
-    await userEvent.click(screen.getByRole('menuitemradio', { name: /This device/ }));
-    expect(apiPut).toHaveBeenCalledWith(route, { device: null });
+    await userEvent.click(await screen.findByRole('button', { name: /^Computer: Removed device$/ }));
+    await userEvent.click(screen.getByRole('menuitemradio', { name: /^(Sandbox|This Computer)/ }));
+    expect(apiPut).toHaveBeenCalledWith(route, { device: null, computer: null });
     await screen.findByRole('button', { name: HERE });
     await userEvent.type(screen.getByLabelText('Message the agent'), 'continue locally{enter}');
     await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/agents/chat', expect.objectContaining({ session_id: 'c1' })));
@@ -187,7 +187,7 @@ describe('Home chat device selection', () => {
     await waitFor(() => expect(apiGet).toHaveBeenCalledWith(route));
     await userEvent.click(await screen.findByRole('button', { name: HERE }));
     await userEvent.click(screen.getByRole('menuitemradio', { name: /Remote/ }));
-    expect(apiPut).toHaveBeenCalledWith(route, { device: 'remote' });
+    expect(apiPut).toHaveBeenCalledWith(route, { device: 'remote', computer: null });
     const composer = screen.getByLabelText('Message the agent');
     await userEvent.type(composer, 'keep this{enter}');
     expect(apiPost).not.toHaveBeenCalledWith('/agents/chat', expect.anything());
@@ -196,6 +196,32 @@ describe('Home chat device selection', () => {
     await userEvent.type(composer, '{enter}');
     expect(composer).toHaveValue('keep this');
     expect(apiPost).not.toHaveBeenCalledWith('/agents/chat', expect.anything());
+  });
+
+  it('lets a pick of the usual computer clear a failed device save, and sends after it', async () => {
+    apiPut.mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue({ data: { runs_on: null, running_on: null, computer: null } });
+    openWithTarget(null);
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith(route));
+    await userEvent.click(await screen.findByRole('button', { name: HERE }));
+    await userEvent.click(screen.getByRole('menuitemradio', { name: /Remote/ }));
+    expect(await screen.findByRole('alert')).toBeVisible();
+    await userEvent.click(screen.getByRole('button', { name: HERE }));
+    await userEvent.click(screen.getByRole('menuitemradio', { name: /^(Sandbox|This Computer)/ }));
+    await waitFor(() => expect(apiPut).toHaveBeenLastCalledWith(route, { device: null, computer: null }));
+    await userEvent.type(screen.getByLabelText('Message the agent'), 'here then{enter}');
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/agents/chat', expect.objectContaining({ session_id: 'c1' })));
+  });
+
+  it('sends a new chat\'s device pick with an explicit usual computer', async () => {
+    localStorage.setItem('chatSession:agent-1', '');
+    openWithTarget(null);
+    await userEvent.click(await screen.findByRole('button', { name: HERE }));
+    await userEvent.click(screen.getByRole('menuitemradio', { name: /Remote/ }));
+    await userEvent.type(screen.getByLabelText('Message the agent'), 'over there{enter}');
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/agents/chat',
+      expect.objectContaining({ runs_on: 'remote', computer: null })));
+    expect(apiPut).not.toHaveBeenCalled();
   });
 
   it('abandons a waiting send when the person switches to a new chat', async () => {

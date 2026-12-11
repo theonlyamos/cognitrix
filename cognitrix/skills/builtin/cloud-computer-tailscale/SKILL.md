@@ -14,7 +14,7 @@ args:
     default: not named yet (ask which provider and Linux distribution)
 tags: [tailscale, tailnet, vps, cloud, vm, pair, computer, devices, ssh]
 category: setup
-version: "3.3.1"
+version: "3.3.2"
 author: cognitrix
 safety:
   risk-level: low
@@ -222,11 +222,13 @@ this device as a computer**:
 ## 5. Use it
 
 The person picks the machine with the computer chip in the chat box on any of their devices; the sandbox
-stays the default. Agents can use it by themselves too: Start Chat with `computer` set to the machine's
-name starts a chat that works there and reports back, and Manage Paired Computers `use` switches the
-current chat to it from the next turn. The machine's own folders and switches still apply.
+stays the default. Picking it runs the chat on the machine itself: its tools work in the machine's
+sandbox while the chat box's Sandbox switch is on, and on the machine (the agent's folders there) when
+it's off. The folders and switches shared above are for chats that keep running on another device:
+agents use them with Start Chat (`computer` set to the machine's name, a chat that works there and
+reports back) and Manage Paired Computers `use` (the current chat, from the next turn).
 
-To check it works, start a chat on it that runs something harmless, like `uname -a` and `df -h` in a
+To check lending works, have an agent start a chat on it that runs something harmless, like `uname -a` and `df -h` in a
 shared folder.
 
 - **Offline:** the machine is a computer only while it is online and connected to the device the chat
@@ -241,8 +243,8 @@ shared folder.
 
 Agents browse on this machine in Google Chrome, through the Cognitrix browser extension linked to the
 machine's own Cognitrix (docs/browser-extension.md, "Let an agent work in a tab"). A linked browser
-belongs to the install it is linked to: chats that run on this machine (the chat's **Runs on** chip set
-to it, or a task whose home device it is) can use it; chats running on the person's other devices can't.
+belongs to the install it is linked to: chats that run on this machine (the machine picked in the chat's computer
+chip, or a task whose home device it is) can use it; chats running on the person's other devices can't.
 A VM has no screen, so Chrome runs on a virtual one (Xvfb), always on, and the person sees it over VNC
 through the tailnet when they want to watch or step in.
 
@@ -412,7 +414,8 @@ agent's settings; **Always allow** only remembers the start of a command for tha
 - `Connection refused` / timeouts: `tailscale status` on both sides, `tailscale ping <device>`, the
   tailnet policy (port 48215), and that Cognitrix runs on the device showing the code.
 - The code is refused: it expired or was used. Show a new one.
-- The machine isn't in the computer chip: it lends nothing until a folder is shared and a switch is on
-  there, and it shows only while it is online and syncing with the device the chat runs on.
-- Agents can't see the machine's Chrome: the chat runs on another device. Set the chat's Runs on chip
-  to the machine.
+- The machine isn't in the computer chip: it's listed once it is in the person's device group (offline
+  ones show as offline). Lending needs a shared folder and a switch on there, and works only while it is
+  online and syncing with the device the chat runs on.
+- Agents can't see the machine's Chrome: the chat runs on another device. Pick the machine in the chat's
+  computer chip.

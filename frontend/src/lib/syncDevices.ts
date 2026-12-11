@@ -104,14 +104,16 @@ export const devicesApi = {
   remove: async (id: string) => (await api.delete<DevicesStatus>(`/devices/${encodeURIComponent(id)}`)).data,
   computer: async () => (await api.get<LentComputer>('/devices/computer')).data,
   setComputer: async (body: Partial<LentComputer>) => (await api.put<LentComputer>('/devices/computer', body)).data,
-  /** Which device runs a chat's turns ("Runs on"), and one running a turn of it now. */
+  /** Which device runs a chat's turns (picked in the computer chip), and one running a turn of it now. */
   runsOn: async (sessionId: string) => {
     await pendingRunsOnSave(sessionId)?.catch(() => {});
     return (await api.get<RunsOn>(`/devices/chats/${encodeURIComponent(sessionId)}/runs-on`)).data;
   },
-  setRunsOn: async (sessionId: string, device: string | null) => {
+  /** ``computer`` (the computer chip's one pick): the chat's computer saved in the same request. */
+  setRunsOn: async (sessionId: string, device: string | null, computer?: string | null) => {
     const save = async () => (await api.put<RunsOn>(
-      `/devices/chats/${encodeURIComponent(sessionId)}/runs-on`, { device },
+      `/devices/chats/${encodeURIComponent(sessionId)}/runs-on`,
+      computer === undefined ? { device } : { device, computer },
     )).data;
     const previous = pendingRunsOnSave(sessionId);
     const pending = previous ? previous.then(save, save) : save();
@@ -129,4 +131,6 @@ export interface RunsOn {
   runs_on: string | null;
   running_on: string | null;
   running_on_name: string | null;
+  /** The chat's computer, when it was saved in the same request. */
+  computer?: string | null;
 }

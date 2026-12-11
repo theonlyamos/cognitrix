@@ -779,12 +779,13 @@ class SSEManager:
                     session.run_in_sandbox = bool(action['run_in_sandbox'])
                 # A paired PC picked before the first message (checked against
                 # the owner on every turn, cognitrix/computer/paired/turn.py).
-                if session is not None and not requested_sid and action.get('computer'):
-                    session.computer = str(action['computer'])
+                # null: the usual computer was picked, over the project's.
+                if session is not None and not requested_sid and 'computer' in action:
+                    session.computer = str(action['computer']) if action['computer'] else None
                 # Project team on or off (cognitrix/projects/team.py): only in a project.
                 if apply_team_choice(session, action.get('project_team')) and requested_sid:
                     await Session.update_one({'id': str(session.id)}, {'project_team': session.project_team})
-                # The device of the person's group this chat runs on ("Runs on").
+                # The device of the person's group this chat runs on (picked in the computer chip).
                 if session is not None and 'runs_on' in action:
                     from cognitrix.devices import turns as device_turns
 
@@ -834,15 +835,15 @@ class SSEManager:
                 # Files kept from an earlier message are on this device only.
                 terminal = {'type': 'error', 'session_id': session.id, 'content': (
                     f'Files from an earlier message can\'t be sent to {device_turns.name_of(run_on)}. '
-                    'Attach them again, or pick "This device" in Runs on.')}
+                    f'Attach them again, or {device_turns.PICK_HERE}.')}
                 return
             if run_on and action.get('execution_mode') == 'task':
                 terminal = {'type': 'error', 'session_id': session.id, 'content': (
-                    'Tasks are created on this device. Pick "This device" in Runs on to start a task.')}
+                    f'Tasks are created on this device. To start a task, {device_turns.PICK_HERE}.')}
                 return
             if run_on and getattr(session, 'computer', None):
                 terminal = {'type': 'error', 'session_id': session.id, 'content': (
-                    'The paired computer is set on this device. Clear it or pick "This device" in Runs on.')}
+                    f'A computer of this device is picked for this chat too. {device_turns.PICK_HERE_SENTENCE}')}
                 return
             # This turn takes over anything an earlier one left unread.
             session.pending_messages = None
