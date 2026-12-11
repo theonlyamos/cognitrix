@@ -74,19 +74,35 @@ another one.
 ### From a terminal
 
 On a machine without the desktop app (a VM or server set up with pip or uv),
-pair with `cognitrix pair` while Cognitrix isn't running there:
+pair with `cognitrix pair`. With the engine download (or the desktop app's
+engine) the command is `cognitrix-engine pair`; it takes the same arguments.
 
 ```
 cognitrix pair                                 # show a code here, allow the device that uses it
 cognitrix pair 192.168.1.20:48215 K7QF-29XM    # join the group of the device showing that code
 cognitrix pair ADDRESS CODE --fresh            # join, replacing what's here with the group's
 cognitrix pair --status                        # this device and its group
+cognitrix pair --leave                         # take this device out of its group
 ```
 
-Both ends show the check number as above. While Cognitrix runs on that
-machine, the command refuses and you pair in its Settings › Devices instead
-(it tells by a lock the running app holds, so it also notices an app that
-isn't in a group yet). `--status` only reads, so it works either way.
+Both ends show the check number as above. It works whether or not Cognitrix
+is running on that machine:
+
+- **Cognitrix is running** (a service on a server, or the app): the command
+  asks it to pair, so the service keeps running and keeps the group. The
+  running app listens for this on `127.0.0.1` only, and the command finds it
+  through `control.json` in the devices folder (`~/.cognitrix/devices`), which
+  only that account can read. So run the command as the same account the
+  service runs as (for example `sudo -u cognitrix cognitrix-engine pair ...`).
+  A version from before this, or one running as another account, can't be
+  asked: the command says so, and you pair in its Settings › Devices instead.
+- **Cognitrix isn't running**: the command runs device sync itself while it
+  pairs, then ends. Start Cognitrix afterwards and it keeps syncing.
+
+`--leave` asks first (`--yes` skips the question), tells the devices that are
+online, and names the ones that weren't so you can remove this device there.
+What is on this device stays. It also forgets a group this device was removed
+from, so it can join another one. `--status` only reads.
 
 Without `--yes` the command asks you to allow the device that used the code;
 where nobody can answer (a script), it allows nothing. While the command runs

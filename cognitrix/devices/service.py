@@ -141,6 +141,10 @@ class DeviceSync:
         # ``cognitrix pair``: this process only pairs and syncs, then ends, so
         # it takes no work from the other devices (devices/cli.py).
         self.pairing_only = False
+        # The app answers ``cognitrix pair`` run in a terminal here while it
+        # runs (devices/control.py). Off for test services on their own database.
+        self.serve_control = db_path is None
+        self._control: Any = None
 
     # -- life ------------------------------------------------------------------
 
@@ -171,6 +175,8 @@ class DeviceSync:
             # Still started: the app must not lose sync to a stray command.
             logger.warning("Another Cognitrix process is syncing this install's devices; "
                            'two at once can miss changes until the next start.')
+        elif self.serve_control and not self.pairing_only:
+            await self._start_control()
         try:
             self.db_path()
         except DeviceError as exc:
@@ -265,8 +271,22 @@ class DeviceSync:
         for peer, channel in list(self.channels.items()):
             await self._close_channel(peer, channel)
         await self._stop_listener()
+        if self._control is not None:
+            control, self._control = self._control, None
+            await control.stop()
         self._started = False
         self._run_lock.release()
+
+    async def _start_control(self) -> None:
+        from cognitrix.devices.control import ControlServer
+
+        control = ControlServer(self)
+        try:
+            await control.start()
+        except Exception:  # noqa: BLE001 - pairing from a terminal is extra; sync goes on without it
+            logger.exception('`pair` from a terminal will not reach this app')
+            return
+        self._control = control
 
     def _settings(self) -> dict[str, Any]:
         return self.home.settings()

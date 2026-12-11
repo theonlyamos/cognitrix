@@ -155,11 +155,12 @@ instead of assuming it worked.
 
 ## 2. Join the device group
 
-Pairing needs Cognitrix stopped on the machine (it uses the sync port itself while it runs).
+Pairing works whether Cognitrix runs on the machine or not: a running engine (the service in step 3)
+does the pairing itself when `cognitrix-engine pair` runs as the same user. Older engines can't be
+asked: stop the service first there.
 
 1. On a device already in the person's group, they open **Settings › Devices › Show a pairing code**
-   (it lasts 10 minutes and works once), or run `cognitrix pair` in a terminal there while Cognitrix
-   isn't running. It shows the code and the addresses to use; pick the tailnet one
+   (it lasts 10 minutes and works once), or run `cognitrix pair` in a terminal there. It shows the code and the addresses to use; pick the tailnet one
    (`<device>.<tailnet>.ts.net:48215` or its `100.x` address).
 2. On the machine, as the agents' user, the person runs:
    ```
@@ -172,6 +173,7 @@ Pairing needs Cognitrix stopped on the machine (it uses the sync port itself whi
    first device (or answers `y` where `cognitrix pair` shows the code).
 
 `cognitrix-engine pair --status` on the machine shows the device and its group.
+`cognitrix-engine pair --leave` takes it out of the group again (a stale group, or to join another).
 
 ## 3. Keep it running
 

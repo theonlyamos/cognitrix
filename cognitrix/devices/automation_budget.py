@@ -64,7 +64,10 @@ def prepare_group(engine, group_id):
         # it already transferred grants before its first peer connects.
         db.execute('CREATE TABLE IF NOT EXISTS automation_budget_group_history '
                    '(group_id TEXT, owner_id TEXT, id TEXT, task_id TEXT, predecessor TEXT, issuer TEXT, '
-                   'successor TEXT, ready_at REAL, received_at INTEGER DEFAULT (unixepoch()), '
+                   # strftime, not unixepoch(): that needs SQLite 3.38, and
+                   # Linux builds (Ubuntu 22.04) carry 3.37.
+                   'successor TEXT, ready_at REAL, '
+                   "received_at INTEGER DEFAULT (CAST(strftime('%s','now') AS INTEGER)), "
                    'PRIMARY KEY(group_id,owner_id,id))')
         db.execute('CREATE TRIGGER IF NOT EXISTS automation_remember_handoff AFTER INSERT ON automation_budget_handoffs '
                    'BEGIN INSERT OR IGNORE INTO automation_budget_group_history '
