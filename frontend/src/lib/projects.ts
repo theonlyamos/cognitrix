@@ -17,6 +17,22 @@ export interface ProjectChat {
   archived: boolean;
   message_count: number;
   updated_at: string;
+  /** 'running' while a turn runs, 'waiting' while it waits on the person (approval or question). */
+  state?: '' | 'running' | 'waiting';
+}
+
+/** An approval or question one of the project's chats is waiting on the person for. */
+export interface ProjectWaiting {
+  id: string;
+  kind: 'approval' | 'question';
+  session_id: string;
+  chat_title: string;
+  tool_name: string;
+  agent_name: string;
+  risk_level: string;
+  created_at: string | null;
+  /** On the projects list: whose chat it is. */
+  project_id?: string;
 }
 
 export interface ProjectTask {
@@ -46,6 +62,10 @@ export interface Project {
   /** On the list: how many chats, and when one last changed. */
   chats?: number | ProjectChat[];
   last_active?: string;
+  /** On the list: chats running now. */
+  running?: number;
+  /** On the list: how many chats wait on the person; on one project: what they wait for. */
+  waiting?: number | ProjectWaiting[];
   /** On one project. */
   tasks?: ProjectTask[];
 }
@@ -87,6 +107,12 @@ export function projectSwatch(project: Pick<Project, 'color'>): string {
 export async function listProjects(archived = false): Promise<Project[]> {
   const { data } = await api.get<{ projects: Project[] }>(`/projects${archived ? '?archived=true' : ''}`);
   return data?.projects ?? [];
+}
+
+/** The projects with everything their chats are waiting on the person for. */
+export async function listProjectsWithWaiting(archived = false): Promise<{ projects: Project[]; waiting: ProjectWaiting[] }> {
+  const { data } = await api.get<{ projects: Project[]; waiting?: ProjectWaiting[] }>(`/projects${archived ? '?archived=true' : ''}`);
+  return { projects: data?.projects ?? [], waiting: data?.waiting ?? [] };
 }
 
 export async function getProject(id: string): Promise<Project> {
@@ -149,3 +175,10 @@ export function computerLabel(project: Project, devices: PairedDevice[]): { labe
   return { label: device?.name || tr('ui.projects.pairedPc'), pc: true };
 }
 
+
+/** One line on what a chat waits for: "Coder wants to use Bash" or "A question for you in Fix the cart". */
+export function waitingText(w: ProjectWaiting): string {
+  if (w.kind === 'question') return tr('ui.projects.waitingQuestion', { chat: w.chat_title || tr('ui.projects.untitled') });
+  if (w.agent_name && w.tool_name) return tr('ui.projects.waitingApproval', { agent: w.agent_name, tool: w.tool_name });
+  return tr('ui.projects.waitingApprovalIn', { chat: w.chat_title || tr('ui.projects.untitled') });
+}

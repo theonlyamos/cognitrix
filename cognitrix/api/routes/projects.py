@@ -3,11 +3,13 @@ instructions, agents, folders, knowledge, memories and a computer.
 
 Browser sessions only.
 
-    GET    /projects                         the person's projects (?archived=true for archived ones)
+    GET    /projects                         the person's projects (?archived=true for archived ones),
+                                             each with chats, last_active, running and waiting counts
     POST   /projects                         create {name, description?, instructions?, color?, agents?,
                                              folders?, knowledge?, computer?, pc_folders?, use_account_memory?,
                                              watch_prs?}
-    GET    /projects/{id}                    one project with its chats and tasks
+    GET    /projects/{id}                    one project with its chats (each with a state) and tasks,
+                                             plus waiting: approvals and questions its chats are waiting on
     PATCH  /projects/{id}                    change any of the fields above, pinned, archived
     DELETE /projects/{id}                    remove it (?delete_chats=true also deletes its chats)
     PUT    /projects/chats/{session_id}      move a chat {project_id | null}
@@ -81,10 +83,122 @@ class MemoryBody(BaseModel):
     content: str
 
 
-async def _chats_of(user_id: str, project_id: str) -> list[dict[str, Any]]:
+def _run_key(ctx: AuthContext) -> str:
+    """The key chat runs, approvals and questions are kept under (as in routes/sessions.py)."""
+    return str(getattr(ctx.user, 'id', None) or getattr(ctx.user, 'email', 'anon'))
+
+
+def _running_now(run_key: str) -> set[str]:
+    """The caller's chats with a turn running now: one look at the run registry per request."""
+    from cognitrix.sessions import runs as chat_runs
+
+    try:
+        return {run.session_id for run in chat_runs.active_runs(run_key)}
+    except Exception:
+        logger.debug('Could not read running chats', exc_info=True)
+        return set()
+
+
+def _prompt(kind: str, request_id: str, session_id: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    extra = extra or {}
+    return {
+        'id': request_id, 'kind': kind, 'session_id': session_id,
+        'tool_name': str(extra.get('tool_name') or ''), 'agent_name': str(extra.get('agent_name') or ''),
+        'risk_level': str(extra.get('risk_level') or ''), 'created_at': extra.get('created_at'),
+    }
+
+
+def _waiting(run_key: str, session_ids: set[str], running: set[str]) -> dict[str, list[dict[str, Any]]]:
+    """Approvals and questions each of these chats is waiting on the person for.
+
+    Only for chats the caller owns (the ids come from their own chat index).
+    Covers what the Inbox shows: chat approvals, questions (found by their
+    chat, not the page's stream id), and prompts a turn running on another
+    of the person's devices asked (kept in its mirror run here)."""
+    out: dict[str, list[dict[str, Any]]] = {}
+    if not session_ids:
+        return out
+    seen: set[tuple[str, str]] = set()
+
+    def add(item: dict[str, Any]) -> None:
+        key = (item['kind'], item['id'])
+        if key not in seen:
+            seen.add(key)
+            out.setdefault(item['session_id'], []).append(item)
+
+    try:
+        from cognitrix.safety import approval_gate
+
+        for request_id, entry in list(approval_gate._WEB_PENDING.items()):
+            session_id = str(entry.get('session_id') or '')
+            future = entry.get('future')
+            if session_id not in session_ids or (future is not None and future.done()):
+                continue
+            add(_prompt('approval', request_id, session_id, entry))
+    except Exception:
+        logger.debug('Could not read waiting approvals', exc_info=True)
+    try:
+        from cognitrix.questions import broker
+
+        for pending in list(broker._PENDING.values()):
+            session_id = str(pending.context.session_id or '')
+            if (str(pending.context.user_key) != run_key or session_id not in session_ids
+                    or pending.future.done()):
+                continue
+            add(_prompt('question', pending.request_id, session_id))
+    except Exception:
+        logger.debug('Could not read waiting questions', exc_info=True)
+    try:
+        from cognitrix.devices.turns import pending_remote
+        from cognitrix.sessions import runs as chat_runs
+
+        for session_id in running & session_ids:
+            run = chat_runs.get_run(run_key, session_id)
+            for event in list(run.events if run is not None else ()):
+                kind = str(event.get('type') or '').removesuffix('_request')
+                request_id = str(event.get('request_id') or '')
+                if kind in ('approval', 'question') and request_id and pending_remote(run_key, kind, request_id):
+                    add(_prompt(kind, request_id, session_id, event))
+    except Exception:
+        logger.debug('Could not read prompts from other devices', exc_info=True)
+    return out
+
+
+def _worker_of(row: Any) -> bool:
+    """A swarm worker's or arena contender's chat: these open from their lead chat or match."""
+    started = getattr(row, 'started_by', None) or {}
+    return bool(started.get('swarm_id') or started.get('arena_id'))
+
+
+def _lead_of(row: Any) -> str:
+    """The chat a swarm worker reports to, where its card (and so its prompts) open."""
+    started = getattr(row, 'started_by', None) or {}
+    return str(started.get('session_id') or '') if started.get('swarm_id') else ''
+
+
+def _chat_state(session_id: str, waiting: dict[str, list[dict[str, Any]]], running: set[str]) -> str:
+    """One rule for the list and a project page: a chat waiting on the person isn't counted as running."""
+    if session_id in waiting:
+        return 'waiting'
+    return 'running' if session_id in running else ''
+
+
+def _fold_workers(waiting: dict[str, list[dict[str, Any]]], lead: dict[str, str]) -> None:
+    """Move a swarm worker's prompts onto its lead chat, which is where the person can open them."""
+    for worker, parent in lead.items():
+        items = waiting.pop(worker, None)
+        if items:
+            waiting.setdefault(parent, []).extend({**item, 'session_id': parent, 'worker_session_id': worker}
+                                                  for item in items)
+
+
+async def _chats_of(user_id: str, project_id: str, leads: dict[str, str] | None = None) -> list[dict[str, Any]]:
     from cognitrix.sessions.index import KIND_AGENT, KIND_TEAM, ChatIndex
 
     rows = await ChatIndex.find({'user_id': str(user_id), 'project_id': str(project_id)}) or []
+    if leads is not None:
+        leads.update({row.session_id: _lead_of(row) for row in rows if _lead_of(row)})
+    rows = [row for row in rows if not _worker_of(row)]
     chats = [{
         'id': row.session_id,
         'title': row.custom_title or row.title,
@@ -119,14 +233,40 @@ async def list_projects(archived: bool = False, ctx: AuthContext = Depends(jwt_o
     rows = await store.projects_of(owner, archived=archived)
     from cognitrix.sessions.index import ChatIndex
 
+    run_key = _run_key(ctx)
+    running = _running_now(run_key)
+    empty = {'chats': 0, 'last_active': '', 'running': 0, 'waiting': 0}
     counts: dict[str, dict[str, Any]] = {}
+    project_of: dict[str, str] = {}
+    titles: dict[str, str] = {}
+    leads: dict[str, str] = {}
     for row in await ChatIndex.find({'user_id': owner}) or []:
         if not row.project_id or row.incognito or row.archived:
             continue
-        entry = counts.setdefault(row.project_id, {'chats': 0, 'last_active': ''})
+        if _worker_of(row):
+            if _lead_of(row):
+                leads[row.session_id] = _lead_of(row)
+            continue
+        entry = counts.setdefault(row.project_id, dict(empty))
         entry['chats'] += 1
         entry['last_active'] = max(entry['last_active'], row.changed or '')
-    return {'projects': [store.view(p, counts.get(str(p.id), {'chats': 0, 'last_active': ''})) for p in rows]}
+        project_of[row.session_id] = row.project_id
+        titles[row.session_id] = row.custom_title or row.title
+    leads = {worker: lead for worker, lead in leads.items() if lead in project_of}
+    waiting = _waiting(run_key, set(project_of) | set(leads), running)
+    _fold_workers(waiting, leads)
+    for session_id, project_id in project_of.items():
+        state = _chat_state(session_id, waiting, running)
+        if state:
+            counts[project_id][state] += 1
+    shown = {str(p.id) for p in rows}
+    items: list[dict[str, Any]] = []
+    for session_id, found in waiting.items():
+        if session_id in project_of and project_of[session_id] in shown:
+            items += [{**item, 'project_id': project_of[session_id], 'chat_title': titles.get(session_id, '')}
+                      for item in found]
+    items.sort(key=lambda i: str(i.get('created_at') or ''), reverse=True)
+    return {'projects': [store.view(p, counts.get(str(p.id), dict(empty))) for p in rows], 'waiting': items}
 
 
 @projects_api.post('')
@@ -142,8 +282,19 @@ async def create_project(body: ProjectBody, ctx: AuthContext = Depends(jwt_only)
 async def get_project(project_id: str, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
     row = await _mine(ctx, project_id)
     owner = _owner(ctx)
-    chats = await _chats_of(owner, str(row.id))
-    return store.view(row, {'chats': chats, 'tasks': await _tasks_of(owner, str(row.id))})
+    leads: dict[str, str] = {}
+    chats = await _chats_of(owner, str(row.id), leads)
+    run_key = _run_key(ctx)
+    running = _running_now(run_key)
+    ids = {c['id'] for c in chats}
+    leads = {worker: lead for worker, lead in leads.items() if lead in ids}
+    waiting = _waiting(run_key, ids | set(leads), running)
+    _fold_workers(waiting, leads)
+    titles = {c['id']: c['title'] for c in chats}
+    for chat in chats:
+        chat['state'] = _chat_state(chat['id'], waiting, running)
+    items = [{**item, 'chat_title': titles.get(sid, '')} for sid, rows in waiting.items() for item in rows]
+    return store.view(row, {'chats': chats, 'tasks': await _tasks_of(owner, str(row.id)), 'waiting': items})
 
 
 @projects_api.patch('/{project_id}')
