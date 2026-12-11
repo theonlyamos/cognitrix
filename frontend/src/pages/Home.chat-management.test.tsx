@@ -120,8 +120,8 @@ describe('Home edit and regenerate', () => {
 });
 
 describe('Home chat device selection', () => {
-  // The computer chip names the device running the chat only when it isn't this one.
-  const HERE = /^Computer: [^·]+$/;
+  // The computer chip names the device running the chat instead of the usual computer.
+  const HERE = /^Computer: (Sandbox|This Computer)$/;
   const route = '/devices/chats/c1/runs-on';
   const devices = [
     { id: 'laptop', name: 'Laptop', this: true, online: true },
@@ -149,7 +149,7 @@ describe('Home chat device selection', () => {
 
   it('starts a fresh chat on the sending device after viewing a remote chat', async () => {
     openWithTarget('remote');
-    await screen.findByRole('button', { name: /^Computer: Remote · / });
+    await screen.findByRole('button', { name: /^Computer: Remote$/ });
     await userEvent.click(screen.getByRole('link', { name: 'Start a fresh chat' }));
     await screen.findByRole('button', { name: HERE });
     await userEvent.type(screen.getByLabelText('Message the agent'), 'fresh draft{enter}');
@@ -172,8 +172,8 @@ describe('Home chat device selection', () => {
   it('clears a removed pin even when only this device remains in the group', async () => {
     apiPut.mockResolvedValue({ data: { runs_on: null, running_on: null } });
     openWithTarget('removed', [devices[0]]);
-    await userEvent.click(await screen.findByRole('button', { name: /^Computer: Removed device · / }));
-    await userEvent.click(screen.getByRole('menuitemradio', { name: /This device/ }));
+    await userEvent.click(await screen.findByRole('button', { name: /^Computer: Removed device$/ }));
+    await userEvent.click(screen.getByRole('menuitemradio', { name: /^(Sandbox|This Computer)/ }));
     expect(apiPut).toHaveBeenCalledWith(route, { device: null });
     await screen.findByRole('button', { name: HERE });
     await userEvent.type(screen.getByLabelText('Message the agent'), 'continue locally{enter}');

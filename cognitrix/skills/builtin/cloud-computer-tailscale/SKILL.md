@@ -239,8 +239,8 @@ shared folder.
 
 Agents browse on this machine in Google Chrome, through the Cognitrix browser extension linked to the
 machine's own Cognitrix (docs/browser-extension.md, "Let an agent work in a tab"). A linked browser
-belongs to the install it is linked to: chats that run on this machine (the chat's **Runs on** chip set
-to it, or a task whose home device it is) can use it; chats running on the person's other devices can't.
+belongs to the install it is linked to: chats that run on this machine (the machine picked in the chat's computer
+chip, or a task whose home device it is) can use it; chats running on the person's other devices can't.
 A VM has no screen, so Chrome runs on a virtual one (Xvfb), always on, and the person sees it over VNC
 through the tailnet when they want to watch or step in.
 
@@ -412,5 +412,5 @@ agent's settings; **Always allow** only remembers the start of a command for tha
 - The code is refused: it expired or was used. Show a new one.
 - The machine isn't in the computer chip: it lends nothing until a folder is shared and a switch is on
   there, and it shows only while it is online and syncing with the device the chat runs on.
-- Agents can't see the machine's Chrome: the chat runs on another device. Set the chat's Runs on chip
-  to the machine.
+- Agents can't see the machine's Chrome: the chat runs on another device. Pick the machine in the chat's
+  computer chip.

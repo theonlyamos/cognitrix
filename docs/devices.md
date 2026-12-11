@@ -201,11 +201,13 @@ devices that were offline then are named, so you can remove it on each of them
 
 ## Run a chat on another device
 
-Once you have two devices, the chat box shows **Runs on**. A chat's turns run
-on the device you send the message from, unless you pick another one there:
-then the message goes to that device, which runs the turn with its own
-folders, apps and keys, and its reply shows here as it's written. The chat
-remembers the pick, on every device.
+Once you have two devices, the chat box's computer chip lists your other
+devices next to the sandbox and your paired PCs. A chat's turns run on the
+device you send the message from, unless you pick another device there: then
+the message goes to that device, which runs the turn and works on it with its
+own folders, apps and keys, and its reply shows here as it's written. Picking
+the usual computer or a paired PC runs the chat where you send from again. The
+chat remembers the pick, on every device.
 
 - Connected devices that support remote turns reserve the chat before starting
   work. A disconnected device can work offline after its last known hold
@@ -215,7 +217,7 @@ remembers the pick, on every device.
   when you reopen the chat. Sign-in forms and approvals that require a signed-in
   device tell you which device to open. Mid-turn messages and withdrawals reach
   the device running the turn.
-- If the target is offline before dispatch, you can choose **This device** or
+- If the target is offline before dispatch, you can choose the usual computer or
   wait for it to reconnect. If a connection breaks during a turn, check the
   chat history and any work already done before retrying.
 - Pictures and files you attach go with the message to that device, and the

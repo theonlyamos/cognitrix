@@ -61,44 +61,85 @@ const device = (over: Partial<SyncDevice> = {}): SyncDevice => ({
   id: 'here', name: 'Laptop', platform: 'Linux', version: '0.7', added_at: null, removed_at: null,
   this: true, online: true, synced_at: null, route: '', error: '', to_send: null, ...over,
 });
-const chip = (runsOn: RunsOnChoice) => render(
-  <ComputerChip devices={[]} value={null} onChange={() => {}} usualIsSandbox={false} onPair={() => {}} runsOn={runsOn} />,
+const chip = (runsOn: RunsOnChoice, props: { devices?: PairedDevice[]; value?: string | null; onChange?: (id: string | null) => void } = {}) => render(
+  <ComputerChip devices={props.devices ?? []} value={props.value ?? null} onChange={props.onChange ?? (() => {})} usualIsSandbox={false} onPair={() => {}} runsOn={runsOn} />,
 );
+const vps = (over: Partial<SyncDevice> = {}) => device({ id: 'vps', name: 'VPS', this: false, ...over });
 
-describe('ComputerChip, Runs on', () => {
-  it('leaves Runs on out with no other device in the group', () => {
+describe('ComputerChip, your Cognitrix devices', () => {
+  it('lists no device of the group when there is no other one', () => {
     chip({ devices: [device()], value: null, onChange: () => {} });
     fireEvent.click(screen.getByRole('button', { name: 'Computer: This Computer' }));
+    expect(screen.queryByText(/Chat runs there too/)).not.toBeInTheDocument();
     expect(screen.queryByText('Runs on')).not.toBeInTheDocument();
   });
 
-  it('runs on this device until another is picked, and picks one in the same menu', () => {
+  it('lists the other devices in the one list, and picking one runs the chat there and works on it', () => {
+    const runsOnChange = vi.fn();
     const onChange = vi.fn();
-    chip({ devices: [device(), device({ id: 'vps', name: 'VPS', this: false }),
-      device({ id: 'pc', name: 'Home PC', this: false, online: false })], value: null, onChange });
+    chip({ devices: [device(), vps(), device({ id: 'pc', name: 'Home PC', this: false, online: false })], value: null, onChange: runsOnChange }, { onChange });
     fireEvent.click(screen.getByRole('button', { name: 'Computer: This Computer' }));
-    expect(screen.getByText('Runs on')).toBeInTheDocument();
-    expect(screen.getByRole('menuitemradio', { name: /Laptop/ })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.queryByText('Runs on')).not.toBeInTheDocument();
     expect(screen.getByRole('menuitemradio', { name: /This Computer/ })).toHaveAttribute('aria-checked', 'true');
-    expect(screen.getByRole('menuitemradio', { name: /Home PC.*Offline/ })).toBeEnabled();
-    fireEvent.click(screen.getByRole('menuitemradio', { name: /VPS/ }));
-    expect(onChange).toHaveBeenCalledWith('vps');
+    expect(screen.getByRole('menuitemradio', { name: /Home PC.*Offline.*Chat runs there too/ })).toBeEnabled();
+    fireEvent.click(screen.getByRole('menuitemradio', { name: /VPS.*Online.*Chat runs there too/ }));
+    expect(onChange).toHaveBeenCalledWith(null);
+    expect(runsOnChange).toHaveBeenCalledWith('vps');
   });
 
-  it('names the device running the chat before the computer, and goes back to this one', () => {
+  it('names only the device running the chat, and goes back to this one with the usual computer', () => {
+    const runsOnChange = vi.fn();
     const onChange = vi.fn();
-    chip({ devices: [device(), device({ id: 'vps', name: 'VPS', this: false })], value: 'vps', onChange });
-    const picker = screen.getByRole('button', { name: 'Computer: VPS · This Computer' });
+    chip({ devices: [device(), vps()], value: 'vps', onChange: runsOnChange }, { onChange });
+    const picker = screen.getByRole('button', { name: 'Computer: VPS' });
     expect(picker).toHaveAttribute('title', "This chat's turns run on VPS. Click to change.");
     fireEvent.click(picker);
-    fireEvent.click(screen.getByRole('menuitemradio', { name: /Laptop/ }));
+    expect(screen.getByRole('menuitemradio', { name: /VPS/ })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByRole('menuitemradio', { name: /This Computer/ })).toHaveAttribute('aria-checked', 'false');
+    fireEvent.click(screen.getByRole('menuitemradio', { name: /This Computer/ }));
     expect(onChange).toHaveBeenCalledWith(null);
+    expect(runsOnChange).toHaveBeenCalledWith(null);
   });
 
-  it('explains a saved pin that needs an update and allows clearing or replacing it', () => {
+  it('runs the chat here again when a paired PC is picked', () => {
+    const runsOnChange = vi.fn();
     const onChange = vi.fn();
+    chip({ devices: [device(), vps()], value: 'vps', onChange: runsOnChange }, { devices: [pc()], onChange });
+    fireEvent.click(screen.getByRole('button', { name: 'Computer: VPS' }));
+    fireEvent.click(screen.getByRole('menuitemradio', { name: /Work laptop/ }));
+    expect(onChange).toHaveBeenCalledWith('d1');
+    expect(runsOnChange).toHaveBeenCalledWith(null);
+  });
+
+  it('does not ask to change where the chat runs when it already runs here', () => {
+    const runsOnChange = vi.fn();
+    chip({ devices: [device(), vps()], value: null, onChange: runsOnChange }, { devices: [pc()] });
+    fireEvent.click(screen.getByRole('button', { name: 'Computer: This Computer' }));
+    fireEvent.click(screen.getByRole('menuitemradio', { name: /Work laptop/ }));
+    expect(runsOnChange).not.toHaveBeenCalled();
+  });
+
+  it('lists a device that lends itself once, as the device that runs the chat', () => {
+    const lent = pc({ id: 'dev:vps', name: 'VPS', platform: 'Linux', group: true });
+    chip({ devices: [device(), vps()], value: null, onChange: vi.fn() }, { devices: [lent], value: 'dev:vps' });
+    const picker = screen.getByRole('button', { name: 'Computer: VPS' });
+    fireEvent.click(picker);
+    const rows = screen.getAllByRole('menuitemradio', { name: /VPS/ });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toHaveAttribute('aria-checked', 'true');
+  });
+
+  it('still shows a chat that runs on one device and works on another', () => {
+    chip({ devices: [device(), vps()], value: 'vps', onChange: vi.fn() }, { devices: [pc()], value: 'd1' });
+    fireEvent.click(screen.getByRole('button', { name: 'Computer: VPS · Work laptop' }));
+    expect(screen.getByRole('menuitemradio', { name: /VPS/ })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByRole('menuitemradio', { name: /Work laptop/ })).toHaveAttribute('aria-checked', 'true');
+  });
+
+  it('explains a saved device that needs an update and allows replacing it', () => {
+    const runsOnChange = vi.fn();
     chip({ devices: [device(), device({ id: 'old', name: 'Studio', this: false, supports_calls: false }),
-      device({ id: 'new', name: 'Office', this: false, supports_calls: true })], value: 'old', onChange });
+      device({ id: 'new', name: 'Office', this: false, supports_calls: true })], value: 'old', onChange: runsOnChange });
     const picker = screen.getByRole('button', { name: /Computer: Studio.*Update required/ });
     expect(picker).toHaveAttribute('title', 'Update Cognitrix on Studio to run this chat there.');
     fireEvent.click(picker);
@@ -106,22 +147,19 @@ describe('ComputerChip, Runs on', () => {
     expect(legacy).toBeDisabled();
     expect(legacy).toHaveAttribute('aria-checked', 'true');
     fireEvent.click(legacy);
-    expect(onChange).not.toHaveBeenCalled();
+    expect(runsOnChange).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('menuitemradio', { name: /Office.*Online/ }));
-    expect(onChange).toHaveBeenCalledWith('new');
-    fireEvent.click(picker);
-    fireEvent.click(screen.getByRole('menuitemradio', { name: /Laptop/ }));
-    expect(onChange).toHaveBeenCalledWith(null);
+    expect(runsOnChange).toHaveBeenCalledWith('new');
   });
 
-  it('shows an explicitly pinned local device as this one, without naming it on the chip', () => {
-    chip({ devices: [device({ online: false }), device({ id: 'vps', name: 'VPS', this: false })], value: 'here', onChange: vi.fn() });
-    fireEvent.click(screen.getByRole('button', { name: 'Computer: This Computer' }));
-    expect(screen.getByRole('menuitemradio', { name: /Laptop.*Online/ })).toBeEnabled();
+  it('shows a removed device the chat was set to run on', () => {
+    chip({ devices: [device(), vps()], value: 'gone', onChange: vi.fn() });
+    fireEvent.click(screen.getByRole('button', { name: 'Computer: Removed device' }));
+    expect(screen.getByRole('menuitemradio', { name: /Removed device/ })).toHaveAttribute('aria-checked', 'true');
   });
 
-  it('keeps Runs on choices disabled while a choice saves', () => {
-    chip({ devices: [device(), device({ id: 'vps', name: 'VPS', this: false })], value: null, onChange: vi.fn(), disabled: true });
+  it('keeps the devices disabled while a choice saves', () => {
+    chip({ devices: [device(), vps()], value: null, onChange: vi.fn(), disabled: true });
     fireEvent.click(screen.getByRole('button', { name: 'Computer: This Computer' }));
     expect(screen.getByRole('menuitemradio', { name: /VPS/ })).toBeDisabled();
     expect(screen.getByRole('menuitemradio', { name: /This Computer/ })).toBeEnabled();

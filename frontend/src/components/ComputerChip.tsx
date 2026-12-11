@@ -1,8 +1,7 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { composerBtn, composerPopover, composerWarn } from '@/components/composerStyles';
 import { platformLabel, type PairedDevice } from '@/lib/devices';
-import RunsOnSection from '@/components/RunsOn';
-import { runsOnState, type RunsOnChoice } from '@/lib/runsOn';
+import { availability, runsOnState, type RunsOnChoice } from '@/lib/runsOn';
 import { tr } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 
@@ -38,15 +37,20 @@ interface Props {
   onPair: () => void;
   onOpen?: () => void;
   disabled?: boolean;
-  /** In a device group: which device runs this chat's turns, picked in the same menu. */
+  /** In a device group: which device runs this chat's turns. Picking one of
+   *  those devices in the list runs the chat there and works on it. */
   runsOn?: RunsOnChoice;
 }
+
+/** How one of the person's own Cognitrix devices shows up as a computer (cognitrix/devices/computer.py PREFIX). */
+const GROUP_PREFIX = 'dev:';
 
 /**
  * The composer's computer chip: which computer this chat's commands and files
  * use. The agent's usual one (normally the sandbox), or one of the person's
- * own paired PCs. In a device group the same menu also says which device runs
- * the chat's turns.
+ * own paired PCs. In a device group the person's other Cognitrix devices are
+ * in the same list: picking one runs the chat there too, so there's one choice
+ * to make, not two.
  */
 export default function ComputerChip({ devices, browsers = [], value, onChange, usualIsSandbox, onPair, onOpen, disabled, runsOn }: Props) {
   const [open, setOpen] = useState(false);
@@ -68,22 +72,33 @@ export default function ComputerChip({ devices, browsers = [], value, onChange, 
     };
   }, [open]);
 
-  const usualLabel = usualIsSandbox ? tr('ui.computerChip.sandbox') : tr('ui.computerChip.usualComputer');
-  const offline = !!picked && (!picked.online || picked.paused);
-  const computerLabel = picked ? picked.name : value ? tr('ui.computerChip.unknownPc') : usualLabel;
   const runs = runsOn ? runsOnState(runsOn) : null;
   const showRuns = !!runs?.show;
-  // The device running the turns is named first, only when it isn't this one.
-  const label = showRuns && runs?.elsewhere && runs.label ? `${runs.label} · ${computerLabel}` : computerLabel;
+  // The person's other Cognitrix devices, listed once as devices that run the chat
+  // (not again as lent computers).
+  const groupDevices = showRuns && runs ? runs.others : [];
+  const groupIds = new Set(groupDevices.map((d) => GROUP_PREFIX + d.id));
+  const pcs = devices.filter((d) => !groupIds.has(d.id));
+  // A chat working on one of those devices from here (picked before the two were one).
+  const lentFrom = value?.startsWith(GROUP_PREFIX) ? groupDevices.find((d) => GROUP_PREFIX + d.id === value) ?? null : null;
+  const remote = showRuns && !!runs?.elsewhere;
+  const runningOnId = remote ? runsOn?.value ?? null : null;
+
+  const usualLabel = usualIsSandbox ? tr('ui.computerChip.sandbox') : tr('ui.computerChip.usualComputer');
+  const offline = !!picked && (!picked.online || picked.paused);
+  const computerLabel = picked ? picked.name : lentFrom ? lentFrom.name : value ? tr('ui.computerChip.unknownPc') : usualLabel;
+  // Running elsewhere names that device; a computer is added only when it's another one.
+  const extraComputer = !!value && !(runningOnId && value === GROUP_PREFIX + runningOnId);
+  const label = remote && runs?.label ? (extraComputer ? `${runs.label} · ${computerLabel}` : runs.label) : computerLabel;
   const runsWarn = showRuns && !!runs && (runs.unavailable || runs.removed || !!runs.running);
-  const pickRunsOn = (id: string | null) => {
+  // One pick sets both: where the work happens and which device runs the chat.
+  // Only a device of the group runs the chat elsewhere; everything else runs where you send from.
+  const pick = (computer: string | null, device: string | null = null) => {
     setOpen(false);
-    runsOn?.onChange(id);
+    onChange(computer);
+    if (runsOn && runsOn.value !== device) runsOn.onChange(device);
   };
-  const pick = (id: string | null) => {
-    setOpen(false);
-    onChange(id);
-  };
+  const usualChecked = !value && !remote;
   const item = 'flex min-h-11 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[14px] text-fg hover:bg-panel-2 disabled:opacity-50 disabled:hover:bg-transparent md:min-h-9 md:text-[13px]';
   const sub = 'block text-[12px] text-fg-dim md:text-[11.5px]';
 
@@ -94,45 +109,69 @@ export default function ComputerChip({ devices, browsers = [], value, onChange, 
         aria-haspopup="menu"
         aria-expanded={open}
         disabled={disabled}
-        title={showRuns && runs?.title && (runs.elsewhere || runs.running) ? runs.title : picked
+        title={showRuns && runs?.title && (remote || runs.running) ? runs.title : picked
           ? (offline ? tr('ui.computerChip.nameIsOfflineAgentsCan', { name: picked.name })
             : pickedBrowser ? tr('ui.computerChip.agentsWorkInYourTabs', { name: picked.name })
               : tr('ui.computerChip.commandsAndFilesInThis', { name: picked.name }))
           : tr('ui.computerChip.whichComputerThisChatWorks')}
         aria-label={tr('ui.computerChip.computerLabel', { label })}
         onClick={() => { setOpen((v) => !v); onOpen?.(); }}
-        className={cn(composerBtn, (picked || (showRuns && runs?.elsewhere)) && !offline && !runsWarn && 'text-accent-ink', (offline || runsWarn) && composerWarn)}
+        className={cn(composerBtn, (picked || lentFrom || remote) && !offline && !runsWarn && 'text-accent-ink', (offline || runsWarn) && composerWarn)}
       >
         {/* A computer icon here; the cube is the Sandbox switch's. */}
         {pickedBrowser ? <GlobeIcon /> : <PcIcon />}
         <span className={cn('truncate', label === computerLabel ? 'max-w-[9rem]' : 'max-w-[16rem]')}>{label}</span>
-        {(picked || (showRuns && runs?.elsewhere)) && <span aria-hidden className={cn('h-1.5 w-1.5 flex-none rounded-full', offline || runsWarn ? 'bg-warn-ink' : 'bg-ok')} />}
+        {(picked || lentFrom || remote) && <span aria-hidden className={cn('h-1.5 w-1.5 flex-none rounded-full', offline || runsWarn ? 'bg-warn-ink' : 'bg-ok')} />}
       </button>
       {open && (
         <>
           <div className="fixed inset-0 z-40 bg-black/30 md:hidden" aria-hidden onClick={() => setOpen(false)} />
           <div role="menu" aria-label={tr('ui.computerChip.computerForThisChat')} className={cn(composerPopover, 'md:w-[19rem]')}>
-            {showRuns && runsOn && (
-              <>
-                <div role="group" aria-label={tr('ui.runsOn.whichDeviceRuns')}>
-                  <RunsOnSection choice={runsOn} onPick={pickRunsOn} />
-                </div>
-                <div className="mx-1 my-1 h-px bg-line" />
-              </>
-            )}
             <div className="px-2.5 pb-1 pt-1.5 font-mono text-[10.5px] uppercase tracking-[0.08em] text-fg-dim">{tr('ui.computerChip.workOn')}</div>
-            <button type="button" role="menuitemradio" aria-checked={!value} className={item} onClick={() => pick(null)}>
+            <button type="button" role="menuitemradio" aria-checked={usualChecked} className={item} onClick={() => pick(null)}>
               {usualIsSandbox ? <BoxIcon /> : <PcIcon />}
               <span className="min-w-0 flex-1">{usualLabel}<span className={sub}>{usualIsSandbox ? tr('ui.computerChip.theAgentsOwnComputerSafe') : tr('ui.computerChip.whereThisAgentNormallyWorks')}</span></span>
-              {!value && <Check />}
+              {usualChecked && <Check />}
             </button>
-            {[...devices, ...browsers].map((d, i) => {
-              const isBrowser = i >= devices.length;
+            {runs?.removed && remote && (
+              <button type="button" role="menuitemradio" aria-checked disabled className={cn(item, 'text-fg-dim')}>
+                <PcIcon />
+                <span className="min-w-0 flex-1 truncate">{tr('ui.runsOn.removedDevice')}</span>
+                <Check />
+              </button>
+            )}
+            {groupDevices.map((d) => {
+              const status = availability(d);
+              const checked = runningOnId === d.id || (!remote && value === GROUP_PREFIX + d.id);
+              return (
+                <button
+                  key={d.id}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={checked}
+                  disabled={runsOn?.disabled || status === 'updateRequired'}
+                  className={cn(item, status !== 'online' && 'text-fg-dim')}
+                  onClick={() => pick(null, d.id)}
+                >
+                  <PcIcon />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate">{d.name}</span>
+                    <span className={sub}>
+                      <span aria-hidden className={cn('mr-1.5 inline-block h-1.5 w-1.5 rounded-full align-middle', status === 'online' ? 'bg-ok' : 'bg-fg-dim')} />
+                      {[tr(`ui.runsOn.${status}`), tr('ui.computerChip.chatRunsThere')].join(' · ')}
+                    </span>
+                  </span>
+                  {checked && <Check />}
+                </button>
+              );
+            })}
+            {[...pcs, ...browsers].map((d, i) => {
+              const isBrowser = i >= pcs.length;
               const kind = isBrowser ? tr('ui.computerChip.yourOwnTabs') : platformLabel(d.platform);
               const state = d.paused ? tr('ui.computerChip.paused') : d.online ? tr('ui.computerChip.online') : tr('ui.computerChip.offline');
               return (
                 <Fragment key={d.id}>
-                {isBrowser && i === devices.length && (
+                {isBrowser && i === pcs.length && (
                   <div className="px-2.5 pb-1 pt-2 font-mono text-[10.5px] uppercase tracking-[0.08em] text-fg-dim">{tr('ui.computerChip.yourBrowsers')}</div>
                 )}
                 <button
