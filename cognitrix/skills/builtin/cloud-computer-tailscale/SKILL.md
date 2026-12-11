@@ -111,8 +111,12 @@ instead of assuming it worked.
    `cognitrix pair` and `cognitrix --ui web` wherever this says `cognitrix-engine pair` and
    `cognitrix-engine engine`.
 
-   Updating: run the same install again and restart the service (section 3). The desktop app's own updater
-   isn't used here.
+   Updating: `sudo cognitrix-engine update` installs the newest release (it checks the download, swaps the
+   folder or installs the package, and restarts the service from section 3); `--check` only looks. For
+   daily updates, the person can opt in with `sudo cognitrix-engine update --auto on` (a systemd timer;
+   `--auto off` stops it). Engines before 0.7.26 lack the command: run the same install again once and
+   restart the service. With the Python package it is `cognitrix update`, as the agents' user. See
+   docs/updating.md. The desktop app's own updater isn't used here.
 5. **Install the agents' tools.** Not optional: the machine gets the same tools agents have on their
    sandbox computer (sandbox/desktop/Dockerfile), so the same work runs the same way here. As root:
    - Ubuntu or Debian:

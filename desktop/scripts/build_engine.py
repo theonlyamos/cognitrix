@@ -10,6 +10,7 @@ Cognitrix and PyInstaller installed (`pip install -e . pyinstaller`).
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import subprocess
 import sys
@@ -23,6 +24,21 @@ TARGET = DESKTOP / 'src-tauri' / 'engine'
 def run(cmd: list[str], cwd: Path) -> None:
     print('+', ' '.join(cmd), flush=True)
     subprocess.run(cmd, cwd=cwd, check=True, shell=sys.platform == 'win32' and cmd[0] in ('pnpm', 'npm'))
+
+
+def write_update_pubkey(work: Path) -> None:
+    """Build in the release signing key's public half (UPDATE_PUBLIC_KEY, the
+    same one the desktop updater checks), so `cognitrix-engine update` also
+    checks the signature of what it downloads. Without it, the engine checks
+    only the SHA-256 checksum GitHub lists. The spec picks the file up."""
+    path = work / 'update-pubkey.txt'
+    key = os.environ.get('UPDATE_PUBLIC_KEY', '').strip()
+    work.mkdir(parents=True, exist_ok=True)
+    if key:
+        path.write_text(key + '\n', encoding='utf-8')
+        print('Built in the update signing key', flush=True)
+    elif path.exists():
+        path.unlink()
 
 
 def main() -> int:
@@ -41,6 +57,7 @@ def main() -> int:
          str(ROOT / 'frontend' / 'dist')], ROOT)
 
     work = DESKTOP / 'build'
+    write_update_pubkey(work)
     run([sys.executable, '-m', 'PyInstaller', '--noconfirm', '--clean',
          '--distpath', str(work / 'dist'), '--workpath', str(work / 'pyinstaller'),
          str(DESKTOP / 'cognitrix-engine.spec')], ROOT)
