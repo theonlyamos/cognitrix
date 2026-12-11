@@ -2663,6 +2663,7 @@ const uiEn = {
   "ui.fileChanges.acceptFile": "Accept file",
   "ui.fileChanges.acceptTheRest": "Accept the rest",
   "ui.fileChanges.accepted": "Accepted",
+  "ui.fileChanges.committedNotCopied": "Committed in sandbox · not copied back",
   "ui.fileChanges.acceptedOf": "{accepted} of {total} files accepted",
   "ui.fileChanges.added": "Added",
   "ui.fileChanges.alreadySavedOn": "Already saved on {place}",

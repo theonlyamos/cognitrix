@@ -240,8 +240,9 @@ _COMMIT_MARK = '@@cognitrix-status@@'
 def _sandbox_committed(ws: Any, root: str, paths: list[str]) -> set[str]:
     """Files of a sandbox copy that its own git repository (the folder's
     .git, copied in with it) has committed as they are: the agent committed
-    them there. They leave the changes view; the copy itself keeps them until
-    it is copied back or copied in again."""
+    them there. They stay in the changes view, marked committed, until Copy
+    back takes them to the person's computer: a commit in the sandbox isn't
+    on the computer yet."""
     if not root or not paths:
         return set()
     quoted = ' '.join(shlex.quote(p) for p in paths[:MAX_FILES])
@@ -274,9 +275,6 @@ def _sandbox_source(ws: Any, name: str, reviews: dict[str, set[str]]) -> dict | 
     if not changed:
         return None
     committed = _sandbox_committed(ws, out.get('path') or '', [f['path'] for f in changed[:MAX_FILES]])
-    changed = [f for f in changed if f['path'] not in committed]
-    if not changed:
-        return None
     key = f'{SANDBOX}:{name}'
     by_path = d.parse_git_patch(out.get('patch') or '')
     files = []
@@ -287,8 +285,10 @@ def _sandbox_source(ws: Any, name: str, reviews: dict[str, set[str]]) -> dict | 
         # The patch is capped, so a file's hunks can stop part way: only
         # whole ones can be put back.
         whole = bool(hunks) and d.counts(hunks) == (int(f.get('added') or 0), int(f.get('removed') or 0))
-        files.append(_file_entry(path, path, f.get('status') or 'modified', hunks, reviews.get(f'{key}|{path}', set()),
-                                 binary=binary, too_big=not binary and not whole))
+        entry = _file_entry(path, path, f.get('status') or 'modified', hunks, reviews.get(f'{key}|{path}', set()),
+                            binary=binary, too_big=not binary and not whole)
+        entry['committed'] = path in committed
+        files.append(entry)
     return {'key': key, 'kind': SANDBOX, 'project': name, 'label': 'Sandbox copy', 'root': out.get('path') or '',
             'source': out.get('source') or '', 'files': files}
 

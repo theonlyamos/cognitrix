@@ -25,6 +25,8 @@ export interface ChangedFile {
   hunks: Hunk[];
   accepted: string[];
   state: 'accepted' | 'pending';
+  /** Sandbox: committed in the copy's own git, not copied back yet. */
+  committed?: boolean;
 }
 
 export interface ChangeSource {
