@@ -21,9 +21,9 @@ const app = (over: Record<string, unknown>) => ({
 
 const LIST = { runtime: 'sandbox', apps: [app({}), app({ id: 'a2', slug: 'okr-x', title: 'OKR tracker', status: 'asleep', access: 'workspace' })] };
 
-function show() {
+function show(entry = '/apps?tab=apps') {
   return render(
-    <MemoryRouter initialEntries={['/apps']}>
+    <MemoryRouter initialEntries={[entry]}>
       <Routes>
         <Route path="/apps" element={<Apps />} />
         <Route path="/apps/:id" element={<div>one app</div>} />
@@ -56,6 +56,54 @@ describe('Apps page', () => {
     fireEvent.click(screen.getByRole('tab', { name: /Asleep/ }));
     expect(screen.queryAllByText('Support log')).toHaveLength(0);
     expect(screen.getAllByText('OKR tracker').length).toBeGreaterThan(0);
+  });
+});
+
+describe('Library All tab', () => {
+  const page = { id: 'p1', title: 'Weekly numbers', format: 'html', version: 1, viewer_version: 1, size_bytes: 10, role: 'owner',
+    owner: { id: 'u1', name: 'Ada' }, agent: null, session_id: 's1', task_id: '', live: false, access: 'private', pinned: false,
+    powers: [], open_comments: 0, created: '2026-11-14 10:00:00', updated: '2026-11-14 10:00:00' };
+  const sheet = { ...page, id: 'p2', title: 'Budget', format: 'sheet', updated: '2026-11-11 10:00:00' };
+  const ARTIFACTS = {
+    public_links: true, pages: [page, sheet],
+    images: [{ id: 'i1', kind: 'image', title: 'A red fox', mime_type: 'image/png', session_id: 's1', agent: null, width: 1, height: 1, size_bytes: 1, created: '2026-11-10 09:00:00', updated: '2026-11-10 09:00:00' }],
+    files: [{ id: 'f1', kind: 'file', title: 'notes.md', mime_type: 'application/pdf', path: '/w/notes.md', session_id: 's1', task_id: '', agent: null, size_bytes: 9, created: '2026-11-09 09:00:00', updated: '2026-11-09 09:00:00' }],
+  };
+  const KNOWLEDGE = [{ id: 'k1', name: 'Product docs', description: 'Help center', created: '2026-11-01 09:00:00', documents: [{ id: 'd1' }, { id: 'd2' }] }];
+
+  beforeEach(() => {
+    localStorage.clear();
+    apiGet.mockReset();
+    apiGet.mockImplementation((url: string) => Promise.resolve({
+      data: url === '/hosted-apps' ? LIST : url === '/artifact-pages' ? ARTIFACTS : url === '/knowledge' ? KNOWLEDGE : {},
+    }));
+  });
+
+  it('is the first tab and lists every kind together, each tagged, newest first', async () => {
+    show('/apps');
+    const tabs = screen.getAllByRole('tab');
+    expect(tabs[0]).toHaveTextContent('All');
+    expect(tabs[0]).toHaveAttribute('aria-selected', 'true');
+    expect(await screen.findByText('Support log')).toBeInTheDocument();
+    await screen.findByText('Product docs');
+    for (const title of ['OKR tracker', 'Weekly numbers', 'Budget', 'notes.md']) expect(screen.getByText(title)).toBeInTheDocument();
+    const tags = screen.getAllByTestId('kind-tag').map((t) => t.textContent);
+    // Apps (Nov 13), page (Nov 14), sheet, image, doc, knowledge: sorted by date.
+    expect(tags).toEqual(['Page', 'App', 'App', 'Sheet', 'Image', 'Doc', 'Knowledge']);
+    expect(screen.getByText(/2 sources/)).toBeInTheDocument();
+  });
+
+  it('searches across kinds and the other tabs still filter', async () => {
+    show('/apps');
+    await screen.findByText('Product docs');
+    fireEvent.change(screen.getByPlaceholderText('Search'), { target: { value: 'help' } });
+    expect(screen.getByText('Product docs')).toBeInTheDocument();
+    expect(screen.queryByText('Support log')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Images' }));
+    expect(await screen.findByText('A red fox')).toBeInTheDocument();
+    expect(screen.queryByText('Weekly numbers')).not.toBeInTheDocument();
+    expect(screen.queryAllByTestId('kind-tag')).toHaveLength(0);
   });
 });
 

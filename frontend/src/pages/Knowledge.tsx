@@ -28,6 +28,7 @@ export interface KnowledgeCollection {
   id: string;
   name: string;
   description: string;
+  created?: string;
   documents: KnowledgeDocument[];
 }
 /** An agent or project that reads a collection. */

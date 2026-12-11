@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Download, FileText, LayoutPanelTop, MessageCircle, Pin, Plus, Search, Shapes, Table2, X } from 'lucide-react';
+import { AppWindow, BookOpen, Download, FileText, Image as ImageIcon, LayoutPanelTop, MessageCircle, Pin, Plus, Search, Shapes, Table2, X, type LucideIcon } from 'lucide-react';
 import { ArtifactPreview } from '@/components/ArtifactPreview';
 import { AccessBadge, LiveBadge } from '@/components/artifacts/ArtifactViewer';
 import { EmptyState, ErrorState, LoadingState, PageHeader } from '@/components/list-ui';
+import { AppTile } from '@/components/hosted-apps/AppTile';
+import type { AppList, AppSummary } from '@/lib/hostedApps';
+import type { KnowledgeCollection } from '@/pages/Knowledge';
 import { api, errorMessage } from '@/lib/api';
 import { ago, frameSrc, parseStamp, sizeLabel, type ArtifactList, type FileItem, type ImageItem, type PageSummary } from '@/lib/artifactPages';
 import { cn } from '@/lib/utils';
@@ -13,7 +16,30 @@ type Filter = 'all' | 'pages' | 'pinned' | 'live' | 'shared' | 'public' | 'image
 type Item =
   | { kind: 'page'; key: string; when: number; page: PageSummary }
   | { kind: 'image'; key: string; when: number; image: ImageItem }
-  | { kind: 'file'; key: string; when: number; file: FileItem };
+  | { kind: 'file'; key: string; when: number; file: FileItem }
+  | { kind: 'app'; key: string; when: number; app: AppSummary }
+  | { kind: 'knowledge'; key: string; when: number; collection: KnowledgeCollection };
+
+/** What one thing in the Library is, shown on its card in the All tab. */
+type TagKind = 'app' | 'page' | 'sheet' | 'whiteboard' | 'image' | 'document' | 'knowledge';
+const TAGS: Record<TagKind, { icon: LucideIcon; label: () => string }> = {
+  app: { icon: AppWindow, label: () => tr('ui.artifacts.kindApp') },
+  page: { icon: LayoutPanelTop, label: () => tr('ui.artifacts.kindPage') },
+  sheet: { icon: Table2, label: () => tr('ui.artifacts.kindSheet') },
+  whiteboard: { icon: Shapes, label: () => tr('ui.artifacts.kindWhiteboard') },
+  image: { icon: ImageIcon, label: () => tr('ui.artifacts.kindImage') },
+  document: { icon: FileText, label: () => tr('ui.artifacts.kindDocument') },
+  knowledge: { icon: BookOpen, label: () => tr('ui.artifacts.kindKnowledge') },
+};
+function KindTag({ kind }: { kind: TagKind }) {
+  const { icon: Icon, label } = TAGS[kind];
+  return (
+    <span data-testid="kind-tag" className="inline-flex w-fit items-center gap-1 rounded border border-line px-1.5 py-px font-mono text-[10px] uppercase tracking-wide text-fg-dim">
+      <Icon size={10} aria-hidden />{label()}
+    </span>
+  );
+}
+const pageTag = (page: PageSummary): TagKind => page.format === 'sheet' ? 'sheet' : page.format === 'whiteboard' ? 'whiteboard' : 'page';
 
 const FILTERS: { id: Filter; label: string }[] = [
   { id: 'all', get label() { return tr('ui.artifacts.all'); } },
@@ -114,7 +140,7 @@ function FileThumb({ file, fallback }: { file: FileItem; fallback: ReactNode }) 
   );
 }
 
-function PageCard({ page }: { page: PageSummary }) {
+function PageCard({ page, tagged }: { page: PageSummary; tagged?: boolean }) {
   return (
     <Link to={`/artifacts/${page.id}`} className={cn(card, 'group hover:border-fg-dim')}>
       <div className="relative h-36 rounded-t-[12px] border-b border-line bg-panel-2">
@@ -128,6 +154,7 @@ function PageCard({ page }: { page: PageSummary }) {
         <span className="absolute bottom-2.5 right-2.5 rounded-md bg-panel px-1.5 py-0.5 font-mono text-[10.5px] text-fg-dim">v{page.viewer_version}</span>
       </div>
       <div className="flex min-w-0 flex-col gap-1.5 p-3">
+        {tagged && <KindTag kind={pageTag(page)} />}
         <h3 className="truncate text-[14px] font-semibold group-hover:text-accent-ink" title={page.title}>{page.title}</h3>
         <p className="truncate font-mono text-[11px] text-fg-dim">
           {page.role === 'owner' ? (page.agent?.name ? tr('ui.artifacts.byName', { name: page.agent.name }) : page.format === 'sheet' ? tr('ui.artifacts.sheet_542e') : page.format === 'whiteboard' ? tr('ui.artifacts.whiteboard_d70e') : tr('ui.artifacts.page')) : tr('ui.artifacts.sharedByName', { name: page.owner.name })} · {ago(page.updated)}
@@ -143,13 +170,14 @@ function PageCard({ page }: { page: PageSummary }) {
   );
 }
 
-function ImageCard({ image }: { image: ImageItem }) {
+function ImageCard({ image, tagged }: { image: ImageItem; tagged?: boolean }) {
   return (
     <div className={card}>
       <div className="min-w-0 overflow-hidden rounded-t-[12px] border-b border-line bg-panel-2 p-2 [&_img]:max-h-40 [&_img]:w-full [&_img]:object-contain">
         <ArtifactPreview artifact={{ id: image.id, mime_type: image.mime_type, origin: 'generated', filename: undefined, width: image.width ?? undefined, height: image.height ?? undefined }} />
       </div>
       <div className="flex min-w-0 flex-col gap-1 p-3">
+        {tagged && <KindTag kind="image" />}
         <h3 className="line-clamp-2 text-[13px] font-medium" title={image.title}>{image.title}</h3>
         <p className="truncate font-mono text-[11px] text-fg-dim">
           {tr('ui.artifacts.image')}{image.agent?.name ? tr('ui.artifacts.byName_0543', { name: image.agent.name }) : ''} · {ago(image.created)}
@@ -159,7 +187,7 @@ function ImageCard({ image }: { image: ImageItem }) {
   );
 }
 
-function FileCard({ file, onOpen, onChanged }: { file: FileItem; onOpen: (file: FileItem) => void; onChanged: () => void }) {
+function FileCard({ file, onOpen, onChanged, tagged }: { file: FileItem; onOpen: (file: FileItem) => void; onChanged: () => void; tagged?: boolean }) {
   const navigate = useNavigate();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -185,6 +213,7 @@ function FileCard({ file, onOpen, onChanged }: { file: FileItem; onOpen: (file: 
         <span className="absolute bottom-2.5 right-2.5 rounded-md bg-panel px-1.5 py-0.5 font-mono text-[10.5px] text-fg-dim">{extension}</span>
       </div>
       <div className="flex min-w-0 flex-col gap-1.5 p-3">
+        {tagged && <KindTag kind="document" />}
         <h3 className="truncate text-[14px] font-semibold" title={file.path}>{file.title}</h3>
         <p className="truncate font-mono text-[11px] text-fg-dim">
           {sizeLabel(file.size_bytes)}{file.agent?.name ? tr('ui.artifacts.byName_0543', { name: file.agent.name }) : ''} · {ago(file.updated)}
@@ -209,6 +238,26 @@ function FileCard({ file, onOpen, onChanged }: { file: FileItem; onOpen: (file: 
         {error && <p role="alert" className="text-[12px] text-danger-ink">{error}</p>}
       </div>
     </div>
+  );
+}
+
+/** A knowledge collection in the All tab; it opens the Knowledge tab. */
+function KnowledgeCard({ collection }: { collection: KnowledgeCollection }) {
+  const count = collection.documents.length;
+  return (
+    <Link to="/apps?tab=knowledge" className={cn(card, 'group hover:border-fg-dim')}>
+      <div className="relative flex h-36 items-center justify-center rounded-t-[12px] border-b border-line bg-panel-2">
+        <BookOpen size={30} className="text-fg-dim/60" aria-hidden />
+      </div>
+      <div className="flex min-w-0 flex-col gap-1.5 p-3">
+        <KindTag kind="knowledge" />
+        <h3 className="truncate text-[14px] font-semibold group-hover:text-accent-ink" title={collection.name}>{collection.name}</h3>
+        <p className="truncate font-mono text-[11px] text-fg-dim">
+          {count === 1 ? tr('ui.artifacts.oneSource') : tr('ui.artifacts.countSources', { count })}{collection.created ? ` · ${ago(collection.created)}` : ''}
+        </p>
+        {collection.description && <p className="line-clamp-2 text-[12px] text-fg-dim">{collection.description}</p>}
+      </div>
+    </Link>
   );
 }
 
@@ -273,8 +322,9 @@ export function NewDocumentButtons() {
 }
 
 /** Which slice a tab of the Apps page shows. */
-export type ArtifactKind = 'pages' | 'boards' | 'images' | 'documents' | 'shared';
+export type ArtifactKind = 'all' | 'pages' | 'boards' | 'images' | 'documents' | 'shared';
 const KIND_FILTERS: Record<ArtifactKind, Filter[]> = {
+  all: ['all'],
   pages: ['pages', 'pinned', 'live', 'public'],
   boards: ['boards', 'sheets', 'whiteboards'],
   images: ['images'],
@@ -282,6 +332,7 @@ const KIND_FILTERS: Record<ArtifactKind, Filter[]> = {
   shared: ['shared'],
 };
 const KIND_EMPTY: Record<ArtifactKind, string> = {
+  get all() { return tr('ui.artifacts.everythingYourAgentsMake'); },
   pages: 'Pages agents publish beside a chat (reports, dashboards, checklists) show up here.',
   boards: 'Spreadsheets and whiteboards you and your agents both edit. Start one here, or ask an agent for a budget, tracker or diagram.',
   images: 'Images agents generate show up here.',
@@ -301,9 +352,18 @@ export default function Artifacts({ kind }: { kind?: ArtifactKind } = {}) {
   const [query, setQuery] = useState('');
   const [reading, setReading] = useState<FileItem | null>(null);
 
+  const [apps, setApps] = useState<AppSummary[]>([]);
+  const [collections, setCollections] = useState<KnowledgeCollection[]>([]);
+  const everything = kind === 'all';
+
   const load = async () => {
     try {
-      const { data: list } = await api.get<ArtifactList>('/artifact-pages');
+      // The All tab also lists apps and knowledge; either failing just leaves it out.
+      const [{ data: list }] = await Promise.all([
+        api.get<ArtifactList>('/artifact-pages'),
+        everything ? api.get<AppList>('/hosted-apps').then(({ data: d }) => setApps(d?.apps ?? []), () => {}) : null,
+        everything ? api.get<KnowledgeCollection[]>('/knowledge').then(({ data: d }) => setCollections(Array.isArray(d) ? d : []), () => {}) : null,
+      ]);
       setData(list);
       setError('');
     } catch (e) {
@@ -318,10 +378,14 @@ export default function Artifacts({ kind }: { kind?: ArtifactKind } = {}) {
       ...data.pages.map((page): Item => ({ kind: 'page', key: `p${page.id}`, when: when(page.updated), page })),
       ...data.images.map((image): Item => ({ kind: 'image', key: `i${image.id}`, when: when(image.created), image })),
       ...data.files.map((file): Item => ({ kind: 'file', key: `f${file.id}`, when: when(file.updated), file })),
+      ...apps.map((app): Item => ({ kind: 'app', key: `a${app.id}`, when: when(app.updated), app })),
+      ...collections.map((collection): Item => ({ kind: 'knowledge', key: `k${collection.id}`, when: when(collection.created ?? ''), collection })),
     ];
     const needle = query.trim().toLowerCase();
     return all.filter((item) => {
-      const title = item.kind === 'page' ? item.page.title : item.kind === 'image' ? item.image.title : item.file.title;
+      const title = item.kind === 'page' ? item.page.title : item.kind === 'image' ? item.image.title
+        : item.kind === 'app' ? `${item.app.title} ${item.app.slug} ${item.app.description}`
+        : item.kind === 'knowledge' ? `${item.collection.name} ${item.collection.description}` : item.file.title;
       if (needle && !title.toLowerCase().includes(needle)) return false;
       switch (filter) {
         case 'all': return true;
@@ -337,9 +401,9 @@ export default function Artifacts({ kind }: { kind?: ArtifactKind } = {}) {
         case 'public': return item.kind === 'page' && item.page.access === 'public';
       }
     }).sort((a, b) => b.when - a.when);
-  }, [data, filter, query, kind]);
+  }, [data, apps, collections, filter, query, kind]);
 
-  const total = !data ? 0 : !kind ? data.pages.length + data.images.length + data.files.length
+  const total = !data ? 0 : !kind || everything ? data.pages.length + data.images.length + data.files.length + apps.length + collections.length
     : kind === 'images' ? data.images.length : kind === 'documents' ? data.files.length
     : kind === 'shared' ? data.pages.filter((p) => p.role !== 'owner').length
     : kind === 'boards' ? data.pages.filter(isDataPage).length : data.pages.filter((p) => !isDataPage(p)).length;
@@ -375,9 +439,11 @@ export default function Artifacts({ kind }: { kind?: ArtifactKind } = {}) {
             <p className="py-16 text-center text-[13px] text-fg-dim">{tr('ui.artifacts.nothingMatches')}</p>
           ) : (
             <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
-              {items.map((item) => item.kind === 'page' ? <PageCard key={item.key} page={item.page} />
-                : item.kind === 'image' ? <ImageCard key={item.key} image={item.image} />
-                : <FileCard key={item.key} file={item.file} onOpen={setReading} onChanged={() => void load()} />)}
+              {items.map((item) => item.kind === 'page' ? <PageCard key={item.key} page={item.page} tagged={everything} />
+                : item.kind === 'image' ? <ImageCard key={item.key} image={item.image} tagged={everything} />
+                : item.kind === 'app' ? <AppTile key={item.key} app={item.app} tag={<KindTag kind="app" />} />
+                : item.kind === 'knowledge' ? <KnowledgeCard key={item.key} collection={item.collection} />
+                : <FileCard key={item.key} file={item.file} onOpen={setReading} onChanged={() => void load()} tagged={everything} />)}
             </div>
           )}
         </div>
