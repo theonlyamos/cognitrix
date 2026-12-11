@@ -305,7 +305,7 @@ export default function Login() {
                 </button>
                 <button type="button" aria-label={tr('ui.login.forgetName', { name: p.name || p.email })}
                   onClick={() => { forgetPerson(p.email); setPeople(knownPeople()); if (on) setEmail(''); }}
-                  className="absolute -right-1 -top-1 hidden h-6 w-6 place-items-center rounded-full border border-line bg-panel text-fg-dim hover:text-fg group-hover:grid group-focus-within:grid">
+                  className="absolute -right-1 -top-1 hidden h-6 w-6 place-items-center rounded-full border border-line bg-panel text-fg-dim hover:text-fg group-hover:grid group-focus-within:grid [@media(pointer:coarse)]:grid [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-2.5 [@media(pointer:coarse)]:after:content-['']">
                   <X size={12} aria-hidden />
                 </button>
               </div>

@@ -146,7 +146,7 @@ export function ThemeEditor({ initial, isNew, onClose }: { initial: ThemeFile; i
       role="dialog"
       aria-modal="false"
       aria-label={isNew ? tr('ui.settings.themeEditor.createTheme') : tr('ui.settings.themeEditor.editName', { name: initial.name })}
-      className="fixed inset-x-0 bottom-0 z-50 flex max-h-[78dvh] flex-col rounded-t-2xl border border-line bg-panel shadow-panel md:inset-x-auto md:bottom-3 md:right-3 md:top-3 md:max-h-none md:w-[380px] md:rounded-2xl"
+      className="sheet-safe fixed inset-x-0 bottom-0 z-50 flex max-h-[78dvh] flex-col rounded-t-2xl border border-line bg-panel shadow-panel md:inset-x-auto md:bottom-3 md:right-3 md:top-3 md:max-h-none md:w-[380px] md:rounded-2xl"
     >
       <header className="flex flex-none items-center gap-2 border-b border-line px-4 py-3">
         <div className="min-w-0 flex-1">

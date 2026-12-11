@@ -242,7 +242,7 @@ function askCopy(power: AppPower, title: string): { heading: string; detail: str
   };
 }
 
-const dialogBox = 'flex w-full flex-col overflow-hidden rounded-t-2xl border border-line bg-panel shadow-2xl md:w-[460px] md:rounded-2xl';
+const dialogBox = 'sheet-safe flex w-full flex-col overflow-hidden rounded-t-2xl border border-line bg-panel shadow-2xl md:w-[460px] md:rounded-2xl';
 const quiet = 'inline-flex h-9 items-center rounded-md border border-line px-3 text-[13px] hover:bg-panel-2 md:h-8';
 const primary = 'inline-flex h-9 items-center rounded-md bg-accent px-3.5 text-[13px] font-semibold text-accent-foreground md:h-8';
 

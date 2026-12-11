@@ -40,9 +40,9 @@ export function NotificationPrefsCard() {
             <table className="w-full text-[13px]">
               <thead>
                 <tr className="border-b border-line text-[12px] text-fg-dim">
-                  <th scope="col" className="px-4 py-3 text-left font-normal">{tr('ui.notifications.event')}</th>
-                  <th scope="col" className="w-20 px-2 py-3 font-normal">{tr('ui.notifications.inApp')}</th>
-                  <th scope="col" className="w-20 px-2 py-3 font-normal">{desktopApp ? tr('ui.notifications.desktop') : tr('ui.notifications.browser')}</th>
+                  <th scope="col" className="px-3 py-3 text-left font-normal sm:px-4">{tr('ui.notifications.event')}</th>
+                  <th scope="col" className="w-[60px] px-1 py-3 font-normal sm:w-20 sm:px-2">{tr('ui.notifications.inApp')}</th>
+                  <th scope="col" className="w-[60px] px-1 py-3 font-normal sm:w-20 sm:px-2">{desktopApp ? tr('ui.notifications.desktop') : tr('ui.notifications.browser')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -50,18 +50,18 @@ export function NotificationPrefsCard() {
                   const meta = EVENT_LABELS[event];
                   return (
                     <tr key={event} className="border-b border-line last:border-b-0">
-                      <th scope="row" className="px-4 py-3 text-left font-normal">
+                      <th scope="row" className="px-3 py-3 text-left font-normal sm:px-4">
                         <span className="block font-medium">{meta.title}</span>
                         <span className="block text-[12px] text-fg-dim">{meta.detail}</span>
                       </th>
-                      <td className="px-2 py-3 text-center">
+                      <td className="px-1 py-3 text-center sm:px-2">
                         {meta.alwaysInApp ? (
                           <span className="text-[12px] text-fg-dim">{tr('ui.notifications.always')}</span>
                         ) : (
                           <Toggle label={tr('ui.notifications.titleInApp', { title: meta.title })} checked={prefs[event].inApp} onChange={(v) => setPref(event, 'inApp', v)} />
                         )}
                       </td>
-                      <td className="px-2 py-3 text-center">
+                      <td className="px-1 py-3 text-center sm:px-2">
                         <Toggle label={tr('ui.notifications.titleOnValue', { title: meta.title, value: desktopApp ? 'desktop' : 'browser' })} checked={prefs[event].desktop} onChange={(v) => setPref(event, 'desktop', v)} />
                       </td>
                     </tr>
@@ -110,13 +110,13 @@ export function RecentNotifications() {
       </div>
       <ul className="rounded-[14px] border border-line bg-panel p-1.5">
         {notifications.map((n) => (
-          <li key={n.id} className="group relative">
+          <li key={n.id} className="group relative [&>button:first-child]:pr-12 md:[&>button:first-child]:pr-2.5">
             <NotificationRow n={n} onOpen={open} />
             <button
               type="button"
               aria-label={tr('ui.notifications.dismissTitle', { title: n.title })}
               onClick={() => dismiss(n.id)}
-              className="absolute right-2 top-2 hidden h-6 w-6 place-items-center rounded bg-panel text-fg-dim hover:text-fg group-hover:grid"
+              className="absolute right-1 top-1 hidden h-11 w-11 place-items-center rounded bg-panel text-fg-dim hover:text-fg focus-visible:grid group-hover:grid group-focus-within:grid [@media(pointer:coarse)]:grid md:right-2 md:top-2 md:h-6 md:w-6"
             >
               <svg width="9" height="9" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 0l10 10M10 0 0 10" stroke="currentColor" /></svg>
             </button>

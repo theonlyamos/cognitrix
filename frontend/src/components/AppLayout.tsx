@@ -102,7 +102,7 @@ function AppShell() {
   }, [mobileNavOpen]);
 
   return (
-    <div className="flex h-dvh flex-col overflow-hidden bg-bg text-fg">
+    <div className="flex h-dvh flex-col overflow-hidden bg-bg pt-safe pb-safe px-safe text-fg">
       <TitleBar />
       <AppAlerts />
       <FileViewerHost />
@@ -117,7 +117,7 @@ function AppShell() {
         aria-controls="primary-navigation"
         aria-expanded={mobileNavOpen}
         onClick={() => setMobileNavOpen(true)}
-        className="fixed left-2 top-1.5 z-40 grid h-11 w-11 place-items-center rounded-lg text-fg md:hidden"
+        className="fixed left-[calc(0.5rem+env(safe-area-inset-left,0px))] top-[calc(0.375rem+env(safe-area-inset-top,0px))] z-40 grid h-11 w-11 place-items-center rounded-lg text-fg md:hidden"
       >
         <svg
           aria-hidden="true"

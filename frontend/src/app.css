@@ -151,6 +151,19 @@ html.dark {
 
   html { scroll-behavior: smooth; }
 
+  /* Phones and tablets: no grey flash on tap, no double-tap zoom delay, and
+     no page zoom when a field takes focus (iOS zooms into any field whose text
+     is under 16px). Checkboxes and radios get a finger-sized box. */
+  html { -webkit-tap-highlight-color: transparent; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+  a, button, label, summary, select, [role="button"], [role="tab"], [role="menuitem"], [role="option"] { touch-action: manipulation; }
+  @media (pointer: coarse) {
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]),
+    textarea,
+    select { font-size: max(16px, 1em) !important; }
+    input[type="checkbox"]:not(.sr-only),
+    input[type="radio"]:not(.sr-only) { min-width: 20px; min-height: 20px; }
+  }
+
   body {
     background: var(--bg);
     color: var(--fg);
@@ -366,3 +379,17 @@ html.quick-ask-window #root { background: transparent !important; }
 .auth-draw{animation:auth-draw 1.4s linear infinite}
 @keyframes auth-draw{to{stroke-dashoffset:-40}}
 @media (prefers-reduced-motion: reduce){.auth-pulse,.auth-draw{animation:none}}
+
+/* Safe areas (notch, rounded corners, home indicator) for the installed web
+   app and edge-to-edge phone browsers. index.html sets viewport-fit=cover, so
+   anything pinned to a screen edge keeps clear of them with these. */
+@layer utilities {
+  .pt-safe { padding-top: env(safe-area-inset-top, 0px); }
+  .pb-safe { padding-bottom: env(safe-area-inset-bottom, 0px); }
+  .pl-safe { padding-left: env(safe-area-inset-left, 0px); }
+  .pr-safe { padding-right: env(safe-area-inset-right, 0px); }
+  .px-safe { padding-left: env(safe-area-inset-left, 0px); padding-right: env(safe-area-inset-right, 0px); }
+  /* A bottom sheet's own bottom padding plus the home indicator. */
+  .sheet-safe { padding-bottom: env(safe-area-inset-bottom, 0px); }
+  @media (min-width: 768px) { .sheet-safe { padding-bottom: 0; } }
+}

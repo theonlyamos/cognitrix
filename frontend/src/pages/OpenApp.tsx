@@ -94,7 +94,7 @@ export default function OpenApp({ goTo }: { goTo?: (url: string) => void } = {})
   }
 
   return (
-    <div className="flex h-dvh flex-col bg-bg text-fg">
+    <div className="flex h-dvh flex-col bg-bg pt-safe pb-safe px-safe text-fg">
       {!bare && <header className="flex h-11 flex-none items-center gap-2 border-b border-line bg-panel px-2 md:px-3">
         {ownWindow ? (
           <button type="button" onClick={leave} title={tr('ui.openApp.closeThisWindowEsc')}

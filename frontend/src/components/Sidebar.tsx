@@ -131,7 +131,7 @@ export default function Sidebar({ mobileOpen = false, onNavigate, onOpenSearch }
       data-mobile-open={mobileOpen}
       data-collapsed={collapsed}
       className={cn(
-        'fixed inset-y-0 left-0 z-50 flex h-dvh w-[min(88vw,300px)] flex-none flex-col border-r border-line bg-panel transition-transform duration-200 md:visible md:relative md:z-auto md:h-full md:transform-none md:transition-[width]',
+        'fixed inset-y-0 left-0 z-50 flex h-dvh w-[min(88vw,300px)] flex-none flex-col border-r border-line bg-panel pb-safe pl-safe pt-safe transition-transform duration-200 md:visible md:p-0 md:relative md:z-auto md:h-full md:transform-none md:transition-[width]',
         mobileOpen ? 'visible translate-x-0' : 'invisible -translate-x-full',
         collapsed ? 'md:w-16' : 'md:w-[264px]',
       )}

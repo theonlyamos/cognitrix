@@ -34,7 +34,7 @@ export function PageHeader({ title, subtitle, trail, children }: {
           <nav aria-label={tr('ui.listUi.youAreHere')} className="flex items-center gap-1.5 truncate text-[12.5px] text-fg-dim">
             {trail.map((step) => (
               <span key={step.to} className="flex items-center gap-1.5">
-                <Link to={step.to} className="hover:text-fg hover:underline">{step.label}</Link>
+                <Link to={step.to} className="-my-3 inline-flex min-h-11 items-center hover:text-fg hover:underline md:my-0 md:min-h-0">{step.label}</Link>
                 <span aria-hidden>›</span>
               </span>
             ))}
@@ -54,7 +54,7 @@ export function Trail({ steps, current }: { steps: { label: string; to: string }
     <nav aria-label={tr('ui.listUi.youAreHere')} className="flex min-w-0 items-center gap-1.5 text-[13px] text-fg-dim">
       {steps.map((step) => (
         <span key={step.to} className="flex flex-none items-center gap-1.5">
-          <Link to={step.to} className="hover:text-fg hover:underline">{step.label}</Link>
+          <Link to={step.to} className="-my-3 inline-flex min-h-11 items-center hover:text-fg hover:underline md:my-0 md:min-h-0">{step.label}</Link>
           <span aria-hidden>›</span>
         </span>
       ))}

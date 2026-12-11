@@ -41,7 +41,7 @@ export function Modal({ open, title, onClose, children, footer, className }: {
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/40 md:items-start md:p-6 md:pt-[8vh]" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div ref={ref} role="dialog" aria-modal="true" aria-label={title} tabIndex={-1} onKeyDown={onKeyDown}
-        className={cn('flex max-h-[92vh] w-full flex-col rounded-t-2xl border border-line bg-panel shadow-2xl outline-none md:max-w-[560px] md:rounded-2xl', className)}>
+        className={cn('sheet-safe flex max-h-[92dvh] w-full flex-col rounded-t-2xl border border-line bg-panel shadow-2xl outline-none md:max-w-[560px] md:rounded-2xl', className)}>
         <div className="flex flex-none items-center gap-2 px-5 pb-2 pt-4">
           <h2 className="flex-1 text-[16px] font-semibold tracking-tight">{title}</h2>
           <button type="button" onClick={onClose} aria-label={tr('ui.meetings.overlay.close')} className="flex h-9 w-9 items-center justify-center rounded-lg text-fg-dim hover:bg-panel-2 hover:text-fg md:h-8 md:w-8">

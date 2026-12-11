@@ -6,9 +6,9 @@ import { tr } from '@/lib/i18n';
  *  a phone) one column of content. */
 export function AuthShell({ sky, footer, children }: { sky: ReactNode; footer?: ReactNode; children: ReactNode }) {
   return (
-    <div className="relative flex min-h-screen flex-col overflow-hidden bg-bg text-fg lg:flex-row">
+    <div className="relative flex min-h-dvh flex-col overflow-hidden bg-bg pb-safe px-safe text-fg lg:flex-row">
       <div className="auth-stars pointer-events-none absolute inset-0" aria-hidden />
-      <header className="absolute inset-x-0 top-0 z-10 flex min-h-14 items-center justify-between px-6 py-5 lg:px-10">
+      <header className="absolute inset-x-0 top-[env(safe-area-inset-top,0px)] z-10 flex min-h-14 items-center justify-between px-6 py-5 lg:px-10">
         <span className="flex items-center gap-2.5">
           <span className="grid h-7 w-7 place-items-center rounded-sm bg-accent text-accent-foreground">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M13 2 4 14h7l-1 8 9-12h-7z" /></svg>
