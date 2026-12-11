@@ -51,6 +51,9 @@ export type ChangeAction =
   | { action: 'unaccept'; source: string; path: string; hunk?: string }
   | { action: 'reject'; source: string; path?: string; hunk?: string };
 
+/** How often a chat with changes waiting looks for ones committed since. */
+const COMMIT_CHECK_MS = 30_000;
+
 /** A chat's file changes, read again when a reply finishes. */
 export function useChatChanges(sessionId: string | null | undefined, busy: boolean) {
   const [changes, setChanges] = useState<ChatChanges | null>(null);
@@ -79,6 +82,25 @@ export function useChatChanges(sessionId: string | null | undefined, busy: boole
     if (!sessionId || busy) return;
     void refresh();
   }, [sessionId, busy, refresh]);
+
+  // Changes leave the list once git has committed them, and the person may
+  // commit outside the app: look again on coming back to the window, and now
+  // and then while changes are waiting.
+  const waiting = (changes?.sources ?? []).some((s) => s.files.length > 0);
+  useEffect(() => {
+    if (!sessionId || busy) return;
+    const onFocus = () => {
+      if (document.visibilityState === 'visible') void refresh();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
+    const timer = waiting ? window.setInterval(onFocus, COMMIT_CHECK_MS) : undefined;
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
+      if (timer !== undefined) window.clearInterval(timer);
+    };
+  }, [sessionId, busy, waiting, refresh]);
 
   const act = useCallback(async (body: ChangeAction): Promise<boolean> => {
     const id = current.current;

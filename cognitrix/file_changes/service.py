@@ -15,6 +15,8 @@ with the hunk's own lines, so the rest of the file stays byte for byte.
 from __future__ import annotations
 
 import asyncio
+import copy
+import json
 import logging
 import ntpath
 import posixpath
@@ -99,6 +101,63 @@ async def _reviews(session_id: str) -> dict[str, set[str]]:
     return {r.key: {x for x in (r.accepted or '').split(',') if x} for r in rows}
 
 
+COMMIT_WAIT = 20   # seconds a listing waits to learn which changes were committed
+
+
+async def _committed_pc(device_id: str, session_id: str, paths: list[str]) -> list[str]:
+    """Which of these files on a paired PC git has committed (the PC checks
+    and moves its baseline). Nothing when the PC can't answer."""
+    from cognitrix.computer.paired import FILES
+    from cognitrix.computer.paired.hub import DeviceUnavailable, hub
+    from cognitrix.computer.paired.turn import _project_folders
+    from cognitrix.file_changes import snapshots
+    try:
+        text = await hub.call(device_id, snapshots.FILE_SNAPSHOT, {'action': 'committed', 'paths': paths},
+                              power=FILES, ctx={'session_id': session_id, **_project_folders()},
+                              timeout=COMMIT_WAIT)
+    except DeviceUnavailable:
+        return []
+    if not isinstance(text, str) or text.startswith('Error'):
+        return []
+    try:
+        out = json.loads(text)
+    except ValueError:
+        return []
+    got = out.get('paths') if isinstance(out, dict) else None
+    return [p for p in got if isinstance(p, str)] if isinstance(got, list) else []
+
+
+async def _clear_committed(session_id: str) -> None:
+    """Changes git has committed since (an agent or the person ran ``git
+    commit``) leave the chat's changes: their rows go, and the chat's
+    baseline takes the committed files as they are."""
+    from cognitrix.file_changes import snapshots
+    rows = list(await FileChange.find({'session_id': session_id}) or [])
+    groups: dict[tuple[str, str], list[Any]] = {}
+    for row in rows:
+        groups.setdefault((LOCAL if row.location == LOCAL else PC, row.device_id or ''), []).append(row)
+    for (where, device_id), items in groups.items():
+        paths = [r.path for r in items]
+        try:
+            if where == PC:
+                if not device_id:
+                    continue
+                done = await asyncio.wait_for(_committed_pc(device_id, session_id, paths), timeout=COMMIT_WAIT + 5)
+            else:
+                done = await asyncio.wait_for(
+                    asyncio.shield(asyncio.to_thread(snapshots.drop_committed, session_id, paths)),
+                    timeout=COMMIT_WAIT)
+        except Exception:
+            logger.debug('Could not check which file changes were committed', exc_info=True)
+            continue
+        gone = set(done)
+        key = LOCAL if where == LOCAL else f'{PC}:{device_id}'
+        for row in items:
+            if row.path in gone:
+                await FileChange.delete_many({'id': row.id})
+                await FileReview.delete_many({'session_id': session_id, 'key': f'{key}|{row.path}'})
+
+
 async def _recorded_sources(session_id: str, reviews: dict[str, set[str]]) -> list[dict]:
     rows = list(await FileChange.find({'session_id': session_id}) or [])
     groups: dict[str, list[Any]] = {}
@@ -175,6 +234,36 @@ def _sandbox_projects(ws: Any, session: Any) -> list[str]:
     return names
 
 
+_COMMIT_MARK = '@@cognitrix-status@@'
+
+
+def _sandbox_committed(ws: Any, root: str, paths: list[str]) -> set[str]:
+    """Files of a sandbox copy that its own git repository (the folder's
+    .git, copied in with it) has committed as they are: the agent committed
+    them there. They leave the changes view; the copy itself keeps them until
+    it is copied back or copied in again."""
+    if not root or not paths:
+        return set()
+    quoted = ' '.join(shlex.quote(p) for p in paths[:MAX_FILES])
+    git = ('git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.quotepath=false '
+           '--literal-pathspecs')
+    command = (f'[ -e .git ] || exit 3\n{git} ls-files -- {quoted} && echo {_COMMIT_MARK} && '
+               f'{git} status --porcelain=v1 --no-renames --untracked-files=no -- {quoted}')
+    try:
+        # Quiet: a look, not work (no terminal window, the computer may still idle).
+        quiet = copy.copy(ws)
+        quiet.quiet = True
+        got = quiet.run(command, cwd=root, timeout=30, label='Check committed changes')
+    except Exception:
+        return set()
+    if got.get('exit_code') not in (0, None) or _COMMIT_MARK not in str(got.get('output') or ''):
+        return set()
+    tracked_part, _, status_part = str(got.get('output') or '').partition(_COMMIT_MARK)
+    tracked = {line.strip('\r') for line in tracked_part.splitlines() if line.strip()}
+    dirty = {line.rstrip('\r')[3:] for line in status_part.splitlines() if len(line) > 3}
+    return {p for p in paths if p in tracked and p not in dirty}
+
+
 def _sandbox_source(ws: Any, name: str, reviews: dict[str, set[str]]) -> dict | None:
     from cognitrix.common import sandbox_work as sw
     try:
@@ -182,6 +271,10 @@ def _sandbox_source(ws: Any, name: str, reviews: dict[str, set[str]]) -> dict | 
     except sw.SandboxWorkError:
         return None
     changed = out.get('files') or []
+    if not changed:
+        return None
+    committed = _sandbox_committed(ws, out.get('path') or '', [f['path'] for f in changed[:MAX_FILES]])
+    changed = [f for f in changed if f['path'] not in committed]
     if not changed:
         return None
     key = f'{SANDBOX}:{name}'
@@ -210,6 +303,7 @@ async def chat_changes(session: Any) -> dict:
 async def _chat_changes(session: Any) -> dict:
     """Every change this chat can review, grouped by where it lives."""
     session_id = str(session.id)
+    await _clear_committed(session_id)
     reviews = await _reviews(session_id)
     sources = await _recorded_sources(session_id, reviews)
     ws = _sandbox_work(session)
