@@ -772,8 +772,9 @@ class AgentManager:
 
         who = str(getattr(self.agent, 'name', '') or 'The agent')
         card = card_for(Target(kind='folder', name=folder.path, label=folder.path,
-                               description=f"{who} could read the files in this folder with {label}'s own "
-                                           "tools. It can't change them."),
+                               description=f"Allow once lets {who} read the files in this folder with {label}'s "
+                                           'own tools for this turn. Adding it to the chat makes it one of the '
+                                           "chat's folders: files in it can then be read and changed."),
                         f'{label} wants to look in it with its {name} tool.', can_add=on_grant is not None)
         card['agent'] = who
         risk = RiskAssessment(RiskLevel.MEDIUM, ['access_request', 'file_read'],

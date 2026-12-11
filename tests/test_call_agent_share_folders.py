@@ -125,3 +125,30 @@ async def test_a_chat_on_a_paired_pc_hands_the_pc_on(tmp_path, monkeypatch):
     await _call(_ctx(parent.id, folders, device='pc-1', device_read_only=True),
                 name='Researcher', task='Look')
     assert seen['turns'][1][2].device_read_only is True
+
+
+async def test_a_handed_off_helper_runs_as_its_own_chat_and_agent(tmp_path, monkeypatch):
+    seen, parent = await _setup(tmp_path, monkeypatch)
+    _capture_reports(monkeypatch)
+    _project, _docs, folders = _folders(tmp_path)
+
+    await _call(_ctx(parent.id, folders), name='Researcher', task='Build it', mode='handoff')
+    await _background_done()
+
+    helper_id, _message, ctx = seen['turns'][0]
+    assert ctx.session_id == str(helper_id) and ctx.agent_id and ctx.agent_id != 'agent-1'
+
+
+def test_a_helper_stays_where_its_caller_works():
+    """A caller that works on the person's computer on purpose says so to the
+    chat it starts, so the helper doesn't default to its own sandbox."""
+    from types import SimpleNamespace
+
+    from cognitrix.tools.chats import _sandbox_switch
+
+    no_choice, here = SimpleNamespace(run_in_sandbox=None), SimpleNamespace(sandbox=False)
+    assert _sandbox_switch(no_choice, SimpleNamespace(sandbox=True)) == {'run_in_sandbox': True}
+    assert _sandbox_switch(SimpleNamespace(run_in_sandbox=False), here) == {'run_in_sandbox': False}
+    assert _sandbox_switch(no_choice, here, SimpleNamespace(code_on_my_computer=True)) == {'run_in_sandbox': False}
+    # A caller with no code tools and no choice leaves the helper its default.
+    assert _sandbox_switch(no_choice, here, SimpleNamespace(code_on_my_computer=False)) is None

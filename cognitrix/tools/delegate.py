@@ -146,7 +146,8 @@ async def _start_project_chat(**kw: Any) -> Any:
     return await start_project_chat.run(**kw)
 
 
-def clean_parts(parts: list[Any] | str | None, needs: list[str], kind: str, model: str, effort: str) -> list[dict]:
+def clean_parts(parts: list[Any] | str | None, needs: list[str], kind: str, model: str, effort: str,
+                agent: str = '') -> list[dict]:
     """``parts`` as Spawn Workers' worker list: a part is a brief (text) or a
     worker object; the call's needs, kind, model and effort fill what a part
     leaves out."""
@@ -167,6 +168,9 @@ def clean_parts(parts: list[Any] | str | None, needs: list[str], kind: str, mode
             worker['tools'] = tools
         if str(worker.get('agent') or '').strip():
             worker['role'] = str(worker.pop('agent')).strip()
+        elif agent and not worker.get('role'):
+            worker['role'] = agent  # the call's agent does every part that names none
+        worker.pop('agent', None)
         worker.setdefault('kind', kind_for(tools, kind))
         worker.setdefault('may_edit', any(n in ('edit', 'code') for n in tools))
         if model:
@@ -259,7 +263,7 @@ async def delegate(job: str = '', needs: list[str] | None = None, agent: str = '
     if device == '?' or (device and not job):
         listed = await _run_on_device(task='', device='', parent=parent)
         return _failed(listed) or _text(listed)
-    part_list = clean_parts(parts, clean_needs(needs), kind, model, effort)
+    part_list = clean_parts(parts, clean_needs(needs), kind, model, effort, str(agent or '').strip())
     if not job and not part_list:
         return ToolOutcome.failure('job_required', 'Write the job the helper should do: it sees nothing else.')
     if authority.run_id is not None:
@@ -269,7 +273,7 @@ async def delegate(job: str = '', needs: list[str] | None = None, agent: str = '
     if mode == 'handover':
         mode = 'handoff'
     if mode not in MODES:
-        return ToolOutcome.failure('invalid_mode', "mode must be 'handoff' or 'wait'")
+        return ToolOutcome.failure('invalid_mode', "mode must be 'handoff', 'wait' or 'chat'")
     needs_list = clean_needs(needs)
     if project:
         result = await _start_project_chat(project=project, message=job, agent=str(agent or '').strip(),
@@ -282,8 +286,9 @@ async def delegate(job: str = '', needs: list[str] | None = None, agent: str = '
         result = await _spawn_workers(workers=part_list, title=_title(job or part_list[0]['brief']), parent=parent)
         if _failed(result):
             return _failed(result)
+        waits = (' (mode "wait" does not apply to parts: they run in the background.)' if mode == 'wait' else '')
         return (f'Delegated: {len(part_list)} parts are running at the same time. One combined report arrives in '
-                f'this chat when they finish.\n\n{_text(result)}')
+                f'this chat when they finish.{waits}\n\n{_text(result)}')
     if mode == 'chat':
         result = await _start_chat(message=job, agent=str(agent or '').strip(), parent=parent)
         return _failed(result) or f'Delegated to a chat of its own.\n\n{_text(result)}'

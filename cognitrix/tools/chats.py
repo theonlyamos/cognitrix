@@ -22,6 +22,9 @@ def _who() -> str:
             'not_in_task', 'Task runs cannot start chats. Use Notify Me to alert the person instead.')
     if ctx.restricted:
         raise AgentChatError('not_allowed', 'API key calls cannot start chats.')
+    if getattr(ctx, 'read_only', False):
+        # A chat it started would have the person's full access.
+        raise AgentChatError('look_only', 'This turn may only look, so it cannot start or message chats.')
     if not ctx.user_id:
         raise AgentChatError('no_owner', 'Starting a chat needs a signed-in person to own it.')
     return str(ctx.user_id)
@@ -77,12 +80,22 @@ def _computer_of(current: Any, ctx: Any) -> str:
     return str(getattr(ctx, 'device', None) or '')
 
 
-def _sandbox_switch(current: Any, ctx: Any) -> dict[str, Any] | None:
-    """The starting chat's "run in sandbox" choice, for a chat it starts."""
+def _sandbox_switch(current: Any, ctx: Any, caller: Any = None) -> dict[str, Any] | None:
+    """The starting chat's "run in sandbox" choice, for a chat it starts.
+
+    A caller that works on the person's computer on purpose (the chat's own
+    switch, or its agent's "on my computer" setting) says so to the new chat:
+    with no choice of its own the helper would default to its own sandbox and
+    work on a copy. A caller that merely has no code tools says nothing, so a
+    helper with code tools still gets the sandbox."""
     if getattr(ctx, 'sandbox', False):
         return {'run_in_sandbox': True}
     choice = getattr(current, 'run_in_sandbox', None)
-    return None if choice is None else {'run_in_sandbox': bool(choice)}
+    if choice is not None:
+        return {'run_in_sandbox': bool(choice)}
+    if getattr(caller, 'code_on_my_computer', False):
+        return {'run_in_sandbox': False}
+    return None
 
 
 def _work_as(ctx: Any) -> dict[str, str]:
@@ -245,7 +258,7 @@ async def _start(message: str, agent: str, report_back: bool, computer: str, dev
             session = await agent_chats.create_chat(
                 user_key, target, started_by, folders=_shared_folders(current, ctx),
                 computer=on, project_id=_project_of(current),
-                runs_on=runs_on, extra=_sandbox_switch(current, ctx))
+                runs_on=runs_on, extra=_sandbox_switch(current, ctx, parent))
     except AgentChatError as exc:
         return _failure(exc)
 
@@ -378,6 +391,6 @@ async def message_chat(chat_id: str, message: str, mode: str = 'steer', *, paren
             user_key, session, said, of_turn()):
         return ToolOutcome.success(
             f'Sent into the turn chat {sid} is working on. It reads the message at its next step.')
-    agent_chats.queue_turn(user_key, target, session, said)
+    agent_chats.queue_turn(user_key, target, session, said, sender=_agent_name(parent))
     note = '' if how == 'queue' else ' Its running turn can\'t take messages, so yours was queued instead.'
     return ToolOutcome.success(f'Queued. Chat {sid} gets the message as soon as its running turn ends.{note}')

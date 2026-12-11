@@ -206,6 +206,9 @@ async def spawn_workers(
     :param plan: Only write the workers down as a plan: the person sees it on a card, can change who does what, and presses Start. Use it in a Project team chat for a feature; end your turn after it.
     """
     ctx = current_execution_context()
+    if getattr(ctx, 'read_only', False):
+        # Workers would have the person's full access.
+        return ToolOutcome.failure('look_only', 'This turn may only look, so it cannot start workers.')
     inline = _inline(ctx)
     shared = {k: v for k, v in (('instructions', instructions), ('effort', effort), ('tools', tools),
                                 ('kind', kind), ('max_tokens', max_tokens)) if v not in (None, '', [])}

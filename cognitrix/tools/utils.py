@@ -152,7 +152,10 @@ def delegated_execution_context(
         # ...and a helper of a chat on a paired PC works on that PC.
         device=source.device,
         device_read_only=bool(source.device) if limited else source.device_read_only,
-        read_only=source.read_only,
+        # A limited helper is look-only everywhere, the sandbox included, and
+        # may not start chats or workers of its own (they would have the
+        # person's full access).
+        read_only=source.read_only or limited,
     )
 
 

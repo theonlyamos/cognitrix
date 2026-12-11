@@ -1685,7 +1685,7 @@ async def _helper_chat(authority, agent, parent, folders: tuple[Any, ...] = ()):
         str(authority.user_id), agent, started_by,
         folders=_shared_folders(current, authority) if folders else None,
         computer=_computer_of(current, authority), project_id=_project_of(current),
-        extra=_sandbox_switch(current, authority))
+        extra=_sandbox_switch(current, authority, parent))
 
 
 # How long Call Agent waits by default, and at most, before it gives up on
@@ -1880,6 +1880,14 @@ async def call_agent(name: str, task: str, mode: str = 'wait', wait_minutes: int
             logger.exception('Could not save a chat for Call Agent; running it unsaved')
             saved = None
 
+        if saved is not None and not authority.restricted:
+            # The helper's turn is a turn of its own chat, like any chat an
+            # agent starts (sessions/agent_chats.py). Set before a hand-off starts
+            # its background turn, so both modes get it.
+            import dataclasses  # noqa: WPS433
+
+            child_context = dataclasses.replace(child_context, session_id=str(saved.id), agent_id=str(agent.id))
+
         if mode == 'handoff':
             from cognitrix.sessions import agent_chats  # noqa: WPS433
 
@@ -1897,13 +1905,6 @@ async def call_agent(name: str, task: str, mode: str = 'wait', wait_minutes: int
             else:
                 note += ("(Hand-off isn't possible here: the job's chat could not be saved. "
                         'Waited for the answer instead.)\n\n')
-
-        if saved is not None and not authority.restricted:
-            # The helper's turn is a turn of its own chat, like any chat an
-            # agent starts (sessions/agent_chats.py).
-            import dataclasses  # noqa: WPS433
-
-            child_context = dataclasses.replace(child_context, session_id=str(saved.id), agent_id=str(agent.id))
 
         async def run_helper():
             if saved is None:

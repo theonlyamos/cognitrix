@@ -566,9 +566,30 @@ class SandboxWork:
             command = f'{before}trap {shlex.quote(after)} EXIT\ntrap "exit 143" TERM HUP INT\n{command}'
         if drop:
             command = f"unset {' '.join(drop)}\n{command}"
+        # A work folder can be shared (a lead and its helpers, a project's
+        # agents), so "where your last cd went" is kept per chat here, not
+        # per folder in the sandbox: one worker's cd never moves another's.
+        session = _turn_session()
+        mine = (str(self.user_id), self.agent, session)
+        remembered = _chat_cwd.get(mine) if cwd is None and session else None
+        if cwd is None and session:
+            cwd = remembered or self.root
         body = {'command': command, 'cwd': cwd, 'timeout': timeout, 'background': background,
-                'env': merged, 'stdin': stdin, 'label': label, 'session': _turn_session()}
-        return self._call('POST', '/run', body, timeout=(15 if background else float(timeout) + 30))
+                'env': merged, 'stdin': stdin, 'label': label, 'session': session}
+        wait = 15 if background else float(timeout) + 30
+        try:
+            out = self._call('POST', '/run', body, timeout=wait)
+        except SandboxWorkError as exc:
+            if not remembered or exc.code != 'not_found':
+                raise
+            # The folder this chat was last in is gone: start from the work folder.
+            _chat_cwd.pop(mine, None)
+            out = self._call('POST', '/run', {**body, 'cwd': self.root}, timeout=wait)
+        if session and not background and out.get('cwd_after'):
+            if len(_chat_cwd) > 2000:
+                _chat_cwd.clear()
+            _chat_cwd[mine] = str(out['cwd_after'])
+        return out
 
     def _main_assistant_env(self) -> dict[str, str]:
         """The person's main assistant for the CLI in the sandbox, which has
@@ -691,6 +712,14 @@ class SandboxWork:
         key = (str(self.user_id), self.agent, source)
         if key in _copied:
             return _copied[key]
+        # One at a time: a lead and its helpers share this folder, and two
+        # turns that first use it at the same moment must not copy it twice.
+        with _copy_locks.setdefault(key, threading.Lock()):
+            return self._project_for(folder, key, source, copy)
+
+    def _project_for(self, folder: Any, key: tuple[str, str, str], source: str, copy: bool) -> str | None:
+        if key in _copied:
+            return _copied[key]
         projects = self.projects()
         for p in projects:
             if p.get('source') and os.path.normcase(os.path.abspath(str(p['source']))) == source:
@@ -710,6 +739,9 @@ class SandboxWork:
 
 # (user, agent, folder on the computer) -> its project in the sandbox.
 _copied: dict[tuple[str, str, str], str] = {}
+_copy_locks: dict[tuple[str, str, str], threading.Lock] = {}
+# (user, work folder, chat) -> the folder that chat's last command ended in.
+_chat_cwd: dict[tuple[str, str, str], str] = {}
 SANDBOX_WORK_ROOT = '/home/agent/work'
 
 

@@ -95,10 +95,11 @@ async def test_handoff_returns_at_once_and_reports_back_to_the_callers_chat(tmp_
     assert report['text'].startswith(REPORT_PREFIX)
     assert 'Research done.' in report['text']
     assert helper_id in report['text']
-    # The helper keeps a helper's read-only authority in the background.
+    # The helper runs as its own chat, with the caller's access and no more
+    # (the caller here may not run commands).
     _sid, message, tool_context = seen['turns'][0]
     assert message == 'Compare the vendors'
-    assert tool_context is not None and tool_context.session_id is None
+    assert tool_context is not None and tool_context.session_id == helper_id
     assert tool_context.host_process_mode.value == 'deny'
     assert HANDOFF_TURN_SECONDS > 300
 
