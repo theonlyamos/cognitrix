@@ -204,10 +204,21 @@ devices that were offline then are named, so you can remove it on each of them
 Once you have two devices, the chat box's computer chip lists your other
 devices next to the sandbox and your paired PCs. A chat's turns run on the
 device you send the message from, unless you pick another device there: then
-the message goes to that device, which runs the turn and works on it with its
-own folders, apps and keys, and its reply shows here as it's written. Picking
-the usual computer or a paired PC runs the chat where you send from again. The
-chat remembers the pick, on every device.
+the message goes to that device, which runs the turn with its own folders,
+apps and keys, and its reply shows here as it's written. Picking the sandbox,
+This Computer or a paired PC runs the chat where you send from again.
+
+On the device running the turn, the tools work on its usual computer: its
+sandbox while the chat box's Sandbox switch is on, the device itself (in the
+agent's folders there) when it's off. That device uses what the chip showed
+where you sent the message, not a computer picked for the chat on it earlier.
+
+What the chat remembers is in two parts:
+
+- **The device it runs on** goes with the chat to every device.
+- **A paired PC or linked browser** stays with the device where you picked
+  it. A linked browser belongs to the device it's linked to, so opening the
+  chat on another device can show another computer there.
 
 - Connected devices that support remote turns reserve the chat before starting
   work. A disconnected device can work offline after its last known hold
@@ -217,8 +228,8 @@ chat remembers the pick, on every device.
   when you reopen the chat. Sign-in forms and approvals that require a signed-in
   device tell you which device to open. Mid-turn messages and withdrawals reach
   the device running the turn.
-- If the target is offline before dispatch, you can choose the usual computer or
-  wait for it to reconnect. If a connection breaks during a turn, check the
+- If the target is offline before dispatch, you can pick Sandbox or This Computer in
+  the computer chip, or wait for it to reconnect. If a connection breaks during a turn, check the
   chat history and any work already done before retrying.
 - Pictures and files you attach go with the message to that device, and the
   agent there works with them as usual. That device needs this version or
@@ -291,9 +302,12 @@ had already synced, and takes in the ones it was sent before.
 
 ## Use a device as a computer
 
-A chat on one device can work in another device's folders: pick that device
-in the chat's computer chip, and Bash, Read, Write, Edit, Glob and Grep run
-there.
+To run a chat on another device and work there, pick that device in the
+chat's computer chip (see above). Lending is the other way round: the chat
+keeps running where it is, and its Bash, Read, Write, Edit, Glob and Grep run
+in the folders another device shares. Agents do this with Start Chat
+(`computer` set to the device) and Manage Paired Computers (`use`). A chat
+saved earlier with a lent device picked still shows it in the chip.
 
 Nothing is lent until you allow it on the device itself, in **Settings ›
 Devices › Use this device as a computer**: share one or more folders (each one

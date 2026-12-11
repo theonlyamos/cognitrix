@@ -74,31 +74,37 @@ export default function ComputerChip({ devices, browsers = [], value, onChange, 
 
   const runs = runsOn ? runsOnState(runsOn) : null;
   const showRuns = !!runs?.show;
-  // The person's other Cognitrix devices, listed once as devices that run the chat
-  // (not again as lent computers).
-  const groupDevices = showRuns && runs ? runs.others : [];
+  // The person's Cognitrix devices, listed once as devices that run the chat (not
+  // again as lent computers). This device is listed only when the chat is pinned
+  // to it, so that pin shows apart from "runs where you send from".
+  const groupDevices = showRuns && runs ? runs.choices : [];
   const groupIds = new Set(groupDevices.map((d) => GROUP_PREFIX + d.id));
   const pcs = devices.filter((d) => !groupIds.has(d.id));
-  // A chat working on one of those devices from here (picked before the two were one).
+  // The chat works on one of those devices from here (a choice saved before the two were one).
   const lentFrom = value?.startsWith(GROUP_PREFIX) ? groupDevices.find((d) => GROUP_PREFIX + d.id === value) ?? null : null;
   const remote = showRuns && !!runs?.elsewhere;
-  const runningOnId = remote ? runsOn?.value ?? null : null;
+  const pinnedHere = showRuns && !!runs?.picked?.this;
+  const pinnedId = remote || pinnedHere ? runsOn?.value ?? null : null;
 
   const usualLabel = usualIsSandbox ? tr('ui.computerChip.sandbox') : tr('ui.computerChip.usualComputer');
-  const offline = !!picked && (!picked.online || picked.paused);
+  // A lent device that isn't lending right now isn't in the list of computers it can use.
+  const offline = picked ? (!picked.online || picked.paused) : !!lentFrom;
   const computerLabel = picked ? picked.name : lentFrom ? lentFrom.name : value ? tr('ui.computerChip.unknownPc') : usualLabel;
   // Running elsewhere names that device; a computer is added only when it's another one.
-  const extraComputer = !!value && !(runningOnId && value === GROUP_PREFIX + runningOnId);
+  const extraComputer = !!value && !(pinnedId && value === GROUP_PREFIX + pinnedId);
   const label = remote && runs?.label ? (extraComputer ? `${runs.label} · ${computerLabel}` : runs.label) : computerLabel;
   const runsWarn = showRuns && !!runs && (runs.unavailable || runs.removed || !!runs.running);
+  // While a pick saves, every choice waits for it, so a later pick can't be overtaken.
+  const saving = !!runsOn?.disabled;
   // One pick sets both: where the work happens and which device runs the chat.
-  // Only a device of the group runs the chat elsewhere; everything else runs where you send from.
+  // Only a device of the group runs the chat there; everything else runs where you send from.
   const pick = (computer: string | null, device: string | null = null) => {
     setOpen(false);
-    onChange(computer);
-    if (runsOn && runsOn.value !== device) runsOn.onChange(device);
+    if (runsOn) runsOn.onPick(computer, device);
+    else onChange(computer);
   };
-  const usualChecked = !value && !remote;
+  const usualChecked = !value && !remote && !pinnedHere;
+  const offlineName = picked?.name ?? lentFrom?.name ?? '';
   const item = 'flex min-h-11 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[14px] text-fg hover:bg-panel-2 disabled:opacity-50 disabled:hover:bg-transparent md:min-h-9 md:text-[13px]';
   const sub = 'block text-[12px] text-fg-dim md:text-[11.5px]';
 
@@ -109,11 +115,12 @@ export default function ComputerChip({ devices, browsers = [], value, onChange, 
         aria-haspopup="menu"
         aria-expanded={open}
         disabled={disabled}
-        title={showRuns && runs?.title && (remote || runs.running) ? runs.title : picked
-          ? (offline ? tr('ui.computerChip.nameIsOfflineAgentsCan', { name: picked.name })
-            : pickedBrowser ? tr('ui.computerChip.agentsWorkInYourTabs', { name: picked.name })
+        title={showRuns && runs?.title && (remote || runs.running) ? runs.title : offline
+          ? tr('ui.computerChip.nameIsOfflineAgentsCan', { name: offlineName })
+          : picked
+            ? (pickedBrowser ? tr('ui.computerChip.agentsWorkInYourTabs', { name: picked.name })
               : tr('ui.computerChip.commandsAndFilesInThis', { name: picked.name }))
-          : tr('ui.computerChip.whichComputerThisChatWorks')}
+            : tr('ui.computerChip.whichComputerThisChatWorks')}
         aria-label={tr('ui.computerChip.computerLabel', { label })}
         onClick={() => { setOpen((v) => !v); onOpen?.(); }}
         className={cn(composerBtn, (picked || lentFrom || remote) && !offline && !runsWarn && 'text-accent-ink', (offline || runsWarn) && composerWarn)}
@@ -128,7 +135,7 @@ export default function ComputerChip({ devices, browsers = [], value, onChange, 
           <div className="fixed inset-0 z-40 bg-black/30 md:hidden" aria-hidden onClick={() => setOpen(false)} />
           <div role="menu" aria-label={tr('ui.computerChip.computerForThisChat')} className={cn(composerPopover, 'md:w-[19rem]')}>
             <div className="px-2.5 pb-1 pt-1.5 font-mono text-[10.5px] uppercase tracking-[0.08em] text-fg-dim">{tr('ui.computerChip.workOn')}</div>
-            <button type="button" role="menuitemradio" aria-checked={usualChecked} className={item} onClick={() => pick(null)}>
+            <button type="button" role="menuitemradio" aria-checked={usualChecked} disabled={saving} className={item} onClick={() => pick(null)}>
               {usualIsSandbox ? <BoxIcon /> : <PcIcon />}
               <span className="min-w-0 flex-1">{usualLabel}<span className={sub}>{usualIsSandbox ? tr('ui.computerChip.theAgentsOwnComputerSafe') : tr('ui.computerChip.whereThisAgentNormallyWorks')}</span></span>
               {usualChecked && <Check />}
@@ -142,14 +149,15 @@ export default function ComputerChip({ devices, browsers = [], value, onChange, 
             )}
             {groupDevices.map((d) => {
               const status = availability(d);
-              const checked = runningOnId === d.id || (!remote && value === GROUP_PREFIX + d.id);
+              // A saved split choice checks both: the device running the chat and the one it works on.
+              const checked = pinnedId === d.id || value === GROUP_PREFIX + d.id;
               return (
                 <button
                   key={d.id}
                   type="button"
                   role="menuitemradio"
                   aria-checked={checked}
-                  disabled={runsOn?.disabled || status === 'updateRequired'}
+                  disabled={saving || status === 'updateRequired'}
                   className={cn(item, status !== 'online' && 'text-fg-dim')}
                   onClick={() => pick(null, d.id)}
                 >
@@ -158,7 +166,7 @@ export default function ComputerChip({ devices, browsers = [], value, onChange, 
                     <span className="block truncate">{d.name}</span>
                     <span className={sub}>
                       <span aria-hidden className={cn('mr-1.5 inline-block h-1.5 w-1.5 rounded-full align-middle', status === 'online' ? 'bg-ok' : 'bg-fg-dim')} />
-                      {[tr(`ui.runsOn.${status}`), tr('ui.computerChip.chatRunsThere')].join(' · ')}
+                      {d.this ? tr('ui.computerChip.pinnedHere') : [tr(`ui.runsOn.${status}`), tr('ui.computerChip.chatRunsThere')].join(' · ')}
                     </span>
                   </span>
                   {checked && <Check />}
@@ -178,6 +186,7 @@ export default function ComputerChip({ devices, browsers = [], value, onChange, 
                   type="button"
                   role="menuitemradio"
                   aria-checked={value === d.id}
+                  disabled={saving}
                   className={cn(item, !d.online && 'text-fg-dim')}
                   onClick={() => pick(d.id)}
                 >

@@ -273,9 +273,10 @@ async def _group_lines(user_id: str) -> list[str]:
     for d in others:
         state = 'online' if d.get('online') else 'offline'
         lines.append(f"- {d.get('name')} [device {d.get('id')}] ({d.get('platform') or 'unknown'}): {state}. "
-                     'Run a chat there (the person picks it in the chat box computer chip, which also works on it) or '
-                     'with Run On Device; work in its folders from here by using it as a computer (dev: id above) '
-                     'once the person lends it in Settings, Devices on that device.')
+                     'The person runs a chat there by picking it in the chat box computer chip (its tools then '
+                     "work in that device's sandbox, or on the device itself with the Sandbox switch off); you can "
+                     'with Run On Device. To work in its shared folders while the chat keeps running here, use it as '
+                     'a computer (dev: id above) once the person lends it in Settings, Devices on that device.')
     return lines
 
 
