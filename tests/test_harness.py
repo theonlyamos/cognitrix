@@ -1140,11 +1140,11 @@ async def test_reading_outside_the_chat_gets_a_folder_card(tmp_path, monkeypatch
     assert 'access_request' in categories and granted == [] and reads == [str(other)]
     assert await ask('Read', {'file_path': str(other / 'a.py')}) == (True, '')
     assert len(cards) == 1
-    # "Add to this chat" adds the folder, read only.
+    # "Add to this chat" adds the folder (folders are never read only).
     reads.clear()
     answers.append(ApprovalResult(approved=True, grant='chat'))
     assert await ask('Read', {'file_path': str(other / 'a.py')}) == (True, '')
-    assert [(f.path, f.writable) for f in granted] == [(str(other), False)]
+    assert [(f.path, f.writable) for f in granted] == [(str(other), True)]
     # A no is a no.
     answers.append(ApprovalResult(approved=False))
     allowed, why = await ask('Grep', {'pattern': 'x', 'path': str(tmp_path)})
@@ -1293,3 +1293,23 @@ async def test_lent_calls_keep_their_start_order_and_preambles():
     results = {m['tool_call_id']: m for m in chat if m.get('role') == 'tool'}
     assert sorted(r['content'] for r in results.values()) == ['Fast done', 'Slow done']
     assert all(r['outcome']['status'] == 'success' for r in results.values())
+
+
+def test_a_cli_in_a_sandbox_chat_is_told_it_can_change_files_there(tmp_path):
+    """The chat's files are in the sandbox (or on a paired PC) and the CLI runs
+    here: it is lent Cognitrix's shell and file tools, which work there, told
+    so, and its own search and shell are kept off this computer's copies."""
+    from cognitrix.providers import harness
+
+    note = harness.elsewhere_note('Claude Code', 'the sandbox', ['Read', 'Edit', 'Bash', 'Memory'])
+    assert 'Read, Edit, Bash tools' in note and 'the sandbox' in note
+    assert "don't report that you are read-only" in note
+    assert {'Write', 'Edit', 'Bash'} <= harness.ELSEWHERE_TOOLS
+    assert 'Keep using your own' not in harness.tools_note('Claude Code', ['Read'], own_files=False)
+
+    argv, _env = harness.build_command(
+        'claude-code', 'claude', mode='read_only', model='sonnet', effort='', resume=None, new_session=None,
+        cwd=str(tmp_path), tools_url='http://127.0.0.1:1/mcp', settings_file=str(tmp_path / 'mcp.json'),
+        no_commands=True, no_search=True)
+    blocked = argv[argv.index('--disallowedTools') + 1:]
+    assert {'Edit', 'Write', 'Bash', 'Glob', 'Grep'} <= set(blocked[:6])

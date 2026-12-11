@@ -140,7 +140,7 @@ def get_arguments():
     parser.add_argument('--add-dir', dest='add_dirs', action='append', default=[], metavar='PATH',
                         help='Another folder the agent may read and change, besides the current one (repeatable)')
     parser.add_argument('--add-read-dir', dest='add_read_dirs', action='append', default=[], metavar='PATH',
-                        help='Another folder the agent may only read (repeatable)')
+                        help='Same as --add-dir (folders are no longer read only)')
     parser.add_argument('--load-tools', type=lambda s: [i for i in s.split(',') if i.strip()],
                        default=None, help="Add tools by categories or names for this run (default: the agent's own)")
     parser.add_argument('--model', type=str, default='', help='Specify model or model_url to use')

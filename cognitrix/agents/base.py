@@ -635,7 +635,7 @@ class AgentManager:
 
         Reading outside the chat's folders gets a folder access card: allow
         it once (for the rest of this turn, kept in ``turn_reads``) or add the
-        folder to the chat, read only (``on_grant(folder)``). ``base`` is the
+        folder to the chat (``on_grant(folder)``). ``base`` is the
         folder the CLI was started in, where relative paths start.
 
         The CLI (providers/harness.py, 'ask' mode) only sends what its own
@@ -683,8 +683,8 @@ class AgentManager:
             if inside:
                 return True, ''
             if read_only:
-                # A read-only folder stays read only: refused, with no card to ask.
-                return False, ("That folder is read only in this chat, so it can't be changed. "
+                # A turn that may only look (a limited caller's): refused, with no card to ask.
+                return False, ("This turn may only look at that folder, so it can't be changed. "
                                "Don't try again another way; say so if the change is needed.")
             where = 'outside the working folders'
             risk = RiskAssessment(RiskLevel.MEDIUM, ['file_write'], f'{label} wants to change a file {where}')
@@ -772,8 +772,9 @@ class AgentManager:
 
         who = str(getattr(self.agent, 'name', '') or 'The agent')
         card = card_for(Target(kind='folder', name=folder.path, label=folder.path,
-                               description=f"{who} could read the files in this folder with {label}'s own "
-                                           "tools. It can't change them."),
+                               description=f"Allow once lets {who} read the files in this folder with {label}'s "
+                                           'own tools for this turn. Adding it to the chat makes it one of the '
+                                           "chat's folders: files in it can then be read and changed."),
                         f'{label} wants to look in it with its {name} tool.', can_add=on_grant is not None)
         card['agent'] = who
         risk = RiskAssessment(RiskLevel.MEDIUM, ['access_request', 'file_read'],

@@ -16,6 +16,7 @@ The container side is ``cognitrix/computer/sandbox/workspace.py``.
 from __future__ import annotations
 
 import base64
+import contextvars
 import hashlib
 import io
 import logging
@@ -466,6 +467,43 @@ def credential_env(names: list[str], agent: Any = None) -> dict[str, str]:
 # Talking to the container
 # ---------------------------------------------------------------------------
 
+# The agent whose sandbox work folder this turn uses, when it isn't the turn's
+# own: a helper (Call Agent, Delegate, Start Chat, a swarm worker) works in the
+# folder of the chat that started it, as the same Linux user, so both see the
+# same copy of the project and nothing has to be copied between them. The
+# helper keeps its own desktop. Set for the turn from the chat's ``started_by``.
+_work_as: contextvars.ContextVar[str] = contextvars.ContextVar('sandbox_work_as', default='')
+
+
+def set_work_as(agent_id: Any):
+    return _work_as.set(str(agent_id or ''))
+
+
+def reset_work_as(token) -> None:
+    _work_as.reset(token)
+
+
+def work_agent(agent_id: Any) -> Any:
+    """The agent whose work folder a turn of ``agent_id`` uses (itself,
+    unless the turn is a helper of another chat)."""
+    return _work_as.get() or agent_id
+
+
+def work_agent_of(session: Any) -> Any:
+    """The same, for a saved chat outside any turn (the changes panel)."""
+    started = getattr(session, 'started_by', None) or {}
+    return (started.get('work_as') if isinstance(started, dict) else '') or getattr(session, 'agent_id', None)
+
+
+def work_identity(agent_id: Any) -> Any:
+    """Whose ~/work folder and Linux user: the project's in a project set to
+    the shared sandbox, else the starting chat's agent for a helper, else the
+    agent's own."""
+    from cognitrix.projects.context import sandbox_identity
+    shared = sandbox_identity(agent_id)
+    return shared if str(shared) != str(agent_id) else work_agent(agent_id)
+
+
 class SandboxWork:
     """One agent's folder, shell and projects in the user's sandbox."""
 
@@ -474,11 +512,11 @@ class SandboxWork:
         started or woken). ``quiet``: these calls aren't activity, so they don't
         keep the computer from going idle (a meter reading, not work)."""
         from cognitrix.computer.sandbox import desktop_name
-        from cognitrix.projects.context import sandbox_identity
         self.user_id = user_id
         # In a project with the shared sandbox, every agent uses the project's
-        # desktop, Linux user and ~/work folder.
-        self.agent = desktop_name(sandbox_identity(agent_id))
+        # desktop, Linux user and ~/work folder; a helper uses the work
+        # folder of the chat that started it.
+        self.agent = desktop_name(work_identity(agent_id))
         self._box = box
         self.quiet = quiet
 
@@ -528,9 +566,30 @@ class SandboxWork:
             command = f'{before}trap {shlex.quote(after)} EXIT\ntrap "exit 143" TERM HUP INT\n{command}'
         if drop:
             command = f"unset {' '.join(drop)}\n{command}"
+        # A work folder can be shared (a lead and its helpers, a project's
+        # agents), so "where your last cd went" is kept per chat here, not
+        # per folder in the sandbox: one worker's cd never moves another's.
+        session = _turn_session()
+        mine = (str(self.user_id), self.agent, session)
+        remembered = _chat_cwd.get(mine) if cwd is None and session else None
+        if cwd is None and session:
+            cwd = remembered or self.root
         body = {'command': command, 'cwd': cwd, 'timeout': timeout, 'background': background,
-                'env': merged, 'stdin': stdin, 'label': label, 'session': _turn_session()}
-        return self._call('POST', '/run', body, timeout=(15 if background else float(timeout) + 30))
+                'env': merged, 'stdin': stdin, 'label': label, 'session': session}
+        wait = 15 if background else float(timeout) + 30
+        try:
+            out = self._call('POST', '/run', body, timeout=wait)
+        except SandboxWorkError as exc:
+            if not remembered or exc.code != 'not_found':
+                raise
+            # The folder this chat was last in is gone: start from the work folder.
+            _chat_cwd.pop(mine, None)
+            out = self._call('POST', '/run', {**body, 'cwd': self.root}, timeout=wait)
+        if session and not background and out.get('cwd_after'):
+            if len(_chat_cwd) > 2000:
+                _chat_cwd.clear()
+            _chat_cwd[mine] = str(out['cwd_after'])
+        return out
 
     def _main_assistant_env(self) -> dict[str, str]:
         """The person's main assistant for the CLI in the sandbox, which has
@@ -613,11 +672,32 @@ class SandboxWork:
         return list(self._call('GET', '/jobs').get('jobs') or [])
 
     # -- files ---------------------------------------------------------------
+    def _chat_base(self) -> str | None:
+        """Where this chat's relative paths start: where its last command
+        ended (see ``run``), else the work folder. None outside a chat, where
+        the sandbox's own remembered folder applies."""
+        session = _turn_session()
+        if not session:
+            return None
+        return _chat_cwd.get((str(self.user_id), self.agent, session)) or self.root
+
     def files(self, op: str, **body: Any) -> dict:
+        base = self._chat_base()
+        if base is not None and op != 'where':
+            # Relative paths start where this chat's commands start, not where
+            # another chat sharing the work folder last went.
+            path = str(body.get('path') or '')
+            if not path or path == '.':
+                if op in ('glob', 'grep', 'find'):
+                    body['path'] = base
+            elif not path.startswith(('/', '~')):
+                body['path'] = f'{base}/{path}'
         return self._call('POST', f'/files/{op}', body, timeout=180)
 
     def where(self) -> dict:
-        return self.files('where')
+        out = self.files('where')
+        base = self._chat_base()
+        return out if base is None else {**out, 'cwd': base}
 
     # -- projects -------------------------------------------------------------
     def import_folder(self, folder: Path, name: str, replace: bool = False) -> dict:
@@ -653,6 +733,14 @@ class SandboxWork:
         key = (str(self.user_id), self.agent, source)
         if key in _copied:
             return _copied[key]
+        # One at a time: a lead and its helpers share this folder, and two
+        # turns that first use it at the same moment must not copy it twice.
+        with _copy_locks.setdefault(key, threading.Lock()):
+            return self._project_for(folder, key, source, copy)
+
+    def _project_for(self, folder: Any, key: tuple[str, str, str], source: str, copy: bool) -> str | None:
+        if key in _copied:
+            return _copied[key]
         projects = self.projects()
         for p in projects:
             if p.get('source') and os.path.normcase(os.path.abspath(str(p['source']))) == source:
@@ -672,6 +760,9 @@ class SandboxWork:
 
 # (user, agent, folder on the computer) -> its project in the sandbox.
 _copied: dict[tuple[str, str, str], str] = {}
+_copy_locks: dict[tuple[str, str, str], threading.Lock] = {}
+# (user, work folder, chat) -> the folder that chat's last command ended in.
+_chat_cwd: dict[tuple[str, str, str], str] = {}
 SANDBOX_WORK_ROOT = '/home/agent/work'
 
 
@@ -1099,14 +1190,17 @@ def _pick_cli(which: str, user_id: Any) -> str:
 
 def sandbox_prompt(folders: Any, agent_id: Any, user_id: Any = None) -> str:
     from cognitrix.computer.sandbox import desktop_name
-    from cognitrix.projects.context import sandbox_identity
-    root = f'/home/agent/work/{desktop_name(sandbox_identity(agent_id))}'
+    root = f'/home/agent/work/{desktop_name(work_identity(agent_id))}'
     lines = [
         '## Coding in the sandbox',
         "Your shell and file tools (Bash, Read, Write, Edit, Glob, Grep, Coding Agent, Run Tests) work in the "
         "person's sandboxed computer: a Debian Linux container that is yours to use. Nothing you run there can "
         "touch the person's own computer, so commands and file changes there don't ask for approval.",
         f'- Your folder is {root}; commands start there (or where your last cd went). Use Linux paths.',
+        *(['- You share this folder with the agent that gave you this job: its files and its copies of the '
+           "chat's folders are already there, and it sees what you change. Leave copying changes back to the "
+           "person's computer to that agent."]
+          if str(work_agent(agent_id)) != str(agent_id) else []),
         '- Installed: Python 3 (pip, venv, uv), Node 22 (npm, pnpm, yarn), git, gcc/make, ripgrep, jq, sqlite3, '
         'Chromium and Firefox. Install more without root: pip install --user, npm install -g, or Go, Rust '
         'and Java into your home folder; installs stay between chats.',
@@ -1144,12 +1238,12 @@ def sandbox_prompt(folders: Any, agent_id: Any, user_id: Any = None) -> str:
                      'folder is copied in automatically the first time you use it (a path on the computer or the '
                      'sandbox path, in a file tool, a working_dir or a command):')
         for f in listed:
-            access = 'read & write' if getattr(f, 'writable', False) else 'read only'
-            lines.append(f'- {f.label}: {f.path} ({access}) -> {root}/{default_project_name(f)}')
+            access = '' if getattr(f, 'writable', False) else ' (look only in this turn)'
+            lines.append(f'- {f.label}: {f.path}{access} -> {root}/{default_project_name(f)}')
         lines.append(
             'When you finish a task that changed a copied folder, end with Copy Back From Sandbox: the person '
-            'reviews the changed files on its approval card before they land on their computer (only into read & '
-            'write folders). Sandbox Changes shows the diff first if you need it.')
+            'reviews the changed files on its approval card before they land on their computer. '
+            'Sandbox Changes shows the diff first if you need it.')
     else:
         lines.append('No folders from the person\'s computer are attached to this chat; work in your folder, '
                      'or git clone a repository there.')

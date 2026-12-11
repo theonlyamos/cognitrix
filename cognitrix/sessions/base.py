@@ -1022,6 +1022,13 @@ class Session(Model):
             logger.debug('Could not load the chat project', exc_info=True)
             turn_project = None
         project_token = project_context.set_project(turn_project)
+        # A chat another chat started works in that chat's sandbox work folder
+        # (common/sandbox_work.py work_identity). Left as it is otherwise: a
+        # worker that runs inside its lead's own turn keeps the lead's.
+        from cognitrix.common import sandbox_work as _sandbox_work
+        _started = getattr(self, 'started_by', None) or {}
+        _work_as = str(_started.get('work_as') or '') if isinstance(_started, dict) else ''
+        work_token = _sandbox_work.set_work_as(_work_as) if _work_as else None
         live_token = live_session.set(self)
         # A model switch made during the turn (the chat's model, Switch Model)
         # ends with it: the next turn reads the chat's model again.
@@ -1045,6 +1052,8 @@ class Session(Model):
             turn_llm_override.reset(override_token)
             self.__dict__.pop('_chat_model_pinned_at', None)
             live_session.reset(live_token)
+            if work_token is not None:
+                _sandbox_work.reset_work_as(work_token)
             project_context.reset(project_token)
             usage.reset_sink(sink_token)
             usage.reset_owner(usage_token)
@@ -1482,7 +1491,9 @@ class Session(Model):
                 # The shell and file tools come along only when the chat or
                 # the agent chose the sandbox. When the agent has them itself,
                 # it may move to the person's computer if they ask for it.
-                chosen = self._sandbox_chosen(agent) and not getattr(tool_context, 'sandbox', False)
+                # A helper of a chat that works in the sandbox works there
+                # with its caller's access, so it gets them too.
+                chosen = self._sandbox_chosen(agent) or bool(getattr(tool_context, 'sandbox', False))
                 wanted = ('bash', 'read', 'write', 'edit', 'glob', 'grep') if chosen else ()
                 gives_shell = any(ToolManager.get_by_name(n) is not None and ToolManager.get_by_name(n).name.lower()
                                   not in have for n in wanted)
@@ -1888,7 +1899,7 @@ class Session(Model):
                             call_tool=self._cli_tool_caller(
                                 agent, interface, output, tool_context, turn_folders, inherited_folders,
                                 record_history, turn_sandbox, browser_turn, shown_text,
-                                browser_offer=browser_offer),
+                                browser_offer=browser_offer, turn_device=turn_device),
                             show_tool=self._cli_tool_cards(agent, interface, output, record_history, shown_text),
                             works_elsewhere=(
                                 str(turn_device.get('name') or 'your paired computer')
@@ -2630,7 +2641,8 @@ class Session(Model):
     def _cli_tool_caller(self, agent: 'Agent', interface: str, output: Callable, tool_context,
                          turn_folders: list, inherited_folders: tuple, record_history: bool | None = False,
                          turn_sandbox: bool = False, browser_turn: str = '',
-                         shown_text: '_ShownText | None' = None, browser_offer: dict | None = None):
+                         shown_text: '_ShownText | None' = None, browser_offer: dict | None = None,
+                         turn_device: Any = None):
         """Runs one of the agent's tools for a coding agent CLI (providers/harness.py).
 
         The CLI calls it over MCP while its turn runs. The call goes through
@@ -2672,6 +2684,10 @@ class Session(Model):
             if turn_sandbox and not bound.sandbox:
                 import dataclasses as _dc
                 bound = _dc.replace(bound, sandbox=True)
+            # A chat on a paired PC: the shell and file tools lent to the CLI run there.
+            if isinstance(turn_device, dict) and turn_device.get('id') and not bound.device:
+                import dataclasses as _dc
+                bound = _dc.replace(bound, device=turn_device['id'])
             # A chat that works in the person's browser: the CLI's window tools go there too.
             _browser_id = _browser_act.turn_browser_id(_browser_turn)
             if _browser_id and not getattr(bound, 'browser', None):

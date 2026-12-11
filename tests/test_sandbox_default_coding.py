@@ -198,7 +198,7 @@ def test_review_card_has_copy_back_buttons():
 
 def test_prompt_gives_each_folders_sandbox_path():
     text = sw.sandbox_prompt([Folder('/home/me/proj', 'write', 'proj', True)], 'Agent 7', 'alice')
-    assert '/home/me/proj (read & write) -> /home/agent/work/agent-7/proj' in text
+    assert '/home/me/proj -> /home/agent/work/agent-7/proj' in text
     assert 'Switch Computer For Code' in text
 
 
@@ -251,3 +251,69 @@ def test_later_commands_run_at_lower_priority(workspace):
 def test_free_memory_is_read():
     free = ws_mod.free_memory_mb()
     assert free is None or free >= 0
+
+
+def test_helpers_share_the_leads_work_folder_but_not_its_cd(monkeypatch):
+    """A lead and its helpers work in one sandbox folder. Where a chat's last
+    cd went is kept per chat, so parallel workers don't move each other."""
+    from cognitrix.tools.utils import ToolExecutionContext, reset_execution_context, set_execution_context
+
+    calls = []
+
+    def fake_call(self, method, path, body=None, **kw):
+        calls.append(body)
+        return {'ok': True, 'cwd_after': f"/home/agent/work/lead/{body['session']}-dir"}
+
+    monkeypatch.setattr(sw.SandboxWork, '_call', fake_call)
+    monkeypatch.setattr(sw, 'sandbox_env', lambda user_id: {})
+    token = sw.set_work_as('Lead')
+    try:
+        assert sw.work_identity('helper-agent') == 'Lead'
+        ws = sw.SandboxWork('alice', 'helper-agent')
+        assert ws.root == '/home/agent/work/lead'
+        for chat in ('chat-a', 'chat-b', 'chat-a'):
+            ctx = set_execution_context(ToolExecutionContext(user_id='alice', session_id=chat))
+            try:
+                ws.run('ls')
+            finally:
+                reset_execution_context(ctx)
+    finally:
+        sw.reset_work_as(token)
+    # Each chat starts in the shared folder, then where its own last command ended.
+    assert [c['cwd'] for c in calls] == ['/home/agent/work/lead', '/home/agent/work/lead',
+                                         '/home/agent/work/lead/chat-a-dir']
+    assert sw.work_identity('helper-agent') == 'helper-agent'
+
+
+def test_file_paths_start_where_the_chats_own_commands_start(ctx, monkeypatch):
+    """Read, Write, Edit, Glob and Grep resolve a relative path in the chat's
+    own folder (where its last command ended), like its commands do, not in
+    the folder another chat sharing the work folder last went to."""
+    sent = []
+
+    def fake_call(self, method, path, body=None, **kw):
+        sent.append(dict(body or {}))
+        return {'ok': True, 'cwd': '/home/agent/work/a/someone-else'}
+
+    monkeypatch.setattr(sw.SandboxWork, '_call', fake_call)
+    monkeypatch.setattr(sw, '_chat_cwd', {('u', 'a', 'lead'): '/home/agent/work/a/proj/src'})
+    work = sw.SandboxWork('u', 'a')
+
+    ctx(user_id='u', agent_id='a', session_id='lead')
+    work.files('read', path='app.py')
+    assert sent[-1]['path'] == '/home/agent/work/a/proj/src/app.py'
+    work.files('grep', pattern='x', path=None)
+    assert sent[-1]['path'] == '/home/agent/work/a/proj/src'
+    work.files('write', path='/tmp/x.txt', content='')
+    assert sent[-1]['path'] == '/tmp/x.txt'
+    assert work.where()['cwd'] == '/home/agent/work/a/proj/src'
+
+    # Another chat in the same work folder has made no cd: the work folder.
+    ctx(user_id='u', agent_id='b', session_id='helper')
+    work.files('edit', path='notes.md', old='a', new='b')
+    assert sent[-1]['path'] == '/home/agent/work/a/notes.md'
+
+    # Outside a chat nothing changes.
+    ctx(user_id='u', agent_id='a')
+    work.files('read', path='app.py')
+    assert sent[-1]['path'] == 'app.py'

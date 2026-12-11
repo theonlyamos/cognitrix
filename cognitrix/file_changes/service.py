@@ -219,7 +219,7 @@ def _sandbox_work(session: Any):
     from cognitrix.common import sandbox_work as sw
     if not session.agent_id or not sw.sandbox_available():
         return None
-    return sw.SandboxWork(session.user_id, session.agent_id)
+    return sw.SandboxWork(session.user_id, sw.work_agent_of(session))
 
 
 def _sandbox_projects(ws: Any, session: Any) -> list[str]:

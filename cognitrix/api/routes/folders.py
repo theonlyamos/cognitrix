@@ -28,7 +28,7 @@ folders_api = APIRouter(prefix='/folders', dependencies=[Depends(jwt_only)])
 
 class FolderCheck(BaseModel):
     path: str
-    access: str = 'read'
+    access: str = 'write'  # not read: a chosen folder can always be changed
 
 
 class FolderList(BaseModel):

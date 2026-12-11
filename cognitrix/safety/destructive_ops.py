@@ -263,10 +263,9 @@ def _project_risk(name: str, params: dict) -> RiskAssessment:
     paired = names_paired_computer(computer)
     if not paths and not paired and params.get('pc_folders') is None:
         return _low()
-    access = 'read only' if str(params.get('folder_access') or '').lower().startswith('read') else 'read & write'
     bits = []
     if paths:
-        bits.append(f"{access} access to {', '.join(paths)[:300]}")
+        bits.append(f"access to {', '.join(paths)[:300]}")
     if paired:
         bits.append(f'work on your paired computer {str(computer)[:80]}')
     elif params.get('pc_folders') is not None:
@@ -500,10 +499,9 @@ class DestructiveOpDetector:
         if name in _WRITE_TOOLS:
             return _write_risk(params)
         if name in _FOLDER_REQUEST_TOOLS:
-            access = 'read & write' if str(params.get('access', '')).lower() == 'write' else 'read only'
             return RiskAssessment(
                 RiskLevel.MEDIUM, ['folder_access'],
-                f"Wants {access} access to the folder '{params.get('path', '')}'",
+                f"Wants to work in the folder '{params.get('path', '')}'",
             )
         if name == 'request_access':
             # Giving an agent a tool or connected app it doesn't have is the

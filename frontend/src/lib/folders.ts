@@ -4,7 +4,8 @@ import { invokeDesktop, isDesktop } from '@/lib/desktop';
 /** A folder an agent may work in. Mirrors cognitrix/common/folders.py. */
 export interface WorkFolder {
   path: string;
-  access: 'read' | 'write';
+  /** Always 'write': a chosen folder can be changed. Kept for saved lists. */
+  access?: 'read' | 'write';
   name?: string;
   primary?: boolean;
 }
@@ -25,8 +26,8 @@ export async function folderInfo(): Promise<FolderInfo> {
 }
 
 /** Ask the server to check a folder; resolves to its stored shape or throws. */
-export async function checkFolder(path: string, access: WorkFolder['access']): Promise<WorkFolder> {
-  return (await api.post<WorkFolder>('/folders/check', { path, access })).data;
+export async function checkFolder(path: string): Promise<WorkFolder> {
+  return (await api.post<WorkFolder>('/folders/check', { path })).data;
 }
 
 /** The AGENTS.md files a chat in this folder follows (its own and its

@@ -440,6 +440,106 @@ def send_turn(
     return run_in_background(user_key, agent, session, text, on_done=done, recovery_kind='agent')
 
 
+QUEUE_WAIT_SECONDS = 24 * 3600.0
+_QUEUE_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}
+_QUEUED: set[asyncio.Task] = set()
+
+
+def queued_for(user_key: str, session_id: str) -> int:
+    """Agent messages waiting for this chat's turn to end."""
+    return sum(1 for task in _QUEUED if task.get_name() == f'queued:{user_key}:{session_id}' and not task.done())
+
+
+def steer_turn(user_key: str, session: Any, text: str, caller_limit: str | None = None) -> bool:
+    """Put an agent's message into a chat's running turn, the way a person's
+    message sent mid-turn is. False when the turn can't take it (it does not
+    read messages, or too many are waiting); the caller queues it then."""
+    run = chat_runs.get_run(user_key, str(session.id))
+    if run is None or not run.can_steer_report(caller_limit):
+        return False
+    try:
+        return run.steer(text, source='agent') is not None
+    except Exception:
+        logger.debug('Could not steer a message into chat %s', session.id, exc_info=True)
+        return False
+
+
+def queue_turn(user_key: str, agent: Any, session: Any, text: str, *, sender: str = 'An agent') -> asyncio.Task:
+    """Send an agent's message to a chat once its running turn ends. Queued
+    messages for one chat go in the order they were sent.
+
+    A message that can't be sent is never dropped quietly: the person gets an
+    Inbox alert when the chat was stopped (a queued message must not restart a
+    chat the person just stopped), was deleted, or stayed busy for a day. The
+    queue lives in memory, so it does not outlast a restart of the app.
+    """
+    from cognitrix.sessions.base import Session
+
+    sid = str(session.id)
+    key = (user_key, sid)
+    lock = _QUEUE_LOCKS.get(key)
+    if lock is None:
+        lock = _QUEUE_LOCKS[key] = asyncio.Lock()
+
+    # The turn that was running when the message was queued, read now: the
+    # task below may first run after the person has already stopped it.
+    at_queue = chat_runs.get_run(user_key, sid)
+    held: list[Any] = [at_queue if at_queue is not None and at_queue.running else None]
+
+    async def dropped(why: str) -> None:
+        try:
+            await _alert_once(user_key, sid, f"{sender}'s message to {agent.name} was not sent",
+                              f'{why} The message: {text[-300:]}')
+        except Exception:
+            logger.exception('Could not alert about a dropped queued message for chat %s', sid)
+
+    async def later() -> None:
+        async with lock:
+            waited = 0.0
+            while waited < QUEUE_WAIT_SECONDS:
+                waiting_on, held[0] = held[0], None
+                if waiting_on is None:
+                    waiting_on = chat_runs.get_run(user_key, sid)
+                    if waiting_on is not None and not waiting_on.running:
+                        waiting_on = None  # an older turn: only one we waited out counts
+                while is_running(user_key, sid) and waited < QUEUE_WAIT_SECONDS:
+                    await asyncio.sleep(REPORT_POLL_SECONDS)
+                    waited += REPORT_POLL_SECONDS
+                if is_running(user_key, sid):
+                    break
+                if waiting_on is not None and waiting_on.status == 'stopped':
+                    return await dropped('The chat was stopped before its turn came.')
+                # The same lock report-backs take, so the two can't both see
+                # the chat free and start a turn.
+                async with _report_lock(user_key, sid):
+                    if is_running(user_key, sid):
+                        continue
+                    fresh = await Session.get(sid)
+                    if fresh is None or str(fresh.user_id or '') != user_key:
+                        return await dropped('The chat no longer exists.')
+                    try:
+                        send_turn(user_key, agent, fresh, text)
+                    except chat_runs.RunBusy:
+                        # Another turn (the person's own message) got in first: wait for it.
+                        await asyncio.sleep(REPORT_POLL_SECONDS)
+                        waited += REPORT_POLL_SECONDS
+                        continue
+                return
+            await dropped('The chat stayed busy for a day.')
+
+    def done(task: asyncio.Task) -> None:
+        _QUEUED.discard(task)
+        if not lock.locked() and not any(t.get_name() == task.get_name() for t in _QUEUED):
+            _QUEUE_LOCKS.pop(key, None)
+        if not task.cancelled() and task.exception() is not None:
+            logger.error('A queued message for chat %s failed', sid, exc_info=task.exception())
+
+    task = asyncio.create_task(later(), name=f'queued:{user_key}:{sid}')
+    _QUEUED.add(task)
+    task.add_done_callback(done)
+    return task
+
+
 async def report_back(user_key: str, agent: Any, session: Any, status: str, reply: str) -> None:
     """Send a chat's reply to the chat that started it, as a new turn there."""
     from cognitrix.agents.access import find_visible_agent

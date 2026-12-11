@@ -108,6 +108,7 @@ class Job:
     read_at: int = 0  # bytes of the log already returned
     killed: str = ''  # why it was stopped ('timeout', 'stopped')
     cwd_file: str = ''
+    ended_in: str = ''  # the folder this command ended in
     session: str = ''  # the chat that started it
     background: bool = False
 
@@ -411,6 +412,7 @@ class Workspace:
                 with open(job.cwd_file, encoding='utf-8') as fh:
                     where = fh.read().strip()
                 if where and os.path.isdir(where):
+                    job.ended_in = where
                     self._cwd[job.agent] = where
             except OSError:
                 pass
@@ -461,7 +463,7 @@ class Workspace:
         if job.ended is None:
             self._kill(job, 'timeout')
             time.sleep(0.2)
-        return {**job.status(), 'output': self.read(job.id, agent)['output'], 'cwd_after': self.cwd(agent)}
+        return {**job.status(), 'output': self.read(job.id, agent)['output'], 'cwd_after': job.ended_in or self.cwd(agent)}
 
     def get(self, job_id: str, agent: str) -> Job:
         job = self.jobs.get(str(job_id or ''))

@@ -123,13 +123,13 @@ async def test_start_with_changes_runs_the_workers_in_the_project(db, team, monk
     for w in workers:
         chat = await Session.get(w.chat_id)
         assert chat.project_id == str(project.id) and not chat.project_team
-    # The editor works on the lead's PC; the reader only looks at it, read only.
+    # Every worker works on the lead's PC and can change files there.
     editor, reader = workers
     assert (await Session.get(editor.chat_id)).computer == 'pc-1'
     assert not contexts[editor.chat_id].device_read_only
-    assert not (await Session.get(reader.chat_id)).computer
-    assert contexts[reader.chat_id].device == 'pc-1' and contexts[reader.chat_id].device_read_only
-    assert contexts[reader.chat_id].read_only and not contexts[editor.chat_id].read_only
+    assert (await Session.get(reader.chat_id)).computer == 'pc-1'
+    assert not contexts[reader.chat_id].device_read_only
+    assert not contexts[reader.chat_id].read_only and not contexts[editor.chat_id].read_only
     report = [t[2] for t in team.turns if t[0] == str(lead.id)]
     assert len(report) == 1 and '2 of 2 done' in report[0]
     with pytest.raises(service.SwarmError):

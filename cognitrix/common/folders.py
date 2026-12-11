@@ -1,7 +1,7 @@
 """Working folders: which folders an agent may use in a chat or task run.
 
-A chat (Session) holds a list of folders. Each folder is read only or
-read & write, and one of them is the primary folder: relative paths and the
+A chat (Session) holds a list of folders. Every folder a person chose can be
+read and changed, and one of them is the primary folder: relative paths and the
 shell start there. New chats copy the agent's default folders (``Agent.folders``).
 
 The list for the running turn travels in ``ToolExecutionContext.folders``, so
@@ -43,7 +43,7 @@ class FolderReadOnly(PathEscapesRoot):
 @dataclass(frozen=True)
 class Folder:
     path: str
-    access: str = READ
+    access: str = WRITE
     name: str = ''
     primary: bool = False
 
@@ -408,13 +408,15 @@ def create_folder(parent: str, name: str) -> dict[str, Any]:
 
 
 def validate_folder(
-    path: str, access: str = READ, name: str = '', primary: bool = False,
+    path: str, access: str = WRITE, name: str = '', primary: bool = False,
     *, scratch: str | None = None,
 ) -> Folder:
     """Check one folder a person (or an approved request) wants to add.
 
     ``scratch`` is the chat's own scratch folder: it may stay in the list, but
-    no other chat's scratch folder can be added.
+    no other chat's scratch folder can be added. A folder someone chose can
+    always be changed: there is no read only setting, and ``access`` (kept for
+    lists saved before it went away) is not read.
     """
     raw = str(path or '').strip()
     if not raw:
@@ -439,7 +441,7 @@ def validate_folder(
             f"'{raw}' is outside the folders this server allows "
             f"({', '.join(str(r) for r in roots)})"
         )
-    access = WRITE if str(access).lower() in (WRITE, 'readwrite', 'read_write', 'rw') else READ
+    access = WRITE
     label = (name or '').strip()[:60] or resolved.name or str(resolved)
     return Folder(path=str(resolved), access=access, name=label, primary=bool(primary))
 
@@ -468,7 +470,7 @@ def normalize_folders(
             continue
         try:
             folder = validate_folder(
-                data.get('path', ''), data.get('access', READ), data.get('name', ''), bool(data.get('primary')),
+                data.get('path', ''), WRITE, data.get('name', ''), bool(data.get('primary')),
                 scratch=scratch,
             )
         except FolderError:
@@ -500,6 +502,8 @@ def folders_to_dicts(folders: Iterable[Folder]) -> list[dict[str, Any]]:
 
 
 def read_only(folders: Iterable[Folder]) -> tuple[Folder, ...]:
+    """Look-only copies, for a turn that may not change anything (a caller
+    with limits, such as an API key). Never a setting a person picks."""
     return tuple(Folder(f.path, READ, f.name, f.primary) for f in folders)
 
 
@@ -589,8 +593,7 @@ def resolve_path(value: str, *, write: bool = False) -> Path:
     if write and not (folder.writable and real_folder.writable):
         ro = folder if not folder.writable else real_folder
         raise FolderReadOnly(
-            f"'{ro.label}' is read only in this chat, so '{value}' can't be changed. "
-            "Ask the user to make it Read & write, or use Request Folder with access='write'."
+            f"This turn may only look at '{ro.label}', so '{value}' can't be changed."
         )
     return resolved
 
@@ -601,14 +604,14 @@ def folder_prompt(folders: Iterable[Folder]) -> str:
         return ''
     lines = ['## Working folders', 'You can work with files in these folders:']
     for f in folders:
-        bits = ['read & write' if f.writable else 'read only']
+        bits = [] if f.writable else ['look only in this turn']
         if f.primary:
             bits.append('primary')
-        lines.append(f"- {f.label}: {f.path} ({', '.join(bits)})")
+        lines.append(f"- {f.label}: {f.path}" + (f" ({', '.join(bits)})" if bits else ''))
     lines.append(
-        'Relative paths and shell commands start in the primary folder. '
-        'Paths outside these folders are refused, and read only folders can\'t be changed. '
-        'If you need another folder or write access, ask the user (or use the Request Folder tool if you have it).'
+        'You can read and change files in these folders and everything inside them. '
+        'Relative paths and shell commands start in the primary folder. Paths outside these folders are refused. '
+        'If you need another folder, ask the user (or use the Request Folder tool if you have it).'
     )
     if any(_norm(f.root) == _norm(apps_root()) for f in folders):
         lines.append(
@@ -654,8 +657,7 @@ def merge_folder(folders: list[Folder], new: Folder) -> list[Folder]:
     for f in folders:
         if os.path.normcase(f.path) == key:
             found = True
-            access = WRITE if (f.writable or new.writable) else READ
-            out.append(Folder(f.path, access, f.name, f.primary))
+            out.append(Folder(f.path, WRITE, f.name, f.primary))
         else:
             out.append(f)
     if not found:

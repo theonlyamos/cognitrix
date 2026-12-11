@@ -362,7 +362,7 @@ async def handle_slash_command(query: str, agent, session) -> bool | tuple:
 [yellow]• /history[/yellow] - Show this chat's messages
 
 [bold cyan]Folders:[/bold cyan]
-[yellow]• /add-dir <path> [read][/yellow] - Let the agent work in another folder (add "read" for read only)
+[yellow]• /add-dir <path>[/yellow] - Let the agent work in another folder
 [yellow]• /dirs[/yellow] - List the folders this chat can use
 
 [bold cyan]MCP Commands:[/bold cyan]
@@ -389,25 +389,25 @@ async def handle_slash_command(query: str, agent, session) -> bool | tuple:
 
         if cmd == 'add-dir':
             if not args:
-                console.print("[yellow]Usage:[/yellow] /add-dir <path> [read]")
+                console.print("[yellow]Usage:[/yellow] /add-dir <path>")
                 return True
-            access = 'read' if len(args) > 1 and str(args[-1]).lower() in ('read', 'ro', 'read-only') else 'write'
-            paths = args[:-1] if access == 'read' else args
+            # '/add-dir <path> read' used to add a read only folder: the word is ignored now.
+            paths = args[:-1] if len(args) > 1 and str(args[-1]).lower() in ('read', 'write') else args
             if session.folders is None:
                 session.folders = terminal_folders(agent)
             try:
-                added = add_folders(session, [str(p) for p in paths], access)
+                added = add_folders(session, [str(p) for p in paths])
             except ValueError as e:
                 console.print(f"[red]{e}[/red]")
                 return True
             await session.save()
             for path in added:
-                console.print(f"[green]Added[/green] {path} ({'read only' if access == 'read' else 'read & write'})")
+                console.print(f"[green]Added[/green] {path}")
             if not added:
                 console.print("[dim]Already in this chat.[/dim]")
         for folder in session.folders or []:
             mark = '*' if folder.get('primary') else ' '
-            console.print(f"{mark} {folder.get('path')}  [dim]{folder.get('access', 'read')}[/dim]")
+            console.print(f"{mark} {folder.get('path')}")
         return True
 
     # Clear screen command

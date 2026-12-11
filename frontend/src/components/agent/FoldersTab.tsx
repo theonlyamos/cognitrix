@@ -24,7 +24,7 @@ function folderPrompt(folders: WorkFolder[] | null): string {
   }
   const lines = ['You can work with files in these folders:'];
   for (const f of folders) {
-    lines.push(`- ${folderName(f)}: ${f.path} (${f.access === 'write' ? 'read & write' : 'read only'}${f.primary ? ', primary' : ''})`);
+    lines.push(`- ${folderName(f)}: ${f.path}${f.primary ? ' (primary)' : ''}`);
   }
   lines.push(tr('ui.agent.foldersTab.relativePathsAndShellCommands'));
   return lines.join('\n');
@@ -35,7 +35,6 @@ export default function FoldersTab({ draft, update }: TabProps) {
   const [workingFolder, setWorkingFolder] = useState('');
   const [adding, setAdding] = useState(false);
   const [path, setPath] = useState('');
-  const [allowWrite, setAllowWrite] = useState(false);
   const [busy, setBusy] = useState(false);
   const [browsing, setBrowsing] = useState(false);
   const [error, setError] = useState('');
@@ -53,7 +52,7 @@ export default function FoldersTab({ draft, update }: TabProps) {
     setBusy(true);
     setError('');
     try {
-      const checked = await checkFolder(value, allowWrite ? 'write' : 'read');
+      const checked = await checkFolder(value);
       rememberFolder(checked.path);
       const rest = (folders || []).filter((f) => f.path !== checked.path);
       set([...rest, { ...checked, primary: rest.length === 0 }]);
@@ -91,17 +90,16 @@ export default function FoldersTab({ draft, update }: TabProps) {
         ) : (
           <>
             <div className="overflow-hidden rounded-lg border border-line">
-              <div className="hidden grid-cols-[170px_minmax(0,1fr)_150px_36px] gap-3 bg-panel-2 px-3.5 py-2 text-[12px] text-fg-dim md:grid">
-                <span>{tr('ui.agent.foldersTab.name')}</span><span>{tr('ui.agent.foldersTab.path')}</span><span>{tr('ui.agent.foldersTab.access')}</span><span />
+              <div className="hidden grid-cols-[170px_minmax(0,1fr)_36px] gap-3 bg-panel-2 px-3.5 py-2 text-[12px] text-fg-dim md:grid">
+                <span>{tr('ui.agent.foldersTab.name')}</span><span>{tr('ui.agent.foldersTab.path')}</span><span />
               </div>
               {folders.length === 0 ? (
                 <p className="border-line px-3.5 py-3 text-[13px] text-fg-dim md:border-t">
                   {tr('ui.agent.foldersTab.noFoldersEachChatGets')}
                 </p>
               ) : folders.map((f) => {
-                const write = f.access === 'write';
                 return (
-                  <div key={f.path} className="grid grid-cols-[minmax(0,1fr)_36px] items-center gap-x-3 gap-y-1.5 border-t border-line px-3.5 py-3 first:border-t-0 md:grid-cols-[170px_minmax(0,1fr)_150px_36px] md:first:border-t">
+                  <div key={f.path} className="grid grid-cols-[minmax(0,1fr)_36px] items-center gap-x-3 gap-y-1.5 border-t border-line px-3.5 py-3 first:border-t-0 md:grid-cols-[170px_minmax(0,1fr)_36px] md:first:border-t">
                     <div className="flex min-w-0 flex-wrap items-center gap-2">
                       <span className="truncate text-[15px] font-semibold">{folderName(f)}</span>
                       {f.primary ? <Pill tone="accent">{tr('ui.agent.foldersTab.primary')}</Pill> : folders.length > 1 && (
@@ -111,13 +109,6 @@ export default function FoldersTab({ draft, update }: TabProps) {
                       )}
                     </div>
                     <span className="col-span-2 row-start-2 truncate font-mono text-[12px] text-fg-dim md:col-span-1 md:row-start-auto" title={f.path}>{f.path}</span>
-                    <button type="button"
-                      onClick={() => set(folders.map((x) => (x.path === f.path ? { ...x, access: write ? 'read' : 'write' } : x)))}
-                      aria-label={tr('ui.agent.foldersTab.foldernameValueSwitchAccess', { folderName: folderName(f), value: write ? 'read & write' : 'read only' })}
-                      className={cn('col-span-2 row-start-3 min-h-10 rounded-md border text-[13px] md:col-span-1 md:row-start-auto md:min-h-8',
-                        write ? 'border-accent-ink bg-accent/10 font-medium text-accent-ink' : 'border-[var(--syn-alt)] bg-[var(--syn-alt)]/10 text-[var(--syn-alt)]')}>
-                      {write ? tr('ui.agent.foldersTab.readWrite') : tr('ui.agent.foldersTab.readOnly')}
-                    </button>
                     <button type="button" onClick={() => set(folders.filter((x) => x.path !== f.path))} aria-label={tr('ui.agent.foldersTab.removeFoldername', { folderName: folderName(f) })}
                       className="col-start-2 row-start-1 grid h-9 w-9 place-items-center rounded-md border border-line text-[12px] hover:bg-panel-2 md:col-start-auto md:row-start-auto md:h-[30px] md:w-[30px]">
                       ✕
@@ -151,10 +142,6 @@ export default function FoldersTab({ draft, update }: TabProps) {
                   <button type="button" onClick={() => setAdding(false)} className={buttonClass}>{tr('ui.agent.foldersTab.cancel')}</button>
                 </form>
                 </>)}
-                <label className="flex items-center gap-2 text-[13px] text-fg-dim">
-                  <input type="checkbox" checked={allowWrite} onChange={(e) => setAllowWrite(e.target.checked)} className="h-4 w-4 accent-[var(--accent)]" />
-                  {tr('ui.agent.foldersTab.allowWritingOtherwiseReadOnly')}
-                </label>
               </div>
             ) : (
               <div className="mt-3.5 flex flex-wrap items-center gap-2">

@@ -107,7 +107,8 @@ async def test_create_update_list_get_move_delete(db, world, tmp_path):
     assert out.status == 'success', out.text
     row = await project_of('u1', pid)
     assert row.agents == [CODER.id, BOSS.id] and row.pinned
-    assert [f['access'] for f in row.folders] == ['write', 'read']
+    # folder_access is ignored: there is no read only setting any more.
+    assert [f['access'] for f in row.folders] == ['write', 'write']
     assert 'Saved a project memory' in out.text
 
     await _call(update_project, project=pid, remove_agents=['Boss'], remove_folders=[str(tmp_path / 'docs')])

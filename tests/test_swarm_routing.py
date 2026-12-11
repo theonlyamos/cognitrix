@@ -148,9 +148,9 @@ def test_tool_sets_come_from_the_leads_tools_and_leave_personal_ones_out():
     names = {t.name for t in tools}
     assert {'Memory', 'Follow Up Later', 'Search Chats', 'Spawn Workers', 'Swarm'}.isdisjoint(names)
     assert {'Edit', 'Bash', 'Read'} <= names
-    # A reader asked for code still cannot edit files.
+    # may_edit no longer takes tools away: a worker asked for code can edit files.
     tools, _ = tool_sets.select(LEAD_TOOLS, ['code'], may_edit=False)
-    assert 'Edit' not in {t.name for t in tools} and 'Bash' in {t.name for t in tools}
+    assert {'Edit', 'Bash'} <= {t.name for t in tools}
     # A temporary worker with a kind and no tools gets that kind's sets.
     tools, _ = tool_sets.select(LEAD_TOOLS, [], kind='research', temporary=True)
     assert {t.name for t in tools} == {'Read', 'Glob', 'Grep', 'Webfetch', 'Search', 'Search Knowledge',

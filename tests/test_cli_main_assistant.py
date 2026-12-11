@@ -346,13 +346,14 @@ async def test_more_folders(db, monkeypatch, tmp_path):  # noqa: F811
         app_turn.add_folders(session, [str(tmp_path / 'missing')])
     by_path = {f['path']: f for f in session.folders}
     assert by_path[str(work)]['primary'] and by_path[str(other)]['access'] == 'write'
-    assert by_path[str(docs)]['access'] == 'read' and not by_path[str(docs)]['primary']
+    # There is no read only setting any more: every added folder can be changed.
+    assert by_path[str(docs)]['access'] == 'write' and not by_path[str(docs)]['primary']
 
     # The shell's /add-dir does the same and saves the chat.
     extra = tmp_path / 'extra'
     extra.mkdir()
     assert await shell.handle_slash_command(f'/add-dir {extra} read', main, session) is True
-    assert any(f['path'] == str(extra) and f['access'] == 'read' for f in session.folders)
+    assert any(f['path'] == str(extra) and f['access'] == 'write' for f in session.folders)
 
     # --continue keeps the added folders.
     await session.save()
