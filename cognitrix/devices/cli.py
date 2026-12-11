@@ -170,14 +170,14 @@ class Local:
     async def make_code(self) -> dict[str, Any]:
         return await self.svc.make_code(self.user)
 
-    async def cancel_codes(self) -> None:
-        await self.svc.cancel_codes()
+    async def cancel_codes(self, invite: str) -> None:
+        await self.svc.cancel_codes(invite)
 
     async def requests(self) -> list[dict[str, Any]]:
         return self.svc.pending_requests()
 
-    async def decide(self, request_id: str, allow: bool) -> None:
-        self.svc.decide(request_id, allow)
+    async def decide(self, request_id: str, allow: bool, invite: str) -> None:
+        self.svc.decide(request_id, allow, invite)
 
     async def start_join(self, address: str, code: str, fresh: bool) -> dict[str, Any]:
         return await self.svc.start_join(self.user, address, code, fresh=fresh)
@@ -190,11 +190,11 @@ class Local:
             state = {**state, 'state': 'stopped'}
         return state
 
-    async def cancel_join(self) -> None:
-        self.svc.cancel_join(self.user)
+    async def cancel_join(self, join: str | None) -> None:
+        self.svc.cancel_join(self.user, join)
 
-    async def leave(self) -> list[str]:
-        return await self.svc.leave(self.user)
+    async def leave(self, group: str | None) -> list[str]:
+        return await self.svc.leave(self.user, group)
 
     async def sync_now(self) -> None:
         self.svc.sync_now()
@@ -214,14 +214,14 @@ class Remote:
     async def make_code(self) -> dict[str, Any]:
         return await self.client.call('make_code')
 
-    async def cancel_codes(self) -> None:
-        await self.client.call('cancel_codes')
+    async def cancel_codes(self, invite: str) -> None:
+        await self.client.call('cancel_codes', invite=invite)
 
     async def requests(self) -> list[dict[str, Any]]:
         return await self.client.call('requests') or []
 
-    async def decide(self, request_id: str, allow: bool) -> None:
-        await self.client.call('decide', id=request_id, allow=allow)
+    async def decide(self, request_id: str, allow: bool, invite: str) -> None:
+        await self.client.call('decide', id=request_id, allow=allow, invite=invite)
 
     async def start_join(self, address: str, code: str, fresh: bool) -> dict[str, Any]:
         return await self.client.call('start_join', address=address, code=code, fresh=fresh)
@@ -229,11 +229,11 @@ class Remote:
     async def join_status(self) -> dict[str, Any]:
         return await self.client.call('join_status') or {}
 
-    async def cancel_join(self) -> None:
-        await self.client.call('cancel_join')
+    async def cancel_join(self, join: str | None) -> None:
+        await self.client.call('cancel_join', join=join)
 
-    async def leave(self) -> list[str]:
-        return await self.client.call('leave') or []
+    async def leave(self, group: str | None) -> list[str]:
+        return await self.client.call('leave', group=group) or []
 
     async def sync_now(self) -> None:
         await self.client.call('sync_now')
@@ -267,7 +267,10 @@ async def _show_code(api: Any, yes: bool) -> int:
         print(str(exc), file=sys.stderr)
         return 1
     # Until it is used up, the code is let go when this command ends however
-    # it ends: a running app would otherwise keep showing it.
+    # it ends: a running app would otherwise keep showing it. Only this
+    # code's requests are answered here: Settings or another terminal may
+    # have made one of its own since.
+    invite = str(made.get('invite') or '')
     open_code = True
     try:
         print(f"Code: {made['code']}  (for {made['expires_in'] // 60} minutes)")
@@ -275,12 +278,12 @@ async def _show_code(api: Any, yes: bool) -> int:
         for address in made.get('addresses') or []:
             print(f'  {address}')
         print(f"  e.g. {_pair_cmd()} {(made.get('addresses') or ['ADDRESS'])[0]} {made['code']}")
-        print('  (or in the app: Settings › Devices › Add a device)')
+        print('  (or in the app there: Settings › Devices › Join a device)')
         deadline = time.monotonic() + made['expires_in']
         # A device that was removed and joins again is new too.
         known = set(_members(await api.status()))
         while time.monotonic() < deadline:
-            requests = await api.requests()
+            requests = [r for r in await api.requests() if r.get('invite') == invite]
             if not requests:
                 await asyncio.sleep(0.5)
                 continue
@@ -291,7 +294,7 @@ async def _show_code(api: Any, yes: bool) -> int:
             print('Allow it only if the other device shows the same check number.')
             allow = yes or await _ask('Allow? [y/N] ')
             try:
-                await api.decide(request['id'], allow)
+                await api.decide(request['id'], allow, invite)
             except DeviceError:
                 print(f'That request ran out before it was answered. Run `{_pair_cmd()}` again for a new code.',
                       file=sys.stderr)
@@ -306,7 +309,7 @@ async def _show_code(api: Any, yes: bool) -> int:
     finally:
         if open_code and api.remote:
             with _quietly():
-                await api.cancel_codes()
+                await api.cancel_codes(invite)
 
 
 class _quietly:
@@ -363,15 +366,19 @@ async def _join(api: Any, address: str, code: str, fresh: bool) -> int:
     from cognitrix.devices.service import DeviceError
 
     try:
-        await api.start_join(address, code, fresh)
+        # Kept from the start: stopped before the first look, it is still
+        # this join (by its id) that gets canceled.
+        state: dict[str, Any] = await api.start_join(address, code, fresh) or {}
     except DeviceError as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    join_id = state.get('id')
     told = waiting = False
-    state: dict[str, Any] = {}
     try:
         while True:
             state = await api.join_status()
+            if state.get('id') not in (None, join_id):
+                state = {'state': 'canceled', 'message': 'Another pairing started here in the meantime.'}
             if state.get('state') == 'waiting' and not told:
                 told = True
                 print(f"Asked {state.get('name') or address}. Check number: {state.get('check')}")
@@ -386,7 +393,7 @@ async def _join(api: Any, address: str, code: str, fresh: bool) -> int:
         if api.remote and state.get('state') in ('connecting', 'waiting'):
             # Stopped before an answer: the running app stops asking too.
             with _quietly():
-                await api.cancel_join()
+                await api.cancel_join(join_id)
     if state.get('state') != 'joined':
         print(state.get('message') or f"Not joined: {state.get('state') or 'it stopped'}.", file=sys.stderr)
         return 1
@@ -415,7 +422,17 @@ async def _leave(api: Any, yes: bool) -> int:
     if not status.get('grouped') and not status.get('removed'):
         print('This device is not in a device group.')
         return 0
-    if status.get('grouped'):
+    if status.get('removed'):
+        print('This device was removed from its device group.')
+        if not yes and not await _ask("Forget that group here (its keys and the other devices' addresses)? "
+                                      'What is here stays. [y/N] '):
+            print('Kept as it is.')
+            return 1
+    else:
+        if status.get('unavailable'):
+            # Nothing could tell the other devices: keep the group until it can.
+            print(f"{status['unavailable']} Leaving needs it, so this device stays in its group.", file=sys.stderr)
+            return 1
         others = _others(status)
         names = ', '.join(str(d.get('name') or d['id']) for d in others) or 'no other devices'
         print(f'This device is in a device group with {names}.')
@@ -430,7 +447,8 @@ async def _leave(api: Any, yes: bool) -> int:
             while time.monotonic() < deadline and not all(d.get('online') for d in _others(await api.status())):
                 await asyncio.sleep(0.5)
     try:
-        untold = await api.leave()
+        # The group shown above, and no other: one joined since is asked about again.
+        untold = await api.leave(status.get('group_id') or None)
     except DeviceError as exc:
         print(str(exc), file=sys.stderr)
         return 1
@@ -439,8 +457,8 @@ async def _leave(api: Any, yes: bool) -> int:
         return 0
     print('Left the device group. What is here stays on this device.')
     if untold:
-        print(f"Not online to hear it: {', '.join(untold)}. Remove this device there (Settings › Devices), "
-              'or it stays listed.')
+        print(f"These devices didn't confirm they heard it: {', '.join(untold)}. If this device still shows in "
+              'their Settings › Devices, remove it there.')
     return 0
 
 
@@ -452,17 +470,26 @@ async def _act(api: Any, args: Any) -> int:
     return await _show_code(api, args.yes)
 
 
-def _remote(svc: Any, user_id: str) -> Remote | None:
-    """The running Cognitrix here, when it takes pairing from a terminal."""
+async def _running(svc: Any, email: str) -> Remote | None:
+    """The Cognitrix running here, when it takes pairing from a terminal and
+    answers. A file left by one that stopped without cleaning up answers nothing."""
     from cognitrix.devices import control
+    from cognitrix.devices.service import DeviceError
 
     info = control.read(svc.home.folder())
-    return Remote(control.ControlClient(info, user_id)) if info else None
+    if not info:
+        return None
+    remote = Remote(control.ControlClient(info, email))
+    try:
+        await remote.client.call('ping')
+    except DeviceError as exc:
+        if exc.status in (503, 502):
+            return None  # nothing listening there
+        raise
+    return remote
 
 
 async def run(args: Any) -> int:
-    from cognitrix.cli import main_assistant as cli_agent
-    from cognitrix.cli.core import run_configuration
     from cognitrix.devices.service import DeviceError, service
 
     if bool(args.address) != bool(args.code):
@@ -477,44 +504,49 @@ async def run(args: Any) -> int:
     if leave and (args.address or args.status):
         print('--leave goes alone: no address, code or --status with it.', file=sys.stderr)
         return 2
+    email = getattr(args, 'user', '') or ''
+    svc = service()
+    # A running Cognitrix first, before opening any database here: it finds
+    # the account in its own (a relative database path would point elsewhere
+    # from another folder), and status needs no lock taken from it.
+    try:
+        remote = await _running(svc, email)
+        if remote is not None:
+            if args.status:
+                _print_status(await remote.status())
+                return 0
+            return await _act(remote, args)
+    except DeviceError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    from cognitrix.cli import main_assistant as cli_agent
+    from cognitrix.cli.core import run_configuration
+
     await run_configuration()
     try:
-        user = await cli_agent.cli_owner(getattr(args, 'user', '') or '')
+        user = await cli_agent.cli_owner(email)
     except cli_agent.NoSuchUser:
-        print(f'No account with the email {args.user}', file=sys.stderr)
+        print(f'No account with the email {email}', file=sys.stderr)
         return 1
     user_id = cli_agent._key(user)  # noqa: SLF001
     if not user_id:
-        print(f'This install has no account yet. Start Cognitrix once (`{_serve_cmd()}`) and sign up first.',
+        print(f'This install has no account yet. Start Cognitrix once (`{_serve_cmd()}`) and sign up first. '
+              'If it is running, run this from the folder it runs in, as the same account.',
               file=sys.stderr)
         return 1
-    svc = service()
     if args.status:
         try:
             svc.db_path()
         except DeviceError as exc:
             print(str(exc), file=sys.stderr)
             return 1
-        remote = None if svc.claim() else _remote(svc, user_id)
-        svc._run_lock.release()  # noqa: SLF001 - only read here
-        status = None
-        if remote is not None:
-            # Live from the running app: who is online now.
-            with _quietly():
-                status = await remote.status()
-        _print_status(status or await _status(svc, user_id))
+        # Only reads: no lock taken, so a Cognitrix starting meanwhile gets it.
+        _print_status(await _status(svc, user_id))
         return 0
     # The running app holds the lock whether or not it is in a group.
     if not svc.claim():
-        remote = _remote(svc, user_id)
-        if remote is None:
-            print(_running_here(), file=sys.stderr)
-            return 1
-        try:
-            return await _act(remote, args)
-        except DeviceError as exc:
-            print(str(exc), file=sys.stderr)
-            return 1
+        print(_running_here(), file=sys.stderr)
+        return 1
     try:
         # The port also catches a version of the app from before the lock, or
         # one running as another account (its own devices folder).

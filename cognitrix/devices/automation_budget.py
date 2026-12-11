@@ -54,6 +54,31 @@ def _coordinator(db, engine, task_id, origin, now):
     return device
 
 
+# strftime, not unixepoch(): that needs SQLite 3.38, and Linux builds (the
+# engine is built on Ubuntu 22.04) carry 3.37.
+NOW_SQL = "CAST(strftime('%s','now') AS INTEGER)"
+HISTORY_COLUMNS = ('(group_id TEXT, owner_id TEXT, id TEXT, task_id TEXT, predecessor TEXT, issuer TEXT, '
+                   f'successor TEXT, ready_at REAL, received_at INTEGER DEFAULT ({NOW_SQL}), '
+                   'PRIMARY KEY(group_id,owner_id,id))')
+HISTORY_NAMES = 'group_id,owner_id,id,task_id,predecessor,issuer,successor,ready_at,received_at'
+
+
+def _history_without_unixepoch(db):
+    """Databases made by 0.7.25 and before on a newer SQLite have the table
+    with a unixepoch default, which 3.37 can't compile: copy it into one
+    without it, receipt times kept."""
+    row = db.execute("SELECT sql FROM sqlite_master WHERE type='table' "
+                     "AND name='automation_budget_group_history'").fetchone()
+    if not row or 'unixepoch' not in str(row[0] or '').lower():
+        return
+    db.execute('DROP TABLE IF EXISTS automation_budget_group_history_new')
+    db.execute(f'CREATE TABLE automation_budget_group_history_new {HISTORY_COLUMNS}')
+    db.execute(f'INSERT INTO automation_budget_group_history_new ({HISTORY_NAMES}) '
+               f'SELECT {HISTORY_NAMES} FROM automation_budget_group_history')
+    db.execute('DROP TABLE automation_budget_group_history')
+    db.execute('ALTER TABLE automation_budget_group_history_new RENAME TO automation_budget_group_history')
+
+
 def prepare_group(engine, group_id):
     """Keep bindings through a same-group rejoin. Another group has its own budgets."""
     with closing(sqlite3.connect(engine.db_path, timeout=10)) as db, db:
@@ -62,18 +87,16 @@ def prepare_group(engine, group_id):
         # Preserve a local record of fenced handoffs even when Start fresh
         # deletes replicated rows. A rejoining former coordinator must know
         # it already transferred grants before its first peer connects.
-        db.execute('CREATE TABLE IF NOT EXISTS automation_budget_group_history '
-                   '(group_id TEXT, owner_id TEXT, id TEXT, task_id TEXT, predecessor TEXT, issuer TEXT, '
-                   # strftime, not unixepoch(): that needs SQLite 3.38, and
-                   # Linux builds (Ubuntu 22.04) carry 3.37.
-                   'successor TEXT, ready_at REAL, '
-                   "received_at INTEGER DEFAULT (CAST(strftime('%s','now') AS INTEGER)), "
-                   'PRIMARY KEY(group_id,owner_id,id))')
-        db.execute('CREATE TRIGGER IF NOT EXISTS automation_remember_handoff AFTER INSERT ON automation_budget_handoffs '
+        # Recreated each time, so it never depends on the table's default.
+        db.execute('DROP TRIGGER IF EXISTS automation_remember_handoff')
+        _history_without_unixepoch(db)
+        db.execute(f'CREATE TABLE IF NOT EXISTS automation_budget_group_history {HISTORY_COLUMNS}')
+        db.execute('CREATE TRIGGER automation_remember_handoff AFTER INSERT ON automation_budget_handoffs '
                    'BEGIN INSERT OR IGNORE INTO automation_budget_group_history '
-                   '(group_id,owner_id,id,task_id,predecessor,issuer,successor,ready_at) '
+                   '(group_id,owner_id,id,task_id,predecessor,issuer,successor,ready_at,received_at) '
                    'SELECT group_id, NEW.owner_id, NEW.id, NEW.task_id, NEW.predecessor, NEW.issuer, '
-                   'NEW.successor, NEW.ready_at FROM automation_budget_groups WHERE owner_id=NEW.owner_id; END')
+                   f'NEW.successor, NEW.ready_at, {NOW_SQL} FROM automation_budget_groups '
+                   'WHERE owner_id=NEW.owner_id; END')
         previous = db.execute('SELECT group_id FROM automation_budget_groups WHERE owner_id=?', (engine.owner,)).fetchone()
         if previous and previous[0] != group_id:
             db.execute('DELETE FROM automation_budget_handoffs WHERE owner_id=?', (engine.owner,))

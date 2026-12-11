@@ -591,7 +591,7 @@ async def test_cognitrix_pair_show_code_without_an_answer(two, monkeypatch, caps
     showing = asyncio.create_task(cli._show_code(cli.Local(sa, 'user-a'), yes=True))  # noqa: SLF001
     await _until(lambda: sa.codes)
 
-    def gone(request_id, allow):
+    def gone(request_id, allow, invite=None):
         raise DeviceError('That request is gone. Ask the other device to try again.', 404)
 
     monkeypatch.setattr(sa, 'decide', gone)

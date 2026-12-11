@@ -8,9 +8,11 @@ calls the command makes, and writes the port and a random token to
 same folder holds the device's private key, so whoever can read the token
 could pair the device anyway. The file is removed when the app stops.
 
-Calls are JSON ``POST /call`` with ``{"op": ..., "user": ..., "args": {...}}``
-and the token as a bearer header. A DeviceError comes back as
-``{"error": message}`` with its status code.
+Calls are JSON ``POST /call`` with ``{"op": ..., "email": ..., "args": {...}}``
+and the token as a bearer header. The app finds the account in its own
+database (``email`` empty: the install's owner), so the command never opens
+one itself: a relative database path would point somewhere else from another
+folder. A DeviceError comes back as ``{"error": message}`` with its status code.
 """
 from __future__ import annotations
 
@@ -36,8 +38,10 @@ CALL_TIMEOUT_S = 120.0
 class ControlServer:
     """In the running app: answers ``cognitrix pair`` (see the module docstring)."""
 
-    def __init__(self, svc: Any):
+    def __init__(self, svc: Any, resolve: Any = None):
         self.svc = svc
+        # email -> account id; tests give their own.
+        self.resolve = resolve or owner_id
         self.token = ''
         self.port = 0
         self._runner = None
@@ -98,7 +102,8 @@ class ControlServer:
         from cognitrix.devices.service import DeviceError
 
         try:
-            result = await self.run(str(body.get('op') or ''), str(body.get('user') or ''), body.get('args') or {})
+            user = await self.resolve(str(body.get('email') or ''))
+            result = await self.run(str(body.get('op') or ''), user, body.get('args') or {})
         except DeviceError as exc:
             return web.json_response({'error': str(exc)}, status=exc.status)
         return web.json_response({'result': result})
@@ -111,17 +116,19 @@ class ControlServer:
             raise DeviceError('Say whose device group this is.', 400)
         if op == 'status':
             return await svc.status(user)
+        if op == 'ping':
+            return {'version': 1}
         # Everything else acts on the group: only its owner.
         svc._check_owner(user)  # noqa: SLF001
         if op == 'make_code':
             return await svc.make_code(user)
         if op == 'cancel_codes':
-            await svc.cancel_codes()
+            await svc.cancel_codes(_opt(args, 'invite'))
             return None
         if op == 'requests':
             return svc.pending_requests()
         if op == 'decide':
-            svc.decide(str(args.get('id') or ''), bool(args.get('allow')))
+            svc.decide(str(args.get('id') or ''), bool(args.get('allow')), _opt(args, 'invite'))
             return None
         if op == 'start_join':
             return await svc.start_join(user, str(args.get('address') or ''), str(args.get('code') or ''),
@@ -129,14 +136,34 @@ class ControlServer:
         if op == 'join_status':
             return svc.join_status(user)
         if op == 'cancel_join':
-            svc.cancel_join(user)
+            svc.cancel_join(user, _opt(args, 'join'))
             return None
         if op == 'leave':
-            return await svc.leave(user)
+            return await svc.leave(user, _opt(args, 'group'))
         if op == 'sync_now':
             svc.sync_now()
             return None
         raise DeviceError(f'Unknown call: {op}', 404)
+
+
+def _opt(args: dict[str, Any], name: str) -> str | None:
+    value = args.get(name)
+    return None if value is None else str(value)
+
+
+async def owner_id(email: str) -> str:
+    """The account a pair command acts for, from this app's own database."""
+    from cognitrix.cli import main_assistant as cli_agent
+    from cognitrix.devices.service import DeviceError
+
+    try:
+        user = await cli_agent.cli_owner(email)
+    except cli_agent.NoSuchUser as exc:
+        raise DeviceError(f'No account with the email {email}', 404) from exc
+    user_id = cli_agent._key(user)  # noqa: SLF001
+    if not user_id:
+        raise DeviceError('This install has no account yet. Open Cognitrix and sign up first.', 409)
+    return str(user_id)
 
 
 def read(folder: Path) -> dict[str, Any]:
@@ -153,10 +180,10 @@ def read(folder: Path) -> dict[str, Any]:
 class ControlClient:
     """In ``cognitrix pair``: calls the running app."""
 
-    def __init__(self, info: dict[str, Any], user: str):
+    def __init__(self, info: dict[str, Any], email: str = ''):
         self.url = f"http://127.0.0.1:{int(info['port'])}/call"
         self.token = str(info['token'])
-        self.user = str(user)
+        self.email = str(email)
 
     async def call(self, op: str, **args: Any) -> Any:
         import aiohttp
@@ -165,7 +192,7 @@ class ControlClient:
 
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=CALL_TIMEOUT_S)) as http:
-                async with http.post(self.url, json={'op': op, 'user': self.user, 'args': args},
+                async with http.post(self.url, json={'op': op, 'email': self.email, 'args': args},
                                      headers={'Authorization': f'Bearer {self.token}'}) as resp:
                     body = await resp.json(content_type=None)
                     status = resp.status

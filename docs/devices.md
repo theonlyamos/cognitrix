@@ -89,26 +89,36 @@ Both ends show the check number as above. It works whether or not Cognitrix
 is running on that machine:
 
 - **Cognitrix is running** (a service on a server, or the app): the command
-  asks it to pair, so the service keeps running and keeps the group. The
-  running app listens for this on `127.0.0.1` only, and the command finds it
-  through `control.json` in the devices folder (`~/.cognitrix/devices`), which
-  only that account can read. So run the command as the same account the
-  service runs as (for example `sudo -u cognitrix cognitrix-engine pair ...`).
-  A version from before this, or one running as another account, can't be
-  asked: the command says so, and you pair in its Settings › Devices instead.
+  asks it to pair, so the service keeps running, keeps the group and goes on
+  with its usual work (chats and commands from the other devices included).
+  The running app listens for this on `127.0.0.1` only, and the command finds
+  it through `control.json` in the devices folder (`~/.cognitrix/devices`),
+  which only that account can read. So run the command as the same account
+  the service runs as (for example `sudo -u cognitrix cognitrix-engine pair ...`).
+  The app finds the account in its own database, so the folder you run the
+  command from doesn't matter. A version from before this, or one running as
+  another account, can't be asked: the command says so, and you pair in its
+  Settings › Devices instead.
 - **Cognitrix isn't running**: the command runs device sync itself while it
-  pairs, then ends. Start Cognitrix afterwards and it keeps syncing.
-
-`--leave` asks first (`--yes` skips the question), tells the devices that are
-online, and names the ones that weren't so you can remove this device there.
-What is on this device stays. It also forgets a group this device was removed
-from, so it can join another one. `--status` only reads.
+  pairs, then ends. Meanwhile it only pairs and syncs: chats and commands the
+  other devices send are turned away until Cognitrix itself is started there.
+  Start Cognitrix afterwards and it keeps syncing.
 
 Without `--yes` the command asks you to allow the device that used the code;
-where nobody can answer (a script), it allows nothing. While the command runs
-it only pairs and syncs: chats and commands the other devices send it are
-turned away until Cognitrix itself is started there. Agents see your group's
-devices in **Manage Paired Computers** too.
+where nobody can answer (a script), it allows nothing. It only ever answers a
+device that used the code it showed: a code made in Settings or another
+terminal meanwhile is answered there. Stopping the command (Ctrl+C) lets go of
+its code, or cancels its own join, and nothing else.
+
+`--leave` asks first (`--yes` skips the question), leaves only the group it
+showed you, and tells the other devices. Devices that didn't confirm they
+heard it are named: if this device still shows in their Settings › Devices,
+remove it there. What is on this device stays. When this install's database
+can't be used for sync, it stays in the group instead of forgetting it.
+`--leave` also forgets a group this device was removed from (asking first),
+so it can join another one. `--status` only reads.
+
+Agents see your group's devices in **Manage Paired Computers** too.
 
 ## How devices reach each other
 
