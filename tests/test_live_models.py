@@ -14,8 +14,21 @@ _real_usable = catalog._usable
 def fresh(tmp_path, monkeypatch):
     monkeypatch.setattr(live_models, '_cache_file', lambda: tmp_path / 'model-lists.json')
     monkeypatch.setattr(live_models, '_memory', {})
-    monkeypatch.setattr(live_models, '_forgot_at', {})
-    monkeypatch.setattr(live_models, '_config', lambda p: {'api_key': 'sk-test', 'base_url': f'https://{p}.test/v1'})
+    monkeypatch.setattr(live_models, '_config', config_for)
+    KEYS.clear()
+
+
+ADDRESSES = {'google': 'https://generativelanguage.googleapis.com/v1beta/openai/v1'}
+KEYS: dict[str, str] = {}
+
+
+def config_for(provider):
+    from cognitrix.providers.base import MissingApiKey
+
+    key = KEYS.get(provider, 'sk-test')
+    if not key:
+        raise MissingApiKey(f'Missing api_key for {provider}')
+    return {'api_key': key, 'base_url': ADDRESSES.get(provider, f'https://{provider}.test/v1')}
 
 
 def serve(monkeypatch, pages):
@@ -88,9 +101,19 @@ def test_google_keeps_generate_content_chat_models(monkeypatch):
     assert seen[0][1] == {'x-goog-api-key': 'sk-test'} and 'key' not in (seen[0][2] or {})
 
 
+def test_google_through_a_proxy_asks_the_proxy(monkeypatch):
+    monkeypatch.setitem(ADDRESSES, 'google', 'https://proxy.example/v1')
+    seen = serve(monkeypatch, {'https://proxy.example/v1/models': {'data': [
+        {'id': 'models/gemini-4-neon', 'created': 2}, {'id': 'gemini-3.8-flash', 'created': 1}]}})
+    found = live_models.fetch('google')
+    assert found.models == ['gemini-4-neon', 'gemini-3.8-flash']
+    # Another address may list less than Google: never treat it as everything.
+    assert not found.complete
+    assert seen[0][1] == {'Authorization': 'Bearer sk-test'}
+
+
 def test_openrouter_needs_no_key_and_reads_expiry(monkeypatch):
-    monkeypatch.setattr('cognitrix.providers.saved_keys.get_saved_key', lambda p: '')
-    monkeypatch.setattr('cognitrix.config.settings.get_api_key', lambda p: '')
+    KEYS['openrouter'] = ''
     seen = serve(monkeypatch, {'https://openrouter.ai/api/v1/models': {'data': [
         {'id': 'openai/gpt-6.3-astra', 'name': 'OpenAI: GPT-6.3 Astra', 'created': 9,
          'architecture': {'output_modalities': ['text']}},
@@ -125,18 +148,26 @@ def test_get_caches_saves_and_falls_back(monkeypatch):
     assert calls == ['openai']
     assert live_models.retired_ids('openai') == {'old'}
 
-    # After a key change it asks again; when that fails the last list stands.
-    live_models.forget('openai')
-
+    # When the provider can't be reached the last list stands.
     def down(provider):
         calls.append(provider)
         raise httpx.ConnectError('down')
 
     monkeypatch.setattr(live_models, 'fetch', down)
-    stale, live = live_models.get('openai')
+    stale, live = live_models.get('openai', refresh=True)
     assert not live and stale.models == ['a', 'b'] and calls == ['openai', 'openai']
     out = stale.public(live=live)
     assert out['live'] is False and out['complete'] is True and out['retired'] == {'old': '2027-01-01'}
+
+    # A list from another key is never used, saved or not, even after a restart.
+    KEYS['openai'] = 'sk-new'
+    live_models._memory.clear()
+    with pytest.raises(httpx.ConnectError):
+        live_models.get('openai')
+    assert live_models.retired_ids('openai') == set()
+    monkeypatch.setattr(live_models, 'fetch', fake_fetch)
+    live_models.get('openai')
+    assert calls[-1] == 'openai' and len(calls) == 4
 
 
 def test_get_without_key_drops_old_list(monkeypatch):
@@ -144,14 +175,10 @@ def test_get_without_key_drops_old_list(monkeypatch):
 
     monkeypatch.setattr(live_models, 'fetch', lambda p: live_models.ModelList(models=['a']))
     live_models.get('groq')
-    live_models.forget('groq')
-
-    def no_key(provider):
-        raise MissingApiKey('Missing api_key')
-
-    monkeypatch.setattr(live_models, 'fetch', no_key)
+    KEYS['groq'] = ''
     with pytest.raises(MissingApiKey):
         live_models.get('groq')
+    assert live_models.retired_ids('groq') == set()
 
 
 def test_public_cuts_long_open_lists():

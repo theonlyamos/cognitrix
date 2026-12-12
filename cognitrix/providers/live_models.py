@@ -19,6 +19,7 @@ ids, names and dates go to the browser.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -58,6 +59,9 @@ class ModelList:
     """Model id -> the date it stops (or stopped) working, ISO; '' when undated."""
     complete: bool = False
     fetched_at: float = 0.0
+    source: str = ''
+    """Hash of the address and key it was listed with: a list from another key
+    or address is never used as this one's."""
 
     def public(self, *, live: bool) -> dict[str, Any]:
         # A complete list goes out whole (they're short), so the picker can
@@ -77,8 +81,6 @@ class ModelList:
 
 _lock = threading.Lock()
 _memory: dict[str, tuple[float, ModelList]] = {}
-# When forget() ran: a saved list from before then may be from an old key.
-_forgot_at: dict[str, float] = {}
 
 
 def _cache_file() -> Path:
@@ -119,6 +121,7 @@ def _from_disk(provider: str) -> ModelList | None:
             retired={str(k): str(v) for k, v in (row.get('retired') or {}).items()},
             complete=bool(row.get('complete')),
             fetched_at=float(row.get('fetched_at') or 0),
+            source=str(row.get('source') or ''),
         )
     except (TypeError, ValueError):
         return None
@@ -126,12 +129,11 @@ def _from_disk(provider: str) -> ModelList | None:
 
 def forget(provider: str | None = None) -> None:
     """Drop cached lists (all, or one provider's), e.g. after a key change.
-    The saved copy stays as a fallback for when the provider can't be reached."""
+    A saved copy is only used again for the same address and key."""
     if provider is None:
         _memory.clear()
     else:
         _memory.pop(provider, None)
-    _forgot_at[provider or '*'] = time.time()
 
 
 def cached(provider: str) -> ModelList | None:
@@ -143,35 +145,42 @@ def cached(provider: str) -> ModelList | None:
 
 
 def retired_ids(provider: str) -> set[str]:
-    """Models known to be retired or retiring, from the last fetched list only."""
+    """Models known to be retired or retiring, from the last list fetched with
+    the current address and key. No network call."""
     found = cached(provider)
-    return set(found.retired) if found else set()
+    if not found:
+        return set()
+    try:
+        if found.source != _source(provider):
+            return set()
+    except Exception:
+        return set()
+    return set(found.retired)
 
 
 def get(provider: str, *, refresh: bool = False) -> tuple[ModelList, bool]:
     """``(list, live)``: a fresh list, or the last good one with live False when
     the provider can't be reached. Raises when there's nothing to fall back on."""
+    # Raises when there's no key: an old list would offer models nothing can run.
+    source = _source(provider)
     hit = _memory.get(provider)
-    if hit and not refresh and time.monotonic() - hit[0] < TTL:
+    if hit and not refresh and hit[1].source == source and time.monotonic() - hit[0] < TTL:
         return hit[1], True
     if not refresh:
         disk = _from_disk(provider)
-        forgot = max(_forgot_at.get('*', 0.0), _forgot_at.get(provider, 0.0))
-        if disk and disk.fetched_at > forgot and time.time() - disk.fetched_at < TTL:
+        if disk and disk.source == source and time.time() - disk.fetched_at < TTL:
             _memory[provider] = (time.monotonic() - (time.time() - disk.fetched_at), disk)
             return disk, True
     try:
         found = fetch(provider)
-    except Exception as exc:
-        from cognitrix.providers.base import MissingApiKey
-
-        # No key any more: an old list would offer models nothing can run.
-        stale = None if isinstance(exc, MissingApiKey) else cached(provider)
-        if stale and stale.models:
+    except Exception:
+        stale = cached(provider)
+        if stale and stale.models and stale.source == source:
             logger.info('Listing %s models failed; using the list from before', provider, exc_info=True)
             return stale, False
         raise
     found.fetched_at = time.time()
+    found.source = source
     _memory[provider] = (time.monotonic(), found)
     _write_disk(provider, found)
     return found, True
@@ -233,6 +242,30 @@ def _config(provider: str) -> dict[str, Any]:
     return _resolve_runtime_config(provider)
 
 
+OPENROUTER_URL = 'https://openrouter.ai/api/v1'
+GOOGLE_HOST = 'generativelanguage.googleapis.com'
+
+
+def _endpoint(provider: str) -> tuple[str, str]:
+    """(address, key) the engine would use; OpenRouter's list needs no key."""
+    from cognitrix.providers.base import MissingApiKey
+
+    try:
+        config = _config(provider)
+    except MissingApiKey:
+        if provider != 'openrouter':
+            raise
+        from cognitrix.app_settings import get as app_setting
+
+        return (app_setting('OPENROUTER_BASE_URL') or OPENROUTER_URL), ''
+    return str(config['base_url']), str(config['api_key'])
+
+
+def _source(provider: str) -> str:
+    base_url, key = _endpoint(provider)
+    return hashlib.sha256(f'{provider}\n{base_url}\n{key}'.encode()).hexdigest()[:16]
+
+
 def _get_json(url: str, *, headers: dict[str, str] | None = None, params: dict[str, Any] | None = None) -> Any:
     response = httpx.get(url, headers=headers, params=params, timeout=TIMEOUT)
     response.raise_for_status()
@@ -244,23 +277,22 @@ def _root(base_url: str, suffix: str) -> str:
     return base_url.rstrip('/') + suffix
 
 
-def _openai(provider: str) -> ModelList:
-    config = _config(provider)
-    data = _get_json(_root(config['base_url'], '/models'),
-                     headers={'Authorization': f"Bearer {config['api_key']}"})
+def _openai(provider: str, *, complete: bool | None = None) -> ModelList:
+    base_url, key = _endpoint(provider)
+    data = _get_json(_root(base_url, '/models'), headers={'Authorization': f'Bearer {key}'})
     rows = []
     for m in data.get('data') or []:
         shutdown = m.get('shutdown_date')
-        rows.append({'id': m.get('id'), 'created': m.get('created'),
+        rows.append({'id': str(m.get('id') or '').removeprefix('models/'), 'created': m.get('created'),
                      # A dated shutdown means it's on its way out: hide it now.
                      'retires': shutdown if shutdown else None})
-    return _build(rows, complete=provider == 'openai')
+    return _build(rows, complete=provider == 'openai' if complete is None else complete)
 
 
 def _anthropic() -> ModelList:
-    config = _config('anthropic')
-    headers = {'x-api-key': config['api_key'], 'anthropic-version': '2023-06-01'}
-    url = _root(config['base_url'], '/models')
+    base_url, key = _endpoint('anthropic')
+    headers = {'x-api-key': key, 'anthropic-version': '2023-06-01'}
+    url = _root(base_url, '/models')
     rows: list[dict[str, Any]] = []
     after = None
     for _ in range(20):
@@ -281,16 +313,21 @@ def _anthropic() -> ModelList:
 
 
 def _google() -> ModelList:
-    config = _config('google')
-    # The native list (the OpenAI-style one has no generation methods).
-    url = 'https://generativelanguage.googleapis.com/v1beta/models'
+    from urllib.parse import urlparse
+
+    base_url, key = _endpoint('google')
+    if urlparse(base_url).hostname != GOOGLE_HOST:
+        # A proxy or other address set in Settings: ask it, the way chats go.
+        return _openai('google', complete=False)
+    # Google's native list (its OpenAI-style one has no generation methods).
+    url = f'https://{GOOGLE_HOST}/v1beta/models'
     rows: list[dict[str, Any]] = []
     token = None
     for _ in range(20):
         params: dict[str, Any] = {'pageSize': 1000}
         if token:
             params['pageToken'] = token
-        page = _get_json(url, headers={'x-goog-api-key': config['api_key']}, params=params)
+        page = _get_json(url, headers={'x-goog-api-key': key}, params=params)
         for m in page.get('models') or []:
             if 'generateContent' not in (m.get('supportedGenerationMethods') or []):
                 continue
@@ -304,12 +341,8 @@ def _google() -> ModelList:
 
 
 def _openrouter() -> ModelList:
-    from cognitrix.config import settings
-    from cognitrix.providers.saved_keys import get_saved_key
-
-    key = settings.get_api_key('openrouter') or get_saved_key('openrouter')
-    data = _get_json('https://openrouter.ai/api/v1/models',
-                     headers={'Authorization': f'Bearer {key}'} if key else None)
+    base_url, key = _endpoint('openrouter')
+    data = _get_json(_root(base_url, '/models'), headers={'Authorization': f'Bearer {key}'} if key else None)
     rows = []
     for m in data.get('data') or []:
         arch = m.get('architecture') or {}
