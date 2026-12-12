@@ -24,6 +24,17 @@ async def _wait_for(sid, status, tries=100):
     return worker
 
 
+async def _wait_for_name(sid, name, status, tries=100):
+    from cognitrix.swarms import service
+
+    for _ in range(tries):
+        worker = next(w for w in await service.workers_of(sid) if w.name == name)
+        if worker.status == status:
+            return worker
+        await asyncio.sleep(0.05)
+    return worker
+
+
 async def test_a_cli_worker_past_its_cap_is_told_to_finish_not_stopped(monkeypatch):
     from cognitrix import usage
     from cognitrix.swarms import service
@@ -174,12 +185,21 @@ async def test_the_result_is_saved_before_its_copy_is_committed(db, world, monke
 
     monkeypatch.setattr(service, '_save_result', save)
     await _lead()
-    sid = _swarm_id(await _call(spawn_workers, workers=[{'name': 'w', 'brief': 'look'}]))
+    sid = _swarm_id(await _call(spawn_workers, workers=[
+        {'name': 'w', 'brief': 'look'}, {'name': 'next', 'brief': 'build on it', 'depends_on': ['w']}]))
     worker = await _wait_for(sid, 'done')
     assert worker.status == 'done' and seen.get('committing')
+    # A worker waiting for its branch does not start before the commit (another
+    # worker ending meanwhile advances the swarm), nor does the swarm end.
+    await service._advance(sid)
+    await asyncio.sleep(0.2)
+    after = (await service.workers_of(sid))[1]
+    assert after.status == 'queued'
+    assert (await service.get_swarm('u1', sid)).status == 'running'
     # A stop now finds nothing to stop and leaves the result alone.
     await service.stop_worker('u1', sid, 'w')
     assert (await SwarmWorker.get(str(worker.id))).status == 'done'
     gate.set()
     await _settle()
     assert (await SwarmWorker.get(str(worker.id))).worktree['changed'] == ['a.py']
+    assert (await _wait_for_name(sid, 'next', 'done')).status == 'done'

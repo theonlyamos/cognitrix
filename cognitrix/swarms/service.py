@@ -1349,10 +1349,10 @@ async def _advance(swarm_id: str) -> None:
         swarm = await SwarmRun.get(swarm_id)
         if swarm is None:
             return
-        workers = await workers_of(swarm_id)
+        workers = _held(live, await workers_of(swarm_id))
         if swarm.status == 'running':
             await _start_ready(live, swarm, workers)
-            workers = await workers_of(swarm_id)
+            workers = _held(live, await workers_of(swarm_id))
         all_ended = all(w.status in ENDED for w in workers)
         if all_ended and swarm.status == 'running':
             if swarm.mode == 'best_of' and not swarm.judge:
@@ -1369,8 +1369,18 @@ async def _advance(swarm_id: str) -> None:
     live.notify()
     if report:
         _spawn(_deliver(swarm, report))
-    if swarm.status != 'running' and not live.runs and not live.tasks:
+    if swarm.status != 'running' and not live.runs and not live.tasks and not live.finishing:
         _retire(swarm_id)
+
+
+def _held(live: _Live, workers: list[SwarmWorker]) -> list[SwarmWorker]:
+    """A worker whose result is saved but whose copy is still being committed
+    counts as running: workers waiting for its branch start, and the swarm
+    ends, only once that is done."""
+    for w in workers:
+        if w.name in live.finishing and w.status in ENDED:
+            w.status = 'running'
+    return workers
 
 
 def _retire(swarm_id: str) -> None:
@@ -2426,6 +2436,7 @@ async def _turn_ended(live: _Live, swarm_id: str, name: str, status: str, reply:
     if swarm.status == 'running':
         changes['reported'] = [n for n in (swarm.reported or []) if n != name]
     await SwarmRun.update_one({'id': swarm.id}, changes)
+    live.finishing.discard(name)
     await _advance(swarm_id)
     # The slot this worker held may be what the person's other swarms wait for.
     for other_id, other in list(_LIVE.items()):
