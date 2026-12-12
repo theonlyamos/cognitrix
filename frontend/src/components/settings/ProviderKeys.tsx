@@ -3,6 +3,7 @@ import { errorMessage } from '@/lib/api';
 import { Input } from '@/lib/components/ui/input';
 import { KEY_URLS, PROVIDER_LABELS } from '@/lib/providers';
 import ProviderIcon, { hasProviderIcon } from '@/components/ProviderIcon';
+import { clearModelCache } from '@/components/ModelPicker';
 import {
   keepProviderKeyHere, listProviderKeys, removeProviderKey, saveProviderKey, testProviderKey,
   type ProviderKey, type ProviderKeyList,
@@ -50,6 +51,7 @@ function ProviderRow({ row, canEdit, shared, onChange }: {
     setResult(null);
     try {
       onChange(await saveProviderKey(row.id, key.trim()));
+      clearModelCache(); // the new key may see other models
       setKey('');
       setAdding(false);
       setBusy('test');
@@ -66,6 +68,7 @@ function ProviderRow({ row, canEdit, shared, onChange }: {
     setResult(null);
     try {
       onChange(await removeProviderKey(row.id));
+      clearModelCache();
     } catch (e) {
       setResult({ ok: false, message: errorMessage(e, tr('ui.settings.providerKeys.couldNotRemoveTheKey')) });
     } finally {

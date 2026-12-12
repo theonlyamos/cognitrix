@@ -49,6 +49,33 @@ describe('ModelPicker', () => {
     await waitFor(() => expect(apiGet).toHaveBeenCalled());
   });
 
+  it('hides built-in models the provider has retired or no longer lists', async () => {
+    apiGet.mockResolvedValue({
+      data: {
+        models: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-5.5'],
+        names: { 'gpt-6.3-astra': 'GPT-6.3 Astra (new)' },
+        retired: { 'gpt-6.2-astra': '2027-01-14' },
+        complete: true,
+        live: true,
+      },
+    });
+    render(<Harness initial="gpt-6.1-sol" />);
+    expect(await screen.findByRole('option', { name: 'GPT-6.3 Astra (new)' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'GPT-6.2 Astra' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'GPT-5.6 Terra' })).not.toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'GPT-6.2 Sol' })).toBeInTheDocument();
+    // The model already picked stays, even when the provider dropped it.
+    expect(screen.getByRole('combobox', { name: 'Model' })).toHaveValue('gpt-6.1-sol');
+  });
+
+  it('keeps built-in models when the list is partial', async () => {
+    apiGet.mockResolvedValue({ data: { models: ['openai/gpt-6.3-astra'], retired: { 'x-ai/grok-4.7': '2027-01-01' }, live: true } });
+    render(<Harness provider="openrouter" initial="" />);
+    expect(await screen.findByRole('option', { name: 'GPT-6.3 Astra' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'Gemini 3.6 Flash' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'Grok 4.7' })).not.toBeInTheDocument();
+  });
+
   it('still works when the live list fails', async () => {
     apiGet.mockRejectedValue(new Error('offline'));
     render(<Harness />);

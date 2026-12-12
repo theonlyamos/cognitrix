@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { api } from '@/lib/api';
-import { MODELS, PROVIDER_LABELS, isHarness } from '@/lib/providers';
+import { PROVIDER_LABELS, isHarness } from '@/lib/providers';
 import ProviderIcon from '@/components/ProviderIcon';
-import { fetchProviderModels } from '@/components/ModelPicker';
+import { currentModels, fetchProviderModels, type LiveModels } from '@/components/ModelPicker';
 import { composerBtn, composerPopover } from '@/components/composerStyles';
 import { cn } from '@/lib/utils';
 import { modelName } from '@/lib/plain';
@@ -69,7 +69,7 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
   const [open, setOpen] = useState(false);
   const [providers, setProviders] = useState<ProviderOption[]>([]);
   const [provider, setProvider] = useState(value?.provider || agentProvider);
-  const [live, setLive] = useState<string[]>([]);
+  const [live, setLive] = useState<LiveModels>({ models: [], live: false });
   const [custom, setCustom] = useState('');
   const rootRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -99,8 +99,8 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
   useEffect(() => {
     if (!open || !provider) return;
     let alive = true;
-    setLive([]);
-    void fetchProviderModels(provider).then((r) => { if (alive) setLive(r.models); });
+    setLive({ models: [], live: false });
+    void fetchProviderModels(provider).then((r) => { if (alive) setLive(r); });
     return () => { alive = false; };
   }, [open, provider]);
 
@@ -116,7 +116,8 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
   }, [providers, agentProvider]);
 
   const models = useMemo(() => {
-    const list = [...(MODELS[provider] || []), ...live];
+    // Built-in models the provider hasn't retired, then the rest of its list.
+    const list = [...currentModels(provider, live), ...live.models];
     if (provider === agentProvider && agentModel) list.unshift(agentModel);
     if (value?.provider === provider && value.model) list.unshift(value.model);
     return Array.from(new Set(list.filter(Boolean)));
