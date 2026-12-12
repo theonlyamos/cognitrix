@@ -77,8 +77,9 @@ export function providerLabel(provider: string | null | undefined): string {
 
 // Recent models per provider, newest and most useful first. The first one is
 // the default for a new agent. The model pickers also add whatever the
-// provider lists for your key (GET /providers/{id}/models), and "Custom…"
-// takes any other name. Keep the first entry in step with
+// provider lists for your key (GET /providers/{id}/models, newest first),
+// hide any of these the provider has retired or no longer lists
+// (providers/live_models.py), and "Custom…" takes any other name. Keep the first entry in step with
 // Settings.get_default_model in cognitrix/config.py.
 export const MODELS: Record<string, string[]> = {
   openrouter: [

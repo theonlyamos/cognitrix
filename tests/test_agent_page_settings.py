@@ -286,50 +286,25 @@ async def test_agent_cap_is_the_default_for_its_tasks(monkeypatch):
 # ── model lists ──────────────────────────────────────────────────────────
 
 
-async def test_provider_models_lists_and_caches(monkeypatch):
+async def test_provider_models_lists(monkeypatch):
     calls = []
 
-    def fake_list(provider):
-        calls.append(provider)
-        return ['gpt-5.5', 'gpt-5.4-mini']
+    def fake_list(provider, refresh=False, llm=None):
+        calls.append((provider, refresh))
+        return {'models': ['gpt-5.5', 'gpt-5.4-mini'], 'live': True}
 
-    provider_routes._models_cache.clear()
     monkeypatch.setattr(provider_routes, '_list_models', fake_list)
-    first = await provider_routes.provider_models('openai', _ctx=None)
-    second = await provider_routes.provider_models('openai', _ctx=None)
-    assert first == second == {'models': ['gpt-5.5', 'gpt-5.4-mini'], 'live': True}
-    assert calls == ['openai']
+    out = await provider_routes.provider_models('openai', _ctx=None)
+    assert out == {'models': ['gpt-5.5', 'gpt-5.4-mini'], 'live': True}
+    await provider_routes.provider_models('openai', refresh=True, _ctx=None)
+    assert calls == [('openai', False), ('openai', True)]
 
-    def broken(provider):
+    def broken(provider, refresh=False, llm=None):
         raise ValueError('No API key for groq')
 
     monkeypatch.setattr(provider_routes, '_list_models', broken)
     out = await provider_routes.provider_models('groq', _ctx=None)
-    assert out == {'models': [], 'live': False, 'reason': "Couldn't list groq models"}
+    assert out == {'models': [], 'live': False, 'reason': "Couldn't list Groq models"}
     assert 'No API key' not in str(out)
     with pytest.raises(HTTPException):
         await provider_routes.provider_models('nope', _ctx=None)
-
-
-def test_list_models_filters_and_sorts(monkeypatch):
-    class Row:
-        def __init__(self, id, created):
-            self.id = id
-            self.created = created
-
-    class Client:
-        def __init__(self, **kw):
-            self.models = self
-
-        def list(self):
-            class Page:
-                data = [Row('whisper-1', 9), Row('gpt-5.4', 5), Row('gpt-5.5', 7),
-                        Row('text-embedding-3', 8), Row('models/gemini-x', 1)]
-            return Page()
-
-    import openai
-
-    monkeypatch.setattr(openai, 'OpenAI', Client)
-    monkeypatch.setattr('cognitrix.providers.base._resolve_runtime_config',
-                        lambda p: {'api_key': 'k', 'base_url': 'http://x'})
-    assert provider_routes._list_models('google') == ['gpt-5.5', 'gpt-5.4', 'gemini-x']

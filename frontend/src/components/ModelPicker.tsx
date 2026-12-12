@@ -1,38 +1,10 @@
-import { useEffect, useId, useMemo, useState } from 'react';
-import { api } from '@/lib/api';
-import { MODELS } from '@/lib/providers';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { currentModels, useProviderModels } from '@/lib/liveModels';
 import { cn } from '@/lib/utils';
 import { modelName } from '@/lib/plain';
 import { tr } from '@/lib/i18n';
 
 const CUSTOM = '__custom__';
-
-interface LiveModels {
-  models: string[];
-  live: boolean;
-  reason?: string;
-}
-
-// One request per provider per page load; the server caches for 10 minutes.
-const liveCache = new Map<string, Promise<LiveModels>>();
-
-export function fetchProviderModels(provider: string): Promise<LiveModels> {
-  if (!provider) return Promise.resolve({ models: [], live: false });
-  let pending = liveCache.get(provider);
-  if (!pending) {
-    pending = api
-      .get<LiveModels>(`/providers/${encodeURIComponent(provider)}/models`)
-      .then((r) => ({ models: Array.isArray(r.data?.models) ? r.data.models : [], live: Boolean(r.data?.live), reason: r.data?.reason }))
-      .catch(() => ({ models: [], live: false }));
-    liveCache.set(provider, pending);
-  }
-  return pending;
-}
-
-/** Test hook: forget fetched lists. */
-export function clearModelCache() {
-  liveCache.clear();
-}
 
 interface Props {
   provider: string;
@@ -45,37 +17,59 @@ interface Props {
   className?: string;
   /** Extra choices shown first, e.g. [{ value: '', label: 'App setting' }]. */
   leading?: { value: string; label: string }[];
+  /** The value is only a default filled in (a new agent), nothing saved: when
+   *  the provider has retired it, the picker moves to one it lists. A value
+   *  that came with a provider change counts the same. */
+  provisional?: boolean;
+  /** The agent whose own key and address a chat on this provider uses. */
+  agentId?: string | null;
 }
 
 /**
- * A model choice: the provider's recent models, then whatever the provider
- * lists for the engine's key, then "Custom…" for any other model name.
+ * A model choice: the provider's recent models (less any it has retired),
+ * then whatever else the provider lists for the engine's key, newest first,
+ * then "Custom…" for any other model name.
  */
-export default function ModelPicker({ provider, value, onChange, id, ariaLabel, disabled, className, leading = [] }: Props) {
+export default function ModelPicker({
+  provider, value, onChange, id, ariaLabel, disabled, className, leading = [], provisional = false, agentId,
+}: Props) {
   const autoId = useId();
   const selectId = id || `model-${autoId}`;
-  const [live, setLive] = useState<string[]>([]);
+  const { found } = useProviderModels(provider, true, agentId);
   const [customOpen, setCustomOpen] = useState(false);
+  // A provider switched here comes with the parent's default model: not a choice yet.
+  const lastProvider = useRef(provider);
+  const [switched, setSwitched] = useState(false);
+  if (lastProvider.current !== provider) {
+    lastProvider.current = provider;
+    if (!switched) setSwitched(true);
+  }
+  const isDefault = provisional || switched;
 
-  useEffect(() => {
-    let alive = true;
-    setLive([]);
-    fetchProviderModels(provider).then((r) => { if (alive) setLive(r.models); });
-    return () => { alive = false; };
-  }, [provider]);
-
-  const recent = MODELS[provider] || [];
-  const more = useMemo(() => live.filter((m) => !recent.includes(m)), [live, recent]);
+  const recent = useMemo(() => currentModels(provider, found, isDefault ? [] : [value]), [provider, found, value, isDefault]);
+  const more = useMemo(() => found.models.filter((m) => !recent.includes(m)), [found, recent]);
+  const label = (m: string) => found.names?.[m] || modelName(m) || m;
   const known = leading.some((o) => o.value === value) || recent.includes(value) || more.includes(value);
-  const custom = customOpen || (!known && value !== '');
+  const answered = found.live || Boolean(found.fetched_at);
+
+  // A default the provider no longer offers: its best listed model instead.
+  useEffect(() => {
+    if (!isDefault || !answered || !value || known) return;
+    const next = recent[0] || more[0];
+    if (next && next !== value) onChange(next);
+  }, [isDefault, answered, value, known, recent, more, onChange]);
+
+  const custom = customOpen || (!known && value !== '' && !(isDefault && answered));
 
   const pick = (next: string) => {
     if (next === CUSTOM) {
       setCustomOpen(true);
+      setSwitched(false);
       if (known) onChange('');
       return;
     }
     setCustomOpen(false);
+    setSwitched(false);
     onChange(next);
   };
 
@@ -93,12 +87,12 @@ export default function ModelPicker({ provider, value, onChange, id, ariaLabel, 
         {!known && !custom && value === '' && leading.length === 0 && <option value="">{tr('ui.modelPicker.chooseAModel')}</option>}
         {recent.length > 0 && (
           <optgroup label={tr('ui.modelPicker.recent')}>
-            {recent.map((m) => <option key={m} value={m}>{modelName(m) || m}</option>)}
+            {recent.map((m) => <option key={m} value={m}>{label(m)}</option>)}
           </optgroup>
         )}
         {more.length > 0 && (
           <optgroup label={tr('ui.modelPicker.fromYourAccount')}>
-            {more.map((m) => <option key={m} value={m}>{modelName(m) || m}</option>)}
+            {more.map((m) => <option key={m} value={m}>{label(m)}</option>)}
           </optgroup>
         )}
         <option value={CUSTOM}>{tr('ui.modelPicker.custom')}</option>

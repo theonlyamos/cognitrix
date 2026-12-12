@@ -3113,7 +3113,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             onSideQuestion={activeSessionId ? () => setSideOpen(true) : undefined}
             liveVoiceDisabled={!isConnected}
             model={(
-<ChatModelPicker agentLlm={currentAgent?.llm} value={chatModel} onChange={changeChatModel} />
+<ChatModelPicker agentLlm={currentAgent?.llm} agentId={currentAgent?.id} value={chatModel} onChange={changeChatModel} />
             )}
           >
             {empty && (

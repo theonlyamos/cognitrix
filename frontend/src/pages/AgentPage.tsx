@@ -398,7 +398,8 @@ export default function AgentPage() {
           </ProviderSelect>
         </Field>
         <Field label={tr('ui.agentPage.model')} required>
-          <ModelPicker provider={provider} value={model} onChange={(next) => { modelTouched.current = true; setModelFrom(''); setModel(next); }} />
+          <ModelPicker provider={provider} value={model} provisional={!editing && !modelTouched.current}
+            onChange={(next) => { modelTouched.current = true; setModelFrom(''); setModel(next); }} />
         </Field>
       </div>
       <PlanNote provider={provider} />

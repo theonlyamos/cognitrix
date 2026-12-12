@@ -168,6 +168,16 @@ def _usable(provider: str, model: str = '') -> bool:
     if not backup._usable(provider) and not _signed_in(provider):
         return False
     if model:
+        from cognitrix.providers import live_models
+
+        try:
+            if live_models.unavailable(provider, model):
+                # Its last list for this key says it's retiring, or (a complete
+                # list, like Google's) no longer has it: OpenRouter's copy, if
+                # any, takes its place. No network call.
+                return False
+        except Exception:
+            logger.debug('Could not read the %s model list', provider, exc_info=True)
         try:
             from cognitrix.providers.base import LLM
 
