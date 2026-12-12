@@ -505,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "cognitrix-desktop"
-version = "0.7.25"
+version = "0.7.26"
 dependencies = [
  "keyring",
  "log",
