@@ -44,3 +44,20 @@ def test_policy_can_be_replaced_or_switched_off(client, monkeypatch):
     monkeypatch.delenv('COGNITRIX_CSP')
     monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
     assert 'content-security-policy' not in client.get('/home').headers
+
+
+def test_installed_app_files_get_the_right_type_and_are_always_revalidated(client, tmp_path):
+    from cognitrix.api import main
+
+    (main.FRONTEND_BUILD_DIR / 'sw.js').write_text('self.addEventListener("fetch", () => {});', encoding='utf-8')
+
+    manifest = client.get('/manifest.webmanifest')
+    assert manifest.headers['content-type'].startswith('application/manifest+json')
+    assert manifest.headers['cache-control'] == 'no-cache'
+
+    worker = client.get('/sw.js')
+    assert 'javascript' in worker.headers['content-type']
+    assert worker.headers['cache-control'] == 'no-cache'
+
+    # Icons keep the default caching.
+    assert 'cache-control' not in client.get('/icons/icon-192.png').headers

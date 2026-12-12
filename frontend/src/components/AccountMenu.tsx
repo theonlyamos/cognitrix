@@ -1,12 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
-import { KeyRound, LogOut, Monitor, Moon, Settings, Sparkles, Sun, type LucideIcon } from 'lucide-react';
+import { Download, KeyRound, LogOut, Monitor, Moon, Settings, Sparkles, Sun, type LucideIcon } from 'lucide-react';
 import { Link, useLocation } from 'react-router-dom';
 import { useUser } from '@/context/AppContext';
 import { useTheme, type ThemeMode } from '@/context/ThemeContext';
 import { useT, tr } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { OPEN_WHATS_NEW_EVENT } from '@/components/WhatsNew';
+import { useInstallAction } from '@/components/InstallCognitrix';
 
 const THEMES: { mode: ThemeMode; label: 'appearance.theme.light' | 'appearance.theme.dark' | 'appearance.theme.system'; Icon: LucideIcon }[] = [
   { mode: 'light', label: 'appearance.theme.light', Icon: Sun },
@@ -24,6 +25,7 @@ export default function AccountMenu({ collapsed, onNavigate }: { collapsed: bool
   const { mode, setMode } = useTheme();
   const location = useLocation();
   const [open, setOpen] = useState(false);
+  const install = useInstallAction();
   const rootRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -137,6 +139,17 @@ export default function AccountMenu({ collapsed, onNavigate }: { collapsed: bool
             <Sparkles strokeWidth={1.9} aria-hidden="true" />
             <span className="flex-1">{t('nav.whatsNew')}</span>
           </button>
+          {install.canInstall && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => { setOpen(false); onNavigate?.(); install.start(); }}
+              className={item}
+            >
+              <Download strokeWidth={1.9} aria-hidden="true" />
+              <span className="flex-1">{tr('ui.installApp.installApp')}</span>
+            </button>
+          )}
           <div className="mx-1 my-1 h-px bg-line" />
           <div className="px-2.5 pb-1 pt-1.5 font-mono text-[10px] tracking-[0.14em] text-fg-dim">{t('appearance.theme').toUpperCase()}</div>
           <div role="radiogroup" aria-label={t('appearance.theme')} className="grid grid-cols-3 gap-1 px-1.5 pb-1.5">
@@ -168,6 +181,7 @@ export default function AccountMenu({ collapsed, onNavigate }: { collapsed: bool
         </div>,
         document.body,
       )}
+      {install.dialog}
     </div>
   );
 }
