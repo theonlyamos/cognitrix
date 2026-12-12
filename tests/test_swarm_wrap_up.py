@@ -48,9 +48,12 @@ async def test_a_cli_worker_past_its_cap_is_told_to_finish_not_stopped(monkeypat
     live.runs['w'] = run
     worker = SwarmWorker(swarm_id='s1', user_id='u1', name='w', max_tokens=1_000)
     count = service._counter(live, SimpleNamespace(id='s1'), worker)
-    usage.note_model('claude-code', 'claude-opus-5-5')
     # The CLI tells its whole turn's usage at once, after its answer.
-    count({'prompt_tokens': 5_000, 'completion_tokens': 0})
+    token = usage._model.set(('claude-code', 'claude-opus-5-5'))
+    try:
+        count({'prompt_tokens': 5_000, 'completion_tokens': 0})
+    finally:
+        usage._model.reset(token)  # the event loop's context is shared with later tests
     await asyncio.sleep(0)
     assert stopped == [] and live.capped['w'] == 2
     assert len(told) == 1 and 'reply now with your complete result' in told[0]
