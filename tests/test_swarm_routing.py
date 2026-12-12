@@ -301,8 +301,13 @@ def test_budget_counts_cache_reads_at_their_price_and_scales_to_the_lead(keys):
 
 
 async def test_a_worker_is_told_to_wrap_up_and_stopped_past_its_cap(monkeypatch):
+    from cognitrix import usage
     from cognitrix.swarms import service
     from cognitrix.swarms.models import SwarmWorker
+
+    # An API model (a coding agent CLI is never stopped: see test_swarm_wrap_up). Other
+    # tests may have left a CLI noted in this shared context.
+    usage.note_model('anthropic', 'claude-haiku-5-5')
 
     told, stopped = [], []
     monkeypatch.setattr(service, '_tell_worker', lambda sid, name, text: told.append(text) or True)
@@ -356,7 +361,7 @@ async def test_a_capped_worker_keeps_what_it_wrote(db, world, monkeypatch):
         if worker.status == 'done':
             break
         await asyncio.sleep(0.05)
-    assert worker.status == 'done' and 'Cut short at its token cap' in open(worker.result_path).read()
+    assert worker.status == 'done' and 'Stopped at its token cap' in open(worker.result_path).read()
     assert worker.tokens == 5_000
 
 
@@ -538,8 +543,13 @@ async def test_provider_rules_hold_for_a_worker_on_its_agents_own_model(db, worl
 
 
 async def test_an_inline_worker_is_stopped_at_its_cap():
+    from cognitrix import usage
     from cognitrix.swarms import service
     from cognitrix.swarms.models import SwarmWorker
+
+    # An API model (a coding agent CLI is never stopped: see test_swarm_wrap_up). Other
+    # tests may have left a CLI noted in this shared context.
+    usage.note_model('anthropic', 'claude-haiku-5-5')
 
     async def forever():
         await asyncio.sleep(10)

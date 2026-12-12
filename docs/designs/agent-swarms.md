@@ -159,7 +159,36 @@ the person with a question card, unless the message was sent with the Swarm
 switch on. An admin can cap a person's workers at once and per swarm in
 Settings > People. Server ceilings: `COGNITRIX_SWARM_MAX_CONCURRENCY` (8),
 `COGNITRIX_SWARM_MAX_WORKERS` (50), `COGNITRIX_SWARM_MAX_TOKENS` (20,000,000).
-A worker's turn is limited by `COGNITRIX_SWARM_WORKER_TIMEOUT` (900 seconds).
+A worker's turn is limited by `COGNITRIX_SWARM_WORKER_TIMEOUT` (1,800 seconds,
+long enough for a full test run); inside a task run, by what is left of the
+step's wait less 4 minutes to hand back. Every worker (chat or task run) is told
+to wrap up at 80% of that time. Wrap-up notes only matter while the turn works:
+one that arrives as the model gives its answer never asks it for another.
+
+A worker always hands back what it did:
+* **Cut off at its time limit or token cap**: an answer the turn already wrote
+  (a "Summary:" or a long reply, e.g. a coding agent CLI that answered and then
+  waited on a background command) is its result. Otherwise one plain model call
+  (the Reviewer agent's or the lead's model, never the worker's own model or
+  effort, not counted on its cap) writes its result up from the work this turn
+  did: its own messages, tool calls and results; the brief alone is no work. A
+  written-up result is **partial** (`cut_short`): the lead is told, and workers
+  that depend on it fail ("cut short") instead of starting on missing work.
+  Nothing done at all = failed.
+* **Stopped by the lead or the person**: an answer already written counts as
+  done. Otherwise what this turn had written is kept as `stopped_partial`
+  (partial.md); a result an earlier turn gave stays apart and is never shown as
+  this turn's. A stop that lands while a finished worker's result is being saved
+  keeps that result and starts no retry, fallback or revision.
+* **Coding agent CLIs** tell their tokens only once their answer is written, so
+  past the cap they are not stopped (that would lose the answer) and not sent a
+  note; they get no further turns.
+* **Its own copy**: the result is saved first (`branch_state` 'pending'), then
+  its changes are committed under the swarm's copy lock. While pending it counts
+  as still working for scheduling, waits and reports (also after a restart, which
+  commits it before anything else). Past 3 minutes its branch counts as failed:
+  dependents fail instead of running on the old code, and a commit that lands
+  later is recorded. Merge and follow-up messages wait until it is done.
 A worker that hits a provider's rate limit is retried with a growing delay.
 
 ## In the app
@@ -248,8 +277,9 @@ shows the menu.
 ## Keeping workers cheap
 
 - **Token caps**: 60k for readers, 200k for editors by default (Settings). At
-  80% the worker is told to wrap up; at 125% it is stopped and its last reply
-  becomes its result with a note that it was cut short.
+  80% the worker is told to wrap up; at 125% an API-model worker is stopped and
+  hands back what it did (see above); a coding agent CLI, which counts its tokens
+  only after its answer, keeps that answer and gets no more turns.
 - **Lean context**: workers get no saved memories, cards or awareness block,
   and temporary workers get a short prompt instead of the lead's.
 - **Prompt cache**: the agent's own prompt is a separate cached block on
