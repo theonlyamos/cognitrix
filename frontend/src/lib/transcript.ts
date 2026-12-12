@@ -184,9 +184,9 @@ export function parseChatEntries(chat: BackendChatEntry[] | null | undefined): T
     // Thinking saved apart from the reply stays apart: the folded block shows
     // it, while copy, export, read-aloud and Chill use only the words.
     const reasoning = role === 'assistant' && typeof m.reasoning === 'string' ? m.reasoning.trim() : '';
-    const thought = reasoning
-      ? { thinking: reasoning, plain: true, ...(typeof m.reasoning_ms === 'number' && m.reasoning_ms > 0 ? { thinkingMs: m.reasoning_ms } : {}) }
-      : {};
+    const thoughtMs = role === 'assistant' && typeof m.reasoning_ms === 'number' && m.reasoning_ms > 0 ? { thinkingMs: m.reasoning_ms } : {};
+    // Coding agent CLIs keep their thinking inline in <think> tags, with only its time saved apart.
+    const thought = reasoning ? { thinking: reasoning, plain: true, ...thoughtMs } : thoughtMs;
 
     if (role === 'user' && type === 'summary') {
       out.push({ kind: 'summary', content });

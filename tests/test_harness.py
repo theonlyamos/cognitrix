@@ -1313,3 +1313,34 @@ def test_a_cli_in_a_sandbox_chat_is_told_it_can_change_files_there(tmp_path):
         no_commands=True, no_search=True)
     blocked = argv[argv.index('--disallowedTools') + 1:]
     assert {'Edit', 'Write', 'Bash', 'Glob', 'Grep'} <= set(blocked[:6])
+
+
+def test_shown_text_times_cli_thinking(monkeypatch):
+    """A coding agent CLI reports no thinking time: it is timed as its reasoning
+    streams in, sent once per finished block, and saved with the entry."""
+    from cognitrix.sessions import base
+
+    now = [100.0]
+    monkeypatch.setattr(base.time, 'monotonic', lambda: now[0])
+    shown = base._ShownText()
+    shown.add('<think>Reading the tests')
+    assert shown.closed_ms() is None
+    now[0] = 104.5
+    shown.add(' first')
+    assert shown.closed_ms() is None
+    shown.add('\n</think>\nRunning them.')
+    assert shown.closed_ms() == 4500
+    assert shown.closed_ms() is None  # once per block
+    entry = shown.take_entry()
+    assert entry['reasoning_ms'] == 4500 and entry['content'].startswith('<think>Reading the tests first')
+    # Words with no thinking carry no time; the clock starts over after a take.
+    shown.add('Done.')
+    assert shown.take_entry() == {'content': 'Done.'}
+    # A block still open when its words are saved (a tool card starts) counts up to then.
+    shown.add('<think>Plan')
+    now[0] = 106.0
+    entry = shown.take_entry()
+    assert entry['reasoning_ms'] == 1500
+    now[0] = 107.0
+    shown.add(' more\n</think>\nOK')
+    assert shown.closed_ms() == 1000

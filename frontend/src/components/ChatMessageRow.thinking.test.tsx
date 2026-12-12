@@ -1,13 +1,13 @@
-import { render, screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
 
 describe('thinking in a reply', () => {
   it('shows the moving bars while the model is still thinking, and opens to the reasoning', async () => {
     const { container } = render(
       <ChatMessageRow
-        message={{ id: 'a1', role: 'assistant', content: '<think>Check the logs first' }}
+        message={{ id: 'a1', role: 'assistant', content: '<think>Check the logs first\nThen the config' }}
         isLast
         streaming
       />,
@@ -17,7 +17,7 @@ describe('thinking in a reply', () => {
     expect(screen.queryByText('Check the logs first')).toBeNull();
     await userEvent.click(toggle);
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
-    expect(screen.getByText('Check the logs first')).toBeTruthy();
+    expect(screen.getByText(/Check the logs first/)).toBeTruthy();
   });
 
   it('keeps the reasoning folded above a finished reply', async () => {
@@ -30,7 +30,7 @@ describe('thinking in a reply', () => {
     );
     expect(container.querySelector('.think-bars')).toBeNull();
     expect(screen.getByText('All done.')).toBeTruthy();
-    await userEvent.click(screen.getByRole('button', { name: /Thinking/ }));
+    await userEvent.click(screen.getByRole('button', { name: /Thought it through/ }));
     expect(screen.getByText('Plan A then B')).toBeTruthy();
   });
 });
@@ -50,7 +50,7 @@ describe('finished thinking', () => {
     expect(screen.getByText('Weigh the sources')).toBeTruthy();
   });
 
-  it('says only "Thinking" without a server time', () => {
+  it('never says "Thinking" on a finished block without a time', () => {
     render(
       <ChatMessageRow
         message={{ id: 'a5', role: 'assistant', content: '<think>Plan</think>\nDone.' }}
@@ -58,8 +58,8 @@ describe('finished thinking', () => {
         streaming={false}
       />,
     );
-    expect(screen.getByRole('button', { name: /^Thinking$/ })).toBeTruthy();
-    expect(screen.queryByText(/Thought for/)).toBeNull();
+    expect(screen.getByRole('button', { name: /^Thought it through$/ })).toBeTruthy();
+    expect(screen.queryByText(/Thinking/)).toBeNull();
   });
 
   it('shows saved words as they are, even when they mention a think tag', () => {
@@ -93,5 +93,62 @@ describe('finished thinking', () => {
       />,
     );
     expect(screen.getByRole('button', { name: /Thought for 3s/ })).toBeTruthy();
+  });
+});
+
+describe('thinking that has ended while the turn goes on', () => {
+  it('says "Thought for" once timed, even before any words (a tool call next)', () => {
+    const { container } = render(
+      <ChatMessageRow
+        message={{ id: 'b1', role: 'assistant', content: '<think>Search two sites</think>\n', thinkingMs: 12_000 }}
+        isLast
+        streaming
+      />,
+    );
+    expect(container.querySelector('.think-bars')).toBeNull();
+    expect(screen.getByRole('button', { name: /Thought for 12s/ })).toBeTruthy();
+    expect(container.querySelector('[data-thought-preview]')).toBeNull();
+  });
+
+  it('stops saying "Thinking" when the block closes, timed or not', () => {
+    const { container } = render(
+      <ChatMessageRow
+        message={{ id: 'b2', role: 'assistant', content: '<think>Run the tests</think>\n' }}
+        isLast
+        streaming
+      />,
+    );
+    expect(container.querySelector('.think-bars')).toBeNull();
+    expect(screen.queryByText(/Thinking/)).toBeNull();
+  });
+
+  it('shows the latest thought under the line while thinking, and hides it once opened', async () => {
+    const { container } = render(
+      <ChatMessageRow
+        message={{ id: 'b3', role: 'assistant', content: '<think>Three options, cheapest first.\nKeep only flights that land on Friday.' }}
+        isLast
+        streaming
+      />,
+    );
+    const preview = container.querySelector('[data-thought-preview]');
+    expect(preview?.textContent).toBe('Keep only flights that land on Friday.');
+    await userEvent.click(screen.getByRole('button', { name: /Thinking…/ }));
+    expect(container.querySelector('[data-thought-preview]')).toBeNull();
+  });
+});
+
+describe('the live count', () => {
+  it('counts the seconds up while thinking', () => {
+    vi.useFakeTimers();
+    try {
+      render(
+        <ChatMessageRow message={{ id: 'c1', role: 'assistant', content: '<think>Weigh it up' }} isLast streaming />,
+      );
+      expect(screen.getByRole('button', { name: /^Thinking…/ })).toBeTruthy();
+      act(() => { vi.advanceTimersByTime(8_000); });
+      expect(screen.getByRole('button', { name: /Thinking · 8s/ })).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

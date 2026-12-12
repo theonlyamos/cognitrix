@@ -197,10 +197,10 @@ class _CliSteering:
             self.run.confirm(messages)
         if self.shown_text is not None and self.shown_text.parts:
             # The words shown before the message go in before it, as shown.
-            before = self.shown_text.take()
-            if before.strip():
+            before = self.shown_text.take_entry()
+            if before['content'].strip():
                 self.session.update_history({'role': 'assistant', 'name': self.agent.name,
-                                             'type': 'text', 'content': before})
+                                             'type': 'text', **before})
         await self.session._record_steering(messages, self.interface, self.output, self.wsquery,
                                             saved=self.checkpoint)
 
@@ -218,15 +218,53 @@ class _ShownText:
     def __init__(self) -> None:
         self.parts: list[str] = []
         self.taken = False
+        # How long the CLI thought, timed here as its reasoning streams in
+        # (it reports no time of its own): the open block's start, the time
+        # of the blocks closed since the last take, and whether one just closed.
+        self._depth = 0
+        self._started: float | None = None
+        self._ms = 0
+        self._closed = False
 
     def add(self, chunk: str | None) -> None:
-        if chunk:
-            self.parts.append(chunk)
+        if not chunk:
+            return
+        self.parts.append(chunk)
+        for m in self._TAG.finditer(chunk):
+            if m.group() == '<think>':
+                if self._depth == 0:
+                    self._started = time.monotonic()
+                self._depth += 1
+            elif self._depth:
+                self._depth -= 1
+                if self._depth == 0 and self._started is not None:
+                    self._ms += int((time.monotonic() - self._started) * 1000)
+                    self._started = None
+                    self._closed = True
+
+    def closed_ms(self) -> int | None:
+        """Once per finished thinking block: how long the row being shown has
+        thought so far, for the live "Thought for" line."""
+        if not self._closed:
+            return None
+        self._closed = False
+        return self._ms
 
     def take(self) -> str:
         """The text shown since the last take, with its reasoning tags balanced."""
         text, self.parts, self.taken = ''.join(self.parts), [], True
         return self.balanced(text)
+
+    def take_entry(self) -> dict[str, Any]:
+        """take() as a saved entry's fields: the words, and how long the CLI
+        thought in them (a block still open counts up to now)."""
+        ms = self._ms
+        if self._started is not None:
+            ms += int((time.monotonic() - self._started) * 1000)
+            self._started = time.monotonic()
+        self._ms, self._closed = 0, False
+        content = self.take()
+        return {'content': content, **({'reasoning_ms': max(ms, 1)} if ms and '<think>' in content else {})}
 
     @classmethod
     def balanced(cls, text: str) -> str:
@@ -1939,9 +1977,16 @@ class Session(Model):
                     # CLI, whose words are saved with its tool cards).
                     live_api_steps = stream and interface != 'cli' and shown_text is None
                     async for response in async_iter:  # type: ignore[misc]
+                        thought_ms = getattr(response, 'thinking_ms', None)
                         if shown_text is not None:
                             shown_text.add(response.current_chunk)
-                        thought_ms = getattr(response, 'thinking_ms', None)
+                            if thought_ms is None and stream and interface != 'cli':
+                                # A coding agent CLI reports no time: the one
+                                # timed as its reasoning streamed in, sent as
+                                # soon as a block ends.
+                                cli_ms = shown_text.closed_ms()
+                                if cli_ms is not None:
+                                    await output({'type': 'thinking_time', 'ms': max(cli_ms, 1)})
                         if (stream and interface != 'cli' and thought_ms is not None
                                 and id(response) not in timed_thinking):
                             # The server's own time, so a page that joined mid-reply
@@ -2303,10 +2348,15 @@ class Session(Model):
                             # Coding agent CLIs keep theirs in <think> tags in the content.
                             **(response.saved_reasoning() if shown_text is None else {}),
                         }
-                        if shown_text is not None and shown_text.taken:
-                            # The words before each tool card went in with it:
-                            # only what came after the last one is left.
-                            response_dict['content'] = shown_text.take()
+                        if shown_text is not None:
+                            was_taken = shown_text.taken
+                            shown = shown_text.take_entry()
+                            if was_taken:
+                                # The words before each tool card went in with it:
+                                # only what came after the last one is left.
+                                response_dict.update(shown)
+                            elif shown.get('reasoning_ms') and '<think>' in str(response_dict['content'] or ''):
+                                response_dict['reasoning_ms'] = shown['reasoning_ms']
                         self.update_history(response_dict)
                         if live_api_steps:
                             await output(_saved_reply_event(response_dict))
@@ -2607,7 +2657,7 @@ class Session(Model):
                     # until it finishes: a turn stopped mid-call keeps its card.
                     call_entry = {
                         'role': 'assistant', 'name': agent.name, 'type': 'tool_calls',
-                        'content': shown_text.take() if shown_text is not None else '',
+                        **(shown_text.take_entry() if shown_text is not None else {'content': ''}),
                         'tool_calls': [{'name': card['name'], 'tool_call_id': cid,
                                         'arguments': card.get('params') or {}}],
                     }
@@ -2627,7 +2677,7 @@ class Session(Model):
                     # Never shown starting: the call and its result go in together.
                     self.update_history([
                         {'role': 'assistant', 'name': agent.name, 'type': 'tool_calls',
-                         'content': shown_text.take() if shown_text is not None else '',
+                         **(shown_text.take_entry() if shown_text is not None else {'content': ''}),
                          'tool_calls': [{'name': card['name'], 'tool_call_id': cid,
                                          'arguments': card.get('params') or first.get('params') or {}}]},
                         {'role': 'tool', 'tool_call_id': cid, 'content': result,
@@ -2677,7 +2727,7 @@ class Session(Model):
             tcid = f'cli_{_uuid.uuid4().hex[:16]}'
             shows_cards = interface in ('web', 'ws', 'task')
             # The words the chat showed before this call go above its card.
-            preamble = shown_text.take() if shown_text is not None and record_history else ''
+            preamble = shown_text.take_entry() if shown_text is not None and record_history else {'content': ''}
             if shows_cards:
                 await output({'type': 'tool', 'status': 'started', 'tool_name': name,
                               'tool_call_id': tcid, 'params': _tool_preview(arguments)})
@@ -2720,7 +2770,7 @@ class Session(Model):
                                 'outcome': {'status': 'stopped', 'text': ''}}
                 self.update_history([
                     {'role': 'assistant', 'name': agent.name, 'type': 'tool_calls',
-                     'content': preamble, 'tool_calls': [dict(tool_call)]},
+                     **preamble, 'tool_calls': [dict(tool_call)]},
                     saved_result,
                 ])
             try:

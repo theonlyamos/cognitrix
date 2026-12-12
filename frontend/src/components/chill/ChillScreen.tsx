@@ -16,6 +16,7 @@ import { splitQuotes } from '@/lib/quoteReply';
 import { splitPage } from '@/lib/pageContent';
 import { SentPageCard } from '@/components/SentPageCard';
 import { InstallIconButton } from '@/components/InstallCognitrix';
+import { latestThought, ThinkingBlock, thinkingLabel, ThoughtPreview, useThinkingClock } from '@/components/ThinkingBlock';
 
 const MarkdownMessage = lazy(() => import('@/components/MarkdownMessage'));
 
@@ -48,6 +49,8 @@ export interface ChillScreenProps {
   streaming: boolean;
   /** Shown while the assistant works before it says anything. */
   thinking: string | null;
+  /** This turn's reasoning: a live preview while it thinks, then "Thought for 12s". */
+  thought?: { text: string; live: boolean; ms?: number } | null;
   /** The helper agent the assistant is working with right now. */
   helper: { name: string; doing: string } | null;
   /** Live voice on: what it hears. */
@@ -188,9 +191,14 @@ function Listening({ listening }: { listening: NonNullable<ChillScreenProps['lis
  * bottom and whatever the assistant made (an answer, a file, a page, an app
  * or its computer) fills the window above it.
  */
+/** "Thinking · 8s", counting up while the model thinks. */
+function ThinkingCount() {
+  return <span className="tabular-nums">{thinkingLabel(useThinkingClock(true))}</span>;
+}
+
 export function ChillScreen(props: ChillScreenProps) {
   const {
-    empty, name, assistantName, composer, stage, question, answer, streaming, thinking, helper, listening,
+    empty, name, assistantName, composer, stage, question, answer, streaming, thinking, thought, helper, listening,
     cards, extras, rail, railActive, onRail, suggestions, onSuggestion, onFullMode,
     turns = [], turnIndex = Math.max(0, turns.length - 1), onTurn, replying = false,
   } = props;
@@ -326,6 +334,11 @@ export function ChillScreen(props: ChillScreenProps) {
                     {sentPage?.page && <SentPageCard page={sentPage.page} className="max-w-[560px]" />}
                   </div>
                 )}
+                {thought && !thought.live && (
+                  // Done thinking: one quiet line above the answer (or above
+                  // what it is doing now), opening to the full reasoning.
+                  <ThinkingBlock text={thought.text} live={false} ms={thought.ms} className="mb-3" />
+                )}
                 {answer && (
                   <div className="md break-words text-[17px] leading-relaxed sm:text-[20px]" data-reply-source="">
                     <Suspense fallback={<p className="whitespace-pre-wrap">{answer}</p>}>
@@ -336,8 +349,12 @@ export function ChillScreen(props: ChillScreenProps) {
                 {thinking && (
                   <div role="status" className={cn('flex items-center gap-2.5 text-[16px] text-fg-dim', answer && 'mt-5')}>
                     <span className="think-bars"><i /><i /><i /><i /></span>
-                    {thinking}
+                    {thought?.live && thinking === tr('ui.home.thinking') ? <ThinkingCount /> : thinking}
                   </div>
+                )}
+                {thinking && thought?.live && latestThought(thought.text) && (
+                  // Still thinking: its latest thought, faded, newest words in view.
+                  <ThoughtPreview text={latestThought(thought.text)} className="mt-1.5 max-w-[min(100%,560px)] text-[14px]" />
                 )}
                 {extras && <div className="mt-6 text-[14px]">{extras}</div>}
               </div>

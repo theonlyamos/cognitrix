@@ -222,6 +222,7 @@ html.dark {
   .think-bars i:nth-child(2){ animation-delay:.15s; }
   .think-bars i:nth-child(3){ animation-delay:.30s; }
   .think-bars i:nth-child(4){ animation-delay:.45s; }
+  .think-preview { -webkit-mask-image:linear-gradient(90deg,transparent,#000 3rem); mask-image:linear-gradient(90deg,transparent,#000 3rem); }
   @keyframes tpulse { 0%,100% { opacity:.25; } 50% { opacity:1; } }
 }
 
