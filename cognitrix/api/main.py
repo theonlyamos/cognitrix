@@ -390,6 +390,19 @@ def _top_level_build_files() -> dict[str, str]:
     return files
 
 
+def _static_file_options(path: str) -> dict:
+    """Headers for a top-level build file. The web app manifest gets its own
+    type (Python doesn't know .webmanifest), and the service worker and the
+    manifest are always checked with the server, so an installed app picks
+    up a new version on its next start instead of a day later."""
+    options: dict = {}
+    if path.endswith('.webmanifest'):
+        options['media_type'] = 'application/manifest+json'
+    if path in ('sw.js', 'manifest.webmanifest'):
+        options['headers'] = {'Cache-Control': 'no-cache'}
+    return options
+
+
 @app.post('/share-target')
 async def share_target(request: Request):
     """Share to Cognitrix when the service worker isn't running yet: the
@@ -423,7 +436,7 @@ async def index(request: Request, path: str):
     # never becomes part of a file path.
     static_file = _top_level_build_files().get(path)
     if static_file is not None:
-        return FileResponse(static_file)
+        return FileResponse(static_file, **_static_file_options(path))
     index_file = FRONTEND_BUILD_DIR / 'index.html'
     if not index_file.is_file():
         raise HTTPException(status_code=404, detail='Frontend is not built (run `pnpm run build` in frontend/)')

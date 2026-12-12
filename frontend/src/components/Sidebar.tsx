@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useOptionalNotifications } from '@/context/NotificationsContext';
+import { InstallIconButton, InstallOffer } from '@/components/InstallCognitrix';
 import AccountMenu from '@/components/AccountMenu';
 import { SidebarArtwork } from '@/components/ThemeArtwork';
 import NotificationPopover from '@/components/NotificationPopover';
@@ -236,11 +237,15 @@ export default function Sidebar({ mobileOpen = false, onNavigate, onOpenSearch }
       </div>
       </div>
 
+      {/* Install as an app (browsers only, until installed or closed) */}
+      <InstallOffer collapsed={collapsed} onNavigate={onNavigate} />
+
       {/* Account and notifications */}
       <div className={cn('relative flex flex-none items-center gap-1 border-t border-line p-2', slim('md:flex-col-reverse md:px-0'))}>
         <div className={cn('min-w-0 flex-1', slim('md:flex-none'))}>
           <AccountMenu collapsed={collapsed} onNavigate={onNavigate} />
         </div>
+        <InstallIconButton onNavigate={onNavigate} />
         {notifications && (
           <div className="relative flex-none">
             <button
