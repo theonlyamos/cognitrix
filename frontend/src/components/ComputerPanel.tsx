@@ -157,7 +157,7 @@ export function ComputerPanel({
       data-view={fullscreen ? 'fullscreen' : expanded ? 'expanded' : 'docked'}
       className={cn(
         'flex min-h-0 flex-col bg-panel',
-        expanded ? 'fixed inset-0 z-50' : 'h-full',
+        expanded ? 'fixed inset-0 z-50 pb-safe pt-safe px-safe' : 'h-full',
       )}
     >
       {!oneBar && (

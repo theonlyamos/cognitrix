@@ -59,11 +59,17 @@ export default function TeamDetail() {
   const mobileActions: MobileHeaderAction[] = [
     { key: 'delete', label: tr('ui.teamDetail.deleteTeam'), destructive: true, onSelect: remove },
   ];
+  // On a phone the Edit button moves into the actions sheet, so the team's
+  // name has room beside the back and chat buttons.
+  const phoneActions: MobileHeaderAction[] = [
+    { key: 'edit', label: tr('ui.teamDetail.editTeam'), to: `/teams/${team.id}/edit` },
+    ...mobileActions,
+  ];
 
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-bg text-fg">
       <header className="app-page-header flex min-h-14 flex-none flex-row flex-nowrap items-center gap-2 border-b border-line py-2 pl-16 pr-4 md:px-6">
-        <div className="flex min-w-0 flex-1 items-center gap-3 overflow-hidden">
+        <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden md:gap-3">
           <Link to="/agents?tab=teams" aria-label={tr('ui.teamDetail.backToTeams')} className="grid h-11 w-11 flex-none place-items-center rounded border border-line text-fg-dim transition-colors hover:border-fg-dim hover:text-fg md:h-8 md:w-8">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M15 6l-6 6 6 6" /></svg>
           </Link>
@@ -81,14 +87,14 @@ export default function TeamDetail() {
               </Link>
             </Button>
           )}
-          <Button asChild variant="outline" size="sm" className="w-11 px-0 md:w-auto md:px-3">
+          <Button asChild variant="outline" size="sm" className="hidden md:inline-flex md:w-auto md:px-3">
             <Link to={`/teams/${team.id}/edit`} aria-label={tr('ui.teamDetail.editTeam')}>
               <svg className="h-4 w-4 md:hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" /></svg>
               <span className="sr-only md:not-sr-only">{tr('ui.teamDetail.edit')}</span>
             </Link>
           </Button>
           <DesktopMoreMenu actions={mobileActions} />
-          <MobileHeaderActions id={`team-${team.id}-actions`} actions={mobileActions} />
+          <MobileHeaderActions id={`team-${team.id}-actions`} actions={phoneActions} />
         </div>
       </header>
 

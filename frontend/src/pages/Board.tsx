@@ -292,18 +292,18 @@ function Composer({ board, targets, names, thread, onPosted }: {
         className="w-full resize-y bg-transparent text-[13.5px] leading-relaxed outline-none placeholder:text-fg-dim"
       />
       <div className="flex flex-wrap items-center gap-2">
-        <Select value={kind} onChange={(e) => setKind(e.target.value as BoardKind)} aria-label={tr('ui.board.kind')} className="h-9 w-auto">
+        <Select value={kind} onChange={(e) => setKind(e.target.value as BoardKind)} aria-label={tr('ui.board.kind')} className="h-10 min-w-0 flex-1 sm:h-9 sm:w-auto sm:flex-none">
           {BOARD_KINDS.map((k) => <option key={k} value={k}>{kindLabel(k)}</option>)}
         </Select>
-        <Select value={to} onChange={(e) => setTo(e.target.value)} aria-label={tr('ui.board.for')} className="h-9 w-auto max-w-[180px]">
+        <Select value={to} onChange={(e) => setTo(e.target.value)} aria-label={tr('ui.board.for')} className="h-10 min-w-0 flex-1 sm:h-9 sm:w-auto sm:max-w-[180px] sm:flex-none">
           <option value="">{tr('ui.board.forAnyone')}</option>
           {targets.map((name) => <option key={name} value={name}>{whoLabel(name)}</option>)}
         </Select>
         <input value={tags} onChange={(e) => setTags(e.target.value)} aria-label={tr('ui.board.tags')}
-          placeholder={tr('ui.board.tagsCommaSeparated')} className={cn(field, 'w-40 min-w-0 flex-1 sm:flex-none')} />
+          placeholder={tr('ui.board.tagsCommaSeparated')} className={cn(field, 'w-full min-w-0 sm:w-40 sm:flex-none')} />
         {channel && (
           <input value={threadName} onChange={(e) => setThreadName(e.target.value)} aria-label={tr('ui.board.thread')}
-            placeholder={tr('ui.board.threadOptional')} className={cn(field, 'w-36 min-w-0 flex-1 sm:flex-none')} />
+            placeholder={tr('ui.board.threadOptional')} className={cn(field, 'w-full min-w-0 sm:w-36 sm:flex-none')} />
         )}
         <Button type="submit" size="sm" className="ml-auto" disabled={busy || !text.trim()}>{tr('ui.board.post')}</Button>
       </div>

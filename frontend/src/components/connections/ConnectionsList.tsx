@@ -475,12 +475,12 @@ export function ConnectionsList({ addSignal = 0 }: {
   return (
     <div>
       <div className="mb-3 flex flex-wrap items-center gap-2">
-        <div className="relative min-w-[200px] max-w-[340px] flex-1">
+        <div className="relative w-full flex-1 sm:w-auto sm:min-w-[200px] sm:max-w-[340px]">
           <Search size={14} aria-hidden className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-fg-dim" />
           <Input type="search" aria-label={tr('ui.connections.connectionsList.searchAppsAndServers')} placeholder={tr('ui.connections.connectionsList.searchAppsAndServers')} value={query}
             onChange={(e) => setQuery(e.target.value)} className="pl-8" />
         </div>
-        <span className="flex-1" />
+        <span className="hidden flex-1 sm:block" />
         <Segmented label={tr('ui.connections.connectionsList.show')} value={filter} onChange={setFilter}
           options={[{ value: 'all', label: tr('ui.connections.connectionsList.all') }, { value: 'apps', label: tr('ui.connections.connectionsList.apps') }, { value: 'servers', label: tr('ui.connections.connectionsList.customServers') }]} />
       </div>

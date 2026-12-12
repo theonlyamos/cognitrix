@@ -26,7 +26,7 @@ export default function PublicArtifact() {
   }, [token]);
 
   return (
-    <div className="flex h-[100dvh] flex-col bg-bg text-fg">
+    <div className="flex h-[100dvh] flex-col bg-bg pt-safe pb-safe px-safe text-fg">
       <header className="flex h-12 flex-none items-center gap-2 border-b border-line px-3 md:px-4">
         <Globe size={15} className="flex-none text-fg-dim" aria-hidden />
         <h1 className="min-w-0 flex-1 truncate text-[14px] font-semibold">{page?.title ?? tr('ui.publicArtifact.sharedArtifact')}</h1>

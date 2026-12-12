@@ -114,7 +114,7 @@ export default function SharedChat() {
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-bg text-fg">
-      <header className="flex flex-none items-center gap-2.5 border-b border-line px-3 py-2.5 md:px-5">
+      <header className="app-page-header flex flex-none items-center gap-2.5 border-b border-line py-2.5 pl-14 pr-3 md:px-5">
         <Link to="/home" aria-label={tr('ui.sharedChat.backToChats')} className="grid h-9 w-9 flex-none place-items-center rounded-md text-fg-dim hover:bg-panel-2 hover:text-fg md:hidden"><ArrowLeft size={16} /></Link>
         <AgentBadge name={chat.agent.name} avatar={chat.agent.avatar} />
         <div className="min-w-0 flex-1">

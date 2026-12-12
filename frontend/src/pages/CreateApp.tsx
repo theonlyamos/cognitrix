@@ -70,8 +70,8 @@ export default function CreateApp() {
 
   return (
     <div className="h-full overflow-y-auto">
-      <div className="mx-auto w-full max-w-3xl px-4 pb-16 pt-5 md:px-8 md:pt-8">
-        <Link to="/apps?tab=apps" className="inline-flex items-center gap-1.5 text-[13px] text-fg-dim hover:text-fg"><ArrowLeft size={14} aria-hidden />{tr('ui.createApp.apps')}</Link>
+      <div className="mx-auto w-full max-w-3xl px-4 pb-16 pt-1.5 md:px-8 md:pt-8">
+        <Link to="/apps?tab=apps" className="ml-10 inline-flex min-h-11 items-center gap-1.5 text-[13px] text-fg-dim hover:text-fg md:ml-0 md:min-h-0"><ArrowLeft size={14} aria-hidden />{tr('ui.createApp.apps')}</Link>
         <h1 className="mt-3 text-[22px] font-semibold tracking-tight">{tr('ui.createApp.createAnApp')}</h1>
         <p className="mt-1 text-[13.5px] text-fg-dim">{tr('ui.createApp.describeWhatYouNeedAn')}</p>
 

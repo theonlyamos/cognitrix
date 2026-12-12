@@ -145,7 +145,7 @@ export default function Projects() {
               ))}
             </div>
             <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={tr('ui.projects.search')}
-              aria-label={tr('ui.projects.search')} className="ml-auto h-9 w-full max-w-[220px] md:hidden" />
+              aria-label={tr('ui.projects.search')} className="h-10 w-full md:hidden" />
           </div>
 
           {projects === null && !error ? (

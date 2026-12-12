@@ -238,7 +238,7 @@ export function TerminalDrawer({ sessionId, draft, agentId, agentName, onClose, 
       className={cn(
         'flex min-h-0 flex-col bg-panel',
         // Phones: a full-screen sheet over the chat (max-md: isn't built here, so mobile first).
-        'fixed inset-0 z-50 md:static md:z-auto md:border-t md:border-line',
+        'fixed inset-0 z-50 pb-safe pt-safe px-safe md:static md:z-auto md:border-t md:border-line md:p-0',
         maximized ? 'md:flex-1' : 'md:flex-none',
       )}
       style={maximized ? undefined : { ['--terminal-h' as string]: `${height}px` }}
