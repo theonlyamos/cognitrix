@@ -2355,8 +2355,13 @@ async def _turn_ended(live: _Live, swarm_id: str, name: str, status: str, reply:
             await _note(swarm, f'{name} reached {why}; its result was written up from the work it had done.')
     elif status == 'stopped':
         # Stopped by the lead or the person: what it wrote is kept with it.
+        # A coding agent CLI's turn stays open after its answer while a
+        # background command it started runs: an answer already written is
+        # its result, so it counts as done.
         partial = reply or _run_answer(run) or await _last_words(worker, since=start)
-        if partial:
+        if _is_result(partial):
+            status, reply = 'complete', partial
+        elif partial:
             path = await asyncio.to_thread(_save_result, swarm, worker, partial)
             await SwarmWorker.update_one({'id': worker.id}, {
                 'summary': split_summary(partial, summary_room(len(await workers_of(swarm_id)))),

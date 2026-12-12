@@ -206,3 +206,29 @@ async def test_the_result_is_saved_before_its_copy_is_committed(db, world, monke
     await _settle()
     assert (await SwarmWorker.get(str(worker.id))).worktree['changed'] == ['a.py']
     assert (await _wait_for_name(sid, 'next', 'done')).status == 'done'
+
+
+async def test_a_worker_stopped_after_its_answer_counts_as_done(db, world, monkeypatch):
+    from cognitrix.sessions.base import Session
+    from cognitrix.swarms import service
+    from cognitrix.tools.swarm import spawn_workers
+
+    fake = Session.__call__
+    started = asyncio.Event()
+
+    async def waits_on_a_background_command(self, text, agent, *args, **kwargs):
+        if '## Your job' not in text:
+            return await fake(self, text, agent, *args, **kwargs)
+        self.chat = [*self.chat, {'role': 'user', 'content': text},
+                     {'role': 'assistant', 'content': 'Summary: all suites pass.'}]
+        await Session.update_one({'id': str(self.id)}, {'chat': self.chat})
+        started.set()
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(Session, '__call__', waits_on_a_background_command)
+    await _lead()
+    sid = _swarm_id(await _call(spawn_workers, workers=[{'name': 'w', 'brief': 'test it'}]))
+    await asyncio.wait_for(started.wait(), 5)
+    await service.stop_worker('u1', sid, 'w')
+    worker = await _wait_for(sid, 'done')
+    assert worker.status == 'done' and 'all suites pass' in open(worker.result_path, encoding='utf-8').read()
