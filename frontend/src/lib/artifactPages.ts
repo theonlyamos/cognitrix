@@ -53,7 +53,11 @@ export interface FileItem {
   id: string; kind: 'file'; title: string; mime_type: string; path: string; session_id: string; task_id: string;
   agent: { id: string; name: string } | null; size_bytes: number; created: string; updated: string;
 }
-export interface ArtifactList { pages: PageSummary[]; images: ImageItem[]; files: FileItem[]; public_links: boolean }
+export interface ArtifactList {
+  pages: PageSummary[]; images: ImageItem[]; files: FileItem[]; public_links: boolean;
+  /** With ``?project_id=``: the project's chats and tasks, to pick out the apps built there. */
+  project?: { id: string; sessions: string[]; tasks: string[] };
+}
 
 export interface CommentAnchor { x?: number; y?: number; text?: string }
 export interface CommentEntry {

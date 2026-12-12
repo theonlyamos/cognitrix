@@ -71,11 +71,15 @@ def _file_row(row: ArtifactFile, agents: dict[str, str]) -> dict[str, Any]:
 
 
 @artifact_pages_api.get('')
-async def list_artifacts(ctx: AuthContext = Depends(jwt_only), session_id: str = '', task_id: str = ''):
+async def list_artifacts(ctx: AuthContext = Depends(jwt_only), session_id: str = '', task_id: str = '',
+                         project_id: str = ''):
     """Pages I can open, and the images and documents my agents made.
 
     With ``session_id``, only what that chat made (the chat's side panel);
-    with ``task_id``, only what that task made (its results)."""
+    with ``task_id``, only what that task made (its results); with
+    ``project_id``, everything made in that project's chats and tasks (the
+    project's Library), plus ``project`` naming those chats and tasks so the
+    page can pick out the project's apps too."""
     from cognitrix.artifacts import Artifact
 
     me = _me(ctx)
@@ -104,7 +108,20 @@ async def list_artifacts(ctx: AuthContext = Depends(jwt_only), session_id: str =
         pages = [p for p in pages if p['id'] in made]
         images = []
         files = [r for r in files if str(r.get('task_id') or '') == task_id]
-    return {'pages': pages, 'images': images, 'files': files, 'public_links': store.public_links_allowed()}
+    extra: dict[str, Any] = {}
+    if project_id:
+        from cognitrix.projects import library
+        from cognitrix.projects.store import project_of
+
+        if await project_of(me, project_id) is None:
+            raise HTTPException(status_code=404, detail='Project not found')
+        where = await library.scope(me, project_id)
+        keep = {str(p.id) for p in await library.project_pages(me, where)}
+        pages = [p for p in pages if p['id'] in keep]
+        images = [r for r in images if where.has(r.get('session_id'))]
+        files = [r for r in files if where.has(r.get('session_id'), r.get('task_id'))]
+        extra['project'] = {'id': project_id, 'sessions': sorted(where.sessions), 'tasks': sorted(where.tasks)}
+    return {'pages': pages, 'images': images, 'files': files, 'public_links': store.public_links_allowed(), **extra}
 
 
 @artifact_pages_api.get('/pinned')

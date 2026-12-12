@@ -12,7 +12,7 @@ import { ago, frameSrc, parseStamp, sizeLabel, type ArtifactList, type FileItem,
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 
-type Filter = 'all' | 'pages' | 'pinned' | 'live' | 'shared' | 'public' | 'images' | 'documents' | 'boards' | 'sheets' | 'whiteboards';
+type Filter = 'all' | 'apps' | 'pages' | 'pinned' | 'live' | 'shared' | 'public' | 'images' | 'documents' | 'boards' | 'sheets' | 'whiteboards';
 type Item =
   | { kind: 'page'; key: string; when: number; page: PageSummary }
   | { kind: 'image'; key: string; when: number; image: ImageItem }
@@ -43,6 +43,7 @@ const pageTag = (page: PageSummary): TagKind => page.format === 'sheet' ? 'sheet
 
 const FILTERS: { id: Filter; label: string }[] = [
   { id: 'all', get label() { return tr('ui.artifacts.all'); } },
+  { id: 'apps', get label() { return tr('ui.artifacts.apps'); } },
   { id: 'pages', get label() { return tr('ui.artifacts.pages'); } },
   { id: 'boards', get label() { return tr('ui.artifacts.sheetsBoards'); } },
   { id: 'sheets', get label() { return tr('ui.artifacts.sheets'); } },
@@ -340,37 +341,49 @@ const KIND_EMPTY: Record<ArtifactKind, string> = {
   shared: 'Pages other people share with you show up here.',
 };
 
+/** The filters a project's Library offers (shown only when it has some of that kind). */
+const PROJECT_FILTERS: Filter[] = ['all', 'apps', 'pages', 'sheets', 'whiteboards', 'images', 'documents'];
+
 /** Everything agents made: published pages, generated images and written
  *  documents. On its own it's the old Artifacts page; ``kind`` shows one
- *  slice of it inside a tab of the Apps page. */
-export default function Artifacts({ kind }: { kind?: ArtifactKind } = {}) {
+ *  slice of it inside a tab of the Apps page; ``projectId`` shows a project's
+ *  Library: everything made in that project's chats and tasks, apps included. */
+export default function Artifacts({ kind, projectId, projectEmptyAction }: {
+  kind?: ArtifactKind; projectId?: string; projectEmptyAction?: ReactNode;
+} = {}) {
   const [data, setData] = useState<ArtifactList | null>(null);
   const [error, setError] = useState('');
   const [filter, setFilter] = useState<Filter>(kind ? KIND_FILTERS[kind][0] : 'all');
   useEffect(() => { if (kind) setFilter(KIND_FILTERS[kind][0]); }, [kind]);
-  const filters = kind ? FILTERS.filter((f) => KIND_FILTERS[kind].includes(f.id)) : FILTERS.filter((f) => f.id !== 'sheets' && f.id !== 'whiteboards');
+  const inProject = Boolean(projectId);
   const [query, setQuery] = useState('');
   const [reading, setReading] = useState<FileItem | null>(null);
 
   const [apps, setApps] = useState<AppSummary[]>([]);
   const [collections, setCollections] = useState<KnowledgeCollection[]>([]);
-  const everything = kind === 'all';
+  const everything = kind === 'all' || inProject;
 
   const load = async () => {
     try {
       // The All tab also lists apps and knowledge; either failing just leaves it out.
-      const [{ data: list }] = await Promise.all([
-        api.get<ArtifactList>('/artifact-pages'),
-        everything ? api.get<AppList>('/hosted-apps').then(({ data: d }) => setApps(d?.apps ?? []), () => {}) : null,
-        everything ? api.get<KnowledgeCollection[]>('/knowledge').then(({ data: d }) => setCollections(Array.isArray(d) ? d : []), () => {}) : null,
+      // A project's Library lists what its chats and tasks made, apps included.
+      const [{ data: list }, allApps] = await Promise.all([
+        api.get<ArtifactList>('/artifact-pages', { params: projectId ? { project_id: projectId } : undefined }),
+        everything ? api.get<AppList>('/hosted-apps').then(({ data: d }) => d?.apps ?? [], () => [] as AppSummary[]) : null,
+        everything && !inProject ? api.get<KnowledgeCollection[]>('/knowledge').then(({ data: d }) => setCollections(Array.isArray(d) ? d : []), () => {}) : null,
       ]);
+      if (allApps) {
+        const sessions = new Set(list.project?.sessions ?? []);
+        const tasks = new Set(list.project?.tasks ?? []);
+        setApps(inProject ? allApps.filter((a) => sessions.has(a.session_id) || tasks.has(a.task_id)) : allApps);
+      }
       setData(list);
       setError('');
     } catch (e) {
-      setError(errorMessage(e, tr('ui.artifacts.couldNotLoadYourArtifacts')));
+      setError(errorMessage(e, inProject ? tr('ui.artifacts.couldNotLoadProjectLibrary') : tr('ui.artifacts.couldNotLoadYourArtifacts')));
     }
   };
-  useEffect(() => { void load(); }, []);
+  useEffect(() => { void load(); }, [projectId]);
 
   const items = useMemo<Item[]>(() => {
     if (!data) return [];
@@ -389,7 +402,8 @@ export default function Artifacts({ kind }: { kind?: ArtifactKind } = {}) {
       if (needle && !title.toLowerCase().includes(needle)) return false;
       switch (filter) {
         case 'all': return true;
-        case 'pages': return item.kind === 'page' && (!kind || !isDataPage(item.page));
+        case 'apps': return item.kind === 'app';
+        case 'pages': return item.kind === 'page' && ((!kind && !inProject) || !isDataPage(item.page));
         case 'boards': return item.kind === 'page' && isDataPage(item.page);
         case 'sheets': return item.kind === 'page' && item.page.format === 'sheet';
         case 'whiteboards': return item.kind === 'page' && item.page.format === 'whiteboard';
@@ -401,20 +415,30 @@ export default function Artifacts({ kind }: { kind?: ArtifactKind } = {}) {
         case 'public': return item.kind === 'page' && item.page.access === 'public';
       }
     }).sort((a, b) => b.when - a.when);
-  }, [data, apps, collections, filter, query, kind]);
+  }, [data, apps, collections, filter, query, kind, inProject]);
+
+  // A project's Library offers a filter only for kinds it has.
+  const filters = inProject ? FILTERS.filter((f) => PROJECT_FILTERS.includes(f.id) && (f.id === 'all' || !data || (
+    f.id === 'apps' ? apps.length > 0 : f.id === 'images' ? data.images.length > 0 : f.id === 'documents' ? data.files.length > 0
+      : f.id === 'sheets' ? data.pages.some((p) => p.format === 'sheet') : f.id === 'whiteboards' ? data.pages.some((p) => p.format === 'whiteboard')
+        : data.pages.some((p) => !isDataPage(p)))))
+    : kind ? FILTERS.filter((f) => KIND_FILTERS[kind].includes(f.id)) : FILTERS.filter((f) => !['sheets', 'whiteboards', 'apps'].includes(f.id));
 
   const total = !data ? 0 : !kind || everything ? data.pages.length + data.images.length + data.files.length + apps.length + collections.length
     : kind === 'images' ? data.images.length : kind === 'documents' ? data.files.length
     : kind === 'shared' ? data.pages.filter((p) => p.role !== 'owner').length
     : kind === 'boards' ? data.pages.filter(isDataPage).length : data.pages.filter((p) => !isDataPage(p)).length;
 
+  const emptyAction = inProject ? (projectEmptyAction ?? null)
+    : kind === 'boards' ? <NewDocumentButtons /> : <Link to="/home" className="rounded-md bg-accent px-4 py-2 text-[13px] font-semibold text-accent-foreground">{tr('ui.artifacts.openAChat')}</Link>;
+
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {!kind && <PageHeader title={tr('ui.artifacts.artifacts')} subtitle={tr('ui.artifacts.pagesImagesAndDocumentsYour')} />}
+      {!kind && !inProject && <PageHeader title={tr('ui.artifacts.artifacts')} subtitle={tr('ui.artifacts.pagesImagesAndDocumentsYour')} />}
       {error && !data ? <ErrorState message={error} onRetry={() => void load()} /> : !data ? <LoadingState label={tr('ui.artifacts.loading')} /> : total === 0 ? (
         <EmptyState icon={<LayoutPanelTop size={20} />} title={tr('ui.artifacts.nothingHereYet')}
-          desc={kind ? KIND_EMPTY[kind] : tr('ui.artifacts.askAnAgentToMake')}
-          action={kind === 'boards' ? <NewDocumentButtons /> : <Link to="/home" className="rounded-md bg-accent px-4 py-2 text-[13px] font-semibold text-accent-foreground">{tr('ui.artifacts.openAChat')}</Link>} />
+          desc={inProject ? tr('ui.artifacts.projectLibraryEmpty') : kind ? KIND_EMPTY[kind] : tr('ui.artifacts.askAnAgentToMake')}
+          action={emptyAction} />
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 md:px-6">
           <div className="flex flex-col gap-3 md:flex-row md:items-center">

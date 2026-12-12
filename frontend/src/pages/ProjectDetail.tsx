@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
-  Box as BoxIcon, Brain, ChevronDown, ChevronLeft, ChevronRight, FileDiff, GitPullRequest, Home as HomeIcon, ListChecks,
+  Box as BoxIcon, Brain, Library as LibraryIcon, ChevronDown, ChevronLeft, ChevronRight, FileDiff, GitPullRequest, Home as HomeIcon, ListChecks,
   MessageCircle, Monitor as PcIcon, Plus, Settings as SettingsIcon, Users,
 } from 'lucide-react';
 import { api, errorMessage } from '@/lib/api';
@@ -14,6 +14,7 @@ import { AgentBadge } from '@/components/StartChat';
 import WatchedPullRequests, { type PullRequestWatch } from '@/components/WatchedPullRequests';
 import { ProjectFields, useProjectOptions, type FieldsSection } from '@/components/projects/ProjectForm';
 import { StateTag } from '@/components/projects/ProjectBits';
+import Artifacts from '@/pages/Artifacts';
 import { timeAgo } from '@/lib/agentDraft';
 import { chatHref } from '@/lib/chatNav';
 import { useChatChanges } from '@/lib/fileChanges';
@@ -25,12 +26,13 @@ import {
 } from '@/lib/projects';
 import { cn } from '@/lib/utils';
 
-const TABS = ['overview', 'chats', 'changes', 'pulls', 'tasks', 'memory', 'settings'] as const;
+const TABS = ['overview', 'chats', 'library', 'changes', 'pulls', 'tasks', 'memory', 'settings'] as const;
 type Tab = typeof TABS[number];
 /** A tab's menu label (a switch, so a tab name from the URL never picks a property). */
 function tabLabel(t: Tab): string {
   switch (t) {
     case 'chats': return tr('ui.projects.tabChats');
+    case 'library': return tr('ui.projects.tabLibrary');
     case 'changes': return tr('ui.projects.tabChanges');
     case 'pulls': return tr('ui.projects.tabPullRequests');
     case 'tasks': return tr('ui.projects.tabTasks');
@@ -43,6 +45,7 @@ function tabLabel(t: Tab): string {
 function tabHint(t: Tab): string {
   switch (t) {
     case 'chats': return tr('ui.projects.chatsHint');
+    case 'library': return tr('ui.projects.libraryHint');
     case 'changes': return tr('ui.projects.changesHint');
     case 'pulls': return tr('ui.projects.watchPrsHint');
     case 'tasks': return tr('ui.projects.tasksHint');
@@ -51,7 +54,7 @@ function tabHint(t: Tab): string {
   }
 }
 const TAB_ICON: Record<Tab, typeof HomeIcon> = {
-  overview: HomeIcon, chats: MessageCircle, changes: FileDiff, pulls: GitPullRequest, tasks: ListChecks, memory: Brain, settings: SettingsIcon,
+  overview: HomeIcon, chats: MessageCircle, library: LibraryIcon, changes: FileDiff, pulls: GitPullRequest, tasks: ListChecks, memory: Brain, settings: SettingsIcon,
 };
 
 interface MemoryRow { id: string; content: string; updated: string; pending: boolean; by?: string; source?: string }
@@ -213,6 +216,10 @@ function ProjectPage({ projectId }: { projectId: string }) {
               agentOf={agentOf} options={options} onTab={go} onChanges={goChanges} onNew={startChat} onMemories={loadMemories} />
           )}
           {tab === 'chats' && <ChatsTab project={project} chats={chats} agentOf={agentOf} onChanged={load} onNew={startChat} />}
+          {tab === 'library' && (
+            <Artifacts projectId={project.id} projectEmptyAction={project.archived ? undefined
+              : <Button size="sm" onClick={startChat}><Plus size={14} aria-hidden className="mr-1" />{tr('ui.projects.newChat')}</Button>} />
+          )}
           {tab === 'changes' && <ChangesTab changes={changes} error={changesError} agentOf={agentOf} onRefresh={loadChanges} />}
           {tab === 'pulls' && <PullRequestsTab data={pulls} error={pullsError} onReload={loadPulls} />}
           {tab === 'tasks' && <TasksTab project={project} />}

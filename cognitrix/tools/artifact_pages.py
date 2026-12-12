@@ -103,6 +103,8 @@ async def publish_artifact(title: str, content: str, format: str = 'html', artif
       supported_interfaces=['web', 'ws', 'task'])
 async def read_artifact(artifact_id: str, version: int = 0, *, parent=None) -> ToolOutcome:
     """Read an artifact's source and its open comments, before changing it or answering about it.
+    Also opens a document or image from List Artifacts (a project's Library lists them): a document's
+    text comes back, an image is shown to you.
 
     Args:
         artifact_id (str): The artifact id.
@@ -111,8 +113,13 @@ async def read_artifact(artifact_id: str, version: int = 0, *, parent=None) -> T
     user_key = _owner()
     if not user_key:
         return ToolOutcome.failure('no_owner', 'Reading artifacts needs a signed-in person.')
+    wanted = str(artifact_id or '').strip()
+    if await store.get_page(wanted) is None:
+        other = await _read_library_item(user_key, wanted)
+        if other is not None:
+            return other
     try:
-        page, role = await store.page_for(str(artifact_id or '').strip(), user_key)
+        page, role = await store.page_for(wanted, user_key)
         # Someone the page is shared with reads the version the owner shares, no other.
         shown = store.viewer_version(page, role)
         asked = int(version or 0) or shown
@@ -139,6 +146,56 @@ async def read_artifact(artifact_id: str, version: int = 0, *, parent=None) -> T
     lines.append('Source:' + (' (cut short)' if cut else ''))
     lines.append(source[:READ_LIMIT])
     return ToolOutcome.success('\n'.join(lines))
+
+
+async def _read_library_item(user_key: str, item_id: str) -> ToolOutcome | None:
+    """Read a document an agent wrote or look at an image one generated (both listed in the
+    Library), or None when ``item_id`` is neither of the person's."""
+    if not item_id:
+        return None
+    from pathlib import Path
+
+    from cognitrix.artifact_pages.models import ArtifactFile
+
+    try:
+        row = await ArtifactFile.get(item_id)
+    except Exception:
+        row = None
+    if row is not None and str(row.owner_id) == str(user_key):
+        path = Path(row.path)
+        if not path.is_file() or path.is_symlink():
+            return ToolOutcome.failure('moved', f'The document "{row.name}" was moved or deleted (it was at {row.path}).')
+        if path.stat().st_size > store.MAX_FILE_BYTES:
+            return ToolOutcome.failure('too_big', f'"{row.name}" is too big to read here; it is at {row.path}.')
+        data = path.read_bytes()
+        if b'\0' in data[:4096]:
+            return ToolOutcome.failure('binary', f'"{row.name}" ({row.mime_type}) is not text; it is at {row.path}.')
+        text = data.decode('utf-8', errors='replace')
+        cut = len(text) > READ_LIMIT
+        return ToolOutcome.success(f'Document "{row.name}" (artifact_id {row.id}, {row.mime_type}, at {row.path}).\n'
+                                   + ('Contents (cut short):\n' if cut else 'Contents:\n') + text[:READ_LIMIT])
+    try:
+        from cognitrix.artifacts import Artifact, absolute_path
+
+        image = await Artifact.get(item_id)
+    except Exception:
+        image = None
+    if image is None or str(image.user_id or '') != str(user_key) or not str(image.mime_type or '').startswith('image/'):
+        return None
+    import base64
+
+    from cognitrix.tools.misc import queue_image
+
+    about = f'Image "{(image.prompt or image.filename or "generated image")[:120]}" (artifact_id {image.id}'
+    about += f', {image.width}x{image.height})' if image.width and image.height else ')'
+    try:
+        path = absolute_path(image)
+        raw = path.read_bytes() if path.is_file() and path.stat().st_size <= 8 * 1024 * 1024 else b''
+    except Exception:
+        raw = b''
+    if raw and queue_image(f'data:{image.mime_type};base64,{base64.b64encode(raw).decode()}'):
+        return ToolOutcome.success(f'{about}. The image is attached: look at it.')
+    return ToolOutcome.success(f'{about}. This chat cannot show you the image.')
 
 
 @tool(category=ARTIFACT_TOOL_CATEGORY, retryable=False, max_attempts=1,
@@ -270,10 +327,13 @@ async def artifact_comments(artifact_id: str, action: str = 'list', thread_id: s
 async def list_artifacts(query: str = '', where: str = 'all', *, parent=None) -> ToolOutcome:
     """Find artifacts the person can open: pages, sheets and whiteboards made in any chat or task, newest
     first. Use it to find an earlier report, plan or tracker to read or update instead of making a new one.
+    In a project, where="project" lists the project's Library: everything made in any of the project's
+    chats and tasks, including generated images and documents agents wrote. Open any of them with Read Artifact.
 
     Args:
         query (str): Words to look for in the title; empty lists the newest.
-        where (str): "all" (default), "chat" (made in this chat) or "task" (made by this task).
+        where (str): "all" (default), "project" (made anywhere in this chat's project), "chat" (made in
+            this chat) or "task" (made by this task).
     """
     user_key = _owner()
     if not user_key:
@@ -281,6 +341,8 @@ async def list_artifacts(query: str = '', where: str = 'all', *, parent=None) ->
     ctx = current_execution_context()
     scope = str(where or 'all').strip().lower()
     words = [w for w in str(query or '').lower().split() if w]
+    if scope == 'project':
+        return await _list_project(user_key, words)
     rows = []
     for page, role in await store.visible_pages(user_key):
         if scope == 'chat' and (not ctx.session_id or page.session_id != str(ctx.session_id)):
@@ -309,4 +371,30 @@ async def list_artifacts(query: str = '', where: str = 'all', *, parent=None) ->
                      f'updated {str(page.updated)[:10]}{extra})')
     if len(rows) > LIST_LIMIT:
         lines.append(f'...and {len(rows) - LIST_LIMIT} more; narrow it down with query.')
+    return ToolOutcome.success('\n'.join(lines))
+
+
+async def _list_project(user_key: str, words: list[str]) -> ToolOutcome:
+    """The project's Library, as List Artifacts lines."""
+    from cognitrix.projects import context as project_context
+    from cognitrix.projects import library
+
+    project = project_context.get()
+    if project is None or str(project.user_id) != str(user_key):
+        return ToolOutcome.failure('no_project', 'This chat is not in a project. Use where="all" instead.')
+    items = await library.items(user_key, await library.scope(user_key, project.id))
+    if words:
+        items = [i for i in items if all(w in i['title'].lower() for w in words)]
+    if not items:
+        return ToolOutcome.success('No artifacts found in this project.' if words
+                                   else f'Nothing in the {project.name} project library yet.')
+    _, agents = await store.names()
+    lines = [f'Library of the {project.name} project (open any with Read Artifact):']
+    for item in items[:LIST_LIMIT]:
+        by = f', by {agents[item["agent_id"]]}' if agents.get(item['agent_id']) else ''
+        version = f', version {item["version"]}' if item.get('version') else ''
+        lines.append(f'- "{item["title"]}" (artifact_id {item["id"]}, {item["kind"]}{version}, '
+                     f'updated {str(item["updated"])[:10]}{by})')
+    if len(items) > LIST_LIMIT:
+        lines.append(f'...and {len(items) - LIST_LIMIT} more; narrow it down with query.')
     return ToolOutcome.success('\n'.join(lines))
