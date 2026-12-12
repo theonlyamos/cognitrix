@@ -114,15 +114,18 @@ def base_branch(entry: dict[str, Any]) -> str:
     return str(entry.get('branch') or entry.get('default_branch') or 'main')
 
 
+def folder_name(repo: str) -> str:
+    """A folder name for one repository from its full name, unique for every
+    repository: owner__name (GitHub owners can't contain '_'), lowercased
+    since GitHub names ignore case."""
+    owner, _, name = str(repo).partition('/')
+    return f'{owner}__{name}'.lower()
+
+
 def folder_names(repos: Any) -> dict[str, str]:
-    """A folder name per repository: its name, or owner-name when two share one."""
+    """A folder name per repository (folder_name)."""
     names = [str(r.get('repo') if isinstance(r, dict) else r) for r in repos or []]
-    counts: dict[str, int] = {}
-    for repo in names:
-        short = repo.split('/')[-1].lower()
-        counts[short] = counts.get(short, 0) + 1
-    return {repo: (repo.split('/')[-1] if counts[repo.split('/')[-1].lower()] == 1 else repo.replace('/', '-'))
-            for repo in names}
+    return {repo: folder_name(repo) for repo in names}
 
 
 def chat_key(session_id: Any) -> str:
@@ -397,6 +400,8 @@ def host_checkout(project_id: Any, session_id: Any, entry: dict[str, Any], folde
     branch, base = work_branch(session_id), base_branch(entry)
     url = clone_url(entry['repo'])
     with _host_locks.setdefault(str(clone), threading.Lock()):
+        if (clone / '.git').exists() and not _same_origin(clone, url, token):
+            shutil.rmtree(clone, ignore_errors=True)  # not this repository's clone: start again
         if not (clone / '.git').exists():
             clone.parent.mkdir(parents=True, exist_ok=True)
             if clone.exists():
@@ -417,6 +422,11 @@ def host_checkout(project_id: Any, session_id: Any, entry: dict[str, Any], folde
                f'Making the worktree for {entry["repo"]}', token)
         _git(['branch', f'--set-upstream-to=origin/{branch}', branch], tree, token)
     return Checkout(entry['repo'], str(tree), branch, base, 'computer', '', new=True)
+
+
+def _same_origin(clone: Path, url: str, token: str) -> bool:
+    found = _git(['remote', 'get-url', 'origin'], clone, token)
+    return found.returncode == 0 and found.stdout.strip().rstrip('/').lower() == url.rstrip('/').lower()
 
 
 def host_folders(project_id: Any, session_id: Any) -> list[Path]:
@@ -478,9 +488,14 @@ def sandbox_script(entry: dict[str, Any], folder: str, session_id: Any, root: st
     script = '\n'.join([
         'set -e',
         f'mkdir -p {q(root + "/repos")}',
+        # One at a time per repository: the project's chats share this clone.
+        f'exec 9>{q(f"{root}/repos/.{folder}.lock")}',
+        'if command -v flock >/dev/null 2>&1; then flock -w 900 9 || true; fi',
         f'if [ -d {q(tree + "/.git")} ] || [ -f {q(tree + "/.git")} ]; then',
         f'  cd {q(tree)}; echo "COGNITRIX_EXISTING"; git status --short --branch; exit 0',
         'fi',
+        f'if [ -d {q(clone + "/.git")} ] && [ "$(git -C {q(clone)} remote get-url origin 2>/dev/null)" != {q(url)} ]; '
+        f'then rm -rf {q(clone)}; fi',
         f'if [ ! -d {q(clone + "/.git")} ]; then',
         f'  rm -rf {q(clone)}',
         f'  git clone --no-checkout --filter=blob:none {q(url)} {q(clone)}',

@@ -171,6 +171,8 @@ async def push_project_repo(repo: str = '', commit_message: str = '', open_pull_
             raise _Stop('github_not_connected', 'GitHub is not connected, so nothing can be pushed. Ask the person '
                                                 'to connect GitHub in Settings > Connected apps.')
         folder = repos.folder_names(project.repos)[entry['repo']]
+        # Always the chat's own branch, whatever the checkout has switched to:
+        # this tool never updates the base branch or any other existing branch.
         branch = repos.work_branch(ctx.session_id)
         if sandbox is not None:
             checkout = await asyncio.to_thread(repos.sandbox_checkout, sandbox, entry, folder, ctx.session_id, token)
@@ -178,9 +180,6 @@ async def push_project_repo(repo: str = '', commit_message: str = '', open_pull_
             if state.get('dirty') and not commit_message.strip():
                 raise _Stop('commit_message_required', 'There are changes not committed yet. Pass commit_message '
                                                        '(or commit them yourself) and call again.')
-            branch = state.get('branch') or branch
-            if branch == 'HEAD' or branch == repos.base_branch(entry):
-                branch = repos.work_branch(ctx.session_id)
             pushed = await asyncio.to_thread(repos.sandbox_push, sandbox, checkout.path, branch, token,
                                              commit_message.strip())
             subject = '' if title.strip() else await asyncio.to_thread(repos.sandbox_subject, sandbox, checkout.path)
@@ -195,9 +194,6 @@ async def push_project_repo(repo: str = '', commit_message: str = '', open_pull_
                     raise _Stop('commit_message_required', 'There are changes not committed yet. Pass '
                                                            'commit_message (or commit them yourself) and call again.')
                 await asyncio.to_thread(repos.host_commit_all, str(tree), commit_message.strip(), token)
-            branch = state.get('branch') or branch
-            if branch == 'HEAD' or branch == repos.base_branch(entry):
-                branch = repos.work_branch(ctx.session_id)
             pushed = await asyncio.to_thread(repos.host_push, str(tree), branch, token)
             subject = '' if title.strip() else await asyncio.to_thread(repos.host_subject, str(tree), token)
         lines = [f"Pushed {branch} to {entry['repo']}."]

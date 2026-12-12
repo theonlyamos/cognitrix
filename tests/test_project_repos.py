@@ -79,8 +79,10 @@ def test_branches_and_lists_are_cleaned():
 
 
 def test_folder_names_and_lookup():
-    items = [{'repo': 'a/app'}, {'repo': 'b/app'}, {'repo': 'c/site'}]
-    assert repos.folder_names(items) == {'a/app': 'a-app', 'b/app': 'b-app', 'c/site': 'site'}
+    items = [{'repo': 'a/app'}, {'repo': 'b/app'}, {'repo': 'c/site'}, {'repo': 'c/a-app'}]
+    names = repos.folder_names(items)
+    assert names == {'a/app': 'a__app', 'b/app': 'b__app', 'c/site': 'c__site', 'c/a-app': 'c__a-app'}
+    assert len(set(names.values())) == len(items)
     assert repos.find(items, 'c/site')['repo'] == 'c/site'
     assert repos.find(items, 'site')['repo'] == 'c/site'
     assert repos.find(items, 'app') is None  # two of them
@@ -157,7 +159,7 @@ def test_sandbox_commands_get_a_hidden_token():
             repos._tokens['u1'] = ('ghs_secret', 10**12)
         env = repos.sandbox_env('u1')
         assert isinstance(env['GH_TOKEN'], HiddenValue)
-        assert 'github.com' in env['GH_TOKEN'].hosts
+        assert env['GH_TOKEN'].hosts == repos.GITHUB_HOSTS
         assert env['GIT_CONFIG_VALUE_0'] == ''  # other credential helpers reset
         assert 'GH_TOKEN' in env['GIT_CONFIG_VALUE_1']
         assert repos.sandbox_env('someone-else') == {}
@@ -169,16 +171,16 @@ def test_sandbox_commands_get_a_hidden_token():
 
 # ---------------------------------------------------------------- real git
 
-def _origin(tmp_path: Path) -> Path:
+def _origin(tmp_path: Path, name: str = 'origin', text: str = 'hello\n') -> Path:
     """A bare repository with one commit on main, standing in for GitHub."""
-    seed = tmp_path / 'seed'
+    seed = tmp_path / f'seed-{name}'
     seed.mkdir()
     run = lambda *a, cwd=seed: subprocess.run(['git', *a], cwd=cwd, check=True, capture_output=True)  # noqa: E731
     run('init', '-q', '-b', 'main')
-    (seed / 'README.md').write_text('hello\n')
+    (seed / 'README.md').write_text(text)
     run('add', '.')
     run('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'first')
-    bare = tmp_path / 'origin.git'
+    bare = tmp_path / f'{name}.git'
     subprocess.run(['git', 'clone', '-q', '--bare', str(seed), str(bare)], check=True, capture_output=True)
     return bare
 
@@ -212,6 +214,17 @@ def test_host_checkout_worktree_commit_push(tmp_path, monkeypatch):
     assert not (tmp_path / 'repos' / 'p1').exists()
 
 
+@pytest.mark.skipif(not HAS_GIT, reason='needs git')
+def test_a_clone_of_another_repository_is_not_reused(tmp_path, monkeypatch):
+    first, second = _origin(tmp_path, 'one', 'one\n'), _origin(tmp_path, 'two', 'two\n')
+    monkeypatch.setattr(repos, 'repos_root', lambda: tmp_path / 'repos')
+    monkeypatch.setattr(repos, 'clone_url', lambda repo: str(first))
+    repos.host_checkout('p1', 'chat-aaaa1111', {'repo': 'one/app', 'default_branch': 'main'}, 'shared', '')
+    monkeypatch.setattr(repos, 'clone_url', lambda repo: str(second))
+    other = repos.host_checkout('p1', 'chat-bbbb2222', {'repo': 'two/app', 'default_branch': 'main'}, 'shared', '')
+    assert (Path(other.path) / 'README.md').read_text() == 'two\n'
+
+
 @pytest.mark.skipif(not HAS_GIT or not shutil.which('bash'), reason='needs git and bash')
 def test_sandbox_script_makes_a_worktree(tmp_path, monkeypatch):
     bare = _origin(tmp_path)
@@ -226,6 +239,12 @@ def test_sandbox_script_makes_a_worktree(tmp_path, monkeypatch):
     assert (Path(tree) / 'README.md').exists() and branch == 'cognitrix/12345678'
     second = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
     assert 'COGNITRIX_EXISTING' in second.stdout
+    # Two chats opening it at the same moment share the clone without tripping over each other.
+    scripts = [repos.sandbox_script({'repo': 'octo/hello', 'branch': 'main'}, 'hello', f'c-0000000{i}', str(root))[0]
+               for i in range(3)]
+    procs = [subprocess.Popen(['bash', '-c', s], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+             for s in scripts]
+    assert all(p.wait() == 0 for p in procs)
 
 
 def test_checkouts_are_chat_folders_only_for_their_chat(tmp_path, monkeypatch):
@@ -287,10 +306,14 @@ async def test_tools_open_and_push_on_this_computer(tmp_path, monkeypatch):
         refused = (await push_project_repo.run()).outcome
         assert not refused.status == 'success' and refused.error.code == 'commit_message_required'
 
+        # Even after switching the checkout to another branch, only the chat's own branch is pushed.
+        subprocess.run(['git', 'checkout', '-q', '-b', 'release'], cwd=path, check=True)
         pushed = (await push_project_repo.run(commit_message='Add feature')).outcome
         assert pushed.status == 'success', pushed.text
         assert 'Opened pull request #7: https://github.com/octo/hello/pull/7' in pushed.text
         assert opened == [('octo/hello', 'cognitrix/aaaa1111', 'main', 'Add feature')]
+        heads = subprocess.run(['git', 'branch', '--list'], cwd=bare, capture_output=True, text=True).stdout
+        assert 'release' not in heads and 'cognitrix/aaaa1111' in heads
     finally:
         context.reset(token)
         set_execution_context(ToolExecutionContext())
