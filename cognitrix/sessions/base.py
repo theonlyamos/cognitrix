@@ -1692,11 +1692,15 @@ class Session(Model):
         if any(str(getattr(t, 'name', '')).lower() == 'publish artifact' for t in agent.tools):
             try:
                 from cognitrix.artifact_pages.guidance import context_block
+                from cognitrix.projects.library import turn_may_see_library
 
                 turn_task = str(getattr(tool_context, 'task_id', '') or self.task_id or '')
                 artifact_block = await context_block(
                     str(owner) if owner else None,
-                    session_id='' if turn_task else str(self.id or ''), task_id=turn_task)
+                    session_id='' if turn_task else str(self.id or ''), task_id=turn_task,
+                    # A guest, a public visitor or an outside caller never sees what the
+                    # project's other chats made.
+                    library=turn_may_see_library(tool_context))
             except Exception:
                 logger.debug('Artifact guidance unavailable', exc_info=True)
 
