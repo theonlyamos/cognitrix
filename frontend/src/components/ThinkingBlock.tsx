@@ -21,25 +21,52 @@ export const thoughtLabel = (ms?: number) =>
     ? tr('ui.chatMessageRow.thoughtFor', { time: fmtThought(ms) })
     : tr('ui.chatMessageRow.thoughtProcess');
 
+/** When each live thinking block started (by message and block), so a
+ * view drawn again (Chill paging back, a stage closing) keeps counting from
+ * the block's real start instead of from zero. */
+const blockStarts = new Map<string, number>();
+
 /**
- * Seconds counted up while the model is thinking, from when the line went
- * live. Only for the live line: the finished "Thought for" time is the
- * server's own.
+ * Seconds counted up while the model is thinking, from when the block
+ * (``key``: its message and block number) was first seen live. Only for the
+ * live line: the finished "Thought for" time is the server's own.
  */
-export function useThinkingClock(live: boolean) {
-  const started = useRef<number | null>(null);
-  const [ms, setMs] = useState(0);
+export function useThinkingClock(live: boolean, key: string) {
+  const [ms, setMs] = useState(() => {
+    const started = blockStarts.get(key);
+    return live && started !== undefined ? Date.now() - started : 0;
+  });
   useEffect(() => {
     if (!live) return;
-    // Each block counts from its own start (a CLI can think again later).
-    started.current = Date.now();
-    const tick = () => setMs(Date.now() - (started.current ?? Date.now()));
+    let started = blockStarts.get(key);
+    if (started === undefined) {
+      started = Date.now();
+      blockStarts.set(key, started);
+      // Only live blocks need one; keep the map small.
+      if (blockStarts.size > 50) blockStarts.delete(blockStarts.keys().next().value as string);
+    }
+    const from = started;
+    const tick = () => setMs(Date.now() - from);
     tick();
     const id = window.setInterval(tick, 1000);
     return () => window.clearInterval(id);
-  }, [live]);
-  return ms;
+  }, [live, key]);
+  return live ? ms : 0;
 }
+
+/**
+ * A reply's words without its inline reasoning, as written: only the
+ * reasoning and the blank lines after it go, so indented Markdown (code)
+ * keeps its indent. Replies saved as words only come back untouched.
+ */
+export const answerWords = (content: string, plain?: boolean) => {
+  if (plain || !content.includes('<think>')) return content;
+  return content
+    .replace(/<think>[\s\S]*?<\/think>/g, '')
+    .replace(/<think>[\s\S]*$/, '')
+    .replace(/^(?:[ \t]*\r?\n)+/, '')
+    .trimEnd();
+};
 
 /** The live line: "Thinking…", then "Thinking · 8s" once a second has passed. */
 export const thinkingLabel = (ms: number) =>
@@ -61,12 +88,12 @@ export const latestThought = (text: string) => {
  * how long it thought ("Thought for 14s"). Either way a press opens the
  * full text.
  */
-export function ThinkingBlock({ text, live, ms, className }: { text: string; live: boolean; ms?: number; className?: string }) {
+export function ThinkingBlock({ text, live, ms, className, clockKey = '' }: { text: string; live: boolean; ms?: number; className?: string; clockKey?: string }) {
   const [open, setOpen] = useState(false);
   // The time comes from the server, so a page that joined mid-reply shows
   // the whole of it. A finished block never says "Thinking": without a time
   // (older saved replies) it says it thought it through.
-  const counted = useThinkingClock(live);
+  const counted = useThinkingClock(live, clockKey);
   const label = live ? thinkingLabel(counted) : thoughtLabel(ms);
   const preview = live && !open ? latestThought(text) : '';
   return (

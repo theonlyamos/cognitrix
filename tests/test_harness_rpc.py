@@ -616,3 +616,20 @@ async def test_codex_sends_no_image_input_for_a_text_only_model():
     await turn.run(FakePeer(), cwd='/w', extra_dirs=[], model='', resume=None, text='hi', full_text='hi',
                    mcp_servers=[], images=images)
     assert sent[0]['input'] == [{'type': 'text', 'text': 'hi'}]
+
+
+def test_codex_reasoning_summary_is_timed_from_its_item_start(monkeypatch):
+    """The summary comes when the reasoning item completes: its time is the
+    item's own, whatever the wait before the next card or word."""
+    now = [5.0]
+    monkeypatch.setattr(rpc.time, 'monotonic', lambda: now[0])
+    got: list = []
+    turn = rpc.CodexTurn(label='Codex', emit=got.extend, approve=None, event_type=h.Event)
+    turn.on_notification('item/started', {'item': {'type': 'reasoning', 'id': 'r1'}})
+    now[0] = 20.0
+    turn.on_notification('item/completed', {'item': {'type': 'reasoning', 'id': 'r1', 'summary': ['Plan it']}})
+    assert [(e.activity, e.thought_done, e.thought_ms) for e in got] == [('Plan it\n', True, 15000)]
+    # One whose start was never seen stays untimed.
+    got.clear()
+    turn.on_notification('item/completed', {'item': {'type': 'reasoning', 'id': 'r2', 'summary': ['More']}})
+    assert got[0].thought_done and got[0].thought_ms is None

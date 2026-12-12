@@ -50,7 +50,7 @@ export interface ChillScreenProps {
   /** Shown while the assistant works before it says anything. */
   thinking: string | null;
   /** This turn's reasoning: a live preview while it thinks, then "Thought for 12s". */
-  thought?: { text: string; live: boolean; ms?: number } | null;
+  thought?: { text: string; live: boolean; ms?: number; key?: string } | null;
   /** The helper agent the assistant is working with right now. */
   helper: { name: string; doing: string } | null;
   /** Live voice on: what it hears. */
@@ -191,9 +191,18 @@ function Listening({ listening }: { listening: NonNullable<ChillScreenProps['lis
  * bottom and whatever the assistant made (an answer, a file, a page, an app
  * or its computer) fills the window above it.
  */
-/** "Thinking · 8s", counting up while the model thinks. */
-function ThinkingCount() {
-  return <span className="tabular-nums">{thinkingLabel(useThinkingClock(true))}</span>;
+/**
+ * "Thinking · 8s", counting up while the model thinks. The seconds are for
+ * the eye only: the status a screen reader hears stays "Thinking…".
+ */
+function ThinkingCount({ clockKey }: { clockKey: string }) {
+  const ms = useThinkingClock(true, clockKey);
+  return (
+    <>
+      <span aria-hidden className="tabular-nums">{thinkingLabel(ms)}</span>
+      <span className="sr-only">{tr('ui.home.thinking')}</span>
+    </>
+  );
 }
 
 export function ChillScreen(props: ChillScreenProps) {
@@ -349,7 +358,7 @@ export function ChillScreen(props: ChillScreenProps) {
                 {thinking && (
                   <div role="status" className={cn('flex items-center gap-2.5 text-[16px] text-fg-dim', answer && 'mt-5')}>
                     <span className="think-bars"><i /><i /><i /><i /></span>
-                    {thought?.live && thinking === tr('ui.home.thinking') ? <ThinkingCount /> : thinking}
+                    {thought?.live && thinking === tr('ui.home.thinking') ? <ThinkingCount clockKey={thought.key ?? ''} /> : thinking}
                   </div>
                 )}
                 {thinking && thought?.live && latestThought(thought.text) && (

@@ -1421,10 +1421,11 @@ class LLMManager:
 
     @staticmethod
     async def _handle_streaming_response(client: AsyncOpenAI, params: dict[str, Any]):
+        # Read by the error path too: a failure inside a thinking block closes it first.
+        in_reasoning = False
         try:
             stream = await _create_with_retry(client, params)
             response = LLMResponse()
-            in_reasoning = False
             finish_reason = None
             # Accumulate partial tool calls by index for streaming
             tool_call_accum: dict[int, dict[str, Any]] = {}
@@ -1478,6 +1479,12 @@ class LLMManager:
                     else:
                         response.current_chunk = reasoning
                     yield response
+                if delta_tc and in_reasoning and not content:
+                    # A tool call ended the thinking: close the block now, so
+                    # the chat stops counting while its arguments stream in.
+                    response.current_chunk = '\n</think>\n'
+                    in_reasoning = False
+                    yield response
                 if content:
                     emit_chunk = content
                     if in_reasoning:
@@ -1525,8 +1532,9 @@ class LLMManager:
             msg = f"Streaming error: {str(e)}"
             err = LLMResponse(llm_response=msg, error=msg)
             # Streaming consumers print current_chunk — without it the error
-            # is invisible to the user.
-            err.current_chunk = msg
+            # is invisible to the user. Outside any open thinking block, so
+            # the chat shows it as the reply, not folded into the thought.
+            err.current_chunk = ('\n</think>\n' if in_reasoning else '') + msg
             yield err
 
     @staticmethod

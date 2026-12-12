@@ -14,13 +14,13 @@ logger = logging.getLogger('cognitrix.log')
 
 # Set by the provider adapters only; a JSON answer never overwrites them.
 _PROVIDER_FIELDS = frozenset({
-    'thinking', 'thinking_started', 'thinking_ms', 'thinking_embedded',
+    'thinking', 'thinking_started', 'thinking_ms', 'thinking_embedded', 'reasoning_done', 'reasoning_done_ms',
     'chunks', 'reasoning_chunks', 'current_chunk', 'llm_response',
 })
 
 # Chat history keys kept for the chat window only: never part of a model
 # request, so never counted toward one either (tasks/accounting.py).
-DISPLAY_ONLY_KEYS = ('reasoning', 'reasoning_ms')
+DISPLAY_ONLY_KEYS = ('reasoning', 'reasoning_ms', 'words_only')
 THINKING_ENTRY = 'thinking'
 """Chat history type of a round that only thought (no words, no tool calls)."""
 
@@ -79,6 +79,11 @@ class LLMResponse(Model):
     """How long the model thought before its first word or tool call."""
     thinking_embedded: bool = False
     """The adapter put the reasoning into the reply text in <think> tags."""
+    reasoning_done: bool = False
+    """Coding agent CLIs: the reasoning in this chunk had already finished
+    when it arrived (a Codex summary), so the time until it was shown isn't
+    thinking. ``reasoning_done_ms`` is its own time when the CLI gave one."""
+    reasoning_done_ms: int | None = None
     name: str | None = None
     description: str | None = None
     tools: list[str] | None = None
@@ -128,6 +133,13 @@ class LLMResponse(Model):
         start of its first tool call, whichever comes first."""
         if self.thinking_started is not None and self.thinking_ms is None and self.thinking:
             self.thinking_ms = int((time.monotonic() - self.thinking_started) * 1000)
+
+    def saved_format(self) -> dict[str, Any]:
+        """Marks a saved reply whose content is only its words (reasoning, if
+        any, saved apart), so a reload shows a literal <think> in them as
+        text, the way the live chat did. Not for replies whose adapter put the
+        reasoning inline (thinking_embedded)."""
+        return {} if self.thinking_embedded else {'words_only': True}
 
     def saved_reasoning(self) -> dict[str, Any]:
         """The reasoning to save with this reply's chat entry, so a reloaded chat

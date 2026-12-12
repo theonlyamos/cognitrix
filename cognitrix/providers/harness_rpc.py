@@ -24,6 +24,7 @@ import logging
 import queue
 import subprocess
 import threading
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -646,6 +647,7 @@ class CodexTurn:
         self._files: dict[str, list[str]] = {}  # file change item id -> paths
         self._usage: dict[str, int] = {}
         self._open: dict[str, tuple[Any, Any, Any]] = {}  # item id -> (tool, input, server) still running
+        self._reasoning_started: dict[str, float] = {}  # reasoning item id -> when it started
 
     async def on_request(self, method: str, params: Any) -> Any:
         params = params if isinstance(params, dict) else {}
@@ -713,11 +715,17 @@ class CodexTurn:
                         result=item.get('aggregatedOutput')))])
             elif done and kind == 'agentMessage' and item.get('text'):
                 self.emit([self.Event(text=str(item['text']).rstrip() + '\n\n')])
+            elif kind == 'reasoning' and not done:
+                self._reasoning_started[iid] = time.monotonic()
             elif done and kind == 'reasoning':
+                # The summary comes once the reasoning is over: timed from the
+                # item's own start, not from when the summary arrived.
+                started = self._reasoning_started.pop(iid, None)
+                ms = max(1, int((time.monotonic() - started) * 1000)) if started is not None else None
                 summary = item.get('summary')
                 text = '\n'.join(str(x) for x in summary) if isinstance(summary, list) else str(summary or '')
                 if text.strip():
-                    self.emit([self.Event(activity=text.strip() + '\n')])
+                    self.emit([self.Event(activity=text.strip() + '\n', thought_done=True, thought_ms=ms)])
             elif kind == 'mcpToolCall':
                 server, tool, args = item.get('server'), item.get('tool'), item.get('arguments')
                 if not done:

@@ -1,7 +1,8 @@
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChatHorizon } from '@/components/ThemeArtwork';
-import { ChatMessageRow, withoutThinking } from '@/components/ChatMessageRow';
-import { thinkingText } from '@/components/ThinkingBlock';
+import { ChatMessageRow } from '@/components/ChatMessageRow';
+import { answerWords } from '@/components/ThinkingBlock';
+import { chillStatus, turnThought } from '@/lib/turnThought';
 import { QuoteChips, SelectionReply } from '@/components/SelectionReply';
 import { withQuotes } from '@/lib/quoteReply';
 import { WaitingMessages, type WaitingMessage } from '@/components/WaitingMessages';
@@ -9,7 +10,7 @@ import { useSession, type ChatMessage, type ToolArtifact, type ToolUse } from '@
 import { useSSE, type SSEEvent } from '@/hooks/useSSE';
 import { useEventStream } from '@/hooks/useEventStream';
 import { fetchChatRuns, useChatRuns } from '@/hooks/useChatRuns';
-import { parseSavedReply, thinkingLive } from '@/lib/savedReply';
+import { parseSavedReply } from '@/lib/savedReply';
 import { useResource } from '@/hooks/useResource';
 import { api, errorMessage } from '@/lib/api';
 import { desktop } from '@/lib/desktop';
@@ -3348,29 +3349,18 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     for (let i = chillReplies.length - 1; i >= 0; i -= 1) {
       const m = chillReplies[i];
       // The words only: the model's reasoning shows in its own folded line.
-      const words = m.role === 'assistant' ? (m.plain ? m.content : withoutThinking(m.content)) : '';
+      const words = m.role === 'assistant' ? answerWords(m.content, m.plain) : '';
       if (words.trim()) return words;
     }
     return null;
   }, [chillReplies]);
   // This turn's thinking: all of it, timed together. Live while the newest
   // row is still inside a <think> block the server hasn't timed yet.
-  const chillThought = useMemo(() => {
-    const parts: string[] = [];
-    let ms = 0;
-    let timed = false;
-    let live = false;
-    const last = messages[messages.length - 1];
-    for (const m of chillReplies) {
-      if (m.role !== 'assistant') continue;
-      const text = m.thinking?.trim() || (m.plain ? '' : thinkingText(m.content));
-      if (!text) continue;
-      parts.push(text);
-      if (m.thinkingMs) { ms += m.thinkingMs; timed = true; }
-      live = m === last && streaming && chillOnLatest && thinkingLive(m);
-    }
-    return parts.length ? { text: parts.join('\n\n'), live, ms: timed ? ms : undefined } : null;
-  }, [chillReplies, messages, streaming, chillOnLatest]);
+  // This turn's thinking: a live count and preview while it thinks, then "Thought for".
+  const chillThought = useMemo(
+    () => turnThought(chillReplies, streaming && chillOnLatest ? messages[messages.length - 1] ?? null : null),
+    [chillReplies, messages, streaming, chillOnLatest],
+  );
   // Cards the assistant showed this turn (Show Card): tables, charts, buttons.
   const chillCards = useMemo(() => {
     const out: { key: string; card: NonNullable<ToolUse['card']> }[] = [];
@@ -3639,9 +3629,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         question={chillQuestion}
         answer={chillAnswer}
         streaming={streaming && chillOnLatest}
-        thinking={busy && chillOnLatest && question === null ? (planning || chillDoing || (waiting || !chillAnswer
-          // Done thinking, words not here yet: it isn't "Thinking" any more.
-          ? (chillThought && !chillThought.live ? tr('ui.home.stillWorking') : tr('ui.home.thinking')) : null)) : null}
+        thinking={busy && chillOnLatest && question === null ? chillStatus({
+          planning: planning || null, doing: chillDoing, waiting, answer: chillAnswer, thought: chillThought,
+          thinking: tr('ui.home.thinking'), stillWorking: tr('ui.home.stillWorking'),
+        }) : null}
         thought={chillThought}
         helper={chillOnLatest ? chillHelper : null}
         listening={liveVoice ? { phase: live.phase, heard: live.heard } : null}
