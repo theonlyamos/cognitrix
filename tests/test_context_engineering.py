@@ -633,3 +633,114 @@ async def test_400k_turn_compaction_counts_the_whole_next_request(monkeypatch):
     gemini = Agent(name="G", llm=LLM(provider="google", base_url="http://x", api_key="k", model="m"),
                    system_prompt="sys")
     assert await other._maybe_compact_turn(gemini) is False
+
+
+# --- end-of-turn compaction after the turn (no "Still working…" wait) ---
+
+def _long_session(sid):
+    from cognitrix.sessions.base import Session
+
+    session = Session(agent_id=sid)
+    session.id = sid
+    for i in range(10):
+        session.chat += [_user(f"q{i} " + "x" * 2000), _assistant(f"a{i} " + "y" * 2000)]
+    return session
+
+
+@pytest.fixture
+def _clean_compactions():
+    from cognitrix.sessions import base
+
+    for store in (base._COMPACTING, base._READY_COMPACTIONS, base._COMPACT_FAILED_AT):
+        store.clear()
+    yield
+    for store in (base._COMPACTING, base._READY_COMPACTIONS, base._COMPACT_FAILED_AT):
+        store.clear()
+
+
+@pytest.mark.asyncio
+async def test_compact_later_does_not_wait_and_folds_at_next_turn(monkeypatch, _clean_compactions):
+    import asyncio
+
+    from cognitrix.sessions import base
+
+    agent = Agent(name="A", llm=_llm(context_window=3000), system_prompt="sys")
+    session = _long_session("later-1")
+    gate = asyncio.Event()
+
+    async def slow_generate(llm, prompt, stream=False, tools=None, **kw):
+        await gate.wait()
+        r = LLMResponse()
+        r.add_chunk("the background summary")
+        return r
+
+    monkeypatch.setattr(
+        "cognitrix.providers.base.LLMManager.generate_response", staticmethod(slow_generate)
+    )
+    before = list(session.chat)
+    session._compact_later(agent)  # returns at once: the summary is still being written
+    assert session.chat == before
+    assert "later-1" in base._COMPACTING
+
+    # The next turn starts before the summary is ready: nothing changes.
+    assert session._take_compaction() is False
+
+    # The turn adds to the history while the summary is written.
+    session.chat += [_user("new question"), _assistant("new answer")]
+    gate.set()
+    await base._COMPACTING["later-1"]
+    assert "later-1" in base._READY_COMPACTIONS
+
+    assert session._take_compaction() is True
+    assert session.chat[0]["type"] == "summary"
+    assert "the background summary" in session.chat[0]["content"]
+    # The newest entries, added while it was written, are kept.
+    assert session.chat[-2:] == [_user("new question"), _assistant("new answer")]
+    assert len(partition_turns(session.chat)) == base.COMPACT_KEEP_TURNS + 2
+
+
+@pytest.mark.asyncio
+async def test_ready_summary_is_dropped_when_history_changed(monkeypatch, _clean_compactions):
+    from cognitrix.sessions import base
+
+    agent = Agent(name="A", llm=_llm(context_window=3000), system_prompt="sys")
+    session = _long_session("later-2")
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kw):
+        r = LLMResponse()
+        r.add_chunk("summary")
+        return r
+
+    monkeypatch.setattr(
+        "cognitrix.providers.base.LLMManager.generate_response", staticmethod(fake_generate)
+    )
+    session._compact_later(agent)
+    await base._COMPACTING["later-2"]
+    # An edit rewrote an early message after the summary was written.
+    session.chat[0] = _user("edited")
+    edited = list(session.chat)
+    assert session._take_compaction() is False
+    assert session.chat == edited
+
+
+@pytest.mark.asyncio
+async def test_failed_background_summary_waits_before_retrying(monkeypatch, _clean_compactions):
+    from cognitrix.sessions import base
+
+    agent = Agent(name="A", llm=_llm(context_window=3000), system_prompt="sys")
+    session = _long_session("later-3")
+    calls = []
+
+    async def err_generate(llm, prompt, stream=False, tools=None, **kw):
+        calls.append(1)
+        return LLMResponse(llm_response="Error: boom", error="Error: boom")
+
+    monkeypatch.setattr(
+        "cognitrix.providers.base.LLMManager.generate_response", staticmethod(err_generate)
+    )
+    session._compact_later(agent)
+    await base._COMPACTING["later-3"]
+    assert "later-3" in base._COMPACT_FAILED_AT
+    session._compact_later(agent)  # the next turn's end: not tried again yet
+    assert "later-3" not in base._COMPACTING
+    assert len(calls) == 1

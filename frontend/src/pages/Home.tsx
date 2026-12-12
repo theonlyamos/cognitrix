@@ -141,6 +141,9 @@ const isWideScreen = () => typeof window === 'undefined' || !window.matchMedia |
 const STOP_RECONCILE_DELAY_MS = 4_000;
 // Quiet seconds in the middle of a reply before "Still working…" shows.
 const QUIET_AFTER_MS = 4_000;
+// How long a turn may be busy before a run poll that doesn't list it counts
+// as the turn having ended (the server lists a run within a second or two).
+const UNSEEN_RUN_GRACE_MS = 15_000;
 
 // ── Attachments ──
 /** Id prefix for messages held on the page until a new chat has its id. */
@@ -1890,11 +1893,17 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   }, [chatRuns, activeSessionId, followSid, busy, approvals.length, loadConversation]);
 
   // This page's own turn ended on the server but its last event never got
-  // here (the stream dropped or the server restarted mid-turn): the page
-  // would show the agent working forever. Once the run poll has seen the
-  // turn running and then misses it twice in a row, show the saved chat.
+  // here (the stream dropped, the server restarted mid-turn, or an event
+  // came in after the end and set the chat busy again): the page would
+  // show the agent working forever. Once the run poll misses the turn
+  // twice in a row, show the saved chat. A turn the poll never saw running
+  // (it was short, or the page was hidden) counts once it has been busy a
+  // while, so the server has had time to list it.
   const ownRunSeenRef = useRef<string | null>(null);
   const ownRunGoneRef = useRef(0);
+  const busySinceRef = useRef<number | null>(null);
+  if (!busy) busySinceRef.current = null;
+  else if (busySinceRef.current === null) busySinceRef.current = Date.now();
   useEffect(() => {
     const sid = activeSessionId;
     if (!sid || !busy || followSid) {
@@ -1907,7 +1916,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       ownRunGoneRef.current = 0;
       return;
     }
-    if (ownRunSeenRef.current !== sid) return;
+    const busyFor = Date.now() - (busySinceRef.current ?? Date.now());
+    if (ownRunSeenRef.current !== sid && busyFor < UNSEEN_RUN_GRACE_MS) return;
     ownRunGoneRef.current += 1;
     if (ownRunGoneRef.current < 2) return;
     ownRunSeenRef.current = null;
