@@ -488,3 +488,37 @@ async def test_sandbox_commits_stay_listed_until_copied_back(db, tmp_path, monke
     # Committed in the sandbox isn't on the computer yet: still listed, marked.
     assert [(f['path'], f['committed']) for f in src['files']] == [('a.py', True), ('b.py', False), ('c.py', False)]
     assert ran == [(True, '/home/agent/work/proj')]
+
+
+async def test_comparison_after_the_turn_is_waited_on_by_the_next_turn_and_the_changes_view(db, tmp_path,
+                                                                                          monkeypatch):
+    # The turn no longer waits for its folder comparison (git over big
+    # folders showed "Still working…" under a finished reply); the next turn
+    # and the changes view do, so no change is missed.
+    import asyncio
+    import threading
+
+    folder = tmp_path / 'work'
+    folder.mkdir()
+    (folder / 'a.txt').write_text('one\n', encoding='utf-8')
+    session = _session(folder)
+    snap = await turns.start(session, SimpleNamespace(id='a1'), 'web', ToolExecutionContext(user_id='u1'),
+                             _folder(folder), (), False, None)
+    _bump(folder / 'a.txt', 'two\n')
+    gate = threading.Event()
+    real = snapshots.finish
+
+    def slow_finish(*args, **kwargs):
+        gate.wait(5)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(snapshots, 'finish', slow_finish)
+    turns.finish_later(snap)  # returns at once
+    assert 's1' in turns._PENDING
+    waiting = asyncio.create_task(turns.settled('s1'))
+    await asyncio.sleep(0.05)
+    assert not waiting.done()
+    gate.set()
+    await waiting
+    assert 's1' not in turns._PENDING
+    assert 'a.txt' in _files(await service.chat_changes(session))

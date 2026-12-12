@@ -123,7 +123,8 @@ FAKE_CLAUDE = textwrap.dedent('''\
                {'input_tokens': 9, 'output_tokens': 3},
                {'claude-sonnet-5-5': {'inputTokens': 14, 'outputTokens': 4}})  # the process's running total
     rest = sys.stdin.read()  # until Cognitrix closes stdin
-    log.write(json.dumps({'eof': True, 'rest': rest}) + '\\n')
+    log.write(json.dumps({'eof': True, 'rest': rest}) + '\\n'); log.flush()
+    time.sleep(float(os.environ.get('FAKE_EXIT_DELAY', '0')))  # stop hooks, saving its session
 ''')
 
 
@@ -144,7 +145,7 @@ def fake_claude(tmp_path, monkeypatch):
     return log
 
 
-async def _claude_turn(folder, messages, steer=None):
+async def _claude_turn(folder, messages, steer=None, wait_exit=True):
     from cognitrix.providers.base import LLM
 
     token = h.turn.set(h.TurnInfo(session_id='chat-1', folders=(folder,),
@@ -154,6 +155,9 @@ async def _claude_turn(folder, messages, steer=None):
         async for item in h.stream(LLM(provider='claude-code', model='sonnet'), messages):
             shown.append(item.current_chunk)
             last = item
+        # The turn ended on its answer; the CLI closes down on its own after.
+        if wait_exit:
+            await h._wait_exited('chat-1')
         return ''.join(shown), last
     finally:
         h.turn.reset(token)
@@ -176,6 +180,30 @@ def test_claude_code_reads_a_message_sent_while_it_works(workdir, fake_claude, t
     assert argv[argv.index('--input-format') + 1] == 'stream-json' and '--replay-user-messages' in argv
     # stdin was closed once its turn ended, so it exited instead of waiting.
     assert logged[-1] == {'eof': True, 'rest': ''}
+
+
+def test_the_turn_ends_on_its_answer_not_when_the_cli_exits(workdir, fake_claude, tmp_path, monkeypatch):
+    # Claude Code's exit (stop hooks, saving its session) took up to half a
+    # minute, and the chat showed "Still working…" under the finished reply.
+    import time
+
+    monkeypatch.setenv('FAKE_EXIT_DELAY', '4')
+    folder = Folder(str(tmp_path), WRITE, 'work', True)
+
+    async def run():
+        began = time.monotonic()
+        _shown, last = await _claude_turn(folder, [{'role': 'user', 'content': 'Build it'}],
+                                          StubSteer('Use the release build.'), wait_exit=False)
+        took = time.monotonic() - began
+        assert 'chat-1' in h._EXITING and h._EXITING['chat-1'].poll() is None  # still closing down
+        await h._wait_exited('chat-1')  # the chat's next turn waits for it first
+        return last, took
+
+    last, took = asyncio.run(run())
+    assert last.error is None, last.error
+    assert 'Heard: Use the release build.' in last.llm_response
+    assert took < 3.5
+    assert _log(fake_claude)[-1] == {'eof': True, 'rest': ''}
 
 
 def test_a_message_it_never_read_waits_again(workdir, fake_claude, tmp_path, monkeypatch):

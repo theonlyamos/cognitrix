@@ -62,9 +62,8 @@ MAX_READY_COMPACTIONS = 200
 _COMPACTING: dict[str, asyncio.Task] = {}
 _READY_COMPACTIONS: dict[str, tuple[int, str, str]] = {}
 _COMPACT_FAILED_AT: dict[str, float] = {}
-# Work after the reply is written (files made, sandbox review, folder
-# comparison) holds the turn open under "Still working…": each step gets
-# at most this long, so the turn always ends.
+# Work after the reply is written (files made, sandbox review) holds the
+# turn open under "Still working…": each step gets at most this long.
 AFTER_REPLY_STEP_TIMEOUT_S = 60.0
 BROWSER_LET_GO_TIMEOUT_S = 15.0
 
@@ -2701,10 +2700,9 @@ class Session(Model):
             _access_mod.reset_grant_sink(access_token)
             if file_snapshot is not None:
                 try:
-                    # Shielded: the comparison carries on if it is slow,
-                    # but the turn doesn't wait for it past the limit.
-                    await asyncio.wait_for(asyncio.shield(_file_snapshots.finish(file_snapshot)),
-                                           AFTER_REPLY_STEP_TIMEOUT_S)
+                    # After the turn: its next turn and the changes view wait
+                    # for it (file_changes/turns.py settled), the reply doesn't.
+                    _file_snapshots.finish_later(file_snapshot)
                 except Exception:
                     logger.debug('Could not compare the chat folders after the turn', exc_info=True)
             if turn_browser:

@@ -1359,6 +1359,43 @@ def _stop(proc: subprocess.Popen) -> None:
             proc.kill()
 
 
+# How long a CLI that has answered may take to exit by itself (saving its
+# session, stop hooks) before it is stopped.
+EXIT_GRACE_S = 60
+
+
+_EXITING: dict[str, subprocess.Popen] = {}
+
+
+async def _wait_exited(chat_id: str | None) -> None:
+    prev = _EXITING.pop(chat_id, None) if chat_id else None
+    if prev is None or prev.poll() is not None:
+        return
+    try:
+        await asyncio.to_thread(prev.wait, EXIT_GRACE_S)
+    except subprocess.TimeoutExpired:
+        _stop(prev)
+
+
+def _exit_later(proc: subprocess.Popen, chat_id: str | None = None) -> None:
+    """Let a CLI that already answered exit on its own, off the turn."""
+    import threading
+
+    if chat_id:
+        _EXITING[chat_id] = proc
+
+    def wait() -> None:
+        try:
+            proc.wait(timeout=EXIT_GRACE_S)
+        except subprocess.TimeoutExpired:
+            logger.warning('A coding agent CLI was still running %ss after it answered; stopped it', EXIT_GRACE_S)
+            _stop(proc)
+        except Exception:  # noqa: BLE001
+            _stop(proc)
+
+    threading.Thread(target=wait, name='cli-exit', daemon=True).start()
+
+
 def _stderr_hint(proc: subprocess.Popen) -> str:
     lines = [ln for ln in getattr(proc, 'stderr_lines', []) if ln.strip()]
     for ln in reversed(lines):
@@ -1385,6 +1422,9 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
     steer: Any = None
     handed: list[tuple[list[Any], str]] = []
     """Messages handed to the CLI that it hasn't shown it took yet (steer_ack)."""
+    answered = False
+    """Claude Code gave its result and was told nothing more is coming."""
+    chat_id: str | None = None
 
     def fail(msg: str) -> LLMResponse:
         err = LLMResponse(llm_response=msg, error=msg)
@@ -1637,6 +1677,9 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         # Claude Code's stdin stays open until it finishes the turn, for messages
         # the person sends meanwhile: it reads them after its current tool call.
         stdin_open = key == 'claude-code' and not rpc
+        # The chat's last CLI may still be closing down after its answer:
+        # let it finish saving its session before this one resumes it.
+        await _wait_exited(chat_id)
         proc = _spawn(argv, None if rpc else stdin_message(key, text, attached), cwd, env_extra, loop, queue,
                       keep_open=stdin_open)
         if rpc:
@@ -1845,6 +1888,12 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                         # turn on this process, steerable as this one was.
                         stdin_open = False
                         await asyncio.to_thread(_close_stdin, proc)
+                        # Its answer is complete: the turn ends here, not when
+                        # the process has exited (its exit, stop hooks
+                        # included, took up to half a minute and the chat sat
+                        # on "Still working…" meanwhile). It exits on its own
+                        # in the background (_exit_later).
+                        answered = True
                 if event.final_text and key == 'claude-code':
                     # Each of its turns ends with a result; one that streamed
                     # nothing has its answer only there.
@@ -1979,7 +2028,14 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                     in_reasoning = False
                     fresh_row = False
                     yield response
-        code = 0 if rpc else proc.wait(timeout=30)
+            if answered:
+                break  # what still comes after its answer is the process closing down
+        if rpc:
+            code = 0
+        elif answered:
+            code = proc.poll()  # still closing down: it answered, so that is fine
+        else:
+            code = await asyncio.to_thread(proc.wait, 30)
 
         async def close_cards(status: str) -> None:
             # Calls the CLI never reported back on: done when the turn worked.
@@ -2072,7 +2128,10 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             if not task.done():
                 task.cancel()
         if proc is not None:
-            _stop(proc)
+            if answered and proc.poll() is None:
+                _exit_later(proc, chat_id)
+            else:
+                _stop(proc)
         if bridge is not None:
             await bridge.stop()
         if bridge is not None and lent and key == 'antigravity-cli' and not bridge.listed:
