@@ -289,7 +289,7 @@ async def test_agent_cap_is_the_default_for_its_tasks(monkeypatch):
 async def test_provider_models_lists(monkeypatch):
     calls = []
 
-    def fake_list(provider, refresh=False):
+    def fake_list(provider, refresh=False, llm=None):
         calls.append((provider, refresh))
         return {'models': ['gpt-5.5', 'gpt-5.4-mini'], 'live': True}
 
@@ -299,12 +299,12 @@ async def test_provider_models_lists(monkeypatch):
     await provider_routes.provider_models('openai', refresh=True, _ctx=None)
     assert calls == [('openai', False), ('openai', True)]
 
-    def broken(provider, refresh=False):
+    def broken(provider, refresh=False, llm=None):
         raise ValueError('No API key for groq')
 
     monkeypatch.setattr(provider_routes, '_list_models', broken)
     out = await provider_routes.provider_models('groq', _ctx=None)
-    assert out == {'models': [], 'live': False, 'reason': "Couldn't list groq models"}
+    assert out == {'models': [], 'live': False, 'reason': "Couldn't list Groq models"}
     assert 'No API key' not in str(out)
     with pytest.raises(HTTPException):
         await provider_routes.provider_models('nope', _ctx=None)

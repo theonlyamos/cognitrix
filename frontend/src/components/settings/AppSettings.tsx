@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { errorMessage } from '@/lib/api';
+import { clearModelCache } from '@/lib/liveModels';
 import {
   getAppSettings, saveAppSettings,
   type AppSetting, type AppSettingGroup, type AppSettingsPage, type AppSettingsPageId,
@@ -160,6 +161,8 @@ function GroupCard({ group, canEdit, page, onSaved }: {
     try {
       onSaved(await saveAppSettings(page, Object.fromEntries(changed.map(([n, v]) => [n, v.trim() === '' ? '' : v]))));
       setDrafts({});
+      // A provider address (or other server setting) can change which models are listed.
+      clearModelCache();
       setMessage({ ok: true, text: tr('ui.settings.appSettings.saved') });
     } catch (e) {
       setMessage({ ok: false, text: errorMessage(e, tr('ui.settings.appSettings.couldNotSave')) });

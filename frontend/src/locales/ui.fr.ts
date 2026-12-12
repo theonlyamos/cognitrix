@@ -1986,6 +1986,8 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.chatModelPicker.refreshModels": "Actualiser la liste des modèles",
   "ui.chatModelPicker.refreshModelsListedAt": "Actualiser la liste des modèles (listée à {time})",
   "ui.chatModelPicker.builtInListShown": "{reason}. La liste intégrée est affichée.",
+  "ui.chatModelPicker.savedListShown": "Mise à jour impossible. La liste de {time} est affichée.",
+  "ui.chatModelPicker.couldNotUpdate": "Impossible de mettre à jour la liste",
   "ui.chatModelPicker.noModelsListedForThis": "Aucun modèle répertorié pour ce fournisseur. Saisissez-en un ci-dessous.",
   "ui.chatModelPicker.otherModelName": "Nom d'un autre modèle",
   "ui.chatModelPicker.provider": "Fournisseur",

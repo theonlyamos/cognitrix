@@ -1,7 +1,8 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import ChatModelPicker, { clearChatProviderCache, shortModel } from './ChatModelPicker';
+import { act } from 'react';
+import ChatModelPicker, { clearChatProviderCache, modelLabels, shortModel } from './ChatModelPicker';
 import { clearModelCache } from '@/lib/liveModels';
 
 const apiGet = vi.hoisted(() => vi.fn());
@@ -75,6 +76,71 @@ describe('ChatModelPicker', () => {
     await user.click(screen.getByRole('button', { name: 'Model: gpt-6.1-sol (agent default). Change' }));
     expect(await screen.findByRole('status')).toHaveTextContent("Couldn't list openai models. Showing the built-in list.");
     expect(screen.getByRole('option', { name: 'GPT-6.1 Sol' })).toBeInTheDocument();
+  });
+
+  it('says when a refresh fails and keeps the last list with its time', async () => {
+    const user = userEvent.setup();
+    apiGet.mockImplementation(async (url: string) => {
+      if (url === '/providers/chat-options') return { data: { providers: [{ id: 'codex', default_model: '' }] } };
+      if (url.includes('refresh=true')) throw new Error('offline');
+      return { data: { models: ['gpt-6.4-nova'], live: true, complete: true, fetched_at: '2026-12-12T09:30:00Z' } };
+    });
+    render(<ChatModelPicker agentLlm={{ provider: 'codex', model: 'gpt-6.2-sol' }} value={null} onChange={vi.fn()} />);
+    await user.click(screen.getByRole('button', { name: /Change$/ }));
+    expect(await screen.findByRole('option', { name: 'GPT-6.4 Nova' })).toBeInTheDocument();
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Refresh the model list' }));
+    expect(await screen.findByRole('status')).toHaveTextContent(/Couldn't update\. Showing the list from/);
+    expect(screen.getByRole('option', { name: 'GPT-6.4 Nova' })).toBeInTheDocument();
+  });
+
+  it('says when the engine shows an older saved list', async () => {
+    const user = userEvent.setup();
+    apiGet.mockImplementation(async (url: string) => {
+      if (url === '/providers/chat-options') return { data: { providers: [] } };
+      return { data: { models: ['gpt-6.4-nova'], live: false, reason: "Couldn't update the OpenAI list", fetched_at: '2026-12-12T09:30:00Z' } };
+    });
+    render(<ChatModelPicker agentLlm={LLM} value={null} onChange={vi.fn()} />);
+    await user.click(screen.getByRole('button', { name: /Change$/ }));
+    expect(await screen.findByRole('status')).toHaveTextContent(/Showing the list from/);
+  });
+
+  it('lists the agent own key models', async () => {
+    const user = userEvent.setup();
+    render(<ChatModelPicker agentLlm={LLM} agentId={7} value={null} onChange={vi.fn()} />);
+    await user.click(screen.getByRole('button', { name: /Change$/ }));
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/providers/openai/models?agent_id=7'));
+  });
+
+  it('shows a provider whose key was just saved', async () => {
+    const user = userEvent.setup();
+    let saved = false;
+    apiGet.mockImplementation(async (url: string) => {
+      if (url === '/providers/chat-options') {
+        return { data: { providers: [{ id: 'openai', default_model: '' }, ...(saved ? [{ id: 'groq', default_model: '' }] : [])] } };
+      }
+      return { data: { models: [], live: false } };
+    });
+    render(<ChatModelPicker agentLlm={LLM} value={null} onChange={vi.fn()} />);
+    await user.click(screen.getByRole('button', { name: /Change$/ }));
+    await screen.findByRole('tab', { name: 'OpenAI' });
+    expect(screen.queryByRole('tab', { name: 'Groq' })).not.toBeInTheDocument();
+    saved = true;
+    act(() => clearModelCache());
+    expect(await screen.findByRole('tab', { name: 'Groq' })).toBeInTheDocument();
+  });
+
+  it('tells apart the same model on two routes', async () => {
+    const user = userEvent.setup();
+    apiGet.mockImplementation(async (url: string) => {
+      if (url === '/providers/chat-options') return { data: { providers: [] } };
+      return { data: { models: ['openai/gpt-5.5', 'github-copilot/gpt-5.5'], live: true } };
+    });
+    render(<ChatModelPicker agentLlm={{ provider: 'opencode', model: '' }} value={null} onChange={vi.fn()} />);
+    await user.click(screen.getByRole('button', { name: /Change$/ }));
+    expect(await screen.findByRole('option', { name: 'GPT-5.5 (openai)' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'GPT-5.5 (github-copilot)' })).toBeInTheDocument();
+    expect(modelLabels(['a/x', 'a/x:free'], { 'a/x': 'X', 'a/x:free': 'X' })).toEqual({ 'a/x': 'X (a/x)', 'a/x:free': 'X (a/x:free)' });
   });
 
   it('shows for agents on a coding agent CLI and picks another of its models', async () => {

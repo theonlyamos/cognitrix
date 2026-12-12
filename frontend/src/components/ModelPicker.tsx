@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { currentModels, useProviderModels } from '@/lib/liveModels';
 import { cn } from '@/lib/utils';
 import { modelName } from '@/lib/plain';
@@ -17,6 +17,12 @@ interface Props {
   className?: string;
   /** Extra choices shown first, e.g. [{ value: '', label: 'App setting' }]. */
   leading?: { value: string; label: string }[];
+  /** The value is only a default filled in (a new agent), nothing saved: when
+   *  the provider has retired it, the picker moves to one it lists. A value
+   *  that came with a provider change counts the same. */
+  provisional?: boolean;
+  /** The agent whose own key and address a chat on this provider uses. */
+  agentId?: string | null;
 }
 
 /**
@@ -24,25 +30,46 @@ interface Props {
  * then whatever else the provider lists for the engine's key, newest first,
  * then "Custom…" for any other model name.
  */
-export default function ModelPicker({ provider, value, onChange, id, ariaLabel, disabled, className, leading = [] }: Props) {
+export default function ModelPicker({
+  provider, value, onChange, id, ariaLabel, disabled, className, leading = [], provisional = false, agentId,
+}: Props) {
   const autoId = useId();
   const selectId = id || `model-${autoId}`;
-  const { found } = useProviderModels(provider);
+  const { found } = useProviderModels(provider, true, agentId);
   const [customOpen, setCustomOpen] = useState(false);
+  // A provider switched here comes with the parent's default model: not a choice yet.
+  const lastProvider = useRef(provider);
+  const [switched, setSwitched] = useState(false);
+  if (lastProvider.current !== provider) {
+    lastProvider.current = provider;
+    if (!switched) setSwitched(true);
+  }
+  const isDefault = provisional || switched;
 
-  const recent = useMemo(() => currentModels(provider, found, [value]), [provider, found, value]);
+  const recent = useMemo(() => currentModels(provider, found, isDefault ? [] : [value]), [provider, found, value, isDefault]);
   const more = useMemo(() => found.models.filter((m) => !recent.includes(m)), [found, recent]);
   const label = (m: string) => found.names?.[m] || modelName(m) || m;
   const known = leading.some((o) => o.value === value) || recent.includes(value) || more.includes(value);
-  const custom = customOpen || (!known && value !== '');
+  const answered = found.live || Boolean(found.fetched_at);
+
+  // A default the provider no longer offers: its best listed model instead.
+  useEffect(() => {
+    if (!isDefault || !answered || !value || known) return;
+    const next = recent[0] || more[0];
+    if (next && next !== value) onChange(next);
+  }, [isDefault, answered, value, known, recent, more, onChange]);
+
+  const custom = customOpen || (!known && value !== '' && !(isDefault && answered));
 
   const pick = (next: string) => {
     if (next === CUSTOM) {
       setCustomOpen(true);
+      setSwitched(false);
       if (known) onChange('');
       return;
     }
     setCustomOpen(false);
+    setSwitched(false);
     onChange(next);
   };
 

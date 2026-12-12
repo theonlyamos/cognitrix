@@ -1,26 +1,29 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '@/lib/api';
 import { MODELS } from '@/lib/providers';
 
 /** What GET /providers/{id}/models gives (providers/live_models.py). */
 export interface LiveModels {
-  /** What the provider (or coding agent CLI) lists for this engine, newest first, retiring ones left out. */
+  /** What the provider (or coding agent CLI) lists, newest first, retiring ones left out. */
   models: string[];
+  /** False: an older saved list (with fetched_at) or none at all. */
   live: boolean;
   reason?: string;
   /** The provider's own display names, where it gives them. */
   names?: Record<string, string>;
-  /** Retired or retiring models and the date they stop working. */
+  /** Retired or retiring models and the date they stop working ('' when unknown). */
   retired?: Record<string, string>;
   /** `models` is everything it can use, so a built-in model missing from it is gone. */
   complete?: boolean;
   /** When the engine last fetched the list (ISO). */
   fetched_at?: string;
+  /** The engine couldn't be reached at all (this page's own request failed). */
+  failed?: boolean;
 }
 
 export const EMPTY_MODELS: LiveModels = { models: [], live: false };
 
-/** Fired on window with the provider id (or '*') when lists change, so every open picker updates. */
+/** Fired on window with `{ key, origin }` (key '*' for all) when lists change, so every open picker updates. */
 export const MODELS_CHANGED_EVENT = 'cognitrix:models-changed';
 
 // The engine keeps lists 10 minutes; a page asks again after that, on its own.
@@ -29,25 +32,38 @@ export const MODELS_TTL_MS = 10 * 60 * 1000;
 const record = (value: unknown): Record<string, string> =>
   value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, string>) : {};
 
-const cache = new Map<string, { at: number; pending: Promise<LiveModels> }>();
+/** One list per provider, and per agent where an agent's own key may list other models. */
+export const listKey = (provider: string, agentId?: string | null) => `${provider}|${agentId || ''}`;
 
-function stale(provider: string): boolean {
-  const hit = cache.get(provider);
+let generation = 0;
+const cache = new Map<string, { at: number; gen: number; pending: Promise<LiveModels> }>();
+
+function stale(key: string): boolean {
+  const hit = cache.get(key);
   return !hit || Date.now() - hit.at > MODELS_TTL_MS;
 }
 
-function announce(provider: string) {
-  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(MODELS_CHANGED_EVENT, { detail: provider }));
+function announce(key: string, origin?: number) {
+  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(MODELS_CHANGED_EVENT, { detail: { key, origin } }));
 }
+
+let pickers = 0;
 
 /** The provider's list, from this page's copy while it is under 10 minutes old.
  *  `refresh` asks the provider again now (and updates every open picker). */
-export function fetchProviderModels(provider: string, opts: { refresh?: boolean } = {}): Promise<LiveModels> {
+export function fetchProviderModels(
+  provider: string, opts: { refresh?: boolean; agentId?: string | null; origin?: number } = {},
+): Promise<LiveModels> {
   if (!provider) return Promise.resolve(EMPTY_MODELS);
-  if (!opts.refresh && !stale(provider)) return cache.get(provider)!.pending;
-  const url = `/providers/${encodeURIComponent(provider)}/models${opts.refresh ? '?refresh=true' : ''}`;
+  const key = listKey(provider, opts.agentId);
+  if (!opts.refresh && !stale(key)) return cache.get(key)!.pending;
+  const query = new URLSearchParams();
+  if (opts.refresh) query.set('refresh', 'true');
+  if (opts.agentId) query.set('agent_id', opts.agentId);
+  const qs = query.toString();
+  const gen = ++generation;
   const pending = api
-    .get<LiveModels>(url)
+    .get<LiveModels>(`/providers/${encodeURIComponent(provider)}/models${qs ? `?${qs}` : ''}`)
     .then((r) => ({
       models: Array.isArray(r.data?.models) ? r.data.models : [],
       live: Boolean(r.data?.live),
@@ -57,31 +73,34 @@ export function fetchProviderModels(provider: string, opts: { refresh?: boolean 
       complete: Boolean(r.data?.complete),
       fetched_at: r.data?.fetched_at,
     }))
-    .catch(() => {
-      cache.delete(provider); // ask again next time
-      return EMPTY_MODELS;
+    .catch((): LiveModels => {
+      // Only the latest request may drop the entry: an older failure leaves a newer one be.
+      if (cache.get(key)?.gen === gen) cache.delete(key);
+      return { ...EMPTY_MODELS, failed: true };
     });
-  cache.set(provider, { at: Date.now(), pending });
-  if (opts.refresh) void pending.then(() => announce(provider));
+  cache.set(key, { at: Date.now(), gen, pending });
+  if (opts.refresh) void pending.then(() => announce(key, opts.origin));
   return pending;
 }
 
-/** Forget fetched lists, e.g. after a key change: open pickers ask again. */
+/** Forget fetched lists (and which providers are usable), e.g. after a key or
+ *  address change: open pickers ask again. */
 export function clearModelCache() {
+  generation += 1;
   cache.clear();
   announce('*');
 }
 
 /**
  * The built-in models still worth offering: those the provider hasn't
- * retired and, when its list is complete, still lists. `keep` stays whatever
- * (the model already picked, so a picker never loses it).
+ * retired and, when its list is complete (even empty), still lists. `keep`
+ * stays whatever (a saved or picked model, so a picker never loses it).
  */
 export function currentModels(provider: string, found: LiveModels, keep: string[] = []): string[] {
   const builtIn = MODELS[provider] || [];
   const retired = found.retired || {};
   const listed = new Set(found.models);
-  const checkListed = Boolean(found.complete) && found.models.length > 0;
+  const checkListed = Boolean(found.complete);
   return builtIn.filter((m) => keep.includes(m) || (!(m in retired) && (!checkListed || listed.has(m))));
 }
 
@@ -89,24 +108,47 @@ export function currentModels(provider: string, found: LiveModels, keep: string[
  * A provider's live list for a picker. Asks when `active` turns on or the
  * provider changes, again when the page comes back into view after the list
  * went stale, and whenever another picker refreshed it. `refresh()` asks the
- * provider now.
+ * provider now. Only the latest answer for the provider shown is used, so a
+ * slow one can never fill another provider's list.
  */
-export function useProviderModels(provider: string, active = true) {
-  const [found, setFound] = useState<LiveModels>(EMPTY_MODELS);
-  const [refreshing, setRefreshing] = useState(false);
+export function useProviderModels(provider: string, active = true, agentId?: string | null) {
+  const key = listKey(provider, agentId);
+  const [state, setState] = useState<{ key: string; found: LiveModels }>({ key, found: EMPTY_MODELS });
+  const [refreshing, setRefreshing] = useState<string | null>(null);
+  const [refreshFailed, setRefreshFailed] = useState<string | null>(null);
+  const latest = useRef(0);
+  const me = useRef(0);
+  if (!me.current) me.current = ++pickers;
+  const current = useRef(key);
+  current.current = key;
+
+  const apply = useCallback((forKey: string, ticket: number, next: LiveModels, keepOnFailure: boolean) => {
+    if (ticket !== latest.current || forKey !== current.current) return;
+    setState((prev) => {
+      // The engine itself unreachable: keep what was shown for this same list.
+      if (next.failed && keepOnFailure && prev.key === forKey && prev.found.models.length > 0) return prev;
+      return { key: forKey, found: next };
+    });
+  }, []);
 
   useEffect(() => {
     if (!active || !provider) return;
     let alive = true;
-    const load = () => { void fetchProviderModels(provider).then((r) => { if (alive) setFound(r); }); };
-    setFound(EMPTY_MODELS);
+    const load = () => {
+      const ticket = ++latest.current;
+      void fetchProviderModels(provider, { agentId }).then((r) => { if (alive) apply(key, ticket, r, true); });
+    };
+    setState((prev) => (prev.key === key ? prev : { key, found: EMPTY_MODELS }));
+    setRefreshFailed(null);
     load();
     const onChanged = (e: Event) => {
-      const which = (e as CustomEvent<string>).detail;
-      if (which === provider || which === '*') load();
+      const detail = (e as CustomEvent<{ key: string; origin?: number }>).detail;
+      // The picker that refreshed already has the answer.
+      if (detail?.origin === me.current) return;
+      if (detail?.key === key || detail?.key === '*') load();
     };
     const onBack = () => {
-      if (document.visibilityState === 'visible' && stale(provider)) load();
+      if (document.visibilityState === 'visible' && stale(key)) load();
     };
     const timer = window.setInterval(() => { if (document.visibilityState === 'visible') load(); }, MODELS_TTL_MS + 1000);
     window.addEventListener(MODELS_CHANGED_EVENT, onChanged);
@@ -119,17 +161,23 @@ export function useProviderModels(provider: string, active = true) {
       window.removeEventListener('focus', onBack);
       document.removeEventListener('visibilitychange', onBack);
     };
-  }, [provider, active]);
+  }, [key, provider, agentId, active, apply]);
 
   const refresh = useCallback(async () => {
     if (!provider) return;
-    setRefreshing(true);
+    const forKey = key;
+    const ticket = ++latest.current;
+    setRefreshing(forKey);
+    setRefreshFailed(null);
     try {
-      setFound(await fetchProviderModels(provider, { refresh: true }));
+      const next = await fetchProviderModels(provider, { refresh: true, agentId, origin: me.current });
+      apply(forKey, ticket, next, true);
+      if (ticket === latest.current && forKey === current.current && (next.failed || !next.live)) setRefreshFailed(forKey);
     } finally {
-      setRefreshing(false);
+      setRefreshing((r) => (r === forKey ? null : r));
     }
-  }, [provider]);
+  }, [key, provider, agentId, apply]);
 
-  return { found, refreshing, refresh };
+  const found = state.key === key ? state.found : EMPTY_MODELS;
+  return { found, refreshing: refreshing === key, refreshFailed: refreshFailed === key, refresh };
 }

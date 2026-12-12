@@ -1985,6 +1985,8 @@ const uiEn = {
   "ui.chatModelPicker.refreshModels": "Refresh the model list",
   "ui.chatModelPicker.refreshModelsListedAt": "Refresh the model list (listed at {time})",
   "ui.chatModelPicker.builtInListShown": "{reason}. Showing the built-in list.",
+  "ui.chatModelPicker.savedListShown": "Couldn't update. Showing the list from {time}.",
+  "ui.chatModelPicker.couldNotUpdate": "Couldn't update the list",
   "ui.chatModelPicker.noModelsListedForThis": "No models listed for this provider. Type one below.",
   "ui.chatModelPicker.otherModelName": "Other model name",
   "ui.chatModelPicker.provider": "Provider",

@@ -171,8 +171,10 @@ def _usable(provider: str, model: str = '') -> bool:
         from cognitrix.providers import live_models
 
         try:
-            if model in live_models.retired_ids(provider):
-                # The provider says it's retired or on its way out (its last listed models).
+            if live_models.unavailable(provider, model):
+                # Its last list for this key says it's retiring, or (a complete
+                # list, like Google's) no longer has it: OpenRouter's copy, if
+                # any, takes its place. No network call.
                 return False
         except Exception:
             logger.debug('Could not read the %s model list', provider, exc_info=True)

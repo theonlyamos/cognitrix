@@ -3112,7 +3112,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             onLiveVoice={() => setLiveVoice(true)}
             liveVoiceDisabled={!isConnected}
             model={(
-<ChatModelPicker agentLlm={currentAgent?.llm} value={chatModel} onChange={changeChatModel} />
+<ChatModelPicker agentLlm={currentAgent?.llm} agentId={currentAgent?.id} value={chatModel} onChange={changeChatModel} />
             )}
           >
             {empty && (

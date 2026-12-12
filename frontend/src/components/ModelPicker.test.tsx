@@ -8,11 +8,11 @@ import { clearModelCache } from '@/lib/liveModels';
 const apiGet = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/api', () => ({ api: { get: apiGet } }));
 
-function Harness({ provider = 'openai', initial = 'gpt-5.5' }: { provider?: string; initial?: string }) {
+function Harness({ provider = 'openai', initial = 'gpt-5.5', provisional = false }: { provider?: string; initial?: string; provisional?: boolean }) {
   const [value, setValue] = useState(initial);
   return (
     <>
-      <ModelPicker provider={provider} value={value} onChange={setValue} ariaLabel="Model" />
+      <ModelPicker provider={provider} value={value} onChange={setValue} ariaLabel="Model" provisional={provisional} />
       <output data-testid="value">{value}</output>
     </>
   );
@@ -75,6 +75,25 @@ describe('ModelPicker', () => {
     expect(await screen.findByRole('option', { name: 'GPT-6.3 Astra' })).toBeInTheDocument();
     expect(screen.getByRole('option', { name: 'Gemini 3.6 Flash' })).toBeInTheDocument();
     expect(screen.queryByRole('option', { name: 'Grok 4.7' })).not.toBeInTheDocument();
+  });
+
+  it('replaces a retired default on a new draft but keeps a saved model', async () => {
+    apiGet.mockResolvedValue({
+      data: { models: ['gpt-6.3-astra', 'gpt-6.2-sol'], retired: { 'gpt-6.2-astra': '2027-01-14' }, complete: true, live: true },
+    });
+    const { unmount } = render(<Harness initial="gpt-6.2-astra" provisional />);
+    await waitFor(() => expect(screen.getByTestId('value').textContent).not.toBe('gpt-6.2-astra'));
+    expect(screen.queryByRole('option', { name: 'GPT-6.2 Astra' })).not.toBeInTheDocument();
+    unmount();
+    render(<Harness initial="gpt-6.2-astra" />);
+    expect(await screen.findByRole('option', { name: 'GPT-6.3 Astra' })).toBeInTheDocument();
+    expect(screen.getByTestId('value')).toHaveTextContent('gpt-6.2-astra');
+  });
+
+  it('offers no built-in models when a complete list comes back empty', async () => {
+    apiGet.mockResolvedValue({ data: { models: [], complete: true, live: true } });
+    render(<Harness initial="" />);
+    await waitFor(() => expect(screen.queryByRole('option', { name: 'GPT-6.2 Sol' })).not.toBeInTheDocument());
   });
 
   it('still works when the live list fails', async () => {

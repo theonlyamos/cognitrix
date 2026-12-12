@@ -39,8 +39,8 @@ _tailscale.folder = lambda: _TAILSCALE_DIR
 # Providers' saved model lists too (providers/live_models.py).
 from cognitrix.providers import live_models as _live_models  # noqa: E402
 
-_MODEL_LISTS_FILE = Path(tempfile.mkdtemp(prefix='cognitrix-model-lists-')) / 'model-lists.json'
-_live_models._cache_file = lambda: _MODEL_LISTS_FILE
+_MODEL_LISTS_DIR = Path(tempfile.mkdtemp(prefix='cognitrix-model-lists-'))
+_live_models._cache_dir = lambda: _MODEL_LISTS_DIR
 
 
 # The tests open SQLite files. With COGNITRIX_TEST_DATABASE_URL set (for

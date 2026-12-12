@@ -236,37 +236,76 @@ _MODELS_TTL = 600
 _models_cache: dict[str, tuple[float, list[str]]] = {}
 
 
-def _list_models(provider: str, refresh: bool = False) -> dict[str, Any]:
+def _list_models(provider: str, refresh: bool = False, llm: Any = None) -> dict[str, Any]:
     from cognitrix.providers import live_models
 
-    found, live = live_models.get(provider, refresh=refresh)
-    return found.public(live=live)
+    found, live = live_models.get(provider, refresh=refresh, llm=llm)
+    return found.public(live=live, reason='' if live else f"Couldn't update the {_label(provider)} list")
+
+
+def _label(provider: str) -> str:
+    from cognitrix.providers import harness
+
+    item = harness.HARNESSES.get(provider)
+    return item.label if item else {'openai': 'OpenAI', 'openrouter': 'OpenRouter', 'anthropic': 'Anthropic',
+                                    'google': 'Google', 'bedrock': 'Amazon Bedrock', 'groq': 'Groq',
+                                    'cerebras': 'Cerebras', 'ollama': 'Ollama'}.get(provider, provider)
+
+
+async def _agent_llm(agent_id: str, ctx: AuthContext, provider: str) -> Any:
+    """The agent's own LLM when it's on ``provider``: a chat on it keeps the
+    agent's key and address (base.build_turn_llm). Only an agent the person
+    may see; the key stays here."""
+    from types import SimpleNamespace
+
+    from cognitrix.agents import Agent
+    from cognitrix.agents.access import can_view, owner_key
+
+    agent = await Agent.find_one({'id': agent_id})
+    if agent is None or not can_view(agent, owner_key(ctx.user)):
+        return None
+    llm = getattr(agent, 'llm', None)
+    if isinstance(llm, dict):
+        llm = SimpleNamespace(**{k: llm.get(k) for k in ('provider', 'base_url', 'api_key')})
+    if llm is None or str(getattr(llm, 'provider', '') or '').lower() != provider:
+        return None
+    return llm
 
 
 @providers_api.get('/{provider}/models')
-async def provider_models(provider: str, refresh: bool = False,
+async def provider_models(provider: str, refresh: bool = False, agent_id: str = '',
                           _ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
-    """Models the provider lists for the engine's key, for the model pickers.
+    """Models the provider lists for the key a chat would use, for the pickers.
 
     ``models`` is newest first with retiring models left out; ``retired`` maps
-    retired or retiring models to their date, so the pickers hide them from
-    their built-in lists too; ``complete`` says ``models`` is everything the
-    key can use. Empty (with a reason) when there's no key and no earlier
-    list; the picker then shows its built-in list only.
+    retired or retiring models to their stop date ('' when unknown), so the
+    pickers hide them from their built-in lists too; ``complete`` says
+    ``models`` is everything the key can use. ``agent_id``: list with that
+    agent's own key and address when it is on this provider. ``live`` False
+    with ``fetched_at`` is the last good list; with no models and a reason,
+    the picker shows its built-in list.
     """
     provider = provider.strip().lower()
     if provider == 'chatgpt':
         return await _plan_models(refresh)
     from cognitrix.providers import harness
 
-    if not harness.is_harness(provider):
+    if harness.is_harness(provider):
+        from cognitrix.tools.utils import HostProcessMode, signed_in_host_process_mode
+
+        # A shared server never runs its own CLIs for signed-in people (as
+        # chats and usage), so their lists, cached or not, aren't theirs.
+        if signed_in_host_process_mode() == HostProcessMode.DENY:
+            return {'models': [], 'live': False, 'reason': f'{_label(provider)} runs on your own computer'}
+    else:
         provider = _known(provider)
+    llm = await _agent_llm(agent_id, _ctx, provider) if agent_id and _ctx is not None else None
     try:
-        return await asyncio.to_thread(_list_models, provider, refresh)
+        return await asyncio.to_thread(_list_models, provider, refresh, llm)
     except Exception:  # noqa: BLE001 - the picker falls back to its own list
         # Keep error details (which can include keys or URLs) in the log only.
         logging.getLogger(__name__).info('Listing %s models failed', provider, exc_info=True)
-        return {'models': [], 'live': False, 'reason': f"Couldn't list {provider} models"}
+        return {'models': [], 'live': False, 'reason': f"Couldn't list {_label(provider)} models"}
 
 
 # --- ChatGPT plan (Sign in with ChatGPT) ---------------------------------------
