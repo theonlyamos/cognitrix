@@ -216,8 +216,13 @@ async def publish(
     session_id: str = '',
     task_id: str = '',
     run_id: str = '',
+    from_task: str = '',
 ) -> tuple[ArtifactPage, bool]:
-    """Create a page or add a version to one. Returns (page, created)."""
+    """Create a page or add a version to one. Returns (page, created).
+
+    ``from_task`` records a task as where the content came from (on the
+    version only) without making the page one that task keeps fresh: a
+    person turning a task's document into a page."""
     if not user_key:
         raise PageError('no_owner', 'Artifacts need a signed-in person to belong to')
     text = str(content or '')
@@ -272,14 +277,14 @@ async def publish(
         _write_source(str(page.id), 1, raw)
         await ArtifactVersion(page_id=str(page.id), number=1, size_bytes=len(raw), sha256=digest,
                               note=str(note or '')[:MAX_NOTE], agent_id=agent_id, session_id=session_id,
-                              task_id=task_id, run_id=run_id, created=stamp).save()
+                              task_id=task_id or from_task, run_id=run_id, created=stamp).save()
         return page, True
 
     number = int(page.version or 0) + 1
     _write_source(str(page.id), number, raw)
     await ArtifactVersion(page_id=str(page.id), number=number, size_bytes=len(raw), sha256=digest,
                           note=str(note or '')[:MAX_NOTE], agent_id=agent_id, session_id=session_id,
-                          task_id=task_id, run_id=run_id, created=stamp).save()
+                          task_id=task_id or from_task, run_id=run_id, created=stamp).save()
     changes: dict[str, Any] = {
         'version': number, 'title': clean_title, 'format': clean_format,
         'size_bytes': len(raw), 'updated': stamp,
@@ -645,10 +650,11 @@ async def record_written_file(*, owner_id: str, path: str, agent_id: str = '', s
     stamp = now()
     rows = await ArtifactFile.find({'owner_id': owner_id, 'path': str(file)}) or []
     if rows:
-        await ArtifactFile.update_one({'id': str(rows[0].id)}, {
-            'size_bytes': size, 'updated': stamp, 'agent_id': agent_id or rows[0].agent_id,
-            'session_id': session_id or rows[0].session_id, 'task_id': task_id or rows[0].task_id,
-        })
+        # The latest writer owns the row: its chat and task replace the old ones
+        # together, so a file rewritten from another project moves there.
+        origin = {'agent_id': agent_id, 'session_id': session_id, 'task_id': task_id} \
+            if session_id or task_id else {'agent_id': agent_id or rows[0].agent_id}
+        await ArtifactFile.update_one({'id': str(rows[0].id)}, {'size_bytes': size, 'updated': stamp, **origin})
         return
     if len(await ArtifactFile.find({'owner_id': owner_id}) or []) >= MAX_FILES_PER_USER:
         return

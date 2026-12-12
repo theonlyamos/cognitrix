@@ -1,3 +1,4 @@
+import type { ProducedFileDetails } from '@/lib/producedFiles';
 import { API_BASE, api } from '@/lib/api';
 
 import { dateLocale, tr } from '@/lib/i18n';
@@ -48,6 +49,8 @@ export interface ImageItem {
   id: string; kind: 'image'; title: string; mime_type: string; session_id: string;
   agent: { id: string; name: string } | null; width: number | null; height: number | null;
   size_bytes: number; created: string; updated: string;
+  /** A task run's image: the run link that serves it. */
+  source_path?: string;
 }
 export interface FileItem {
   id: string; kind: 'file'; title: string; mime_type: string; path: string; session_id: string; task_id: string;
@@ -55,8 +58,10 @@ export interface FileItem {
 }
 export interface ArtifactList {
   pages: PageSummary[]; images: ImageItem[]; files: FileItem[]; public_links: boolean;
-  /** With ``?project_id=``: the project's chats and tasks, to pick out the apps built there. */
-  project?: { id: string; sessions: string[]; tasks: string[] };
+  /** With ``?project_id=``: files agents delivered in the project (Share File). */
+  delivered?: ProducedFileDetails[];
+  /** With ``?project_id=``: the project it answers for and the apps built there. */
+  project?: { id: string; app_ids: string[] };
 }
 
 export interface CommentAnchor { x?: number; y?: number; text?: string }
