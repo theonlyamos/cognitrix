@@ -94,6 +94,9 @@ class ChatRun:
     # Saved history entries before this turn: a page that reopens the
     # conversation shows only these, then replays the turn on top.
     history_len: int = 0
+    # Set when this turn folded older history into a summary before its first
+    # save: {'before': the unfolded length, 'head': the summary's start}.
+    history_fold: dict[str, Any] | None = None
     stop: Callable[[], bool] | None = None
     # True for a chat an agent started (see sessions/agent_chats.py).
     started_by_agent: bool = False
@@ -269,6 +272,7 @@ class ChatRun:
             'started_at': self.started_at,
             'prompt': self.prompt,
             'history_len': self.history_len,
+            **({'history_fold': self.history_fold} if self.history_fold else {}),
             'inbox': [m.as_dict() for m in (*self.in_flight, *self.inbox)],
         }
 

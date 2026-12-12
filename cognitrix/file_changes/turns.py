@@ -60,9 +60,6 @@ async def start(session: Any, agent: Any, interface: str, tool_context: Any, tur
         if getattr(tool_context, 'restricted', False) or getattr(tool_context, 'sandbox', False) \
                 or getattr(tool_context, 'device_host', False):
             return None
-        # The last turn's comparison first: a new baseline taken before it
-        # ends would take that turn's changes in as if they were always there.
-        await settled(str(session.id))
         from cognitrix.file_changes.record import now
         snap = TurnSnapshot(
             session_id=str(session.id),
@@ -97,38 +94,6 @@ async def start(session: Any, agent: Any, interface: str, tool_context: Any, tur
     except Exception:
         logger.debug('Could not take the baseline of the chat folders', exc_info=True)
         return None
-
-
-# Comparisons still running after their turn ended, by chat. The turn no
-# longer waits for its comparison (seconds of git on big folders showed as
-# "Still working…" under a finished reply); the chat's next turn and its
-# changes view wait for it instead (settled).
-_PENDING: dict[str, asyncio.Task] = {}
-
-
-def finish_later(snap: TurnSnapshot | None) -> None:
-    """Compare after the turn has ended, off the turn."""
-    if snap is None:
-        return
-    task = asyncio.get_running_loop().create_task(finish(snap))
-    _PENDING[snap.session_id] = task
-
-    def done(t: asyncio.Task) -> None:
-        if _PENDING.get(snap.session_id) is t:
-            _PENDING.pop(snap.session_id, None)
-
-    task.add_done_callback(done)
-
-
-async def settled(session_id: str, wait: float = FINISH_WAIT * 3) -> None:
-    """Wait (up to ``wait`` seconds) for the chat's last comparison."""
-    task = _PENDING.get(str(session_id))
-    if task is None or task.done():
-        return
-    try:
-        await asyncio.wait_for(asyncio.shield(task), timeout=wait)
-    except Exception:  # noqa: BLE001 - a slow or failed comparison only skips
-        logger.debug('The last folder comparison of chat %s did not finish in time', session_id)
 
 
 async def finish(snap: TurnSnapshot | None) -> int:

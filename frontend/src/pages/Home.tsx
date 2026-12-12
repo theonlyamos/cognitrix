@@ -9,7 +9,7 @@ import { WaitingMessages, type WaitingMessage } from '@/components/WaitingMessag
 import { useSession, type ChatMessage, type ToolArtifact, type ToolUse } from '@/context/SessionContext';
 import { useSSE, type SSEEvent } from '@/hooks/useSSE';
 import { useEventStream } from '@/hooks/useEventStream';
-import { fetchChatRuns, useChatRuns } from '@/hooks/useChatRuns';
+import { fetchChatRuns, replayBoundary, useChatRuns } from '@/hooks/useChatRuns';
 import { parseSavedReply } from '@/lib/savedReply';
 import { useResource } from '@/hooks/useResource';
 import { api, errorMessage } from '@/lib/api';
@@ -141,8 +141,8 @@ const isWideScreen = () => typeof window === 'undefined' || !window.matchMedia |
 const STOP_RECONCILE_DELAY_MS = 4_000;
 // Quiet seconds in the middle of a reply before "Still working…" shows.
 const QUIET_AFTER_MS = 4_000;
-// How long a turn may be busy before a run poll that doesn't list it counts
-// as the turn having ended (the server lists a run within a second or two).
+// How long after the server took a turn a run poll that doesn't list it
+// counts as the turn having ended (the server lists a run within a second or two).
 const UNSEEN_RUN_GRACE_MS = 15_000;
 
 // ── Attachments ──
@@ -910,6 +910,15 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   useEffect(() => () => stopSpeaking(), []);
   busyRef.current = busy;
   const turnGenerationRef = useRef(0);
+  // When the server took this page's latest turn (its POST answered, or an
+  // event of it arrived). Uploads can take a while before then, and the
+  // server lists a run only after: the lost-end check counts from here.
+  const turnAckRef = useRef<{ gen: number; at: number } | null>(null);
+  const markTurnAck = useCallback(() => {
+    if (turnAckRef.current?.gen !== turnGenerationRef.current) {
+      turnAckRef.current = { gen: turnGenerationRef.current, at: Date.now() };
+    }
+  }, []);
   const stopFallbackRef = useRef<number | null>(null);
   const clearStopFallback = useCallback(() => {
     if (stopFallbackRef.current !== null) {
@@ -1465,7 +1474,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           // follow it live until it finishes. The turn may already be saved
           // (it ends just after saving), so start from the history before it.
           runBaseRef.current = Array.isArray(res.data) && typeof run.history_len === 'number'
-            ? toChatMessages(parseChatEntries(res.data.slice(0, run.history_len)))
+            ? toChatMessages(parseChatEntries(res.data.slice(0, replayBoundary(res.data, run))))
             : history;
           setFollowSid(id);
           setWaiting(true);
@@ -1613,6 +1622,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     (event: { type: string; content?: string; action?: string; request_id?: string; session_id?: string; tool_name?: string; status?: string; tool_call_id?: string; params?: string; result?: string; artifacts?: ToolArtifact[] }) => {
       const sid = event.session_id;
       lastActivityRef.current = Date.now();
+      markTurnAck();
       // Drop only events that CARRY a mismatched id — untagged events (status,
       // transport errors) always belong to the active turn since switching is
       // disabled while streaming.
@@ -1794,7 +1804,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           break;
       }
     },
-    [appendToLastMessage, attachArtifactsToLatestUser, addMessage, addToolCall, resolveToolCall, attachFilesMade, markThinkingTime, markReplySaved, agentId, finishTurn, refetchConvos, showArtifact, showAppView, takeUnsent, followChatModel],
+    [appendToLastMessage, attachArtifactsToLatestUser, addMessage, addToolCall, resolveToolCall, attachFilesMade, markThinkingTime, markReplySaved, agentId, finishTurn, refetchConvos, showArtifact, showAppView, takeUnsent, followChatModel, markTurnAck],
   );
 
   // Open the stream once we know which agent to use (or that there are none),
@@ -1895,15 +1905,13 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // This page's own turn ended on the server but its last event never got
   // here (the stream dropped, the server restarted mid-turn, or an event
   // came in after the end and set the chat busy again): the page would
-  // show the agent working forever. Once the run poll misses the turn
-  // twice in a row, show the saved chat. A turn the poll never saw running
-  // (it was short, or the page was hidden) counts once it has been busy a
-  // while, so the server has had time to list it.
+  // show the agent working forever. Once two separate run polls miss the
+  // turn, show the saved chat. A turn the poll never saw running (it was
+  // short, or the page was hidden) counts once the server has had the turn
+  // a while (turnAckRef), so a message still uploading is left alone.
   const ownRunSeenRef = useRef<string | null>(null);
   const ownRunGoneRef = useRef(0);
-  const busySinceRef = useRef<number | null>(null);
-  if (!busy) busySinceRef.current = null;
-  else if (busySinceRef.current === null) busySinceRef.current = Date.now();
+  const countedPollRef = useRef<unknown>(null);
   useEffect(() => {
     const sid = activeSessionId;
     if (!sid || !busy || followSid) {
@@ -1916,8 +1924,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       ownRunGoneRef.current = 0;
       return;
     }
-    const busyFor = Date.now() - (busySinceRef.current ?? Date.now());
-    if (ownRunSeenRef.current !== sid && busyFor < UNSEEN_RUN_GRACE_MS) return;
+    if (countedPollRef.current === chatRuns) return; // the same poll, seen again
+    const ack = turnAckRef.current;
+    const ackedFor = ack && ack.gen === turnGenerationRef.current ? Date.now() - ack.at : -1;
+    if (ownRunSeenRef.current !== sid && ackedFor < UNSEEN_RUN_GRACE_MS) return;
+    countedPollRef.current = chatRuns;
     ownRunGoneRef.current += 1;
     if (ownRunGoneRef.current < 2) return;
     ownRunSeenRef.current = null;
@@ -2164,6 +2175,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         } else {
           await api.post('/agents/chat', payload);
         }
+        markTurnAck();
         // The pick went with it: the server keeps it from here.
         if ('model' in payload) modelEditedRef.current = false;
         window.setTimeout(() => void refreshRuns(), 600);
@@ -2180,7 +2192,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         return false;
       }
     },
-    [busy, question, postQuestionAction, steer, addMessage, clearStopFallback, editSource, finishTurn, isConnected, setIsStreaming, setMessages, rework, agentId, activeSessionId, streamId, refreshRuns, revokePreviewUrl, uploadError, draftRunsOn, setInput],
+    [busy, question, postQuestionAction, steer, addMessage, clearStopFallback, editSource, finishTurn, isConnected, setIsStreaming, setMessages, rework, agentId, activeSessionId, streamId, refreshRuns, revokePreviewUrl, uploadError, draftRunsOn, setInput, markTurnAck],
   );
 
   // A button on an agent's card was pressed: tell the agent, as a message.

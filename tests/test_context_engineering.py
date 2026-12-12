@@ -651,10 +651,11 @@ def _long_session(sid):
 def _clean_compactions():
     from cognitrix.sessions import base
 
-    for store in (base._COMPACTING, base._READY_COMPACTIONS, base._COMPACT_FAILED_AT):
+    stores = (base._COMPACTING, base._READY_COMPACTIONS, base._COMPACT_FAILED_AT, base._SIDE_USAGE)
+    for store in stores:
         store.clear()
     yield
-    for store in (base._COMPACTING, base._READY_COMPACTIONS, base._COMPACT_FAILED_AT):
+    for store in stores:
         store.clear()
 
 
@@ -771,3 +772,80 @@ async def test_folding_in_a_summary_moves_the_running_turns_history_boundary(mon
     finally:
         chat_runs.current_run.reset(token)
     assert run.history_len == len(session.chat)
+    # Until this turn's first save the stored history is the unfolded one:
+    # the page is told both, and the summary's start to tell them apart.
+    assert run.summary()['history_fold'] == {'before': 20, 'head': session.chat[0]['content'][:200]}
+
+
+@pytest.mark.asyncio
+async def test_background_summary_runs_apart_from_the_turn_and_its_usage_is_kept(monkeypatch, _clean_compactions):
+    # The summary is written after the turn: none of the turn's live state
+    # (its run, the CLI turn with its callbacks and session) may reach it,
+    # but who pays does, and the chat's totals get what it cost.
+    from cognitrix import usage
+    from cognitrix.providers import harness
+    from cognitrix.sessions import base
+    from cognitrix.sessions import runs as chat_runs
+
+    agent = Agent(name="A", llm=_llm(context_window=3000), system_prompt="sys")
+    session = _long_session("later-5")
+    seen = {}
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kw):
+        seen['run'] = chat_runs.current_run.get()
+        seen['turn'] = harness.turn.get()
+        seen['owner'] = usage.current_owner()
+        sink = usage.current_sink()
+        if sink is not None:
+            sink({'prompt_tokens': 30000, 'completion_tokens': 500})
+        r = LLMResponse()
+        r.add_chunk("summary")
+        return r
+
+    monkeypatch.setattr(
+        "cognitrix.providers.base.LLMManager.generate_response", staticmethod(fake_generate)
+    )
+    run = chat_runs.ChatRun(user_key="u", agent_id="a", session_id="later-5")
+    tokens = [chat_runs.current_run.set(run),
+              harness.turn.set(harness.TurnInfo(session_id='later-5', folders=(), host_process_mode=None)),
+              usage.set_owner('u1', 'a1')]
+    try:
+        session._compact_later(agent)
+    finally:
+        usage.reset_owner(tokens[2])
+        harness.turn.reset(tokens[1])
+        chat_runs.current_run.reset(tokens[0])
+    await base._COMPACTING["later-5"]
+    assert seen['run'] is None and seen['turn'] is None
+    assert seen['owner'] == {'user_id': 'u1', 'agent_id': 'a1'}
+    session.token_usage = {'models': {}}
+    assert session._take_compaction() is True
+    totals = session.token_usage['models']
+    assert sum(row['prompt_tokens'] for row in totals.values()) == 30000
+
+
+@pytest.mark.asyncio
+async def test_summary_usage_is_kept_even_when_the_summary_is_not_used(monkeypatch, _clean_compactions):
+    from cognitrix import usage
+    from cognitrix.sessions import base
+
+    agent = Agent(name="A", llm=_llm(context_window=3000), system_prompt="sys")
+    session = _long_session("later-6")
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kw):
+        usage.current_sink()({'prompt_tokens': 100, 'completion_tokens': 5})
+        r = LLMResponse()
+        r.add_chunk("summary")
+        return r
+
+    monkeypatch.setattr(
+        "cognitrix.providers.base.LLMManager.generate_response", staticmethod(fake_generate)
+    )
+    session._compact_later(agent)
+    await base._COMPACTING["later-6"]
+    session.chat[0] = _user("edited")  # the summary no longer fits
+    session.token_usage = {'models': {}}
+    assert session._take_compaction() is False
+    assert sum(row['prompt_tokens'] for row in session.token_usage['models'].values()) == 100
+    assert session._take_compaction() is False
+    assert sum(row['prompt_tokens'] for row in session.token_usage['models'].values()) == 100  # once

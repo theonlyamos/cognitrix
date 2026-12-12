@@ -1271,19 +1271,54 @@ def _spawn(argv: list[str], stdin_text: str | None, cwd: str, env_extra: dict[st
             except (OSError, ValueError):
                 pass
 
+    proc.exited = threading.Event()  # type: ignore[attr-defined]
+    # Set once the turn stops reading: the pipes are still drained to the end
+    # (so the CLI never blocks on a full pipe), but nothing goes to a loop
+    # that may have closed by then.
+    proc.detached = False  # type: ignore[attr-defined]
+
+    def post(item: str | None) -> None:
+        if proc.detached or loop.is_closed():  # type: ignore[attr-defined]
+            return
+        try:
+            loop.call_soon_threadsafe(queue.put_nowait, item)
+        except RuntimeError:  # the loop closed meanwhile
+            proc.detached = True  # type: ignore[attr-defined]
+
     def read_err() -> None:
-        for raw in proc.stderr:
-            if len(errors) < 200:
-                errors.append(raw.decode('utf-8', 'replace').rstrip())
+        try:
+            for raw in proc.stderr:
+                if len(errors) < 200:
+                    errors.append(raw.decode('utf-8', 'replace').rstrip())
+        except (OSError, ValueError):
+            pass
 
     def read_out() -> None:
-        for raw in proc.stdout:
-            loop.call_soon_threadsafe(queue.put_nowait, raw.decode('utf-8', 'replace'))
+        try:
+            for raw in proc.stdout:
+                post(raw.decode('utf-8', 'replace'))
+        except (OSError, ValueError):
+            pass
         proc.wait()
         with _live_lock:
             _live[:] = [(p, other) for p, other in _live if other is not proc]
         err_thread.join(timeout=5)
-        loop.call_soon_threadsafe(queue.put_nowait, None)
+        # Reaped: its pipes are let go of too, not only when the Popen is collected.
+        pipes = [proc.stdout] if err_thread.is_alive() else [proc.stdout, proc.stderr]
+        for pipe in pipes:
+            try:
+                if pipe is not None:
+                    pipe.close()
+            except (OSError, ValueError):
+                pass
+        try:
+            with proc.stdin_lock:  # type: ignore[attr-defined]
+                if proc.stdin is not None and not proc.stdin.closed:
+                    proc.stdin.close()
+        except (OSError, ValueError, AttributeError):
+            pass
+        proc.exited.set()  # type: ignore[attr-defined]
+        post(None)
 
     err_thread = threading.Thread(target=read_err, daemon=True)
     if stdin_text is not None:
@@ -1363,35 +1398,71 @@ def _stop(proc: subprocess.Popen) -> None:
 # session, stop hooks) before it is stopped.
 EXIT_GRACE_S = 60
 
-
+# CLIs that answered and are closing down, by chat. Each stays listed until
+# it has really exited (its reader thread sets ``proc.exited``), so every
+# caller waiting for it (the chat's next turn, its folder comparison) waits
+# on the same signal, and a cancelled waiter takes nobody's guard away.
 _EXITING: dict[str, subprocess.Popen] = {}
+_exiting_lock = threading.Lock()
+
+
+def _exited_event(proc: subprocess.Popen) -> threading.Event:
+    event = getattr(proc, 'exited', None)
+    if event is None:  # not started by _spawn
+        event = threading.Event()
+        if proc.poll() is not None:
+            event.set()
+        proc.exited = event  # type: ignore[attr-defined]
+    return event
+
+
+async def wait_exited(chat_id: str | None, timeout: float = EXIT_GRACE_S) -> bool:
+    """Wait up to ``timeout`` for the chat's closing CLI to exit. True when
+    none is closing (any more)."""
+    if not chat_id:
+        return True
+    with _exiting_lock:
+        proc = _EXITING.get(chat_id)
+    if proc is None:
+        return True
+    event = _exited_event(proc)
+    if event.is_set():
+        return True
+    return await asyncio.to_thread(event.wait, timeout)
 
 
 async def _wait_exited(chat_id: str | None) -> None:
-    prev = _EXITING.pop(chat_id, None) if chat_id else None
-    if prev is None or prev.poll() is not None:
-        return
-    try:
-        await asyncio.to_thread(prev.wait, EXIT_GRACE_S)
-    except subprocess.TimeoutExpired:
-        _stop(prev)
+    """Before a chat's next CLI starts: the last one has finished saving its
+    session, or is stopped."""
+    if not await wait_exited(chat_id, EXIT_GRACE_S):
+        with _exiting_lock:
+            proc = _EXITING.get(chat_id or '')
+        if proc is not None:
+            _stop(proc)
+            await asyncio.to_thread(_exited_event(proc).wait, 10)
 
 
 def _exit_later(proc: subprocess.Popen, chat_id: str | None = None) -> None:
     """Let a CLI that already answered exit on its own, off the turn."""
-    import threading
-
+    event = _exited_event(proc)
     if chat_id:
-        _EXITING[chat_id] = proc
+        with _exiting_lock:
+            _EXITING[chat_id] = proc
 
     def wait() -> None:
         try:
-            proc.wait(timeout=EXIT_GRACE_S)
-        except subprocess.TimeoutExpired:
-            logger.warning('A coding agent CLI was still running %ss after it answered; stopped it', EXIT_GRACE_S)
-            _stop(proc)
+            if not event.wait(EXIT_GRACE_S):
+                logger.warning('A coding agent CLI was still running %ss after it answered; stopped it',
+                               EXIT_GRACE_S)
+                _stop(proc)
+                event.wait(10)
         except Exception:  # noqa: BLE001
             _stop(proc)
+        finally:
+            if chat_id:
+                with _exiting_lock:
+                    if _EXITING.get(chat_id) is proc:
+                        del _EXITING[chat_id]
 
     threading.Thread(target=wait, name='cli-exit', daemon=True).start()
 
@@ -2128,6 +2199,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             if not task.done():
                 task.cancel()
         if proc is not None:
+            proc.detached = True  # type: ignore[attr-defined]  # this turn reads no more of it
             if answered and proc.poll() is None:
                 _exit_later(proc, chat_id)
             else:

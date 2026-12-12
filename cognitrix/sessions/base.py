@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import json
 import logging
 import re
@@ -62,9 +63,14 @@ MAX_READY_COMPACTIONS = 200
 _COMPACTING: dict[str, asyncio.Task] = {}
 _READY_COMPACTIONS: dict[str, tuple[int, str, str]] = {}
 _COMPACT_FAILED_AT: dict[str, float] = {}
+# Usage of background summaries, by chat: added to the chat's totals by its next turn.
+_SIDE_USAGE: dict[str, list[tuple[dict[str, Any], str, str]]] = {}
 # Work after the reply is written (files made, sandbox review) holds the
 # turn open under "Still working…": each step gets at most this long.
 AFTER_REPLY_STEP_TIMEOUT_S = 60.0
+# How long the folder comparison waits for a coding agent CLI that answered
+# to close down (its stop hooks may still write in the chat's folders).
+CLI_HOOKS_WAIT_S = 5.0
 BROWSER_LET_GO_TIMEOUT_S = 15.0
 
 
@@ -1012,19 +1018,41 @@ class Session(Model):
         ready = _READY_COMPACTIONS.get(key)
         if ready is not None and ready[0] == fold_count and ready[1] == fingerprint:
             return  # already written, waiting for the next turn
+        from cognitrix import usage as usage_log
+        owner = usage_log.current_owner()
+
+        def sink(counts: dict) -> None:
+            try:
+                provider, model = usage_log.current_model()
+            except Exception:
+                provider, model = '', ''
+            _SIDE_USAGE.setdefault(key, []).append((dict(counts), provider, model))
 
         async def run() -> None:
+            # A context of its own (see below): only who pays and where its
+            # usage is counted come from the chat.
+            if owner:
+                usage_log.set_owner(owner.get('user_id'), owner.get('agent_id'))
+            usage_log.set_sink(sink)
+            summary = ''
             try:
-                summary = await asyncio.wait_for(self._summarize_history(llm, prompt), COMPACT_TIMEOUT_S)
+                from cognitrix.providers.side import background_llm
+
+                # A coding agent CLI only runs inside a chat turn, with its
+                # tools and the chat's session: an API model writes this instead.
+                use, why = background_llm(llm)
+                if use is None:
+                    logger.warning("Compaction skipped: %s", why)
+                else:
+                    summary = await asyncio.wait_for(self._summarize_history(use, prompt), COMPACT_TIMEOUT_S)
             except asyncio.CancelledError:
                 raise
             except TimeoutError:
                 logger.warning("Compaction skipped: the summary took over %ss", COMPACT_TIMEOUT_S)
-                summary = ''
             except Exception:
                 logger.exception("History compaction failed; keeping history as-is")
-                summary = ''
             if not summary:
+                logger.warning("Compaction skipped: the summarizer returned no summary")
                 _COMPACT_FAILED_AT[key] = time.monotonic()
                 return
             _COMPACT_FAILED_AT.pop(key, None)
@@ -1032,26 +1060,39 @@ class Session(Model):
             while len(_READY_COMPACTIONS) > MAX_READY_COMPACTIONS:
                 _READY_COMPACTIONS.pop(next(iter(_READY_COMPACTIONS)))
 
-        task = asyncio.get_running_loop().create_task(run())
+        # A fresh context, not a copy of the turn's: the turn's live run,
+        # output, tool and approval callbacks, CLI session and attachments
+        # must not reach a call made after the turn ended.
+        task = asyncio.get_running_loop().create_task(run(), context=contextvars.Context())
         _COMPACTING[key] = task
         task.add_done_callback(lambda _t: _COMPACTING.pop(key, None))
 
     def _take_compaction(self) -> bool:
         """Fold in a summary written after the last turn, if there is one
-        and the history it summarizes is unchanged. Saved with this turn."""
+        and the history it summarizes is unchanged. Saved with this turn,
+        as is what the summary cost (counted whether it is used or not)."""
         key = str(getattr(self, 'id', '') or '')
-        ready = _READY_COMPACTIONS.pop(key, None) if key else None
+        if not key:
+            return False
+        from cognitrix.usage import chat as chat_usage
+        for counts, provider, model in _SIDE_USAGE.pop(key, []):
+            chat_usage.add_side(self, counts, provider, model)
+        ready = _READY_COMPACTIONS.pop(key, None)
         if ready is None:
             return False
         fold_count, fingerprint, summary = ready
+        before = len(self.chat or [])
         if not self._fold_history(fold_count, fingerprint, summary):
             return False
         # The running turn's run marks where saved history ends and this turn
-        # begins (a page reopening the chat replays the turn on top of it):
-        # it moves with the entries folded into the one summary.
+        # begins (a page reopening the chat replays the turn on top of it).
+        # Until this turn's first save the stored history is still unfolded,
+        # so the run gives both boundaries and the start of the summary: the
+        # page uses the one that matches the history it loaded.
         run = self._steering_run()
-        if run is not None:
-            run.history_len = max(0, int(run.history_len or 0) - (fold_count - 1))
+        if run is not None and int(run.history_len or 0) == before:
+            run.history_fold = {'before': before, 'head': str(self.chat[0].get('content') or '')[:200]}
+            run.history_len = len(self.chat)
         logger.info("Compacted session history: folded %s entries into a summary", fold_count)
         return True
 
@@ -2040,6 +2081,10 @@ class Session(Model):
         from cognitrix.file_changes import turns as _file_snapshots
         file_snapshot = None
         try:
+            # The chat's last CLI, closing down after its answer, has finished
+            # writing before this turn's baseline is taken.
+            from cognitrix.providers import harness as _harness
+            await _harness._wait_exited(str(self.id))
             file_snapshot = await _file_snapshots.start(self, agent, interface, tool_context, turn_folders,
                                                         inherited_folders, turn_sandbox, turn_device)
             while True:  # The loop now primarily handles tool calls, not initial message processing
@@ -2700,9 +2745,14 @@ class Session(Model):
             _access_mod.reset_grant_sink(access_token)
             if file_snapshot is not None:
                 try:
-                    # After the turn: its next turn and the changes view wait
-                    # for it (file_changes/turns.py settled), the reply doesn't.
-                    _file_snapshots.finish_later(file_snapshot)
+                    # A coding agent CLI that answered may still be closing
+                    # down (the turn no longer waits for it): its stop hooks
+                    # can still write, so they get a moment to be compared too.
+                    from cognitrix.providers import harness as _harness
+                    await _harness.wait_exited(str(self.id), CLI_HOOKS_WAIT_S)
+                    # Compared before the turn ends, so only what was there when
+                    # it ended counts as the agent's (Reject puts back nothing else).
+                    await asyncio.shield(_file_snapshots.finish(file_snapshot))
                 except Exception:
                     logger.debug('Could not compare the chat folders after the turn', exc_info=True)
             if turn_browser:

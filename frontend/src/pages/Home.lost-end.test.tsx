@@ -1,4 +1,5 @@
-import { act, render, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -26,10 +27,11 @@ const CHATS = vi.hoisted(() => [
   { id: 'c1', title: 'Plain chat', message_count: 2, kind: 'agent', agent_id: 'agent-1', team_id: null, updated_at: '2026-11-01T10:00:00Z' },
 ]);
 const apiGet = vi.hoisted(() => vi.fn().mockResolvedValue({ data: [] }));
+const apiPost = vi.hoisted(() => vi.fn().mockResolvedValue({ data: {} }));
 
 vi.mock('@/lib/api', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/lib/api')>(),
-  api: { get: apiGet, post: vi.fn().mockResolvedValue({ data: {} }), delete: vi.fn().mockResolvedValue({ data: {} }) },
+  api: { get: apiGet, post: apiPost, delete: vi.fn().mockResolvedValue({ data: {} }) },
 }));
 vi.mock('@/context/SessionContext', () => ({ useSession: () => ({ ...harness }) }));
 vi.mock('@/hooks/useResource', () => ({
@@ -61,6 +63,7 @@ describe('Home turn whose end never arrived', () => {
   let now = Date.parse('2026-12-12T12:00:00Z');
   beforeEach(() => {
     apiGet.mockReset().mockResolvedValue({ data: [] });
+    apiPost.mockReset().mockResolvedValue({ data: {} });
     harness.messages = [];
     harness.setIsStreaming.mockReset();
     localStorage.clear();
@@ -104,5 +107,26 @@ describe('Home turn whose end never arrived', () => {
     act(() => harness.setRuns!([{ ...run }]));
     act(() => harness.setRuns!([{ ...run }]));
     expect(chatLoads()).toBe(1);
+  });
+
+  it('leaves a message that is still uploading alone', async () => {
+    // The server lists the run only once it has the whole message.
+    apiPost.mockImplementation((path: string) => (path === '/agents/chat' ? new Promise(() => {}) : Promise.resolve({ data: {} })));
+    render(
+      <MemoryRouter initialEntries={['/home?chat=c1']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <Home />
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(chatLoads()).toBe(1));
+    const user = userEvent.setup();
+    await user.type(screen.getByRole('combobox', { name: 'Message the agent' }), 'Here is a big file{enter}');
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/agents/chat', expect.anything()));
+    harness.setIsStreaming.mockClear();
+    now += 20_000;
+    act(() => harness.setRuns!([]));
+    now += 15_000;
+    act(() => harness.setRuns!([]));
+    expect(chatLoads()).toBe(1);
+    expect(harness.setIsStreaming).not.toHaveBeenCalledWith(false);
   });
 });

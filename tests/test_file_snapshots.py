@@ -490,35 +490,29 @@ async def test_sandbox_commits_stay_listed_until_copied_back(db, tmp_path, monke
     assert ran == [(True, '/home/agent/work/proj')]
 
 
-async def test_comparison_after_the_turn_is_waited_on_by_the_next_turn_and_the_changes_view(db, tmp_path,
-                                                                                          monkeypatch):
-    # The turn no longer waits for its folder comparison (git over big
-    # folders showed "Still working…" under a finished reply); the next turn
-    # and the changes view do, so no change is missed.
-    import asyncio
+
+def test_several_folders_are_listed_side_by_side(tmp_path, monkeypatch):
+    # The end of every turn waits for this listing: two big repositories
+    # took their git time one after the other.
     import threading
+    import time
 
-    folder = tmp_path / 'work'
-    folder.mkdir()
-    (folder / 'a.txt').write_text('one\n', encoding='utf-8')
-    session = _session(folder)
-    snap = await turns.start(session, SimpleNamespace(id='a1'), 'web', ToolExecutionContext(user_id='u1'),
-                             _folder(folder), (), False, None)
-    _bump(folder / 'a.txt', 'two\n')
-    gate = threading.Event()
-    real = snapshots.finish
+    a, b = tmp_path / 'a', tmp_path / 'b'
+    a.mkdir()
+    b.mkdir()
+    (a / 'one.txt').write_text('1', encoding='utf-8')
+    (b / 'two.txt').write_text('2', encoding='utf-8')
+    real = snapshots.list_folder
+    inside = []
+    both = threading.Barrier(2, timeout=5)
 
-    def slow_finish(*args, **kwargs):
-        gate.wait(5)
-        return real(*args, **kwargs)
+    def slow(root, listing, refs=False):
+        inside.append(root)
+        both.wait()  # only passes when both folders are being listed at once
+        time.sleep(0.05)
+        real(root, listing, refs)
 
-    monkeypatch.setattr(snapshots, 'finish', slow_finish)
-    turns.finish_later(snap)  # returns at once
-    assert 's1' in turns._PENDING
-    waiting = asyncio.create_task(turns.settled('s1'))
-    await asyncio.sleep(0.05)
-    assert not waiting.done()
-    gate.set()
-    await waiting
-    assert 's1' not in turns._PENDING
-    assert 'a.txt' in _files(await service.chat_changes(session))
+    monkeypatch.setattr(snapshots, 'list_folder', slow)
+    listing = snapshots._listing([str(a), str(b)])
+    assert sorted(os.path.basename(p) for p in listing.files) == ['one.txt', 'two.txt']
+    assert listing.full

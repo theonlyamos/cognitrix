@@ -690,3 +690,38 @@ def test_messages_on_their_way_count_toward_the_inbox_limit():
     taken = run.reserve()
     run.finish({'type': 'turn_stopped', 'content': ''})
     assert len(run.unsent) == chat_runs.MAX_INBOX
+
+
+def test_a_closing_cli_is_one_shared_signal_reaped_and_quiet_after_the_loop_closes(workdir, fake_claude, tmp_path,
+                                                                                    monkeypatch):
+    # Waiters share one exit signal (a cancelled or second waiter takes no
+    # guard away), the registry lets go of it once it exits, its pipes are
+    # closed, and its reader posts nothing to the turn's loop once that closed.
+    import threading
+
+    monkeypatch.setenv('FAKE_EXIT_DELAY', '1.5')
+    errors = []
+    monkeypatch.setattr(threading, 'excepthook', lambda args: errors.append(args.exc_value))
+    folder = Folder(str(tmp_path), WRITE, 'work', True)
+    _shown, last = asyncio.run(_claude_turn(folder, [{'role': 'user', 'content': 'Build it'}],
+                                            StubSteer('Use the release build.'), wait_exit=False))
+    assert last.error is None, last.error
+    proc = h._EXITING['chat-1']
+    assert proc.poll() is None
+
+    async def two_waiters():
+        first = asyncio.create_task(h.wait_exited('chat-1', 10))
+        await asyncio.sleep(0.05)
+        first.cancel()  # a waiter that gives up
+        return await h.wait_exited('chat-1', 10)
+
+    assert asyncio.run(two_waiters()) is True
+    assert proc.exited.wait(5) and proc.poll() is not None
+    for _ in range(50):
+        if 'chat-1' not in h._EXITING:
+            break
+        import time
+        time.sleep(0.05)
+    assert 'chat-1' not in h._EXITING
+    assert proc.stdout.closed
+    assert not [e for e in errors if isinstance(e, RuntimeError)]

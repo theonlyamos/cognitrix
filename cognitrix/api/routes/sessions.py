@@ -1135,11 +1135,8 @@ async def get_chat_changes(
     """Files this chat's agent changed, as diffs, grouped by where they live
     (this computer, a paired PC, or the sandbox copy of a chat folder)."""
     from cognitrix.file_changes import service as changes
-    from cognitrix.file_changes import turns as change_turns
 
     _, session = await _load_authorized_session(session_id, ctx)
-    # The turn that just ended may still be comparing its folders.
-    await change_turns.settled(str(session.id), wait=30)
     return JSONResponse(await changes.chat_changes(session))
 
 
@@ -1164,10 +1161,8 @@ async def act_on_chat_changes(
     source), take that back, or put a
     change back as it was ("reject"). Answers with the changes as they are now."""
     from cognitrix.file_changes import service as changes
-    from cognitrix.file_changes import turns as change_turns
 
     _, session = await _load_authorized_session(session_id, ctx)
-    await change_turns.settled(str(session.id), wait=30)
     if body.action == 'reject' and ctx.api_key is not None:
         raise HTTPException(status_code=403, detail='Only you can put changes back, not an API key.')
     if body.action == 'unaccept' and not body.path:
