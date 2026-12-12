@@ -635,15 +635,65 @@ def test_codex_reasoning_summary_is_timed_from_its_item_start(monkeypatch):
     assert got[0].thought_done and got[0].thought_ms is None
 
 
-def test_antigravity_call_mcp_tool_for_a_lent_tool_is_cognitrix_own():
-    """Antigravity runs lazily loaded MCP tools through call_mcp_tool: a call to a
-    lent Cognitrix tool is answered yes (Cognitrix checks it when it runs)."""
-    params = {'toolCall': {'title': 'call_mcp_tool', 'kind': 'other',
-                           'rawInput': {'ServerName': 'cognitrix', 'ToolName': 'Run_Mcp_Tool', 'Arguments': {}}}}
-    assert rpc.acp_permission_call(params, frozenset({'Run_Mcp_Tool'}))[2] is True
-    other = {'toolCall': {'title': 'call_mcp_tool', 'kind': 'other',
-                          'rawInput': {'ServerName': 'someone-else', 'ToolName': 'Run_Mcp_Tool'}}}
-    assert rpc.acp_permission_call(other, frozenset({'Run_Mcp_Tool'}))[2] is False
+def _wrapper(server='cognitrix', tool='Lookup', kind='other', **extra):
+    return {'toolCall': {'toolCallId': 'w', 'title': 'call_mcp_tool', 'kind': kind,
+                         'rawInput': {'ServerName': server, 'ToolName': tool, 'Arguments': {'q': 'x'}, **extra}},
+            'options': [{'optionId': 'y', 'kind': 'allow_once'}, {'optionId': 'n', 'kind': 'reject_once'}]}
+
+
+async def _ask(key, params, lent=frozenset({'Lookup'})):
+    asked: list = []
+
+    async def approve(name, shown):
+        asked.append(name)
+        return False, 'no'
+
+    turn = rpc.AcpTurn(key=key, label=key, emit=lambda e: None, approve=approve, lent=lent, event_type=h.Event)
+    answer = await turn.on_request('session/request_permission', params)
+    return answer, asked
+
+
+@pytest.mark.asyncio
+async def test_antigravity_call_mcp_tool_on_a_lent_tool_needs_no_card():
+    answer, asked = await _ask('antigravity-cli', _wrapper())
+    assert asked == [] and answer['outcome']['optionId'] == 'y'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('key,params,lent', [
+    ('copilot-cli', _wrapper(), frozenset({'Lookup'})),            # not Antigravity
+    ('opencode', _wrapper(), frozenset({'Lookup'})),
+    ('antigravity-cli', _wrapper(server='other'), frozenset({'Lookup'})),
+    ('antigravity-cli', _wrapper(tool='Delete_All'), frozenset({'Lookup'})),  # not lent this turn
+    ('antigravity-cli', _wrapper(), frozenset()),                   # no bridge this turn
+    ('antigravity-cli', _wrapper(kind='read'), frozenset({'Lookup'})),
+    ('antigravity-cli', _wrapper(command='rm -rf x'), frozenset({'Lookup'})),
+    ('antigravity-cli', _wrapper(path='/etc/passwd'), frozenset({'Lookup'})),
+])
+async def test_other_calls_shaped_like_the_wrapper_still_ask(key, params, lent):
+    answer, asked = await _ask(key, params, lent)
+    assert asked and answer['outcome']['optionId'] == 'n'
+
+
+def test_antigravity_wrapper_cards_hide_success_but_keep_failures():
+    got: list = []
+    turn = rpc.AcpTurn(key='antigravity-cli', label='agy', emit=got.extend, approve=None,
+                       lent=frozenset({'Lookup'}), event_type=h.Event)
+
+    def update(**u):
+        turn.on_notification('session/update', {'sessionId': 'S', 'update': u})
+
+    raw = {'ServerName': 'cognitrix', 'ToolName': 'Lookup', 'Arguments': {'q': 'x'}}
+    update(sessionUpdate='tool_call', toolCallId='ok', title='call_mcp_tool', kind='other', status='pending',
+           rawInput=raw)
+    update(sessionUpdate='tool_call_update', toolCallId='ok', status='completed')
+    assert not [e for e in got if e.tool]  # the bridge shows this one itself
+    update(sessionUpdate='tool_call', toolCallId='bad', title='call_mcp_tool', kind='other', status='pending',
+           rawInput=raw)
+    update(sessionUpdate='tool_call_update', toolCallId='bad', status='failed',
+           content=[{'type': 'content', 'content': {'type': 'text', 'text': 'connection refused'}}])
+    cards = [e.tool for e in got if e.tool]
+    assert [(c['id'], c['status'], c['result']) for c in cards] == [('bad', 'error', 'connection refused')]
 
 
 def test_antigravity_tools_note_says_how_to_call_lazy_tools():
@@ -653,3 +703,13 @@ def test_antigravity_tools_note_says_how_to_call_lazy_tools():
     assert 'call_mcp_tool' in note and 'List_Mcp_Tools' in note and 'Run_Mcp_Tool' in note
     assert 'call_mcp_tool' not in tools_note('Claude Code', ['Read'], key='claude-code')
     assert 'Google Colab' not in tools_note('Antigravity CLI', ['Read'], key='antigravity-cli')
+
+
+def test_resumed_sessions_get_a_changed_tools_note_once():
+    from cognitrix.providers.harness import resend_tools_note
+
+    assert resend_tools_note('antigravity-cli', {'session': 's'}, 'd1')   # from before notes were tracked
+    assert not resend_tools_note('claude-code', {'session': 's'}, 'd1')
+    assert resend_tools_note('codex', {'session': 's', 'note': 'd0'}, 'd1')  # tools or wording changed
+    assert not resend_tools_note('antigravity-cli', {'session': 's', 'note': 'd1'}, 'd1')
+    assert not resend_tools_note('antigravity-cli', None, 'd1')

@@ -1,7 +1,7 @@
 import { useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
-import { defaultUrlTransform, type Components } from 'react-markdown';
+import { defaultUrlTransform, type Components, type UrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
 import { tr } from '@/lib/i18n';
@@ -26,28 +26,46 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   );
 }
 
-/** Keep file links so they can be shown as paths (the default empties them, which
- * made them open the chat page itself); everything else as react-markdown does. */
-function urlTransform(url: string): string {
-  return localFilePath(url) ? url : defaultUrlTransform(url);
-}
+/** Keep a file link's URL for the link component, which shows it as a path
+ * (the default empties it, so it opened the chat page itself). Every other
+ * URL, images' included, goes through react-markdown's usual filter. */
+const urlTransform: UrlTransform = (url, key, node) =>
+  key === 'href' && node.tagName === 'a' && localFilePath(url) ? url : defaultUrlTransform(url);
 
-/** A file on the agent's computer: the browser can't open it, so show the path and copy it on click. */
+/** A file on the agent's computer: the browser can't open it, so show the path and copy it on click.
+ * "Copied" shows only once the copy worked; otherwise the full path appears to select by hand. */
 function FilePathLink({ path, children }: { path: string; children?: ReactNode }) {
-  const [copied, setCopied] = useState(false);
+  const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const copy = async () => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('no clipboard');
+      await navigator.clipboard.writeText(path);
+      setState('copied');
+      setTimeout(() => setState('idle'), 1200);
+    } catch {
+      setState('failed');
+    }
+  };
   return (
-    <button
-      type="button"
-      title={copied ? tr('ui.markdownMessage.copied') : path}
-      onClick={() => {
-        void navigator.clipboard?.writeText(path);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1200);
-      }}
-      className="inline cursor-copy rounded bg-panel px-1 font-mono text-[0.9em] text-accent-ink hover:brightness-110"
-    >
-      {children}
-    </button>
+    <>
+      <button
+        type="button"
+        title={path}
+        onClick={() => void copy()}
+        className="inline cursor-copy rounded bg-panel px-1 font-mono text-[0.9em] text-accent-ink hover:brightness-110"
+      >
+        {children}
+      </button>
+      <span role="status" className={state === 'copied' ? 'ml-1 text-[0.85em] text-fg-dim' : 'sr-only'}>
+        {state === 'copied' ? tr('ui.markdownMessage.copied') : ''}
+      </span>
+      {state === 'failed' && (
+        <span className="ml-1 text-[0.85em] text-fg-dim">
+          {tr('ui.markdownMessage.copyFailed')}{' '}
+          <code className="select-all break-all">{path}</code>
+        </span>
+      )}
+    </>
   );
 }
 
