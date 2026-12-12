@@ -37,7 +37,9 @@ export default function AccountMenu({ collapsed, onNavigate }: { collapsed: bool
     const at = () => {
       const r = buttonRef.current?.getBoundingClientRect();
       if (!r) return;
-      setPlace({ left: r.left, bottom: window.innerHeight - r.top + 8, width: Math.max(r.width, 240) });
+      // Never taller than the room above the button: a short screen
+      // (a phone on its side) scrolls the menu instead of losing its top.
+      setPlace({ left: r.left, bottom: window.innerHeight - r.top + 8, width: Math.max(r.width, 240), maxHeight: Math.max(r.top - 16, 120) });
     };
     at();
     window.addEventListener('resize', at);
@@ -121,7 +123,7 @@ export default function AccountMenu({ collapsed, onNavigate }: { collapsed: bool
           role="menu"
           aria-label={t('nav.account')}
           style={place}
-          className="animate-rise fixed z-[60] rounded-lg border border-line bg-panel p-1.5 text-fg shadow-lg"
+          className="animate-rise fixed z-[60] overflow-y-auto overscroll-contain rounded-lg border border-line bg-panel p-1.5 text-fg shadow-lg"
         >
           <div className="px-2.5 pb-1.5 pt-1 leading-tight">
             <div className="truncate text-[13px] font-semibold">{user?.name || tr('ui.accountMenu.user')}</div>

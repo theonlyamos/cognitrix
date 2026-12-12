@@ -56,6 +56,39 @@ describe('InstallOffer', () => {
     expect(screen.getByText(/Add to Home Screen/)).toBeTruthy();
   });
 
+  it('sends a page open inside another iOS app to Safari first', async () => {
+    setUserAgent('Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Instagram 400.0');
+    resetInstallForTests();
+    render(<InstallOffer collapsed={false} />);
+    await userEvent.click(screen.getByText('Install app'));
+    expect(screen.getByText(/Open this page in Safari/)).toBeTruthy();
+  });
+
+  it('offers Add to Dock only from Safari 17 on a Mac', () => {
+    setUserAgent('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Safari/605.1.15');
+    resetInstallForTests();
+    const { unmount } = render(<InstallOffer collapsed={false} />);
+    expect(screen.queryByText('Install app')).toBeNull();
+    unmount();
+    setUserAgent('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.1 Safari/605.1.15');
+    resetInstallForTests();
+    render(<InstallOffer collapsed={false} />);
+    expect(screen.getByText('Install app')).toBeTruthy();
+  });
+
+  it('keeps keyboard focus inside the instructions', async () => {
+    setUserAgent('Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Mobile/15E148 Safari/604.1');
+    resetInstallForTests();
+    render(<><a href="/agents">Behind</a><InstallOffer collapsed={false} /></>);
+    await userEvent.click(screen.getByText('Install app'));
+    const dialog = screen.getByRole('dialog', { name: 'Install Cognitrix' });
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Close' }));
+    await userEvent.tab({ shift: true });
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    await userEvent.tab();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+  });
+
   it('never shows in the desktop app', () => {
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
     try {

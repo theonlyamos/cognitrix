@@ -45,13 +45,26 @@ export function isStandalone(): boolean {
   return mq('(display-mode: standalone)') || mq('(display-mode: minimal-ui)') || mq('(display-mode: window-controls-overlay)');
 }
 
-/** Safari on iPhone/iPad (any iOS browser uses WebKit and adds from Share) or Safari on a Mac. */
-export function isAppleSafari(): boolean {
-  if (typeof navigator === 'undefined') return false;
-  if (isIOS()) return true;
+/**
+ * How an Apple browser adds a site as an app, where it can:
+ * - ios: a browser on iPhone/iPad (Safari, and the others since iOS 16.4) adds from Share.
+ * - ios-embedded: a page inside another app (mail, chat, social apps) has no
+ *   Share button for this; it has to be opened in Safari first.
+ * - mac: Safari 17 or later (macOS Sonoma) has File > Add to Dock.
+ * Older Safari on a Mac can't install a site, so it gets nothing.
+ */
+export type AppleInstall = 'ios' | 'ios-embedded' | 'mac';
+
+export function appleInstall(): AppleInstall | null {
+  if (typeof navigator === 'undefined') return null;
   const ua = navigator.userAgent;
+  if (isIOS()) return /Safari\//.test(ua) ? 'ios' : 'ios-embedded';
   // Safari on a Mac: Safari in the UA without Chrome/Chromium/Edge/Firefox markers.
-  return /Macintosh/.test(ua) && /Safari\//.test(ua) && !/(Chrome|Chromium|CriOS|Edg|FxiOS|Firefox|OPR)\//.test(ua);
+  if (/Macintosh/.test(ua) && /Safari\//.test(ua) && !/(Chrome|Chromium|CriOS|Edg|FxiOS|Firefox|OPR)\//.test(ua)) {
+    const version = Number(/Version\/(\d+)/.exec(ua)?.[1] ?? 0);
+    return version >= 17 ? 'mac' : null;
+  }
+  return null;
 }
 
 export function isIOS(): boolean {
@@ -63,7 +76,7 @@ function computeState(): InstallState {
   if (typeof window === 'undefined' || isDesktop()) return 'unsupported';
   if (justInstalled || isStandalone()) return 'installed';
   if (deferred) return 'available';
-  if (isAppleSafari()) return 'manual';
+  if (appleInstall()) return 'manual';
   return 'unsupported';
 }
 
@@ -81,6 +94,8 @@ export function listenForInstall(): void {
   if (typeof window === 'undefined' || isDesktop()) return;
   window.addEventListener('beforeinstallprompt', (event) => {
     // Keep the browser's own mini bar quiet; our button opens the dialog.
+    // Every screen has one: the sidebar (row, phone icon, account menu) and
+    // chill mode's top bar.
     event.preventDefault();
     deferred = event as BeforeInstallPromptEvent;
     emit();

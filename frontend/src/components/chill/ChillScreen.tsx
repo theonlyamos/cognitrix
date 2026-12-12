@@ -15,6 +15,7 @@ import { SentQuotes } from '@/components/SelectionReply';
 import { splitQuotes } from '@/lib/quoteReply';
 import { splitPage } from '@/lib/pageContent';
 import { SentPageCard } from '@/components/SentPageCard';
+import { InstallIconButton } from '@/components/InstallCognitrix';
 
 const MarkdownMessage = lazy(() => import('@/components/MarkdownMessage'));
 
@@ -125,6 +126,8 @@ function ChatHistory({ chats, activeChatId, onOpenChat, onNewChat }: Pick<ChillS
         className="chill-glass grid h-11 w-11 place-items-center rounded-xl text-fg-dim transition-colors hover:text-fg md:h-9 md:w-9">
         <History size={17} aria-hidden />
       </button>
+      {/* Chill mode has no sidebar, so its install offer lives here. */}
+      <InstallIconButton className="chill-glass grid h-11 w-11 place-items-center rounded-xl text-accent-ink transition-colors hover:text-fg md:h-9 md:w-9" />
       {open && (
         <div className="animate-rise absolute right-0 top-full z-50 mt-2 w-[min(320px,calc(100vw-24px))] overflow-hidden rounded-xl border border-line bg-panel shadow-lg">
           <div className="border-b border-line px-3 py-2 text-[12px] font-medium text-fg-dim">{tr('ui.chill.earlierChats')}</div>

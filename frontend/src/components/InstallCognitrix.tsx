@@ -1,8 +1,8 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { Download, Share, SquarePlus, X } from 'lucide-react';
+import { Compass, Download, Share, SquarePlus, X } from 'lucide-react';
 import { tr } from '@/lib/i18n';
-import { dismissInstall, isIOS, promptInstall, useInstall } from '@/lib/install';
+import { appleInstall, dismissInstall, promptInstall, useInstall } from '@/lib/install';
 import { cn } from '@/lib/utils';
 
 /**
@@ -22,10 +22,14 @@ export function useInstallAction() {
   return { state, dismissed, canInstall, start, dialog };
 }
 
+const FOCUSABLE = 'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 function InstallHowTo({ onClose }: { onClose: () => void }) {
   const titleId = useId();
   const closeRef = useRef<HTMLButtonElement>(null);
-  const phone = isIOS();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const kind = appleInstall();
+  const phone = kind !== 'mac';
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     closeRef.current?.focus();
@@ -33,12 +37,33 @@ function InstallHowTo({ onClose }: { onClose: () => void }) {
     document.addEventListener('keydown', onKey);
     return () => {
       document.removeEventListener('keydown', onKey);
-      previous?.focus?.();
+      // Back to what opened it, when that is still on screen (a menu item
+      // that closed is not).
+      if (previous?.isConnected && previous.getClientRects().length) previous.focus();
     };
   }, [onClose]);
 
+  // A modal: Tab and Shift+Tab stay inside it.
+  const trapTab = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== 'Tab') return;
+    const controls = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? []);
+    const first = controls[0];
+    const last = controls[controls.length - 1];
+    if (!first || !last) return;
+    const inside = dialogRef.current?.contains(document.activeElement);
+    if (e.shiftKey && (document.activeElement === first || !inside)) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && (document.activeElement === last || !inside)) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+
+  const openInSafari = { icon: <Compass className="h-4 w-4" aria-hidden="true" />, text: tr('ui.installApp.iosStepOpenSafari') };
   const steps: { icon: ReactNode; text: string }[] = phone
     ? [
+      ...(kind === 'ios-embedded' ? [openInSafari] : []),
       { icon: <Share className="h-4 w-4" aria-hidden="true" />, text: tr('ui.installApp.iosStepShare') },
       { icon: <SquarePlus className="h-4 w-4" aria-hidden="true" />, text: tr('ui.installApp.iosStepAdd') },
       { icon: <Download className="h-4 w-4" aria-hidden="true" />, text: tr('ui.installApp.iosStepConfirm') },
@@ -51,14 +76,22 @@ function InstallHowTo({ onClose }: { onClose: () => void }) {
   return createPortal(
     <div
       className="fixed inset-0 z-[74] flex items-end justify-center bg-[rgba(5,6,7,.6)] p-4 sm:items-center"
-      style={{ paddingBottom: 'max(1rem, env(safe-area-inset-bottom))' }}
+      style={{
+        paddingTop: 'max(1rem, env(safe-area-inset-top))',
+        paddingBottom: 'max(1rem, env(safe-area-inset-bottom))',
+        paddingLeft: 'max(1rem, env(safe-area-inset-left))',
+        paddingRight: 'max(1rem, env(safe-area-inset-right))',
+      }}
       onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}
     >
+      {/* Never taller than the screen: a phone on its side scrolls the steps. */}
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="animate-rise w-[400px] max-w-full rounded-2xl border border-line bg-panel p-5 text-fg shadow-panel"
+        onKeyDown={trapTab}
+        className="animate-rise max-h-full w-[400px] max-w-full overflow-y-auto overscroll-contain rounded-2xl border border-line bg-panel p-5 text-fg shadow-panel"
       >
         <div className="flex items-start gap-3">
           <span className="grid h-10 w-10 flex-none place-items-center rounded-xl bg-accent text-accent-foreground">
@@ -67,7 +100,7 @@ function InstallHowTo({ onClose }: { onClose: () => void }) {
           <div className="min-w-0 flex-1">
             <h2 id={titleId} className="text-[17px] font-semibold leading-tight">{tr('ui.installApp.howToTitle')}</h2>
             <p className="mt-1 text-[13.5px] leading-relaxed text-fg-dim">
-              {phone ? tr('ui.installApp.howToIntroPhone') : tr('ui.installApp.howToIntroMac')}
+              {kind === 'ios-embedded' ? tr('ui.installApp.howToIntroEmbedded') : phone ? tr('ui.installApp.howToIntroPhone') : tr('ui.installApp.howToIntroMac')}
             </p>
           </div>
           <button
@@ -106,7 +139,7 @@ function InstallHowTo({ onClose }: { onClose: () => void }) {
  * On phones the drawer has no room to spare above the account button, so the
  * offer is an icon beside the notifications bell instead.
  */
-export function InstallIconButton({ onNavigate }: { onNavigate?: () => void }) {
+export function InstallIconButton({ onNavigate, className }: { onNavigate?: () => void; className?: string }) {
   const { canInstall, start, dialog } = useInstallAction();
   if (!canInstall) return dialog;
   const label = tr('ui.installApp.installApp');
@@ -117,7 +150,7 @@ export function InstallIconButton({ onNavigate }: { onNavigate?: () => void }) {
         onClick={() => { start(); onNavigate?.(); }}
         aria-label={label}
         title={label}
-        className="grid h-11 w-11 flex-none place-items-center rounded-lg text-accent-ink transition-colors hover:bg-panel-2 md:hidden"
+        className={className ?? 'grid h-11 w-11 flex-none place-items-center rounded-lg text-accent-ink transition-colors hover:bg-panel-2 md:hidden'}
       >
         <Download className="h-[18px] w-[18px]" strokeWidth={1.9} aria-hidden="true" />
       </button>
