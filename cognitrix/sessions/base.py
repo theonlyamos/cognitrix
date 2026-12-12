@@ -2154,6 +2154,9 @@ class Session(Model):
                                 record_history, turn_sandbox, browser_turn, shown_text,
                                 browser_offer=browser_offer, turn_device=turn_device),
                             show_tool=self._cli_tool_cards(agent, interface, output, record_history, shown_text),
+                            show_status=(
+                                (lambda text: output({'type': 'status', 'content': text}))
+                                if interface in ('web', 'ws', 'task') else None),
                             works_elsewhere=(
                                 str(turn_device.get('name') or 'your paired computer')
                                 if isinstance(turn_device, dict) and turn_device
