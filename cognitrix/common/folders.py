@@ -178,6 +178,8 @@ def is_blocked(path: Path) -> bool:
         return False
     if _inside(path, Path(os.path.normcase(str(apps_root())))):
         return False
+    if _inside(path, Path(os.path.normcase(str(_repos_root())))):
+        return False  # project repository checkouts: only a chat's own are listed (with_repo_folders)
     for blocked in blocked_paths():
         b = Path(os.path.normcase(str(blocked)))
         # Blocked if the path is inside a blocked location, or would contain
@@ -432,6 +434,8 @@ def validate_folder(
         raise FolderError(f"'{raw}' is not a folder on this machine")
     if is_blocked(resolved):
         raise FolderError(f"'{raw}' is a protected location and can't be used")
+    if _inside(_norm(resolved), _norm(_repos_root())):
+        raise FolderError(f"'{raw}' is a project's repository checkout. Agents get their own with Open Project Repo.")
     own_scratch = scratch is not None and _norm(resolved) == _norm(Path(scratch).resolve())
     if not own_scratch and _inside(_norm(resolved), _norm(workspaces_root())):
         raise FolderError(f"'{raw}' is another chat's private folder")
@@ -530,10 +534,42 @@ def legacy_default_folders() -> tuple[Folder, ...]:
 # ---------------------------------------------------------------------------
 
 def active_folders() -> tuple[Folder, ...]:
-    """This turn's folders, plus the shared apps folder every agent can write to."""
+    """This turn's folders, plus the shared apps folder every agent can write to
+    and this chat's own checkouts of its project's repositories."""
     from cognitrix.tools.utils import current_execution_context
     folders = current_execution_context().folders
-    return with_apps_folder(tuple(folders) if folders else legacy_default_folders())
+    return with_repo_folders(with_apps_folder(tuple(folders) if folders else legacy_default_folders()))
+
+
+def _repos_root() -> Path:
+    from cognitrix.projects.repos import repos_root
+    return repos_root()
+
+
+def with_repo_folders(folders: Iterable[Folder]) -> tuple[Folder, ...]:
+    """``folders`` plus the worktrees Open Project Repo made for this chat on
+    this computer (projects/repos.py). Worked out from the turn's own project
+    and chat, never stored, so no other chat's checkout can be reached."""
+    folders = tuple(folders)
+    from cognitrix.tools.utils import current_execution_context
+    ctx = current_execution_context()
+    if getattr(ctx, 'device_host', False) or ctx.restricted or not ctx.session_id:
+        return folders
+    try:
+        from cognitrix.projects.context import get as turn_project
+        from cognitrix.projects.repos import host_folders
+        project = turn_project()
+        if project is None or not project.repos:
+            return folders
+        trees = host_folders(project.id, ctx.session_id)
+    except Exception:
+        return folders
+    if not trees:
+        return folders
+    have = {_norm(f.root) for f in folders}
+    access = READ if getattr(ctx, 'read_only', False) else WRITE
+    extra = tuple(Folder(str(t), access, t.name, False) for t in trees if _norm(t) not in have)
+    return folders + extra
 
 
 def primary_folder() -> Path:

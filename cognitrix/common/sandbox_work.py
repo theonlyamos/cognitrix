@@ -558,7 +558,13 @@ class SandboxWork:
         base = {**cognitrix_cli_env(), **self._main_assistant_env()} if runs_cognitrix(command) else {}
         # A plan sign-in in the call's env: nothing the person saved, nor the
         # computer's own environment, may win over it.
-        merged = self.hide_keys(without_competing({**base, **sandbox_env(self.user_id), **(env or {})}))
+        # A project with GitHub repositories: git and gh are signed in (projects/repos.py).
+        try:
+            from cognitrix.projects.repos import sandbox_env as _repo_env
+            repo = _repo_env(self.user_id)
+        except Exception:
+            repo = {}
+        merged = self.hide_keys(without_competing({**base, **sandbox_env(self.user_id), **repo, **(env or {})}))
         drop = competing_for(env or {})
         # Codex's sign-in file: there only while the command runs.
         before, after = files_script(env or {})

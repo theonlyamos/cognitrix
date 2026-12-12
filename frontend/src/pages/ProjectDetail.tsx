@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
-  Box as BoxIcon, Brain, Library as LibraryIcon, ChevronDown, ChevronLeft, ChevronRight, FileDiff, GitPullRequest, Home as HomeIcon, ListChecks,
+  Box as BoxIcon, Brain, Library as LibraryIcon, ChevronDown, ChevronLeft, ChevronRight, FileDiff, FolderGit2, GitPullRequest, Home as HomeIcon, ListChecks,
   MessageCircle, Monitor as PcIcon, Plus, Settings as SettingsIcon, Users,
 } from 'lucide-react';
 import { api, errorMessage } from '@/lib/api';
@@ -522,6 +522,12 @@ function OverviewTab({ project, chats, waiting, changes, memories, loadError, on
             {(project.computer && project.computer !== 'sandbox' ? project.pc_folders : project.folders.map((f) => f.path)).slice(0, 4).map((path) => (
               <p key={path} className="truncate font-mono text-[11px] text-fg-dim" title={path}>{path}</p>
             ))}
+            {(project.repos ?? []).slice(0, 4).map((r) => (
+              <a key={r.repo} href={`https://github.com/${r.repo}`} target="_blank" rel="noreferrer"
+                className="flex items-center gap-1.5 truncate font-mono text-[11px] text-fg-dim hover:text-fg" title={r.repo}>
+                <FolderGit2 className="h-3 w-3 flex-none" aria-hidden />{r.repo}
+              </a>
+            ))}
           </div>
         </Card>
       </div>
@@ -797,6 +803,7 @@ const SETTINGS_SECTIONS: { id: FieldsSection; label: () => string }[] = [
   { id: 'instructions', label: () => tr('ui.projects.secInstructions') },
   { id: 'agents', label: () => tr('ui.projects.secAgents') },
   { id: 'computer', label: () => tr('ui.projects.secComputer') },
+  { id: 'repos', label: () => tr('ui.projects.repos') },
   { id: 'knowledge', label: () => tr('ui.projects.secKnowledge') },
 ];
 
@@ -805,7 +812,7 @@ function SettingsTab({ project, options, onSaved, onDeleted }: {
 }) {
   const initial = (): ProjectInput => ({
     name: project.name, description: project.description, instructions: project.instructions, color: project.color ?? '',
-    agents: project.agents, folders: project.folders, knowledge: project.knowledge, computer: project.computer ?? '',
+    agents: project.agents, folders: project.folders, repos: project.repos ?? [], knowledge: project.knowledge, computer: project.computer ?? '',
     pc_folders: project.pc_folders, use_account_memory: project.use_account_memory, watch_prs: project.watch_prs ?? true,
   });
   const [value, setValue] = useState<ProjectInput>(initial);

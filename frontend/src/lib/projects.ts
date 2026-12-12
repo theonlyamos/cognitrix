@@ -35,6 +35,27 @@ export interface ProjectWaiting {
   project_id?: string;
 }
 
+/** A GitHub repository connected to a project (cognitrix/projects/repos.py). */
+export interface ProjectRepo {
+  /** owner/name */
+  repo: string;
+  /** Base branch for new work; '' = the repository's default branch. */
+  branch: string;
+  default_branch?: string;
+  private?: boolean;
+  can_push?: boolean;
+}
+
+/** One of the person's GitHub repositories, for the picker. */
+export interface GithubRepoChoice {
+  repo: string;
+  description: string;
+  default_branch: string;
+  private: boolean;
+  can_push: boolean;
+  pushed_at: string;
+}
+
 export interface ProjectTask {
   id: string;
   title: string;
@@ -49,6 +70,8 @@ export interface Project {
   color: string | null;
   agents: string[];
   folders: WorkFolder[];
+  /** GitHub repositories agents in the project work on. */
+  repos?: ProjectRepo[];
   knowledge: string[];
   computer: ProjectComputer;
   pc_folders: string[];
@@ -89,7 +112,7 @@ export interface ProjectChanges {
 }
 
 export type ProjectInput = Partial<Pick<Project,
-  'name' | 'description' | 'instructions' | 'color' | 'agents' | 'folders' | 'knowledge' | 'computer' |
+  'name' | 'description' | 'instructions' | 'color' | 'agents' | 'folders' | 'repos' | 'knowledge' | 'computer' |
   'pc_folders' | 'use_account_memory' | 'watch_prs' | 'pinned' | 'archived'>>;
 
 export const PROJECT_COLORS = ['blue', 'green', 'amber', 'red', 'violet', 'teal', 'pink', 'slate'] as const;
@@ -128,6 +151,21 @@ export async function createProject(input: ProjectInput): Promise<Project> {
 export async function updateProject(id: string, input: ProjectInput): Promise<Project> {
   const { data } = await api.patch<Project>(`/projects/${id}`, input);
   return data;
+}
+
+/** The person's GitHub repositories (recently pushed first); connected=false when GitHub isn't connected. */
+export async function listGithubRepos(): Promise<{ connected: boolean; repos: GithubRepoChoice[] }> {
+  const { data } = await api.get<{ connected: boolean; repos: GithubRepoChoice[] }>('/projects/github/repos');
+  return { connected: Boolean(data?.connected), repos: data?.repos ?? [] };
+}
+
+/** owner/name from owner/name, a github.com link or a git@ address; '' when it isn't one. */
+export function parseRepo(text: string): string {
+  const raw = text.trim();
+  const m = raw.match(/^(?:https?:\/\/)?(?:www\.)?github\.com[/:]([\w.-]+)\/([\w.-]+?)(?:\.git)?(?:\/.*)?$/i)
+    || raw.match(/^git@github\.com:([\w.-]+)\/([\w.-]+?)(?:\.git)?$/i)
+    || raw.match(/^([\w.-]+)\/([\w.-]+?)(?:\.git)?$/);
+  return m ? `${m[1]}/${m[2]}` : '';
 }
 
 export async function deleteProject(id: string, deleteChats = false): Promise<void> {

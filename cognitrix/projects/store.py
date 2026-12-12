@@ -5,6 +5,7 @@ up for another. Only the owner may change a project.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import UTC, datetime
 from pathlib import Path
@@ -100,6 +101,16 @@ async def clean_knowledge(user_id: str, value: Any) -> list[str]:
     return [c for c in dict.fromkeys(wanted) if c in mine]
 
 
+async def clean_repos(user_id: str, value: Any, known: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """The project's GitHub repositories, checked with GitHub (projects/repos.py)."""
+    from cognitrix.projects import repos
+
+    try:
+        return await repos.verify(user_id, repos.clean_repos(value), known)
+    except repos.RepoError as exc:
+        raise ProjectError(exc.code, exc.message, exc.status) from None
+
+
 async def clean_computer(user_id: str, value: Any) -> str:
     computer = str(value or '').strip()
     if computer in ('', 'sandbox'):
@@ -149,6 +160,7 @@ async def create(user_id: str, data: dict[str, Any]) -> Project:
         color=color if color in COLORS else '',
         agents=clean_agents(data.get('agents')),
         folders=folders,
+        repos=await clean_repos(user_id, data.get('repos')),
         knowledge=await clean_knowledge(user_id, data.get('knowledge')),
         computer=await clean_computer(user_id, data.get('computer')),
         pc_folders=[str(p) for p in (data.get('pc_folders') or []) if str(p or '').strip()][:20],
@@ -180,6 +192,8 @@ async def update(row: Project, data: dict[str, Any]) -> Project:
         changes['agents'] = clean_agents(data.get('agents'))
     if 'folders' in data:
         changes['folders'] = clean_folders(data.get('folders'))
+    if 'repos' in data:
+        changes['repos'] = await clean_repos(row.user_id, data.get('repos'), list(getattr(row, 'repos', None) or []))
     if 'knowledge' in data:
         changes['knowledge'] = await clean_knowledge(row.user_id, data.get('knowledge'))
     if 'computer' in data:
@@ -223,6 +237,12 @@ async def delete(row: Project, *, delete_chats: bool = False) -> int:
     except Exception:
         logger.debug('Could not remove project memories', exc_info=True)
     await Project.delete_many({'id': row.id})
+    try:
+        from cognitrix.projects.repos import remove_project
+
+        await asyncio.to_thread(remove_project, row.id)
+    except Exception:
+        logger.debug('Could not remove the project repositories', exc_info=True)
     return len(sessions)
 
 
@@ -291,6 +311,7 @@ def view(row: Project, extra: dict[str, Any] | None = None) -> dict[str, Any]:
         'color': row.color or None,
         'agents': list(row.agents or []),
         'folders': list(row.folders or []),
+        'repos': list(getattr(row, 'repos', None) or []),
         'knowledge': list(row.knowledge or []),
         'computer': row.computer or None,
         'pc_folders': list(row.pc_folders or []),

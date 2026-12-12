@@ -1752,6 +1752,27 @@ class Session(Model):
             except Exception:
                 logger.debug('sandbox tools unavailable', exc_info=True)
 
+        # A project with GitHub repositories: every agent in it can open its own
+        # checkout and push it (cognitrix/projects/repos.py), and git/gh in the
+        # sandbox are signed in with the person's GitHub connection.
+        if interface in ('web', 'ws', 'task') and not getattr(tool_context, 'restricted', False):
+            try:
+                from cognitrix.projects.context import get as _repo_project
+                _rp = _repo_project()
+                if _rp is not None and _rp.repos:
+                    from cognitrix.projects.repos import prime_token
+                    from cognitrix.tools.base import ToolManager
+                    from cognitrix.tools.project_repos import TOOL_NAMES as _REPO_TOOLS
+                    _repo_owner = getattr(tool_context, 'user_id', None) or self.user_id
+                    await prime_token(_repo_owner)
+                    have = {str(getattr(t, 'name', '')).lower() for t in agent.tools}
+                    extra = [t for t in (ToolManager.get_by_name(n) for n in _REPO_TOOLS)
+                             if t is not None and t.name.lower() not in have]
+                    if extra:
+                        agent = agent.model_copy(update={'tools': [*agent.tools, *extra]})
+            except Exception:
+                logger.debug('Project repository tools unavailable', exc_info=True)
+
         # The person's own linked browser, when this chat doesn't already work in one:
         # the window tools follow the agent into its tabs by themselves (cognitrix/browser/act.py,
         # ``route``). It is the browser to use when the agents' sandboxed computer is off or the

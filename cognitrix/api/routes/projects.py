@@ -6,8 +6,10 @@ Browser sessions only.
     GET    /projects                         the person's projects (?archived=true for archived ones),
                                              each with chats, last_active, running and waiting counts
     POST   /projects                         create {name, description?, instructions?, color?, agents?,
-                                             folders?, knowledge?, computer?, pc_folders?, use_account_memory?,
-                                             watch_prs?}
+                                             folders?, repos?, knowledge?, computer?, pc_folders?,
+                                             use_account_memory?, watch_prs?}
+                                             repos: [{repo: 'owner/name' or a GitHub link, branch?}], checked
+                                             with GitHub (projects/repos.py)
     GET    /projects/{id}                    one project with its chats (each with a state) and tasks,
                                              plus waiting: approvals and questions its chats are waiting on
     PATCH  /projects/{id}                    change any of the fields above, pinned, archived
@@ -20,6 +22,9 @@ Browser sessions only.
     POST   /projects/{id}/memories           add one {content}
     GET    /projects/{id}/changes            file changes across the project's chats
     GET    /projects/{id}/pull-requests      pull requests watched from the project's chats and tasks
+    GET    /projects/github/repos            the person's GitHub repositories for the picker (?q=)
+                                             {connected, repos: [{repo, description, default_branch, private,
+                                             can_push, pushed_at}]}
 """
 from __future__ import annotations
 
@@ -65,6 +70,7 @@ class ProjectBody(BaseModel):
     color: str | None = None
     agents: list[str] | None = None
     folders: list[dict[str, Any]] | None = None
+    repos: list[dict[str, Any] | str] | None = None
     knowledge: list[str] | None = None
     computer: str | None = None
     pc_folders: list[str] | None = None
@@ -276,6 +282,16 @@ async def create_project(body: ProjectBody, ctx: AuthContext = Depends(jwt_only)
     except ProjectError as exc:
         raise _error(exc) from None
     return store.view(row, {'chats': 0, 'last_active': ''})
+
+
+@projects_api.get('/github/repos')
+async def github_repos(q: str = '', ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    from cognitrix.projects import repos
+
+    try:
+        return await repos.list_github_repos(_owner(ctx), q)
+    except repos.RepoError as exc:
+        raise HTTPException(status_code=exc.status, detail={'code': exc.code, 'message': exc.message}) from None
 
 
 @projects_api.get('/{project_id}')

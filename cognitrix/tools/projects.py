@@ -264,6 +264,22 @@ async def _computer_name(user_key: str, computer: str) -> str:
     return f'paired computer {computer}'
 
 
+def _repo_items(value: Any) -> list[dict[str, Any]]:
+    """owner/name, links, or owner/name@branch, as the store takes them."""
+    from cognitrix.projects.repos import RepoError, clean_branch, parse_repo
+
+    out: list[dict[str, Any]] = []
+    for ref in _list(value):
+        branch = ''
+        if '@' in ref and not ref.startswith('git@'):
+            ref, branch = ref.rsplit('@', 1)
+        try:
+            out.append({'repo': parse_repo(ref), 'branch': clean_branch(branch)})
+        except RepoError as exc:
+            raise ProjectToolError(exc.code, exc.message) from None
+    return out
+
+
 def _folder_line(folder: dict[str, Any]) -> str:
     return f"{folder.get('path')}" + (' (primary)' if folder.get('primary') else '')
 
@@ -277,6 +293,10 @@ async def _describe(user_key: str, row: Any, *, full: bool = False) -> str:
     lines.append('Agents: ' + (', '.join(agents) + ' (the first is the default for new chats)' if agents else 'none'))
     folders = list(row.folders or [])
     lines.append('Folders: ' + ('; '.join(_folder_line(f) for f in folders) if folders else 'none'))
+    repos = [r for r in getattr(row, 'repos', None) or [] if isinstance(r, dict)]
+    if repos:
+        lines.append('GitHub repositories: ' + ', '.join(
+            f"{r.get('repo')} (base {r.get('branch') or r.get('default_branch') or 'main'})" for r in repos))
     lines.append(f'Computer: {await _computer_name(user_key, row.computer)}')
     if row.pc_folders:
         lines.append('Paired computer folders used: ' + '; '.join(row.pc_folders))
@@ -388,7 +408,8 @@ async def create_project(name: str, description: str = '', instructions: str = '
                          teams: list[str] | None = None, folders: list[str] | None = None,
                          folder_access: str = 'write', computer: str = 'sandbox', knowledge: list[str] | None = None,
                          color: str = '', use_account_memory: bool = True, watch_prs: bool = True,
-                         read_instructions: bool = True, *, parent=None) -> ToolOutcome:
+                         read_instructions: bool = True, repos: list[str] | None = None, *,
+                         parent=None) -> ToolOutcome:
     """Create a project for the person: a home for related chats and tasks, with shared instructions, agents,
     working folders, knowledge and a computer. Then Start Project Chat to put agents to work in it.
 
@@ -408,6 +429,8 @@ async def create_project(name: str, description: str = '', instructions: str = '
     :param use_account_memory: Agents in the project also see the person's account-wide memories (default true).
     :param watch_prs: Watch pull requests agents open in the project for reviews and checks (default true).
     :param read_instructions: With no instructions given, read them from the folders' AGENTS.md / CLAUDE.md.
+    :param repos: GitHub repositories agents work on, as owner/name or links ("owner/name@branch" picks a base
+        branch other than the default). Agents get their own checkout with Open Project Repo.
     """
     from cognitrix.projects import store
 
@@ -425,6 +448,8 @@ async def create_project(name: str, description: str = '', instructions: str = '
             'use_account_memory': use_account_memory, 'watch_prs': watch_prs,
             'read_instructions': read_instructions,
         }
+        if _list(repos):
+            data['repos'] = _repo_items(repos)
         row = await store.create(user_key, data)
         text = await _describe(user_key, row)
     except Exception as exc:  # noqa: BLE001
@@ -450,7 +475,8 @@ async def update_project(project: str, name: str | None = None, description: str
                          remove_knowledge: list[str] | None = None, color: str | None = None,
                          use_account_memory: bool | None = None, watch_prs: bool | None = None,
                          pinned: bool | None = None, archived: bool | None = None,
-                         remember: str = '', *, parent=None) -> ToolOutcome:
+                         remember: str = '', add_repos: list[str] | None = None,
+                         remove_repos: list[str] | None = None, *, parent=None) -> ToolOutcome:
     """Change a project: rename it, edit its instructions, add or remove agents, teams, folders and knowledge,
     change its computer, pin, archive or restore it, or save a project memory. Only what you pass changes.
 
@@ -479,6 +505,9 @@ async def update_project(project: str, name: str | None = None, description: str
     :param pinned: Pin or unpin it on the Projects page.
     :param archived: true archives it (hidden from the Projects page, chats kept), false restores it.
     :param remember: A fact to save as a project memory (every chat in the project sees it).
+    :param add_repos: GitHub repositories to connect, as owner/name or links ("owner/name@branch" sets the base
+        branch; adding one already there changes its base branch).
+    :param remove_repos: GitHub repositories to take out (owner/name or name).
     """
     from cognitrix.projects import store
 
@@ -539,6 +568,23 @@ async def update_project(project: str, name: str | None = None, description: str
             data['computer'] = await _computer(user_key, computer)
         if pc_folders is not None:
             data['pc_folders'] = _list(pc_folders)
+        if add_repos or remove_repos:
+            from cognitrix.projects.repos import find
+
+            repos = [dict(r) for r in getattr(row, 'repos', None) or [] if isinstance(r, dict)]
+            for ref in _list(remove_repos):
+                hit = find(repos, ref)
+                if hit is None:
+                    raise ProjectToolError('repo_not_in_project', f'"{ref}" is not one of the project\'s repositories.')
+                repos = [r for r in repos if r is not hit]
+            for item in _repo_items(add_repos):
+                hit = find(repos, item['repo'])
+                if hit is not None and str(hit['repo']).lower() == item['repo'].lower():
+                    if item.get('branch'):
+                        hit['branch'] = item['branch']
+                    continue
+                repos.append(item)
+            data['repos'] = repos
         if add_knowledge or remove_knowledge:
             knowledge = [k for k in row.knowledge or [] if k not in set(_list(remove_knowledge))]
             knowledge += [k for k in _list(add_knowledge) if k not in knowledge]

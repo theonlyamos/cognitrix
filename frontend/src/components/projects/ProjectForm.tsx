@@ -3,6 +3,7 @@ import { api, errorMessage } from '@/lib/api';
 import { Button } from '@/lib/components/ui/button';
 import { Input } from '@/lib/components/ui/input';
 import FolderChips from '@/components/FolderChips';
+import RepoPicker from '@/components/projects/RepoPicker';
 import { Box as BoxIcon, Check, Folder, Monitor as PcIcon, Plus, Users } from 'lucide-react';
 import { AgentBadge } from '@/components/StartChat';
 import type { AgentAvatar } from '@/lib/agentAvatar';
@@ -45,7 +46,7 @@ export function Field({ label, hint, children, htmlFor }: { label: string; hint?
 }
 
 /** A part of the settings, so pages can show them in cards or steps. */
-export type FieldsSection = 'all' | 'general' | 'instructions' | 'agents' | 'computer' | 'knowledge';
+export type FieldsSection = 'all' | 'general' | 'instructions' | 'agents' | 'computer' | 'repos' | 'knowledge';
 
 /** The project's settings: used by New project and the project's Settings tab. */
 export function ProjectFields({ value, onChange, options, compact = false, section = 'all' }: {
@@ -168,6 +169,15 @@ export function ProjectFields({ value, onChange, options, compact = false, secti
         </div>
       )}
       </>}
+      {show('repos') && (
+        <div className="space-y-1.5">
+          {section === 'all' && <span className="block text-[12.5px] font-medium text-fg">{tr('ui.projects.repos')}</span>}
+          <p className="text-[11.5px] leading-relaxed text-fg-dim">
+            {computer && computer !== 'sandbox' ? tr('ui.projects.reposPcHint') : tr('ui.projects.reposHint')}
+          </p>
+          <RepoPicker repos={value.repos ?? []} onChange={(repos) => set({ repos })} />
+        </div>
+      )}
       {show('knowledge') && <>
       {options.collections.length > 0 && (
         <div className="space-y-1.5">
@@ -299,6 +309,12 @@ export function NewProjectDialog({ onClose, onCreated }: { onClose: () => void; 
       {step === 1 && (
         <div className="mt-4">
           <ProjectFields value={value} onChange={setValue} options={options} section="instructions" compact />
+        </div>
+      )}
+      {last && (
+        <div className="mt-4 border-t border-line pt-4">
+          <span className="mb-1.5 block text-[12.5px] font-medium text-fg">{tr('ui.projects.repos')}</span>
+          <ProjectFields value={value} onChange={setValue} options={options} section="repos" />
         </div>
       )}
       {last && (
