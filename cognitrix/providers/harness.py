@@ -906,6 +906,11 @@ class Event:
     """One thing worth showing: text, activity, a tool call, a session id, usage, an error."""
     text: str = ''
     activity: str = ''
+    thought_done: bool = False
+    """``activity`` is a summary of reasoning that already finished (Codex
+    reports it when its reasoning item completes): its time is
+    ``thought_ms`` when known, else untimed, never the wait until it arrived."""
+    thought_ms: int | None = None
     session: str = ''
     usage: dict[str, int] | None = None
     error: str = ''
@@ -1074,7 +1079,7 @@ def parse_line(key: str, line: str) -> list[Event]:
         if done and kind == 'agent_message':
             return [Event(text=(item.get('text') or '').rstrip() + '\n\n')]
         if done and kind == 'reasoning':
-            return [Event(activity=(item.get('text') or '') + '\n')]
+            return [Event(activity=(item.get('text') or '') + '\n', thought_done=True)]
         if kind == 'command_execution' and t in ('item.started', 'item.completed'):
             params = {'command': item.get('command')}
             if not done:
@@ -1942,9 +1947,13 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                             continue
                     response.add_reasoning_chunk(event.activity)
                     response.current_chunk = event.activity if in_reasoning else '<think>' + event.activity
+                    # How the session times the block this opens (_ShownText).
+                    response.reasoning_done = event.thought_done
+                    response.reasoning_done_ms = event.thought_ms
                     in_reasoning = True
                     fresh_row = False
                     yield response
+                    response.reasoning_done, response.reasoning_done_ms = False, None
                 if event.text and whole:
                     if pending:
                         response.add_reasoning_chunk(pending.strip() + '\n')

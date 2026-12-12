@@ -1043,6 +1043,8 @@ async def stream(llm: Any, params: dict[str, Any], client: Any = None) -> AsyncI
     """
     from cognitrix.providers.base import _malformed_arguments_error, record_usage
 
+    # Read by the error paths too: a failure inside a thinking block closes it first.
+    in_reasoning = False
     try:
         from cognitrix import usage as usage_log
 
@@ -1051,7 +1053,6 @@ async def stream(llm: Any, params: dict[str, Any], client: Any = None) -> AsyncI
             check_owner((owner or {}).get('user_id'))
         events = await _open_stream(params, client)
         response = LLMResponse()
-        in_reasoning = False
         calls: list[dict[str, Any]] = []
         finish_reason: str | None = None
         completed = False
@@ -1074,8 +1075,13 @@ async def stream(llm: Any, params: dict[str, Any], client: Any = None) -> AsyncI
                     yield response
             elif kind == 'response.output_item.added':
                 if _field(_field(event, 'item'), 'type') == 'function_call':
-                    # Thinking ends where the first tool call starts.
+                    # Thinking ends where the first tool call starts: close
+                    # the block now, so the chat stops counting.
                     response.end_reasoning()
+                    if in_reasoning:
+                        response.current_chunk = '\n</think>\n'
+                        in_reasoning = False
+                        yield response
             elif kind == 'response.output_item.done':
                 item = _field(event, 'item')
                 if _field(item, 'type') == 'function_call':
@@ -1129,13 +1135,13 @@ async def stream(llm: Any, params: dict[str, Any], client: Any = None) -> AsyncI
     except ChatGPTPlanError as exc:
         msg = str(exc)
         err = LLMResponse(llm_response=msg, error=msg)
-        err.current_chunk = msg
+        err.current_chunk = ('\n</think>\n' if in_reasoning else '') + msg
         yield err
     except Exception as exc:  # noqa: BLE001 - shown in the chat
         logger.exception('Error in ChatGPT plan response: %s', exc)
         msg = f'Streaming error: {exc}'
         err = LLMResponse(llm_response=msg, error=msg)
-        err.current_chunk = msg
+        err.current_chunk = ('\n</think>\n' if in_reasoning else '') + msg
         yield err
 
 

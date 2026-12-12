@@ -1,6 +1,8 @@
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChatHorizon } from '@/components/ThemeArtwork';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
+import { answerWords } from '@/components/ThinkingBlock';
+import { chillStatus, turnThought } from '@/lib/turnThought';
 import { QuoteChips, SelectionReply } from '@/components/SelectionReply';
 import { withQuotes } from '@/lib/quoteReply';
 import { WaitingMessages, type WaitingMessage } from '@/components/WaitingMessages';
@@ -3345,10 +3347,20 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const chillQuestion = chillTurns[chillTurnIndex]?.question || null;
   const chillAnswer = useMemo(() => {
     for (let i = chillReplies.length - 1; i >= 0; i -= 1) {
-      if (chillReplies[i].role === 'assistant' && chillReplies[i].content.trim()) return chillReplies[i].content;
+      const m = chillReplies[i];
+      // The words only: the model's reasoning shows in its own folded line.
+      const words = m.role === 'assistant' ? answerWords(m.content, m.plain) : '';
+      if (words.trim()) return words;
     }
     return null;
   }, [chillReplies]);
+  // This turn's thinking: all of it, timed together. Live while the newest
+  // row is still inside a <think> block the server hasn't timed yet.
+  // This turn's thinking: a live count and preview while it thinks, then "Thought for".
+  const chillThought = useMemo(
+    () => turnThought(chillReplies, streaming && chillOnLatest ? messages[messages.length - 1] ?? null : null),
+    [chillReplies, messages, streaming, chillOnLatest],
+  );
   // Cards the assistant showed this turn (Show Card): tables, charts, buttons.
   const chillCards = useMemo(() => {
     const out: { key: string; card: NonNullable<ToolUse['card']> }[] = [];
@@ -3617,7 +3629,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         question={chillQuestion}
         answer={chillAnswer}
         streaming={streaming && chillOnLatest}
-        thinking={busy && chillOnLatest && question === null ? (planning || chillDoing || (waiting || !chillAnswer ? tr('ui.home.thinking') : null)) : null}
+        thinking={busy && chillOnLatest && question === null ? chillStatus({
+          planning: planning || null, doing: chillDoing, waiting, answer: chillAnswer, thought: chillThought,
+          thinking: tr('ui.home.thinking'), stillWorking: tr('ui.home.stillWorking'),
+        }) : null}
+        thought={chillThought}
         helper={chillOnLatest ? chillHelper : null}
         listening={liveVoice ? { phase: live.phase, heard: live.heard } : null}
         cards={(errorCard || questionCard || approvals.length > 0 || chillPlans.length > 0) ? (

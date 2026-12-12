@@ -24,8 +24,25 @@ export function parseSavedReply(event: { words?: unknown; thinking?: unknown; ms
  */
 export function withThinkingTime(rows: ChatMessage[], ms: number): ChatMessage[] {
   const last = rows[rows.length - 1];
-  if (!Number.isFinite(ms) || ms < 0 || !last || last.role !== 'assistant' || last.closed || last.thinkingMs === ms) return rows;
-  return [...rows.slice(0, -1), { ...last, thinkingMs: ms }];
+  if (!Number.isFinite(ms) || ms < 0 || !last || last.role !== 'assistant' || last.closed) return rows;
+  // Which of the row's thinking blocks the time covers: one opened after it
+  // (a CLI thinking again after some words) is still live.
+  const blocks = thinkBlocks(last.content);
+  if (last.thinkingMs === ms && last.thinkingTimedBlocks === blocks) return rows;
+  return [...rows.slice(0, -1), { ...last, thinkingMs: ms, thinkingTimedBlocks: blocks }];
+}
+
+/** How many <think> blocks a streamed row has opened. */
+export const thinkBlocks = (content: string) => content.split('<think>').length - 1;
+
+/**
+ * The row is inside a thinking block the server hasn't timed yet: still
+ * thinking, so the line counts up instead of saying "Thought for".
+ */
+export function thinkingLive(message: ChatMessage): boolean {
+  if (!/<think>(?![\s\S]*<\/think>)/.test(message.content)) return false;
+  if (message.thinkingMs === undefined) return true;
+  return thinkBlocks(message.content) > (message.thinkingTimedBlocks ?? 0);
 }
 
 /**

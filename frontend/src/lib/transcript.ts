@@ -31,6 +31,8 @@ export interface BackendChatEntry {
   reasoning?: string;
   /** assistant: how long it thought before its first word or tool call (ms). */
   reasoning_ms?: number;
+  /** The content is only the reply's words (sessions/base.py saved_format): a <think> in it is text. */
+  words_only?: boolean;
 }
 
 export type TranscriptTool = {
@@ -184,9 +186,10 @@ export function parseChatEntries(chat: BackendChatEntry[] | null | undefined): T
     // Thinking saved apart from the reply stays apart: the folded block shows
     // it, while copy, export, read-aloud and Chill use only the words.
     const reasoning = role === 'assistant' && typeof m.reasoning === 'string' ? m.reasoning.trim() : '';
-    const thought = reasoning
-      ? { thinking: reasoning, plain: true, ...(typeof m.reasoning_ms === 'number' && m.reasoning_ms > 0 ? { thinkingMs: m.reasoning_ms } : {}) }
-      : {};
+    const thoughtMs = role === 'assistant' && typeof m.reasoning_ms === 'number' && m.reasoning_ms > 0 ? { thinkingMs: m.reasoning_ms } : {};
+    // Coding agent CLIs keep their thinking inline in <think> tags, with only its time saved apart.
+    const wordsOnly = role === 'assistant' && m.words_only === true;
+    const thought = reasoning ? { thinking: reasoning, plain: true, ...thoughtMs } : { ...thoughtMs, ...(wordsOnly ? { plain: true } : {}) };
 
     if (role === 'user' && type === 'summary') {
       out.push({ kind: 'summary', content });

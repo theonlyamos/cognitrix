@@ -355,3 +355,66 @@ async def test_openai_stream_with_thinking_and_a_tool_call_in_one_delta(clock):
         last = r
     assert last.tool_calls
     assert last.saved_reasoning() == {'reasoning': 'Search'}  # 0 ms: ended as it arrived
+
+
+@pytest.mark.asyncio
+async def test_a_tool_call_closes_the_thinking_block_as_it_starts(clock):
+    """The chat stops counting when the tool call starts, not when its
+    arguments have streamed in."""
+    events = _Events(clock, [
+        (0, NS(type='message_start', message=NS(usage=NS(
+            input_tokens=5, cache_read_input_tokens=0, cache_creation_input_tokens=0, output_tokens=1)))),
+        (0, NS(type='content_block_start', index=0, content_block=NS(type='thinking'))),
+        (0, NS(type='content_block_delta', index=0, delta=NS(type='thinking_delta', thinking='Search'))),
+        (1, NS(type='content_block_start', index=1, content_block=NS(type='tool_use', id='t1', name='w'))),
+        (14, NS(type='content_block_delta', index=1, delta=NS(type='input_json_delta', partial_json='{}'))),
+        (0, NS(type='message_delta', delta=NS(stop_reason='tool_use'), usage=NS(output_tokens=9))),
+    ])
+
+    class Messages:
+        async def create(self, **params):
+            return events
+
+    seen = []
+    async for item in native.stream(NS(messages=Messages()), {'model': 'm', 'messages': []}):
+        seen.append((clock.now, item.current_chunk, item.thinking_ms))
+    # Opened when the block started, closed (with its time) when the tool started.
+    assert seen[0][1] == '<think>'
+    closing = next(s for s in seen if '</think>' in (s[1] or ''))
+    assert closing[0] - seen[0][0] == 1 and closing[2] == 1000
+
+
+@pytest.mark.asyncio
+async def test_a_stream_that_fails_while_thinking_shows_the_error_outside_it(clock):
+    class Broken:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if not getattr(self, 'sent', False):
+                self.sent = True
+                return NS(choices=[NS(delta=NS(content=None, tool_calls=None, reasoning_content='Search'),
+                                      finish_reason=None)], usage=None)
+            raise ConnectionError('fixture connection ended')
+
+    class Completions:
+        async def create(self, **params):
+            return Broken()
+
+    shown = ''
+    async for r in LLMManager._handle_streaming_response(NS(chat=NS(completions=Completions())), {}):
+        shown += r.current_chunk or ''
+    assert shown.startswith('<think>Search\n</think>\nStreaming error: fixture connection ended')
+
+
+@pytest.mark.asyncio
+async def test_turn_sends_each_time_after_its_row_and_marks_words_only(monkeypatch):
+    agent, _prompts = _patch_turn(monkeypatch, [('Look it up', '', True), ('The result agrees', 'Use the <think> tag.', False)])
+    session, events = await _turn(agent)
+
+    reply = next(m for m in reversed(session.chat) if m.get('role') == 'assistant' and m.get('type') == 'text')
+    assert reply['words_only'] is True and reply['content'] == 'Use the <think> tag.'
+    for i, e in enumerate(events):
+        if e.get('type') == 'thinking_time':
+            # The row it times was already sent.
+            assert any('<think>' in str(p.get('content') or '') for p in events[:i])
