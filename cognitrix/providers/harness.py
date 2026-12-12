@@ -118,6 +118,9 @@ class TurnInfo:
     show_tool: Any = None
     """async (card update) -> None: shows a call the CLI made itself as a tool card
     (harness_tools.call's shape, with a chat-wide id). None: no cards here."""
+    show_status: Any = None
+    """async (text) -> None: a passing status line in the chat (what the turn
+    waits for). None: not shown."""
     read_only: bool = False
     """The turn may only look (a swarm worker that may not edit): the CLI runs
     read only and without commands, or not at all (``NO_COMMAND_HARNESSES``)."""
@@ -945,6 +948,11 @@ class Event:
     not_limit: bool = False
     """The CLI typed its error and it isn't the plan running out (a seconds-long
     throttle, an overloaded server...): its wording must not be read as one."""
+    bg_start: tuple[tuple[str, ...], str] | None = None
+    """Background work the CLI started (Claude Code's run_in_background command
+    or subagent, its task_started): the ids it goes by, and what it is."""
+    bg_end: tuple[str, ...] = ()
+    """Background work that ended (Claude Code's task_notification): its ids."""
 
 
 def _short(value: Any, limit: int = 160) -> str:
@@ -997,6 +1005,17 @@ def _limit_event(e: dict[str, Any]) -> Event:
     return Event(limits=rows, limit_out=rejected)
 
 
+_BG_ID = re.compile(r'running in (?:the )?background with ID: ([\w.-]+)', re.I)
+
+
+def _result_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return ' '.join(str(b.get('text') or '') for b in content if isinstance(b, dict))
+    return ''
+
+
 def parse_line(key: str, line: str) -> list[Event]:
     line = line.strip()
     if key == 'claude-code' and 'rate_limit_event' in line and not line.endswith('}'):
@@ -1019,6 +1038,17 @@ def parse_line(key: str, line: str) -> list[Event]:
             return [_limit_event(e)]
         if t == 'system' and e.get('subtype') == 'init':
             return [Event(session=str(e.get('session_id') or ''), model=str(e.get('model') or ''))]
+        if t == 'system' and e.get('subtype') in ('task_started', 'task_notification'):
+            # Background work: after its answer Claude Code waits for it, then
+            # answers once more with the outcome (the turn goes on till then).
+            ids = tuple(str(e[k]) for k in ('tool_use_id', 'task_id') if e.get(k))
+            if not ids:
+                return []
+            if e.get('subtype') == 'task_started':
+                return [Event(bg_start=(ids, _short(e.get('description') or '', 80)))]
+            if str(e.get('status') or 'completed') in ('completed', 'failed', 'stopped', 'killed', 'error'):
+                return [Event(bg_end=ids)]
+            return []
         if e.get('parent_tool_use_id'):
             return []  # a sub-agent's own stream: its Sub-agent card stands for it
         if t == 'stream_event':
@@ -1040,6 +1070,10 @@ def parse_line(key: str, line: str) -> list[Event]:
             for block in (e.get('message') or {}).get('content') or []:
                 if isinstance(block, dict) and block.get('type') == 'tool_use':
                     out.append(_started(block.get('id'), block.get('name') or 'tool', block.get('input')))
+                    args = block.get('input') if isinstance(block.get('input'), dict) else {}
+                    if args.get('run_in_background') and block.get('id'):
+                        what = args.get('description') or args.get('command') or args.get('prompt') or ''
+                        out.append(Event(bg_start=((str(block['id']),), _short(what, 80))))
             return out
         if t == 'user':
             content = (e.get('message') or {}).get('content')
@@ -1055,6 +1089,11 @@ def parse_line(key: str, line: str) -> list[Event]:
                 if isinstance(block, dict) and block.get('type') == 'tool_result':
                     out.append(_finished(block.get('tool_use_id'), '', failed=bool(block.get('is_error')),
                                          result=block.get('content')))
+                    # "Command running in background with ID: b1x2": the id its
+                    # task_notification goes by.
+                    moved = _BG_ID.search(_result_text(block.get('content')))
+                    if moved and block.get('tool_use_id'):
+                        out.append(Event(bg_start=((str(block['tool_use_id']), moved.group(1)), '')))
             return out
         if t == 'result':
             counts = _claude_counts(e.get('usage') or {})
@@ -1271,19 +1310,54 @@ def _spawn(argv: list[str], stdin_text: str | None, cwd: str, env_extra: dict[st
             except (OSError, ValueError):
                 pass
 
+    proc.exited = threading.Event()  # type: ignore[attr-defined]
+    # Set once the turn stops reading: the pipes are still drained to the end
+    # (so the CLI never blocks on a full pipe), but nothing goes to a loop
+    # that may have closed by then.
+    proc.detached = False  # type: ignore[attr-defined]
+
+    def post(item: str | None) -> None:
+        if proc.detached or loop.is_closed():  # type: ignore[attr-defined]
+            return
+        try:
+            loop.call_soon_threadsafe(queue.put_nowait, item)
+        except RuntimeError:  # the loop closed meanwhile
+            proc.detached = True  # type: ignore[attr-defined]
+
     def read_err() -> None:
-        for raw in proc.stderr:
-            if len(errors) < 200:
-                errors.append(raw.decode('utf-8', 'replace').rstrip())
+        try:
+            for raw in proc.stderr:
+                if len(errors) < 200:
+                    errors.append(raw.decode('utf-8', 'replace').rstrip())
+        except (OSError, ValueError):
+            pass
 
     def read_out() -> None:
-        for raw in proc.stdout:
-            loop.call_soon_threadsafe(queue.put_nowait, raw.decode('utf-8', 'replace'))
+        try:
+            for raw in proc.stdout:
+                post(raw.decode('utf-8', 'replace'))
+        except (OSError, ValueError):
+            pass
         proc.wait()
         with _live_lock:
             _live[:] = [(p, other) for p, other in _live if other is not proc]
         err_thread.join(timeout=5)
-        loop.call_soon_threadsafe(queue.put_nowait, None)
+        # Reaped: its pipes are let go of too, not only when the Popen is collected.
+        pipes = [proc.stdout] if err_thread.is_alive() else [proc.stdout, proc.stderr]
+        for pipe in pipes:
+            try:
+                if pipe is not None:
+                    pipe.close()
+            except (OSError, ValueError):
+                pass
+        try:
+            with proc.stdin_lock:  # type: ignore[attr-defined]
+                if proc.stdin is not None and not proc.stdin.closed:
+                    proc.stdin.close()
+        except (OSError, ValueError, AttributeError):
+            pass
+        proc.exited.set()  # type: ignore[attr-defined]
+        post(None)
 
     err_thread = threading.Thread(target=read_err, daemon=True)
     if stdin_text is not None:
@@ -1359,6 +1433,79 @@ def _stop(proc: subprocess.Popen) -> None:
             proc.kill()
 
 
+# How long a CLI that has answered may take to exit by itself (saving its
+# session, stop hooks) before it is stopped.
+EXIT_GRACE_S = 60
+
+# CLIs that answered and are closing down, by chat. Each stays listed until
+# it has really exited (its reader thread sets ``proc.exited``), so every
+# caller waiting for it (the chat's next turn, its folder comparison) waits
+# on the same signal, and a cancelled waiter takes nobody's guard away.
+_EXITING: dict[str, subprocess.Popen] = {}
+_exiting_lock = threading.Lock()
+
+
+def _exited_event(proc: subprocess.Popen) -> threading.Event:
+    event = getattr(proc, 'exited', None)
+    if event is None:  # not started by _spawn
+        event = threading.Event()
+        if proc.poll() is not None:
+            event.set()
+        proc.exited = event  # type: ignore[attr-defined]
+    return event
+
+
+async def wait_exited(chat_id: str | None, timeout: float = EXIT_GRACE_S) -> bool:
+    """Wait up to ``timeout`` for the chat's closing CLI to exit. True when
+    none is closing (any more)."""
+    if not chat_id:
+        return True
+    with _exiting_lock:
+        proc = _EXITING.get(chat_id)
+    if proc is None:
+        return True
+    event = _exited_event(proc)
+    if event.is_set():
+        return True
+    return await asyncio.to_thread(event.wait, timeout)
+
+
+async def _wait_exited(chat_id: str | None) -> None:
+    """Before a chat's next CLI starts: the last one has finished saving its
+    session, or is stopped."""
+    if not await wait_exited(chat_id, EXIT_GRACE_S):
+        with _exiting_lock:
+            proc = _EXITING.get(chat_id or '')
+        if proc is not None:
+            _stop(proc)
+            await asyncio.to_thread(_exited_event(proc).wait, 10)
+
+
+def _exit_later(proc: subprocess.Popen, chat_id: str | None = None) -> None:
+    """Let a CLI that already answered exit on its own, off the turn."""
+    event = _exited_event(proc)
+    if chat_id:
+        with _exiting_lock:
+            _EXITING[chat_id] = proc
+
+    def wait() -> None:
+        try:
+            if not event.wait(EXIT_GRACE_S):
+                logger.warning('A coding agent CLI was still running %ss after it answered; stopped it',
+                               EXIT_GRACE_S)
+                _stop(proc)
+                event.wait(10)
+        except Exception:  # noqa: BLE001
+            _stop(proc)
+        finally:
+            if chat_id:
+                with _exiting_lock:
+                    if _EXITING.get(chat_id) is proc:
+                        del _EXITING[chat_id]
+
+    threading.Thread(target=wait, name='cli-exit', daemon=True).start()
+
+
 def _stderr_hint(proc: subprocess.Popen) -> str:
     lines = [ln for ln in getattr(proc, 'stderr_lines', []) if ln.strip()]
     for ln in reversed(lines):
@@ -1385,6 +1532,9 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
     steer: Any = None
     handed: list[tuple[list[Any], str]] = []
     """Messages handed to the CLI that it hasn't shown it took yet (steer_ack)."""
+    answered = False
+    """Claude Code gave its result and was told nothing more is coming."""
+    chat_id: str | None = None
 
     def fail(msg: str) -> LLMResponse:
         err = LLMResponse(llm_response=msg, error=msg)
@@ -1637,6 +1787,9 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         # Claude Code's stdin stays open until it finishes the turn, for messages
         # the person sends meanwhile: it reads them after its current tool call.
         stdin_open = key == 'claude-code' and not rpc
+        # The chat's last CLI may still be closing down after its answer:
+        # let it finish saving its session before this one resumes it.
+        await _wait_exited(chat_id)
         proc = _spawn(argv, None if rpc else stdin_message(key, text, attached), cwd, env_extra, loop, queue,
                       keep_open=stdin_open)
         if rpc:
@@ -1721,6 +1874,9 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         # The chat's tool cards for the CLI's own calls (sessions/base.py); without
         # them (the command line) a call shows as one line of the reasoning.
         show_tool = info.show_tool if info is not None else None
+        show_status = info.show_status if info is not None else None
+        background: list[tuple[set[str], list[str]]] = []
+        """Background work the CLI started and that hasn't ended: its ids, what it is."""
         lent_names = frozenset(bridge.tool_names()) if bridge is not None else frozenset()
         running: dict[str, dict[str, Any]] = {}
         lent_ids: set[str] = set()
@@ -1837,6 +1993,17 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                         steered += len(messages_taken)
                         fresh_row = True
                     continue
+                if event.bg_start:
+                    ids, what = event.bg_start
+                    have = next((b for b in background if b[0] & set(ids)), None)
+                    if have is None:
+                        background.append((set(ids), [what]))
+                    else:
+                        have[0].update(ids)
+                        if what and not have[1][0]:
+                            have[1][0] = what
+                if event.bg_end:
+                    background[:] = [b for b in background if not b[0] & set(event.bg_end)]
                 if event.turn_end:
                     ended_turns += 1
                     if stdin_open and not handed:
@@ -1845,6 +2012,24 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                         # turn on this process, steerable as this one was.
                         stdin_open = False
                         await asyncio.to_thread(_close_stdin, proc)
+                    if key == 'claude-code' and not stdin_open and background:
+                        # It waits for the commands it left running, then
+                        # answers once more with their outcome: the turn goes
+                        # on, and the chat says what it is waiting for.
+                        if show_status is not None:
+                            names = [b[1][0] for b in background if b[1][0]]
+                            await show_status(
+                                'Waiting for a background command to finish'
+                                + (f': {names[0]}' if len(names) == 1 else
+                                   f' ({len(background)} running)' if len(background) > 1 else '')
+                                + '. Stop ends it.')
+                    elif key == 'claude-code' and not stdin_open:
+                        # Its answer is complete: the turn ends here, not when
+                        # the process has exited (its exit, stop hooks
+                        # included, took up to half a minute and the chat sat
+                        # on "Still working…" meanwhile). It exits on its own
+                        # in the background (_exit_later).
+                        answered = True
                 if event.final_text and key == 'claude-code':
                     # Each of its turns ends with a result; one that streamed
                     # nothing has its answer only there.
@@ -1979,7 +2164,14 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                     in_reasoning = False
                     fresh_row = False
                     yield response
-        code = 0 if rpc else proc.wait(timeout=30)
+            if answered:
+                break  # what still comes after its answer is the process closing down
+        if rpc:
+            code = 0
+        elif answered:
+            code = proc.poll()  # still closing down: it answered, so that is fine
+        else:
+            code = await asyncio.to_thread(proc.wait, 30)
 
         async def close_cards(status: str) -> None:
             # Calls the CLI never reported back on: done when the turn worked.
@@ -2072,7 +2264,11 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             if not task.done():
                 task.cancel()
         if proc is not None:
-            _stop(proc)
+            proc.detached = True  # type: ignore[attr-defined]  # this turn reads no more of it
+            if answered and proc.poll() is None:
+                _exit_later(proc, chat_id)
+            else:
+                _stop(proc)
         if bridge is not None:
             await bridge.stop()
         if bridge is not None and lent and key == 'antigravity-cli' and not bridge.listed:

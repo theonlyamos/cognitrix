@@ -101,6 +101,24 @@ FAKE_CLAUDE = textwrap.dedent('''\
         out({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True, 'session_id': 'sess-1',
              'result': 'Not logged in', 'usage': {}})
         sys.exit(1)
+    if mode == 'background':
+        # Starts the tests in the background and answers; once stdin closes it
+        # waits for them, then answers once more with how they went.
+        out({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': 'b1', 'name': 'Bash', 'input': {
+            'command': 'pytest', 'description': 'Run the tests', 'run_in_background': True}}]}})
+        out({'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': 'b1',
+                                                      'content': 'Command running in background with ID: bash_7'}]}})
+        say('Started the tests.')
+        result('Started the tests.', {'input_tokens': 5, 'output_tokens': 1},
+               {'claude-sonnet-5-5': {'inputTokens': 5, 'outputTokens': 1}})
+        rest = sys.stdin.read()
+        log.write(json.dumps({'eof': True, 'rest': rest}) + '\\n'); log.flush()
+        time.sleep(1.5)
+        out({'type': 'system', 'subtype': 'task_notification', 'task_id': 'bash_7', 'status': 'completed'})
+        say('All 12 tests passed.')
+        result('All 12 tests passed.', {'input_tokens': 7, 'output_tokens': 2},
+               {'claude-sonnet-5-5': {'inputTokens': 12, 'outputTokens': 3}})
+        sys.exit(0)
     tool('s1')
     if mode == 'fold':
         steer = take()
@@ -123,7 +141,8 @@ FAKE_CLAUDE = textwrap.dedent('''\
                {'input_tokens': 9, 'output_tokens': 3},
                {'claude-sonnet-5-5': {'inputTokens': 14, 'outputTokens': 4}})  # the process's running total
     rest = sys.stdin.read()  # until Cognitrix closes stdin
-    log.write(json.dumps({'eof': True, 'rest': rest}) + '\\n')
+    log.write(json.dumps({'eof': True, 'rest': rest}) + '\\n'); log.flush()
+    time.sleep(float(os.environ.get('FAKE_EXIT_DELAY', '0')))  # stop hooks, saving its session
 ''')
 
 
@@ -144,7 +163,7 @@ def fake_claude(tmp_path, monkeypatch):
     return log
 
 
-async def _claude_turn(folder, messages, steer=None):
+async def _claude_turn(folder, messages, steer=None, wait_exit=True):
     from cognitrix.providers.base import LLM
 
     token = h.turn.set(h.TurnInfo(session_id='chat-1', folders=(folder,),
@@ -154,6 +173,9 @@ async def _claude_turn(folder, messages, steer=None):
         async for item in h.stream(LLM(provider='claude-code', model='sonnet'), messages):
             shown.append(item.current_chunk)
             last = item
+        # The turn ended on its answer; the CLI closes down on its own after.
+        if wait_exit:
+            await h._wait_exited('chat-1')
         return ''.join(shown), last
     finally:
         h.turn.reset(token)
@@ -176,6 +198,78 @@ def test_claude_code_reads_a_message_sent_while_it_works(workdir, fake_claude, t
     assert argv[argv.index('--input-format') + 1] == 'stream-json' and '--replay-user-messages' in argv
     # stdin was closed once its turn ended, so it exited instead of waiting.
     assert logged[-1] == {'eof': True, 'rest': ''}
+
+
+def test_the_turn_ends_on_its_answer_not_when_the_cli_exits(workdir, fake_claude, tmp_path, monkeypatch):
+    # Claude Code's exit (stop hooks, saving its session) took up to half a
+    # minute, and the chat showed "Still working…" under the finished reply.
+    import time
+
+    monkeypatch.setenv('FAKE_EXIT_DELAY', '4')
+    folder = Folder(str(tmp_path), WRITE, 'work', True)
+
+    async def run():
+        began = time.monotonic()
+        _shown, last = await _claude_turn(folder, [{'role': 'user', 'content': 'Build it'}],
+                                          StubSteer('Use the release build.'), wait_exit=False)
+        took = time.monotonic() - began
+        assert 'chat-1' in h._EXITING and h._EXITING['chat-1'].poll() is None  # still closing down
+        await h._wait_exited('chat-1')  # the chat's next turn waits for it first
+        return last, took
+
+    last, took = asyncio.run(run())
+    assert last.error is None, last.error
+    assert 'Heard: Use the release build.' in last.llm_response
+    assert took < 3.5
+    assert _log(fake_claude)[-1] == {'eof': True, 'rest': ''}
+
+
+def test_the_turn_waits_for_a_background_command_and_its_follow_up(workdir, fake_claude, tmp_path, monkeypatch):
+    # Claude Code waits for a command it left running, then answers again with
+    # its outcome: ending the turn on its first answer would lose that answer
+    # and stop the command.
+    monkeypatch.setenv('FAKE_MODE', 'background')
+    folder = Folder(str(tmp_path), WRITE, 'work', True)
+    statuses = []
+
+    async def status(text):
+        statuses.append(text)
+
+    async def run():
+        from cognitrix.providers.base import LLM
+
+        token = h.turn.set(h.TurnInfo(session_id='chat-1', folders=(folder,),
+                                      host_process_mode=HostProcessMode.TRUSTED_LOCAL, steer=StubSteer(),
+                                      show_status=status))
+        try:
+            last = None
+            async for item in h.stream(LLM(provider='claude-code', model='sonnet'),
+                                       [{'role': 'user', 'content': 'Run the tests'}]):
+                last = item
+            await h._wait_exited('chat-1')
+            return last
+        finally:
+            h.turn.reset(token)
+
+    last = asyncio.run(run())
+    assert last.error is None, last.error
+    assert 'Started the tests.' in last.llm_response and 'All 12 tests passed.' in last.llm_response
+    assert statuses == ['Waiting for a background command to finish: Run the tests. Stop ends it.']
+
+
+def test_background_work_events_are_read():
+    started = h.parse_line('claude-code', json.dumps({'type': 'system', 'subtype': 'task_started', 'task_id': 't1',
+                                                      'tool_use_id': 'u1', 'description': 'Watch build'}))
+    assert started[0].bg_start == (('u1', 't1'), 'Watch build')
+    ended = h.parse_line('claude-code', json.dumps({'type': 'system', 'subtype': 'task_notification',
+                                                    'task_id': 't1', 'status': 'failed'}))
+    assert ended[0].bg_end == ('t1',)
+    running = h.parse_line('claude-code', json.dumps({'type': 'system', 'subtype': 'task_progress', 'task_id': 't1'}))
+    assert running == []
+    # A plain command starts nothing in the background.
+    plain = h.parse_line('claude-code', json.dumps({'type': 'assistant', 'message': {'content': [
+        {'type': 'tool_use', 'id': 'u2', 'name': 'Bash', 'input': {'command': 'ls'}}]}}))
+    assert not any(e.bg_start for e in plain)
 
 
 def test_a_message_it_never_read_waits_again(workdir, fake_claude, tmp_path, monkeypatch):
@@ -662,3 +756,38 @@ def test_messages_on_their_way_count_toward_the_inbox_limit():
     taken = run.reserve()
     run.finish({'type': 'turn_stopped', 'content': ''})
     assert len(run.unsent) == chat_runs.MAX_INBOX
+
+
+def test_a_closing_cli_is_one_shared_signal_reaped_and_quiet_after_the_loop_closes(workdir, fake_claude, tmp_path,
+                                                                                    monkeypatch):
+    # Waiters share one exit signal (a cancelled or second waiter takes no
+    # guard away), the registry lets go of it once it exits, its pipes are
+    # closed, and its reader posts nothing to the turn's loop once that closed.
+    import threading
+
+    monkeypatch.setenv('FAKE_EXIT_DELAY', '1.5')
+    errors = []
+    monkeypatch.setattr(threading, 'excepthook', lambda args: errors.append(args.exc_value))
+    folder = Folder(str(tmp_path), WRITE, 'work', True)
+    _shown, last = asyncio.run(_claude_turn(folder, [{'role': 'user', 'content': 'Build it'}],
+                                            StubSteer('Use the release build.'), wait_exit=False))
+    assert last.error is None, last.error
+    proc = h._EXITING['chat-1']
+    assert proc.poll() is None
+
+    async def two_waiters():
+        first = asyncio.create_task(h.wait_exited('chat-1', 10))
+        await asyncio.sleep(0.05)
+        first.cancel()  # a waiter that gives up
+        return await h.wait_exited('chat-1', 10)
+
+    assert asyncio.run(two_waiters()) is True
+    assert proc.exited.wait(5) and proc.poll() is not None
+    for _ in range(50):
+        if 'chat-1' not in h._EXITING:
+            break
+        import time
+        time.sleep(0.05)
+    assert 'chat-1' not in h._EXITING
+    assert proc.stdout.closed
+    assert not [e for e in errors if isinstance(e, RuntimeError)]

@@ -633,3 +633,219 @@ async def test_400k_turn_compaction_counts_the_whole_next_request(monkeypatch):
     gemini = Agent(name="G", llm=LLM(provider="google", base_url="http://x", api_key="k", model="m"),
                    system_prompt="sys")
     assert await other._maybe_compact_turn(gemini) is False
+
+
+# --- end-of-turn compaction after the turn (no "Still working…" wait) ---
+
+def _long_session(sid):
+    from cognitrix.sessions.base import Session
+
+    session = Session(agent_id=sid)
+    session.id = sid
+    for i in range(10):
+        session.chat += [_user(f"q{i} " + "x" * 2000), _assistant(f"a{i} " + "y" * 2000)]
+    return session
+
+
+@pytest.fixture
+def _clean_compactions():
+    from cognitrix.sessions import base
+
+    stores = (base._COMPACTING, base._READY_COMPACTIONS, base._COMPACT_FAILED_AT, base._SIDE_USAGE)
+    for store in stores:
+        store.clear()
+    yield
+    for store in stores:
+        store.clear()
+
+
+@pytest.mark.asyncio
+async def test_compact_later_does_not_wait_and_folds_at_next_turn(monkeypatch, _clean_compactions):
+    import asyncio
+
+    from cognitrix.sessions import base
+
+    agent = Agent(name="A", llm=_llm(context_window=3000), system_prompt="sys")
+    session = _long_session("later-1")
+    gate = asyncio.Event()
+
+    async def slow_generate(llm, prompt, stream=False, tools=None, **kw):
+        await gate.wait()
+        r = LLMResponse()
+        r.add_chunk("the background summary")
+        return r
+
+    monkeypatch.setattr(
+        "cognitrix.providers.base.LLMManager.generate_response", staticmethod(slow_generate)
+    )
+    before = list(session.chat)
+    session._compact_later(agent)  # returns at once: the summary is still being written
+    assert session.chat == before
+    assert "later-1" in base._COMPACTING
+
+    # The next turn starts before the summary is ready: nothing changes.
+    assert session._take_compaction() is False
+
+    # The turn adds to the history while the summary is written.
+    session.chat += [_user("new question"), _assistant("new answer")]
+    gate.set()
+    await base._COMPACTING["later-1"]
+    assert "later-1" in base._READY_COMPACTIONS
+
+    assert session._take_compaction() is True
+    assert session.chat[0]["type"] == "summary"
+    assert "the background summary" in session.chat[0]["content"]
+    # The newest entries, added while it was written, are kept.
+    assert session.chat[-2:] == [_user("new question"), _assistant("new answer")]
+    assert len(partition_turns(session.chat)) == base.COMPACT_KEEP_TURNS + 2
+
+
+@pytest.mark.asyncio
+async def test_ready_summary_is_dropped_when_history_changed(monkeypatch, _clean_compactions):
+    from cognitrix.sessions import base
+
+    agent = Agent(name="A", llm=_llm(context_window=3000), system_prompt="sys")
+    session = _long_session("later-2")
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kw):
+        r = LLMResponse()
+        r.add_chunk("summary")
+        return r
+
+    monkeypatch.setattr(
+        "cognitrix.providers.base.LLMManager.generate_response", staticmethod(fake_generate)
+    )
+    session._compact_later(agent)
+    await base._COMPACTING["later-2"]
+    # An edit rewrote an early message after the summary was written.
+    session.chat[0] = _user("edited")
+    edited = list(session.chat)
+    assert session._take_compaction() is False
+    assert session.chat == edited
+
+
+@pytest.mark.asyncio
+async def test_failed_background_summary_waits_before_retrying(monkeypatch, _clean_compactions):
+    from cognitrix.sessions import base
+
+    agent = Agent(name="A", llm=_llm(context_window=3000), system_prompt="sys")
+    session = _long_session("later-3")
+    calls = []
+
+    async def err_generate(llm, prompt, stream=False, tools=None, **kw):
+        calls.append(1)
+        return LLMResponse(llm_response="Error: boom", error="Error: boom")
+
+    monkeypatch.setattr(
+        "cognitrix.providers.base.LLMManager.generate_response", staticmethod(err_generate)
+    )
+    session._compact_later(agent)
+    await base._COMPACTING["later-3"]
+    assert "later-3" in base._COMPACT_FAILED_AT
+    session._compact_later(agent)  # the next turn's end: not tried again yet
+    assert "later-3" not in base._COMPACTING
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_folding_in_a_summary_moves_the_running_turns_history_boundary(monkeypatch, _clean_compactions):
+    from cognitrix.sessions import base
+    from cognitrix.sessions import runs as chat_runs
+
+    agent = Agent(name="A", llm=_llm(context_window=3000), system_prompt="sys")
+    session = _long_session("later-4")
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kw):
+        r = LLMResponse()
+        r.add_chunk("summary")
+        return r
+
+    monkeypatch.setattr(
+        "cognitrix.providers.base.LLMManager.generate_response", staticmethod(fake_generate)
+    )
+    session._compact_later(agent)
+    await base._COMPACTING["later-4"]
+    run = chat_runs.ChatRun(user_key="u", agent_id="a", session_id="later-4", history_len=len(session.chat))
+    token = chat_runs.current_run.set(run)
+    try:
+        assert session._take_compaction() is True
+    finally:
+        chat_runs.current_run.reset(token)
+    assert run.history_len == len(session.chat)
+    # Until this turn's first save the stored history is the unfolded one:
+    # the page is told both, and the summary's start to tell them apart.
+    assert run.summary()['history_fold'] == {'before': 20, 'head': session.chat[0]['content'][:200]}
+
+
+@pytest.mark.asyncio
+async def test_background_summary_runs_apart_from_the_turn_and_its_usage_is_kept(monkeypatch, _clean_compactions):
+    # The summary is written after the turn: none of the turn's live state
+    # (its run, the CLI turn with its callbacks and session) may reach it,
+    # but who pays does, and the chat's totals get what it cost.
+    from cognitrix import usage
+    from cognitrix.providers import harness
+    from cognitrix.sessions import base
+    from cognitrix.sessions import runs as chat_runs
+
+    agent = Agent(name="A", llm=_llm(context_window=3000), system_prompt="sys")
+    session = _long_session("later-5")
+    seen = {}
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kw):
+        seen['run'] = chat_runs.current_run.get()
+        seen['turn'] = harness.turn.get()
+        seen['owner'] = usage.current_owner()
+        sink = usage.current_sink()
+        if sink is not None:
+            sink({'prompt_tokens': 30000, 'completion_tokens': 500})
+        r = LLMResponse()
+        r.add_chunk("summary")
+        return r
+
+    monkeypatch.setattr(
+        "cognitrix.providers.base.LLMManager.generate_response", staticmethod(fake_generate)
+    )
+    run = chat_runs.ChatRun(user_key="u", agent_id="a", session_id="later-5")
+    tokens = [chat_runs.current_run.set(run),
+              harness.turn.set(harness.TurnInfo(session_id='later-5', folders=(), host_process_mode=None)),
+              usage.set_owner('u1', 'a1')]
+    try:
+        session._compact_later(agent)
+    finally:
+        usage.reset_owner(tokens[2])
+        harness.turn.reset(tokens[1])
+        chat_runs.current_run.reset(tokens[0])
+    await base._COMPACTING["later-5"]
+    assert seen['run'] is None and seen['turn'] is None
+    assert seen['owner'] == {'user_id': 'u1', 'agent_id': 'a1'}
+    session.token_usage = {'models': {}}
+    assert session._take_compaction() is True
+    totals = session.token_usage['models']
+    assert sum(row['prompt_tokens'] for row in totals.values()) == 30000
+
+
+@pytest.mark.asyncio
+async def test_summary_usage_is_kept_even_when_the_summary_is_not_used(monkeypatch, _clean_compactions):
+    from cognitrix import usage
+    from cognitrix.sessions import base
+
+    agent = Agent(name="A", llm=_llm(context_window=3000), system_prompt="sys")
+    session = _long_session("later-6")
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kw):
+        usage.current_sink()({'prompt_tokens': 100, 'completion_tokens': 5})
+        r = LLMResponse()
+        r.add_chunk("summary")
+        return r
+
+    monkeypatch.setattr(
+        "cognitrix.providers.base.LLMManager.generate_response", staticmethod(fake_generate)
+    )
+    session._compact_later(agent)
+    await base._COMPACTING["later-6"]
+    session.chat[0] = _user("edited")  # the summary no longer fits
+    session.token_usage = {'models': {}}
+    assert session._take_compaction() is False
+    assert sum(row['prompt_tokens'] for row in session.token_usage['models'].values()) == 100
+    assert session._take_compaction() is False
+    assert sum(row['prompt_tokens'] for row in session.token_usage['models'].values()) == 100  # once

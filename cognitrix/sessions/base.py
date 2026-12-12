@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import json
 import logging
 import re
@@ -54,6 +55,28 @@ MAX_TOOL_ROUNDS = int(app_setting('COGNITRIX_MAX_TOOL_ROUNDS', '0') or 0)
 COMPACT_THRESHOLD = 0.7
 # Never fold the most recent turns — they are the working context.
 COMPACT_KEEP_TURNS = 4
+# The end-of-turn summary runs after the turn (Session._compact_later): its
+# longest wait, and how long a failed one waits before it is tried again.
+COMPACT_TIMEOUT_S = 300.0
+COMPACT_RETRY_AFTER_S = 600.0
+MAX_READY_COMPACTIONS = 200
+_COMPACTING: dict[str, asyncio.Task] = {}
+_READY_COMPACTIONS: dict[str, tuple[int, str, str]] = {}
+_COMPACT_FAILED_AT: dict[str, float] = {}
+# Usage of background summaries, by chat: added to the chat's totals by its next turn.
+_SIDE_USAGE: dict[str, list[tuple[dict[str, Any], str, str]]] = {}
+# Work after the reply is written (files made, sandbox review) holds the
+# turn open under "Still working…": each step gets at most this long.
+AFTER_REPLY_STEP_TIMEOUT_S = 60.0
+# How long the folder comparison waits for a coding agent CLI that answered
+# to close down (its stop hooks may still write in the chat's folders).
+CLI_HOOKS_WAIT_S = 5.0
+BROWSER_LET_GO_TIMEOUT_S = 15.0
+
+
+def _history_fingerprint(entries: list[Any]) -> str:
+    import hashlib
+    return hashlib.sha256(json.dumps(entries, sort_keys=True, default=str).encode('utf-8')).hexdigest()
 
 # A reply cut off by the output-token limit is continued this many times
 # before the turn ends with what it has.
@@ -877,14 +900,9 @@ class Session(Model):
         """Retrieve a session by team_id"""
         return await cls.find_one({'team_id': str(team_id)})
 
-    async def _maybe_compact(self, agent: 'Agent'):
-        """Fold the oldest turns into a summary once history nears the budget.
-
-        Runs at turn end only. Destroys nothing without a produced summary:
-        if the summarizer errors or returns nothing, history is left as-is.
-        The summary is stored as a user message (type 'summary') so every
-        provider accepts it and the window shaper anchors on it.
-        """
+    def _compaction_plan(self, agent: 'Agent') -> tuple[Any, int, list[dict[str, Any]]] | None:
+        """What end-of-turn compaction would fold, or None when history is
+        still under the budget: (llm, how many entries, summarizer prompt)."""
         from cognitrix.providers.base import effective_turn_llm
         from cognitrix.sessions.context import partition_turns
 
@@ -892,12 +910,13 @@ class Session(Model):
         # the next request goes to, so its window decides.
         llm = effective_turn_llm(agent.llm)
         if _prompt_history_tokens(self.chat) <= _compact_trigger(llm, COMPACT_THRESHOLD):
-            return
+            return None
 
         turns = partition_turns(self.chat)
         if len(turns) <= COMPACT_KEEP_TURNS:
-            return
+            return None
         fold_turns = turns[:-COMPACT_KEEP_TURNS]
+        fold_count = sum(len(turn) for turn in fold_turns)
 
         lines = []
         for turn in fold_turns:
@@ -921,24 +940,161 @@ class Session(Model):
             )},
             {'role': 'user', 'content': f"Summarize this conversation history:\n\n{convo}"},
         ]
+        return llm, fold_count, prompt
+
+    @staticmethod
+    async def _summarize_history(llm: Any, prompt: list[dict[str, Any]]) -> str:
         from cognitrix.usage import chat as chat_usage
         with chat_usage.side_call():
             resp = await llm(prompt, stream=False)
-        summary = ''
         if resp and not getattr(resp, 'error', None):
-            summary = (resp.llm_response or '').strip()
-        if not summary:
-            logger.warning("Compaction skipped: summarizer returned no summary")
-            return
+            return (resp.llm_response or '').strip()
+        return ''
 
+    def _fold_history(self, fold_count: int, fingerprint: str, summary: str) -> bool:
+        """Put ``summary`` in place of the first ``fold_count`` entries, if
+        they are still the ones it summarizes (an edit or a regenerate since
+        may have changed them: then nothing changes)."""
+        chat = list(self.chat or [])
+        if fold_count <= 0 or len(chat) < fold_count or _history_fingerprint(chat[:fold_count]) != fingerprint:
+            return False
         head = {
             'role': 'user',
             'type': 'summary',
             'content': f"[Summary of the earlier conversation]\n{summary}",
         }
-        self.chat = [head] + [m for turn in turns[-COMPACT_KEEP_TURNS:] for m in turn]
-        await self.save()
-        logger.info("Compacted session history: folded %s turns into a summary", len(fold_turns))
+        self.chat = [head] + chat[fold_count:]
+        return True
+
+    async def _maybe_compact(self, agent: 'Agent'):
+        """Fold the oldest turns into a summary once history nears the budget.
+
+        Runs at turn end only. Destroys nothing without a produced summary:
+        if the summarizer errors or returns nothing, history is left as-is.
+        The summary is stored as a user message (type 'summary') so every
+        provider accepts it and the window shaper anchors on it.
+        """
+        plan = self._compaction_plan(agent)
+        if plan is None:
+            return
+        llm, fold_count, prompt = plan
+        fingerprint = _history_fingerprint(self.chat[:fold_count])
+        summary = await self._summarize_history(llm, prompt)
+        if not summary:
+            logger.warning("Compaction skipped: summarizer returned no summary")
+            return
+        if self._fold_history(fold_count, fingerprint, summary):
+            await self.save()
+            logger.info("Compacted session history: folded %s entries into a summary", fold_count)
+
+    def _compact_later(self, agent: 'Agent') -> None:
+        """End-of-turn compaction without holding the turn open.
+
+        The summary is one more model call over up to 60k characters of
+        history (tens of seconds, minutes on a coding agent CLI). Done before
+        the turn ended, the chat showed the finished reply under "Still
+        working…" all that time. Now the summary is written in the
+        background once the turn is over, and folded in when the chat's next
+        turn starts (``_take_compaction``), so nothing races the history the
+        turn just saved. A failed or slow summary is retried only after
+        COMPACT_RETRY_AFTER_S, not at the end of every turn.
+        """
+        key = str(getattr(self, 'id', '') or '')
+        if not key or key in _COMPACTING:
+            return
+        failed_at = _COMPACT_FAILED_AT.get(key)
+        if failed_at is not None and time.monotonic() - failed_at < COMPACT_RETRY_AFTER_S:
+            return
+        try:
+            plan = self._compaction_plan(agent)
+        except Exception:
+            logger.exception("Could not plan history compaction")
+            return
+        if plan is None:
+            _READY_COMPACTIONS.pop(key, None)
+            return
+        llm, fold_count, prompt = plan
+        fingerprint = _history_fingerprint(self.chat[:fold_count])
+        ready = _READY_COMPACTIONS.get(key)
+        if ready is not None and ready[0] == fold_count and ready[1] == fingerprint:
+            return  # already written, waiting for the next turn
+        from cognitrix import usage as usage_log
+        owner = usage_log.current_owner()
+
+        def sink(counts: dict) -> None:
+            try:
+                provider, model = usage_log.current_model()
+            except Exception:
+                provider, model = '', ''
+            _SIDE_USAGE.setdefault(key, []).append((dict(counts), provider, model))
+
+        async def run() -> None:
+            # A context of its own (see below): only who pays and where its
+            # usage is counted come from the chat.
+            if owner:
+                usage_log.set_owner(owner.get('user_id'), owner.get('agent_id'))
+            usage_log.set_sink(sink)
+            summary = ''
+            try:
+                from cognitrix.providers.side import background_llm
+
+                # A coding agent CLI only runs inside a chat turn, with its
+                # tools and the chat's session: an API model writes this instead.
+                use, why = background_llm(llm)
+                if use is None:
+                    logger.warning("Compaction skipped: %s", why)
+                else:
+                    summary = await asyncio.wait_for(self._summarize_history(use, prompt), COMPACT_TIMEOUT_S)
+            except asyncio.CancelledError:
+                raise
+            except TimeoutError:
+                logger.warning("Compaction skipped: the summary took over %ss", COMPACT_TIMEOUT_S)
+            except Exception:
+                logger.exception("History compaction failed; keeping history as-is")
+            if not summary:
+                logger.warning("Compaction skipped: the summarizer returned no summary")
+                _COMPACT_FAILED_AT[key] = time.monotonic()
+                return
+            _COMPACT_FAILED_AT.pop(key, None)
+            _READY_COMPACTIONS[key] = (fold_count, fingerprint, summary)
+            while len(_READY_COMPACTIONS) > MAX_READY_COMPACTIONS:
+                _READY_COMPACTIONS.pop(next(iter(_READY_COMPACTIONS)))
+
+        # A fresh context, not a copy of the turn's: the turn's live run,
+        # output, tool and approval callbacks, CLI session and attachments
+        # must not reach a call made after the turn ended.
+        task = asyncio.get_running_loop().create_task(run(), context=contextvars.Context())
+        _COMPACTING[key] = task
+        task.add_done_callback(lambda _t: _COMPACTING.pop(key, None))
+
+    def _take_compaction(self) -> bool:
+        """Fold in a summary written after the last turn, if there is one
+        and the history it summarizes is unchanged. Saved with this turn,
+        as is what the summary cost (counted whether it is used or not)."""
+        key = str(getattr(self, 'id', '') or '')
+        if not key:
+            return False
+        from cognitrix.usage import chat as chat_usage
+        for counts, provider, model in _SIDE_USAGE.pop(key, []):
+            chat_usage.add_side(self, counts, provider, model)
+        ready = _READY_COMPACTIONS.pop(key, None)
+        if ready is None:
+            return False
+        fold_count, fingerprint, summary = ready
+        before = len(self.chat or [])
+        if not self._fold_history(fold_count, fingerprint, summary):
+            return False
+        # The running turn's run marks where saved history ends and this turn
+        # begins (a page reopening the chat replays the turn on top of it).
+        # Until this turn's first save the stored history is still unfolded,
+        # so the run gives both boundaries and the start of the summary: the
+        # page uses the one that matches the history it loaded.
+        run = self._steering_run()
+        if run is not None and int(run.history_len or 0) == before:
+            run.history_fold = {'before': before, 'head': str(self.chat[0].get('content') or '')[:200]}
+            run.history_len = len(self.chat)
+        logger.info("Compacted session history: folded %s entries into a summary", fold_count)
+        return True
 
     async def _maybe_compact_turn(self, agent: 'Agent') -> bool:
         """Fold the older tool rounds of the running turn into a progress summary.
@@ -1126,6 +1282,16 @@ class Session(Model):
         from cognitrix.devices import turns as device_turns
         try:
             async with device_turns.hold(self):
+                _compacts = kwargs.get('compact_history')
+                if _compacts is None:
+                    _compacts = kwargs.get('persist_history')
+                if _compacts is None:
+                    _compacts = kwargs.get('save_history', True)
+                if _compacts:
+                    try:
+                        self._take_compaction()
+                    except Exception:
+                        logger.exception('Could not fold in the history summary')
                 return await self._run_turn(message, agent, *args, **kwargs)
         finally:
             turn_llm_override.reset(override_token)
@@ -1915,6 +2081,10 @@ class Session(Model):
         from cognitrix.file_changes import turns as _file_snapshots
         file_snapshot = None
         try:
+            # The chat's last CLI, closing down after its answer, has finished
+            # writing before this turn's baseline is taken.
+            from cognitrix.providers import harness as _harness
+            await _harness._wait_exited(str(self.id))
             file_snapshot = await _file_snapshots.start(self, agent, interface, tool_context, turn_folders,
                                                         inherited_folders, turn_sandbox, turn_device)
             while True:  # The loop now primarily handles tool calls, not initial message processing
@@ -1984,6 +2154,9 @@ class Session(Model):
                                 record_history, turn_sandbox, browser_turn, shown_text,
                                 browser_offer=browser_offer, turn_device=turn_device),
                             show_tool=self._cli_tool_cards(agent, interface, output, record_history, shown_text),
+                            show_status=(
+                                (lambda text: output({'type': 'status', 'content': text}))
+                                if interface in ('web', 'ws', 'task') else None),
                             works_elsewhere=(
                                 str(turn_device.get('name') or 'your paired computer')
                                 if isinstance(turn_device, dict) and turn_device
@@ -2498,8 +2671,13 @@ class Session(Model):
                 })
 
             if turn_sandbox and not self.last_turn_error and not getattr(tool_context, 'sandbox', False):
-                await self._sandbox_review(agent, interface, output, tool_context, turn_folders,
-                                           inherited_folders, record_history)
+                try:
+                    await asyncio.wait_for(
+                        self._sandbox_review(agent, interface, output, tool_context, turn_folders,
+                                             inherited_folders, record_history),
+                        AFTER_REPLY_STEP_TIMEOUT_S)
+                except TimeoutError:
+                    logger.warning('The sandbox review took over %ss; skipped', AFTER_REPLY_STEP_TIMEOUT_S)
 
             # Calculate turn duration for all exit paths
             turn_duration = time.monotonic() - turn_start_time
@@ -2534,7 +2712,11 @@ class Session(Model):
                     chat_titles.schedule(self, agent)
             if compact_history:
                 try:
-                    await self._maybe_compact(agent)
+                    if interface == 'cli':
+                        await self._maybe_compact(agent)
+                    else:
+                        # Not before the turn ends: see _compact_later.
+                        self._compact_later(agent)
                 except Exception:
                     logger.exception("History compaction failed; keeping history as-is")
 
@@ -2560,19 +2742,26 @@ class Session(Model):
             _offer_act.leave_offer(offer_token)
             if browser_offer is not None:
                 try:
-                    await _offer_act.switch_back(browser_offer)  # the reply ended: the browser lets go of its tabs
+                    await asyncio.wait_for(_offer_act.switch_back(browser_offer), BROWSER_LET_GO_TIMEOUT_S)  # the reply ended: the browser lets go of its tabs
                 except Exception:
                     logger.debug('Could not switch back from the linked browser', exc_info=True)
             _access_mod.reset_grant_sink(access_token)
             if file_snapshot is not None:
                 try:
+                    # A coding agent CLI that answered may still be closing
+                    # down (the turn no longer waits for it): its stop hooks
+                    # can still write, so they get a moment to be compared too.
+                    from cognitrix.providers import harness as _harness
+                    await _harness.wait_exited(str(self.id), CLI_HOOKS_WAIT_S)
+                    # Compared before the turn ends, so only what was there when
+                    # it ended counts as the agent's (Reject puts back nothing else).
                     await asyncio.shield(_file_snapshots.finish(file_snapshot))
                 except Exception:
                     logger.debug('Could not compare the chat folders after the turn', exc_info=True)
             if turn_browser:
                 try:
                     from cognitrix.browser import act as _browser_act
-                    await _browser_act.end_turn(browser_turn)
+                    await asyncio.wait_for(_browser_act.end_turn(browser_turn), BROWSER_LET_GO_TIMEOUT_S)
                 except Exception:
                     logger.debug('Could not close the browser turn', exc_info=True)
 
@@ -2924,10 +3113,14 @@ class Session(Model):
             if not folders and not sandbox_ws and not device_id:
                 from cognitrix.common.folders import legacy_default_folders
                 folders = list(legacy_default_folders())
-            made = await files_made(
+            made = await asyncio.wait_for(files_made(
                 owner_id=str(owner), agent_id=str(agent.id or ''), session_id='' if task_id else str(self.id or ''),
                 task_id=task_id, run_id=str(getattr(tool_context, 'run_id', None) or ''), since=since,
-                folders=folders, sandbox_ws=sandbox_ws, device_id=device_id, device_ctx=device_ctx)
+                folders=folders, sandbox_ws=sandbox_ws, device_id=device_id, device_ctx=device_ctx),
+                AFTER_REPLY_STEP_TIMEOUT_S)
+        except TimeoutError:
+            logger.info('Listing the files this turn made took over %ss; skipped', AFTER_REPLY_STEP_TIMEOUT_S)
+            return []
         except Exception:
             logger.debug('Could not list the files this turn made', exc_info=True)
             return []

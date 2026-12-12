@@ -239,9 +239,26 @@ def list_folder(root: str, listing: Listing, refs: bool = False) -> None:
 
 
 def _listing(roots: list[str], refs: bool = False) -> Listing:
+    if len(roots) <= 1:
+        listing = Listing()
+        for root in roots:
+            list_folder(root, listing, refs)
+        return listing
+    # Several folders are listed side by side (git takes seconds on a big
+    # repository, and the end of each turn waits for this), then put together.
+    from concurrent.futures import ThreadPoolExecutor
+
     listing = Listing()
-    for root in roots:
-        list_folder(root, listing, refs)
+    parts = [Listing(deadline=listing.deadline) for _ in roots]
+    with ThreadPoolExecutor(max_workers=min(4, len(roots)), thread_name_prefix='folder-list') as pool:
+        list(pool.map(lambda pair: list_folder(pair[0], pair[1], refs), zip(roots, parts, strict=True)))
+    for part in parts:
+        listing.files.update(part.files)
+        listing.clean.update(part.clean)
+        listing.cloud.update(part.cloud)
+        listing.full = listing.full and part.full
+    if len(listing.files) > MAX_FILES:
+        listing.full = False
     return listing
 
 
