@@ -3286,6 +3286,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.login.whoSHere": "Qui est là ?",
   "ui.login.yourAccountEmail": "L'e-mail de votre compte",
   "ui.markdownMessage.copied": "copié",
+  "ui.markdownMessage.copyFailed": "Copie impossible. Le chemin :",
   "ui.markdownMessage.copy": "copier",
   "ui.meetingExtras.afterTheCallWithGoogle": "Après l'appel, avec la transcription vocale de Google, Deepgram ou Fish Audio. Ignoré quand la page de l'appel a déjà montré qui parlait (Google Meet).",
   "ui.meetingExtras.akosuaKubernetesCognitrix": "Akosua, Kubernetes, Cognitrix",

@@ -283,6 +283,33 @@ def acp_argv(key: str, program: str, *, model: str, extra_dirs: list[str] | tupl
     raise ValueError(f'{key} has no ACP mode')
 
 
+_AGY_WRAPPER_KEYS = frozenset({'ServerName', 'ToolName', 'Arguments'})
+
+
+def agy_bridge_tool(params: Any, lent: frozenset[str]) -> str:
+    """The lent Cognitrix tool an Antigravity call_mcp_tool call runs, or ''.
+
+    Antigravity runs lazily loaded MCP tools through its built-in call_mcp_tool
+    (https://antigravity.google/docs/mcp). Only a call shaped exactly like that
+    wrapper (no command, path or other input; not a file or shell kind), aimed
+    at Cognitrix's own server and naming a tool lent this turn, counts: anything
+    else goes to the person as usual."""
+    from cognitrix.providers.harness_bridge import SERVER_NAME
+
+    call = params.get('toolCall') if isinstance(params, dict) else None
+    call = call if isinstance(call, dict) else {}
+    raw = call.get('rawInput')
+    if not lent or not isinstance(raw, dict) or not raw or set(raw) - _AGY_WRAPPER_KEYS:
+        return ''
+    kind = str(call.get('kind') or '').lower()
+    if kind and kind not in ('other', 'fetch', 'think'):
+        return ''
+    if raw.get('ServerName') != SERVER_NAME:
+        return ''
+    tool = raw.get('ToolName')
+    return tool if isinstance(tool, str) and tool in lent else ''
+
+
 def acp_permission_call(params: Any, lent: frozenset[str] = frozenset()) -> tuple[str, dict[str, Any], bool]:
     """(tool name, input) to ask the person about, and whether it is one of
     Cognitrix's own lent tools (checked by Cognitrix when it runs, so the
@@ -381,6 +408,9 @@ class AcpTurn:
     async def on_request(self, method: str, params: Any) -> Any:
         if method == 'session/request_permission':
             name, shown, own = acp_permission_call(params, self.lent)
+            if not own and self.key == 'antigravity-cli' and agy_bridge_tool(params, self.lent):
+                # Cognitrix checks the lent tool when its bridge runs it.
+                own = True
             if own:
                 return acp_answer(params.get('options'), True)
             if self.approve is None:
@@ -444,6 +474,22 @@ class AcpTurn:
         if cid in self._lent:
             if status in ('completed', 'failed'):
                 self._calls.pop(cid, None)
+            return None
+        if self.key == 'antigravity-cli' and agy_bridge_tool(
+                {'toolCall': {'kind': kind, 'rawInput': raw}}, self.lent):
+            # The bridge shows the lent tool's own card once it runs it; a
+            # failure before that (connection, refused) has none, so show it.
+            card = harness_tools.call(cid, str(raw.get('ToolName')), raw.get('Arguments')
+                                      if isinstance(raw.get('Arguments'), dict) else {})
+            if status == 'failed':
+                self._calls.pop(cid, None)
+                return {**card, 'status': 'error',
+                        'result': harness_tools.result_text(call['content'] or call['output'])}
+            if status == 'completed':
+                self._calls.pop(cid, None)
+                # A card shown before its input named the tool mustn't stay running.
+                return {**card, 'status': 'done', 'result': harness_tools.result_text(
+                    call['content'] or call['output'])} if call['shown'] else None
             return None
         params = {'title': title, **raw} if title else dict(raw)
         # A known kind names the card; anything else goes by its title.
