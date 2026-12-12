@@ -12,6 +12,7 @@ Where a provider says it:
 - Google: no dates, but a shut model leaves the list, so the list is
   ``complete`` and a curated model missing from it is gone.
 Others (Groq, Cerebras, Ollama, Bedrock) use the OpenAI-style ``/models``.
+Coding agent CLIs are asked through the CLI itself (cli_models.py).
 
 Lists are kept 10 minutes in memory and on disk, so a restart or a failed
 call still has the last good list. Keys never leave the engine: only model
@@ -39,6 +40,8 @@ TTL = 600
 TIMEOUT = 12
 # Most a picker shows under "From your account" (OpenRouter lists hundreds).
 MAX_SHOWN = 120
+# A complete list goes out whole up to this many (OpenCode can list 600+).
+MAX_COMPLETE = 400
 
 # Model ids that aren't chat models (OpenAI, Google and OpenRouter list everything).
 NOT_CHAT = ('embed', 'whisper', 'tts', 'dall-e', 'davinci', 'babbage', 'moderation',
@@ -67,12 +70,13 @@ class ModelList:
     def public(self, *, live: bool) -> dict[str, Any]:
         # A complete list goes out whole (they're short), so the picker can
         # tell a missing curated model; a long open list is cut to the newest.
-        shown = self.models if self.complete else self.models[:MAX_SHOWN]
+        whole = self.complete and len(self.models) <= MAX_COMPLETE
+        shown = self.models if whole else self.models[:MAX_SHOWN]
         out: dict[str, Any] = {
             'models': shown,
             'names': {m: self.names[m] for m in shown if m in self.names},
             'retired': self.retired,
-            'complete': self.complete,
+            'complete': whole,
             'live': live,
         }
         if self.fetched_at:
@@ -263,6 +267,12 @@ def _endpoint(provider: str) -> tuple[str, str]:
 
 
 def _source(provider: str) -> str:
+    from cognitrix.providers import harness
+
+    if harness.is_harness(provider):
+        from cognitrix.providers import cli_models
+
+        return _fingerprint(provider, cli_models.source(provider), '')
     base_url, key = _endpoint(provider)
     return _fingerprint(provider, base_url, key)
 
@@ -368,7 +378,14 @@ def _openrouter() -> ModelList:
 
 
 def fetch(provider: str) -> ModelList:
-    """Ask the provider now. Raises on any failure (no key, network, 4xx)."""
+    """Ask the provider (or coding agent CLI) now. Raises on any failure
+    (no key, network, 4xx, CLI missing or signed out)."""
+    from cognitrix.providers import harness
+
+    if harness.is_harness(provider):
+        from cognitrix.providers import cli_models
+
+        return cli_models.fetch(provider)
     if provider == 'anthropic':
         return _anthropic()
     if provider == 'google':

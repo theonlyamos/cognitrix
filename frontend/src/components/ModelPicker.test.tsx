@@ -2,7 +2,8 @@ import { useState } from 'react';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import ModelPicker, { clearModelCache } from '@/components/ModelPicker';
+import ModelPicker from '@/components/ModelPicker';
+import { clearModelCache } from '@/lib/liveModels';
 
 const apiGet = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/api', () => ({ api: { get: apiGet } }));

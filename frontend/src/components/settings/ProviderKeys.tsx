@@ -3,7 +3,7 @@ import { errorMessage } from '@/lib/api';
 import { Input } from '@/lib/components/ui/input';
 import { KEY_URLS, PROVIDER_LABELS } from '@/lib/providers';
 import ProviderIcon, { hasProviderIcon } from '@/components/ProviderIcon';
-import { clearModelCache } from '@/components/ModelPicker';
+import { clearModelCache } from '@/lib/liveModels';
 import {
   keepProviderKeyHere, listProviderKeys, removeProviderKey, saveProviderKey, testProviderKey,
   type ProviderKey, type ProviderKeyList,

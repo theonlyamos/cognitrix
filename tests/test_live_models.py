@@ -199,3 +199,67 @@ def test_swarm_catalog_skips_retired(monkeypatch):
     live_models.get('openai')
     assert not _real_usable('openai', 'gpt-5.4-mini')
     assert _real_usable('openai', 'gpt-6.2-sol')
+
+
+# ── coding agent CLIs ────────────────────────────────────────────────────
+
+
+def test_cli_lines_parse_plain_listings():
+    from cognitrix.providers import cli_models
+
+    text = ('Fetching available models...\nAvailable models:\n  - gemini-3.8-flash-medium (default)\n'
+            '  * gemini-4-carbon-high\nopencode/big-pickle\nnot a model line here\nError: nothing\n')
+    assert [m for m, _n in cli_models._lines(text)] == [
+        'gemini-3.8-flash-medium', 'gemini-4-carbon-high', 'opencode/big-pickle']
+
+
+def test_codex_list_keeps_its_order_and_hides_hidden(monkeypatch):
+    from cognitrix.providers import cli_models
+
+    monkeypatch.setattr(cli_models, 'program', lambda key: '/bin/codex')
+    sent = []
+
+    def fake_rpc(argv, requests, want, **kw):
+        sent.append((argv, [r.get('method') for r in requests], want))
+        return {'data': [{'model': 'gpt-6.3-astra', 'displayName': 'GPT-6.3-Astra'},
+                         {'model': 'gpt-old', 'hidden': True},
+                         {'model': 'gpt-6.2-sol', 'displayName': 'GPT-6.2-Sol'}]}
+
+    monkeypatch.setattr(cli_models, '_rpc', fake_rpc)
+    found = cli_models.fetch('codex')
+    assert found.models == ['gpt-6.3-astra', 'gpt-6.2-sol'] and found.complete
+    assert found.names['gpt-6.2-sol'] == 'GPT-6.2-Sol'
+    assert sent == [(['/bin/codex', 'app-server'], ['initialize', 'initialized', 'model/list'], 2)]
+
+
+def test_copilot_reads_acp_session_models(monkeypatch):
+    from cognitrix.providers import cli_models
+
+    monkeypatch.setattr(cli_models, 'program', lambda key: '/bin/copilot')
+    seen = {}
+
+    def fake_rpc(argv, requests, want, **kw):
+        seen.update(kw, argv=argv)
+        return {'sessionId': 's1', 'models': {'availableModels': [
+            {'modelId': 'auto', 'name': 'Auto'}, {'modelId': 'claude-sonnet-5-5', 'name': 'Claude Sonnet 5.5'}]}}
+
+    monkeypatch.setattr(cli_models, '_rpc', fake_rpc)
+    found = cli_models.fetch('copilot-cli')
+    assert found.models == ['auto', 'claude-sonnet-5-5'] and found.complete
+    # The look-up session is closed again, so Copilot's own session list stays clean.
+    assert seen['close_session'] is True and '--acp' in seen['argv']
+
+
+def test_cli_not_installed_or_signed_out_falls_back(monkeypatch):
+    from cognitrix.providers import cli_models, harness
+
+    monkeypatch.setattr(harness, 'find_program', lambda key: None)
+    with pytest.raises(cli_models.NotListed):
+        live_models.get('codex')
+
+
+async def test_route_lists_cli_models(monkeypatch):
+    from cognitrix.api.routes import providers as routes
+
+    monkeypatch.setattr(routes, '_list_models', lambda p, refresh=False: {'models': [p], 'live': True})
+    assert (await routes.provider_models('codex', _ctx=None))['models'] == ['codex']

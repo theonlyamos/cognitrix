@@ -259,10 +259,8 @@ async def provider_models(provider: str, refresh: bool = False,
         return await _plan_models(refresh)
     from cognitrix.providers import harness
 
-    if harness.is_harness(provider):
-        # The CLI picks from what its own sign-in allows; the picker's list stands.
-        return {'models': [], 'live': False, 'reason': 'This coding agent uses its own models'}
-    provider = _known(provider)
+    if not harness.is_harness(provider):
+        provider = _known(provider)
     try:
         return await asyncio.to_thread(_list_models, provider, refresh)
     except Exception:  # noqa: BLE001 - the picker falls back to its own list

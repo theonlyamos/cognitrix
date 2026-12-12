@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboa
 import { api } from '@/lib/api';
 import { PROVIDER_LABELS, isHarness } from '@/lib/providers';
 import ProviderIcon from '@/components/ProviderIcon';
-import { currentModels, fetchProviderModels, type LiveModels } from '@/components/ModelPicker';
+import { currentModels, useProviderModels } from '@/lib/liveModels';
 import { composerBtn, composerPopover } from '@/components/composerStyles';
 import { cn } from '@/lib/utils';
 import { modelName } from '@/lib/plain';
@@ -69,7 +69,6 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
   const [open, setOpen] = useState(false);
   const [providers, setProviders] = useState<ProviderOption[]>([]);
   const [provider, setProvider] = useState(value?.provider || agentProvider);
-  const [live, setLive] = useState<LiveModels>({ models: [], live: false });
   const [custom, setCustom] = useState('');
   const rootRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -96,13 +95,7 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  useEffect(() => {
-    if (!open || !provider) return;
-    let alive = true;
-    setLive({ models: [], live: false });
-    void fetchProviderModels(provider).then((r) => { if (alive) setLive(r); });
-    return () => { alive = false; };
-  }, [open, provider]);
+  const { found: live, refreshing, refresh } = useProviderModels(provider, open);
 
   // The rail: coding agent CLIs first, then API keys; the agent's own first in its group.
   const providerIds = useMemo(() => {
@@ -214,7 +207,24 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
                 <span className="truncate text-[11.5px] text-fg-dim">
                   {tr(isHarness(provider) ? 'ui.chatModelPicker.cliSub' : 'ui.chatModelPicker.apiSub')}
                 </span>
+                <button
+                  type="button"
+                  onClick={() => void refresh()}
+                  disabled={refreshing}
+                  aria-label={tr('ui.chatModelPicker.refreshModels')}
+                  title={live.fetched_at
+                    ? tr('ui.chatModelPicker.refreshModelsListedAt', { time: new Date(live.fetched_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) })
+                    : tr('ui.chatModelPicker.refreshModels')}
+                  className="ml-auto grid h-9 w-9 flex-none place-items-center rounded-md text-fg-dim hover:bg-panel-2 hover:text-fg disabled:opacity-60 md:h-7 md:w-7"
+                >
+                  <svg aria-hidden width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={cn(refreshing && 'animate-spin motion-reduce:animate-none')}>
+                    <path d="M21 12a9 9 0 0 1-15.5 6.2L3 16" /><path d="M3 21v-5h5" /><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8" /><path d="M21 3v5h-5" />
+                  </svg>
+                </button>
               </div>
+              {!refreshing && !live.live && live.reason && (
+                <p role="status" className="px-2 pb-1 text-[11.5px] text-fg-dim">{tr('ui.chatModelPicker.builtInListShown', { reason: live.reason })}</p>
+              )}
               <div role="listbox" aria-label={tr('ui.chatModelPicker.itemModels', { item: PROVIDER_LABELS[provider] || provider })} className="max-h-56 overflow-y-auto md:max-h-none md:min-h-0 md:flex-1">
                 {models.map((m) => (
                   <button
