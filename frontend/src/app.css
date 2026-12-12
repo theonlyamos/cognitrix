@@ -157,9 +157,18 @@ html.dark {
   html { -webkit-tap-highlight-color: transparent; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
   a, button, label, summary, select, [role="button"], [role="tab"], [role="menuitem"], [role="option"] { touch-action: manipulation; }
   @media (pointer: coarse) {
-    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]),
-    textarea,
-    select { font-size: max(16px, 1em) !important; }
+    /* A floor, not a size: a field with no size of its own gets 16px, and one
+       asking for less than 16px (text-xs/sm, text-[10px]..text-[15.5px]) is
+       raised to it. Bigger fields and inline sizes (the whiteboard editor's
+       zoom) keep theirs. */
+    input:where(:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"])), textarea, select { font-size: 16px; }
+    :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]), textarea, select):is(
+      [class*="text-xs"], [class*="text-sm"], [class*="text-[10"], [class*="text-[11"], [class*="text-[12"],
+      [class*="text-[13"], [class*="text-[14"], [class*="text-[15"], [class*="text-[9"], [class*="text-[8"]
+    ):not([style*="font-size"]):not(
+      [class*="text-base"], [class*="text-lg"], [class*="text-xl"], [class*="text-2xl"], [class*="text-3xl"],
+      [class*="text-[16"], [class*="text-[17"], [class*="text-[18"], [class*="text-[19"], [class*="text-[2"], [class*="text-[3"]
+    ) { font-size: 16px !important; }
     input[type="checkbox"]:not(.sr-only),
     input[type="radio"]:not(.sr-only) { min-width: 20px; min-height: 20px; }
   }

@@ -110,13 +110,13 @@ export function RecentNotifications() {
       </div>
       <ul className="rounded-[14px] border border-line bg-panel p-1.5">
         {notifications.map((n) => (
-          <li key={n.id} className="group relative [&>button:first-child]:pr-12 md:[&>button:first-child]:pr-2.5">
+          <li key={n.id} className="group relative [&>button:first-child]:pr-12 [@media(hover:hover)_and_(pointer:fine)]:md:[&>button:first-child]:pr-2.5">
             <NotificationRow n={n} onOpen={open} />
             <button
               type="button"
               aria-label={tr('ui.notifications.dismissTitle', { title: n.title })}
               onClick={() => dismiss(n.id)}
-              className="absolute right-1 top-1 hidden h-11 w-11 place-items-center rounded bg-panel text-fg-dim hover:text-fg focus-visible:grid group-hover:grid group-focus-within:grid [@media(pointer:coarse)]:grid md:right-2 md:top-2 md:h-6 md:w-6"
+              className="absolute right-1 top-1 hidden h-11 w-11 place-items-center rounded bg-panel text-fg-dim hover:text-fg focus-visible:grid group-hover:grid group-focus-within:grid [@media(pointer:coarse)]:grid [@media(hover:hover)_and_(pointer:fine)]:md:right-2 [@media(hover:hover)_and_(pointer:fine)]:md:top-2 [@media(hover:hover)_and_(pointer:fine)]:md:h-6 [@media(hover:hover)_and_(pointer:fine)]:md:w-6"
             >
               <svg width="9" height="9" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 0l10 10M10 0 0 10" stroke="currentColor" /></svg>
             </button>

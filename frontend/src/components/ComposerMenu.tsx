@@ -3,6 +3,7 @@ import { REASONING_LEVELS, reasoningLabel, reasoningShort } from '@/lib/reasonin
 import { cn } from '@/lib/utils';
 import { composerBtn, composerDanger, composerIconBtn, composerPopover, composerWarn } from '@/components/composerStyles';
 import { tr } from '@/lib/i18n';
+import { BubbleIcon } from '@/components/SideQuestions';
 
 const LEVELS = [{ value: '', label: 'default' }, ...REASONING_LEVELS.map((l) => ({ value: l.value, label: l.label.toLowerCase() }))];
 
@@ -126,6 +127,8 @@ interface Props {
   /** Hands-free talking. On a phone it is offered in the sheet instead of the row. */
   onLiveVoice?: () => void;
   liveVoiceDisabled?: boolean;
+  /** Ask on the side without interrupting the chat. On a phone it is offered in the sheet instead of the row. */
+  onSideQuestion?: () => void;
 }
 
 /**
@@ -214,6 +217,12 @@ export default function ComposerMenu(p: Props) {
                 <button type="button" role="menuitem" className={item} disabled={p.liveVoiceDisabled} onClick={() => { setOpen(false); p.onLiveVoice?.(); }}>
                   <WavesIcon />
                   <span className="min-w-0 flex-1">{tr('ui.composerMenu.talkOutLoud')}<span className={sub}>{tr('ui.composerMenu.handsFreeBackAndForth')}</span></span>
+                </button>
+              )}
+              {p.phone && p.onSideQuestion && (
+                <button type="button" role="menuitem" className={item} onClick={() => { setOpen(false); p.onSideQuestion?.(); }}>
+                  <BubbleIcon />
+                  <span className="min-w-0 flex-1">{tr('ui.sideQuestions.sideQuestion')}<span className={sub}>{tr('ui.composerMenu.askWithoutInterrupting')}</span></span>
                 </button>
               )}
               <div className="mx-1 my-1 h-px bg-line" />

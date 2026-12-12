@@ -215,7 +215,7 @@ function Modal({ title, onClose, children, footer, wide = false }: { title: stri
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
   return (
-    <div className="fixed inset-0 z-[75] flex items-start justify-center overflow-y-auto bg-[rgba(5,6,7,.6)] p-4 sm:items-center"
+    <div className="fixed inset-0 z-[75] flex items-start justify-center overflow-y-auto bg-[rgba(5,6,7,.6)] p-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] sm:items-center"
       onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div role="dialog" aria-modal="true" aria-labelledby={titleId}
         className={cn('my-8 max-w-full overflow-hidden rounded-2xl border border-line bg-panel shadow-panel', wide ? 'w-[600px]' : 'w-[420px]')}>

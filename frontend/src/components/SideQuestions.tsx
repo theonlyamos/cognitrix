@@ -5,7 +5,7 @@ import { askSideQuestion, clearSideQuestions, listSideQuestions, type SideQuesti
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 
-const BubbleIcon = () => (
+export const BubbleIcon = () => (
   <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
     <path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z" />
     <path d="M9.5 9.5a2.5 2.5 0 1 1 3.3 2.4c-.5.2-.8.6-.8 1.1v.5M12 16.5h.01" />

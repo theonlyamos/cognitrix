@@ -204,7 +204,12 @@ export default function Sidebar({ mobileOpen = false, onNavigate, onOpenSearch }
             const opening = !moreOpen;
             setMoreOpen(opening);
             // On a short screen the opened items can land below the fold: bring them into view.
-            if (opening) requestAnimationFrame(() => moreList.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' }));
+            if (opening) {
+              // Smooth unless the computer or Settings > Appearance asks for less motion.
+              const still = document.documentElement.classList.contains('reduce-motion')
+                || !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+              requestAnimationFrame(() => moreList.current?.scrollIntoView?.({ block: 'nearest', behavior: still ? 'auto' : 'smooth' }));
+            }
           }}
           title={collapsed ? t('nav.more') : undefined}
           className={cn(

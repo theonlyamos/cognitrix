@@ -3110,6 +3110,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             } : undefined}
             phone={isPhone}
             onLiveVoice={() => setLiveVoice(true)}
+            onSideQuestion={activeSessionId ? () => setSideOpen(true) : undefined}
             liveVoiceDisabled={!isConnected}
             model={(
 <ChatModelPicker agentLlm={currentAgent?.llm} value={chatModel} onChange={changeChatModel} />
@@ -3899,8 +3900,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       </div>
 
       {artifactOpen && (
-        <aside className={cn('fixed inset-0 z-40 flex flex-col border-line',
-          !artifactExpanded && 'md:static md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l')}>
+        <aside className={cn('fixed inset-0 z-40 flex flex-col border-line bg-panel pb-safe pt-safe px-safe',
+          !artifactExpanded && 'md:static md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l md:p-0')}>
           <ArtifactViewer
             pageId={artifactOpen}
             variant="panel"
@@ -3913,8 +3914,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         </aside>
       )}
       {fileOpen && !artifactOpen && !changesOpen && !appViewOpen && (
-        <aside className={cn('fixed inset-0 z-40 flex flex-col border-line',
-          !fileExpanded && 'md:static md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l')}>
+        <aside className={cn('fixed inset-0 z-40 flex flex-col border-line bg-panel pb-safe pt-safe px-safe',
+          !fileExpanded && 'md:static md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l md:p-0')}>
           <FileViewer
             fileId={fileOpen}
             onClose={closeRightSide}
@@ -3925,8 +3926,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         </aside>
       )}
       {changesOpen && !artifactOpen && (
-        <aside className={cn('fixed inset-0 z-40 flex flex-col border-line',
-          !changesExpanded && 'md:static md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l')}>
+        <aside className={cn('fixed inset-0 z-40 flex flex-col border-line bg-panel pb-safe pt-safe px-safe',
+          !changesExpanded && 'md:static md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l md:p-0')}>
           <ChangesPanel
             state={chatChanges}
             initialSource={changesOpen.source}
@@ -3940,8 +3941,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         </aside>
       )}
       {appViewOpen && !artifactOpen && !changesOpen && (
-        <aside className={cn('fixed inset-0 z-40 flex flex-col border-line',
-          !appViewExpanded && 'md:static md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l')}>
+        <aside className={cn('fixed inset-0 z-40 flex flex-col border-line bg-panel pb-safe pt-safe px-safe',
+          !appViewExpanded && 'md:static md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l md:p-0')}>
           <AppViewPanel
             viewId={appViewOpen}
             onClose={closeRightSide}
@@ -3954,12 +3955,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         </aside>
       )}
       {computerOpen && !artifactOpen && !appViewOpen && !changesOpen && !fileOpen && chatPcDevice && (
-        <aside className="fixed inset-0 z-40 flex flex-col border-line md:static md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l">
+        <aside className="fixed inset-0 z-40 flex flex-col border-line bg-panel pb-safe pt-safe px-safe md:static md:p-0 md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l">
           <PcScreenPanel device={chatPcDevice} onClose={closeRightSide} onBack={sidebarOpen ? () => setComputerOpen(false) : undefined} />
         </aside>
       )}
       {computerOpen && !artifactOpen && !appViewOpen && !changesOpen && !fileOpen && !chatPcDevice && (
-        <aside className="fixed inset-0 z-40 flex flex-col border-line md:static md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l">
+        <aside className="fixed inset-0 z-40 flex flex-col border-line bg-panel pb-safe pt-safe px-safe md:static md:p-0 md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l">
           <ComputerPanel
             agents={agents.map((a) => ({ id: String(a.id), name: a.name }))}
             focusAgentId={agentId}
@@ -3975,7 +3976,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         </aside>
       )}
       {sidebarOpen && !artifactOpen && !appViewOpen && !computerOpen && !changesOpen && !fileOpen && agentId && !picking && (
-        <aside className="fixed inset-0 z-40 flex flex-col border-line md:static md:z-auto md:w-[320px] md:flex-none md:border-l">
+        <aside className="fixed inset-0 z-40 flex flex-col border-line bg-panel pb-safe pt-safe px-safe md:static md:p-0 md:z-auto md:w-[320px] md:flex-none md:border-l">
           <ChatSidebar
             onClose={() => setSidebar(false)}
             desktop={agentDesktop?.name ?? null}
