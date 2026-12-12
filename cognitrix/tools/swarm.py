@@ -381,7 +381,7 @@ async def swarm(action: str, worker: str = '', message: str = '', until: str = '
             if text:
                 return ToolOutcome.success(text)
             run = await service.get_swarm(user_key, sid) or run
-            state = service.ledger(run, await service.workers_of(sid))
+            state = service.ledger(run, await service.view_workers(sid))
             if state['finished']:
                 return ToolOutcome.success('Nothing new: you already have every worker\'s report. '
                                            'Use action "result" for full results.')

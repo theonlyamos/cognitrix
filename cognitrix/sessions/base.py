@@ -2431,7 +2431,7 @@ class Session(Model):
                         not called_tools
                         and record_history
                         and not wrap_up_requested
-                        and await self._take_steering(interface, output, wsquery)
+                        and await self._take_steering(interface, output, wsquery, answered=True)
                     ):
                         # A message arrived while the model was writing its
                         # answer: keep the turn going so it gets read now
@@ -2641,9 +2641,18 @@ class Session(Model):
             return None
         return run
 
-    async def _take_steering(self, interface: str, output: Callable, wsquery: dict[str, str] | None) -> bool:
-        """Move messages sent during the turn into history. True if any."""
+    async def _take_steering(self, interface: str, output: Callable, wsquery: dict[str, str] | None,
+                             *, answered: bool = False) -> bool:
+        """Move messages sent during the turn into history. True if any.
+
+        ``answered``: the model has just given its answer. Notes that only
+        matter while the turn works (wrap up soon, a file someone waits for)
+        then never ask it for another answer."""
         run = self._steering_run()
+        if run is not None and answered and run.inbox:
+            from cognitrix.sessions.runs import ADVISORY_SOURCES
+
+            run.inbox = [m for m in run.inbox if m.source not in ADVISORY_SOURCES]
         if run is None or not run.inbox:
             return False
         await self._record_steering(run.take_inbox(), interface, output, wsquery)

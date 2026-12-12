@@ -356,7 +356,7 @@ async def test_a_capped_worker_keeps_what_it_wrote(db, world, monkeypatch):
         if worker.status == 'done':
             break
         await asyncio.sleep(0.05)
-    assert worker.status == 'done' and 'Cut short at its token cap' in open(worker.result_path).read()
+    assert worker.status == 'done' and 'Stopped at its token cap' in open(worker.result_path).read()
     assert worker.tokens == 5_000
 
 
