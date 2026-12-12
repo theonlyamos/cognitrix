@@ -22,8 +22,8 @@ export const thoughtLabel = (ms?: number) =>
     : tr('ui.chatMessageRow.thoughtProcess');
 
 /**
- * Seconds counted up while the model is thinking, from when this was first
- * drawn. Only for the live line: the finished "Thought for" time is the
+ * Seconds counted up while the model is thinking, from when the line went
+ * live. Only for the live line: the finished "Thought for" time is the
  * server's own.
  */
 export function useThinkingClock(live: boolean) {
@@ -31,7 +31,8 @@ export function useThinkingClock(live: boolean) {
   const [ms, setMs] = useState(0);
   useEffect(() => {
     if (!live) return;
-    if (started.current === null) started.current = Date.now();
+    // Each block counts from its own start (a CLI can think again later).
+    started.current = Date.now();
     const tick = () => setMs(Date.now() - (started.current ?? Date.now()));
     tick();
     const id = window.setInterval(tick, 1000);

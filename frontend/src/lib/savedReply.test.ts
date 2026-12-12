@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ChatMessage } from '@/context/SessionContext';
 import { chatToMarkdown } from '@/lib/chatExport';
-import { withSavedReply, withThinkingTime } from '@/lib/savedReply';
+import { thinkingLive, withSavedReply, withThinkingTime } from '@/lib/savedReply';
 import { speakableText } from '@/lib/speech';
 
 const user: ChatMessage = { id: 'u', role: 'user', content: 'Is it true?' };
@@ -29,5 +29,18 @@ describe('saved reply steps', () => {
     const inline: ChatMessage = { id: 'b', role: 'assistant', content: '<think>Plan</think>\nDone.' };
     expect(chatToMarkdown('T', 'Agent', [inline])).not.toContain('Plan');
     expect(speakableText(inline.content)).not.toContain('Plan');
+  });
+});
+
+describe('timing each thinking block', () => {
+  it('records which blocks a time covers, so a later block is live again', () => {
+    let rows: ChatMessage[] = [user, { id: 'a', role: 'assistant', content: '<think>Look' }];
+    rows = withThinkingTime(rows, 2000);
+    expect(thinkingLive(rows[1])).toBe(false);
+    rows = [user, { ...rows[1], content: '<think>Look</think>\nFound it.\n<think>Again' }];
+    expect(thinkingLive(rows[1])).toBe(true);
+    rows = withThinkingTime(rows, 5000);
+    expect(rows[1]).toMatchObject({ thinkingMs: 5000, thinkingTimedBlocks: 2 });
+    expect(thinkingLive(rows[1])).toBe(false);
   });
 });

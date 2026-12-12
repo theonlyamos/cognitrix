@@ -9,7 +9,7 @@ import { useSession, type ChatMessage, type ToolArtifact, type ToolUse } from '@
 import { useSSE, type SSEEvent } from '@/hooks/useSSE';
 import { useEventStream } from '@/hooks/useEventStream';
 import { fetchChatRuns, useChatRuns } from '@/hooks/useChatRuns';
-import { parseSavedReply } from '@/lib/savedReply';
+import { parseSavedReply, thinkingLive } from '@/lib/savedReply';
 import { useResource } from '@/hooks/useResource';
 import { api, errorMessage } from '@/lib/api';
 import { desktop } from '@/lib/desktop';
@@ -3367,8 +3367,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       if (!text) continue;
       parts.push(text);
       if (m.thinkingMs) { ms += m.thinkingMs; timed = true; }
-      live = m === last && streaming && chillOnLatest && m.thinkingMs === undefined
-        && /<think>(?![\s\S]*<\/think>)/.test(m.content);
+      live = m === last && streaming && chillOnLatest && thinkingLive(m);
     }
     return parts.length ? { text: parts.join('\n\n'), live, ms: timed ? ms : undefined } : null;
   }, [chillReplies, messages, streaming, chillOnLatest]);

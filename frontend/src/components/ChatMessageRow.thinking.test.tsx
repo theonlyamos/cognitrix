@@ -152,3 +152,17 @@ describe('the live count', () => {
     }
   });
 });
+
+describe('a second thinking block in the same row', () => {
+  it('goes live again when the CLI thinks again after some words', () => {
+    const { container } = render(
+      <ChatMessageRow
+        message={{ id: 'd1', role: 'assistant', content: '<think>Look</think>\nFound it.\n<think>Now check the tests', thinkingMs: 3000, thinkingTimedBlocks: 1 }}
+        isLast
+        streaming
+      />,
+    );
+    expect(container.querySelector('.think-bars')).toBeTruthy();
+    expect(screen.queryByText(/Thought for/)).toBeNull();
+  });
+});

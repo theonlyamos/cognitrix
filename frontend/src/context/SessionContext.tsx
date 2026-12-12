@@ -57,6 +57,8 @@ export interface ChatMessage {
   thinking?: string;
   /** How long the model thought before this reply (ms), as the server timed it. */
   thinkingMs?: number;
+  /** How many of the row's <think> blocks thinkingMs covers (live rows only). */
+  thinkingTimedBlocks?: number;
   /** The content is only the reply's words, as saved: no inline <think> tags
    *  to take out (a literal tag in it is part of what was said). */
   plain?: boolean;

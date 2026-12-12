@@ -26,6 +26,7 @@ import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 import { fmtFullTime, fmtTime, fmtTook } from '@/lib/messageTime';
 import { ThinkingBlock, thinkingText } from '@/components/ThinkingBlock';
+import { thinkingLive } from '@/lib/savedReply';
 
 const MarkdownMessage = lazy(() => import('@/components/MarkdownMessage'));
 
@@ -298,7 +299,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
           </>
         ) : isLast && streaming ? (
           <>
-            {(reasoning || thinkingNow) && <ThinkingBlock text={reasoning} live={thinkingNow && message.thinkingMs === undefined} ms={message.thinkingMs} />}
+            {(reasoning || thinkingNow) && <ThinkingBlock text={reasoning} live={thinkingNow && thinkingLive(message)} ms={message.thinkingMs} />}
             {(reply || !thinkingNow) && (
               <div className="whitespace-pre-wrap break-words leading-relaxed" data-reply-source="">
                 {reply}
