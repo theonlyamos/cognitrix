@@ -19,6 +19,7 @@ ids, names and dates go to the browser.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -263,7 +264,15 @@ def _endpoint(provider: str) -> tuple[str, str]:
 
 def _source(provider: str) -> str:
     base_url, key = _endpoint(provider)
-    return hashlib.sha256(f'{provider}\n{base_url}\n{key}'.encode()).hexdigest()[:16]
+    return _fingerprint(provider, base_url, key)
+
+
+@functools.lru_cache(maxsize=64)
+def _fingerprint(provider: str, base_url: str, key: str) -> str:
+    # A slow key-derivation hash, not a plain one: the result is saved on disk.
+    digest = hashlib.scrypt(f'{base_url}\n{key}'.encode(), salt=f'cognitrix-model-list:{provider}'.encode(),
+                            n=2 ** 12, r=8, p=1, dklen=12)
+    return digest.hex()
 
 
 def _get_json(url: str, *, headers: dict[str, str] | None = None, params: dict[str, Any] | None = None) -> Any:
