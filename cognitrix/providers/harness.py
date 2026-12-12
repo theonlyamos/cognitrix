@@ -583,7 +583,27 @@ def first_message(instructions: str, earlier: list[dict[str, Any]], new_message:
     return '\n\n'.join(parts)
 
 
-def tools_note(label: str, names: list[str], *, own_files: bool = True) -> str:
+AGY_MCP_HOW = (
+    ' Antigravity CLI loads MCP tools lazily, so they are not in your own tool list: to use one, read its '
+    'schema at ~/.gemini/antigravity-cli/mcp/cognitrix/<tool name>.json if you need its parameters, then '
+    'call your built-in call_mcp_tool with ServerName "cognitrix", ToolName and Arguments.'
+)
+"""Antigravity lists lazy MCP tools by name only and runs them through its
+call_mcp_tool (https://antigravity.google/docs/mcp, "Lazy loading"); without
+this, its agent looks for them among its own tools and reports none."""
+AGY_APPS_HOW = (
+    " The person's own MCP servers set up in Cognitrix (such as Google Colab) aren't separate servers for "
+    'you: list their tools with {list} and run one with {run}, both through call_mcp_tool.'
+)
+
+
+def _agy_how(names: list[str]) -> str:
+    by_lower = {n.lower(): n for n in names}
+    listing, running = by_lower.get('list_mcp_tools'), by_lower.get('run_mcp_tool')
+    return AGY_MCP_HOW + (AGY_APPS_HOW.format(list=listing, run=running) if listing and running else '')
+
+
+def tools_note(label: str, names: list[str], *, own_files: bool = True, key: str = '') -> str:
     """Tells the CLI, once per CLI session, what the lent tools are for.
     ``own_files`` False: the chat's files are elsewhere (elsewhere_note says how to reach them)."""
     shown = ', '.join(names[:40]) + (' and more' if len(names) > 40 else '')
@@ -591,6 +611,7 @@ def tools_note(label: str, names: list[str], *, own_files: bool = True) -> str:
         f'You also have Cognitrix tools from the MCP server "cognitrix": {shown}. Use them for anything '
         "about the person's Cognitrix workspace (their memory, tasks, other agents, connected apps, "
         'notifications, knowledge).'
+        + (_agy_how(names) if key == 'antigravity-cli' else '')
         + (f' Keep using your own {label} tools for files and commands.' if own_files else '') + '\n\n'
     )
 
@@ -1747,7 +1768,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         if bridge is None:
             works_there = False
         if bridge is not None and lent:
-            lead_in = tools_note(harness.label, bridge.tool_names(), own_files=not works_there)
+            lead_in = tools_note(harness.label, bridge.tool_names(), own_files=not works_there, key=key)
             if works_there:
                 # Said on every message: a resumed CLI session may have been
                 # told otherwise before.

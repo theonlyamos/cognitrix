@@ -307,6 +307,9 @@ def acp_permission_call(params: Any, lent: frozenset[str] = frozenset()) -> tupl
     # One of the agent's own Cognitrix tools, reached through the lent MCP server.
     words = {w for w in (name, title.split(' ')[0] if title else '') if w}
     words |= {w.split('__')[-1] for w in words} | {w.split('_', 1)[-1] for w in words if w.startswith('cognitrix')}
+    # Antigravity runs lazily loaded MCP tools through its call_mcp_tool.
+    if str(_first(raw, 'ServerName', 'server_name', 'serverName') or '') == 'cognitrix':
+        words.add(str(_first(raw, 'ToolName', 'tool_name', 'toolName') or ''))
     if lent and kind not in ('execute', *_ACP_EDIT_KINDS) and words & lent:
         return title, {}, True
     if kind in ('read', 'search'):

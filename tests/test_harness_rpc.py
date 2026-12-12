@@ -633,3 +633,23 @@ def test_codex_reasoning_summary_is_timed_from_its_item_start(monkeypatch):
     got.clear()
     turn.on_notification('item/completed', {'item': {'type': 'reasoning', 'id': 'r2', 'summary': ['More']}})
     assert got[0].thought_done and got[0].thought_ms is None
+
+
+def test_antigravity_call_mcp_tool_for_a_lent_tool_is_cognitrix_own():
+    """Antigravity runs lazily loaded MCP tools through call_mcp_tool: a call to a
+    lent Cognitrix tool is answered yes (Cognitrix checks it when it runs)."""
+    params = {'toolCall': {'title': 'call_mcp_tool', 'kind': 'other',
+                           'rawInput': {'ServerName': 'cognitrix', 'ToolName': 'Run_Mcp_Tool', 'Arguments': {}}}}
+    assert rpc.acp_permission_call(params, frozenset({'Run_Mcp_Tool'}))[2] is True
+    other = {'toolCall': {'title': 'call_mcp_tool', 'kind': 'other',
+                          'rawInput': {'ServerName': 'someone-else', 'ToolName': 'Run_Mcp_Tool'}}}
+    assert rpc.acp_permission_call(other, frozenset({'Run_Mcp_Tool'}))[2] is False
+
+
+def test_antigravity_tools_note_says_how_to_call_lazy_tools():
+    from cognitrix.providers.harness import tools_note
+
+    note = tools_note('Antigravity CLI', ['Read', 'List_Mcp_Tools', 'Run_Mcp_Tool'], key='antigravity-cli')
+    assert 'call_mcp_tool' in note and 'List_Mcp_Tools' in note and 'Run_Mcp_Tool' in note
+    assert 'call_mcp_tool' not in tools_note('Claude Code', ['Read'], key='claude-code')
+    assert 'Google Colab' not in tools_note('Antigravity CLI', ['Read'], key='antigravity-cli')
