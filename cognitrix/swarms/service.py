@@ -52,6 +52,9 @@ WORKER_EFFORTS = ('low', 'medium', 'high', 'xhigh')
 # A summary may be this long; with many workers each gets less, so the whole
 # report stays near REPORT_SUMMARY_CHARS.
 SUMMARY_MAX_CHARS = 2500
+# Committing what a worker changed in its own copy (git add, commit, diff;
+# a slow hook or a huge folder) may hold its result back at most this long.
+COMMIT_WAIT_SECONDS = 180.0
 SUMMARY_MIN_CHARS = 600
 REPORT_SUMMARY_CHARS = 40_000
 # Above this many fresh results, a small model merges the summaries first.
@@ -76,11 +79,14 @@ _RATE_LIMIT = re.compile(r'\b(429|rate.?limit|overloaded|too many requests|quota
 
 
 def worker_timeout() -> float:
-    """How long one worker turn may take."""
+    """How long one worker turn may take. A worker is told to wrap up before
+    then (TIME_WRAP_UP_AT), and one cut off at it still hands back a result
+    (see :func:`_salvage`). Long enough for a full test run (one tool call may
+    take 15 minutes)."""
     try:
-        return max(60.0, float(app_setting('COGNITRIX_SWARM_WORKER_TIMEOUT', '') or 900))
+        return max(60.0, float(app_setting('COGNITRIX_SWARM_WORKER_TIMEOUT', '') or 1800))
     except ValueError:
-        return 900.0
+        return 1800.0
 
 
 def stall_seconds() -> float:
@@ -559,6 +565,13 @@ class _Live:
     # Inline workers (task runs): the run whose inbox their turn reads, and their brief.
     inboxes: dict[str, Any] = field(default_factory=dict)
     texts: dict[str, str] = field(default_factory=dict)
+    # The "time is nearly up" note of each worker's running turn.
+    timers: dict[str, asyncio.TimerHandle] = field(default_factory=dict)
+    # Workers whose turn has ended and whose result is being saved: a stop
+    # now must not wipe it (it has nothing left to stop).
+    finishing: set[str] = field(default_factory=set)
+    # What an inline worker cut off at its time limit had written.
+    worked: dict[str, str] = field(default_factory=dict)
     """When the first worker of each prompt prefix started (see :func:`_prefix_key`)."""
     watchdog: asyncio.Task | None = None
 
@@ -1993,6 +2006,13 @@ STOP_AT = 1.25
 WRAP_UP_NOTE = ('You have used most of the tokens set aside for your job ({used:,} of {cap:,}). Stop looking things '
                 'up now: finish with your complete result from what you have (begin with "Summary:") and say what '
                 'is left undone.')
+STOP_NOTE = ('You are past the tokens set aside for your job ({used:,} of {cap:,}). Do not start anything new: '
+             'reply now with your complete result from what you have (begin with "Summary:") and say what is '
+             'left undone.')
+TIME_WRAP_UP_AT = 0.8
+TIME_NOTE = ('Your time for this job is nearly up (about {left} minute(s) left). Do not start anything long now '
+             '(no new test runs or builds): finish with your complete result from what you have (begin with '
+             '"Summary:") and say what is left undone.')
 
 
 def _counter(live: _Live, swarm: SwarmRun, worker: SwarmWorker):
@@ -2031,6 +2051,15 @@ def _counter(live: _Live, swarm: SwarmRun, worker: SwarmWorker):
             live.capped[name] = 2
             run = _run_of(live, name)
             task = live.tasks.get(name)
+            from cognitrix.providers.harness import is_harness
+
+            if is_harness(provider):
+                # A coding agent CLI tells its usage only once its answer is
+                # written: stopping it now saves nothing and loses that
+                # answer. It gets no further turns, and is told to finish.
+                if state < 2:
+                    _tell_worker(swarm_id, name, STOP_NOTE.format(used=used, cap=cap))
+                return
             if run is not None and getattr(run, 'running', False) and callable(getattr(run, 'stop', None)):
                 asyncio.get_running_loop().call_soon(run.stop)
             elif task is not None and not task.done():
@@ -2050,6 +2079,16 @@ def out_of_tokens(live: _Live | None, worker: SwarmWorker) -> bool:
         worker.budget_tokens or worker.tokens)
     state = live.capped.get(worker.name, int(worker.capped or 0)) if live else int(worker.capped or 0)
     return state >= 2 or spent >= cap * STOP_AT
+
+
+def _time_note(live: _Live, swarm_id: str, name: str, limit: float) -> None:
+    """Tell the worker to wrap up a while before its turn's time limit."""
+    old = live.timers.pop(name, None)
+    if old is not None:
+        old.cancel()
+    left = max(1, round(limit * (1 - TIME_WRAP_UP_AT) / 60))
+    live.timers[name] = asyncio.get_running_loop().call_later(
+        limit * TIME_WRAP_UP_AT, _tell_worker, swarm_id, name, TIME_NOTE.format(left=left))
 
 
 def _set_worker_limits(scope: Any, rules: dict[str, Any]) -> None:
@@ -2095,10 +2134,14 @@ def _run_chat_turn(live: _Live, swarm: SwarmRun, worker: SwarmWorker, agent: Any
         turn_reasoning_effort.set(worker.effort or None)
         fetch_cache.current.set(str(swarm.folder or ''))
         _set_worker_limits(scope, rules)
-        return worker_timeout()
+        limit = worker_timeout()
+        _time_note(live, swarm_id, name, limit)
+        return limit
 
     async def done(status: str, reply: str) -> None:
-        await _worker_turn_ended(swarm_id, name, status, reply)
+        # Shielded: a stop that lands while its result is being saved (the
+        # chat's turn task is still the one running this) must not cut that off.
+        await asyncio.shield(_worker_turn_ended(swarm_id, name, status, reply))
 
     ctx = ToolExecutionContext(
         session_id=str(session.id), user_id=swarm.user_id, agent_id=str(agent.id),
@@ -2254,6 +2297,17 @@ async def _worker_turn_ended(swarm_id: str, name: str, status: str, reply: str) 
     live = _LIVE.get(swarm_id)
     if live is None:
         return
+    live.finishing.add(name)
+    try:
+        await _turn_ended(live, swarm_id, name, status, reply)
+    finally:
+        live.finishing.discard(name)
+
+
+async def _turn_ended(live: _Live, swarm_id: str, name: str, status: str, reply: str) -> None:  # noqa: C901
+    timer = live.timers.pop(name, None)
+    if timer is not None:
+        timer.cancel()
     run = live.runs.pop(name, None)
     live.tasks.pop(name, None)
     live.activity.pop(name, None)
@@ -2271,14 +2325,32 @@ async def _worker_turn_ended(swarm_id: str, name: str, status: str, reply: str) 
     error = ''
     capped = live.capped.get(name, 0) >= 2
     start = live.turn_start.pop(name, None)
-    if capped and status == 'stopped':
-        # Stopped at its token cap, not by anyone: what this turn wrote so far
-        # is its result (never an answer of an earlier turn).
-        reply = reply or _run_answer(run) or await _last_words(worker, since=start)
+    timed_out = status == 'error' and _run_error(run) == 'timed out'
+    if (capped and status == 'stopped') or timed_out:
+        # Cut off by its token cap or time limit, not by anyone: it still
+        # hands back a result, from what this turn wrote (never an answer of
+        # an earlier turn), written up from its work when that is not one.
+        why = (f'its token cap of {int(worker.max_tokens):,} tokens' if not timed_out
+               else f'its time limit of {max(1, round(worker_timeout() / 60))} minutes')
+        partial = reply or _run_answer(run) or await _last_words(worker, since=start)
+        if not _is_result(partial):
+            partial = await _salvage(swarm, worker, partial, why, since=start,
+                                     inline=live.worked.pop(name, '')) or partial
+        reply = partial
         status = 'complete' if reply else 'error'
-        error = '' if reply else f'Stopped at its token cap ({int(worker.max_tokens):,}) before it wrote a result.'
+        error = '' if reply else f'Cut off at {why} before it wrote a result.'
         if reply:
-            reply = f'{reply}\n\n(Cut short at its token cap of {int(worker.max_tokens):,} tokens.)'
+            reply = f'{reply}\n\n(Cut short at {why}.)'
+        if timed_out and reply:
+            await _note(swarm, f'{name} reached {why}; its result was written up from the work it had done.')
+    elif status == 'stopped':
+        # Stopped by the lead or the person: what it wrote is kept with it.
+        partial = reply or _run_answer(run) or await _last_words(worker, since=start)
+        if partial:
+            path = await asyncio.to_thread(_save_result, swarm, worker, partial)
+            await SwarmWorker.update_one({'id': worker.id}, {
+                'summary': split_summary(partial, summary_room(len(await workers_of(swarm_id)))),
+                'result_path': path})
     elif status == 'error':
         error = _run_error(run) or 'The worker failed before it replied.'
     elif status == 'complete' and not reply:
@@ -2328,16 +2400,22 @@ async def _worker_turn_ended(swarm_id: str, name: str, status: str, reply: str) 
             'status': 'done', 'summary': split_summary(reply, summary_room(len(await workers_of(swarm_id)))), 'result_path': path, 'error': '',
             **spent, 'finished_at': now_iso(), 'stalled': False,
         }
+        # Its result is kept first: committing its copy below may be slow.
+        await SwarmWorker.update_one({'id': worker.id}, changes)
         if worker.worktree and not worker.worktree.get('merged'):
             try:
-                changes['worktree'] = await asyncio.to_thread(
-                    worktrees.commit, worker.worktree, f'Swarm worker {worker.name}: {swarm.title}')
-                if not changes['worktree'].get('changed'):
+                tree = await asyncio.wait_for(asyncio.to_thread(
+                    worktrees.commit, worker.worktree, f'Swarm worker {worker.name}: {swarm.title}'),
+                    timeout=COMMIT_WAIT_SECONDS)
+                if not tree.get('changed'):
                     # It changed nothing: its copy and branch go now.
-                    changes['worktree'] = await asyncio.to_thread(worktrees.tidy, changes['worktree'])
+                    tree = await asyncio.wait_for(asyncio.to_thread(worktrees.tidy, tree),
+                                                  timeout=COMMIT_WAIT_SECONDS)
+                await SwarmWorker.update_one({'id': worker.id}, {'worktree': tree})
             except Exception as exc:
-                logger.info('Could not commit worker %s changes: %s', worker.name, exc)
-        await SwarmWorker.update_one({'id': worker.id}, changes)
+                logger.warning('Could not commit worker %s changes: %s', worker.name, exc or type(exc).__name__)
+                await _note(swarm, f'Could not commit what {worker.name} changed in its copy '
+                                   f'({worker.worktree.get("path")}); its changes are still there.')
     else:
         await SwarmWorker.update_one({'id': worker.id}, {
             'status': 'stopped' if status == 'stopped' else 'failed',
@@ -2353,6 +2431,80 @@ async def _worker_turn_ended(swarm_id: str, name: str, status: str, reply: str) 
     for other_id, other in list(_LIVE.items()):
         if other_id != swarm_id and other.user_key == live.user_key:
             _spawn(_advance(other_id))
+
+
+def _is_result(text: str) -> bool:
+    """Does this read as a worker's result (it begins with "Summary:" as
+    asked, or is long enough to be one), not a line before its next step?"""
+    text = (text or '').strip()
+    return bool(text) and ('summary:' in text[:300].lower() or len(text) >= 1500)
+
+
+SALVAGE_CHARS = 40000
+
+
+def _transcript(messages: list[dict[str, Any]], limit: int = SALVAGE_CHARS) -> str:
+    """The newest part of a worker's turn as plain text, for writing it up."""
+    parts: list[str] = []
+    for m in messages:
+        role = str(m.get('role') or '').lower() or 'message'
+        content = m.get('content')
+        if isinstance(content, list):
+            content = ' '.join(str(p.get('text') or p.get('content') or '') for p in content if isinstance(p, dict))
+        text = _strip_think(str(content or '')).strip()
+        calls = [str((c.get('function') or {}).get('name') or c.get('name') or '')
+                 for c in (m.get('tool_calls') or []) if isinstance(c, dict)]
+        if calls:
+            text = (text + '\n' if text else '') + 'Called: ' + ', '.join(c for c in calls if c)
+        if text:
+            parts.append(f'[{role}] {text[:6000]}')
+    whole = '\n\n'.join(parts)
+    return whole[-limit:]
+
+
+async def _turn_messages(worker: SwarmWorker, since: int | None) -> list[dict[str, Any]]:
+    if not worker.chat_id:
+        return []
+    try:
+        from cognitrix.sessions.base import Session
+
+        session = await Session.get(worker.chat_id)
+        chat = list(getattr(session, 'chat', None) or []) if session is not None else []
+        return chat[since:] if since is not None else chat
+    except Exception:
+        logger.debug('Could not read the chat of worker %s', worker.name, exc_info=True)
+        return []
+
+
+async def _salvage(swarm: SwarmRun, worker: SwarmWorker, partial: str, why: str, *, since: int | None = None,
+                   inline: str = '') -> str:
+    """A worker cut off by its token cap or time limit before it wrote its
+    result: one plain model call writes that result from the work it did.
+    '' when there is nothing to write it from or no model for it."""
+    work = _transcript(await _turn_messages(worker, since))
+    if not work and inline:
+        work = inline[-SALVAGE_CHARS:]
+    if partial and partial not in work[-len(partial) - 10:]:
+        work = f'{work}\n\n[assistant, cut off] {partial}'.strip()
+    if not work.strip():
+        return ''
+    llm = await _judge_llm(swarm)
+    if llm is None:
+        return ''
+    prompt = (f'A worker was given this job:\n\n{worker.brief[:4000]}\n\n'
+              f'It was cut off at {why} before it wrote its result. This is the end of its work '
+              f'(its messages and the tools it called):\n\n{work}\n\n'
+              'Write its result for the lead from this work only. Begin with "Summary:", give what it found or '
+              'changed (with file names, numbers and sources it had), and end with a short "Not done:" list of '
+              'what it had not finished or checked. Do not make anything up.')
+    from cognitrix import usage
+
+    token = usage.set_sink(None)  # never counted against the worker's own cap
+    try:
+        return await _with_owner(swarm, lambda: _ask(
+            llm, 'You write up the work of an agent that was cut off, faithfully and briefly.', prompt))
+    finally:
+        usage.reset_sink(token)
 
 
 async def _own_model_allowed(swarm: SwarmRun, worker: SwarmWorker) -> bool:
@@ -2589,7 +2741,9 @@ async def _run_inline(live: _Live, swarm: SwarmRun, worker: SwarmWorker, text: s
     except asyncio.CancelledError:
         status = 'stopped'
     except TimeoutError:
-        status, chunks = 'error', []
+        # What it wrote so far is written up into a result (see _turn_ended).
+        status = 'error'
+        live.worked[name], chunks = ''.join(chunks), []
         live.runs[name] = _Failure('timed out')
     except Exception as exc:
         logger.exception('Inline swarm worker %s failed', name)
@@ -2847,6 +3001,8 @@ def report_text(swarm: SwarmRun, workers: list[SwarmWorker], fresh: list[SwarmWo
             lines.append(f'### {w.name}{role}: failed\n{w.error or "No reason given."}')
         else:
             lines.append(f'### {w.name}{role}: stopped\n{w.error or "Stopped before it finished."}')
+            if w.summary:
+                lines.append('What it had written when it stopped:\n' + w.summary)
     if swarm.mode == 'best_of' and swarm.judge:
         lines.append(f'### Judge\nBest attempt: {swarm.judge.get("winner") or "(none)"}\n'
                      f'{swarm.judge.get("verdict") or ""}')
@@ -3067,6 +3223,10 @@ async def stop_worker(user_key: str, swarm_id: str, name: str) -> SwarmWorker:
     if worker is None:
         raise SwarmError('worker_not_found', f'No worker called "{name}" in that swarm.')
     live = _LIVE.get(str(swarm_id))
+    if live is not None and worker.name in live.finishing:
+        # Its turn has already ended and its result is being saved: nothing
+        # is left to stop, and stopping now would throw that result away.
+        return worker
     if worker.status == 'queued':
         await _end_worker(worker, 'stopped', error='Stopped before it started.')
         await _advance(str(swarm_id))

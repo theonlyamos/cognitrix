@@ -159,7 +159,14 @@ the person with a question card, unless the message was sent with the Swarm
 switch on. An admin can cap a person's workers at once and per swarm in
 Settings > People. Server ceilings: `COGNITRIX_SWARM_MAX_CONCURRENCY` (8),
 `COGNITRIX_SWARM_MAX_WORKERS` (50), `COGNITRIX_SWARM_MAX_TOKENS` (20,000,000).
-A worker's turn is limited by `COGNITRIX_SWARM_WORKER_TIMEOUT` (900 seconds).
+A worker's turn is limited by `COGNITRIX_SWARM_WORKER_TIMEOUT` (1,800 seconds,
+long enough for a full test run). A worker always hands back a result: it is
+told to wrap up at 80% of its time or token cap; one cut off at either gets its
+result written up from its work by one plain model call (`_salvage`); one
+stopped by the lead or the person keeps what it had written. A coding agent CLI
+reports its tokens only after its answer, so past its cap it is not stopped (that
+would lose the answer); it gets no further turns. A result is saved before the
+worker's own copy is committed, and a stop that lands then leaves it alone.
 A worker that hits a provider's rate limit is retried with a growing delay.
 
 ## In the app

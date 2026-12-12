@@ -434,7 +434,7 @@ def _registry() -> list[Setting]:
         ('COGNITRIX_SWARM_MAX_CONCURRENCY', 'Most swarm workers at once (per person)', '8', False),
         ('COGNITRIX_SWARM_MAX_WORKERS', 'Most workers in a swarm', '50', False),
         ('COGNITRIX_SWARM_MAX_TOKENS', 'Most tokens a swarm may use', '20000000', False),
-        ('COGNITRIX_SWARM_WORKER_TIMEOUT', 'Swarm worker time limit (seconds)', '900', False),
+        ('COGNITRIX_SWARM_WORKER_TIMEOUT', 'Swarm worker time limit (seconds)', '1800', False),
         ('COGNITRIX_SWARM_STALL_SECONDS', 'Swarm worker counts as stuck after (seconds)', '300', False),
         ('COGNITRIX_SWARM_WAIT_SECONDS', 'Wait for swarm results (seconds)', '45', False),
         ('COGNITRIX_SWARM_FILE_WAIT_SECONDS', 'Longest wait for a file another agent is changing (seconds)', '900', False),
