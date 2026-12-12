@@ -744,3 +744,30 @@ async def test_failed_background_summary_waits_before_retrying(monkeypatch, _cle
     session._compact_later(agent)  # the next turn's end: not tried again yet
     assert "later-3" not in base._COMPACTING
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_folding_in_a_summary_moves_the_running_turns_history_boundary(monkeypatch, _clean_compactions):
+    from cognitrix.sessions import base
+    from cognitrix.sessions import runs as chat_runs
+
+    agent = Agent(name="A", llm=_llm(context_window=3000), system_prompt="sys")
+    session = _long_session("later-4")
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kw):
+        r = LLMResponse()
+        r.add_chunk("summary")
+        return r
+
+    monkeypatch.setattr(
+        "cognitrix.providers.base.LLMManager.generate_response", staticmethod(fake_generate)
+    )
+    session._compact_later(agent)
+    await base._COMPACTING["later-4"]
+    run = chat_runs.ChatRun(user_key="u", agent_id="a", session_id="later-4", history_len=len(session.chat))
+    token = chat_runs.current_run.set(run)
+    try:
+        assert session._take_compaction() is True
+    finally:
+        chat_runs.current_run.reset(token)
+    assert run.history_len == len(session.chat)

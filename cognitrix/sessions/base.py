@@ -1047,6 +1047,12 @@ class Session(Model):
         fold_count, fingerprint, summary = ready
         if not self._fold_history(fold_count, fingerprint, summary):
             return False
+        # The running turn's run marks where saved history ends and this turn
+        # begins (a page reopening the chat replays the turn on top of it):
+        # it moves with the entries folded into the one summary.
+        run = self._steering_run()
+        if run is not None:
+            run.history_len = max(0, int(run.history_len or 0) - (fold_count - 1))
         logger.info("Compacted session history: folded %s entries into a summary", fold_count)
         return True
 
