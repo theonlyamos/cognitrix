@@ -3285,6 +3285,7 @@ const uiEn = {
   "ui.login.whoSHere": "Who's here?",
   "ui.login.yourAccountEmail": "Your account email",
   "ui.markdownMessage.copied": "copied",
+  "ui.markdownMessage.copyFailed": "Couldn't copy. The path:",
   "ui.markdownMessage.copy": "copy",
   "ui.meetingExtras.afterTheCallWithGoogle": "After the call, with Google, Deepgram or Fish Audio speech-to-text. Skipped when the call page already showed who spoke (Google Meet).",
   "ui.meetingExtras.akosuaKubernetesCognitrix": "Akosua, Kubernetes, Cognitrix",
