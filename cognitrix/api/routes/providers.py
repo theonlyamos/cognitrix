@@ -233,7 +233,8 @@ async def test_provider_key(provider: str, _ctx: AuthContext = Depends(jwt_only)
 
 _MODELS_TTL = 600
 # The ChatGPT plan's list (the other providers' lists live in providers/live_models.py).
-_models_cache: dict[str, tuple[float, list[str]]] = {}
+# 'chatgpt' -> (monotonic time, models, wall time, the plan it was listed for)
+_models_cache: dict[str, tuple[float, list[str], float, str]] = {}
 
 
 def _list_models(provider: str, refresh: bool = False, llm: Any = None) -> dict[str, Any]:
@@ -322,18 +323,31 @@ async def _plan_admin(ctx: AuthContext) -> None:
 
 async def _plan_models(refresh: bool) -> dict[str, Any]:
     import time
+    from datetime import UTC, datetime
 
     from cognitrix.providers import chatgpt_plan
 
+    plan = chatgpt_plan.session_key()
     cached = _models_cache.get('chatgpt')
+    # Only the connected plan's own list, never one from before a sign-out,
+    # an expired session or another account.
+    if cached and cached[3] != plan:
+        _models_cache.pop('chatgpt', None)
+        cached = None
     if cached and not refresh and time.monotonic() - cached[0] < _MODELS_TTL:
         return {'models': cached[1], 'live': True}
     try:
         models = [m['slug'] for m in await chatgpt_plan.list_models()]
     except Exception:  # noqa: BLE001 - the picker falls back to its own list
         logging.getLogger(__name__).info('Listing ChatGPT plan models failed', exc_info=True)
-        return {'models': [], 'live': False, 'reason': "Couldn't list your ChatGPT plan's models"}
-    _models_cache['chatgpt'] = (time.monotonic(), models)
+        out: dict[str, Any] = {'models': [], 'live': False, 'reason': "Couldn't list your ChatGPT plan's models"}
+        if cached and plan:
+            # The same plan, just not reachable now: its last list, dated.
+            out['models'] = cached[1]
+            out['fetched_at'] = datetime.fromtimestamp(cached[2], UTC).isoformat()
+        return out
+    if chatgpt_plan.session_key() == plan:
+        _models_cache['chatgpt'] = (time.monotonic(), models, time.time(), plan)
     return {'models': models, 'live': True}
 
 

@@ -90,6 +90,15 @@ describe('ModelPicker', () => {
     expect(screen.getByTestId('value')).toHaveTextContent('gpt-6.2-astra');
   });
 
+  it('waits for the settled list before changing a new draft default', async () => {
+    apiGet.mockResolvedValueOnce({ data: { models: ['gpt-6.2-sol'], complete: true, live: true, updating: true } })
+      .mockResolvedValue({ data: { models: ['gpt-6.2-sol', 'gpt-5.5'], complete: true, live: true } });
+    render(<Harness initial="gpt-5.5" provisional />);
+    await waitFor(() => expect(apiGet).toHaveBeenCalledTimes(2), { timeout: 4000 });
+    expect(await screen.findByRole('option', { name: 'GPT-5.5' })).toBeInTheDocument();
+    expect(screen.getByTestId('value')).toHaveTextContent('gpt-5.5');
+  });
+
   it('offers no built-in models when a complete list comes back empty', async () => {
     apiGet.mockResolvedValue({ data: { models: [], complete: true, live: true } });
     render(<Harness initial="" />);

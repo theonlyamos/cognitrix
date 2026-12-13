@@ -31,8 +31,10 @@ import logging
 import os
 import re
 import tempfile
+import threading
 import time
-from dataclasses import asdict, dataclass, field
+from concurrent.futures import Future
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -83,16 +85,22 @@ class ModelList:
     source: str = ''
     """Slow hash of the address and key (or CLI sign-in) it was listed with."""
     provider: str = ''
+    updating: bool = False
+    """An older list, shown while a new one is fetched: ask again shortly."""
+    provisional: bool = False
+    """It may belong to another sign-in (a CLI's previous account, or a saved
+    list whose sign-in can't be told apart): shown, never trusted."""
 
     def public(self, *, live: bool, reason: str = '') -> dict[str, Any]:
         # A complete list goes out whole, so the picker can tell a missing
         # curated model; a long open list is cut to the newest.
-        whole = self.complete and len(self.models) <= MAX_COMPLETE
+        whole = self.complete and len(self.models) <= MAX_COMPLETE and not self.provisional
         shown = self.models if whole else self.models[:MAX_SHOWN]
         out: dict[str, Any] = {
             'models': shown,
             'names': {m: self.names[m] for m in shown if m in self.names},
-            'retired': self.retired,
+            # Another account's list says nothing about what this one lacks.
+            'retired': {} if self.provisional else self.retired,
             'complete': whole,
             'live': live,
         }
@@ -100,6 +108,10 @@ class ModelList:
             out['fetched_at'] = datetime.fromtimestamp(self.fetched_at, UTC).isoformat()
         if reason:
             out['reason'] = reason
+        if self.updating:
+            out['updating'] = True
+        if self.provisional:
+            out['provisional'] = True
         return out
 
 
@@ -111,8 +123,9 @@ class Target:
     base_url: str = ''
     key: str = ''
     source: str = ''
-    persist: bool = True
-    """False for a CLI whose sign-in can't be told apart: kept in memory only."""
+    verified: bool = True
+    """False for a CLI whose sign-in can't be told apart (Antigravity): its
+    saved list is only a stand-in after a restart until it's asked again."""
 
 
 # ── where a list comes from ──────────────────────────────────────────────
@@ -156,8 +169,8 @@ def target(provider: str, llm: Any = None) -> Target:
     if harness.is_harness(provider):
         from cognitrix.providers import cli_models
 
-        identity, persist = cli_models.identity(provider)
-        return Target(provider, source=_fingerprint(provider, identity, ''), persist=persist)
+        identity, known = cli_models.identity(provider)
+        return Target(provider, source=_fingerprint(provider, identity, ''), verified=known)
     base_url, key = _endpoint(provider)
     own_url = str(getattr(llm, 'base_url', '') or '') if llm is not None else ''
     own_key = str(getattr(llm, 'api_key', '') or '') if llm is not None else ''
@@ -226,6 +239,7 @@ def _from_disk(provider: str, source: str) -> ModelList | None:
             complete=bool(row.get('complete')),
             fetched_at=float(row.get('fetched_at') or 0),
             source=source,
+            provider=provider,
         )
     except (TypeError, ValueError, AttributeError):
         return None
@@ -235,7 +249,7 @@ def _cached(t: Target) -> ModelList | None:
     hit = _memory.get(t.source)
     if hit:
         return hit[1]
-    return _from_disk(t.provider, t.source) if t.persist else None
+    return _from_disk(t.provider, t.source)
 
 
 def forget(provider: str | None = None) -> None:
@@ -254,10 +268,23 @@ def _remember(provider: str, found: ModelList) -> None:
     _memory[found.source] = (time.monotonic() - max(0.0, time.time() - found.fetched_at), found)
 
 
+class CoolingDown(RuntimeError):
+    """The last try for this list failed a moment ago and there's nothing to show."""
+
+
 def get(provider: str, *, refresh: bool = False, llm: Any = None) -> tuple[ModelList, bool]:
     """``(list, live)``: a fresh list, or the last good one for the same
     source with live False when the provider can't be reached. Raises when
-    there's nothing to fall back on (no key, no CLI, nothing saved)."""
+    there's nothing to fall back on (no key, no CLI, nothing saved).
+
+    Without ``refresh`` a picker never waits on a list it already has: an
+    older list for the same source comes back at once with ``updating`` set
+    while a new one is fetched in the background, so the picker asks again
+    shortly and gets it. A coding agent CLI now on another account (its
+    source follows the account, not its files' times) shows its previous
+    list the same way, marked ``provisional``, until its own arrives; if that
+    fetch fails, nothing of the other account's stays. After a failure an
+    ordinary ask waits RETRY_AFTER before trying again; Refresh always tries."""
     if provider == 'claude-code':
         return _claude_code(refresh)
     t = target(provider, llm)
@@ -265,31 +292,129 @@ def get(provider: str, *, refresh: bool = False, llm: Any = None) -> tuple[Model
         hit = _memory.get(t.source)
         if hit and time.monotonic() - hit[0] < TTL:
             return hit[1], True
-        disk = _from_disk(provider, t.source) if t.persist else None
-        if disk and time.time() - disk.fetched_at < TTL:
+        disk = None if hit else _from_disk(provider, t.source)
+        # A saved list whose sign-in can't be told apart is only a stand-in.
+        unsure = hit is None and not t.verified
+        if disk and time.time() - disk.fetched_at < TTL and not unsure:
             _remember(provider, disk)
             return disk, True
+        older = hit[1] if hit else disk
+        if older is not None:
+            if _recently_failed(t.source):
+                return replace(older, provisional=unsure), False
+            _fetch_shared(t, llm)
+            return replace(older, updating=True, provisional=unsure), True
+        if _recently_failed(t.source):
+            raise CoolingDown(f'listing {provider} models failed a moment ago')
+        if _is_cli(provider):
+            last = _latest(provider, besides=t.source)
+            if last is not None:
+                _fetch_shared(t, llm)
+                return replace(last, updating=True, provisional=True), True
     try:
-        found = fetch(t)
+        found = _fetch_shared(t, llm).result()
     except Exception:
         stale = _cached(t)
         if stale is not None:
             logger.info('Listing %s models failed; using the list from before', provider, exc_info=True)
-            return stale, False
+            return replace(stale, provisional=t.source not in _memory and not t.verified), False
         raise
+    return found, True
+
+
+def _is_cli(provider: str) -> bool:
+    from cognitrix.providers import harness
+
+    return harness.is_harness(provider)
+
+
+# One fetch per source at a time: pickers asking together (or a Refresh
+# while the background fetch runs) share it, so a CLI is never started twice.
+_inflight: dict[str, Future] = {}
+_inflight_lock = threading.Lock()
+_failed: dict[str, float] = {}
+# After a failed fetch, older lists are shown as they are for this long
+# before the background tries again.
+RETRY_AFTER = 60
+
+
+def _recently_failed(source: str) -> bool:
+    at = _failed.get(source)
+    return at is not None and time.monotonic() - at < RETRY_AFTER
+
+
+def _fetch_shared(t: Target, llm: Any = None) -> Future:
+    """Start (or join) the fetch for ``t``; it keeps what it finds."""
+    with _inflight_lock:
+        running = _inflight.get(t.source)
+        if running is not None:
+            return running
+        future: Future = Future()
+        _inflight[t.source] = future
+
+    def run() -> None:
+        try:
+            found = fetch(t)
+            _keep(t, found, llm)
+        except BaseException as exc:  # noqa: BLE001 - handed to whoever waits
+            _failed[t.source] = time.monotonic()
+            future.set_exception(exc)
+        else:
+            _failed.pop(t.source, None)
+            future.set_result(found)
+        finally:
+            with _inflight_lock:
+                if _inflight.get(t.source) is future:
+                    _inflight.pop(t.source, None)
+
+    try:
+        threading.Thread(target=run, name=f'model-list-{t.provider}', daemon=True).start()
+    except BaseException as exc:
+        # No worker: release anyone already waiting and let the next ask start one.
+        with _inflight_lock:
+            if _inflight.get(t.source) is future:
+                _inflight.pop(t.source, None)
+        future.set_exception(exc)
+    return future
+
+
+def _keep(t: Target, found: ModelList, llm: Any = None) -> None:
     found.fetched_at = time.time()
     found.source = t.source
-    # Settings changed while it was asked: answer this call, but don't keep it.
-    if llm is None:
+    found.provider = t.provider
+    # An agent's own key fixes its source; otherwise the settings (or a
+    # CLI's account) must still be the ones it was asked with. If they
+    # changed meanwhile, whose list this is can't be told: answer, don't keep.
+    if llm is None or _is_cli(t.provider):
         try:
-            if target(provider).source != t.source:
-                return found, True
+            if target(t.provider).source != t.source:
+                return
         except Exception:
-            return found, True
-    _remember(provider, found)
-    if t.persist:
-        _write_disk(provider, found)
-    return found, True
+            return
+    _remember(t.provider, found)
+    _write_disk(t.provider, found)
+
+
+def _latest(provider: str, besides: str = '') -> ModelList | None:
+    """The newest list this provider has from another source (memory, then disk)."""
+    best: ModelList | None = None
+    for _at, found in _memory.values():
+        if found.source == besides:
+            continue
+        if found.provider == provider and (best is None or found.fetched_at > best.fetched_at):
+            best = found
+    if best is not None:
+        return best
+    try:
+        files = sorted(_cache_dir().glob(_file(provider, '*').name), key=lambda f: f.stat().st_mtime, reverse=True)
+    except OSError:
+        return None
+    for path in files[:5]:
+        source = path.stem.rsplit('-', 1)[-1]
+        found = None if source == besides else _from_disk(provider, source)
+        if found is not None:
+            return found
+    return None
 
 
 def _claude_code(refresh: bool) -> tuple[ModelList, bool]:
@@ -300,7 +425,8 @@ def _claude_code(refresh: bool) -> tuple[ModelList, bool]:
         models=[m for m in found.models if m.startswith('claude-')],
         names={m: n for m, n in found.names.items() if m.startswith('claude-')},
         retired={m: d for m, d in found.retired.items() if m.startswith('claude-')},
-        complete=False, fetched_at=found.fetched_at, source=found.source)
+        complete=False, fetched_at=found.fetched_at, source=found.source, updating=found.updating,
+        provisional=found.provisional)
     return view, live
 
 

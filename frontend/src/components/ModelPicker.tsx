@@ -50,7 +50,8 @@ export default function ModelPicker({
   const more = useMemo(() => found.models.filter((m) => !recent.includes(m)), [found, recent]);
   const label = (m: string) => found.names?.[m] || modelName(m) || m;
   const known = leading.some((o) => o.value === value) || recent.includes(value) || more.includes(value);
-  const answered = found.live || Boolean(found.fetched_at);
+  // Settled: not an older list (or another account's) shown while a new one comes.
+  const answered = (found.live || Boolean(found.fetched_at)) && !found.updating && !found.provisional;
 
   // A default the provider no longer offers: its best listed model instead.
   useEffect(() => {
