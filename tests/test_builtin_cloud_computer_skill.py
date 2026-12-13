@@ -172,6 +172,17 @@ def test_skill_covers_a_person_without_a_tailnet():
     assert 'tailscale ping <device>' in body
 
 
+def test_skill_sets_up_tailscale_ssh():
+    """Tailscale SSH: a non-root admin login, `tailscale set --ssh`, policy rules, and a check."""
+    body = SKILL.read_text(encoding='utf-8')
+    section = body[body.index('### Tailscale SSH'):]
+    assert 'sudo tailscale set --ssh' in section
+    assert '"action": "check"' in section and '"action": "accept"' in section
+    assert '"users": ["cognitrix-admin"]' in section
+    assert 'ssh cognitrix-admin@<machine>' in section
+    assert 'never root' in section
+
+
 def test_vnc_and_novnc_listen_on_the_tailnet_address_only():
     """VNC (5900) and noVNC (6080) bind the tailnet address, and refuse to start without one,
     since an empty address would mean every interface."""

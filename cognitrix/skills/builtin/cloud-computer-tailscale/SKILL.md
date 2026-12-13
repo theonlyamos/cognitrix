@@ -14,7 +14,7 @@ args:
     default: not named yet (ask which provider and Linux distribution)
 tags: [tailscale, tailnet, vps, cloud, vm, pair, computer, devices, ssh]
 category: setup
-version: "3.5.0"
+version: "3.6.0"
 author: cognitrix
 safety:
   risk-level: low
@@ -427,14 +427,48 @@ For occasional admin jobs (updates, restarts, looking at logs), the same machine
 Run On Tailnet Device to the agents that need them. Every command is approved by a person, whatever the
 agent's settings; **Always allow** only remembers the start of a command for that login on that machine.
 
-- Sign-in is either **Tailscale SSH** (`sudo tailscale set --ssh` on the machine, plus an `ssh` rule in
-  the tailnet policy letting the server in as that login; a tagged server can only reach tagged
-  machines this way) or **this server's SSH key** (copy the key from Settings into that login's
-  `~/.ssh/authorized_keys`).
+- Sign-in is either **Tailscale SSH** (below) or **this server's SSH key** (copy the key from Settings
+  into that login's `~/.ssh/authorized_keys`).
 - When both are set up, give SSH its own login, not Cognitrix's user, with only the rights those admin
   jobs need, and limit it in the tailnet policy to this server as source and this machine as
   destination. Never let it log in as root.
 - Agents get no folder limits, file tools, screen or undo this way, only single commands.
+
+### Tailscale SSH
+
+Tailscale SSH lets tailnet devices log in over the tailnet with no SSH keys or passwords: Tailscale
+checks who is connecting and the tailnet policy says which logins they may use. It serves both the
+person (a shell on the machine from their own devices) and the agents above.
+
+1. **Make the admin login** (not the agents' `cognitrix` user, never root), for example
+   `sudo adduser --disabled-password cognitrix-admin`, and give it only the rights its jobs need.
+2. **Turn it on** on the machine: `sudo tailscale set --ssh` (or `sudo tailscale up --ssh` when
+   joining). It answers on port 22 of the tailnet address only; the machine's own `sshd` and public
+   port are not touched, and can be closed in the provider's firewall.
+3. **Allow it in the tailnet policy** (Tailscale admin page › Access controls). New tailnets already
+   have a rule that lets the person into their own devices with a browser check every 12 hours:
+   ```
+   "ssh": [
+     {"action": "check", "src": ["autogroup:member"], "dst": ["autogroup:self"],
+      "users": ["autogroup:nonroot"]}
+   ]
+   ```
+   For agents, add a rule from the device the Cognitrix server runs on to this machine, as the admin
+   login only. It must be `accept`: agents can't answer `check`'s browser sign-in. With tags (the
+   machine joined with `--advertise-tags=tag:cloud-computer`, the server with `tag:cognitrix`, both
+   listed under `tagOwners`):
+   ```
+   {"action": "accept", "src": ["tag:cognitrix"], "dst": ["tag:cloud-computer"],
+    "users": ["cognitrix-admin"]}
+   ```
+   A tagged source can only reach tagged machines this way, and `autogroup:self` never matches a tagged
+   machine, so with tags the person needs their own rule too (`"src": ["autogroup:member"]`,
+   `"dst": ["tag:cloud-computer"]`).
+4. **Check it** from one of the person's devices: `ssh cognitrix-admin@<machine>` (the machine's
+   tailnet name or `100.x` address). With `check` it opens a sign-in link the first time. `tailscale
+   status` on the machine shows `SSH` beside its own entry once it is on.
+5. Then add the machine in **Settings › Tailscale › Devices agents may use** with `cognitrix-admin` as
+   the login, as above.
 
 ## When it doesn't work
 
