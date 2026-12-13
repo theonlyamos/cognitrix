@@ -14,7 +14,7 @@ args:
     default: not named yet (ask which provider and Linux distribution)
 tags: [tailscale, tailnet, vps, cloud, vm, pair, computer, devices, ssh]
 category: setup
-version: "3.3.2"
+version: "3.4.0"
 author: cognitrix
 safety:
   risk-level: low
@@ -126,14 +126,25 @@ instead of assuming it worked.
      sudo apt-get install -y nodejs python3 python3-venv python3-pip python3-dev build-essential pkg-config \
        git sqlite3 ffmpeg ripgrep jq less zip unzip file openssh-client procps xterm xdg-utils \
        fonts-dejavu-core fonts-liberation
+     # GitHub CLI (gh), from GitHub's own apt repo
+     sudo install -d -m 755 /etc/apt/keyrings
+     curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+       | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg >/dev/null
+     sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
+     echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+       | sudo tee /etc/apt/sources.list.d/github-cli.list >/dev/null
+     sudo apt-get update && sudo apt-get install -y gh
      ```
    - Fedora (RHEL-like: EPEL first, and ffmpeg from RPM Fusion):
      ```
      curl -fsSL https://rpm.nodesource.com/setup_22.x | sudo bash -
      sudo dnf install -y nodejs python3 python3-pip python3-devel gcc gcc-c++ make pkgconf-pkg-config \
        git sqlite ffmpeg-free ripgrep jq less zip unzip file openssh-clients procps-ng xterm xdg-utils \
-       dejavu-sans-fonts liberation-fonts
+       dejavu-sans-fonts liberation-fonts gh
      ```
+     Fedora ships `gh` itself. On RHEL-like systems without it, add GitHub's repo first with
+     `sudo dnf config-manager --add-repo https://cli.github.com/packages/rpm/gh-cli.repo`
+     (dnf5: `sudo dnf config-manager addrepo --from-repofile=https://cli.github.com/packages/rpm/gh-cli.repo`).
    Then, on both, pnpm and yarn, uv, and the coding agent CLIs the Coding Agent tool runs (Claude Code,
    Codex and Antigravity CLI):
    ```
@@ -142,10 +153,12 @@ instead of assuming it worked.
    curl -LsSf https://astral.sh/uv/install.sh | sudo env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
    curl -fsSL https://antigravity.google/cli/install.sh | sudo bash -s -- --dir /usr/local/bin
    ```
-   Check with `node --version` (22 or newer), `uv --version`, `claude --version`, `codex --version`
-   and `agy --version`. The CLIs sign in with the person's own keys or plans, typed on
-   the machine as the agents' user, never in the chat. To update them later, run the `npm install -g`,
-   uv and Antigravity lines again. Other toolchains (Go, Rust, Java) install into the agents' home folder
+   Check with `node --version` (22 or newer), `uv --version`, `claude --version`, `codex --version`,
+   `agy --version` and `gh --version`. The CLIs sign in with the person's own keys or plans, typed on
+   the machine as the agents' user, never in the chat. For GitHub that is `gh auth login` then
+   `gh auth setup-git` as the agents' user (`sudo -iu cognitrix`), so their git pushes use it too. To
+   update them later, run the `npm install -g`, uv and Antigravity lines again (gh updates with the
+   system's packages). Other toolchains (Go, Rust, Java) install into the agents' home folder
    without root, as on the sandbox. A browser comes in section 6 (Chrome).
 6. **Make its account.** As the agents' user (`sudo -iu cognitrix`), start the engine once on the
    machine's tailnet address:

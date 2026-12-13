@@ -150,6 +150,18 @@ def test_skill_installs_the_sandbox_tools():
     assert 'Not optional' in body
 
 
+def test_skill_installs_the_github_cli():
+    """gh comes from GitHub's apt repo on Ubuntu/Debian and dnf on Fedora, and signs in on the machine."""
+    body = SKILL.read_text(encoding='utf-8')
+    assert 'https://cli.github.com/packages stable main' in body
+    assert 'githubcli-archive-keyring.gpg' in body
+    assert 'sudo apt-get install -y gh' in body
+    assert 'liberation-fonts gh' in body
+    assert 'gh-cli.repo' in body
+    assert '`gh --version`' in body
+    assert 'gh auth login' in body and 'gh auth setup-git' in body
+
+
 def test_vnc_and_novnc_listen_on_the_tailnet_address_only():
     """VNC (5900) and noVNC (6080) bind the tailnet address, and refuse to start without one,
     since an empty address would mean every interface."""
