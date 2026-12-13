@@ -181,6 +181,7 @@ def test_skill_sets_up_tailscale_ssh():
     assert '"users": ["cognitrix-admin"]' in section
     assert 'ssh cognitrix-admin@<machine>' in section
     assert 'never root' in section
+    assert '**List Tailnet Devices**' in section and '**Run On Tailnet Device**' in section
 
 
 def test_vnc_and_novnc_listen_on_the_tailnet_address_only():

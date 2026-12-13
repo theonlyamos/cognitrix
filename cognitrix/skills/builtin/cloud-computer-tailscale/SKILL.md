@@ -467,8 +467,14 @@ person (a shell on the machine from their own devices) and the agents above.
 4. **Check it** from one of the person's devices: `ssh cognitrix-admin@<machine>` (the machine's
    tailnet name or `100.x` address). With `check` it opens a sign-in link the first time. `tailscale
    status` on the machine shows `SSH` beside its own entry once it is on.
-5. Then add the machine in **Settings › Tailscale › Devices agents may use** with `cognitrix-admin` as
-   the login, as above.
+5. **Give it to the agents.** Add the machine in **Settings › Tailscale › Devices agents may use** with
+   `cognitrix-admin` as the login and Tailscale SSH as the way in, then add **List Tailnet Devices** and
+   **Run On Tailnet Device** to the agents that need it (no agent has them by default). Check it from a
+   chat: List Tailnet Devices should show the machine as online with "you may run commands as
+   cognitrix-admin (Tailscale SSH)", and a harmless Run On Tailnet Device call (`uptime`) should come
+   back once the person approves it. If it fails with "Tailscale wants the person to confirm it's
+   them", the rule is `check`, not `accept`: change it. If it says Tailscale SSH isn't on, run step 2
+   again.
 
 ## When it doesn't work
 
