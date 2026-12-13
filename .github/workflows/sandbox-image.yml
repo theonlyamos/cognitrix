@@ -62,9 +62,12 @@ jobs:
           done
           agy=$(curl -fsSL https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json \
             | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+          gh=$(curl -fsSL -H "Authorization: Bearer ${{ github.token }}" https://api.github.com/repos/cli/cli/releases/latest \
+            | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' | head -n1)
           echo "pins=${pins# }" >> "$GITHUB_OUTPUT"
+          echo "gh=${gh:-latest}" >> "$GITHUB_OUTPUT"
           echo "agy=${agy:-latest}" >> "$GITHUB_OUTPUT"
-          echo "Coding agent CLIs:${pins} agy@${agy:-latest}"
+          echo "Coding agent CLIs:${pins} agy@${agy:-latest} gh@${gh:-latest}"
       # Layers whose inputs didn't change come from the build cache, so they
       # keep the same digest and people's computers don't download them again
       # (the image is ~3.6 GB; a version bump changes only the last few small
@@ -83,6 +86,7 @@ jobs:
             COGNITRIX_VERSION=${{ steps.tags.outputs.version }}
             CODING_CLIS=${{ steps.clis.outputs.pins }}
             AGY_VERSION=${{ steps.clis.outputs.agy }}
+            GH_VERSION=${{ steps.clis.outputs.gh }}
           cache-from: type=registry,ref=${{ steps.tags.outputs.cache }}
           cache-to: type=registry,ref=${{ steps.tags.outputs.cache }},mode=max,image-manifest=true,oci-mediatypes=true
           no-cache: ${{ github.event_name == 'workflow_dispatch' && inputs.no_cache }}
