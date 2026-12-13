@@ -798,8 +798,12 @@ class Session(Model):
         self.validate_fields()
         self.updated_at = datetime.now()
         data = self._prepare_data(self.model_dump(exclude=set(keep)))
-        await self._db().update_many(self.table_name(), {'id': self.id}, data, upsert=True,
-                                     on_insert=self._prepare_data({field: getattr(self, field) for field in keep}))
+        # As odbms Model.save updates a row (its own id spelling per database), minus ``keep``.
+        where = self.normalise({'id': self.id}, 'params')
+        if not await self._db().update_one(self.table_name(), where, data):
+            # Not stored yet (or gone): a whole save puts every field in.
+            await super().save()
+            return
         await self._run_hooks('after_save')
 
     async def _save_synced_checkpoint(self, keep: set[str] | frozenset[str] = frozenset()) -> None:
