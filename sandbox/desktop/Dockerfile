@@ -52,6 +52,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY --from=docker.io/tailscale/tailscale:stable /usr/local/bin/tailscaled /usr/local/bin/tailscaled
 COPY --from=docker.io/tailscale/tailscale:stable /usr/local/bin/tailscale /usr/local/bin/tailscale
 
+# GitHub CLI (gh), from GitHub's own apt repo (Debian's is far behind). A
+# project with GitHub repositories signs git and gh in per command through the
+# key proxy (cognitrix/projects/repos.py, sandbox_env), so nothing is stored
+# here. Its own layer, so a new gh release doesn't rebuild the big one above.
+RUN install -d -m 755 /etc/apt/keyrings \
+    && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+        -o /etc/apt/keyrings/githubcli-archive-keyring.gpg \
+    && chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+        > /etc/apt/sources.list.d/github-cli.list \
+    && apt-get update && apt-get install -y --no-install-recommends gh \
+    && gh --version \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
 # The CLI's dependency list (see install.sh), worked out in a throwaway stage:
 # only the list is copied into the image, so its install layer below is
 # reused until a dependency changes, not on every version bump.

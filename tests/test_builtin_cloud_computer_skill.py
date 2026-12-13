@@ -144,7 +144,8 @@ def test_skill_installs_the_sandbox_tools():
                  'git', 'sqlite3', 'ffmpeg', 'ripgrep', 'jq', 'openssh-client', 'xterm', 'corepack enable',
                  '@anthropic-ai/claude-code', '@openai/codex', 'astral.sh/uv/install.sh',
                  'antigravity.google/cli/install.sh', 'firefox-esr', 'novnc', 'websockify', 'pulseaudio',
-                 'pulseaudio-utils'):
+                 'pulseaudio-utils', 'https://cli.github.com/packages stable main',
+                 'githubcli-archive-keyring.gpg'):
         assert tool in dockerfile, tool
         assert tool in body, tool
     assert 'Not optional' in body
