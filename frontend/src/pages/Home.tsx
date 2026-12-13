@@ -54,6 +54,7 @@ import { useChatSwarms } from '@/lib/swarms';
 import ChatModelPicker, { type ChatModel } from '@/components/ChatModelPicker';
 import { LimitsGauge, OutOfUsageCard } from '@/components/HarnessLimits';
 import { getChatFolders, setChatFolders, type WorkFolder } from '@/lib/folders';
+import { useDeviceFolders } from '@/lib/useDeviceFolders';
 import { getSendKey, isSendKey } from '@/lib/preferences';
 import { SendKeyHint } from '@/components/SendKeyHint';
 import { AgentBadge } from '@/components/StartChat';
@@ -1062,6 +1063,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const runsOn = activeSessionId ? chatRunsOn?.runs_on : draftRunsOn;
   const savingChatDevice = !!activeSessionId && savingRunsOn === activeSessionId;
   const runsRemotely = !incognito && inDeviceGroup && !!runsOn && !groupDevices.some((d) => d.this && d.id === runsOn);
+  const deviceFolders = useDeviceFolders(activeSessionId, runsRemotely
+    ? groupDevices.find((d) => d.id === runsOn && !d.removed_at) ?? null : null, busy);
+  const deviceDraftFolders = deviceFolders.draftRef;
   useEffect(() => {
     if (activeSessionId || incognito) setDraftRunsOn(null);
   }, [activeSessionId, incognito]);
@@ -2149,6 +2153,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             : modelEditedRef.current ? { model: chatModelRef.current } : {}),
           ...(fastChoiceRef.current !== null ? { fast_mode: fastChoiceRef.current } : {}),
           ...(!activeRef.current && draftFoldersRef.current ? { folders: draftFoldersRef.current } : {}),
+          ...(!activeRef.current && deviceDraftFolders.current ? { device_folders: deviceDraftFolders.current } : {}),
           ...(!activeRef.current && incognitoRef.current ? { incognito: true } : {}),
           ...(!activeRef.current && draftSandboxRef.current !== null ? { run_in_sandbox: draftSandboxRef.current } : {}),
           ...(!activeRef.current && (draftComputerRef.current || draftComputerPickedRef.current)
@@ -2192,7 +2197,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         return false;
       }
     },
-    [busy, question, postQuestionAction, steer, addMessage, clearStopFallback, editSource, finishTurn, isConnected, setIsStreaming, setMessages, rework, agentId, activeSessionId, streamId, refreshRuns, revokePreviewUrl, uploadError, draftRunsOn, setInput, markTurnAck],
+    [busy, question, postQuestionAction, steer, addMessage, clearStopFallback, editSource, finishTurn, isConnected, setIsStreaming, setMessages, rework, agentId, activeSessionId, streamId, refreshRuns, revokePreviewUrl, uploadError, draftRunsOn, setInput, markTurnAck, deviceDraftFolders],
   );
 
   // A button on an agent's card was pressed: tell the agent, as a message.
@@ -2959,13 +2964,14 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               } : undefined}
             />
           )}
-          {/* Local folders don't apply when the chat runs on another device or works on a paired PC. */}
-          {!chatPc && !runsRemotely && (
+          {/* A paired PC uses its own shared folders; a chat that runs on another device, that device's. */}
+          {!chatPc && (!runsRemotely || deviceFolders.source) && (
             <FolderChips
               variant="button"
               className="min-w-0"
-              folders={shownFolders}
-              onChange={changeFolders}
+              folders={deviceFolders.folders ?? shownFolders}
+              onChange={deviceFolders.source ? deviceFolders.change : changeFolders}
+              source={deviceFolders.source}
               emptyLabel={tr('ui.home.scratchFolder')}
               disabled={busy}
             />
@@ -4053,8 +4059,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             onDropPlan={chatSwarms.dropPlan}
             onOpenChat={openWorkerChat}
             busy={busy}
-            folders={shownFolders}
-            onChangeFolders={changeFolders}
+            folders={deviceFolders.folders ?? shownFolders}
+            onChangeFolders={deviceFolders.source ? deviceFolders.change : changeFolders}
+            folderSource={deviceFolders.source}
             foldersDisabled={busy}
             sessionId={activeSessionId}
             changes={chatChanges.changes?.sources ?? []}

@@ -10,6 +10,7 @@ import {
   rememberFolder,
   withPrimary,
   type FolderInstructions,
+  type FolderSource,
   type WorkFolder,
 } from '@/lib/folders';
 import { cn } from '@/lib/utils';
@@ -62,6 +63,8 @@ interface Props {
   /** 'button' shows one button ("cognitrix +2") that opens the folder list;
    *  used in the chat box so the row never wraps. */
   variant?: 'chips' | 'button';
+  /** Pick from another device's folders (a chat that runs there) instead of this install's. */
+  source?: FolderSource;
 }
 
 /**
@@ -69,7 +72,7 @@ interface Props {
  * make it primary or remove it; "+ folder" adds one (native picker in the
  * desktop app, typed path in a browser).
  */
-export default function FolderChips({ folders, onChange, emptyLabel, disabled, className, variant = 'chips' }: Props) {
+export default function FolderChips({ folders, onChange, emptyLabel, disabled, className, variant = 'chips', source }: Props) {
   const [adding, setAdding] = useState(false);
   const [open, setOpen] = useState(false);
   const [menu, setMenu] = useState<string | null>(null);
@@ -123,8 +126,8 @@ export default function FolderChips({ folders, onChange, emptyLabel, disabled, c
     setError('');
     setBusy(true);
     try {
-      const checked = await checkFolder(value);
-      rememberFolder(checked.path);
+      const checked = await (source?.check ?? checkFolder)(value);
+      if (!source) rememberFolder(checked.path);
       const rest = folders.filter((f) => f.path !== checked.path);
       await onChange(withPrimary([...rest, { ...checked, primary: rest.length === 0 }]));
       setPath('');
@@ -139,17 +142,21 @@ export default function FolderChips({ folders, onChange, emptyLabel, disabled, c
 
   const browse = async () => {
     // The web app can't see your computer's folders: browse the server's.
-    if (!isDesktop()) { setBrowsing(true); return; }
+    // Another device's folders: browse them there.
+    if (source || !isDesktop()) { setBrowsing(true); return; }
     const picked = await pickFolder();
     if (picked) await add(picked);
   };
 
-  const recents = recentFolders().filter((p) => !folders.some((f) => f.path === p));
+  // Recent folders are this install's: none for another device.
+  const recents = source ? [] : recentFolders().filter((p) => !folders.some((f) => f.path === p));
+  // AGENTS.md is read from this install's disk, so only its own folders show it.
+  const instructionsNote = (path: string, cls?: string) => (source ? null : <AgentsMdNote path={path} className={cls} />);
 
   const addForm = (floating: boolean) => (
         <div role="dialog" aria-label={tr('ui.folderChips.addAFolder')} className={cn('flex flex-col gap-2', floating && 'absolute bottom-full left-0 z-30 mb-1.5 w-[min(22rem,calc(100vw-2rem))] rounded-lg border border-line bg-panel p-2.5 shadow-lg')}>
           {browsing ? (
-            <ServerFolderBrowser busy={busy} onPick={(p) => add(p)} onCancel={() => setBrowsing(false)} />
+            <ServerFolderBrowser busy={busy} onPick={(p) => add(p)} onCancel={() => setBrowsing(false)} source={source} />
           ) : (<>
           {recents.length > 0 && (
             <div className="flex flex-col">
@@ -164,12 +171,14 @@ export default function FolderChips({ folders, onChange, emptyLabel, disabled, c
           )}
           <button type="button" onClick={() => void browse()} disabled={busy}
             className="rounded bg-accent px-3 py-2 text-[12.5px] font-medium text-accent-foreground hover:brightness-105 disabled:opacity-60">
-            {isDesktop() ? tr('ui.folderChips.browse') : tr('ui.folderChips.browseServerFolders')}
+            {source ? tr('ui.folderChips.browseDeviceFolders', { name: source.name })
+              : isDesktop() ? tr('ui.folderChips.browse') : tr('ui.folderChips.browseServerFolders')}
           </button>
           <form className="flex gap-1.5" onSubmit={(e) => { e.preventDefault(); void add(path); }}>
             <label className="sr-only" htmlFor="folder-path">{tr('ui.folderChips.folderPath')}</label>
             <input id="folder-path" value={path} onChange={(e) => setPath(e.target.value)}
-              placeholder={isDesktop() ? tr('ui.folderChips.orPasteAFolderPath') : tr('ui.folderChips.orPasteAFolderPath_84d5')}
+              placeholder={source ? tr('ui.folderChips.orPasteAFolderPathOnDevice', { name: source.name })
+                : isDesktop() ? tr('ui.folderChips.orPasteAFolderPath') : tr('ui.folderChips.orPasteAFolderPath_84d5')}
               className="min-w-0 flex-1 rounded border border-line bg-bg px-2 py-1.5 font-mono text-[11.5px] text-fg placeholder:text-fg-dim" />
             <button type="submit" disabled={busy || !path.trim()}
               className="rounded border border-line px-2.5 text-[12px] hover:bg-panel-2 disabled:opacity-60">{tr('ui.folderChips.add')}</button>
@@ -228,7 +237,9 @@ export default function FolderChips({ folders, onChange, emptyLabel, disabled, c
                 </div>
               ) : (
                 <>
-                  <div className="px-2 pb-1 pt-1.5 font-mono text-[10.5px] tracking-[0.1em] text-fg-dim">{tr('ui.folderChips.foldersThisChatCanUse_ddb7')}</div>
+                  <div className="px-2 pb-1 pt-1.5 font-mono text-[10.5px] tracking-[0.1em] text-fg-dim">
+                    {source ? tr('ui.folderChips.foldersOnDevice', { name: source.name.toUpperCase() }) : tr('ui.folderChips.foldersThisChatCanUse_ddb7')}
+                  </div>
                   {folders.length === 0 && (
                     <p className="px-2 py-1.5 text-[12.5px] text-fg-dim">{tr('ui.folderChips.noneYetTheAgentWorks')}</p>
                   )}
@@ -242,7 +253,7 @@ export default function FolderChips({ folders, onChange, emptyLabel, disabled, c
                             {f.primary && folders.length > 1 && <span className="ml-1.5 font-mono text-[10px] text-fg-dim">{tr('ui.folderChips.primary')}</span>}
                           </span>
                           <span className="block truncate font-mono text-[10.5px] text-fg-dim" title={f.path}>{f.path}</span>
-                          <AgentsMdNote path={f.path} />
+                          {instructionsNote(f.path)}
                           {!f.primary && (
                             <button type="button" disabled={busy} onClick={() => void update(withPrimary(folders, f.path))}
                               className="min-h-8 text-[11.5px] text-fg-dim underline-offset-2 hover:text-fg hover:underline md:min-h-0">
@@ -300,7 +311,7 @@ export default function FolderChips({ folders, onChange, emptyLabel, disabled, c
             {menu === f.path && (
               <div role="menu" className="absolute bottom-full left-0 z-30 mb-1.5 w-64 rounded-lg border border-line bg-panel p-1.5 shadow-lg">
                 <div className="truncate px-2 py-1 font-mono text-[10.5px] text-fg-dim" title={f.path}>{f.path}</div>
-                <AgentsMdNote path={f.path} className="px-2 pb-1" />
+                {instructionsNote(f.path, 'px-2 pb-1')}
                 {!f.primary && (
                   <button role="menuitem" type="button" className="w-full rounded px-2 py-1.5 text-left text-[12.5px] hover:bg-panel-2"
                     onClick={() => { setMenu(null); void update(withPrimary(folders, f.path)); }}>

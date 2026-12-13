@@ -666,6 +666,13 @@ async def _chat_turn(peer: str, args: dict[str, Any], send) -> dict[str, Any]:
         raise CallError('refused', f'This chat\'s agent is unavailable to you on {me}.')
     if 'computer' in args:
         await _follow_computer(session, owner, args.get('computer'))
+    if 'device_folders' in args:
+        # A new chat's folders, picked from this device's folders on the sender.
+        from cognitrix.devices.folders import checked
+
+        folders = checked(session, args['device_folders'])
+        await Session.update_one({'id': sid}, {'folders': folders})
+        session.folders = folders
 
     effort = args.get('reasoning_effort')
     fast = args.get('fast_mode')

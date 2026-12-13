@@ -883,6 +883,9 @@ class SSEManager:
                 options = {k: action[k] for k in ('reasoning_effort', 'fast_mode', 'timezone', 'chat_model', 'swarm')
                            if action.get(k) is not None}
                 options.update(attended=True, caller_limit='', bypass_permissions=bool(action.get('bypass_permissions')))
+                if action.get('device_folders') is not None:
+                    # A new chat's folders on the device it runs on, checked there.
+                    options['device_folders'] = action['device_folders']
                 # Pictures and files sent with the message go with it: the
                 # bytes checked when they were uploaded, fetched by that
                 # device a piece at a time (devices/files.py).

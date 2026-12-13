@@ -793,6 +793,17 @@ async def chat_endpoint(request: Request, user=Depends(get_current_user)):
                 manager.finish_turn()
                 raise HTTPException(status_code=400, detail=str(exc)) from None
 
+        # Folders picked on the device a new chat runs on: checked there (devices/folders.py).
+        device_folders = None
+        if data.get('device_folders') is not None and not data.get('session_id') and data.get('runs_on'):
+            from cognitrix.devices.calls import CallError
+            from cognitrix.devices.folders import clean_list
+            try:
+                device_folders = clean_list(data.get('device_folders'))
+            except CallError as exc:
+                manager.finish_turn()
+                raise HTTPException(status_code=400, detail=exc.message) from None
+
         staged: StagedAttachmentSet | None = None
         try:
             if upload_files:
@@ -824,6 +835,7 @@ async def chat_endpoint(request: Request, user=Depends(get_current_user)):
                 'execution_mode': execution_mode.value,
                 'timezone': _request_timezone(),
                 **({'folders': folders} if folders is not None else {}),
+                **({'device_folders': device_folders} if device_folders is not None else {}),
                 **({'incognito': True} if data.get('incognito') and not data.get('session_id') else {}),
                 **({'run_in_sandbox': bool(data.get('run_in_sandbox'))}
                    if data.get('run_in_sandbox') is not None and not data.get('session_id') else {}),
