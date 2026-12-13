@@ -142,16 +142,26 @@ export function deviceFolderSource(deviceId: string, name: string): FolderSource
 }
 
 /** A chat's folders on the device it runs on; ``defaults``: what it starts
- * with there while it has none of its own (its project's or agent's). */
+ * with there while it has none of its own (its project's or agent's).
+ * ``device``: the device that answered. */
 export interface DeviceChatFolders {
   folders: WorkFolder[] | null;
   defaults: WorkFolder[] | null;
+  device: string;
 }
 
-export async function getDeviceChatFolders(sessionId: string): Promise<DeviceChatFolders> {
-  return (await api.get<DeviceChatFolders>(`/devices/chats/${encodeURIComponent(sessionId)}/folders`)).data;
+/** ``device``: the device the picker shows; the server refuses (409) if the chat now runs elsewhere. */
+export async function getDeviceChatFolders(sessionId: string, device: string): Promise<DeviceChatFolders> {
+  return (await api.get<DeviceChatFolders>(`/devices/chats/${encodeURIComponent(sessionId)}/folders`, { params: { device } })).data;
 }
 
-export async function setDeviceChatFolders(sessionId: string, folders: WorkFolder[]): Promise<DeviceChatFolders> {
-  return (await api.put<DeviceChatFolders>(`/devices/chats/${encodeURIComponent(sessionId)}/folders`, { folders })).data;
+export async function setDeviceChatFolders(sessionId: string, device: string, folders: WorkFolder[]): Promise<DeviceChatFolders> {
+  return (await api.put<DeviceChatFolders>(`/devices/chats/${encodeURIComponent(sessionId)}/folders`, { folders, device })).data;
+}
+
+/** What a new chat of ``agentId`` (in ``projectId``) starts with on a device. */
+export async function getDeviceFolderDefaults(device: string, agentId: string, projectId: string | null): Promise<WorkFolder[]> {
+  return (await api.get<{ defaults: WorkFolder[] }>(`/devices/${encodeURIComponent(device)}/folders/defaults`, {
+    params: { agent_id: agentId, project_id: projectId || '' },
+  })).data.defaults;
 }

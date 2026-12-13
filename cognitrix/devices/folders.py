@@ -14,10 +14,13 @@ protected folders (common/folders.py).
 A new chat's first message can carry folders picked this way
 (``device_folders`` in turns.forward's options): the device running it
 checks them and saves them for the chat, as a new chat's picks are here.
+Such a turn goes as ``chat_turn_folders`` / ``chat_turn_media_folders``, so a
+device too old to apply them refuses it instead of running in other folders.
 """
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from typing import Any
 
 from cognitrix.devices.calls import CallError, op
@@ -68,20 +71,28 @@ def checked(session: Any, value: Any) -> list[dict[str, Any]]:
         raise CallError('invalid', str(exc)) from None
 
 
-async def _defaults(owner: str, session: Any) -> list[dict[str, Any]]:
-    """What a chat with no folders of its own starts with on this device:
-    its project's folders, else its agent's (Session._turn_folders)."""
-    project_id = getattr(session, 'project_id', None)
-    if project_id:
-        from cognitrix.projects.store import project_of
+async def _defaults(owner: str, agent_id: str, project_id: str | None) -> list[dict[str, Any]]:
+    """What a chat with no folders of its own starts with on this device, as
+    its turn resolves it (Session._turn_folders): its project's folders (an
+    active project only, projects/context.for_session), else its agent's.
+    Empty: the chat's private scratch folder."""
+    from cognitrix.projects.context import for_session
 
-        project = await project_of(owner, project_id)
-        if project is not None and project.folders:
-            return [dict(f) for f in project.folders]
+    project = await for_session(SimpleNamespace(user_id=owner, project_id=project_id, task_id=None), owner)
+    if project is not None and project.folders:
+        return [dict(f) for f in project.folders]
     from cognitrix.agents.access import find_visible_agent
 
-    agent = await find_visible_agent(owner, agent_id=str(session.agent_id))
+    agent = await find_visible_agent(owner, agent_id=agent_id) if agent_id else None
     return [dict(f) for f in (getattr(agent, 'folders', None) or [])] if agent is not None else []
+
+
+@op('folders_defaults')
+async def _new_chat_defaults(peer: str, args: dict[str, Any], send) -> dict[str, Any]:
+    """What a new chat of this agent (in this project) would start with here."""
+    owner = _owner()
+    project_id = _text(args, 'project_id', limit=64) or None
+    return {'defaults': await _defaults(owner, _text(args, 'agent_id', limit=64), project_id)}
 
 
 @op('folders_browse')
@@ -134,9 +145,9 @@ async def _chat_folders(peer: str, args: dict[str, Any], send) -> dict[str, Any]
     if 'folders' in args:
         if getattr(session, 'run_id', None):
             raise CallError('refused', 'A task run\'s folders can\'t be changed.')
-        folders = checked(session, args['folders'])
-        # Only this field: a turn's own save keeps the rest of the chat as it is.
-        await Session.update_one({'id': str(session.id)}, {'folders': folders})
-        session.folders = folders
+        # Only this field, and a turn running from an older copy keeps it (Session.set_folders).
+        await session.set_folders(checked(session, args['folders']))
     own = session.folders
-    return {'folders': own, 'defaults': await _defaults(owner, session) if own is None else None}
+    defaults = await _defaults(owner, str(session.agent_id), getattr(session, 'project_id', None)) \
+        if own is None else None
+    return {'folders': own, 'defaults': defaults}

@@ -720,6 +720,7 @@ class Session(Model):
         from cognitrix.devices import chat_merge
 
         object.__setattr__(self, '_saved_runs_on', self.runs_on)
+        self._mark_folders_saved()
         if chat_merge.active():
             # The messages this copy started from (devices/chat_merge.py):
             # a save keeps stored messages it never saw. Kept outside the
@@ -745,6 +746,7 @@ class Session(Model):
         else:
             await super().save()
         object.__setattr__(self, '_saved_runs_on', self.runs_on)
+        self._mark_folders_saved()
         if chat_merge.active():
             object.__setattr__(self, '_chat_seen', chat_merge.seen_hashes(self.chat))
         from cognitrix.sessions import index as chat_index
@@ -763,6 +765,10 @@ class Session(Model):
         preserve = {'turn_on', 'turn_at'}
         if self.runs_on == self.__dict__.get('_saved_runs_on'):
             preserve.add('runs_on')
+        # Folders this turn didn't change keep what another device or window
+        # saved meanwhile (set_folders): a removed folder stays removed.
+        if self.folders == self.__dict__.get('_saved_folders'):
+            preserve.add('folders')
         data = self._prepare_data(self.model_dump(exclude=preserve))
         db = self._db()
         where = {'id': self.id}
@@ -776,8 +782,23 @@ class Session(Model):
                                  on_insert={field: getattr(self, field) for field in preserve})
             stored = await db.find_one(self.table_name(), where, projection=sorted(preserve))
             for field in preserve:
-                setattr(self, field, stored[field])
+                value = stored[field]
+                if field == 'folders' and isinstance(value, str):
+                    value = json.loads(value)  # a list column comes back as its JSON text
+                setattr(self, field, value)
         await self._run_hooks('after_save')
+
+    def _mark_folders_saved(self) -> None:
+        import copy
+
+        object.__setattr__(self, '_saved_folders', copy.deepcopy(self.folders))
+
+    async def set_folders(self, folders: list[dict[str, Any]] | None) -> None:
+        """Persist the chat's folders now, independently of turn checkpoints:
+        a turn still running from an older copy keeps this list when it saves."""
+        await type(self).update_one({'id': str(self.id)}, {'folders': folders})
+        self.folders = folders
+        self._mark_folders_saved()
 
     async def set_runs_on(self, device: str | None) -> None:
         """Persist a device choice immediately, independently of turn checkpoints."""

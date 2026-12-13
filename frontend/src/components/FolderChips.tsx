@@ -65,6 +65,9 @@ interface Props {
   variant?: 'chips' | 'button';
   /** Pick from another device's folders (a chat that runs there) instead of this install's. */
   source?: FolderSource;
+  /** Whether ``folders`` is known yet (another device's list is read from it):
+   * nothing can be added or removed until it is. */
+  load?: { status: 'loading' | 'error' | 'ready'; error: string; retry: () => void };
 }
 
 /**
@@ -72,7 +75,9 @@ interface Props {
  * make it primary or remove it; "+ folder" adds one (native picker in the
  * desktop app, typed path in a browser).
  */
-export default function FolderChips({ folders, onChange, emptyLabel, disabled, className, variant = 'chips', source }: Props) {
+export default function FolderChips({ folders, onChange, emptyLabel, disabled, className, variant = 'chips', source, load }: Props) {
+  // A list not known yet never becomes a replacement list.
+  const notReady = !!load && load.status !== 'ready';
   const [adding, setAdding] = useState(false);
   const [open, setOpen] = useState(false);
   const [menu, setMenu] = useState<string | null>(null);
@@ -109,6 +114,7 @@ export default function FolderChips({ folders, onChange, emptyLabel, disabled, c
   }, [adding, menu, open]);
 
   const update = async (next: WorkFolder[]) => {
+    if (notReady) return;
     setError('');
     setBusy(true);
     try {
@@ -122,7 +128,7 @@ export default function FolderChips({ folders, onChange, emptyLabel, disabled, c
 
   const add = async (raw: string) => {
     const value = raw.trim();
-    if (!value) return;
+    if (!value || notReady) return;
     setError('');
     setBusy(true);
     try {
@@ -187,6 +193,19 @@ export default function FolderChips({ folders, onChange, emptyLabel, disabled, c
         </div>
   );
 
+  const loadNote = notReady && load && (
+    <div role={load.status === 'error' ? 'alert' : 'status'} className="flex items-center gap-2 px-2 py-1.5 text-[12.5px] text-fg-dim">
+      <span className="min-w-0 flex-1">
+        {load.status === 'loading' ? tr('ui.folderChips.loadingDeviceFolders', { name: source?.name ?? '' }) : load.error}
+      </span>
+      {load.status === 'error' && (
+        <button type="button" onClick={load.retry} className="rounded border border-line px-2 py-0.5 text-[12px] text-fg hover:bg-panel-2">
+          {tr('ui.folderChips.retry')}
+        </button>
+      )}
+    </div>
+  );
+
   if (variant === 'button') {
     const main = folders.find((f) => f.primary) || folders[0];
     const label = main ? folderName(main) : (emptyLabel || 'No folder');
@@ -195,13 +214,15 @@ export default function FolderChips({ folders, onChange, emptyLabel, disabled, c
       <div ref={rootRef} className={cn('min-w-0', className)}>
         <button
           type="button"
-          disabled={disabled}
+          disabled={disabled || load?.status === 'loading'}
           // With no folder yet, go straight to the picker (recents, Browse, paste).
-          onClick={() => { setAdding(!main); setOpen((v) => !v); }}
+          onClick={() => { setAdding(!main && !notReady); setOpen((v) => !v); }}
           aria-haspopup="dialog"
           aria-expanded={open}
           aria-label={main ? tr('ui.folderChips.foldersMapChange', { map: folders.map(folderName).join(', ') }) : tr('ui.folderChips.addAFolder')}
-          title={folders.length ? folders.map((f) => f.path).join('\n') : tr('ui.folderChips.theAgentWorksInA')}
+          title={load?.status === 'loading' ? tr('ui.folderChips.loadingDeviceFolders', { name: source?.name ?? '' })
+            : load?.status === 'error' ? load.error
+              : folders.length ? folders.map((f) => f.path).join('\n') : tr('ui.folderChips.theAgentWorksInA')}
           data-empty={main ? undefined : ''}
           className={cn(composerBtn, open && 'bg-panel-2 text-fg')}
         >
@@ -230,7 +251,7 @@ export default function FolderChips({ folders, onChange, emptyLabel, disabled, c
             <div aria-hidden className="fixed inset-0 z-40 bg-black/40 md:hidden" onClick={close} />
             <div role="dialog" aria-label={tr('ui.folderChips.foldersThisChatCanUse')} className={cn(composerPopover, 'md:w-[22rem]')}>
               <div aria-hidden className="mx-auto mb-2 h-1 w-9 rounded-full bg-line md:hidden" />
-              {adding ? (
+              {notReady ? loadNote : adding ? (
                 <div className="p-1">
                   <button type="button" onClick={() => setAdding(false)} className="mb-2 text-[12px] text-fg-dim hover:text-fg">{tr('ui.folderChips.folders')}</button>
                   {addForm(false)}
@@ -284,6 +305,8 @@ export default function FolderChips({ folders, onChange, emptyLabel, disabled, c
       </div>
     );
   }
+
+  if (notReady) return <div className={className}>{loadNote}</div>;
 
   return (
     <div ref={rootRef} className={cn('relative flex flex-wrap items-center gap-1.5', className)}>

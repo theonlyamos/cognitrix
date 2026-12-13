@@ -11,6 +11,7 @@ import { fileMeta, requestOpenFile, type ProducedFileDetails } from '@/lib/produ
 import type { ToolArtifact } from '@/context/SessionContext';
 import type { AgentAvatar } from '@/lib/agentAvatar';
 import type { FolderSource, WorkFolder } from '@/lib/folders';
+import type { DeviceFoldersStatus } from '@/lib/useDeviceFolders';
 import { ArtifactPreview } from '@/components/ArtifactPreview';
 import { ComputerPreview } from '@/components/ComputerPreview';
 import FolderChips from '@/components/FolderChips';
@@ -149,6 +150,9 @@ export interface ChatSidebarProps {
   foldersDisabled?: boolean;
   /** The chat runs on another device: its folders there. */
   folderSource?: FolderSource;
+  folderLoad?: { status: DeviceFoldersStatus; error: string; retry: () => void };
+  /** Changes when the chat or its device does: the picker starts over. */
+  folderPickerKey?: string;
   /** The open chat, for its token counts. */
   sessionId?: string | null;
   /** Files this chat's agent changed, by where they live. */
@@ -486,7 +490,7 @@ export function ChatSidebar(props: ChatSidebarProps) {
           ), props.busy || activity.length > 0)}
 
         {section('folders', props.folders.length || '', (
-          <FolderChips folders={props.folders} onChange={props.onChangeFolders} emptyLabel={tr('ui.chatSidebar.privateScratchFolder')} disabled={props.foldersDisabled} source={props.folderSource} />
+          <FolderChips key={props.folderPickerKey} load={props.folderLoad} folders={props.folders} onChange={props.onChangeFolders} emptyLabel={tr('ui.chatSidebar.privateScratchFolder')} disabled={props.foldersDisabled} source={props.folderSource} />
         ), props.folders.length > 0)}
 
         {props.sessionId && section('tokens', tokenSummary(tokenUsage), <ChatTokenStats usage={tokenUsage} />)}

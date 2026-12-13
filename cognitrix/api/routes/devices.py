@@ -308,6 +308,8 @@ class NewFolderBody(BaseModel):
 
 class ChatFoldersBody(BaseModel):
     folders: list[dict[str, Any]]
+    # The device the picker showed: an edit never lands on another one.
+    device: str = Field(max_length=64)
 
 
 def _group_device(user_id: str, device_id: str) -> str:
@@ -315,24 +317,27 @@ def _group_device(user_id: str, device_id: str) -> str:
 
     if turns.sync() is None:
         raise HTTPException(status_code=400, detail='This device is not in a device group.')
-    service()._check_owner(user_id)  # noqa: SLF001
+    try:
+        service()._check_owner(user_id)  # noqa: SLF001
+    except DeviceError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
     if device_id not in turns.members() or device_id == turns.this_device():
         raise HTTPException(status_code=404, detail='That device is not another device of your group.')
     return device_id
 
 
-async def _on_device(device_id: str, op: str, args: dict[str, Any]) -> Any:
+async def _on_device(device_id: str, op: str, args: dict[str, Any], *, sync_first: bool = False) -> Any:
     from cognitrix.devices import turns
     from cognitrix.devices.calls import CallError
 
     try:
-        return await turns.sync().call(device_id, op, args, timeout=30)
+        return await turns.sync().call(device_id, op, args, timeout=30, sync_first=sync_first)
     except CallError as exc:
         name = turns.name_of(device_id)
         if exc.code == 'unknown':
             raise HTTPException(status_code=409, detail=f'{name} needs an update before its folders can be '
                                 'picked from here.') from None
-        status = {'offline': 503, 'interrupted': 503, 'missing': 404, 'refused': 403}.get(exc.code, 400)
+        status = {'offline': 503, 'interrupted': 503, 'sync': 503, 'missing': 404, 'refused': 403}.get(exc.code, 400)
         raise HTTPException(status_code=status, detail=exc.message) from None
 
 
@@ -358,7 +363,16 @@ async def create_device_folder(device_id: str, body: NewFolderBody,
     return await _on_device(device, 'folders_create', {'parent': body.parent, 'name': body.name})
 
 
-async def _remote_chat(session_id: str, ctx: AuthContext) -> tuple[Any, str]:
+@my_devices_api.get('/{device_id}/folders/defaults')
+async def device_folder_defaults(device_id: str, agent_id: str, project_id: str = '',
+                                 ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    """What a new chat of ``agent_id`` (in ``project_id``) starts with on that device."""
+    device = _group_device(_user(ctx), device_id)
+    return {**await _on_device(device, 'folders_defaults', {'agent_id': agent_id, 'project_id': project_id}),
+            'device': device}
+
+
+async def _remote_chat(session_id: str, ctx: AuthContext, expected: str) -> tuple[Any, str]:
     from cognitrix.api.routes.sessions import _load_authorized_session
     from cognitrix.devices import turns
 
@@ -368,15 +382,21 @@ async def _remote_chat(session_id: str, ctx: AuthContext) -> tuple[Any, str]:
     device = turns.runs_elsewhere(session)
     if device is None:
         raise HTTPException(status_code=400, detail='This chat runs on this device: use its own folders.')
+    if device != expected:
+        # The chat moved to another device since the picker opened.
+        raise HTTPException(status_code=409, detail='This chat now runs on another device. Reopen its folders.')
     return session, _group_device(_user(ctx), device)
 
 
 @my_devices_api.get('/chats/{session_id}/folders')
-async def get_device_chat_folders(session_id: str, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
-    """The folders a chat uses on the device it runs on (``defaults``: what it
-    starts with there while it has none of its own)."""
-    session, device = await _remote_chat(session_id, ctx)
-    return await _on_device(device, 'chat_folders', {'session_id': str(session.id)})
+async def get_device_chat_folders(session_id: str, device: str,
+                                  ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    """The folders a chat uses on ``device``, the device it runs on
+    (``defaults``: what it starts with there while it has none of its own)."""
+    session, target = await _remote_chat(session_id, ctx, device)
+    # sync_first: a chat made here moments ago reaches that device first.
+    out = await _on_device(target, 'chat_folders', {'session_id': str(session.id)}, sync_first=True)
+    return {**out, 'device': target}
 
 
 @my_devices_api.put('/chats/{session_id}/folders')
@@ -386,9 +406,10 @@ async def put_device_chat_folders(session_id: str, body: ChatFoldersBody,
     from cognitrix.devices.calls import CallError
     from cognitrix.devices.folders import clean_list
 
-    session, device = await _remote_chat(session_id, ctx)
+    session, target = await _remote_chat(session_id, ctx, body.device)
     try:
         folders = clean_list(body.folders)
     except CallError as exc:
         raise HTTPException(status_code=400, detail=exc.message) from None
-    return await _on_device(device, 'chat_folders', {'session_id': str(session.id), 'folders': folders})
+    out = await _on_device(target, 'chat_folders', {'session_id': str(session.id), 'folders': folders}, sync_first=True)
+    return {**out, 'device': target}

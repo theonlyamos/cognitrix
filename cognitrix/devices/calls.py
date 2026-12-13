@@ -56,6 +56,10 @@ class CallError(Exception):
         self.message = message
 
 
+# A chat turn run here for another device: its history syncs back before the reply.
+TURN_OPS = frozenset({'chat_turn', 'chat_turn_media', 'chat_turn_folders', 'chat_turn_media_folders'})
+
+
 def op(name: str) -> Callable[[Handler], Handler]:
     def register(fn: Handler) -> Handler:
         OPS[name] = fn
