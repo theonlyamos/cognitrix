@@ -1,5 +1,6 @@
 import asyncio
 import contextvars
+import copy
 import json
 import logging
 import re
@@ -26,6 +27,10 @@ if TYPE_CHECKING:
     from cognitrix.teams.base import Team
 
 logger = logging.getLogger('cognitrix.log')
+
+# A chat's own choices, picked in the chat box or by an agent and saved on their own
+# (sessions/base.py Session.save keeps a newer stored value over a stale copy).
+CHAT_CHOICES = ('computer', 'run_in_sandbox', 'folders')
 
 # The chat whose turn is running, so a tool that changes one of its fields
 # (Manage Paired Computers 'use') changes the copy the turn saves at its end too.
@@ -720,7 +725,7 @@ class Session(Model):
         from cognitrix.devices import chat_merge
 
         object.__setattr__(self, '_saved_runs_on', self.runs_on)
-        self._mark_folders_saved()
+        self._remember_choices()
         if chat_merge.active():
             # The messages this copy started from (devices/chat_merge.py):
             # a save keeps stored messages it never saw. Kept outside the
@@ -741,12 +746,15 @@ class Session(Model):
                 merged = chat_merge.keep_arrived(stored.chat, list(self.chat or []), seen)
                 if merged is not None:
                     self.chat = merged
+        keep = self._unchanged_choices() if getattr(self, 'id', None) else set()
         if chat_merge.active() and self.id is not None:
-            await self._save_synced_checkpoint()
+            await self._save_synced_checkpoint(keep)
+        elif keep:
+            await self._save_keeping(keep)
         else:
             await super().save()
         object.__setattr__(self, '_saved_runs_on', self.runs_on)
-        self._mark_folders_saved()
+        self._remember_choices(skip=keep)
         if chat_merge.active():
             object.__setattr__(self, '_chat_seen', chat_merge.seen_hashes(self.chat))
         from cognitrix.sessions import index as chat_index
@@ -754,10 +762,102 @@ class Session(Model):
         await chat_index.record(self)
         return self
 
-    async def _save_synced_checkpoint(self) -> None:
+    def _remember_choices(self, skip: set[str] | frozenset[str] = frozenset()) -> None:
+        """What this copy holds of the chat's own choices (computer, sandbox,
+        folders), as loaded or last saved. A save leaves out the ones this copy
+        never changed, so a turn that loaded the chat before the person picked
+        another computer doesn't put the old one back when it ends."""
+        saved = dict(self.__dict__.get('_saved_choices') or {})
+        for field in CHAT_CHOICES:
+            if field not in skip:
+                saved[field] = copy.deepcopy(getattr(self, field, None))
+        object.__setattr__(self, '_saved_choices', saved)
+
+    def mark_saved(self, *fields: str) -> None:
+        """These choices were just written on their own (Session.update_one): this
+        copy now holds what is stored, so its next save doesn't write them again."""
+        self._remember_choices(skip={f for f in CHAT_CHOICES if f not in fields})
+
+    async def save_choices(self, *extra: str) -> None:
+        """Save the chat's own choices this copy changed (computer, sandbox,
+        folders), and only those, with ``extra`` fields (a new chat's project)."""
+        changed = {field: getattr(self, field, None) for field in CHAT_CHOICES
+                   if field not in self._unchanged_choices()}
+        changed.update({field: getattr(self, field, None) for field in extra})
+        if not changed or not getattr(self, 'id', None):
+            return
+        await type(self).update_one({'id': str(self.id)}, changed)
+        self._remember_choices()
+
+    def _unchanged_choices(self) -> set[str]:
+        saved = self.__dict__.get('_saved_choices')
+        if saved is None:
+            return set()
+        return {field for field in CHAT_CHOICES if field in saved and getattr(self, field, None) == saved[field]}
+
+    def _where(self) -> dict[str, Any]:
+        # This row as the database spells its id (``_id`` on MongoDB), as Model.save does.
+        return self.normalise({'id': self.id}, 'params')
+
+    async def _granted_for_save(self, keep: set[str] | frozenset[str]) -> tuple[bool, Any]:
+        """(replace, value): what to write for granted_access when this copy keeps
+        a computer that was changed elsewhere since it loaded. Sites allowed in a
+        linked browser belong to that browser: the stored ones (the newer
+        computer's) stay, and tools and apps allowed anywhere are joined."""
+        if 'computer' not in keep:
+            return False, None
+        try:
+            row = await self._db().find_one(self.table_name(), self._where(),
+                                            projection=['computer', 'granted_access'])
+        except Exception:  # noqa: BLE001 - save as before
+            logger.debug('Could not read the chat computer before saving', exc_info=True)
+            return False, None
+        if not row or str(row.get('computer') or '') == str(self.computer or ''):
+            return False, None
+        stored = row.get('granted_access')
+        if isinstance(stored, str):
+            try:
+                stored = json.loads(stored)
+            except ValueError:
+                stored = None
+        stored = stored if isinstance(stored, dict) else {}
+        mine = self.granted_access if isinstance(self.granted_access, dict) else {}
+        merged: dict[str, Any] = {k: v for k, v in mine.items() if k != 'sites'}
+        for key, value in stored.items():
+            if key == 'sites':
+                merged['sites'] = value
+            elif isinstance(value, list) and isinstance(merged.get(key), list):
+                merged[key] = list(dict.fromkeys([*merged[key], *value]))
+            elif key not in merged:
+                merged[key] = value
+        return True, merged or None
+
+    async def _save_keeping(self, keep: set[str]) -> None:
+        """Save every field but ``keep``, which stay as stored (the chat box or
+        an agent may have changed them since this copy loaded). This turn goes
+        on with what it had: a new pick counts from the next one."""
+        replace, granted = await self._granted_for_save(keep)
+        await self._run_hooks('before_save')
+        self.compute_fields()
+        self.validate_fields()
+        self.updated_at = datetime.now()
+        dump = self.model_dump(exclude=set(keep))
+        if replace:
+            dump['granted_access'] = granted
+        data = self._prepare_data(dump)
+        if not await self._db().update_one(self.table_name(), self._where(), data):
+            # Not stored yet (or gone): a whole save puts every field in.
+            await super().save()
+            return
+        await self._run_hooks('after_save')
+
+    async def _save_synced_checkpoint(self, keep: set[str] | frozenset[str] = frozenset()) -> None:
         """Save this turn without replacing a newer device choice or heartbeat."""
         # odbms Model.save writes every field. Keep its hooks and validation
         # for a checkpoint whose UPDATE must exclude independently written fields.
+        # Read before the transaction: on SQLite one that reads before it writes
+        # fails at once if device sync wrote in between.
+        replace, granted = await self._granted_for_save(keep)
         await self._run_hooks('before_save')
         self.compute_fields()
         self.validate_fields()
@@ -765,13 +865,14 @@ class Session(Model):
         preserve = {'turn_on', 'turn_at'}
         if self.runs_on == self.__dict__.get('_saved_runs_on'):
             preserve.add('runs_on')
-        # Folders this turn didn't change keep what another device or window
-        # saved meanwhile (set_folders): a removed folder stays removed.
-        if self.folders == self.__dict__.get('_saved_folders'):
-            preserve.add('folders')
-        data = self._prepare_data(self.model_dump(exclude=preserve))
+        # The chat's own choices this copy never changed are left as stored, and
+        # not read back: this turn goes on with what it had.
+        dump = self.model_dump(exclude=preserve | set(keep))
+        if replace:
+            dump['granted_access'] = granted
+        data = self._prepare_data(dump)
         db = self._db()
-        where = {'id': self.id}
+        where = self._where()
         async with db.transaction():
             # Supply all original fields if a later edit recreates a deleted chat.
             # update_many, not update_one: on SQLite update_one reads the table's
@@ -779,26 +880,19 @@ class Session(Model):
             # once ("database is locked") if device sync wrote in between. The id
             # matches one row, so the UPDATE is the same.
             await db.update_many(self.table_name(), where, data, upsert=True,
-                                 on_insert={field: getattr(self, field) for field in preserve})
+                                 on_insert={**{field: getattr(self, field) for field in preserve},
+                                            **self._prepare_data({field: getattr(self, field) for field in keep})})
             stored = await db.find_one(self.table_name(), where, projection=sorted(preserve))
             for field in preserve:
-                value = stored[field]
-                if field == 'folders' and isinstance(value, str):
-                    value = json.loads(value)  # a list column comes back as its JSON text
-                setattr(self, field, value)
+                setattr(self, field, stored[field])
         await self._run_hooks('after_save')
 
-    def _mark_folders_saved(self) -> None:
-        import copy
-
-        object.__setattr__(self, '_saved_folders', copy.deepcopy(self.folders))
-
     async def set_folders(self, folders: list[dict[str, Any]] | None) -> None:
-        """Persist the chat's folders now, independently of turn checkpoints:
-        a turn still running from an older copy keeps this list when it saves."""
+        """Persist the chat's folders now, on their own. A turn still running
+        from an older copy leaves them as stored when it saves (CHAT_CHOICES)."""
         await type(self).update_one({'id': str(self.id)}, {'folders': folders})
         self.folders = folders
-        self._mark_folders_saved()
+        self.mark_saved('folders')
 
     async def set_runs_on(self, device: str | None) -> None:
         """Persist a device choice immediately, independently of turn checkpoints."""
@@ -1315,6 +1409,7 @@ class Session(Model):
                         logger.exception('Could not fold in the history summary')
                 return await self._run_turn(message, agent, *args, **kwargs)
         finally:
+            await self._keep_sandbox_switch()
             turn_llm_override.reset(override_token)
             self.__dict__.pop('_chat_model_pinned_at', None)
             live_session.reset(live_token)
@@ -1968,6 +2063,8 @@ class Session(Model):
         # a copy of the agent's defaults. A delegated turn keeps the folders
         # its parent passed down (read only).
         turn_folders = self._turn_folders(agent, interface)
+        if self.__dict__.pop('_folders_defaulted', False):
+            await self._save_default_folders()
         inherited_folders = tuple(getattr(tool_context, 'folders', ()) or ())
         try:
             from cognitrix.produced_files.service import turn_key, turn_started
@@ -3119,10 +3216,9 @@ class Session(Model):
         if interface not in ('web', 'ws', 'task') or getattr(tool_context, 'restricted', False):
             return False
         from cognitrix.common.sandbox_work import sandbox_choice, take_chat_switch
-        switched = take_chat_switch(self.id)
-        if switched is not None:
-            # Switch Computer For Code in the last turn: the chat keeps it.
-            self.run_in_sandbox = switched
+        # A switch left from an earlier turn was saved when that turn ended
+        # (_keep_sandbox_switch): the chat's stored choice is the one to use.
+        take_chat_switch(self.id)
         choice = self.run_in_sandbox
         if choice is None:
             # A project set to the shared sandbox: its chats and tasks code there.
@@ -3192,9 +3288,8 @@ class Session(Model):
         buttons to copy them back or keep them there. Also keeps a Switch
         Computer For Code choice on the chat."""
         from cognitrix.common import sandbox_work as sw
+        # The switch itself is kept when the turn ends (_keep_sandbox_switch).
         switched = sw.chat_switch(self.id)
-        if switched is not None:
-            self.run_in_sandbox = switched
         if switched is False or interface not in ('web', 'ws', 'task'):
             return
         if interface in ('web', 'ws') and not getattr(self, 'team_id', None):
@@ -3219,6 +3314,22 @@ class Session(Model):
                 await call('sandbox_changes', {'project': name, 'show_diff': False, 'review': True})
             except Exception:
                 logger.debug('Could not show the sandbox review card', exc_info=True)
+
+    async def _keep_sandbox_switch(self) -> None:
+        """A Switch Computer For Code made in this turn is the chat's choice
+        from now on: saved once, on its own, when the turn ends (however it
+        ends), so it isn't played again over a pick the person makes later."""
+        from cognitrix.common.sandbox_work import take_chat_switch
+
+        try:
+            switched = take_chat_switch(self.id)
+            if switched is None or not getattr(self, 'id', None):
+                return
+            await type(self).update_one({'id': str(self.id)}, {'run_in_sandbox': switched})
+            self.run_in_sandbox = switched
+            self.mark_saved('run_in_sandbox')
+        except Exception:  # noqa: BLE001 - the turn's own result stands
+            logger.debug('Could not keep the sandbox switch', exc_info=True)
 
     def _sandbox_chosen(self, agent: 'Agent') -> bool:
         from cognitrix.common.sandbox_work import sandbox_choice
@@ -3251,8 +3362,23 @@ class Session(Model):
         folders = normalize_folders(source, validate=False, scratch=self.scratch_path())
         if not folders:
             folders = [scratch_folder(self.scratch_key())]
+        defaulted = self.folders is None
         self.folders = folders_to_dicts(folders)
+        if defaulted and getattr(self, 'id', None):
+            # Defaults, not a pick: kept only while the chat has none of its own
+            # (_save_default_folders), never written over a pick made meanwhile.
+            self.mark_saved('folders')
+            object.__setattr__(self, '_folders_defaulted', True)
         return folders
+
+    async def _save_default_folders(self) -> None:
+        """Store the folders a first turn copied in, if the chat still has none."""
+        try:
+            row = await self._db().find_one(self.table_name(), self._where(), projection=['folders'])
+            if row is not None and row.get('folders') in (None, '', 'null'):
+                await type(self).update_one({'id': str(self.id)}, {'folders': self.folders})
+        except Exception:  # noqa: BLE001 - the turn uses them anyway; the next one copies them again
+            logger.debug('Could not keep the chat default folders', exc_info=True)
 
     def scratch_key(self) -> str:
         return f"task-{self.task_id}" if self.task_id else f"chat-{self.id or 'new'}"

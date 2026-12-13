@@ -294,10 +294,15 @@ async def test_a_turn_save_keeps_folders_changed_meanwhile(pair, roots, monkeypa
         await running.save()
         saved = await Session.get(sid)
         assert saved.folders == [] and saved.chat[-1]['content'] == 'done'
-        assert running.folders == []
+        # The copy that set them (a new chat's first turn, turns._chat_turn) doesn't put them back either.
+        first.chat.append({'role': 'assistant', 'content': 'first turn done'})
+        await first.save()
+        assert (await Session.get(sid)).folders == []
         # The turn's own change (an approved folder request) still goes in.
-        running.folders = [site]
+        (roots / 'docs').mkdir()
+        docs = {'path': str(roots / 'docs'), 'access': 'write', 'name': 'docs', 'primary': False}
+        running.folders = [site, docs]
         await running.save()
-        assert (await Session.get(sid)).folders == [site]
+        assert (await Session.get(sid)).folders == [site, docs]
     finally:
         chat_merge.set_active(False)
