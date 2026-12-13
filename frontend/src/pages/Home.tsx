@@ -54,6 +54,7 @@ import { useChatSwarms } from '@/lib/swarms';
 import ChatModelPicker, { type ChatModel } from '@/components/ChatModelPicker';
 import { LimitsGauge, OutOfUsageCard } from '@/components/HarnessLimits';
 import { getChatFolders, setChatFolders, type WorkFolder } from '@/lib/folders';
+import { useDeviceFolders } from '@/lib/useDeviceFolders';
 import { getSendKey, isSendKey } from '@/lib/preferences';
 import { SendKeyHint } from '@/components/SendKeyHint';
 import { AgentBadge } from '@/components/StartChat';
@@ -1065,10 +1066,13 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // An existing chat keeps its choice on the server. Only a new draft sends
   // the choice with its message.
   const [groupDevices, setGroupDevices] = useState<SyncDevice[]>([]);
+  // Whether the device group has been read once (an open chat's folders wait for it).
+  const [groupKnown, setGroupKnown] = useState(false);
   const refreshGroup = useCallback(() => {
     devicesApi.status()
       .then((s) => setGroupDevices(s.grouped && s.mine ? s.devices.filter((d) => !d.removed_at) : []))
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => setGroupKnown(true));
   }, []);
   useEffect(() => { refreshGroup(); }, [refreshGroup]);
   const inDeviceGroup = groupDevices.length > 0;
@@ -1144,6 +1148,19 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const [draftProject, setDraftProject] = useState<string | null>(null);
   const draftProjectRef = useRef<string | null>(null);
   draftProjectRef.current = draftProject;
+  // Which device an open chat runs on is read from the server: until then its
+  // folders aren't shown as this install's or another device's.
+  const runsOnKnown = incognito || !activeSessionId
+    || (groupKnown && (!inDeviceGroup || savedRunsOn?.sid === activeSessionId));
+  const folderDevice = runsRemotely ? groupDevices.find((d) => d.id === runsOn && !d.removed_at) ?? null : null;
+  const deviceFolders = useDeviceFolders({
+    sessionId: activeSessionId, device: folderDevice, busy, agentId, projectId: draftProject,
+  });
+  const { beforeSend: beforeSendFolders, reset: resetDeviceFolders } = deviceFolders;
+  // A chat on a removed device: neither this install's folders nor any device's.
+  const foldersUnavailable = !runsOnKnown || (runsRemotely && !folderDevice);
+  // The picker starts over when the chat or its device changes (an open browser closes).
+  const folderPickerKey = `${activeSessionId ?? 'new'}:${runsRemotely ? runsOn : 'here'}`;
   // ── Terminal drawer of a new chat ──
   // Its terminals are filed under a key of the draft's own until the chat is
   // saved; then they move to the chat, and the drawer stays as it was.
@@ -1427,7 +1444,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setSteerError(null);
     resendRef.current = null;
     clearComposerMedia();
-  }, [clearComposerMedia, clearMessages, clearStopFallback, setIsStreaming]);
+    resetDeviceFolders();
+  }, [clearComposerMedia, clearMessages, clearStopFallback, setIsStreaming, resetDeviceFolders]);
 
   const adoptSession = useCallback(
     (id: string | null) => {
@@ -2080,6 +2098,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           if (generation !== turnGenerationRef.current || activeRef.current !== activeSessionId) return false;
         }
       }
+      // Folder checks and saves on the device the chat runs on finish first;
+      // a new chat's picks there go with its first message.
+      const foldersGeneration = turnGenerationRef.current;
+      const folderReady = await beforeSendFolders();
+      if (!folderReady || foldersGeneration !== turnGenerationRef.current || activeRef.current !== activeSessionId) return false;
+      const pickedDeviceFolders = folderReady.deviceFolders;
       if (replace) {
         // Take the old message and everything after it out of the saved chat
         // before the new wording goes in.
@@ -2168,6 +2192,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             : modelEditedRef.current ? { model: chatModelRef.current } : {}),
           ...(fastChoiceRef.current !== null ? { fast_mode: fastChoiceRef.current } : {}),
           ...(!activeRef.current && draftFoldersRef.current ? { folders: draftFoldersRef.current } : {}),
+          ...(!activeRef.current && pickedDeviceFolders ? { device_folders: pickedDeviceFolders } : {}),
           ...(!activeRef.current && incognitoRef.current ? { incognito: true } : {}),
           ...(!activeRef.current && draftSandboxRef.current !== null ? { run_in_sandbox: draftSandboxRef.current } : {}),
           ...(!activeRef.current && (draftComputerRef.current || draftComputerPickedRef.current)
@@ -2211,7 +2236,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         return false;
       }
     },
-    [busy, question, postQuestionAction, steer, addMessage, clearStopFallback, editSource, finishTurn, isConnected, setIsStreaming, setMessages, rework, agentId, activeSessionId, streamId, refreshRuns, revokePreviewUrl, uploadError, draftRunsOn, setInput, markTurnAck],
+    [busy, question, postQuestionAction, steer, addMessage, clearStopFallback, editSource, finishTurn, isConnected, setIsStreaming, setMessages, rework, agentId, activeSessionId, streamId, refreshRuns, revokePreviewUrl, uploadError, draftRunsOn, setInput, markTurnAck, beforeSendFolders],
   );
 
   // A button on an agent's card was pressed: tell the agent, as a message.
@@ -2978,12 +3003,16 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               } : undefined}
             />
           )}
-          {!chatPc && (
+          {/* A paired PC uses its own shared folders; a chat that runs on another device, that device's. */}
+          {!chatPc && !foldersUnavailable && (
             <FolderChips
+              key={folderPickerKey}
+              load={deviceFolders.source ? deviceFolders : undefined}
               variant="button"
               className="min-w-0"
-              folders={shownFolders}
-              onChange={changeFolders}
+              folders={deviceFolders.folders ?? shownFolders}
+              onChange={deviceFolders.source ? deviceFolders.change : changeFolders}
+              source={deviceFolders.source}
               emptyLabel={tr('ui.home.scratchFolder')}
               disabled={busy}
             />
@@ -4071,9 +4100,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             onDropPlan={chatSwarms.dropPlan}
             onOpenChat={openWorkerChat}
             busy={busy}
-            folders={shownFolders}
-            onChangeFolders={changeFolders}
-            foldersDisabled={busy}
+            folders={foldersUnavailable ? [] : deviceFolders.folders ?? shownFolders}
+            onChangeFolders={deviceFolders.source ? deviceFolders.change : changeFolders}
+            folderSource={deviceFolders.source}
+            folderLoad={deviceFolders.source ? deviceFolders : undefined}
+            folderPickerKey={folderPickerKey}
+            foldersDisabled={busy || foldersUnavailable}
             sessionId={activeSessionId}
             changes={chatChanges.changes?.sources ?? []}
             onOpenChanges={openChanges}

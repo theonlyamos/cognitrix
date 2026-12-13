@@ -114,4 +114,28 @@ describe('FolderChips as one button', () => {
     await user.click(screen.getByRole('button', { name: '‹ Folders' }));
     expect(screen.getByText(/private scratch folder/)).toBeInTheDocument();
   });
+  it('picks from the device a chat runs on: its browser, its checks, no local recents', async () => {
+    const user = userEvent.setup();
+    localStorage.setItem('cognitrix.recentFolders', JSON.stringify(['/local/recent']));
+    const source = {
+      name: 'VPS',
+      check: vi.fn(async (path: string) => ({ path, access: 'write' as const, name: 'site', primary: false })),
+      browse: vi.fn(async (path?: string | null) => (path
+        ? { path, parent: null, writable: true, truncated: false, entries: [{ name: 'site', path: '/srv/site', writable: true }] }
+        : { path: null, parent: null, truncated: false, entries: [{ name: '/srv', path: '/srv', writable: true }] })),
+      create: vi.fn(),
+    };
+    const onChange = vi.fn();
+    render(<FolderChips variant="button" folders={[]} onChange={onChange} source={source} />);
+    await user.click(screen.getByRole('button', { name: /Add a folder/i }));
+    expect(screen.queryByText('/local/recent')).toBeNull();
+    expect(screen.getByPlaceholderText('or paste a folder path on VPS')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: 'Browse folders on VPS…' }));
+    expect(await screen.findByRole('group', { name: 'Browse folders on VPS' })).toBeTruthy();
+    expect(source.browse).toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Back' }));
+    await user.type(screen.getByPlaceholderText('or paste a folder path on VPS'), '/srv/site{Enter}');
+    expect(source.check).toHaveBeenCalledWith('/srv/site');
+    expect((onChange.mock.calls[0][0] as WorkFolder[]).map((f) => f.path)).toEqual(['/srv/site']);
+  });
 });

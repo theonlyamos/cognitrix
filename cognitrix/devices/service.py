@@ -839,7 +839,7 @@ class DeviceSync:
                     result = await handler(peer, args, send_event)
                 finally:
                     calls.serving_device.reset(token)
-            if name in ('chat_turn', 'chat_turn_media') and isinstance(result, dict):
+            if name in calls.TURN_OPS and isinstance(result, dict):
                 # Another message may be sent as soon as this reply arrives.
                 # Deliver the executor's saved history before its terminal event.
                 try:

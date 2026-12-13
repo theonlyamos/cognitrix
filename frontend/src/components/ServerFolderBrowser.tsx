@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useState } from 'react';
 import { errorMessage } from '@/lib/api';
-import { browseFolders, createFolder, type BrowseListing } from '@/lib/folders';
+import { browseFolders, createFolder, type BrowseListing, type FolderSource } from '@/lib/folders';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 
@@ -12,6 +12,8 @@ interface Props {
   /** Where to open; defaults to the starting folders. */
   start?: string | null;
   className?: string;
+  /** Another device's folders instead of this install's. */
+  source?: FolderSource;
 }
 
 const FolderGlyph = () => (
@@ -25,7 +27,9 @@ const FolderGlyph = () => (
  * desktop app uses the system's own folder picker). Only folders the server
  * allows are listed; the server checks every path again when one is added.
  */
-export default function ServerFolderBrowser({ onPick, onCancel, busy, start = null, className }: Props) {
+export default function ServerFolderBrowser({ onPick, onCancel, busy, start = null, className, source }: Props) {
+  const list = source?.browse ?? browseFolders;
+  const makeFolder = source?.create ?? createFolder;
   const newId = useId();
   const [listing, setListing] = useState<BrowseListing | null>(null);
   const [loading, setLoading] = useState(true);
@@ -37,10 +41,10 @@ export default function ServerFolderBrowser({ onPick, onCancel, busy, start = nu
     setLoading(true);
     setError('');
     try {
-      const next = await browseFolders(path, showHidden);
+      const next = await list(path, showHidden);
       // One starting folder: open it straight away.
       if (next.path === null && next.entries.length === 1) {
-        setListing(await browseFolders(next.entries[0].path, showHidden));
+        setListing(await list(next.entries[0].path, showHidden));
       } else {
         setListing(next);
       }
@@ -49,7 +53,7 @@ export default function ServerFolderBrowser({ onPick, onCancel, busy, start = nu
     } finally {
       setLoading(false);
     }
-  }, [hidden]);
+  }, [hidden, list]);
 
   useEffect(() => { void open(start); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -59,7 +63,7 @@ export default function ServerFolderBrowser({ onPick, onCancel, busy, start = nu
     if (!current || !newName?.trim()) return;
     setError('');
     try {
-      const made = await createFolder(current, newName.trim());
+      const made = await makeFolder(current, newName.trim());
       setNewName(null);
       await open(made.path);
     } catch (e) {
@@ -68,7 +72,7 @@ export default function ServerFolderBrowser({ onPick, onCancel, busy, start = nu
   };
 
   return (
-    <div role="group" aria-label={tr('ui.serverFolderBrowser.browseFoldersOnTheServer')} className={cn('flex min-w-0 flex-col gap-2', className)}>
+    <div role="group" aria-label={source ? tr('ui.serverFolderBrowser.browseFoldersOnDevice', { name: source.name }) : tr('ui.serverFolderBrowser.browseFoldersOnTheServer')} className={cn('flex min-w-0 flex-col gap-2', className)}>
       <div className="flex items-center gap-1.5">
         <button type="button" onClick={() => void open(listing?.parent ?? null)}
           disabled={loading || current === null}

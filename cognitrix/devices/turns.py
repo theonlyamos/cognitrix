@@ -325,8 +325,11 @@ async def forward(device: str, session: Any, text: str, emit: Callable[[dict[str
                 REMOTE_REQUESTS.pop(key)
         await emit(event)
 
+    # Folders picked there go only to a device that applies them (devices/folders.py).
+    with_folders = 'device_folders' in (options or {})
+    name_op = ('chat_turn_media' if media else 'chat_turn') + ('_folders' if with_folders else '')
     try:
-        terminal = await svc.call(device, 'chat_turn_media' if media else 'chat_turn', {
+        terminal = await svc.call(device, name_op, {
             **(options or {}), **steering, 'session_id': sid, 'agent_id': str(session.agent_id),
             'history_revision': _history_revision(session), 'text': text,
             # Where the tools work, as picked on this device: picking a device
@@ -338,6 +341,9 @@ async def forward(device: str, session: Any, text: str, emit: Callable[[dict[str
         if exc.code == 'offline':
             content = (f'{name} is offline, so this message wasn\'t run. To run it here, {PICK_HERE}, '
                        f'or send it again once {name} is back.')
+        elif exc.code == 'unknown' and with_folders:
+            content = (f'{name} needs an update before it can use folders picked from here. '
+                       f'Update it, or {PICK_HERE}.')
         elif exc.code == 'unknown' and media:
             content = (f'{name} needs an update before it can take pictures and files sent from here. '
                        f'Update it, or {PICK_HERE}.')
@@ -632,6 +638,8 @@ async def _follow_computer(session: Any, owner: str, value: Any) -> None:
 
 @op('chat_turn')
 @op('chat_turn_media')
+@op('chat_turn_folders')
+@op('chat_turn_media_folders')
 async def _chat_turn(peer: str, args: dict[str, Any], send) -> dict[str, Any]:
     from cognitrix.agents.access import find_visible_agent
     from cognitrix.session_ownership import OwnershipError, require_active_owned
@@ -669,6 +677,11 @@ async def _chat_turn(peer: str, args: dict[str, Any], send) -> dict[str, Any]:
         raise CallError('refused', f'This chat\'s agent is unavailable to you on {me}.')
     if 'computer' in args:
         await _follow_computer(session, owner, args.get('computer'))
+    if 'device_folders' in args:
+        # A new chat's folders, picked from this device's folders on the sender.
+        from cognitrix.devices.folders import checked
+
+        await session.set_folders(checked(session, args['device_folders']))
 
     effort = args.get('reasoning_effort')
     fast = args.get('fast_mode')

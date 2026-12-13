@@ -887,6 +887,13 @@ class Session(Model):
                 setattr(self, field, stored[field])
         await self._run_hooks('after_save')
 
+    async def set_folders(self, folders: list[dict[str, Any]] | None) -> None:
+        """Persist the chat's folders now, on their own. A turn still running
+        from an older copy leaves them as stored when it saves (CHAT_CHOICES)."""
+        await type(self).update_one({'id': str(self.id)}, {'folders': folders})
+        self.folders = folders
+        self.mark_saved('folders')
+
     async def set_runs_on(self, device: str | None) -> None:
         """Persist a device choice immediately, independently of turn checkpoints."""
         await type(self).update_one({'id': str(self.id)}, {'runs_on': device})
