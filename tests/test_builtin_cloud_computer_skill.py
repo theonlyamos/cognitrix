@@ -162,6 +162,16 @@ def test_skill_installs_the_github_cli():
     assert 'gh auth login' in body and 'gh auth setup-git' in body
 
 
+def test_skill_covers_a_person_without_a_tailnet():
+    """Making the tailnet and putting the person's other devices on it come before the machine joins."""
+    body = SKILL.read_text(encoding='utf-8')
+    step = body.index('3. **Install Tailscale and join the tailnet.**')
+    assert step < body.index('No tailnet yet') < body.index('sudo tailscale up')
+    assert 'https://login.tailscale.com/start' in body
+    assert 'https://tailscale.com/download' in body
+    assert 'tailscale ping <device>' in body
+
+
 def test_vnc_and_novnc_listen_on_the_tailnet_address_only():
     """VNC (5900) and noVNC (6080) bind the tailnet address, and refuse to start without one,
     since an empty address would mean every interface."""

@@ -14,7 +14,7 @@ args:
     default: not named yet (ask which provider and Linux distribution)
 tags: [tailscale, tailnet, vps, cloud, vm, pair, computer, devices, ssh]
 category: setup
-version: "3.4.0"
+version: "3.5.0"
 author: cognitrix
 safety:
   risk-level: low
@@ -62,7 +62,18 @@ instead of assuming it worked.
 2. **Make a user for the agents**, for example `sudo adduser --disabled-password cognitrix`. Agents'
    commands run as the user Cognitrix runs as and can reach whatever that user can, so don't run it as
    root and don't give this user sudo.
-3. **Install Tailscale and join the tailnet:**
+3. **Install Tailscale and join the tailnet.** First check the person has a tailnet with their other
+   devices on it (the ones this machine will pair with, at least the one that shows the pairing code in
+   section 2). If they don't:
+   - **No tailnet yet:** they sign up at https://login.tailscale.com/start with a Google, Microsoft,
+     GitHub or Apple account (the free plan is enough). The first device they sign in makes the tailnet.
+   - **A device not on it yet:** they install Tailscale there (https://tailscale.com/download: Windows,
+     macOS, Linux, iOS, Android) and sign in with the same account. On Linux that is the same two lines
+     as below.
+   - Check on that device with `tailscale status` (or the Tailscale app): it lists the devices in the
+     tailnet. The machine shows up there once it joins.
+
+   Then on the machine:
    ```
    curl -fsSL https://tailscale.com/install.sh | sh
    sudo tailscale up
@@ -73,6 +84,9 @@ instead of assuming it worked.
    - **Auth key** (for scripts or machines that get rebuilt): the person makes a one-time key in
      Tailscale's admin page (Settings › Keys) and runs `sudo tailscale up --auth-key=tskey-...` on the
      machine. They should type it there, not paste it in the chat.
+
+   Check with `tailscale status` on the machine (the person's devices are listed) and
+   `tailscale ping <device>` to one of them; `tailscale ip -4` prints the machine's `100.x` address.
 
    A machine signed in as a person has a key that expires (180 days by default): for a server, turn
    off key expiry for it in Tailscale's admin page, or join it with a tag. If the tailnet policy is not
