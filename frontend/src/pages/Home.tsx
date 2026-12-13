@@ -2948,7 +2948,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         ref={composerBoxRef}
         data-testid="composer-box"
         data-resting={composerResting ? 'true' : undefined}
-        onFocus={() => { if (isPhone) setComposerOpen(true); }}
+        // Only typing opens it on focus: a button that takes focus on press
+        // would otherwise move before its own click lands. Buttons open it on click.
+        onFocus={(e) => { if (isPhone && (e.target as HTMLElement).tagName === 'TEXTAREA') setComposerOpen(true); }}
         onClickCapture={() => { if (isPhone) setComposerOpen(true); }}
         className={cn(
           'relative rounded-2xl border bg-panel shadow-[0_6px_24px_rgba(0,0,0,0.06)] transition-colors dark:shadow-[0_6px_24px_rgba(0,0,0,0.35)]',
