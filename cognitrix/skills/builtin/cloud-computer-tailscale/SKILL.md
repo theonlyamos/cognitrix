@@ -104,6 +104,12 @@ instead of assuming it worked.
      `/usr/lib/Cognitrix/engine/cognitrix-engine`; give it the same short name:
      `sudo ln -sf /usr/lib/Cognitrix/engine/cognitrix-engine /usr/local/bin/cognitrix-engine`.
 
+   Then delete the download and anything unpacked from it (`rm -rf /tmp/cognitrix-engine-*.tar.gz
+   /tmp/Cognitrix_*.deb /tmp/Cognitrix-*.rpm`, plus any folder you extracted a package into). On many
+   distributions `/tmp` is kept in RAM (`df -h /tmp` shows `tmpfs`), so leftovers there take memory
+   away from the engine. On a 2 GB machine, a forgotten .deb and its unpacked copy (~900 MB) were enough
+   to get the engine killed over and over.
+
    With the GitHub CLI signed in, `gh release download -R theonlyamos/cognitrix -p '<pattern>'` fetches
    the same files. Check it with `cognitrix-engine pair --help`. If the release has no engine download
    for this machine, or it says `invalid choice: 'pair'`, that release is too old: install the Python
@@ -148,7 +154,8 @@ instead of assuming it worked.
    ```
    ip=$(tailscale ip -4 | head -n1); [ -n "$ip" ] && cognitrix-engine engine --host "$ip" --port 8000
    ```
-   Open `http://<machine>:8000` from a device on the tailnet and sign up (the first account is the
+   Serve it over HTTPS first (section 3, "HTTPS for the web page"), then open
+   `https://<machine>.<tailnet>.ts.net` from a device on the tailnet and sign up (the first account is the
    owner). Then stop it with Ctrl+C. Never start it with `--host 0.0.0.0` on a cloud machine: its web
    page would be open to the internet on the machine's public address, the first person to sign up there
    owns it, and its agents run commands on the machine.
@@ -202,6 +209,32 @@ The web page (8000) and the sync port (48215, `COGNITRIX_DEVICES_HOST`) listen o
 address only, so neither is on its public address. The service stops (and retries) while the machine has
 no tailnet address, rather than fall back to every address. Use `--host 127.0.0.1` if the web page should
 only be reachable from the machine itself; syncing doesn't need the web page.
+
+**HTTPS for the web page.** Over plain `http://<machine>:8000` or `http://100.x.y.z:8000`, the browser
+doesn't treat the page as a secure context. Browser features the app needs, such as
+`crypto.randomUUID` and the clipboard, are missing there, so the app crashes after loading and shows a
+blank dark page. Let Tailscale serve the page over HTTPS. The person needs MagicDNS and **HTTPS
+Certificates** turned on in Tailscale's admin page (DNS). Then, as root on the machine:
+
+```
+sudo tailscale serve --bg "http://$(tailscale ip -4 | head -n1):8000"
+tailscale serve status
+```
+
+Point the proxy at the tailnet address, not `--bg 8000`. The shortcut proxies to `127.0.0.1:8000`,
+where the engine doesn't listen, so the page returns a 502. If the engine runs with `--host 127.0.0.1`,
+use `http://127.0.0.1:8000` instead. The setting survives reboots. The page is then at
+`https://<machine>.<tailnet>.ts.net`, on the tailnet only (not Funnel). To turn it off, run
+`sudo tailscale serve --https=443 off`.
+
+**Memory.** On a machine with 2 GB of RAM or less, add swap so a spike doesn't get the engine killed:
+
+```
+sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+```
+
+The swap works right away, with no reboot or restart needed.
 
 (With the Python package, the command is the path `which cognitrix` prints for that user, plus
 ` --ui web`. That one listens on every address, so first make sure the provider's firewall, or the
@@ -407,6 +440,19 @@ agent's settings; **Always allow** only remembers the start of a command for tha
   pair again, or pair in its Settings › Devices.
 - The machine's web page doesn't open: it listens on the tailnet address only. Open it from a device on
   the tailnet, and check `systemctl status cognitrix`: it waits while Tailscale has no address.
+- The web page shows a blank dark screen: it is being opened over plain http, where the app crashes on
+  `crypto.randomUUID is not a function`. Use the HTTPS address (section 3, "HTTPS for the web page").
+- The HTTPS address gives a 502: `tailscale serve` proxies to an address the engine doesn't listen on.
+  Compare `ss -ltnp | grep :8000` with `tailscale serve status`.
+- The browser says `ERR_NAME_NOT_RESOLVED` for `*.ts.net` while `nslookup` on the same computer
+  resolves it: the browser's Secure DNS (DNS over HTTPS) bypasses Tailscale's MagicDNS. In Brave or
+  Chrome, go to Settings › Privacy and security › Security › Use secure DNS, and turn it off or pick
+  "your current service provider". The person changes this setting.
+- The machine keeps dropping offline: the kernel is likely killing the engine for memory. Check
+  `systemctl show cognitrix -p NRestarts` (it climbs), `dmesg | grep -i 'killed process'`,
+  `free -m` and `df -h /tmp`. Then clear `/tmp` leftovers and add swap (section 3, "Memory").
+- The machine's name in `tailscale status` can differ from its device name in Cognitrix (for example
+  its cloud hostname). Use the tailnet name for `ssh`, `ping` and the HTTPS address.
 - `Connection refused` / timeouts: `tailscale status` on both sides, `tailscale ping <device>`, the
   tailnet policy (port 48215), and that Cognitrix runs on the device showing the code.
 - The code is refused: it expired or was used. Show a new one.
