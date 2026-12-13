@@ -14,6 +14,7 @@ vi.mock('@/lib/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api')>()),
   api: { get: apiGet, post: apiPost, delete: apiDelete },
 }));
+vi.mock('@/components/hosted-apps/AppTile', () => ({ AppTile: ({ app }: { app: { title: string } }) => <div>{app.title}</div> }));
 vi.mock('@/components/ArtifactPreview', () => ({ ArtifactPreview: ({ artifact }: { artifact: { id: string } }) => <div data-testid={`image-${artifact.id}`} /> }));
 
 const page = (over: Record<string, unknown>) => ({
@@ -149,5 +150,57 @@ describe('chat artifact card', () => {
     );
     fireEvent.click(screen.getByRole('button', { name: /Q3 report/ }));
     expect(screen.getByText('one artifact')).toBeInTheDocument();
+  });
+});
+
+describe("A project's Library", () => {
+  const PROJECT = { ...LIST, delivered: [], project: { id: 'pr1', app_ids: ['app1'] } };
+  const APP = { id: 'app1', slug: 'shop', title: 'Shop', description: '', updated: '2026-11-12 11:00:00', session_id: 'x', task_id: '' };
+  function showProject() {
+    return render(<MemoryRouter><Artifacts projectId="pr1" /></MemoryRouter>);
+  }
+  beforeEach(() => {
+    apiGet.mockReset();
+    apiDelete.mockReset();
+  });
+
+  it('shows the project scope, its apps by id, and no Remove on documents', async () => {
+    apiGet.mockImplementation((url: string, opts?: { params?: Record<string, string> }) => Promise.resolve({
+      data: url === '/artifact-pages' ? (opts?.params?.project_id === 'pr1' ? PROJECT : LIST)
+        : url === '/hosted-apps' ? { apps: [APP, { ...APP, id: 'app2', title: 'Elsewhere app', slug: 'other' }] } : 'text',
+    }));
+    showProject();
+    expect(await screen.findByText('notes.md')).toBeInTheDocument();
+    expect(screen.getByText('Shop')).toBeInTheDocument();
+    expect(screen.queryByText('Elsewhere app')).not.toBeInTheDocument();
+    expect(screen.queryByText('Remove')).not.toBeInTheDocument();
+  });
+
+  it("never shows an older engine's whole-account answer as the project's", async () => {
+    apiGet.mockImplementation((url: string) => Promise.resolve({ data: url === '/artifact-pages' ? LIST : { apps: [] } }));
+    showProject();
+    expect(await screen.findByText(/too old to show a project's library/)).toBeInTheDocument();
+    expect(screen.queryByText('Weekly numbers')).not.toBeInTheDocument();
+  });
+
+  it('says when the apps did not load instead of showing an empty library', async () => {
+    apiGet.mockImplementation((url: string) => url === '/hosted-apps' ? Promise.reject(new Error('down'))
+      : Promise.resolve({ data: { ...PROJECT, pages: [], images: [], files: [] } }));
+    showProject();
+    expect(await screen.findByText(/apps didn't load/)).toBeInTheDocument();
+    expect(screen.queryByText(/Nothing here yet/)).not.toBeInTheDocument();
+  });
+
+  it('falls back to All when the picked kind runs out', async () => {
+    let list: typeof PROJECT = PROJECT;
+    apiGet.mockImplementation((url: string) => Promise.resolve({ data: url === '/artifact-pages' ? list : { apps: [] } }));
+    showProject();
+    fireEvent.click(await screen.findByRole('tab', { name: 'Documents' }));
+    expect(screen.queryByText('Weekly numbers')).not.toBeInTheDocument();
+    list = { ...PROJECT, files: [] };
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    await waitFor(() => expect(screen.queryByRole('tab', { name: 'Documents' })).not.toBeInTheDocument());
+    expect(screen.getByRole('tab', { name: 'All' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByText('Weekly numbers')).toBeInTheDocument();
   });
 });

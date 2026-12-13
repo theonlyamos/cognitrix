@@ -1,7 +1,7 @@
 """Which device of the group runs a chat's turns.
 
 A chat's turn runs on the device the message is sent from, unless the chat
-picked another one ("Runs on" in the chat box, ``Session.runs_on``). Then the
+picked another one (in the chat box computer chip, ``Session.runs_on``). Then the
 message goes to that device, which runs the turn as its own and sends its
 output back as it comes, so the chat looks the same as one running here. The
 chat's messages reach every device by sync, as any change does.
@@ -54,6 +54,11 @@ def sync():
     if svc is None or svc.engine is None:
         return None
     return svc
+
+
+# How to run a chat where the message is sent from again (the computer chip's usual computer).
+PICK_HERE = 'pick Sandbox or This Computer in the chat box computer chip'
+PICK_HERE_SENTENCE = 'To run it on this device, pick Sandbox or This Computer in the chat box computer chip.'
 
 
 def this_device() -> str:
@@ -283,7 +288,7 @@ async def forward(device: str, session: Any, text: str, emit: Callable[[dict[str
         return {'type': 'error', 'content': 'This device is no longer in a device group.', 'session_id': sid}
     if device not in members():
         return {'type': 'error', 'content': 'The device pinned to this chat is no longer in your group. '
-                'Choose "This device" or another member in Runs on.', 'session_id': sid}
+                f'{PICK_HERE_SENTENCE}', 'session_id': sid}
     from cognitrix.sessions import runs as chat_runs
 
     mirror = chat_runs.get_run(str(session.user_id), sid)
@@ -320,18 +325,28 @@ async def forward(device: str, session: Any, text: str, emit: Callable[[dict[str
                 REMOTE_REQUESTS.pop(key)
         await emit(event)
 
+    # Folders picked there go only to a device that applies them (devices/folders.py).
+    with_folders = 'device_folders' in (options or {})
+    name_op = ('chat_turn_media' if media else 'chat_turn') + ('_folders' if with_folders else '')
     try:
-        terminal = await svc.call(device, 'chat_turn_media' if media else 'chat_turn', {
+        terminal = await svc.call(device, name_op, {
             **(options or {}), **steering, 'session_id': sid, 'agent_id': str(session.agent_id),
             'history_revision': _history_revision(session), 'text': text,
+            # Where the tools work, as picked on this device: picking a device
+            # in the computer chip is one choice, so the receiver doesn't use
+            # a computer it saved for the chat itself (_follow_computer).
+            'computer': getattr(session, 'computer', None) or None,
         }, on_event=on_event, timeout=120, sync_first=True)
     except CallError as exc:
         if exc.code == 'offline':
-            content = (f'{name} is offline, so this message wasn\'t run. Pick "This device" in Runs on '
-                       f'to run it here, or send it again once {name} is back.')
+            content = (f'{name} is offline, so this message wasn\'t run. To run it here, {PICK_HERE}, '
+                       f'or send it again once {name} is back.')
+        elif exc.code == 'unknown' and with_folders:
+            content = (f'{name} needs an update before it can use folders picked from here. '
+                       f'Update it, or {PICK_HERE}.')
         elif exc.code == 'unknown' and media:
             content = (f'{name} needs an update before it can take pictures and files sent from here. '
-                       'Update it, or pick "This device" in Runs on.')
+                       f'Update it, or {PICK_HERE}.')
         elif exc.code == 'unknown':
             content = f'{name} needs an update before it can run turns sent from here.'
         else:
@@ -584,8 +599,47 @@ async def _settle_when_done(run: Any, attached: _Attached) -> None:
     await attached.settle()
 
 
+async def _follow_computer(session: Any, owner: str, value: Any) -> None:
+    """Use the computer the sender's chip shows for this chat. The sender's
+    usual computer, or this device lent to it, is this device's usual one
+    here. Another of the group's devices lent as a computer is kept when it
+    lends itself here too. Anything else (a linked browser, a PC known only
+    there) belongs to the sender's install: the usual computer is used here.
+    The chat's computer is this device's own field, so the save stays here."""
+    from cognitrix.devices.computer import is_group_device, peer_of
+
+    target = value if isinstance(value, str) and 0 < len(value) <= 64 else None
+    if target and is_group_device(target) and peer_of(target) != this_device():
+        from cognitrix.computer.paired import is_browser
+        from cognitrix.computer.paired.store import device_of
+
+        try:
+            device = await device_of(owner, target)
+        except Exception:  # noqa: BLE001 - not known here: the usual computer
+            logger.debug('Could not look up the computer %s', target, exc_info=True)
+            device = None
+        if device is None or is_browser(device):
+            target = None
+    elif target:
+        target = None
+    if str(getattr(session, 'computer', None) or '') == str(target or ''):
+        return
+    from cognitrix.browser.act import without_sites
+    from cognitrix.sessions.base import Session
+
+    granted = without_sites(getattr(session, 'granted_access', None))
+    await Session.update_one({'id': str(session.id)}, {'computer': target, 'granted_access': granted})
+    session.computer = target
+    session.granted_access = granted
+    mark = getattr(session, 'mark_saved', None)
+    if callable(mark):
+        mark('computer')
+
+
 @op('chat_turn')
 @op('chat_turn_media')
+@op('chat_turn_folders')
+@op('chat_turn_media_folders')
 async def _chat_turn(peer: str, args: dict[str, Any], send) -> dict[str, Any]:
     from cognitrix.agents.access import find_visible_agent
     from cognitrix.session_ownership import OwnershipError, require_active_owned
@@ -621,11 +675,31 @@ async def _chat_turn(peer: str, args: dict[str, Any], send) -> dict[str, Any]:
     agent = await find_visible_agent(owner, agent_id=agent_id)
     if agent is None:
         raise CallError('refused', f'This chat\'s agent is unavailable to you on {me}.')
+    if 'computer' in args:
+        await _follow_computer(session, owner, args.get('computer'))
+    if 'device_folders' in args:
+        # A new chat's folders, picked from this device's folders on the sender.
+        from cognitrix.devices.folders import checked
+
+        await session.set_folders(checked(session, args['device_folders']))
 
     effort = args.get('reasoning_effort')
     fast = args.get('fast_mode')
     timezone = args.get('timezone')
     model = args.get('chat_model') if isinstance(args.get('chat_model'), dict) else None
+    if model and agent.llm is not None:
+        # Picked on another device: checked here, with this device's keys and CLIs.
+        from cognitrix.providers.base import build_turn_llm
+
+        try:
+            build_turn_llm(agent.llm, model.get('provider'), model.get('model'))
+        except ValueError as exc:
+            raise CallError('refused', f'{exc} (on {me})') from None
+    if model is not None:
+        # The chat box's model is the chat's model here too ({}: the agent's own).
+        from cognitrix.providers import chat_model as _chat_model
+
+        _chat_model.remember(session, agent, model or None)
     attended = args.get('attended')
     caller_limit = args.get('caller_limit')
     if not isinstance(attended, bool) or not isinstance(caller_limit, str) or (attended and caller_limit):

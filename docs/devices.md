@@ -74,25 +74,51 @@ another one.
 ### From a terminal
 
 On a machine without the desktop app (a VM or server set up with pip or uv),
-pair with `cognitrix pair` while Cognitrix isn't running there:
+pair with `cognitrix pair`. With the engine download (or the desktop app's
+engine) the command is `cognitrix-engine pair`; it takes the same arguments.
 
 ```
 cognitrix pair                                 # show a code here, allow the device that uses it
 cognitrix pair 192.168.1.20:48215 K7QF-29XM    # join the group of the device showing that code
 cognitrix pair ADDRESS CODE --fresh            # join, replacing what's here with the group's
 cognitrix pair --status                        # this device and its group
+cognitrix pair --leave                         # take this device out of its group
 ```
 
-Both ends show the check number as above. While Cognitrix runs on that
-machine, the command refuses and you pair in its Settings › Devices instead
-(it tells by a lock the running app holds, so it also notices an app that
-isn't in a group yet). `--status` only reads, so it works either way.
+Both ends show the check number as above. It works whether or not Cognitrix
+is running on that machine:
+
+- **Cognitrix is running** (a service on a server, or the app): the command
+  asks it to pair, so the service keeps running, keeps the group and goes on
+  with its usual work (chats and commands from the other devices included).
+  The running app listens for this on `127.0.0.1` only, and the command finds
+  it through `control.json` in the devices folder (`~/.cognitrix/devices`),
+  which only that account can read. So run the command as the same account
+  the service runs as (for example `sudo -u cognitrix cognitrix-engine pair ...`).
+  The app finds the account in its own database, so the folder you run the
+  command from doesn't matter. A version from before this, or one running as
+  another account, can't be asked: the command says so, and you pair in its
+  Settings › Devices instead.
+- **Cognitrix isn't running**: the command runs device sync itself while it
+  pairs, then ends. Meanwhile it only pairs and syncs: chats and commands the
+  other devices send are turned away until Cognitrix itself is started there.
+  Start Cognitrix afterwards and it keeps syncing.
 
 Without `--yes` the command asks you to allow the device that used the code;
-where nobody can answer (a script), it allows nothing. While the command runs
-it only pairs and syncs: chats and commands the other devices send it are
-turned away until Cognitrix itself is started there. Agents see your group's
-devices in **Manage Paired Computers** too.
+where nobody can answer (a script), it allows nothing. It only ever answers a
+device that used the code it showed: a code made in Settings or another
+terminal meanwhile is answered there. Stopping the command (Ctrl+C) lets go of
+its code, or cancels its own join, and nothing else.
+
+`--leave` asks first (`--yes` skips the question), leaves only the group it
+showed you, and tells the other devices. Devices that didn't confirm they
+heard it are named: if this device still shows in their Settings › Devices,
+remove it there. What is on this device stays. When this install's database
+can't be used for sync, it stays in the group instead of forgetting it.
+`--leave` also forgets a group this device was removed from (asking first),
+so it can join another one. `--status` only reads.
+
+Agents see your group's devices in **Manage Paired Computers** too.
 
 ## How devices reach each other
 
@@ -201,11 +227,24 @@ devices that were offline then are named, so you can remove it on each of them
 
 ## Run a chat on another device
 
-Once you have two devices, the chat box shows **Runs on**. A chat's turns run
-on the device you send the message from, unless you pick another one there:
-then the message goes to that device, which runs the turn with its own
-folders, apps and keys, and its reply shows here as it's written. The chat
-remembers the pick, on every device.
+Once you have two devices, the chat box's computer chip lists your other
+devices next to the sandbox and your paired PCs. A chat's turns run on the
+device you send the message from, unless you pick another device there: then
+the message goes to that device, which runs the turn with its own folders,
+apps and keys, and its reply shows here as it's written. Picking the sandbox,
+This Computer or a paired PC runs the chat where you send from again.
+
+On the device running the turn, the tools work on its usual computer: its
+sandbox while the chat box's Sandbox switch is on, the device itself (in the
+agent's folders there) when it's off. That device uses what the chip showed
+where you sent the message, not a computer picked for the chat on it earlier.
+
+What the chat remembers is in two parts:
+
+- **The device it runs on** goes with the chat to every device.
+- **A paired PC or linked browser** stays with the device where you picked
+  it. A linked browser belongs to the device it's linked to, so opening the
+  chat on another device can show another computer there.
 
 - Connected devices that support remote turns reserve the chat before starting
   work. A disconnected device can work offline after its last known hold
@@ -215,8 +254,8 @@ remembers the pick, on every device.
   when you reopen the chat. Sign-in forms and approvals that require a signed-in
   device tell you which device to open. Mid-turn messages and withdrawals reach
   the device running the turn.
-- If the target is offline before dispatch, you can choose **This device** or
-  wait for it to reconnect. If a connection breaks during a turn, check the
+- If the target is offline before dispatch, you can pick Sandbox or This Computer in
+  the computer chip, or wait for it to reconnect. If a connection breaks during a turn, check the
   chat history and any work already done before retrying.
 - Pictures and files you attach go with the message to that device, and the
   agent there works with them as usual. That device needs this version or
@@ -289,9 +328,12 @@ had already synced, and takes in the ones it was sent before.
 
 ## Use a device as a computer
 
-A chat on one device can work in another device's folders: pick that device
-in the chat's computer chip, and Bash, Read, Write, Edit, Glob and Grep run
-there.
+To run a chat on another device and work there, pick that device in the
+chat's computer chip (see above). Lending is the other way round: the chat
+keeps running where it is, and its Bash, Read, Write, Edit, Glob and Grep run
+in the folders another device shares. Agents do this with Start Chat
+(`computer` set to the device) and Manage Paired Computers (`use`). A chat
+saved earlier with a lent device picked still shows it in the chip.
 
 Nothing is lent until you allow it on the device itself, in **Settings ›
 Devices › Use this device as a computer**: share one or more folders (each one

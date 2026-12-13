@@ -4,7 +4,8 @@ import { invokeDesktop, isDesktop } from '@/lib/desktop';
 /** A folder an agent may work in. Mirrors cognitrix/common/folders.py. */
 export interface WorkFolder {
   path: string;
-  access: 'read' | 'write';
+  /** Always 'write': a chosen folder can be changed. Kept for saved lists. */
+  access?: 'read' | 'write';
   name?: string;
   primary?: boolean;
 }
@@ -25,8 +26,8 @@ export async function folderInfo(): Promise<FolderInfo> {
 }
 
 /** Ask the server to check a folder; resolves to its stored shape or throws. */
-export async function checkFolder(path: string, access: WorkFolder['access']): Promise<WorkFolder> {
-  return (await api.post<WorkFolder>('/folders/check', { path, access })).data;
+export async function checkFolder(path: string): Promise<WorkFolder> {
+  return (await api.post<WorkFolder>('/folders/check', { path })).data;
 }
 
 /** The AGENTS.md files a chat in this folder follows (its own and its
@@ -117,4 +118,50 @@ export async function browseFolders(path?: string | null, hidden = false): Promi
 
 export async function createFolder(parent: string, name: string): Promise<BrowseEntry> {
   return (await api.post<BrowseEntry>('/folders/create', { parent, name })).data;
+}
+
+/** Where folders are picked from when not this install: another device of the
+ * person's group that a chat runs on. Paths are checked on that device. */
+export interface FolderSource {
+  /** The device's name, shown in the picker. */
+  name: string;
+  check: (path: string) => Promise<WorkFolder>;
+  browse: (path?: string | null, hidden?: boolean) => Promise<BrowseListing>;
+  create: (parent: string, name: string) => Promise<BrowseEntry>;
+}
+
+export function deviceFolderSource(deviceId: string, name: string): FolderSource {
+  const base = `/devices/${encodeURIComponent(deviceId)}/folders`;
+  return {
+    name,
+    check: async (path) => (await api.post<WorkFolder>(`${base}/check`, { path })).data,
+    browse: async (path, hidden = false) =>
+      (await api.get<BrowseListing>(`${base}/browse`, { params: { path: path || '', hidden } })).data,
+    create: async (parent, folder) => (await api.post<BrowseEntry>(`${base}/create`, { parent, name: folder })).data,
+  };
+}
+
+/** A chat's folders on the device it runs on; ``defaults``: what it starts
+ * with there while it has none of its own (its project's or agent's).
+ * ``device``: the device that answered. */
+export interface DeviceChatFolders {
+  folders: WorkFolder[] | null;
+  defaults: WorkFolder[] | null;
+  device: string;
+}
+
+/** ``device``: the device the picker shows; the server refuses (409) if the chat now runs elsewhere. */
+export async function getDeviceChatFolders(sessionId: string, device: string): Promise<DeviceChatFolders> {
+  return (await api.get<DeviceChatFolders>(`/devices/chats/${encodeURIComponent(sessionId)}/folders`, { params: { device } })).data;
+}
+
+export async function setDeviceChatFolders(sessionId: string, device: string, folders: WorkFolder[]): Promise<DeviceChatFolders> {
+  return (await api.put<DeviceChatFolders>(`/devices/chats/${encodeURIComponent(sessionId)}/folders`, { folders, device })).data;
+}
+
+/** What a new chat of ``agentId`` (in ``projectId``) starts with on a device. */
+export async function getDeviceFolderDefaults(device: string, agentId: string, projectId: string | null): Promise<WorkFolder[]> {
+  return (await api.get<{ defaults: WorkFolder[] }>(`/devices/${encodeURIComponent(device)}/folders/defaults`, {
+    params: { agent_id: agentId, project_id: projectId || '' },
+  })).data.defaults;
 }

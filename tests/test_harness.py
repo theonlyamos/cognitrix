@@ -258,7 +258,14 @@ def test_remembered_sessions_match_harness_model_and_folder(workdir):
 
 FAKE_CLAUDE = textwrap.dedent('''\
     import json, os, sys
-    prompt = sys.stdin.read()
+    # Claude Code reads stream-json: one message per line, stdin open while it works.
+    first = sys.stdin.readline()
+    try:
+        blocks = json.loads(first)['message']['content']
+        texts = [b['text'] for b in blocks if b.get('type') == 'text']
+        prompt = texts[0] if len(blocks) == 1 and texts else first
+    except (ValueError, KeyError, TypeError):
+        prompt = first
     added = ''
     if '--append-system-prompt-file' in sys.argv:
         with open(sys.argv[sys.argv.index('--append-system-prompt-file') + 1], encoding='utf-8') as fh:
@@ -288,6 +295,13 @@ FAKE_CLAUDE = textwrap.dedent('''\
         call('t3', 'mcp__github__get_issue', {'n': 1}, 'Issue 1')
         out({'type': 'stream_event', 'event': {'type': 'message_start', 'message': {'usage': {
             'input_tokens': 6, 'cache_read_input_tokens': 52000}}}})
+    if os.environ.get('FAKE_THINK'):
+        out({'type': 'stream_event', 'event': {'type': 'content_block_delta',
+             'delta': {'type': 'thinking_delta', 'thinking': 'Weigh it.'}}})
+        out({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': 'Four.'}}})
+        out({'type': 'result', 'subtype': 'success', 'session_id': 'sess-1', 'result': 'Four.',
+             'usage': {'input_tokens': 10, 'output_tokens': 2}})
+        sys.exit(0)
     if os.environ.get('FAKE_ORDER'):
         def say(text):
             out({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': text}}})
@@ -662,7 +676,7 @@ async def test_bridge_serves_tools_and_keeps_the_turn_context():
 
 FAKE_TOOL_USER = textwrap.dedent('''\
     import json, sys, urllib.request
-    sys.stdin.read()
+    sys.stdin.readline()  # stream-json: one message per line
     argv = sys.argv[1:]
     url = json.load(open(argv[argv.index('--mcp-config') + 1]))['mcpServers']['cognitrix']['url']
     def rpc(method, params):
@@ -1133,11 +1147,11 @@ async def test_reading_outside_the_chat_gets_a_folder_card(tmp_path, monkeypatch
     assert 'access_request' in categories and granted == [] and reads == [str(other)]
     assert await ask('Read', {'file_path': str(other / 'a.py')}) == (True, '')
     assert len(cards) == 1
-    # "Add to this chat" adds the folder, read only.
+    # "Add to this chat" adds the folder (folders are never read only).
     reads.clear()
     answers.append(ApprovalResult(approved=True, grant='chat'))
     assert await ask('Read', {'file_path': str(other / 'a.py')}) == (True, '')
-    assert [(f.path, f.writable) for f in granted] == [(str(other), False)]
+    assert [(f.path, f.writable) for f in granted] == [(str(other), True)]
     # A no is a no.
     answers.append(ApprovalResult(approved=False))
     allowed, why = await ask('Grep', {'pattern': 'x', 'path': str(tmp_path)})
@@ -1286,3 +1300,118 @@ async def test_lent_calls_keep_their_start_order_and_preambles():
     results = {m['tool_call_id']: m for m in chat if m.get('role') == 'tool'}
     assert sorted(r['content'] for r in results.values()) == ['Fast done', 'Slow done']
     assert all(r['outcome']['status'] == 'success' for r in results.values())
+
+
+def test_a_cli_in_a_sandbox_chat_is_told_it_can_change_files_there(tmp_path):
+    """The chat's files are in the sandbox (or on a paired PC) and the CLI runs
+    here: it is lent Cognitrix's shell and file tools, which work there, told
+    so, and its own search and shell are kept off this computer's copies."""
+    from cognitrix.providers import harness
+
+    note = harness.elsewhere_note('Claude Code', 'the sandbox', ['Read', 'Edit', 'Bash', 'Memory'])
+    assert 'Read, Edit, Bash tools' in note and 'the sandbox' in note
+    assert "don't report that you are read-only" in note
+    assert {'Write', 'Edit', 'Bash'} <= harness.ELSEWHERE_TOOLS
+    assert 'Keep using your own' not in harness.tools_note('Claude Code', ['Read'], own_files=False)
+
+    argv, _env = harness.build_command(
+        'claude-code', 'claude', mode='read_only', model='sonnet', effort='', resume=None, new_session=None,
+        cwd=str(tmp_path), tools_url='http://127.0.0.1:1/mcp', settings_file=str(tmp_path / 'mcp.json'),
+        no_commands=True, no_search=True)
+    blocked = argv[argv.index('--disallowedTools') + 1:]
+    assert {'Edit', 'Write', 'Bash', 'Glob', 'Grep'} <= set(blocked[:6])
+
+
+def test_shown_text_times_cli_thinking(monkeypatch):
+    """A coding agent CLI reports no thinking time: it is timed as its reasoning
+    streams in, sent once per finished block, and saved with the entry."""
+    from cognitrix.sessions import base
+
+    now = [100.0]
+    monkeypatch.setattr(base.time, 'monotonic', lambda: now[0])
+    shown = base._ShownText()
+    shown.add('<think>Reading the tests')
+    assert shown.closed_ms() is None
+    now[0] = 104.5
+    shown.add(' first')
+    assert shown.closed_ms() is None
+    shown.add('\n</think>\nRunning them.')
+    assert shown.closed_ms() == 4500
+    assert shown.closed_ms() is None  # once per block
+    entry = shown.take_entry()
+    assert entry['reasoning_ms'] == 4500 and entry['content'].startswith('<think>Reading the tests first')
+    # Words with no thinking carry no time; the clock starts over after a take.
+    shown.add('Done.')
+    assert shown.take_entry() == {'content': 'Done.'}
+    # A block still open when its words are saved (a tool card starts) counts up to then.
+    shown.add('<think>Plan')
+    now[0] = 106.0
+    entry = shown.take_entry()
+    assert entry['reasoning_ms'] == 1500
+    now[0] = 107.0
+    shown.add(' more\n</think>\nOK')
+    assert shown.closed_ms() == 1000
+
+
+async def test_a_cli_reply_with_no_tool_card_keeps_its_thinking_and_time(workdir, fake_claude, tmp_path, monkeypatch):
+    """Session to storage: a CLI answer with no card before it is saved as its
+    words, with the thinking it showed (and its time) beside them, so a reload
+    still shows the thinking line. The live time matches the saved one and
+    comes after the row it times."""
+    from cognitrix.models.agent import Agent
+    from cognitrix.sessions.base import Session
+    from cognitrix.tools.utils import ToolExecutionContext
+
+    monkeypatch.setenv('FAKE_THINK', '1')
+    agent = Agent(name='Pip', system_prompt='Test', tools=[], llm=_llm())
+    session = Session(agent_id=str(agent.id))
+    events: list = []
+
+    async def no_save(self):
+        return None
+
+    async def sink(event):
+        if isinstance(event, dict):
+            events.append(event)
+
+    monkeypatch.setattr(Session, 'save', no_save)
+    context = ToolExecutionContext(host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+                                   folders=(Folder(str(tmp_path), WRITE, 'work', True),))
+    await session('What is 2+2?', agent, 'web', True, sink, {'type': 'chat', 'action': 'x'}, True,
+                  tool_context=context)
+
+    reply = next(m for m in reversed(session.chat) if m.get('role') == 'assistant' and m.get('type') == 'text')
+    assert reply['content'] == 'Four.'
+    assert reply['reasoning'] == 'Weigh it.'
+    assert reply['reasoning_ms'] >= 1
+    times = [i for i, e in enumerate(events) if e.get('type') == 'thinking_time']
+    assert [events[i]['ms'] for i in times] == [reply['reasoning_ms']]
+    opened = next(i for i, e in enumerate(events) if '<think>' in str(e.get('content') or ''))
+    assert opened < times[0]
+
+
+def test_shown_text_done_blocks_and_zero_ms(monkeypatch):
+    """A Codex summary that arrives once its reasoning is over counts its own
+    time or none, never the wait until the next card; a block that closes in
+    the same clock tick still reads as timed after a reload."""
+    from cognitrix.sessions import base
+
+    now = [10.0]
+    monkeypatch.setattr(base.time, 'monotonic', lambda: now[0])
+    shown = base._ShownText()
+    shown.add('<think>Summary of what it thought\n', done=True, done_ms=15000)
+    now[0] = 40.0  # a long wait before the next card
+    shown.add('\n</think>\n')
+    assert shown.closed_ms() == 15000
+    assert shown.take_entry()['reasoning_ms'] == 15000
+
+    shown.add('<think>Untimed summary\n', done=True)
+    now[0] = 70.0
+    shown.add('\n</think>\nOK')
+    assert shown.closed_ms() is None
+    assert 'reasoning_ms' not in shown.take_entry()
+
+    shown.add('<think>note')
+    shown.add('\n</think>\n')  # same tick
+    assert shown.closed_ms() == 1
+    assert shown.take_reasoning() == {'reasoning': 'note', 'reasoning_ms': 1}

@@ -1,10 +1,10 @@
-"""Call Agent can share folders with the agent it calls: the helper may then
-change files and run commands there, never more than the caller itself."""
+"""An agent called with Call Agent works where its caller works, with the
+caller's access: the same folders (it can change files and run commands
+there), the same sandbox or paired PC. Nothing has to be shared first, and it
+never gets more than the caller has."""
 import os
 
-import pytest
-
-from cognitrix.common.folders import READ, WRITE, Folder
+from cognitrix.common.folders import WRITE, Folder
 from cognitrix.common.process_security import HostProcessMode
 from cognitrix.tools.utils import ToolExecutionContext
 from tests.test_call_agent_handoff import (
@@ -24,7 +24,7 @@ def _folders(tmp_path):
     docs.mkdir()
     return project, docs, (
         Folder(str(project), WRITE, 'project', True),
-        Folder(str(docs), READ, 'docs', False),
+        Folder(str(docs), WRITE, 'docs', False),
     )
 
 
@@ -47,128 +47,65 @@ async def _setup(tmp_path, monkeypatch):
     return seen, parent
 
 
-async def test_without_sharing_the_helper_stays_read_only(tmp_path, monkeypatch):
-    seen, parent = await _setup(tmp_path, monkeypatch)
-    _project, _docs, folders = _folders(tmp_path)
-
-    out = await _call(_ctx(parent.id, folders), name='Researcher', task='Read the code')
-
-    assert out == 'Research done.'
-    ctx = seen['turns'][0][2]
-    assert ctx.host_process_mode is HostProcessMode.DENY
-    assert all(f.access == READ for f in ctx.folders)
-
-
-async def test_sharing_the_primary_folder_lets_the_helper_work_there(tmp_path, monkeypatch):
+async def test_a_called_agent_can_change_the_callers_folders(tmp_path, monkeypatch):
     from cognitrix.sessions.base import Session
 
     seen, parent = await _setup(tmp_path, monkeypatch)
     project, docs, folders = _folders(tmp_path)
 
-    out = await _call(_ctx(parent.id, folders), name='Researcher', task='Fix the bug',
-                      share_folders=['primary'])
+    out = await _call(_ctx(parent.id, folders), name='Researcher', task='Fix the bug')
 
-    assert out.startswith('(Researcher could change files and run commands in: project (')
-    assert out.endswith('Research done.')
+    assert out == 'Research done.'
     helper_id, _message, ctx = seen['turns'][0]
     assert ctx.host_process_mode is HostProcessMode.TRUSTED_LOCAL
-    assert ctx.session_id is None  # still a helper's own authority otherwise
     shared = _by_path(ctx.folders)
     assert shared[os.path.normcase(str(project))].access == WRITE
     assert shared[os.path.normcase(str(project))].primary
-    assert shared[os.path.normcase(str(docs))].access == READ
-    # The helper's chat shows what it was let work in.
+    assert shared[os.path.normcase(str(docs))].access == WRITE
+    # The helper acts as itself, in its own chat.
+    assert ctx.session_id == str(helper_id) and ctx.agent_id != 'agent-1'
     helper = await Session.get(helper_id)
-    assert {f['path']: f['access'] for f in helper.folders} == {str(project): WRITE, str(docs): READ}
+    assert {f['path'] for f in helper.folders} == {str(project), str(docs)}
 
 
-async def test_a_folder_inside_a_shared_one_becomes_the_helpers_primary(tmp_path, monkeypatch):
+async def test_share_folders_is_still_accepted_and_changes_nothing(tmp_path, monkeypatch):
     seen, parent = await _setup(tmp_path, monkeypatch)
     project, _docs, folders = _folders(tmp_path)
 
-    await _call(_ctx(parent.id, folders), name='Researcher', task='Build it',
-                share_folders=[str(project / 'app')])
+    out = await _call(_ctx(parent.id, folders), name='Researcher', task='Build it',
+                      share_folders=['primary', '/definitely/not/mine'])
 
+    assert out == 'Research done.'
     ctx = seen['turns'][0][2]
-    primary = next(f for f in ctx.folders if f.primary)
-    assert primary.path == str((project / 'app').resolve()) and primary.access == WRITE
-    # The rest of the project stays read only for the helper.
-    assert _by_path(ctx.folders)[os.path.normcase(str(project))].access == READ
+    assert next(f for f in ctx.folders if f.primary).path == str(project)
 
 
-async def test_relative_paths_and_names_resolve_against_the_callers_folders(tmp_path, monkeypatch):
-    seen, parent = await _setup(tmp_path, monkeypatch)
-    project, _docs, folders = _folders(tmp_path)
-
-    await _call(_ctx(parent.id, folders), name='Researcher', task='Build it', share_folders='app')
-    assert next(f for f in seen['turns'][0][2].folders if f.primary).path == str((project / 'app').resolve())
-
-    await _call(_ctx(parent.id, folders), name='Researcher', task='Build it', share_folders=['Project'])
-    assert next(f for f in seen['turns'][1][2].folders if f.primary).path == str(project)
-
-
-@pytest.mark.parametrize('share, why', [
-    (['docs'], 'read only for you'),
-    (['/definitely/not/mine'], 'not in your working folders'),
-    (['app/missing'], 'is not a folder'),
-])
-async def test_only_folders_the_caller_can_change_can_be_shared(tmp_path, monkeypatch, share, why):
+async def test_a_called_agent_never_gets_commands_the_caller_does_not_have(tmp_path, monkeypatch):
     seen, parent = await _setup(tmp_path, monkeypatch)
     _project, _docs, folders = _folders(tmp_path)
-
-    out = await _call(_ctx(parent.id, folders), name='Researcher', task='Fix it', share_folders=share)
-
-    assert out.startswith("Error calling agent: can't share those folders:")
-    assert why in out
-    assert 'turns' not in seen  # the helper never started
-
-
-async def test_a_link_cannot_share_a_read_only_folder(tmp_path, monkeypatch):
-    seen, parent = await _setup(tmp_path, monkeypatch)
-    project, docs, folders = _folders(tmp_path)
-    try:
-        os.symlink(docs, project / 'docs-link', target_is_directory=True)
-    except (OSError, NotImplementedError):
-        pytest.skip('symlinks not available')
-
-    out = await _call(_ctx(parent.id, folders), name='Researcher', task='Fix it',
-                      share_folders=['docs-link'])
-
-    assert "can't share those folders" in out and 'read only' in out
-
-
-async def test_a_read_only_helper_cannot_pass_on_write_access(tmp_path, monkeypatch):
-    seen, parent = await _setup(tmp_path, monkeypatch)
-    _project, _docs, folders = _folders(tmp_path)
-    helper_folders = tuple(Folder(f.path, READ, f.name, f.primary) for f in folders)
-
-    out = await _call(_ctx(parent.id, helper_folders, host_process_mode=HostProcessMode.DENY),
-                      name='Researcher', task='Fix it', share_folders=['all'])
-
-    assert "can't share those folders" in out
-
-
-async def test_sharing_never_grants_commands_the_caller_does_not_have(tmp_path, monkeypatch):
-    seen, parent = await _setup(tmp_path, monkeypatch)
-    project, _docs, folders = _folders(tmp_path)
 
     await _call(_ctx(parent.id, folders, host_process_mode=HostProcessMode.DENY),
-                name='Researcher', task='Fix it', share_folders=['all'])
+                name='Researcher', task='Fix it')
 
-    ctx = seen['turns'][0][2]
-    assert ctx.host_process_mode is HostProcessMode.DENY
-    assert _by_path(ctx.folders)[os.path.normcase(str(project))].access == WRITE
+    assert seen['turns'][0][2].host_process_mode is HostProcessMode.DENY
 
 
-async def test_handed_off_helpers_keep_the_shared_folders(tmp_path, monkeypatch):
+async def test_a_look_only_caller_hands_on_look_only(tmp_path, monkeypatch):
+    seen, parent = await _setup(tmp_path, monkeypatch)
+    _project, _docs, folders = _folders(tmp_path)
+
+    await _call(_ctx(parent.id, folders, read_only=True), name='Researcher', task='Look')
+
+    assert seen['turns'][0][2].read_only is True
+
+
+async def test_handed_off_helpers_work_in_the_callers_folders(tmp_path, monkeypatch):
     seen, parent = await _setup(tmp_path, monkeypatch)
     _capture_reports(monkeypatch)
     project, _docs, folders = _folders(tmp_path)
 
-    out = await _call(_ctx(parent.id, folders), name='Researcher', task='Build it', mode='handoff',
-                      share_folders=['all'])
+    out = await _call(_ctx(parent.id, folders), name='Researcher', task='Build it', mode='handoff')
 
-    assert out.startswith('(Researcher could change files and run commands in: project (')
     assert 'Handed off to Researcher' in out
     await _background_done()
     ctx = seen['turns'][0][2]
@@ -176,38 +113,42 @@ async def test_handed_off_helpers_keep_the_shared_folders(tmp_path, monkeypatch)
     assert _by_path(ctx.folders)[os.path.normcase(str(project))].access == WRITE
 
 
-async def test_a_chat_on_a_paired_pc_can_share_the_pc(tmp_path, monkeypatch):
+async def test_a_chat_on_a_paired_pc_hands_the_pc_on(tmp_path, monkeypatch):
     seen, parent = await _setup(tmp_path, monkeypatch)
     _project, _docs, folders = _folders(tmp_path)
 
-    await _call(_ctx(parent.id, folders, device='pc-1'), name='Researcher', task='Look')
-    assert seen['turns'][0][2].device_read_only is True
-
-    out = await _call(_ctx(parent.id, folders, device='pc-1'), name='Researcher', task='Fix it',
-                      share_folders=['primary'])
-    assert "the person's PC" in out
-    ctx = seen['turns'][1][2]
+    await _call(_ctx(parent.id, folders, device='pc-1'), name='Researcher', task='Fix it')
+    ctx = seen['turns'][0][2]
     assert ctx.device == 'pc-1' and ctx.device_read_only is False
 
-    # A helper that may only look at the PC can't hand on more.
-    out = await _call(_ctx(parent.id, folders, device='pc-1', device_read_only=True),
-                      name='Researcher', task='Fix it', share_folders=['primary'])
-    assert "can't share those folders" in out
+    # A caller that may only look at the PC can't hand on more.
+    await _call(_ctx(parent.id, folders, device='pc-1', device_read_only=True),
+                name='Researcher', task='Look')
+    assert seen['turns'][1][2].device_read_only is True
 
 
-async def test_too_many_folders_are_refused_not_trimmed(tmp_path, monkeypatch):
+async def test_a_handed_off_helper_runs_as_its_own_chat_and_agent(tmp_path, monkeypatch):
     seen, parent = await _setup(tmp_path, monkeypatch)
-    project, _docs, folders = _folders(tmp_path)
-    private = project / 'private'
-    private.mkdir()
-    subs = []
-    for i in range(20):
-        (project / f's{i}').mkdir()
-        subs.append(f's{i}')
-    folders = folders + (Folder(str(private), READ, 'private', False),)
+    _capture_reports(monkeypatch)
+    _project, _docs, folders = _folders(tmp_path)
 
-    out = await _call(_ctx(parent.id, folders), name='Researcher', task='Fix it',
-                      share_folders=['primary', *subs])
+    await _call(_ctx(parent.id, folders), name='Researcher', task='Build it', mode='handoff')
+    await _background_done()
 
-    assert "can't share those folders" in out and 'more than 20 folders' in out
-    assert 'turns' not in seen
+    helper_id, _message, ctx = seen['turns'][0]
+    assert ctx.session_id == str(helper_id) and ctx.agent_id and ctx.agent_id != 'agent-1'
+
+
+def test_a_helper_stays_where_its_caller_works():
+    """A caller that works on the person's computer on purpose says so to the
+    chat it starts, so the helper doesn't default to its own sandbox."""
+    from types import SimpleNamespace
+
+    from cognitrix.tools.chats import _sandbox_switch
+
+    no_choice, here = SimpleNamespace(run_in_sandbox=None), SimpleNamespace(sandbox=False)
+    assert _sandbox_switch(no_choice, SimpleNamespace(sandbox=True)) == {'run_in_sandbox': True}
+    assert _sandbox_switch(SimpleNamespace(run_in_sandbox=False), here) == {'run_in_sandbox': False}
+    assert _sandbox_switch(no_choice, here, SimpleNamespace(code_on_my_computer=True)) == {'run_in_sandbox': False}
+    # A caller with no code tools and no choice leaves the helper its default.
+    assert _sandbox_switch(no_choice, here, SimpleNamespace(code_on_my_computer=False)) is None

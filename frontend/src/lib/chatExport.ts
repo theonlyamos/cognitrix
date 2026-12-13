@@ -13,7 +13,8 @@ export function chatToMarkdown(title: string, who: string, messages: ChatMessage
       if (tools.length) lines.push(...tools, '');
       continue;
     }
-    const text = withoutThinking(message.content);
+    // Saved words stay as they are; only inline <think> tags are reasoning.
+    const text = message.plain ? message.content.trim() : withoutThinking(message.content);
     if (!text) continue;
     lines.push(`## ${message.role === 'user' ? 'You' : message.speaker || who}`, '', text, '');
   }

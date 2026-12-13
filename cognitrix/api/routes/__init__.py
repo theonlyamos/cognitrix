@@ -6,6 +6,7 @@ from ...api.routes.agents import agents_api, agents_invoke_api
 from ...api.routes.api_keys import api_keys_api
 from ...api.routes.app_settings import app_settings_api
 from ...api.routes.app_views import app_view_frame_api, app_views_api
+from ...api.routes.arena import arena_api
 from ...api.routes.artifact_pages import artifact_frame_api, artifact_pages_api
 from ...api.routes.artifacts import artifacts_api
 from ...api.routes.assistant import assistant_api
@@ -113,6 +114,7 @@ api_router.include_router(credentials_api)
 api_router.include_router(memories_api)
 api_router.include_router(themes_api)
 api_router.include_router(swarms_api)
+api_router.include_router(arena_api)
 api_router.include_router(board_api)
 api_router.include_router(usage_api)
 api_router.include_router(audit_api)

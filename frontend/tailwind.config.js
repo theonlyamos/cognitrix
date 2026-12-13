@@ -79,5 +79,14 @@ module.exports = {
       },
     },
   },
-  plugins: [],
+  plugins: [
+    // Tailwind turns off its max-* screen variants when any screen is a raw
+    // query (side above), so max-sm:/max-md:/max-lg: classes compiled to
+    // nothing. Bring them back as plain below-the-breakpoint queries.
+    ({ addVariant }) => {
+      addVariant('max-sm', '@media not all and (min-width: 640px)');
+      addVariant('max-md', '@media not all and (min-width: 768px)');
+      addVariant('max-lg', '@media not all and (min-width: 1024px)');
+    },
+  ],
 }

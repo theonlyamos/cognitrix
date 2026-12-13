@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { Upload } from 'lucide-react';
 import { api, errorMessage } from '@/lib/api';
 import { agentFromFile } from '@/lib/agentImport';
 import { useResource } from '@/hooks/useResource';
@@ -86,7 +87,14 @@ export default function Agents() {
     <div className="flex-1 flex flex-col h-full min-w-0 overflow-hidden bg-bg text-fg">
       <PageHeader title={tr('ui.agents.agents')} subtitle={tr('ui.agents.theAssistantsThatWorkFor')}>
         <input ref={fileInput} type="file" accept=".json,application/json" className="hidden" aria-label={tr('ui.agents.agentFile')} onChange={importFile} />
-        {tab === 'agents' && <Button type="button" size="sm" variant="ghost" className="max-sm:hidden" onClick={() => fileInput.current?.click()}>{tr('ui.agents.import')}</Button>}
+        {tab === 'agents' && (
+          // A phone keeps the action as an icon, so the page title still fits.
+          <Button type="button" size="sm" variant="ghost" aria-label={tr('ui.agents.import')} title={tr('ui.agents.import')}
+            className="w-11 px-0 sm:w-auto sm:px-3" onClick={() => fileInput.current?.click()}>
+            <Upload size={16} aria-hidden className="sm:hidden" />
+            <span className="hidden sm:inline">{tr('ui.agents.import')}</span>
+          </Button>
+        )}
         {tab === 'agents' ? <NewButton to="/agents/new" label={tr('ui.agents.newAgent_d200')} /> : <NewButton to="/teams/new" label={tr('ui.agents.newTeam')} />}
       </PageHeader>
       <ListToolbar>

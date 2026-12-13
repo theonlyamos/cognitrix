@@ -307,7 +307,7 @@ function PairHere({ owner, nearby, onBack, onDone, onView }: {
         <form onSubmit={start} className="mt-5">
           <h1 className="text-[32px] font-bold leading-[1.05] tracking-tight">{tr('ui.welcome.pairWithYourDevices')}</h1>
           <p className="mt-3 text-fg-dim">{tr('ui.welcome.onADeviceYouAlreadyUse')}</p>
-          <p className="mt-2 text-[13px] text-fg-dim">{tr('ui.welcome.onAServerRun')} <code className="rounded bg-panel-2 px-1 font-mono text-[12.5px]">cognitrix pair</code></p>
+          <p className="mt-2 text-[13px] text-fg-dim">{tr('ui.welcome.onAServerRun')} <code className="rounded bg-panel-2 px-1 font-mono text-[12.5px]">cognitrix pair</code> / <code className="rounded bg-panel-2 px-1 font-mono text-[12.5px]">cognitrix-engine pair</code></p>
           <div className="mt-6 space-y-4">
             {!owner.current && <OwnerFields name={name} setName={setName} email={email} setEmail={setEmail} password={password} setPassword={setPassword} />}
             {nearby.length > 0 && (

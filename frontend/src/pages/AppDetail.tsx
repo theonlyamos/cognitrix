@@ -314,7 +314,7 @@ export default function AppDetail() {
       {app.status === 'building' ? tr('ui.appDetail.buildingVersionMax', { max: Math.max(1, app.latest) }) : app.last_error || tr('ui.appDetail.thisAppHasNoRunning')}
     </div>
   );
-  const sideBody = side === 'overview' ? <Overview app={app} onChanged={setApp} onDeleted={() => navigate('/apps', { replace: true })}
+  const sideBody = side === 'overview' ? <Overview app={app} onChanged={setApp} onDeleted={() => navigate('/apps?tab=apps', { replace: true })}
     installed={installed} onInstalledChanged={() => void reloadInstalled()} />
     : side === 'access' ? <AppAccessPanel app={app} onChanged={setApp} />
     : side === 'versions' ? <Versions app={app} onChanged={setApp} /> : <Logs app={app} />;
@@ -324,7 +324,7 @@ export default function AppDetail() {
   return (
     <div className="flex h-full min-h-0 flex-col">
       <header className="app-page-header flex flex-none items-center gap-2 border-b border-line bg-panel py-2 pl-16 pr-3 md:gap-3 md:px-4">
-        <Link to="/apps" aria-label={tr('ui.appDetail.allApps')} className="grid h-9 w-9 flex-none place-items-center rounded-md text-fg-dim hover:bg-panel-2 hover:text-fg"><ArrowLeft size={16} /></Link>
+        <Link to="/apps?tab=apps" aria-label={tr('ui.appDetail.allApps')} className="grid h-9 w-9 flex-none place-items-center rounded-md text-fg-dim hover:bg-panel-2 hover:text-fg"><ArrowLeft size={16} /></Link>
         <AppIcon title={app.title} slug={app.slug} src={app.icon_url} size={28} />
         <h1 className="min-w-0 truncate text-[15px] font-semibold">{app.title}</h1>
         <AppStatusBadge app={app} className="hidden sm:inline-flex" />

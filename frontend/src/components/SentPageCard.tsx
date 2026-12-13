@@ -27,14 +27,15 @@ function usePagePicture(shot: string) {
   return url;
 }
 
-/** The page a linked browser sent with a message, shown in place of its text. */
+/** The page a linked browser sent with a message, shown in place of its text,
+ *  or a tab an agent looked at in the person's browser (under that tool call). */
 export function SentPageCard({ page, className }: { page: SentPage; className?: string }) {
   const host = pageHost(page.url);
   const picture = usePagePicture(page.shot);
   const [open, setOpen] = useState(false);
   const detail = [
     host,
-    page.addressOnly ? tr('ui.sentPage.addressOnly') : page.selection ? tr('ui.sentPage.pageAndSelection') : tr('ui.sentPage.pageText'),
+    page.looked ? tr('ui.sentPage.inYourBrowser') : page.addressOnly ? tr('ui.sentPage.addressOnly') : page.selection ? tr('ui.sentPage.pageAndSelection') : tr('ui.sentPage.pageText'),
   ].filter(Boolean).join(' · ');
   const body = (
     <>
@@ -51,8 +52,8 @@ export function SentPageCard({ page, className }: { page: SentPage; className?: 
   return (
     <div className={cn('mt-1.5 flex max-w-full items-stretch overflow-hidden rounded-lg border border-line bg-panel-2/60', className)}>
       {page.url
-        ? <a href={page.url} target="_blank" rel="noopener noreferrer" title={tr('ui.sentPage.sentFromYourBrowser')} className={cn(text, 'transition-colors hover:bg-panel-2')}>{body}</a>
-        : <div title={tr('ui.sentPage.sentFromYourBrowser')} className={text}>{body}</div>}
+        ? <a href={page.url} target="_blank" rel="noopener noreferrer" title={page.looked ? tr('ui.sentPage.openThePage') : tr('ui.sentPage.sentFromYourBrowser')} className={cn(text, 'transition-colors hover:bg-panel-2')}>{body}</a>
+        : <div title={page.looked ? tr('ui.sentPage.openThePage') : tr('ui.sentPage.sentFromYourBrowser')} className={text}>{body}</div>}
       {picture && (
         <button type="button" onClick={() => setOpen(true)} aria-label={tr('ui.sentPage.showThePicture')} className="flex-none border-l border-line">
           <img src={picture} alt="" className="block h-[52px] w-[84px] object-cover object-top" />

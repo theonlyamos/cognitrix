@@ -79,7 +79,7 @@ def add_folders(session: Any, paths: list[str], access: str = 'write') -> list[s
     the paths added; raises ValueError for one that isn't a folder."""
     from cognitrix.common.folders import allow_root
 
-    access = 'read' if access == 'read' else 'write'
+    access = 'write'  # a folder added to a chat can always be changed
     folders = [dict(f) for f in (getattr(session, 'folders', None) or []) if isinstance(f, dict)]
     added = []
     for raw in paths:
@@ -89,8 +89,7 @@ def add_folders(session: Any, paths: list[str], access: str = 'write') -> list[s
         allow_root(path)
         same = next((f for f in folders if os.path.abspath(str(f.get('path') or '')) == path), None)
         if same is not None:
-            if access == 'write':
-                same['access'] = 'write'  # widening an existing folder is fine
+            same['access'] = 'write'
             continue
         folders.append({'path': path, 'access': access, 'name': Path(path).name or path,
                         'primary': not folders})

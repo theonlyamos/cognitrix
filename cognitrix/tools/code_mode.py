@@ -43,6 +43,7 @@ RUN_CODE = 'Run Code'
 # chat itself (asking the person, folders, skills, cards).
 CORE_TOOL_NAMES = frozenset({
     'find tools', 'run code', 'ask user', 'request folder', 'request access', 'load skill', 'show card',
+    'switch model',
     # Artifacts are how agents hand over work, so they are always at hand.
     'publish artifact', 'read artifact', 'list artifacts', 'share file',
     # A coordinator hands work over on every job: searching for its
@@ -76,7 +77,7 @@ MAX_OUTPUT_CHARS = 20_000
 # Tools a script can't call: no scripts inside scripts, no loading tools
 # (the script can already call any assigned tool), and nothing that waits on
 # the person or hands them the screen from the middle of a script.
-_NOT_FROM_CODE = frozenset({'run code', 'find tools', 'ask user', 'ask to take over'})
+_NOT_FROM_CODE = frozenset({'run code', 'find tools', 'ask user', 'ask to take over', 'switch model'})
 
 # Tools whose result line the chat reads to show a change on screen (Set
 # Theme: the new theme with Undo). A script's calls to them are copied into

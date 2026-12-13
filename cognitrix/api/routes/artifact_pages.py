@@ -71,14 +71,18 @@ def _file_row(row: ArtifactFile, agents: dict[str, str]) -> dict[str, Any]:
 
 
 @artifact_pages_api.get('')
-async def list_artifacts(ctx: AuthContext = Depends(jwt_only), session_id: str = '', task_id: str = ''):
+async def list_artifacts(ctx: AuthContext = Depends(jwt_only), session_id: str = '', task_id: str = '',
+                         project_id: str = ''):
     """Pages I can open, and the images and documents my agents made.
 
     With ``session_id``, only what that chat made (the chat's side panel);
-    with ``task_id``, only what that task made (its results)."""
+    with ``task_id``, only what that task made (its results); with
+    ``project_id``, the project's Library (see ``_project_library``)."""
     from cognitrix.artifacts import Artifact
 
     me = _me(ctx)
+    if project_id:
+        return await _project_library(me, project_id)
     people, agents = await store.names()
     counts = await store.open_comment_counts()
     pages = [store.project(page, role, people=people, agents=agents, comments=counts.get(str(page.id), 0))
@@ -105,6 +109,37 @@ async def list_artifacts(ctx: AuthContext = Depends(jwt_only), session_id: str =
         images = []
         files = [r for r in files if str(r.get('task_id') or '') == task_id]
     return {'pages': pages, 'images': images, 'files': files, 'public_links': store.public_links_allowed()}
+
+
+async def _project_library(me: str, project_id: str) -> dict[str, Any]:
+    """Everything made in one of my projects' chats and tasks (projects/library.py):
+    pages I may open, documents agents wrote, files they delivered, images
+    (task run images with the run link that serves them) and ``project.app_ids``
+    for the apps built there. ``project.id`` echoes the project, so the page
+    can tell a scoped answer from an older engine's whole-account one."""
+    from cognitrix.api.routes.produced_files import _details as delivered_row
+    from cognitrix.projects import library
+    from cognitrix.projects.store import project_of
+
+    if await project_of(me, project_id) is None:
+        raise HTTPException(status_code=404, detail='Project not found')
+    where = await library.scope(me, project_id)
+    people, agents = await store.names()
+    counts = await store.open_comment_counts()
+    pages = [store.project(page, role, people=people, agents=agents, comments=counts.get(str(page.id), 0))
+             for page, role in await library.project_pages(me, where)]
+    delivered = await library.delivered_files(me, where)
+    files = [_file_row(r, agents) for r in library.without_delivered(await library.project_files(me, where), delivered)]
+    images = [_image_row(r, agents) for r in await library.chat_images(me, where)]
+    for row, run in await library.task_images(me, where):
+        images.append({**_image_row(row, agents), 'task_id': str(run.task_id),
+                       'source_path': f'/tasks/{run.task_id}/runs/{run.id}/artifacts/{row.id}'})
+    images.sort(key=lambda r: r['created'] or '', reverse=True)
+    app_ids = sorted(str(app.id) for app, _ in await library.project_apps(me, where))
+    return {'pages': pages, 'images': images, 'files': files,
+            'delivered': [delivered_row(r, agents) for r in delivered],
+            'public_links': store.public_links_allowed(),
+            'project': {'id': project_id, 'app_ids': app_ids}}
 
 
 @artifact_pages_api.get('/pinned')
@@ -177,7 +212,8 @@ async def publish_file(file_id: str, body: PublishFile | None = None, ctx: AuthC
         text = '```\n' + text + '\n```'
     try:
         page, _ = await store.publish(user_key=_me(ctx), title=(body.title if body else None) or row.name,
-                                      content=text, fmt=fmt, agent_id=row.agent_id, session_id=row.session_id)
+                                      content=text, fmt=fmt, agent_id=row.agent_id, session_id=row.session_id,
+                                      from_task=row.task_id)
     except store.PageError as exc:
         raise _bad(exc)
     return {'id': str(page.id)}

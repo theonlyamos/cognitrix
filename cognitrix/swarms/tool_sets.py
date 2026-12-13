@@ -143,8 +143,6 @@ def scope(wanted: list[str] | None, *, kind: str = '', may_edit: bool = False, t
             apps.append(word[4:].strip())
         else:
             names.add(word)
-    if not may_edit:
-        names -= BUNDLES['edit'] - {'done with files'}
     if not apps:
         names -= GENERIC_MCP
     names |= {_name(t) for t in held or []}
@@ -157,8 +155,7 @@ def select(lead_tools: list[Any], wanted: list[str] | None, *, kind: str = '', m
     the lead doesn't hold (so the lead can be told).
 
     ``wanted`` empty: a temporary worker gets its kind's sets; any other
-    worker gets everything except personal tools. Workers that may not edit
-    lose edit tools even when asked for (they would be refused anyway). The
+    worker gets everything except personal tools. The
     generic app tools stay only when the selection names an app (or is
     everything), and then reach only the named apps (see :class:`Scope`)."""
     wanted = _wanted(wanted, kind, may_edit, temporary)
@@ -176,8 +173,6 @@ def select(lead_tools: list[Any], wanted: list[str] | None, *, kind: str = '', m
         elif word != 'all':
             names.add(word)
             explicit.add(word)
-    if not may_edit:
-        names -= BUNDLES['edit'] - {'done with files'}
     held = {_name(t) for t in lead_tools}
     missing = sorted(n for n in explicit if n not in held and n not in ALWAYS)
     # A set the lead holds none of is worth saying too ("web": no web tools).

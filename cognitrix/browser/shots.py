@@ -18,6 +18,8 @@ logger = logging.getLogger('cognitrix.browser')
 
 MAX_SHOT_BYTES = 400_000
 KEEP_PER_PERSON = 400
+# How wide the copy of an agent's look at a tab is kept (the card shows it small).
+LOOK_WIDTH = 960
 _KINDS = {'jpg': 'image/jpeg', 'png': 'image/png', 'webp': 'image/webp'}
 _ID = re.compile(r'^[0-9a-f]{24}$')
 
@@ -53,8 +55,12 @@ def save(user_id: str, data_url: str) -> str:
         data = base64.b64decode(text.split(';base64,', 1)[1], validate=True)
     except (binascii.Error, ValueError):
         return ''
+    return _keep(user_id, data)
+
+
+def _keep(user_id: str, data: bytes) -> str:
     kind = _kind(data)
-    if not kind or len(data) > MAX_SHOT_BYTES:
+    if not user_id or not kind or len(data) > MAX_SHOT_BYTES:
         return ''
     try:
         folder = _folder(user_id)
@@ -65,6 +71,32 @@ def save(user_id: str, data_url: str) -> str:
         return shot_id
     except OSError:
         logger.info('Could not keep a page picture', exc_info=True)
+        return ''
+
+
+def save_look(user_id: str, data_url: str) -> str:
+    """Keep a small copy of the screenshot an agent took of a tab in the
+    person's browser (Look At Window), for the page card under that call in
+    their chat. Returns its id, or '' (never raises)."""
+    text = str(data_url or '')
+    if not user_id or not text.startswith('data:image/') or ';base64,' not in text[:40]:
+        return ''
+    try:
+        import io
+
+        from PIL import Image
+
+        raw = base64.b64decode(text.split(';base64,', 1)[1], validate=True)
+        if not _kind(raw):
+            return ''
+        image = Image.open(io.BytesIO(raw))
+        image = image.convert('RGB')
+        image.thumbnail((LOOK_WIDTH, LOOK_WIDTH * 4))
+        out = io.BytesIO()
+        image.save(out, format='JPEG', quality=72)
+        return _keep(user_id, out.getvalue())
+    except Exception:
+        logger.info('Could not keep a picture of a page', exc_info=True)
         return ''
 
 

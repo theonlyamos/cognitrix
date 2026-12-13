@@ -31,10 +31,10 @@ export function PageHeader({ title, subtitle, trail, children }: {
     <header className="app-page-header flex min-h-14 flex-none flex-row flex-nowrap items-center gap-2 border-b border-line py-2 pl-16 pr-4 md:px-6">
       <div className="min-w-0 flex-1 overflow-hidden">
         {trail && trail.length > 0 && (
-          <nav aria-label={tr('ui.listUi.youAreHere')} className="flex items-center gap-1.5 truncate text-[12.5px] text-fg-dim">
+          <nav aria-label={tr('ui.listUi.youAreHere')} className="flex min-w-0 items-center gap-1.5 text-[12.5px] text-fg-dim">
             {trail.map((step) => (
-              <span key={step.to} className="flex items-center gap-1.5">
-                <Link to={step.to} className="hover:text-fg hover:underline">{step.label}</Link>
+              <span key={step.to} className="flex min-w-0 items-center gap-1.5">
+                <Link to={step.to} className="inline-flex min-h-11 min-w-0 items-center hover:text-fg hover:underline md:min-h-0"><span className="truncate">{step.label}</span></Link>
                 <span aria-hidden>›</span>
               </span>
             ))}
@@ -53,8 +53,8 @@ export function Trail({ steps, current }: { steps: { label: string; to: string }
   return (
     <nav aria-label={tr('ui.listUi.youAreHere')} className="flex min-w-0 items-center gap-1.5 text-[13px] text-fg-dim">
       {steps.map((step) => (
-        <span key={step.to} className="flex flex-none items-center gap-1.5">
-          <Link to={step.to} className="hover:text-fg hover:underline">{step.label}</Link>
+        <span key={step.to} className="flex min-w-0 flex-none items-center gap-1.5">
+          <Link to={step.to} className="inline-flex min-h-11 min-w-0 items-center hover:text-fg hover:underline md:min-h-0"><span className="truncate">{step.label}</span></Link>
           <span aria-hidden>›</span>
         </span>
       ))}

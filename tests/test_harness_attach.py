@@ -129,11 +129,12 @@ def test_claude_code_gets_images_in_the_message(roots, fake_claude, tmp_path):  
     assert 'uploads/' not in text['text']
 
 
-def test_claude_code_without_attachments_keeps_plain_input(workdir, fake_claude, tmp_path):  # noqa: F811
+def test_claude_code_without_attachments_still_reads_stream_json(workdir, fake_claude, tmp_path):  # noqa: F811
+    # Always stream-json, so messages sent while it works can follow (steering).
     folder = Folder(str(tmp_path), WRITE, 'work', True)
     asyncio.run(_run(_llm(), [{'role': 'user', 'content': 'Hi'}], folder))
     call = json.loads(fake_claude.read_text().splitlines()[0])
-    assert '--input-format' not in call['argv'] and call['stdin'] == 'Hi'
+    assert call['argv'][call['argv'].index('--input-format') + 1] == 'stream-json' and call['stdin'] == 'Hi'
 
 
 def test_other_clis_get_the_paths_and_the_folder():

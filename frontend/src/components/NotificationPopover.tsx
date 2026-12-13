@@ -78,7 +78,7 @@ export default function NotificationPopover({ onClose, placement = 'below' }: {
       aria-label={tr('ui.notificationPopover.notifications')}
       className={cn(
         'w-[380px] max-w-[calc(100vw-24px)] overflow-hidden rounded-xl border border-line bg-panel shadow-panel',
-        placement === 'below' ? 'absolute right-0 top-[46px]' : 'fixed bottom-14 left-3 z-[60]',
+        placement === 'below' ? 'absolute right-0 top-[46px]' : 'fixed bottom-[calc(3.5rem+env(safe-area-inset-bottom,0px))] left-[calc(0.75rem+env(safe-area-inset-left,0px))] z-[60]',
       )}
     >
       <div className="flex items-center justify-between border-b border-line px-3.5 py-3">

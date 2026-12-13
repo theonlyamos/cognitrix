@@ -144,7 +144,8 @@ export default function GeneralTab({ agent, draft, update, overview, catalog, re
           </label>
           <div className={labelClass}>
             <label htmlFor={ids.model}>{tr('ui.agent.generalTab.model')}</label>
-            <ModelPicker id={ids.model} provider={draft.provider} value={draft.model} onChange={(model) => update({ model })} className="font-normal" />
+            <ModelPicker id={ids.model} provider={draft.provider} value={draft.model} onChange={(model) => update({ model })} className="font-normal"
+              agentId={agent?.id ? String(agent.id) : null} />
           </div>
           {draft.provider === 'chatgpt' && <div className="md:col-span-2"><PlanNote provider={draft.provider} /></div>}
           {isHarness(draft.provider) && (

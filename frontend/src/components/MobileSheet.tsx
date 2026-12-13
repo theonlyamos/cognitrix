@@ -82,7 +82,7 @@ export function MobileSheet({ id, label, open, onClose, triggerRef, children }: 
         aria-modal="true"
         aria-label={label}
         tabIndex={-1}
-        className="fixed inset-y-0 right-0 z-50 flex w-[min(88vw,320px)] flex-col border-l border-line bg-panel shadow-xl md:hidden"
+        className="fixed inset-y-0 right-0 z-50 flex w-[min(88vw,320px)] flex-col border-l border-line bg-panel pb-safe pr-safe pt-safe shadow-xl md:hidden"
         onKeyDown={handleKeyDown}
       >
         {children}

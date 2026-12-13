@@ -613,7 +613,7 @@ function RemoveDialog({ person, onClose, onRemoved }: {
         aria-labelledby="remove-person-title"
         onSubmit={remove}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[460px] rounded-t-[16px] border border-line bg-panel p-4 shadow-xl md:rounded-[14px]"
+        className="w-full max-w-[460px] rounded-t-[16px] border border-line bg-panel p-4 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-xl md:rounded-[14px] md:pb-4"
       >
         <h2 id="remove-person-title" className="text-[15px] font-semibold">{tr('ui.settings.people.removeName', { name: person.name })}</h2>
         <p className="mt-1.5 text-[12.5px] leading-relaxed text-fg-dim">

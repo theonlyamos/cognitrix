@@ -72,11 +72,16 @@ class TaskContextManager(BaseContextManager):
         # it, and without it a run has to guess or shell out to find the date.
         # Snapshots made before the name was filled in still carry "{name}".
         system = f"{date_line()}\n\n" + self.snapshot.system_prompt.replace('{name}', self.snapshot.name)
+        from cognitrix.providers.base import effective_turn_llm
+
+        # The model this prompt goes to: another one when the agent switched
+        # (Switch Model), else the agent's own.
+        llm = effective_turn_llm(agent.llm)
         budget = max(
             0,
-            agent.llm.get_context_window()
+            llm.get_context_window()
             - estimate_tokens(system)
-            - agent.llm.max_tokens
+            - llm.max_tokens
             - 1_000,
         )
         history = _trim_to_valid_start(shape_history(session.chat, budget))

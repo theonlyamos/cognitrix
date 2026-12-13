@@ -88,9 +88,25 @@ async def capture_task_usage() -> AsyncIterator[TaskUsageCollector]:
         _CURRENT_USAGE.reset(token)
 
 
+def _model_bound(prompt: list[dict[str, Any]]) -> list[Any]:
+    """The prompt without what only the chat window shows (saved thinking):
+    the provider formatter never sends it, so it must not count either."""
+    from cognitrix.utils.llm_response import DISPLAY_ONLY_KEYS, THINKING_ENTRY
+
+    out: list[Any] = []
+    for m in prompt:
+        if isinstance(m, dict):
+            if m.get("type") == THINKING_ENTRY:
+                continue
+            if any(k in m for k in DISPLAY_ONLY_KEYS):
+                m = {k: v for k, v in m.items() if k not in DISPLAY_ONLY_KEYS}
+        out.append(m)
+    return out
+
+
 def estimate_prompt_tokens(prompt: list[dict[str, Any]]) -> int:
     """Return a conservative dependency-free prompt estimate."""
-    encoded = json.dumps(prompt, ensure_ascii=False, default=str, separators=(",", ":"))
+    encoded = json.dumps(_model_bound(prompt), ensure_ascii=False, default=str, separators=(",", ":"))
     return max(1, (len(encoded.encode("utf-8")) + 2) // 3)
 
 

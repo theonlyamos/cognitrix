@@ -91,7 +91,7 @@ describe('Home answering a turn that ran out of usage', () => {
     renderHome();
     await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c1/chat'));
     const first = (await screen.findByText('First question')).closest('.group\\/msg') as HTMLElement;
-    await userEvent.click(within(first).getByRole('button', { name: 'edit' }));
+    await userEvent.click(within(first).getByRole('button', { name: 'Edit' }));
     const box = screen.getByLabelText('Message the agent');
     await userEvent.clear(box);
     await userEvent.type(box, 'A draft in progress');

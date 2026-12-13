@@ -200,10 +200,14 @@ describe('entity detail routes', () => {
     expect(header).toHaveClass('flex-row', 'flex-nowrap');
     expect(header).not.toHaveClass('overflow-hidden');
 
+    // The header's Edit button is for wide screens; on a phone it sits in the sheet.
+    const editButton = screen.getByRole('link', { name: 'Edit team' });
+    expect(editButton).toHaveClass('hidden', 'md:inline-flex');
+
     await userEvent.click(screen.getByRole('button', { name: 'More actions' }));
-    expect(screen.getByRole('dialog', { name: 'Page actions' })).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'Edit team' })).toHaveAttribute('href', '/teams/team-1/edit');
-    expect(screen.getByRole('button', { name: 'Delete team' })).toBeInTheDocument();
+    const sheet = screen.getByRole('dialog', { name: 'Page actions' });
+    expect(within(sheet).getByRole('link', { name: 'Edit team' })).toHaveAttribute('href', '/teams/team-1/edit');
+    expect(within(sheet).getByRole('button', { name: 'Delete team' })).toBeInTheDocument();
   });
 
   it('opens on the overview with stats, chats and teams, and starts a blank chat', async () => {

@@ -8,7 +8,7 @@ vi.mock('@/lib/folders', async (importOriginal) => {
   const real = await importOriginal<typeof import('@/lib/folders')>();
   return {
     ...real,
-    checkFolder: vi.fn(async (path: string, access: 'read' | 'write') => ({ path, access, name: 'docs', primary: false })),
+    checkFolder: vi.fn(async (path: string) => ({ path, access: 'write', name: 'docs', primary: false })),
     folderInstructions: vi.fn(async (path: string) => (
       path === '/work/app' ? { files: ['/work/AGENTS.md', '/work/app/AGENTS.md'], nested: 2 } : { files: [], nested: 0 })),
     browseFolders: vi.fn(async (path?: string | null) => {
@@ -23,7 +23,7 @@ vi.mock('@/lib/folders', async (importOriginal) => {
 
 const FOLDERS: WorkFolder[] = [
   { path: '/work/app', access: 'write', name: 'app', primary: true },
-  { path: '/notes', access: 'read', name: 'notes', primary: false },
+  { path: '/notes', access: 'write', name: 'notes', primary: false },
 ];
 
 describe('FolderChips', () => {
@@ -38,16 +38,12 @@ describe('FolderChips', () => {
     expect(screen.queryByTestId('agents-md-note')).toBeNull();
   });
 
-  it('switches a folder to read & write and back', async () => {
+  it('has no read only setting', async () => {
     const user = userEvent.setup();
-    const onChange = vi.fn();
-    render(<FolderChips folders={FOLDERS} onChange={onChange} />);
+    render(<FolderChips folders={FOLDERS} onChange={vi.fn()} />);
     await user.click(screen.getByRole('button', { name: /notes/ }));
-    await user.click(screen.getByRole('menuitem', { name: /Allow writing/ }));
-    expect(onChange).toHaveBeenCalledWith([
-      FOLDERS[0],
-      { ...FOLDERS[1], access: 'write' },
-    ]);
+    expect(screen.queryByRole('menuitem', { name: /Allow writing|read only/i })).toBeNull();
+    expect(screen.queryByText(/read only/i)).toBeNull();
   });
 
   it('makes another folder primary and puts it first', async () => {
@@ -60,7 +56,7 @@ describe('FolderChips', () => {
     expect(next.map((f) => [f.name, f.primary])).toEqual([['notes', true], ['app', false]]);
   });
 
-  it('adds a typed folder as read only by default', async () => {
+  it('adds a typed folder the agent can change', async () => {
     const user = userEvent.setup();
     const onChange = vi.fn();
     render(<FolderChips folders={FOLDERS} onChange={onChange} />);
@@ -68,7 +64,8 @@ describe('FolderChips', () => {
     await user.type(screen.getByLabelText('Folder path'), '/docs');
     await user.click(screen.getByRole('button', { name: 'Add' }));
     const next = onChange.mock.calls[0][0] as WorkFolder[];
-    expect(next[2]).toMatchObject({ path: '/docs', access: 'read', primary: false });
+    expect(next[2]).toMatchObject({ path: '/docs', access: 'write', primary: false });
+    expect(screen.queryByLabelText(/Allow writing/)).toBeNull();
   });
 
   it('browses server folders in the web app and adds the chosen one', async () => {
@@ -82,7 +79,7 @@ describe('FolderChips', () => {
     expect(await screen.findByText('No folders inside.')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Use this folder' }));
     const next = onChange.mock.calls[0][0] as WorkFolder[];
-    expect(next[2]).toMatchObject({ path: '/srv/work/site', access: 'read' });
+    expect(next[2]).toMatchObject({ path: '/srv/work/site', access: 'write' });
   });
 
   it('shows the empty label when there are no folders', () => {
@@ -101,8 +98,7 @@ describe('FolderChips as one button', () => {
     expect(button).toHaveTextContent('+1');
     await user.click(button);
     expect(screen.getByRole('dialog', { name: 'Folders this chat can use' })).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'notes: read only. Switch' }));
-    expect(onChange).toHaveBeenCalledWith([FOLDERS[0], { ...FOLDERS[1], access: 'write' }]);
+    expect(screen.queryByRole('button', { name: /read only/ })).toBeNull();
     await user.click(screen.getByRole('button', { name: 'Remove app' }));
     expect(onChange).toHaveBeenLastCalledWith([{ ...FOLDERS[1], primary: true }]);
   });
@@ -117,5 +113,29 @@ describe('FolderChips as one button', () => {
     expect(screen.getByLabelText('Folder path')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '‹ Folders' }));
     expect(screen.getByText(/private scratch folder/)).toBeInTheDocument();
+  });
+  it('picks from the device a chat runs on: its browser, its checks, no local recents', async () => {
+    const user = userEvent.setup();
+    localStorage.setItem('cognitrix.recentFolders', JSON.stringify(['/local/recent']));
+    const source = {
+      name: 'VPS',
+      check: vi.fn(async (path: string) => ({ path, access: 'write' as const, name: 'site', primary: false })),
+      browse: vi.fn(async (path?: string | null) => (path
+        ? { path, parent: null, writable: true, truncated: false, entries: [{ name: 'site', path: '/srv/site', writable: true }] }
+        : { path: null, parent: null, truncated: false, entries: [{ name: '/srv', path: '/srv', writable: true }] })),
+      create: vi.fn(),
+    };
+    const onChange = vi.fn();
+    render(<FolderChips variant="button" folders={[]} onChange={onChange} source={source} />);
+    await user.click(screen.getByRole('button', { name: /Add a folder/i }));
+    expect(screen.queryByText('/local/recent')).toBeNull();
+    expect(screen.getByPlaceholderText('or paste a folder path on VPS')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: 'Browse folders on VPS…' }));
+    expect(await screen.findByRole('group', { name: 'Browse folders on VPS' })).toBeTruthy();
+    expect(source.browse).toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Back' }));
+    await user.type(screen.getByPlaceholderText('or paste a folder path on VPS'), '/srv/site{Enter}');
+    expect(source.check).toHaveBeenCalledWith('/srv/site');
+    expect((onChange.mock.calls[0][0] as WorkFolder[]).map((f) => f.path)).toEqual(['/srv/site']);
   });
 });

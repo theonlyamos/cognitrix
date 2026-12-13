@@ -209,11 +209,14 @@ async def start(args: Namespace):
         # More folders (--add-dir / --add-read-dir), like adding folders to
         # a chat in the app.
         if getattr(args, 'add_dirs', None) or getattr(args, 'add_read_dirs', None):
+            if getattr(args, 'add_read_dirs', None):
+                print('Note: --add-read-dir now works like --add-dir. Folders are no longer read only, '
+                      'so the agent can change files there.', file=sys.stderr)
             if session.folders is None:
                 session.folders = app_turn.terminal_folders(assistant)
             try:
                 app_turn.add_folders(session, list(getattr(args, 'add_dirs', None) or []), 'write')
-                app_turn.add_folders(session, list(getattr(args, 'add_read_dirs', None) or []), 'read')
+                app_turn.add_folders(session, list(getattr(args, 'add_read_dirs', None) or []), 'write')
             except ValueError as e:
                 print(str(e), file=sys.stderr)
                 sys.exit(1)

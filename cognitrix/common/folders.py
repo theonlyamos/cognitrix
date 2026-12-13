@@ -1,7 +1,7 @@
 """Working folders: which folders an agent may use in a chat or task run.
 
-A chat (Session) holds a list of folders. Each folder is read only or
-read & write, and one of them is the primary folder: relative paths and the
+A chat (Session) holds a list of folders. Every folder a person chose can be
+read and changed, and one of them is the primary folder: relative paths and the
 shell start there. New chats copy the agent's default folders (``Agent.folders``).
 
 The list for the running turn travels in ``ToolExecutionContext.folders``, so
@@ -43,7 +43,7 @@ class FolderReadOnly(PathEscapesRoot):
 @dataclass(frozen=True)
 class Folder:
     path: str
-    access: str = READ
+    access: str = WRITE
     name: str = ''
     primary: bool = False
 
@@ -178,6 +178,8 @@ def is_blocked(path: Path) -> bool:
         return False
     if _inside(path, Path(os.path.normcase(str(apps_root())))):
         return False
+    if _inside(path, Path(os.path.normcase(str(_repos_root())))):
+        return False  # project repository checkouts: only a chat's own are listed (with_repo_folders)
     for blocked in blocked_paths():
         b = Path(os.path.normcase(str(blocked)))
         # Blocked if the path is inside a blocked location, or would contain
@@ -408,13 +410,15 @@ def create_folder(parent: str, name: str) -> dict[str, Any]:
 
 
 def validate_folder(
-    path: str, access: str = READ, name: str = '', primary: bool = False,
+    path: str, access: str = WRITE, name: str = '', primary: bool = False,
     *, scratch: str | None = None,
 ) -> Folder:
     """Check one folder a person (or an approved request) wants to add.
 
     ``scratch`` is the chat's own scratch folder: it may stay in the list, but
-    no other chat's scratch folder can be added.
+    no other chat's scratch folder can be added. A folder someone chose can
+    always be changed: there is no read only setting, and ``access`` (kept for
+    lists saved before it went away) is not read.
     """
     raw = str(path or '').strip()
     if not raw:
@@ -430,6 +434,8 @@ def validate_folder(
         raise FolderError(f"'{raw}' is not a folder on this machine")
     if is_blocked(resolved):
         raise FolderError(f"'{raw}' is a protected location and can't be used")
+    if _inside(_norm(resolved), _norm(_repos_root())):
+        raise FolderError(f"'{raw}' is a project's repository checkout. Agents get their own with Open Project Repo.")
     own_scratch = scratch is not None and _norm(resolved) == _norm(Path(scratch).resolve())
     if not own_scratch and _inside(_norm(resolved), _norm(workspaces_root())):
         raise FolderError(f"'{raw}' is another chat's private folder")
@@ -439,7 +445,7 @@ def validate_folder(
             f"'{raw}' is outside the folders this server allows "
             f"({', '.join(str(r) for r in roots)})"
         )
-    access = WRITE if str(access).lower() in (WRITE, 'readwrite', 'read_write', 'rw') else READ
+    access = WRITE
     label = (name or '').strip()[:60] or resolved.name or str(resolved)
     return Folder(path=str(resolved), access=access, name=label, primary=bool(primary))
 
@@ -468,7 +474,7 @@ def normalize_folders(
             continue
         try:
             folder = validate_folder(
-                data.get('path', ''), data.get('access', READ), data.get('name', ''), bool(data.get('primary')),
+                data.get('path', ''), WRITE, data.get('name', ''), bool(data.get('primary')),
                 scratch=scratch,
             )
         except FolderError:
@@ -500,6 +506,8 @@ def folders_to_dicts(folders: Iterable[Folder]) -> list[dict[str, Any]]:
 
 
 def read_only(folders: Iterable[Folder]) -> tuple[Folder, ...]:
+    """Look-only copies, for a turn that may not change anything (a caller
+    with limits, such as an API key). Never a setting a person picks."""
     return tuple(Folder(f.path, READ, f.name, f.primary) for f in folders)
 
 
@@ -526,10 +534,45 @@ def legacy_default_folders() -> tuple[Folder, ...]:
 # ---------------------------------------------------------------------------
 
 def active_folders() -> tuple[Folder, ...]:
-    """This turn's folders, plus the shared apps folder every agent can write to."""
+    """This turn's folders, plus the shared apps folder every agent can write to
+    and this chat's own checkouts of its project's repositories."""
     from cognitrix.tools.utils import current_execution_context
     folders = current_execution_context().folders
-    return with_apps_folder(tuple(folders) if folders else legacy_default_folders())
+    return with_repo_folders(with_apps_folder(tuple(folders) if folders else legacy_default_folders()))
+
+
+def _repos_root() -> Path:
+    from cognitrix.projects.repos import repos_root
+    return repos_root()
+
+
+def with_repo_folders(folders: Iterable[Folder]) -> tuple[Folder, ...]:
+    """``folders`` plus the worktrees Open Project Repo made for this chat (or
+    task run) on this computer (projects/repos.py). Worked out from the turn's
+    own project and chat, never stored, so no other chat's checkout can be
+    reached."""
+    folders = tuple(folders)
+    from cognitrix.tools.utils import current_execution_context
+    ctx = current_execution_context()
+    if getattr(ctx, 'device_host', False) or ctx.restricted:
+        return folders
+    try:
+        from cognitrix.projects.context import get as turn_project
+        from cognitrix.projects.repos import context_key, folder_names, host_folders
+        project = turn_project()
+        key = context_key(ctx)
+        if project is None or not project.repos or not key or str(ctx.user_id or '') != str(project.user_id):
+            return folders
+        # Only the repositories on the project now: one taken off is out of reach.
+        trees = host_folders(project.id, key, folder_names(project.repos).values())
+    except Exception:
+        return folders
+    if not trees:
+        return folders
+    have = {_norm(f.root) for f in folders}
+    access = READ if getattr(ctx, 'read_only', False) else WRITE
+    extra = tuple(Folder(str(t), access, t.name, False) for t in trees if _norm(t) not in have)
+    return folders + extra
 
 
 def primary_folder() -> Path:
@@ -589,8 +632,7 @@ def resolve_path(value: str, *, write: bool = False) -> Path:
     if write and not (folder.writable and real_folder.writable):
         ro = folder if not folder.writable else real_folder
         raise FolderReadOnly(
-            f"'{ro.label}' is read only in this chat, so '{value}' can't be changed. "
-            "Ask the user to make it Read & write, or use Request Folder with access='write'."
+            f"This turn may only look at '{ro.label}', so '{value}' can't be changed."
         )
     return resolved
 
@@ -601,14 +643,14 @@ def folder_prompt(folders: Iterable[Folder]) -> str:
         return ''
     lines = ['## Working folders', 'You can work with files in these folders:']
     for f in folders:
-        bits = ['read & write' if f.writable else 'read only']
+        bits = [] if f.writable else ['look only in this turn']
         if f.primary:
             bits.append('primary')
-        lines.append(f"- {f.label}: {f.path} ({', '.join(bits)})")
+        lines.append(f"- {f.label}: {f.path}" + (f" ({', '.join(bits)})" if bits else ''))
     lines.append(
-        'Relative paths and shell commands start in the primary folder. '
-        'Paths outside these folders are refused, and read only folders can\'t be changed. '
-        'If you need another folder or write access, ask the user (or use the Request Folder tool if you have it).'
+        'You can read and change files in these folders and everything inside them. '
+        'Relative paths and shell commands start in the primary folder. Paths outside these folders are refused. '
+        'If you need another folder, ask the user (or use the Request Folder tool if you have it).'
     )
     if any(_norm(f.root) == _norm(apps_root()) for f in folders):
         lines.append(
@@ -654,8 +696,7 @@ def merge_folder(folders: list[Folder], new: Folder) -> list[Folder]:
     for f in folders:
         if os.path.normcase(f.path) == key:
             found = True
-            access = WRITE if (f.writable or new.writable) else READ
-            out.append(Folder(f.path, access, f.name, f.primary))
+            out.append(Folder(f.path, WRITE, f.name, f.primary))
         else:
             out.append(f)
     if not found:

@@ -4,7 +4,7 @@ import { cn } from '@/lib/utils';
 import { tr, trn } from '@/lib/i18n';
 import type { ChangeSource } from '@/lib/fileChanges';
 import { savedOn } from '@/lib/fileChanges';
-import { Bars, Counts, PathText, StateChip, StatusBadge, WherePill } from '@/components/changes/DiffParts';
+import { Bars, CommittedChip, Counts, PathText, StateChip, StatusBadge, WherePill } from '@/components/changes/DiffParts';
 
 const KEPT_STORE = 'changes.kept';
 
@@ -83,6 +83,7 @@ export function ChangesCards({ sessionId, sources, working, onOpen, onCopyBack, 
                     <StatusBadge status={f.status} />
                     <PathText path={f.path} gone={f.status === 'deleted'} />
                     <span className="ml-auto flex flex-none items-center gap-2">
+                      <CommittedChip file={f} />
                       {f.state === 'accepted' && <StateChip state="accepted" />}
                       <Counts added={f.added} removed={f.removed} />
                       <span className="hidden sm:inline-flex"><Bars added={f.added} removed={f.removed} /></span>

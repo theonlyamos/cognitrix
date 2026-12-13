@@ -10,8 +10,28 @@ export interface ChatRunSummary {
   prompt?: string;
   /** Saved history entries that existed before this turn started. */
   history_len?: number;
+  /** This turn folded older history into a summary before its first save:
+   * the unfolded length, and how that summary starts. */
+  history_fold?: { before?: number; head?: string };
   /** Messages sent while it runs that the agent hasn't read yet. */
   inbox?: { id: string; content: string; source?: string }[];
+}
+
+/**
+ * How many saved entries come before the running turn. A turn that folded
+ * older history into a summary saves the shorter history at its first
+ * checkpoint: until then the saved history is still the unfolded one, so the
+ * boundary follows whichever of the two the loaded history is.
+ */
+export function replayBoundary(saved: unknown[], run: Pick<ChatRunSummary, 'history_len' | 'history_fold'>): number {
+  if (typeof run.history_len !== 'number') return saved.length;
+  const fold = run.history_fold;
+  if (fold && typeof fold.before === 'number' && typeof fold.head === 'string') {
+    const first = saved[0] as { type?: unknown; content?: unknown } | undefined;
+    const folded = first?.type === 'summary' && typeof first.content === 'string' && first.content.startsWith(fold.head);
+    if (!folded) return fold.before;
+  }
+  return run.history_len;
 }
 
 const BUSY_POLL_MS = 3_000;

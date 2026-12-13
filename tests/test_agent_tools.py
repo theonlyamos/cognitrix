@@ -191,7 +191,9 @@ async def test_call_agent_uses_ephemeral_history_and_propagates_authority(monkey
         'user_id': 'user-1',
     }
     assert observed['call_args'][2] == 'web'
-    assert observed['call_kwargs']['tool_context'] is authority
+    # An API key's helper keeps the key's limits and is marked look-only.
+    import dataclasses
+    assert observed['call_kwargs']['tool_context'] == dataclasses.replace(authority, read_only=True)
     assert observed['call_kwargs']['record_history'] is True
     assert observed['call_kwargs']['persist_history'] is False
     assert observed['call_kwargs']['compact_history'] is False

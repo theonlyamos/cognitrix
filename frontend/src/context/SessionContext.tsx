@@ -1,5 +1,7 @@
 import React, { createContext, useContext, useState, useCallback } from 'react';
 import type { Card } from '@/lib/cards';
+import type { SentPage } from '@/lib/pageContent';
+import { withSavedReply, withThinkingTime, type SavedReply } from '@/lib/savedReply';
 import type { ProducedFileRef } from '@/lib/producedFiles';
 
 export type ToolStatus = 'running' | 'done' | 'error' | 'stopped';
@@ -27,6 +29,8 @@ export interface ToolUse {
   card?: Card;
   /** Files the agent shared with Share File (lib/producedFiles). */
   files?: ProducedFileRef[];
+  /** A tab the agent looked at in the person's browser (lib/pageContent). */
+  page?: SentPage;
 }
 
 export interface ChatMessage {
@@ -48,6 +52,18 @@ export interface ChatMessage {
   failed?: boolean;
   /** The turn's final reply: the files the turn made (shelf and picked results). */
   filesMade?: ProducedFileRef[];
+  /** The model's thinking for this reply, saved apart from its words (older
+   *  and coding agent CLI replies keep theirs inline in <think> tags). */
+  thinking?: string;
+  /** How long the model thought before this reply (ms), as the server timed it. */
+  thinkingMs?: number;
+  /** How many of the row's <think> blocks thinkingMs covers (live rows only). */
+  thinkingTimedBlocks?: number;
+  /** The content is only the reply's words, as saved: no inline <think> tags
+   *  to take out (a literal tag in it is part of what was said). */
+  plain?: boolean;
+  /** The server saved this step: new words start a new row. */
+  closed?: boolean;
 }
 
 interface SessionContextType {
@@ -62,7 +78,7 @@ interface SessionContextType {
   /** A tool started: append a running chip to the current tool row, or open one. */
   addToolCall: (name: string, opts?: { id?: string; params?: string }) => void;
   /** A tool finished: flip its most-recent running chip to done/error + result. */
-  resolveToolCall: (name: string, status: 'done' | 'error', opts?: { id?: string; result?: string; artifacts?: ToolArtifact[]; card?: Card; files?: ProducedFileRef[] }) => void;
+  resolveToolCall: (name: string, status: 'done' | 'error', opts?: { id?: string; result?: string; artifacts?: ToolArtifact[]; card?: Card; files?: ProducedFileRef[]; page?: SentPage }) => void;
   /** The files a turn made: shown under its final reply. */
   attachFilesMade: (files: ProducedFileRef[]) => void;
   /** Mark every still-running tool in the active transcript as user-stopped. */
@@ -72,6 +88,10 @@ interface SessionContextType {
   clearMessages: () => void;
   /** A turn ended: stamp its final reply with how long it took. */
   markTurnDuration: () => void;
+  /** The server's time for the thinking of the reply being written now. */
+  markThinkingTime: (ms: number) => void;
+  /** The server saved the step being written (a `reply_saved` event). */
+  markReplySaved: (saved: SavedReply) => void;
   setMessages: (messages: ChatMessage[]) => void;
   setAgentId: (agentId: string | null) => void;
   setIsStreaming: (isStreaming: boolean) => void;
@@ -102,8 +122,8 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     setMessagesState(prev => {
       if (prev.length === 0) return prev;
       const last = prev[prev.length - 1];
-      if (last.role !== 'assistant') {
-        // Create new assistant message if last was user
+      if (last.role !== 'assistant' || last.closed) {
+        // A new assistant message after the person's, or after a saved step
         return [...prev, {
           id: Date.now().toString(),
           role: 'assistant',
@@ -159,7 +179,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
 
   // A tool finished: flip the matching running chip to done/error and attach its
   // result. Pair by tool_call_id when present, else by name (most recent running).
-  const resolveToolCall = useCallback((name: string, status: 'done' | 'error', opts?: { id?: string; result?: string; artifacts?: ToolArtifact[]; card?: Card; files?: ProducedFileRef[] }) => {
+  const resolveToolCall = useCallback((name: string, status: 'done' | 'error', opts?: { id?: string; result?: string; artifacts?: ToolArtifact[]; card?: Card; files?: ProducedFileRef[]; page?: SentPage }) => {
     setMessagesState(prev => {
       for (let i = prev.length - 1; i >= 0; i--) {
         const m = prev[i];
@@ -171,12 +191,12 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
           if (opts?.id ? t.id === opts.id : t.name === name) { hit = j; break; }
         }
         if (hit === -1) continue;
-        const tools = m.tools.map((t, j) => (j === hit ? { ...t, status, result: opts?.result, artifacts: opts?.artifacts, ...(opts?.card ? { card: opts.card } : {}), ...(opts?.files?.length ? { files: opts.files } : {}) } : t));
+        const tools = m.tools.map((t, j) => (j === hit ? { ...t, status, result: opts?.result, artifacts: opts?.artifacts, ...(opts?.card ? { card: opts.card } : {}), ...(opts?.files?.length ? { files: opts.files } : {}), ...(opts?.page ? { page: opts.page } : {}) } : t));
         const copy = [...prev];
         copy[i] = { ...m, tools };
         return copy;
       }
-      if (status !== 'error' && !opts?.artifacts?.length && !opts?.card && !opts?.files?.length) return prev;
+      if (status !== 'error' && !opts?.artifacts?.length && !opts?.card && !opts?.files?.length && !opts?.page) return prev;
       // Preserve terminal errors and artifact-bearing completions even if a
       // reconnect caused the matching `started` event to be missed.
       const chip: ToolUse = {
@@ -187,6 +207,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         artifacts: opts?.artifacts,
         ...(opts?.card ? { card: opts.card } : {}),
         ...(opts?.files?.length ? { files: opts.files } : {}),
+        ...(opts?.page ? { page: opts.page } : {}),
       };
       const last = prev[prev.length - 1];
       if (last && last.role === 'tool') {
@@ -256,6 +277,14 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
+  const markThinkingTime = useCallback((ms: number) => {
+    setMessagesState(prev => withThinkingTime(prev, ms));
+  }, []);
+
+  const markReplySaved = useCallback((saved: SavedReply) => {
+    setMessagesState(prev => withSavedReply(prev, saved));
+  }, []);
+
   const attachFilesMade = useCallback((files: ProducedFileRef[]) => {
     if (!files.length) return;
     setMessagesState(prev => {
@@ -293,6 +322,8 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       failRunningTools,
       clearMessages,
       markTurnDuration,
+      markThinkingTime,
+      markReplySaved,
       setMessages: setMessagesState,
       setAgentId,
       setIsStreaming,

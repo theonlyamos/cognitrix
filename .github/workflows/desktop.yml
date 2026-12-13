@@ -13,6 +13,7 @@ on:
     paths:
       - 'desktop/**'
       - 'cognitrix/desktop.py'
+      - 'cognitrix/self_update.py'
       - 'cognitrix/celery_worker.py'
       - 'cognitrix/computer/paired/**'
       - '.github/workflows/desktop.yml'
@@ -98,6 +99,10 @@ jobs:
           pip install . pyinstaller
 
       - name: Build UI and engine
+        env:
+          # Built into the engine so `cognitrix-engine update` checks release
+          # signatures; only when the release files get signed (below).
+          UPDATE_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && vars.TAURI_UPDATER_PUBKEY || '' }}
         run: python desktop/scripts/build_engine.py
 
       - name: Smoke-test the engine
@@ -287,11 +292,15 @@ jobs:
           uv pip install --python /opt/engine-venv/bin/python . pyinstaller
 
       - name: Build UI and engine
+        env:
+          UPDATE_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && vars.TAURI_UPDATER_PUBKEY || '' }}
         run: /opt/engine-venv/bin/python desktop/scripts/build_engine.py
 
       - name: Smoke-test the engine
         run: |
           desktop/src-tauri/engine/cognitrix-engine pair --help
+          desktop/src-tauri/engine/cognitrix-engine update --help
+          desktop/src-tauri/engine/cognitrix-engine --version
           /opt/engine-venv/bin/python desktop/scripts/smoke_engine.py
 
       - name: Pack the engine
@@ -309,20 +318,45 @@ jobs:
           if-no-files-found: error
 
   # The manylinux image has no gh, so the engine downloads are attached here.
+  # With the update signing key set they are signed like the installers
+  # (<file>.sig, minisign), and `cognitrix-engine update` checks that.
   engine-linux-release:
     name: attach engine downloads
     needs: engine-linux
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: desktop
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - uses: actions/download-artifact@v4
         with:
           pattern: cognitrix-engine-linux-*
           merge-multiple: true
+          path: engine-downloads
+      - name: Sign the engine downloads
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::notice::No update signing key is set, so the engine downloads are not signed."
+            exit 0
+          fi
+          cd desktop && npm ci --no-audit --no-fund
+          for f in ../engine-downloads/cognitrix-engine-*.tar.gz; do
+            npx tauri signer sign "$f"
+            test -s "$f.sig"
+          done
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" cognitrix-engine-*.tar.gz --clobber --repo "${{ github.repository }}"
+        run: |
+          shopt -s nullglob
+          gh release upload "${{ github.event.release.tag_name }}" engine-downloads/cognitrix-engine-*.tar.gz engine-downloads/cognitrix-engine-*.tar.gz.sig --clobber --repo "${{ github.repository }}"
 
   # Installed apps read latest.json from the newest release to learn that a
   # newer version exists. It lists the signed installers the builds attached.

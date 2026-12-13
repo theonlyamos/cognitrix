@@ -38,7 +38,7 @@ export function DeleteAppDialog({ title, folder, onCancel, onConfirm }: {
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 md:items-center"
       onMouseDown={(e) => { if (e.target === e.currentTarget && !busy) onCancel(); }}>
       <div role="alertdialog" aria-modal="true" aria-labelledby="delete-app-title" aria-describedby="delete-app-body"
-        className="w-full rounded-t-2xl border border-line bg-panel shadow-2xl md:w-[440px] md:rounded-2xl">
+        className="sheet-safe w-full rounded-t-2xl border border-line bg-panel shadow-2xl md:w-[440px] md:rounded-2xl">
         <header className="flex items-center gap-2 border-b border-line px-4 py-3">
           <h2 id="delete-app-title" className="min-w-0 flex-1 truncate text-[15px] font-semibold">{tr('ui.hostedApps.deleteAppDialog.deleteTitle', { title })}</h2>
           <button type="button" onClick={onCancel} disabled={busy} aria-label={tr('ui.hostedApps.deleteAppDialog.close')}

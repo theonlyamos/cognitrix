@@ -13,6 +13,7 @@ refused and their rows ignored.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import socket
 from pathlib import Path
@@ -415,7 +416,7 @@ async def test_commands_never_start_in_a_read_only_folder(server, tmp_path):
         await connector.stop()
 
 
-async def test_a_helper_agent_only_looks_at_the_pc(server, tmp_path):
+async def test_a_helper_agent_works_on_the_pc_unless_its_caller_only_looks(server, tmp_path):
     from cognitrix.computer.paired.turn import device_view, run_remote, tools_for
     from cognitrix.tools.base import ToolManager
     from cognitrix.tools.utils import delegated_execution_context
@@ -423,7 +424,10 @@ async def test_a_helper_agent_only_looks_at_the_pc(server, tmp_path):
     view, connector, shared = await _paired_pc(server, tmp_path)
     try:
         parent = ToolExecutionContext(user_id='u1', device=view['device_id'])
-        child = delegated_execution_context(parent)
+        working = delegated_execution_context(parent)
+        assert working.device == view['device_id'] and not working.device_read_only
+        # A caller that may only look (here: a call made with an API key) hands on no more.
+        child = delegated_execution_context(dataclasses.replace(parent, api_key_id='k1'))
         assert child.device == view['device_id'] and child.device_read_only
         token = set_execution_context(child)
         try:

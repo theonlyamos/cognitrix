@@ -1540,3 +1540,38 @@ async def test_cut_off_continuation_is_bounded(monkeypatch):
 
     await session("write a lot", agent, "cli", False, lambda *args, **kwargs: None)
     assert calls == MAX_CUTOFF_CONTINUES + 1
+
+
+@pytest.mark.asyncio
+async def test_web_turn_ends_without_waiting_for_history_compaction(monkeypatch):
+    """The summary of older turns is written after the turn ends, so the chat
+    doesn't sit on "Still working…" under a finished reply meanwhile."""
+    from cognitrix.sessions.base import Session
+
+    agent = Agent(name="A", llm=_llm(), system_prompt="sys")
+    session = Session(agent_id="web-compact")
+    later = []
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kw):
+        response = LLMResponse()
+        response.add_chunk("hello")
+        return response
+
+    async def inline_compaction(*args, **kwargs):
+        raise AssertionError("a web turn must not wait for compaction")
+
+    async def fake_save(self):
+        return self
+
+    monkeypatch.setattr(
+        "cognitrix.providers.base.LLMManager.generate_response", staticmethod(fake_generate)
+    )
+    monkeypatch.setattr(Session, "save", fake_save)
+    monkeypatch.setattr(Session, "_maybe_compact", inline_compaction)
+    monkeypatch.setattr(Session, "_compact_later", lambda self, agent: later.append(agent))
+
+    async def sink(*args, **kwargs):
+        return None
+
+    await session("hi", agent, interface="web", stream=False, output=sink)
+    assert len(later) == 1

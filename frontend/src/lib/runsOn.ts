@@ -1,13 +1,14 @@
 import { tr } from '@/lib/i18n';
 import type { SyncDevice } from '@/lib/syncDevices';
 
-/** "Runs on": which of the person's devices runs this chat's turns (cognitrix/devices/turns.py). */
+/** Which of the person's devices runs this chat's turns (cognitrix/devices/turns.py), picked in the computer chip. */
 export interface RunsOnChoice {
   /** The person's device group, this device included. */
   devices: SyncDevice[];
   /** A saved device, null to follow the sender, or undefined while the choice loads. */
   value: string | null | undefined;
-  onChange: (deviceId: string | null) => void;
+  /** One pick in the computer chip: the chat's computer and the device that runs it, saved together. */
+  onPick: (computer: string | null, deviceId: string | null) => void;
   /** Another device running a turn of this chat right now. */
   runningOn?: string | null;
   disabled?: boolean;

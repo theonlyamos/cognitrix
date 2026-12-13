@@ -8,6 +8,8 @@
 - Files git has as they are aren't copied: their text comes from git.
 - What the person changes between turns becomes part of the baseline.
 - A paired PC answers the same comparison in pieces.
+- A change git has committed since (whoever ran the commit) leaves the list,
+  and the next turn compares with the commit.
 """
 from __future__ import annotations
 
@@ -157,7 +159,6 @@ async def test_git_files_are_not_copied(db, tmp_path):
     def work():
         _bump(folder / 'main.py', 'print(2)\n')
         (folder / 'out' / 'build.txt').write_text('still ignored\n', encoding='utf-8')
-        subprocess.run(['git', 'commit', '-qam', 'two'], cwd=folder, check=True, env=env)
 
     session = await _turn(folder, work)
     data = snapshots._load('s1')
@@ -200,8 +201,8 @@ async def test_sandbox_and_read_only_turns_are_left_out(db, tmp_path):
     assert await turns.start(session, agent, 'web', ToolExecutionContext(), _folder(folder), (), True, None) is None
     assert await turns.start(session, agent, 'web', ToolExecutionContext(), _folder(folder), (), False,
                              {'id': 'd', 'read_only': True}) is None
-    from cognitrix.common.folders import normalize_folders
-    ro = list(normalize_folders([{'path': str(folder), 'access': 'read', 'primary': True}], validate=False))
+    from cognitrix.common.folders import READ, Folder
+    ro = [Folder(str(folder), READ, 'proj', True)]  # a turn that may only look
     assert await turns.start(session, agent, 'web', ToolExecutionContext(), ro, (), False, None) is None
 
 
@@ -365,3 +366,153 @@ def test_cloud_only_files_are_noted_not_opened(tmp_path, monkeypatch):
     # Known to exist (so putting a change back never deletes it), text unknown.
     assert entry[2] == snapshots.UNKEPT
     assert not list((tmp_path / 'history' / 'blobs').glob('*/*'))
+
+
+GIT_ENV = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t', 'GIT_COMMITTER_NAME': 't',
+           'GIT_COMMITTER_EMAIL': 't@t'}
+
+
+def _git(folder, *args):
+    subprocess.run(['git', *args], cwd=folder, check=True, env=GIT_ENV, capture_output=True)
+
+
+def _repo(tmp_path, files):
+    folder = tmp_path / 'repo'
+    folder.mkdir()
+    for name, text in files.items():
+        (folder / name).write_text(text, encoding='utf-8')
+    _git(folder, 'init', '-q')
+    _git(folder, 'add', '.')
+    _git(folder, 'commit', '-qm', 'one')
+    return folder
+
+
+@pytest.mark.skipif(not shutil.which('git'), reason='needs git')
+async def test_committed_changes_leave_the_list(db, tmp_path):
+    folder = _repo(tmp_path, {'a.py': 'a = 1\n', 'b.py': 'b = 1\n', 'gone.py': 'x\n'})
+    (folder / '.gitignore').write_text('secret.txt\n', encoding='utf-8')
+
+    def work():
+        _bump(folder / 'a.py', 'a = 2\n')
+        _bump(folder / 'b.py', 'b = 2\n')
+        (folder / 'new.py').write_text('n = 1\n', encoding='utf-8')
+        (folder / 'secret.txt').write_text('s\n', encoding='utf-8')
+        (folder / 'gone.py').unlink()
+
+    session = await _turn(folder, work)
+    assert set(_files(await service.chat_changes(session))) == {'a.py', 'b.py', 'new.py', 'gone.py'}
+
+    # The agent (or the person) commits some of it: those leave the list.
+    _git(folder, 'add', 'a.py', 'new.py', 'gone.py')
+    _git(folder, 'commit', '-qm', 'two')
+    _git(folder, 'add', 'b.py')   # staged, not committed: still waiting
+    assert set(_files(await service.chat_changes(session))) == {'b.py'}
+
+    # The next turn compares with the commit, not with the chat's first look.
+    await _turn(folder, lambda: _bump(folder / 'a.py', 'a = 3\n'))
+    files = _files(await service.chat_changes(session))
+    assert set(files) == {'a.py', 'b.py'}
+    assert [ln for h in files['a.py']['hunks'] for ln in h['lines'] if ln[0] != ' '] == [['-', 'a = 2'], ['+', 'a = 3']]
+
+
+@pytest.mark.skipif(not shutil.which('git'), reason='needs git')
+async def test_write_edit_changes_committed_in_the_turn_leave_the_list(db, tmp_path):
+    from cognitrix.file_changes.models import FileChange
+    folder = _repo(tmp_path, {'a.py': 'a = 1\n'})
+    outside = tmp_path / 'loose.txt'
+    outside.write_text('x\n', encoding='utf-8')
+    for path, before, after in ((folder / 'a.py', 'a = 1\n', 'a = 2\n'), (outside, 'x\n', 'y\n')):
+        path.write_text(after, encoding='utf-8')
+        await FileChange(session_id='s1', path=str(path), before=before, after=after).save()
+    _git(folder, 'commit', '-qam', 'two')
+    session = _session(folder)
+    files = {f['full_path'] for src in (await service.chat_changes(session))['sources'] for f in src['files']}
+    assert files == {str(outside)}   # not in a repository: never counts as committed
+
+
+@pytest.mark.skipif(not shutil.which('git'), reason='needs git')
+async def test_paired_pc_drops_committed_changes(db, tmp_path, monkeypatch):
+    from cognitrix.file_changes.models import FileChange
+    folder = _repo(tmp_path, {'a.txt': 'one\n', 'b.txt': 'one\n'})
+    calls = []
+
+    async def fake_hub_call(device_id, name, args, **kwargs):
+        import json
+        calls.append((device_id, args['action'], kwargs['ctx']['session_id']))
+        return json.dumps(snapshots.pc_call(args, [str(folder)], kwargs['ctx']['session_id']))
+
+    from cognitrix.computer.paired.hub import hub
+    monkeypatch.setattr(hub, 'call', fake_hub_call)
+    monkeypatch.setattr('cognitrix.computer.paired.turn._project_folders', lambda: {})
+    for name in ('a.txt', 'b.txt'):
+        (folder / name).write_text('two\n', encoding='utf-8')
+        await FileChange(session_id='s1', location='pc', device_id='dev1', path=str(folder / name),
+                         before='one\n', after='two\n').save()
+    _git(folder, 'commit', '-qm', 'two', '--', 'a.txt')
+    await service.chat_changes(_session(folder))
+    rows = await FileChange.find({'session_id': 's1'})
+    assert [r.path for r in rows] == [str(folder / 'b.txt')]
+    assert calls == [('dev1', 'committed', 's1')]
+
+
+def test_pc_only_checks_shared_folders(tmp_path):
+    folder = _repo(tmp_path, {'a.txt': 'one\n'})
+    assert snapshots.pc_call({'action': 'committed', 'paths': [str(folder / 'a.txt')]}, [str(tmp_path / 'other')],
+                             'c1') == {'paths': []}
+    assert snapshots.pc_call({'action': 'committed', 'paths': [str(folder / 'a.txt')]}, [str(folder)],
+                             'c1') == {'paths': [str(folder / 'a.txt')]}
+
+
+async def test_sandbox_commits_stay_listed_until_copied_back(db, tmp_path, monkeypatch):
+    ran = []
+
+    class FakeWork:
+        quiet = False
+
+        def project_for(self, folder, copy=True):
+            return 'proj'
+
+        def changes(self, name, patch=True):
+            return {'path': '/home/agent/work/proj', 'source': '/me/proj',
+                    'files': [{'path': p, 'status': 'modified', 'added': 1, 'removed': 1}
+                              for p in ('a.py', 'b.py', 'c.py')], 'patch': ''}
+
+        def run(self, command, cwd=None, timeout=120, **kw):
+            ran.append((self.quiet, cwd))
+            return {'exit_code': 0, 'output': f'a.py\nb.py\n{service._COMMIT_MARK}\n M b.py\n'}
+
+    monkeypatch.setattr(service, '_sandbox_work', lambda session: FakeWork())
+    folder = tmp_path / 'proj'
+    folder.mkdir()
+    [src] = (await service.chat_changes(_session(folder)))['sources']
+    # Committed in the sandbox isn't on the computer yet: still listed, marked.
+    assert [(f['path'], f['committed']) for f in src['files']] == [('a.py', True), ('b.py', False), ('c.py', False)]
+    assert ran == [(True, '/home/agent/work/proj')]
+
+
+
+def test_several_folders_are_listed_side_by_side(tmp_path, monkeypatch):
+    # The end of every turn waits for this listing: two big repositories
+    # took their git time one after the other.
+    import threading
+    import time
+
+    a, b = tmp_path / 'a', tmp_path / 'b'
+    a.mkdir()
+    b.mkdir()
+    (a / 'one.txt').write_text('1', encoding='utf-8')
+    (b / 'two.txt').write_text('2', encoding='utf-8')
+    real = snapshots.list_folder
+    inside = []
+    both = threading.Barrier(2, timeout=5)
+
+    def slow(root, listing, refs=False):
+        inside.append(root)
+        both.wait()  # only passes when both folders are being listed at once
+        time.sleep(0.05)
+        real(root, listing, refs)
+
+    monkeypatch.setattr(snapshots, 'list_folder', slow)
+    listing = snapshots._listing([str(a), str(b)])
+    assert sorted(os.path.basename(p) for p in listing.files) == ['one.txt', 'two.txt']
+    assert listing.full

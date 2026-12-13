@@ -642,6 +642,19 @@ def effective_turn_llm(llm: Any) -> Any:
     return llm
 
 
+def check_pick(provider: Any, model: Any) -> None:
+    """ValueError unless provider/model could be picked for a chat at all
+    (whether this device can run it is build_turn_llm's question)."""
+    from cognitrix.providers.harness import is_harness
+
+    provider = str(provider or '').strip().lower()
+    model = str(model or '').strip()
+    if provider not in CHAT_MODEL_PROVIDERS and not is_harness(provider):
+        raise ValueError(f'{provider or "That provider"} can not be picked for a chat.')
+    if not model or len(model) > 200:
+        raise ValueError('Pick a model.')
+
+
 def build_turn_llm(base: 'LLM', provider: str, model: str) -> 'LLM':
     """The LLM for a turn that runs on another provider/model than the agent's.
 
@@ -674,6 +687,14 @@ def build_turn_llm(base: 'LLM', provider: str, model: str) -> 'LLM':
         backup_provider=base.backup_provider,
         backup_model=base.backup_model,
     )
+
+
+_THINK_BLOCK = re.compile(r'<think>.*?(?:</think>|$)\s*', re.DOTALL)
+
+
+def strip_thinking(text: str) -> str:
+    """``text`` without its <think>...</think> blocks (an unclosed one runs to the end)."""
+    return _THINK_BLOCK.sub('', text).strip()
 
 
 def normalize_reasoning_effort(value: Any) -> str:
@@ -1105,6 +1126,11 @@ class LLMManager:
             elif msg_type in ('text', 'summary', 'progress_summary', 'media_context'):
                 # Summaries and turn-local media instructions are text messages
                 # with distinct internal types so context shaping can preserve them.
+                if role == 'assistant' and isinstance(content, str) and '<think>' in content:
+                    # Thinking shown in the chat (some replies carry it inline) is
+                    # never sent back: only the answer, whichever model reads it
+                    # next (the chat may have moved to another provider).
+                    content = strip_thinking(content)
                 msg = {'role': role, 'content': content}
                 # Add tool_call_id for tool role messages (OpenAI format)
                 if role == 'tool' and tool_call_id:
@@ -1395,10 +1421,11 @@ class LLMManager:
 
     @staticmethod
     async def _handle_streaming_response(client: AsyncOpenAI, params: dict[str, Any]):
+        # Read by the error path too: a failure inside a thinking block closes it first.
+        in_reasoning = False
         try:
             stream = await _create_with_retry(client, params)
             response = LLMResponse()
-            in_reasoning = False
             finish_reason = None
             # Accumulate partial tool calls by index for streaming
             tool_call_accum: dict[int, dict[str, Any]] = {}
@@ -1441,11 +1468,22 @@ class LLMManager:
                         tool_call_accum[idx]['tool_call_id'] = tc_id
                 if reasoning:
                     response.add_reasoning_chunk(reasoning)
+                if delta_tc:
+                    # Thinking ends where the first tool call starts (after the
+                    # reasoning in this same delta, if any, has started the clock).
+                    response.end_reasoning()
+                if reasoning:
                     if not in_reasoning:
                         response.current_chunk = '<think>' + reasoning
                         in_reasoning = True
                     else:
                         response.current_chunk = reasoning
+                    yield response
+                if delta_tc and in_reasoning and not content:
+                    # A tool call ended the thinking: close the block now, so
+                    # the chat stops counting while its arguments stream in.
+                    response.current_chunk = '\n</think>\n'
+                    in_reasoning = False
                     yield response
                 if content:
                     emit_chunk = content
@@ -1494,8 +1532,9 @@ class LLMManager:
             msg = f"Streaming error: {str(e)}"
             err = LLMResponse(llm_response=msg, error=msg)
             # Streaming consumers print current_chunk — without it the error
-            # is invisible to the user.
-            err.current_chunk = msg
+            # is invisible to the user. Outside any open thinking block, so
+            # the chat shows it as the reply, not folded into the thought.
+            err.current_chunk = ('\n</think>\n' if in_reasoning else '') + msg
             yield err
 
     @staticmethod
@@ -1525,8 +1564,9 @@ class LLMManager:
             llm_resp = LLMResponse()
             llm_resp.finish_reason = finish_reason
             if reasoning:
-                llm_resp.add_reasoning_chunk(reasoning)
+                llm_resp.add_whole_reasoning(reasoning)
                 llm_resp.add_chunk(f'<think>{reasoning}</think>\n\n{content}')
+                llm_resp.thinking_embedded = True
             else:
                 llm_resp.add_chunk(content)
             if native_tool_calls:

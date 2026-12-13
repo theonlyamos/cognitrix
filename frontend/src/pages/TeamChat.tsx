@@ -14,6 +14,7 @@ import { composerBtn, composerIconBtn } from '@/components/composerStyles';
 import { ACCEPT_ATTR, checkFiles, type Attachment } from '@/lib/chatAttachments';
 import type { ChatMessage, ToolArtifact } from '@/context/SessionContext';
 import { parseChatEntries, toChatMessages, type BackendChatEntry } from '@/lib/transcript';
+import { parseSavedReply, withSavedReply, withThinkingTime } from '@/lib/savedReply';
 import { cn } from '@/lib/utils';
 import { getSendKey, isSendKey } from '@/lib/preferences';
 import { SendKeyHint } from '@/components/SendKeyHint';
@@ -271,11 +272,21 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
         setMessages((prev) => [...prev, { id: newId(), role: 'assistant', content: '', speaker: name }]);
         break;
       }
+      case 'thinking_time': {
+        const ms = (event as { ms?: unknown }).ms;
+        if (typeof ms === 'number') setMessages((prev) => withThinkingTime(prev, ms));
+        break;
+      }
+      case 'reply_saved': {
+        const saved = parseSavedReply(event as { words?: unknown; thinking?: unknown; ms?: unknown });
+        if (saved) setMessages((prev) => withSavedReply(prev, saved, speakerRef.current || undefined));
+        break;
+      }
       case 'generate':
         if (!event.content) break;
         setMessages((prev) => {
           const last = prev[prev.length - 1];
-          if (last?.role === 'assistant') {
+          if (last?.role === 'assistant' && !last.closed) {
             return [...prev.slice(0, -1), { ...last, content: last.content + event.content }];
           }
           return [...prev, { id: newId(), role: 'assistant', content: event.content || '', speaker: speakerRef.current || undefined }];

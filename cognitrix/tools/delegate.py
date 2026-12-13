@@ -11,8 +11,12 @@ to choose between five tools and every saved agent each time:
 3. a temporary worker made for this job (a swarm of one, PR #284 worker
    spec): its model is picked from the job's kind, its tools from ``needs``.
 
-No new engine: a saved agent runs through Call Agent (wait or handoff, with
-share_folders), a temporary worker through Spawn Workers. Stop, token caps,
+It is the one way to hand work over. The older tools are its engines and stay
+as other names for one release: a saved agent runs through Call Agent (wait or
+handoff), a temporary worker or a list of ``parts`` through Spawn Workers, mode
+"chat" through Start Chat, ``device`` through Run On Device and ``project``
+through Start Project Chat. Either way the helper works in the
+caller's folders, project and computer, with the caller's access. Stop, token caps,
 report-back and the chat cards work as they do there. Helpers never get
 Delegate themselves (swarms/tool_sets.LEAD_ONLY), so work never fans out more
 than one level from the person's assistant.
@@ -26,7 +30,7 @@ from cognitrix.swarms.tool_sets import BUNDLES
 from cognitrix.tools.tool import tool
 from cognitrix.tools.utils import ToolOutcome, current_execution_context
 
-MODES = ('wait', 'handoff')
+MODES = ('wait', 'handoff', 'chat')
 KINDS = ('research', 'extract', 'code', 'review', 'write', 'vision', 'reason')
 # Tool sets a job may need (swarms/tool_sets.BUNDLES); "edit" means it changes files.
 NEED_WORDS = tuple(sorted(BUNDLES))
@@ -124,6 +128,71 @@ async def _call_agent(**kw: Any) -> Any:
     return await call_agent.run(**kw)
 
 
+async def _start_chat(**kw: Any) -> Any:
+    from cognitrix.tools.chats import start_chat
+
+    return await start_chat.run(**kw)
+
+
+async def _run_on_device(**kw: Any) -> Any:
+    from cognitrix.tools.chats import run_on_device
+
+    return await run_on_device.run(**kw)
+
+
+async def _start_project_chat(**kw: Any) -> Any:
+    from cognitrix.tools.projects import start_project_chat
+
+    return await start_project_chat.run(**kw)
+
+
+def clean_parts(parts: list[Any] | str | None, needs: list[str], kind: str, model: str, effort: str,
+                agent: str = '') -> list[dict]:
+    """``parts`` as Spawn Workers' worker list: a part is a brief (text) or a
+    worker object; the call's needs, kind, model and effort fill what a part
+    leaves out."""
+    if isinstance(parts, str):
+        parts = [p.strip() for p in parts.split('\n') if p.strip()]
+    out: list[dict] = []
+    for index, part in enumerate(parts or [], start=1):
+        worker = dict(part) if isinstance(part, dict) else {'brief': str(part or '').strip()}
+        worker['brief'] = str(worker.get('brief') or worker.get('job') or '').strip()
+        worker.pop('job', None)
+        if not worker['brief']:
+            continue
+        worker.setdefault('name', f'part {index}')
+        own = clean_needs(worker.get('needs') or worker.get('tools'))
+        worker.pop('needs', None)
+        tools = own or needs
+        if tools:
+            worker['tools'] = tools
+        if str(worker.get('agent') or '').strip():
+            worker['role'] = str(worker.pop('agent')).strip()
+        elif agent and not worker.get('role'):
+            worker['role'] = agent  # the call's agent does every part that names none
+        worker.pop('agent', None)
+        worker.setdefault('kind', kind_for(tools, kind))
+        worker.setdefault('may_edit', any(n in ('edit', 'code') for n in tools))
+        if model:
+            worker.setdefault('model', model)
+        if effort:
+            worker.setdefault('effort', effort)
+        out.append(worker)
+    return out
+
+
+def _text(result: Any) -> Any:
+    return result.text if isinstance(result, ToolOutcome) else getattr(result, 'content', result)
+
+
+def _failed(result: Any) -> ToolOutcome | None:
+    """The engine's failure, to hand back as it is."""
+    outcome = result if isinstance(result, ToolOutcome) else getattr(result, 'outcome', None)
+    if isinstance(outcome, ToolOutcome) and outcome.status != 'success':
+        return outcome
+    return None
+
+
 async def _spawn_workers(**kw: Any) -> Any:
     import importlib
 
@@ -141,8 +210,9 @@ async def _visible_agents(user_id: str | None) -> list[Any]:
 
 @tool(category='system', retryable=False, max_attempts=1, occupies_execution_slot=False,
       supported_interfaces=['web', 'ws', 'task', 'cli'])
-async def delegate(job: str, needs: list[str] | None = None, agent: str = '', mode: str = 'handoff',
+async def delegate(job: str = '', needs: list[str] | None = None, agent: str = '', mode: str = 'handoff',
                    share_folders: list[str] | None = None, kind: str = '', model: str = '', effort: str = '',
+                   parts: list[Any] | None = None, device: str = '', project: str = '',
                    *, interface: str = 'task', parent=None):
     """Hand a job to the helper with the right tools, instead of doing it yourself. Use it for every doing job:
     changing files or code, running commands or tests, browsing or using a computer, building something, writing a
@@ -155,25 +225,46 @@ async def delegate(job: str, needs: list[str] | None = None, agent: str = '', mo
     known so far, exactly what to send back, and what it must not do. Run independent jobs at the same time (several
     Delegate calls in one turn); order dependent ones. After handing jobs off, tell the person what is running and end
     your turn: each answer arrives in this chat as a new message. Check what comes back before passing it on.
-    Delegate a quick look-up you need before you can go on with mode "wait". For three or more similar parts, Spawn
-    Workers is cheaper than one Delegate per part. Inside a task run there are no helpers: do the job yourself.
+    Delegate a quick look-up you need before you can go on with mode "wait". Inside a task run there are no helpers:
+    do the job yourself.
+
+    Every helper works where you work (your folders, your sandbox computer or the person's paired computer, your
+    project) and can change files and run commands there, exactly as you can. Nothing needs sharing first.
+
+    Delegate is the one way to hand work over:
+    - one job: `job` (and `agent` to name who does it).
+    - a job with several parts that can run at the same time: `parts`, a list of briefs (or objects with brief,
+      name, agent, needs, kind, model, depends_on). You get one combined report. `job` is then the short name of
+      the whole thing.
+    - a separate conversation the person can open, that you can keep talking to with Message Chat: mode "chat".
+    - work on another of the person's devices: `device` (its name). Call with only device="?" to list them.
+    - work inside a project, with its folders, instructions and memory: `project` (its name).
 
     Args:
         job (str): The whole brief: goal, folders and files, what is known, what to send back, what not to do
         needs (list[str]): What the job needs: tool sets (read, web, edit, code, computer, browser, knowledge, artifacts, media), "app:<connected app>", or tool names
         agent (str): A saved agent's name to give the job to; leave empty to let Delegate pick
-        mode (str): 'handoff' (default: the answer comes back into this chat later) or 'wait' (the answer is this tool's result; for a quick job you need before going on)
-        share_folders (list[str]): Folders the helper may change and run commands in: paths or names of your read & write folders, 'primary' or 'all'. Needed for any job that changes files
+        mode (str): 'handoff' (default: the answer comes back into this chat later), 'wait' (the answer is this tool's result; for a quick job you need before going on) or 'chat' (a chat of its own in the person's chat list; its reply comes back here and you can answer it with Message Chat)
+        share_folders (list[str]): No longer needed: the helper always works in your folders, with your access
         kind (str): For a temporary worker: research, extract, code, review, write, vision or reason (picks its model); worked out from needs when empty
         model (str): For a temporary worker: "auto", "small", "medium", "large" or "provider/model"; empty picks from kind
         effort (str): For a temporary worker: auto, low, medium, high or xhigh
+        parts (list): Several parts to run at the same time, each a brief or an object; one combined report comes back
+        device (str): Another of the person's devices to do the job on (name or id); "?" lists them
+        project (str): A project (name or id) to do the job in
 
     Returns:
         str: Who got the job and the answer (wait), or that it was handed off
     """
     authority = current_execution_context()
     job = str(job or '').strip()
-    if not job:
+    device = str(device or '').strip()
+    project = str(project or '').strip()
+    if device == '?' or (device and not job):
+        listed = await _run_on_device(task='', device='', parent=parent)
+        return _failed(listed) or _text(listed)
+    part_list = clean_parts(parts, clean_needs(needs), kind, model, effort, str(agent or '').strip())
+    if not job and not part_list:
         return ToolOutcome.failure('job_required', 'Write the job the helper should do: it sees nothing else.')
     if authority.run_id is not None:
         return ToolOutcome.failure(
@@ -182,10 +273,29 @@ async def delegate(job: str, needs: list[str] | None = None, agent: str = '', mo
     if mode == 'handover':
         mode = 'handoff'
     if mode not in MODES:
-        return ToolOutcome.failure('invalid_mode', "mode must be 'handoff' or 'wait'")
+        return ToolOutcome.failure('invalid_mode', "mode must be 'handoff', 'wait' or 'chat'")
     needs_list = clean_needs(needs)
-    folders = [str(f) for f in share_folders or [] if str(f or '').strip()]
-    changes = bool(folders) or any(n in ('edit', 'code') for n in needs_list)
+    if project:
+        result = await _start_project_chat(project=project, message=job, agent=str(agent or '').strip(),
+                                           parent=parent)
+        return _failed(result) or f'Delegated into the project.\n\n{_text(result)}'
+    if device:
+        result = await _run_on_device(task=job, device=device, agent=str(agent or '').strip(), parent=parent)
+        return _failed(result) or f'Delegated to that device.\n\n{_text(result)}'
+    if part_list:
+        result = await _spawn_workers(workers=part_list, title=_title(job or part_list[0]['brief']), parent=parent)
+        if _failed(result):
+            return _failed(result)
+        waits = (' (mode "wait" does not apply to parts: they run in the background.)' if mode == 'wait' else '')
+        return (f'Delegated: {len(part_list)} parts are running at the same time. One combined report arrives in '
+                f'this chat when they finish.{waits}\n\n{_text(result)}')
+    if mode == 'chat':
+        result = await _start_chat(message=job, agent=str(agent or '').strip(), parent=parent)
+        return _failed(result) or f'Delegated to a chat of its own.\n\n{_text(result)}'
+    # A job that changes files gets a medium coding model and a copy of its
+    # own when it shares a repository with other workers. Every helper may
+    # change files either way.
+    changes = bool(share_folders) or any(n in ('edit', 'code') for n in needs_list)
     me = str(getattr(parent, 'id', '') or '')
 
     helper = None
@@ -196,8 +306,7 @@ async def delegate(job: str, needs: list[str] | None = None, agent: str = '', mo
         helper_name = str(helper.name) if helper is not None else ''
 
     if helper_name:
-        result = await _call_agent(name=helper_name, task=job, mode=mode, share_folders=folders or None,
-                                      interface=interface, parent=parent)
+        result = await _call_agent(name=helper_name, task=job, mode=mode, interface=interface, parent=parent)
         content = getattr(result, 'content', result)
         how = 'handed off to' if mode == 'handoff' else 'done by'
         return f'Delegated: {how} {helper_name}.\n\n{content}'
@@ -210,25 +319,7 @@ async def delegate(job: str, needs: list[str] | None = None, agent: str = '', mo
         worker['model'] = model
     if effort:
         worker['effort'] = effort
-    token = None
-    if folders:
-        # The same sharing rule as Call Agent: the worker may change the
-        # folders named here, and only read the caller's others.
-        import dataclasses
-
-        from cognitrix.tools.misc import _shared_folders
-        from cognitrix.tools.utils import reset_execution_context, set_execution_context
-
-        share, why_not = _shared_folders(authority, folders)
-        if share is None:
-            return ToolOutcome.failure('cannot_share', f"Can't share those folders: {why_not or 'none of them are yours to change'}.")
-        if share.folders and not share.device:
-            token = set_execution_context(dataclasses.replace(authority, folders=tuple(share.folders)))
-    try:
-        result = await _spawn_workers(workers=[worker], title=_title(job), parent=parent)
-    finally:
-        if token is not None:
-            reset_execution_context(token)
+    result = await _spawn_workers(workers=[worker], title=_title(job), parent=parent)
     if mode == 'wait':
         note = ('Delegated to a temporary worker. It works in the background, so its answer arrives in this chat '
                 'when it is done, not as this result.')

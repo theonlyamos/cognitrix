@@ -184,9 +184,17 @@ def _session_summary(session: Session) -> dict:
     }
 
 
+def is_arena_chat(session: Any) -> bool:
+    started_by = getattr(session, 'started_by', None)
+    return isinstance(started_by, dict) and bool(started_by.get('arena_id'))
+
+
 def _started_by(session: Session) -> dict | None:
     """Which agent started this chat, if one did (see sessions/agent_chats.py)."""
     started_by = getattr(session, 'started_by', None)
+    if isinstance(started_by, dict) and started_by.get('arena_id'):
+        # An Arena contender's chat: kept out of chat lists and search (it opens from its match).
+        return {'agent_id': '', 'agent_name': 'Arena', 'session_id': None, 'arena_id': str(started_by['arena_id'])}
     if not isinstance(started_by, dict) or not started_by.get('agent_id'):
         return None
     return {
@@ -345,7 +353,8 @@ async def _owned_sessions(
 @sessions_api.get('')
 async def get_all_sessions(ctx: AuthContext = Depends(get_auth_context)):
     sessions = await _visible_remote_sessions(list(await Session.all()), ctx)
-    return JSONResponse([session.json() for session in sessions if not getattr(session, 'incognito', False)])
+    return JSONResponse([session.json() for session in sessions
+                         if not getattr(session, 'incognito', False) and not is_arena_chat(session)])
 
 
 @sessions_api.post('')
@@ -467,8 +476,9 @@ async def all_chats(ctx: AuthContext = Depends(get_auth_context)):
         binding = bindings.get(row.session_id)
         if binding is None or not ctx.agent_allowed(binding.agent_id):
             continue
-        if (row.started_by or {}).get('swarm_id'):
+        if (row.started_by or {}).get('swarm_id') or (row.started_by or {}).get('arena_id'):
             # A swarm can have dozens of workers; their chats open from its card.
+            # Arena contenders' chats open from the match (names stay hidden until a vote).
             continue
         chats.append({
             'id': row.session_id,
@@ -521,6 +531,8 @@ async def search_chats(q: str = '', ctx: AuthContext = Depends(get_auth_context)
     hits: list[tuple[int, str, dict[str, Any]]] = []
     for session in await _owned_sessions(ctx):
         if session.task_id or session.run_id or session.group_chat or getattr(session, 'incognito', False):
+            continue
+        if is_arena_chat(session):
             continue
         summary = _session_summary(session)
         title_hits = len(words & _words(summary['title']))
@@ -1023,6 +1035,23 @@ async def get_chat(
     return JSONResponse(session.chat)
 
 
+@sessions_api.get('/{session_id}/model')
+async def get_chat_model(
+    session_id: str,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    """The chat's model for the chat box picker: {provider, model} when it
+    isn't the agent's own, {} when it is, null when the chat never set one
+    (the browser's remembered pick stands)."""
+    _, session = await _load_authorized_session(session_id, ctx)
+    value = getattr(session, 'chat_model', None)
+    if not isinstance(value, dict):
+        return JSONResponse({'chat_model': None})
+    if not value.get('provider') or not value.get('model'):
+        return JSONResponse({'chat_model': {}})
+    return JSONResponse({'chat_model': {'provider': str(value['provider']), 'model': str(value['model'])}})
+
+
 @sessions_api.get('/{session_id}/usage')
 async def get_chat_usage(
     session_id: str,
@@ -1272,6 +1301,8 @@ async def _agent_chat_rows(agent_id: str, ctx: AuthContext) -> list[dict[str, An
         if row.agent_id and row.agent_id != str(agent_id):
             # The session names another agent than its binding: not this list's.
             continue
+        if (row.started_by or {}).get('arena_id'):
+            continue  # an Arena contender's chat opens from its match
         chats.append({
             'id': row.session_id,
             'title': row.custom_title or row.title,

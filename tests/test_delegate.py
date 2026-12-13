@@ -84,7 +84,8 @@ async def test_delegate_hands_to_the_fitting_saved_agent(calls):
     assert 'Coder' in text and 'helper answer' in text
     assert calls['call_agent']['name'] == 'Coder'
     assert calls['call_agent']['mode'] == 'handoff'
-    assert calls['call_agent']['share_folders'] == ['primary']
+    # Nothing is shared: the helper works in the caller's folders as it is.
+    assert 'share_folders' not in calls['call_agent']
 
 
 async def test_delegate_makes_a_temporary_worker_when_nobody_fits(calls):
@@ -158,7 +159,7 @@ def test_new_prompt_says_look_yourself_hand_over_the_doing():
     assert upgraded_default_prompt(previous) == prompt
 
 
-async def test_temporary_worker_only_changes_the_shared_folders(calls, monkeypatch, tmp_path):
+async def test_temporary_worker_works_in_the_callers_folders(calls, monkeypatch, tmp_path):
     import importlib
 
     from cognitrix.common.folders import Folder
@@ -170,12 +171,13 @@ async def test_temporary_worker_only_changes_the_shared_folders(calls, monkeypat
     )
 
     mod = importlib.import_module('cognitrix.tools.delegate')
-    home, project = tmp_path / 'home', tmp_path / 'home' / 'project'
-    project.mkdir(parents=True)
+    home = tmp_path / 'home'
+    home.mkdir()
     seen = {}
 
     async def spawn(**kw):
         seen['folders'] = current_execution_context().folders
+        seen['workers'] = kw['workers']
         return SimpleNamespace(content='swarm started')
 
     monkeypatch.setattr(mod, '_spawn_workers', spawn)
@@ -183,11 +185,51 @@ async def test_temporary_worker_only_changes_the_shared_folders(calls, monkeypat
         user_id='u1', folders=(Folder(str(home), 'write', 'Home', True),)))
     try:
         await _delegate(job='Translate the readme here. Send back the file name.', needs=['edit'],
-                        share_folders=[str(project)], parent=_agent('Main'))
-        # The caller's own turn is unchanged afterwards.
-        assert [f.writable for f in current_execution_context().folders] == [True]
+                        parent=_agent('Main'))
     finally:
         reset_execution_context(token)
-    writable = [str(f.root) for f in seen['folders'] if f.writable]
-    assert writable == [str(project.resolve())]
-    assert any(not f.writable and str(f.root) == str(home.resolve()) for f in seen['folders'])
+    assert [(str(f.root), f.writable) for f in seen['folders']] == [(str(home.resolve()), True)]
+    assert seen['workers'][0]['may_edit'] is True
+
+
+async def test_parts_become_one_swarm(calls):
+    text = await _delegate(job='Ship the export feature', needs=['code'], parent=_agent('Main'), parts=[
+        'Write the exporter in src/export.py',
+        {'brief': 'Write its tests', 'agent': 'Coder', 'depends_on': ['part 1']},
+        '',
+    ])
+    assert '2 parts' in text and 'swarm started' in text
+    first, second = calls['spawn']['workers']
+    assert first == {'brief': 'Write the exporter in src/export.py', 'name': 'part 1', 'tools': ['code'],
+                     'kind': 'code', 'may_edit': True}
+    assert second['role'] == 'Coder' and second['depends_on'] == ['part 1'] and 'agent' not in second
+    assert calls['spawn']['title'] == 'Ship the export feature'
+    assert 'call_agent' not in calls
+
+
+async def test_chat_device_and_project_go_to_their_engines(calls, monkeypatch):
+    import importlib
+
+    mod = importlib.import_module('cognitrix.tools.delegate')
+    seen = {}
+
+    def engine(name):
+        async def run(**kw):
+            seen[name] = kw
+            return SimpleNamespace(content=f'{name} ok')
+        return run
+
+    for name in ('_start_chat', '_run_on_device', '_start_project_chat'):
+        monkeypatch.setattr(mod, name, engine(name))
+    main = _agent('Main')
+
+    assert 'chat of its own' in await _delegate(job='Plan the launch with me', mode='chat', agent='Researcher',
+                                                 parent=main)
+    assert seen['_start_chat'] == {'message': 'Plan the launch with me', 'agent': 'Researcher', 'parent': main}
+    assert 'that device' in await _delegate(job='Build the installer', device='Home PC', parent=main)
+    assert seen['_run_on_device']['device'] == 'Home PC' and seen['_run_on_device']['task'] == 'Build the installer'
+    assert await _delegate(device='?', parent=main) == '_run_on_device ok'
+    assert seen['_run_on_device'] == {'task': '', 'device': '', 'parent': main}
+    assert 'into the project' in await _delegate(job='Fix the login bug', project='Website', parent=main)
+    assert seen['_start_project_chat']['project'] == 'Website'
+    assert not calls

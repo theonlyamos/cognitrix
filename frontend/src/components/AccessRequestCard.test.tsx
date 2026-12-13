@@ -51,7 +51,7 @@ describe('AccessRequestCard', () => {
     expect(screen.getByText('Folder request')).toBeInTheDocument();
     expect(screen.getByText(/Ada wants to read/)).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Allow once' }));
-    await userEvent.click(screen.getByRole('button', { name: 'Add to this chat (read only)' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Add to this chat' }));
     await userEvent.click(screen.getByRole('button', { name: 'Deny' }));
     expect(onAnswer.mock.calls).toEqual([['once'], ['chat'], [null]]);
     expect(screen.queryByRole('button', { name: /Add to Ada/ })).not.toBeInTheDocument();

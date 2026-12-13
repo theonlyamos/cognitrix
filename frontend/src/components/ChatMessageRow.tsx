@@ -1,4 +1,5 @@
 import { lazy, memo, Suspense, useState } from 'react';
+import { BookmarkPlus, Check, Copy, GitBranch, LoaderCircle, Pencil, RefreshCw, Volume2, VolumeOff } from 'lucide-react';
 import { ArtifactPreview } from '@/components/ArtifactPreview';
 import { AnsweredQuestions, answeredSummary } from '@/components/AnsweredQuestions';
 import { ArtifactCard } from '@/components/artifacts/ArtifactCard';
@@ -24,6 +25,8 @@ import { speakText, stopSpeaking, useSpeechState } from '@/lib/speech';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 import { fmtFullTime, fmtTime, fmtTook } from '@/lib/messageTime';
+import { ThinkingBlock, thinkingText } from '@/components/ThinkingBlock';
+import { thinkBlocks, thinkingLive } from '@/lib/savedReply';
 
 const MarkdownMessage = lazy(() => import('@/components/MarkdownMessage'));
 
@@ -55,7 +58,8 @@ interface ChatMessageRowProps {
   onPlaybook?: () => void;
   /** Say yes to the "Next step: …" a reply ends with (the latest reply only). */
   onNextStep?: (step: string) => void;
-  /** Tool call ids (comma separated) whose page card a later version in the same turn replaces. */
+  /** Tool call ids (comma separated) whose card a later one in the same turn replaces: a page
+   *  published again, or a page in the person's browser looked at again. */
   supersededCards?: string;
 }
 
@@ -73,50 +77,13 @@ function UserText({ content }: { content: string }) {
 }
 
 const actionClass =
-  'min-h-11 px-1 font-mono text-[10.5px] text-fg-dim transition-colors hover:text-fg md:min-h-0';
+  'inline-flex min-h-11 min-w-11 items-center justify-center rounded-md text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg focus-visible:text-fg md:min-h-0 md:min-w-0 md:p-1';
+const iconProps = { size: 14, strokeWidth: 1.75, 'aria-hidden': true } as const;
 
 /** Reasoning the model streamed inside <think> tags is not part of the answer. */
 export const withoutThinking = (text: string) =>
   // A block still being streamed has no closing tag yet: hide it to the end.
   text.replace(/<think>[\s\S]*?<\/think>/g, '').replace(/<think>[\s\S]*$/, '').trim();
-
-/** The model's reasoning (the text inside its <think> tags), in order. */
-const thinkingText = (text: string) => {
-  const parts: string[] = [];
-  for (const m of text.matchAll(/<think>([\s\S]*?)(?:<\/think>|$)/g)) {
-    if (m[1].trim()) parts.push(m[1].trim());
-  }
-  return parts.join('\n\n');
-};
-
-/**
- * The model's reasoning, folded under one line. While it is still thinking
- * the line shows the same moving bars as the wait before the first word;
- * either way a press opens the full text.
- */
-function ThinkingBlock({ text, live }: { text: string; live: boolean }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="mb-2">
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-        className="inline-flex min-h-11 items-center gap-2.5 text-[13px] text-fg-dim transition-colors hover:text-fg md:min-h-0"
-        title={open ? tr('ui.chatMessageRow.hideThinking') : tr('ui.chatMessageRow.showThinking')}
-      >
-        {live && <span aria-hidden className="think-bars"><i /><i /><i /><i /></span>}
-        <span>{live ? tr('ui.home.thinking') : tr('ui.chatMessageRow.thoughtProcess')}</span>
-        <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={cn('transition-transform', open && 'rotate-90')}><path d="m9 18 6-6-6-6" /></svg>
-      </button>
-      {open && (
-        <div className="mt-1.5 max-h-80 overflow-y-auto whitespace-pre-wrap break-words border-l-2 border-line pl-3 text-[13px] leading-relaxed text-fg-dim">
-          {text}
-        </div>
-      )}
-    </div>
-  );
-}
 
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
@@ -124,32 +91,40 @@ function CopyButton({ text }: { text: string }) {
     <button
       type="button"
       className={actionClass}
+      aria-label={copied ? tr('ui.chatMessageRow.copied') : tr('ui.chatMessageRow.copy')}
+      title={copied ? tr('ui.chatMessageRow.copied') : tr('ui.chatMessageRow.copy')}
       onClick={() => {
-        void navigator.clipboard?.writeText(withoutThinking(text)).then(() => {
+        void navigator.clipboard?.writeText(text).then(() => {
           setCopied(true);
           window.setTimeout(() => setCopied(false), 1500);
         }).catch(() => {});
       }}
     >
-      {copied ? tr('ui.chatMessageRow.copied') : tr('ui.chatMessageRow.copy')}
+      {copied ? <Check {...iconProps} className="text-accent-ink" /> : <Copy {...iconProps} />}
     </button>
   );
 }
 
 /** Read a reply aloud, or stop reading it. */
-function ListenButton({ id, text }: { id: string; text: string }) {
+function ListenButton({ id, text, plain }: { id: string; text: string; plain?: boolean }) {
   const speech = useSpeechState();
   const mine = speech.id === id;
   const active = mine && speech.phase !== 'idle';
+  const loading = active && speech.phase === 'loading';
+  const label = active ? (loading ? tr('ui.chatMessageRow.loadingStop') : tr('ui.chatMessageRow.stop')) : tr('ui.chatMessageRow.listen');
   return (
     <>
       <button
         type="button"
-        className={actionClass}
+        className={cn(actionClass, active && 'text-accent-ink')}
         aria-pressed={active}
-        onClick={() => (active ? stopSpeaking() : void speakText(id, text))}
+        aria-label={label}
+        title={label}
+        onClick={() => (active ? stopSpeaking() : void speakText(id, text, null, { plain }))}
       >
-        {active ? (speech.phase === 'loading' ? tr('ui.chatMessageRow.loadingStop') : tr('ui.chatMessageRow.stop')) : tr('ui.chatMessageRow.listen')}
+        {loading ? <LoaderCircle {...iconProps} className="animate-spin" />
+          : active ? <VolumeOff {...iconProps} />
+          : <Volume2 {...iconProps} />}
       </button>
       {mine && speech.error && <span role="alert" className="font-mono text-[10.5px] text-danger-ink">{speech.error}</span>}
     </>
@@ -234,6 +209,8 @@ export const ChatMessageRow = memo(function ChatMessageRow({
               {tool.status === 'running' && isShowCard(tool.name) && <InfoCardPending />}
               {tool.status === 'done' && <AppCard toolName={tool.name} result={tool.result} />}
               {tool.status === 'done' && !!tool.files?.length && <FileCards files={tool.files} caption={tool.files[0].caption} />}
+              {/* The tab the agent looked at in the person's browser: the newest look at each page in a turn. */}
+              {tool.status === 'done' && tool.page && !supersededCards?.split(',').includes(tool.id || String(index)) && <SentPageCard page={tool.page} className="mt-0 max-w-md" />}
               {tool.artifacts?.map((artifact) => (
                 <ArtifactPreview
                   key={artifact.id}
@@ -265,10 +242,15 @@ export const ChatMessageRow = memo(function ChatMessageRow({
 
   const isUser = message.role === 'user';
   // What the model wrote for the person, without its reasoning.
-  const reply = isUser ? message.content : withoutThinking(message.content);
+  // A reply whose thinking was saved apart holds only its words: shown as they
+  // are, even when they mention a <think> tag.
+  const reply = isUser || message.plain ? message.content : withoutThinking(message.content);
   const filesMade = !isUser ? message.filesMade ?? [] : [];
-  if (message.role === 'assistant' && !reply && !(isLast && streaming) && !filesMade.length) return null;
-  const reasoning = isUser ? '' : thinkingText(message.content);
+  // Saved apart from the words (API replies), or inline in <think> tags
+  // (streaming now, coding agent CLIs, older chats).
+  const reasoning = isUser ? '' : message.thinking?.trim() || (message.plain ? '' : thinkingText(message.content));
+  // A step that only thought before its tool calls still shows its thinking.
+  if (message.role === 'assistant' && !reply && !reasoning.trim() && !(isLast && streaming) && !filesMade.length) return null;
   // Still inside a <think> block: the reasoning is what's streaming now.
   const thinkingNow = isLast && streaming && /<think>(?![\s\S]*<\/think>)/.test(message.content);
 
@@ -317,7 +299,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
           </>
         ) : isLast && streaming ? (
           <>
-            {(reasoning || thinkingNow) && <ThinkingBlock text={reasoning} live={thinkingNow || !reply} />}
+            {(reasoning || thinkingNow) && <ThinkingBlock text={reasoning} live={thinkingNow && thinkingLive(message)} ms={message.thinkingMs} clockKey={`${message.id}:${thinkBlocks(message.content)}`} />}
             {(reply || !thinkingNow) && (
               <div className="whitespace-pre-wrap break-words leading-relaxed" data-reply-source="">
                 {reply}
@@ -327,7 +309,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
           </>
         ) : (
           <>
-            {reasoning && <ThinkingBlock text={reasoning} live={false} />}
+            {reasoning && <ThinkingBlock text={reasoning} live={false} ms={message.thinkingMs} />}
             <div className="md break-words" data-reply-source="">
               <Suspense fallback={<div className="whitespace-pre-wrap break-words leading-relaxed">{reply}</div>}>
                 <MarkdownMessage content={step ? step.rest : reply} />
@@ -378,22 +360,30 @@ export const ChatMessageRow = memo(function ChatMessageRow({
             </span>
           )}
           {reply.trim() && !(isLast && streaming) && (
-          <>
-            <CopyButton text={message.content} />
-            {!isUser && <ListenButton id={message.id} text={message.content} />}
+          <span className="-ml-1 inline-flex flex-wrap items-center gap-0.5">
+            <CopyButton text={reply} />
+            {!isUser && <ListenButton id={message.id} text={message.content} plain={message.plain} />}
             {isUser && onEdit && (
-              <button type="button" className={actionClass} onClick={() => onEdit(message)}>{tr('ui.chatMessageRow.edit')}</button>
+              <button type="button" className={actionClass} aria-label={tr('ui.chatMessageRow.edit')} title={tr('ui.chatMessageRow.edit')} onClick={() => onEdit(message)}>
+                <Pencil {...iconProps} />
+              </button>
             )}
             {!isUser && onRegenerate && (
-              <button type="button" className={actionClass} onClick={onRegenerate}>{tr('ui.chatMessageRow.regenerate')}</button>
+              <button type="button" className={actionClass} aria-label={tr('ui.chatMessageRow.regenerate')} title={tr('ui.chatMessageRow.regenerate')} onClick={onRegenerate}>
+                <RefreshCw {...iconProps} />
+              </button>
             )}
             {!isUser && onBranch && (
-              <button type="button" className={actionClass} title={tr('ui.chatMessageRow.startANewChatFrom')} onClick={() => onBranch(message)}>{tr('ui.chatMessageRow.branch')}</button>
+              <button type="button" className={actionClass} aria-label={tr('ui.chatMessageRow.branch')} title={`${tr('ui.chatMessageRow.branch')}: ${tr('ui.chatMessageRow.startANewChatFrom')}`} onClick={() => onBranch(message)}>
+                <GitBranch {...iconProps} />
+              </button>
             )}
             {!isUser && onPlaybook && (
-              <button type="button" className={actionClass} title={tr('ui.chatMessageRow.saveTheStepsThatWorked')} onClick={onPlaybook}>{tr('ui.chatMessageRow.saveAsPlaybook')}</button>
+              <button type="button" className={actionClass} aria-label={tr('ui.chatMessageRow.saveAsPlaybook')} title={`${tr('ui.chatMessageRow.saveAsPlaybook')}: ${tr('ui.chatMessageRow.saveTheStepsThatWorked')}`} onClick={onPlaybook}>
+                <BookmarkPlus {...iconProps} />
+              </button>
             )}
-          </>
+          </span>
           )}
         </div>
       )}

@@ -79,7 +79,7 @@ def team_note(project: Any, agents: list[Any], lead: Any) -> str:
         '1. Look at the code first, enough to split the job well.',
         '2. Plan it with Spawn Workers and plan=true: one worker per part, role = the name of the team agent '
         'best suited to it (you may take a part yourself with role "self"), may_edit=true for parts that change '
-        'files, depends_on for parts that need another part first, review=true. Each brief must stand alone. '
+        'files (every worker can change files; this gives the part a copy of its own to work in), depends_on for parts that need another part first, review=true. Each brief must stand alone. '
         'For a part no team agent fits, make a temporary worker instead: give it instructions, and a kind, '
         'model, effort and tools that suit the part.',
         '3. The person sees the plan on a card, can change who does what, and presses Start. End your turn '

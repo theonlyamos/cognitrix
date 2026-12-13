@@ -1,13 +1,16 @@
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChatHorizon } from '@/components/ThemeArtwork';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
+import { answerWords } from '@/components/ThinkingBlock';
+import { chillStatus, turnThought } from '@/lib/turnThought';
 import { QuoteChips, SelectionReply } from '@/components/SelectionReply';
 import { withQuotes } from '@/lib/quoteReply';
 import { WaitingMessages, type WaitingMessage } from '@/components/WaitingMessages';
 import { useSession, type ChatMessage, type ToolArtifact, type ToolUse } from '@/context/SessionContext';
 import { useSSE, type SSEEvent } from '@/hooks/useSSE';
 import { useEventStream } from '@/hooks/useEventStream';
-import { fetchChatRuns, useChatRuns } from '@/hooks/useChatRuns';
+import { fetchChatRuns, replayBoundary, useChatRuns } from '@/hooks/useChatRuns';
+import { parseSavedReply } from '@/lib/savedReply';
 import { useResource } from '@/hooks/useResource';
 import { api, errorMessage } from '@/lib/api';
 import { desktop } from '@/lib/desktop';
@@ -26,6 +29,7 @@ import { ChangesCards } from '@/components/changes/ChangesCard';
 import { ChangesPanel } from '@/components/changes/ChangesPanel';
 import { FileViewer } from '@/components/files/FileViewer';
 import { listFiles, onOpenFile, parseFileRefs, type ProducedFileDetails } from '@/lib/producedFiles';
+import { parseLookedPage } from '@/lib/pageContent';
 import { PanelButton, PanelCard } from '@/components/cards/PanelCard';
 import { ChatApprovalCard } from '@/components/ChatApprovalCard';
 import { AccessRequestCard } from '@/components/AccessRequestCard';
@@ -50,6 +54,7 @@ import { useChatSwarms } from '@/lib/swarms';
 import ChatModelPicker, { type ChatModel } from '@/components/ChatModelPicker';
 import { LimitsGauge, OutOfUsageCard } from '@/components/HarnessLimits';
 import { getChatFolders, setChatFolders, type WorkFolder } from '@/lib/folders';
+import { useDeviceFolders } from '@/lib/useDeviceFolders';
 import { getSendKey, isSendKey } from '@/lib/preferences';
 import { SendKeyHint } from '@/components/SendKeyHint';
 import { AgentBadge } from '@/components/StartChat';
@@ -137,6 +142,9 @@ const isWideScreen = () => typeof window === 'undefined' || !window.matchMedia |
 const STOP_RECONCILE_DELAY_MS = 4_000;
 // Quiet seconds in the middle of a reply before "Still working…" shows.
 const QUIET_AFTER_MS = 4_000;
+// How long after the server took a turn a run poll that doesn't list it
+// counts as the turn having ended (the server lists a run within a second or two).
+const UNSEEN_RUN_GRACE_MS = 15_000;
 
 // ── Attachments ──
 /** Id prefix for messages held on the page until a new chat has its id. */
@@ -156,10 +164,18 @@ interface Skill {
 
 const humanizeToolName = (name: string) => name.replace(/_/g, ' ');
 
+/** Keep a chat's model in this browser too (shown at once when the chat opens). */
+function rememberChatModel(sid: string, next: ChatModel | null) {
+  try {
+    if (next) localStorage.setItem(`chatModel:${sid}`, JSON.stringify(next));
+    else localStorage.removeItem(`chatModel:${sid}`);
+  } catch { /* not persisted */ }
+}
+
 export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const chillRef = useRef(chill);
   chillRef.current = chill;
-  const { messages, addMessage, attachArtifactsToLatestUser: attachArtifactsToLatestUserFromSession, addArtifactsToLastUser, appendToLastMessage, setIsStreaming, addToolCall, resolveToolCall, attachFilesMade, stopRunningTools, failRunningTools, markTurnDuration, clearMessages, setMessages } = useSession();
+  const { messages, addMessage, attachArtifactsToLatestUser: attachArtifactsToLatestUserFromSession, addArtifactsToLastUser, appendToLastMessage, setIsStreaming, addToolCall, resolveToolCall, attachFilesMade, stopRunningTools, failRunningTools, markTurnDuration, markThinkingTime, markReplySaved, clearMessages, setMessages } = useSession();
   const attachArtifactsToLatestUser = attachArtifactsToLatestUserFromSession ?? addArtifactsToLastUser;
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
@@ -621,17 +637,29 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     if (left) api.delete(`/sessions/${encodeURIComponent(left)}`).catch(() => {});
   }, []);
   // ── Model for this chat ──
-  // Picked in the chat box; sent with each message, never saved on the
-  // agent. Remembered per chat in this browser.
+  // The chat's model lives on the server (the person's pick here, or the
+  // agent's own Switch Model). This page shows it and sends a model only
+  // when the person changed the picker since the last message: an ordinary
+  // send leaves the chat on whatever it is on now, so a stale tab, a send
+  // before the lookup answered, or a switch this page hasn't seen never
+  // undoes the agent's choice. Remembered per chat in this browser too.
   const [chatModel, setChatModel] = useState<ChatModel | null>(null);
   const chatModelRef = useRef<ChatModel | null>(null);
   chatModelRef.current = chatModel;
+  // The person changed the picker and that hasn't gone with a message yet.
+  const modelEditedRef = useRef(false);
+  // Bumped by every change (the person's or the agent's): a lookup that
+  // started before one is out of date and must not replace it.
+  const modelVersionRef = useRef(0);
   const modelSidRef = useRef<string | null>(null);
   useEffect(() => {
     const previous = modelSidRef.current;
     modelSidRef.current = activeSessionId;
     if (!activeSessionId) {
-      if (previous) setChatModel(null);
+      if (previous) {
+        setChatModel(null);
+        modelEditedRef.current = false;
+      }
       return;
     }
     let saved: ChatModel | null = null;
@@ -640,24 +668,61 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       saved = raw ? JSON.parse(raw) : null;
     } catch { /* not remembered */ }
     if (!previous && !saved && chatModelRef.current) {
-      // A new chat's first message: keep what was picked for it.
-      try { localStorage.setItem(`chatModel:${activeSessionId}`, JSON.stringify(chatModelRef.current)); } catch { /* not persisted */ }
+      // A new chat's first message: it carried what was picked for it.
+      rememberChatModel(activeSessionId, chatModelRef.current);
+      modelEditedRef.current = false;
       return;
     }
-    setChatModel(saved && saved.provider && saved.model ? saved : null);
+    const remembered = saved && saved.provider && saved.model ? saved : null;
+    setChatModel(remembered);
+    modelEditedRef.current = false;
+    // The chat's own record wins: the agent may have switched its model
+    // (Switch Model), here or in another window, since this browser last saw it.
+    const sid = activeSessionId;
+    const version = ++modelVersionRef.current;
+    api.get<{ chat_model: ChatModel | Record<string, never> | null }>(`/sessions/${encodeURIComponent(sid)}/model`)
+      .then(({ data }) => {
+        if (modelSidRef.current !== sid || modelVersionRef.current !== version || !data) return;
+        if (data.chat_model == null) {
+          // A chat from before the server kept it: this browser's pick goes
+          // with the next message, once, so the server has it too.
+          if (remembered) modelEditedRef.current = true;
+          return;
+        }
+        const next = 'provider' in data.chat_model && data.chat_model.provider && data.chat_model.model
+          ? { provider: data.chat_model.provider, model: data.chat_model.model } : null;
+        setChatModel(next);
+        rememberChatModel(sid, next);
+      })
+      .catch(() => { /* the chat's model stays as the server has it */ });
   }, [activeSessionId]);
   useEffect(() => {
-    if (!activeRef.current) setChatModel(null);
+    if (!activeRef.current) {
+      setChatModel(null);
+      modelEditedRef.current = false;
+    }
   }, [agentId]);
+  // The person picked a model (or the agent's own) in the chat box.
   const changeChatModel = (next: ChatModel | null) => {
+    modelVersionRef.current += 1;
+    modelEditedRef.current = true;
+    chatModelRef.current = next;
     setChatModel(next);
     const sid = activeRef.current;
-    if (!sid) return;
-    try {
-      if (next) localStorage.setItem(`chatModel:${sid}`, JSON.stringify(next));
-      else localStorage.removeItem(`chatModel:${sid}`);
-    } catch { /* not persisted */ }
+    if (sid) rememberChatModel(sid, next);
   };
+  // The agent switched this chat's model: the picker follows, and nothing is
+  // sent back (it is already the chat's model).
+  const followChatModel = useCallback((sid: string | undefined, next: ChatModel | null) => {
+    const chat = sid || activeRef.current;
+    if (!chat) return;
+    rememberChatModel(chat, next);
+    if (chat !== activeRef.current) return;
+    modelVersionRef.current += 1;
+    modelEditedRef.current = false;
+    chatModelRef.current = next;
+    setChatModel(next);
+  }, []);
   // Fast mode for this chat, for agents on a CLI that has one. null follows
   // the agent's own setting; a choice here is remembered per chat.
   const [fastChoice, setFastChoice] = useState<boolean | null>(null);
@@ -846,6 +911,15 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   useEffect(() => () => stopSpeaking(), []);
   busyRef.current = busy;
   const turnGenerationRef = useRef(0);
+  // When the server took this page's latest turn (its POST answered, or an
+  // event of it arrived). Uploads can take a while before then, and the
+  // server lists a run only after: the lost-end check counts from here.
+  const turnAckRef = useRef<{ gen: number; at: number } | null>(null);
+  const markTurnAck = useCallback(() => {
+    if (turnAckRef.current?.gen !== turnGenerationRef.current) {
+      turnAckRef.current = { gen: turnGenerationRef.current, at: Date.now() };
+    }
+  }, []);
   const stopFallbackRef = useRef<number | null>(null);
   const clearStopFallback = useCallback(() => {
     if (stopFallbackRef.current !== null) {
@@ -901,15 +975,30 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   useEffect(() => {
     if (!busyRef.current) setDraftSandbox(null);
   }, [activeSessionId, agentId]);
+  // One sequence for every read and save of it, so an older answer never
+  // lands over a newer one (a read started before a turn ended, or a toggle).
+  const sandboxSeq = useRef(0);
+  const readSandbox = useCallback((sid: string) => {
+    const seq = ++sandboxSeq.current;
+    getChatSandbox(sid)
+      .then((v) => { if (sandboxSeq.current === seq && activeRef.current === sid) setChatSandboxState(v); })
+      .catch(() => {});
+  }, []);
+  // Read when a chat opens (a running turn included) and again when a turn ends:
+  // a new chat's first message saves the pick made before it, and an agent can
+  // switch it in a turn. Only the latest read lands.
+  const sandboxReadFor = useRef<string | null>(null);
   useEffect(() => {
     setChatSandboxState(null);
-    if (!activeSessionId) return;
-    let cancelled = false;
-    getChatSandbox(activeSessionId)
-      .then((v) => { if (!cancelled) setChatSandboxState(v); })
-      .catch(() => {});
-    return () => { cancelled = true; };
+    ++sandboxSeq.current;
+    sandboxReadFor.current = null;
   }, [activeSessionId]);
+  useEffect(() => {
+    if (!activeSessionId) return;
+    if (busy && sandboxReadFor.current === activeSessionId) return;
+    sandboxReadFor.current = activeSessionId;
+    readSandbox(activeSessionId);
+  }, [busy, activeSessionId, readSandbox]);
   // Code runs in the sandbox unless the agent is set to use this computer.
   const pickedAgent = agents.find((a) => a.id === agentId);
   const agentSandboxDefault = !!pickedAgent && (!!pickedAgent.run_in_sandbox || (!pickedAgent.code_on_my_computer && sandboxOn));
@@ -918,13 +1007,17 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     const sid = activeRef.current;
     const next = !runInSandbox;
     if (sid) {
+      const seq = ++sandboxSeq.current;
       try {
-        setChatSandboxState(await setChatSandbox(sid, next));
-      } catch { /* keep the old state */ }
+        const saved = await setChatSandbox(sid, next);
+        if (sandboxSeq.current === seq && activeRef.current === sid) setChatSandboxState(saved);
+      } catch {
+        if (activeRef.current === sid) readSandbox(sid); /* show what is saved */
+      }
     } else {
       setDraftSandbox(next);
     }
-  }, [runInSandbox]);
+  }, [runInSandbox, readSandbox]);
 
   // ── The person's own paired PCs ──
   // A chat can work on one of them instead of its usual computer. A new chat
@@ -952,8 +1045,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const [draftComputer, setDraftComputer] = useState<string | null>(null);
   const draftComputerRef = useRef<string | null>(null);
   draftComputerRef.current = draftComputer;
+  // The person picked the draft's computer (the usual one included): it goes with the
+  // first message, over a project's computer.
+  const draftComputerPickedRef = useRef(false);
   useEffect(() => {
-    if (!busyRef.current) setDraftComputer(null);
+    if (!busyRef.current) { setDraftComputer(null); draftComputerPickedRef.current = false; }
   }, [activeSessionId]);
   useEffect(() => {
     setChatComputerState(null);
@@ -970,10 +1066,13 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // An existing chat keeps its choice on the server. Only a new draft sends
   // the choice with its message.
   const [groupDevices, setGroupDevices] = useState<SyncDevice[]>([]);
+  // Whether the device group has been read once (an open chat's folders wait for it).
+  const [groupKnown, setGroupKnown] = useState(false);
   const refreshGroup = useCallback(() => {
     devicesApi.status()
       .then((s) => setGroupDevices(s.grouped && s.mine ? s.devices.filter((d) => !d.removed_at) : []))
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => setGroupKnown(true));
   }, []);
   useEffect(() => { refreshGroup(); }, [refreshGroup]);
   const inDeviceGroup = groupDevices.length > 0;
@@ -997,20 +1096,34 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       setSavedRunsOn({ sid: activeSessionId, view: r });
     }).catch(() => {});
   }, [activeSessionId, inDeviceGroup, busy, incognito]);
-  const changeRunsOn = async (id: string | null) => {
+  // One pick in the computer chip: the chat's computer and the device that runs it,
+  // saved in one request, so the two never disagree. Every pick is sent (a pick of
+  // the saved value also clears a failed save), saves go in order, and Send waits
+  // for them.
+  const changeChoice = async (computer: string | null, device: string | null) => {
     const sid = activeRef.current;
-    if (!sid) { setDraftRunsOn(id); return; }
+    if (!sid) {
+      setDraftComputer(computer);
+      draftComputerPickedRef.current = true;
+      setDraftRunsOn(device);
+      return;
+    }
     const seq = ++runsOnSeq.current;
+    ++computerSeq.current;
     setSavingRunsOn(sid);
     failedRunsOnSave.current = null;
     setSteerError(null);
     try {
-      const view = await devicesApi.setRunsOn(sid, id);
-      if (activeRef.current === sid && runsOnSeq.current === seq) setSavedRunsOn({ sid, view });
+      const view = await devicesApi.setRunsOn(sid, device, computer);
+      if (activeRef.current === sid && runsOnSeq.current === seq) {
+        setSavedRunsOn({ sid, view });
+        setChatComputerState(view.computer ?? null);
+      }
     } catch (error) {
       if (activeRef.current === sid) {
         failedRunsOnSave.current = sid;
         setSteerError(errorMessage(error, tr('ui.runsOn.saveFailed')));
+        refreshComputer(sid);
       }
     } finally {
       setSavingRunsOn((current) => current === sid ? null : current);
@@ -1035,6 +1148,19 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const [draftProject, setDraftProject] = useState<string | null>(null);
   const draftProjectRef = useRef<string | null>(null);
   draftProjectRef.current = draftProject;
+  // Which device an open chat runs on is read from the server: until then its
+  // folders aren't shown as this install's or another device's.
+  const runsOnKnown = incognito || !activeSessionId
+    || (groupKnown && (!inDeviceGroup || savedRunsOn?.sid === activeSessionId));
+  const folderDevice = runsRemotely ? groupDevices.find((d) => d.id === runsOn && !d.removed_at) ?? null : null;
+  const deviceFolders = useDeviceFolders({
+    sessionId: activeSessionId, device: folderDevice, busy, agentId, projectId: draftProject,
+  });
+  const { beforeSend: beforeSendFolders, reset: resetDeviceFolders } = deviceFolders;
+  // A chat on a removed device: neither this install's folders nor any device's.
+  const foldersUnavailable = !runsOnKnown || (runsRemotely && !folderDevice);
+  // The picker starts over when the chat or its device changes (an open browser closes).
+  const folderPickerKey = `${activeSessionId ?? 'new'}:${runsRemotely ? runsOn : 'here'}`;
   // ── Terminal drawer of a new chat ──
   // Its terminals are filed under a key of the draft's own until the chat is
   // saved; then they move to the chat, and the drawer stays as it was.
@@ -1059,8 +1185,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     const p = projectsList.find((x) => x.id === draftProject);
     if (!p) return;
     if (p.folders?.length) setDraftFolders(p.folders);
-    if (p.computer === 'sandbox') { setDraftSandbox(true); setDraftComputer(null); }
-    else if (p.computer) setDraftComputer(p.computer);
+    if (p.computer === 'sandbox') { setDraftSandbox(true); setDraftComputer(null); draftComputerPickedRef.current = false; }
+    else if (p.computer) { setDraftComputer(p.computer); draftComputerPickedRef.current = false; }
   }, [draftProject, projectsList, agentId, activeSessionId]);
   const chatProjectId = activeSessionId
     ? (allChatsData?.find((c) => c.id === activeSessionId)?.project_id
@@ -1185,6 +1311,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       }
     } else {
       setDraftComputer(id);
+      draftComputerPickedRef.current = true;
     }
   }, [refreshComputer]);
 
@@ -1317,7 +1444,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setSteerError(null);
     resendRef.current = null;
     clearComposerMedia();
-  }, [clearComposerMedia, clearMessages, clearStopFallback, setIsStreaming]);
+    resetDeviceFolders();
+  }, [clearComposerMedia, clearMessages, clearStopFallback, setIsStreaming, resetDeviceFolders]);
 
   const adoptSession = useCallback(
     (id: string | null) => {
@@ -1383,7 +1511,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           // follow it live until it finishes. The turn may already be saved
           // (it ends just after saving), so start from the history before it.
           runBaseRef.current = Array.isArray(res.data) && typeof run.history_len === 'number'
-            ? toChatMessages(parseChatEntries(res.data.slice(0, run.history_len)))
+            ? toChatMessages(parseChatEntries(res.data.slice(0, replayBoundary(res.data, run))))
             : history;
           setFollowSid(id);
           setWaiting(true);
@@ -1531,6 +1659,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     (event: { type: string; content?: string; action?: string; request_id?: string; session_id?: string; tool_name?: string; status?: string; tool_call_id?: string; params?: string; result?: string; artifacts?: ToolArtifact[] }) => {
       const sid = event.session_id;
       lastActivityRef.current = Date.now();
+      markTurnAck();
       // Drop only events that CARRY a mismatched id — untagged events (status,
       // transport errors) always belong to the active turn since switching is
       // disabled while streaming.
@@ -1559,6 +1688,16 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             setPlanning(null);
           }
           break;
+        case 'thinking_time': {
+          const ms = (event as { ms?: unknown }).ms;
+          if (typeof ms === 'number') markThinkingTime(ms);
+          break;
+        }
+        case 'reply_saved': {
+          const saved = parseSavedReply(event as { words?: unknown; thinking?: unknown; ms?: unknown });
+          if (saved) markReplySaved(saved);
+          break;
+        }
         case 'files_made': {
           // The files this turn made: under the reply (picked results as cards, the rest on a shelf).
           const made = parseFileRefs((event as { files?: unknown }).files);
@@ -1602,6 +1741,13 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           if (event.content) appendToLastMessage(event.content);
           finishTurn();
           break;
+        case 'chat_model': {
+          // The agent switched this chat's model (Switch Model): the chat box follows.
+          const moved = event as unknown as { session_id?: string; chat_model?: ChatModel | null };
+          followChatModel(moved.session_id, moved.chat_model && moved.chat_model.provider && moved.chat_model.model
+            ? { provider: moved.chat_model.provider, model: moved.chat_model.model } : null);
+          break;
+        }
         case 'status':
           // transient indicator (e.g. "Planning multi-step task…") — NOT a message
           if (event.content) setPlanning(event.content);
@@ -1626,6 +1772,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                 id: event.tool_call_id, result: event.result, artifacts: event.artifacts,
                 card: parseCard((event as { outcome?: { card?: unknown } }).outcome?.card) ?? undefined,
                 files: parseFileRefs((event as { outcome?: { files?: unknown } }).outcome?.files),
+                page: parseLookedPage((event as { outcome?: { page?: unknown } }).outcome?.page),
               });
               // A page was published: show it beside the chat (wide screens),
               // and tell an open viewer there is a new version.
@@ -1694,7 +1841,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           break;
       }
     },
-    [appendToLastMessage, attachArtifactsToLatestUser, addMessage, addToolCall, resolveToolCall, attachFilesMade, agentId, finishTurn, refetchConvos, showArtifact, showAppView, takeUnsent],
+    [appendToLastMessage, attachArtifactsToLatestUser, addMessage, addToolCall, resolveToolCall, attachFilesMade, markThinkingTime, markReplySaved, agentId, finishTurn, refetchConvos, showArtifact, showAppView, takeUnsent, followChatModel, markTurnAck],
   );
 
   // Open the stream once we know which agent to use (or that there are none),
@@ -1793,11 +1940,15 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   }, [chatRuns, activeSessionId, followSid, busy, approvals.length, loadConversation]);
 
   // This page's own turn ended on the server but its last event never got
-  // here (the stream dropped or the server restarted mid-turn): the page
-  // would show the agent working forever. Once the run poll has seen the
-  // turn running and then misses it twice in a row, show the saved chat.
+  // here (the stream dropped, the server restarted mid-turn, or an event
+  // came in after the end and set the chat busy again): the page would
+  // show the agent working forever. Once two separate run polls miss the
+  // turn, show the saved chat. A turn the poll never saw running (it was
+  // short, or the page was hidden) counts once the server has had the turn
+  // a while (turnAckRef), so a message still uploading is left alone.
   const ownRunSeenRef = useRef<string | null>(null);
   const ownRunGoneRef = useRef(0);
+  const countedPollRef = useRef<unknown>(null);
   useEffect(() => {
     const sid = activeSessionId;
     if (!sid || !busy || followSid) {
@@ -1810,7 +1961,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       ownRunGoneRef.current = 0;
       return;
     }
-    if (ownRunSeenRef.current !== sid) return;
+    if (countedPollRef.current === chatRuns) return; // the same poll, seen again
+    const ack = turnAckRef.current;
+    const ackedFor = ack && ack.gen === turnGenerationRef.current ? Date.now() - ack.at : -1;
+    if (ownRunSeenRef.current !== sid && ackedFor < UNSEEN_RUN_GRACE_MS) return;
+    countedPollRef.current = chatRuns;
     ownRunGoneRef.current += 1;
     if (ownRunGoneRef.current < 2) return;
     ownRunSeenRef.current = null;
@@ -1943,6 +2098,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           if (generation !== turnGenerationRef.current || activeRef.current !== activeSessionId) return false;
         }
       }
+      // Folder checks and saves on the device the chat runs on finish first;
+      // a new chat's picks there go with its first message.
+      const foldersGeneration = turnGenerationRef.current;
+      const folderReady = await beforeSendFolders();
+      if (!folderReady || foldersGeneration !== turnGenerationRef.current || activeRef.current !== activeSessionId) return false;
+      const pickedDeviceFolders = folderReady.deviceFolders;
       if (replace) {
         // Take the old message and everything after it out of the saved chat
         // before the new wording goes in.
@@ -2023,12 +2184,19 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           ...(swarmRef.current && executionMode === 'chat' && !incognitoRef.current
             ? { swarm: swarmPickedRef.current ? true : 'default' } : {}),
           ...(reasoningRef.current ? { reasoning_effort: reasoningRef.current } : {}),
-          ...(chatModelRef.current ? { model: chatModelRef.current } : {}),
+          // Only a pick the person made since the last message goes with it
+          // (null: back to the agent's own model). Otherwise the chat stays on
+          // its model, which the agent may have switched itself.
+          ...(!activeSessionId
+            ? (chatModelRef.current ? { model: chatModelRef.current } : {})
+            : modelEditedRef.current ? { model: chatModelRef.current } : {}),
           ...(fastChoiceRef.current !== null ? { fast_mode: fastChoiceRef.current } : {}),
           ...(!activeRef.current && draftFoldersRef.current ? { folders: draftFoldersRef.current } : {}),
+          ...(!activeRef.current && pickedDeviceFolders ? { device_folders: pickedDeviceFolders } : {}),
           ...(!activeRef.current && incognitoRef.current ? { incognito: true } : {}),
           ...(!activeRef.current && draftSandboxRef.current !== null ? { run_in_sandbox: draftSandboxRef.current } : {}),
-          ...(!activeRef.current && draftComputerRef.current ? { computer: draftComputerRef.current } : {}),
+          ...(!activeRef.current && (draftComputerRef.current || draftComputerPickedRef.current)
+            ? { computer: draftComputerRef.current } : {}),
           ...(!activeRef.current && draftProjectRef.current ? { project_id: draftProjectRef.current } : {}),
           ...(!activeSessionId && !incognitoRef.current && draftRunsOn ? { runs_on: draftRunsOn } : {}),
           // Only a switch the person set goes with the message (a new chat's
@@ -2051,6 +2219,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         } else {
           await api.post('/agents/chat', payload);
         }
+        markTurnAck();
+        // The pick went with it: the server keeps it from here.
+        if ('model' in payload) modelEditedRef.current = false;
         window.setTimeout(() => void refreshRuns(), 600);
         return true;
       } catch {
@@ -2065,7 +2236,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         return false;
       }
     },
-    [busy, question, postQuestionAction, steer, addMessage, clearStopFallback, editSource, finishTurn, isConnected, setIsStreaming, setMessages, rework, agentId, activeSessionId, streamId, refreshRuns, revokePreviewUrl, uploadError, draftRunsOn, setInput],
+    [busy, question, postQuestionAction, steer, addMessage, clearStopFallback, editSource, finishTurn, isConnected, setIsStreaming, setMessages, rework, agentId, activeSessionId, streamId, refreshRuns, revokePreviewUrl, uploadError, draftRunsOn, setInput, markTurnAck, beforeSendFolders],
   );
 
   // A button on an agent's card was pressed: tell the agent, as a message.
@@ -2520,6 +2691,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     void sendRef.current(tr('ui.home.yesGoAheadStep', { step }), 'chat', null, { keepComposer: true });
   }, []);
   // A page published twice in one turn shows one card: the newest version's.
+  // So does a page in the person's browser the agent looked at more than once.
   const supersededCards = useMemo(() => {
     const hidden = new Map<string, string>();
     let latest = new Map<string, { messageId: string; toolId: string }>();
@@ -2527,10 +2699,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       if (message.role === 'user') { latest = new Map(); continue; }
       (message.tools ?? []).forEach((tool, index) => {
         const published = tool.status === 'done' ? publishedFrom(tool.name, tool.result ?? undefined) : null;
-        if (!published) return;
-        const before = latest.get(published.id);
+        const key = published ? `artifact:${published.id}`
+          : tool.status === 'done' && tool.page ? `page:${tool.page.url.split('#')[0]}` : '';
+        if (!key) return;
+        const before = latest.get(key);
         if (before) hidden.set(before.messageId, [hidden.get(before.messageId), before.toolId].filter(Boolean).join(','));
-        latest.set(published.id, { messageId: message.id, toolId: tool.id || String(index) });
+        latest.set(key, { messageId: message.id, toolId: tool.id || String(index) });
       });
     }
     return hidden;
@@ -2720,6 +2894,26 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     const { text, ...turn } = failedTurn;
     void send(text, 'chat', turn, { keepComposer: true });
   };
+  // On a phone the chat box rests as one line (+, text, mic, Send) and grows
+  // to the full box once it is tapped. It stays open while anything is in it
+  // or anything around it needs it; auto-approve and incognito stay visible.
+  const [composerOpen, setComposerOpen] = useState(false);
+  const composerBoxRef = useRef<HTMLDivElement>(null);
+  const composerResting = isPhone && !composerOpen && !hasInput && attachments.length === 0
+    && quotes.length === 0 && !editSource && !rework && !reworkError && !question && !playbookNote
+    && !voice.active && !liveVoice && !confirmAutoApprove && !uploadError;
+  useEffect(() => {
+    if (!isPhone || !composerOpen) return;
+    const onDown = (e: PointerEvent) => {
+      const t = e.target as Element | null;
+      if (!t || composerBoxRef.current?.contains(t)) return;
+      // Pickers and dialogs that float over the page belong to the open box.
+      if (t.closest?.('[role="dialog"],[role="menu"],[role="listbox"],[aria-modal="true"]')) return;
+      setComposerOpen(false);
+    };
+    document.addEventListener('pointerdown', onDown);
+    return () => document.removeEventListener('pointerdown', onDown);
+  }, [isPhone, composerOpen]);
   const composer = (
     <div className="relative mx-auto max-w-3xl">
       <OutOfUsageCard
@@ -2776,8 +2970,16 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
         onDragLeave={() => setDragOver(false)}
         onDrop={(e) => { e.preventDefault(); setDragOver(false); void addFiles(e.dataTransfer.files); }}
+        ref={composerBoxRef}
+        data-testid="composer-box"
+        data-resting={composerResting ? 'true' : undefined}
+        // Only typing opens it on focus: a button that takes focus on press
+        // would otherwise move before its own click lands. Buttons open it on click.
+        onFocus={(e) => { if (isPhone && (e.target as HTMLElement).tagName === 'TEXTAREA') setComposerOpen(true); }}
+        onClickCapture={() => { if (isPhone) setComposerOpen(true); }}
         className={cn(
           'relative rounded-2xl border bg-panel shadow-[0_6px_24px_rgba(0,0,0,0.06)] transition-colors dark:shadow-[0_6px_24px_rgba(0,0,0,0.35)]',
+          composerResting && 'flex items-center gap-0.5 p-1.5',
           // subtle 1px accent border on focus/drag — no glow ring
           dragOver ? 'border-accent' : 'border-line focus-within:border-fg-dim',
         )}
@@ -2808,7 +3010,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           </div>
         )}
         {/* Where the agent works: the computer, then the folder, at the top of the box. */}
-        <div data-testid="composer-location" className={cn('flex min-w-0 flex-wrap items-center gap-0.5 px-2 pt-2', voice.active && '!hidden')}>
+        <div data-testid="composer-location" className={cn('flex min-w-0 flex-wrap items-center gap-0.5 px-2 pt-2', (voice.active || composerResting) && '!hidden')}>
           {(pcs.length > 0 || actBrowsers.length > 0 || chatComputerId || (inDeviceGroup && !incognito)) && (
             <ComputerChip
               devices={pcs}
@@ -2823,18 +3025,22 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               runsOn={inDeviceGroup && !incognito ? {
                 devices: groupDevices,
                 value: runsOn,
-                onChange: (id) => void changeRunsOn(id),
+                onPick: (computer, id) => void changeChoice(computer, id),
                 runningOn: chatRunsOn?.running_on,
                 disabled: savingChatDevice,
               } : undefined}
             />
           )}
-          {!chatPc && (
+          {/* A paired PC uses its own shared folders; a chat that runs on another device, that device's. */}
+          {!chatPc && !foldersUnavailable && (
             <FolderChips
+              key={folderPickerKey}
+              load={deviceFolders.source ? deviceFolders : undefined}
               variant="button"
               className="min-w-0"
-              folders={shownFolders}
-              onChange={changeFolders}
+              folders={deviceFolders.folders ?? shownFolders}
+              onChange={deviceFolders.source ? deviceFolders.change : changeFolders}
+              source={deviceFolders.source}
               emptyLabel={tr('ui.home.scratchFolder')}
               disabled={busy}
             />
@@ -2970,10 +3176,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             : busy && question === null
             ? tr('ui.home.addToWhatItS')
             : empty ? tr('ui.home.askAnything') : tr('ui.home.replyToName', { name: currentAgent?.name || 'the agent' })}
-          className={cn('block min-h-11 max-h-48 w-full resize-none bg-transparent outline-none focus-visible:outline-none px-4 pb-1 pt-3.5 text-[15px] text-fg placeholder:text-fg-dim', voice.active && '!hidden')}
+          className={cn('block min-h-11 max-h-48 w-full resize-none bg-transparent outline-none focus-visible:outline-none px-4 pb-1 pt-3.5 text-[15px] text-fg placeholder:text-fg-dim', voice.active && '!hidden',
+            composerResting && 'order-2 !h-11 min-w-0 flex-1 overflow-hidden whitespace-nowrap !px-1.5 !pb-0 !pt-[11px]')}
         />
-        <div className={cn('flex min-w-0 items-center gap-0.5 px-2 pb-2 pt-1', voice.active && '!hidden')}>
-          <div className="min-w-0">
+        <div data-testid="composer-controls" className={cn(composerResting ? 'contents' : 'flex min-w-0 items-center gap-0.5 px-2 pb-2 pt-1', voice.active && '!hidden')}>
+          <div className={cn('min-w-0', composerResting && 'order-1 flex-none')}>
           {confirmAutoApprove && (
             <AutoApproveConfirm onConfirm={() => setAutoApproveOn(true)} onClose={() => setConfirmAutoApprove(false)} />
           )}
@@ -3003,10 +3210,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               hideTag: pcs.length > 0,
             } : undefined}
             phone={isPhone}
+            resting={composerResting}
             onLiveVoice={() => setLiveVoice(true)}
+            onSideQuestion={activeSessionId ? () => setSideOpen(true) : undefined}
             liveVoiceDisabled={!isConnected}
             model={(
-<ChatModelPicker agentLlm={currentAgent?.llm} value={chatModel} onChange={changeChatModel} />
+<ChatModelPicker agentLlm={currentAgent?.llm} agentId={currentAgent?.id} value={chatModel} onChange={changeChatModel} />
             )}
           >
             {empty && (
@@ -3046,16 +3255,16 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             )}
           </ComposerMenu>
           </div>
-          <span className="flex-1" />
+          <span className={cn('flex-1', composerResting && 'hidden')} />
           {/* Plan limits sit on the right, next to the send controls. */}
-          <div className="flex-none"><LimitsGauge provider={turnProvider} /></div>
+          <div className={cn('flex-none', composerResting && 'hidden')}><LimitsGauge provider={turnProvider} /></div>
           {!voice.active && !liveVoice && !(busy && hasInput) && (
             <>
               {activeSessionId && (
                 <SideQuestionButton onClick={() => setSideOpen((v) => !v)} active={sideOpen} className="rounded-lg max-sm:hidden" />
               )}
               {!isPhone && <LiveVoiceButton onClick={() => setLiveVoice(true)} disabled={!isConnected} className="rounded-lg" />}
-              <MicButton voice={voice} className="rounded-lg" />
+              <MicButton voice={voice} className={cn('rounded-lg', composerResting && 'order-3')} />
             </>
           )}
           {busy && !!hasInput && !voice.active && (
@@ -3078,6 +3287,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               'grid h-11 w-11 flex-none place-items-center rounded-full transition disabled:cursor-not-allowed disabled:opacity-50 hover:brightness-105 md:h-8 md:w-8',
               busy && !hasInput ? 'bg-danger text-bg' : 'bg-accent text-accent-foreground',
               voice.active && '!hidden',
+              composerResting && 'order-3',
             )}
           >
             {busy && !hasInput && stopping ? (
@@ -3238,10 +3448,20 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const chillQuestion = chillTurns[chillTurnIndex]?.question || null;
   const chillAnswer = useMemo(() => {
     for (let i = chillReplies.length - 1; i >= 0; i -= 1) {
-      if (chillReplies[i].role === 'assistant' && chillReplies[i].content.trim()) return chillReplies[i].content;
+      const m = chillReplies[i];
+      // The words only: the model's reasoning shows in its own folded line.
+      const words = m.role === 'assistant' ? answerWords(m.content, m.plain) : '';
+      if (words.trim()) return words;
     }
     return null;
   }, [chillReplies]);
+  // This turn's thinking: all of it, timed together. Live while the newest
+  // row is still inside a <think> block the server hasn't timed yet.
+  // This turn's thinking: a live count and preview while it thinks, then "Thought for".
+  const chillThought = useMemo(
+    () => turnThought(chillReplies, streaming && chillOnLatest ? messages[messages.length - 1] ?? null : null),
+    [chillReplies, messages, streaming, chillOnLatest],
+  );
   // Cards the assistant showed this turn (Show Card): tables, charts, buttons.
   const chillCards = useMemo(() => {
     const out: { key: string; card: NonNullable<ToolUse['card']> }[] = [];
@@ -3510,7 +3730,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         question={chillQuestion}
         answer={chillAnswer}
         streaming={streaming && chillOnLatest}
-        thinking={busy && chillOnLatest && question === null ? (planning || chillDoing || (waiting || !chillAnswer ? tr('ui.home.thinking') : null)) : null}
+        thinking={busy && chillOnLatest && question === null ? chillStatus({
+          planning: planning || null, doing: chillDoing, waiting, answer: chillAnswer, thought: chillThought,
+          thinking: tr('ui.home.thinking'), stillWorking: tr('ui.home.stillWorking'),
+        }) : null}
+        thought={chillThought}
         helper={chillOnLatest ? chillHelper : null}
         listening={liveVoice ? { phase: live.phase, heard: live.heard } : null}
         cards={(errorCard || questionCard || approvals.length > 0 || chillPlans.length > 0) ? (
@@ -3793,8 +4017,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       </div>
 
       {artifactOpen && (
-        <aside className={cn('fixed inset-0 z-40 flex flex-col border-line',
-          !artifactExpanded && 'md:static md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l')}>
+        <aside className={cn('fixed inset-0 z-40 flex flex-col border-line bg-panel pb-safe pt-safe px-safe',
+          !artifactExpanded && 'md:static md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l md:p-0')}>
           <ArtifactViewer
             pageId={artifactOpen}
             variant="panel"
@@ -3807,8 +4031,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         </aside>
       )}
       {fileOpen && !artifactOpen && !changesOpen && !appViewOpen && (
-        <aside className={cn('fixed inset-0 z-40 flex flex-col border-line',
-          !fileExpanded && 'md:static md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l')}>
+        <aside className={cn('fixed inset-0 z-40 flex flex-col border-line bg-panel pb-safe pt-safe px-safe',
+          !fileExpanded && 'md:static md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l md:p-0')}>
           <FileViewer
             fileId={fileOpen}
             onClose={closeRightSide}
@@ -3819,8 +4043,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         </aside>
       )}
       {changesOpen && !artifactOpen && (
-        <aside className={cn('fixed inset-0 z-40 flex flex-col border-line',
-          !changesExpanded && 'md:static md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l')}>
+        <aside className={cn('fixed inset-0 z-40 flex flex-col border-line bg-panel pb-safe pt-safe px-safe',
+          !changesExpanded && 'md:static md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l md:p-0')}>
           <ChangesPanel
             state={chatChanges}
             initialSource={changesOpen.source}
@@ -3834,8 +4058,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         </aside>
       )}
       {appViewOpen && !artifactOpen && !changesOpen && (
-        <aside className={cn('fixed inset-0 z-40 flex flex-col border-line',
-          !appViewExpanded && 'md:static md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l')}>
+        <aside className={cn('fixed inset-0 z-40 flex flex-col border-line bg-panel pb-safe pt-safe px-safe',
+          !appViewExpanded && 'md:static md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l md:p-0')}>
           <AppViewPanel
             viewId={appViewOpen}
             onClose={closeRightSide}
@@ -3848,12 +4072,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         </aside>
       )}
       {computerOpen && !artifactOpen && !appViewOpen && !changesOpen && !fileOpen && chatPcDevice && (
-        <aside className="fixed inset-0 z-40 flex flex-col border-line md:static md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l">
+        <aside className="fixed inset-0 z-40 flex flex-col border-line bg-panel pb-safe pt-safe px-safe md:static md:p-0 md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l">
           <PcScreenPanel device={chatPcDevice} onClose={closeRightSide} onBack={sidebarOpen ? () => setComputerOpen(false) : undefined} />
         </aside>
       )}
       {computerOpen && !artifactOpen && !appViewOpen && !changesOpen && !fileOpen && !chatPcDevice && (
-        <aside className="fixed inset-0 z-40 flex flex-col border-line md:static md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l">
+        <aside className="fixed inset-0 z-40 flex flex-col border-line bg-panel pb-safe pt-safe px-safe md:static md:p-0 md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l">
           <ComputerPanel
             agents={agents.map((a) => ({ id: String(a.id), name: a.name }))}
             focusAgentId={agentId}
@@ -3869,7 +4093,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         </aside>
       )}
       {sidebarOpen && !artifactOpen && !appViewOpen && !computerOpen && !changesOpen && !fileOpen && agentId && !picking && (
-        <aside className="fixed inset-0 z-40 flex flex-col border-line md:static md:z-auto md:w-[320px] md:flex-none md:border-l">
+        <aside className="fixed inset-0 z-40 flex flex-col border-line bg-panel pb-safe pt-safe px-safe md:static md:p-0 md:z-auto md:w-[320px] md:flex-none md:border-l">
           <ChatSidebar
             onClose={() => setSidebar(false)}
             desktop={agentDesktop?.name ?? null}
@@ -3907,9 +4131,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             onDropPlan={chatSwarms.dropPlan}
             onOpenChat={openWorkerChat}
             busy={busy}
-            folders={shownFolders}
-            onChangeFolders={changeFolders}
-            foldersDisabled={busy}
+            folders={foldersUnavailable ? [] : deviceFolders.folders ?? shownFolders}
+            onChangeFolders={deviceFolders.source ? deviceFolders.change : changeFolders}
+            folderSource={deviceFolders.source}
+            folderLoad={deviceFolders.source ? deviceFolders : undefined}
+            folderPickerKey={folderPickerKey}
+            foldersDisabled={busy || foldersUnavailable}
             sessionId={activeSessionId}
             changes={chatChanges.changes?.sources ?? []}
             onOpenChanges={openChanges}

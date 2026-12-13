@@ -1,4 +1,6 @@
 import asyncio
+import contextvars
+import copy
 import json
 import logging
 import re
@@ -16,6 +18,7 @@ from cognitrix.db import Model
 from cognitrix.errors import ExecutionControlError
 from cognitrix.providers.base import LLMResponse
 from cognitrix.safety.approval_gate import OPERATION_BLOCKED_PREFIX
+from cognitrix.utils.llm_response import THINKING_ENTRY
 
 # from cognitrix.teams.base import Team
 
@@ -24,6 +27,10 @@ if TYPE_CHECKING:
     from cognitrix.teams.base import Team
 
 logger = logging.getLogger('cognitrix.log')
+
+# A chat's own choices, picked in the chat box or by an agent and saved on their own
+# (sessions/base.py Session.save keeps a newer stored value over a stale copy).
+CHAT_CHOICES = ('computer', 'run_in_sandbox', 'folders')
 
 # The chat whose turn is running, so a tool that changes one of its fields
 # (Manage Paired Computers 'use') changes the copy the turn saves at its end too.
@@ -53,6 +60,28 @@ MAX_TOOL_ROUNDS = int(app_setting('COGNITRIX_MAX_TOOL_ROUNDS', '0') or 0)
 COMPACT_THRESHOLD = 0.7
 # Never fold the most recent turns — they are the working context.
 COMPACT_KEEP_TURNS = 4
+# The end-of-turn summary runs after the turn (Session._compact_later): its
+# longest wait, and how long a failed one waits before it is tried again.
+COMPACT_TIMEOUT_S = 300.0
+COMPACT_RETRY_AFTER_S = 600.0
+MAX_READY_COMPACTIONS = 200
+_COMPACTING: dict[str, asyncio.Task] = {}
+_READY_COMPACTIONS: dict[str, tuple[int, str, str]] = {}
+_COMPACT_FAILED_AT: dict[str, float] = {}
+# Usage of background summaries, by chat: added to the chat's totals by its next turn.
+_SIDE_USAGE: dict[str, list[tuple[dict[str, Any], str, str]]] = {}
+# Work after the reply is written (files made, sandbox review) holds the
+# turn open under "Still working…": each step gets at most this long.
+AFTER_REPLY_STEP_TIMEOUT_S = 60.0
+# How long the folder comparison waits for a coding agent CLI that answered
+# to close down (its stop hooks may still write in the chat's folders).
+CLI_HOOKS_WAIT_S = 5.0
+BROWSER_LET_GO_TIMEOUT_S = 15.0
+
+
+def _history_fingerprint(entries: list[Any]) -> str:
+    import hashlib
+    return hashlib.sha256(json.dumps(entries, sort_keys=True, default=str).encode('utf-8')).hexdigest()
 
 # A reply cut off by the output-token limit is continued this many times
 # before the turn ends with what it has.
@@ -147,6 +176,63 @@ def _tool_preview(data: Any) -> str:
     return s
 
 
+class _CliSteering:
+    """Hands messages the person sends while a coding agent CLI turn runs to the
+    CLI itself, mid-turn (providers/harness.py ``TurnInfo.steer``).
+
+    ``take`` holds what waits apart (still counted and shown as waiting) while
+    the CLI is handed it. Once the CLI shows it read them, ``confirm`` saves them
+    in the chat where it did, after the words it showed before, saves the chat
+    and tells the page; ``refuse`` (it didn't take them, or the turn ended
+    first) lets them wait again, so the turn's end returns them as before."""
+
+    def __init__(self, session: 'Session', agent: 'Agent', interface: str, output: Callable,
+                 wsquery: dict[str, str] | None, shown_text: '_ShownText | None',
+                 checkpoint: Callable[[], Any] | None = None) -> None:
+        self.session = session
+        self.agent = agent
+        self.interface = interface
+        self.output = output
+        self.wsquery = wsquery
+        self.shown_text = shown_text
+        self.checkpoint = checkpoint
+        self.run = session._steering_run()
+
+    def _live(self):
+        run = self.run
+        return run if run is not None and run.running else None
+
+    def waiting(self) -> bool:
+        run = self._live()
+        return bool(run is not None and run.inbox)
+
+    def take(self) -> tuple[list[Any], str] | None:
+        """(the messages, the text to hand the CLI), or None when nothing waits."""
+        from cognitrix.providers.base import STEER_NOTE
+
+        run = self._live()
+        if run is None or not run.inbox:
+            return None
+        messages = run.reserve()
+        return messages, STEER_NOTE + '\n\n'.join(m.content for m in messages)
+
+    def refuse(self, messages: list[Any]) -> None:
+        if self.run is not None:
+            self.run.put_back(messages)
+
+    async def confirm(self, messages: list[Any]) -> None:
+        if self.run is not None:
+            self.run.confirm(messages)
+        if self.shown_text is not None and self.shown_text.parts:
+            # The words shown before the message go in before it, as shown.
+            before = self.shown_text.take_entry()
+            if before['content'].strip():
+                self.session.update_history({'role': 'assistant', 'name': self.agent.name,
+                                             'type': 'text', **before})
+        await self.session._record_steering(messages, self.interface, self.output, self.wsquery,
+                                            saved=self.checkpoint)
+
+
 class _ShownText:
     """What a coding agent CLI turn has shown in the chat since its last tool card.
 
@@ -160,15 +246,94 @@ class _ShownText:
     def __init__(self) -> None:
         self.parts: list[str] = []
         self.taken = False
+        # How long the CLI thought, timed here as its reasoning streams in
+        # (it reports no time of its own): the open block's start (None when
+        # it can't be timed), the time of the blocks closed since the last
+        # take, whether any was timed, and whether one just closed.
+        self._depth = 0
+        self._started: float | None = None
+        self._known: int | None = None
+        self._ms = 0
+        self._timed = False
+        self._closed = False
 
-    def add(self, chunk: str | None) -> None:
-        if chunk:
-            self.parts.append(chunk)
+    def add(self, chunk: str | None, done: bool = False, done_ms: int | None = None) -> None:
+        """``done``: the chunk opening a block is a summary of reasoning that
+        had already finished (Codex reports it when its reasoning item
+        completes), so the wait until the next card or word isn't thinking:
+        the block counts ``done_ms`` (its own time, when the CLI gave one)
+        or stays untimed."""
+        if not chunk:
+            return
+        self.parts.append(chunk)
+        for m in self._TAG.finditer(chunk):
+            if m.group() == '<think>':
+                if self._depth == 0:
+                    self._started = None if done else time.monotonic()
+                    self._known = max(1, int(done_ms)) if done and done_ms is not None else None
+                self._depth += 1
+            elif self._depth:
+                self._depth -= 1
+                if self._depth == 0:
+                    if self._started is not None:
+                        self._ms += self._elapsed(self._started)
+                    elif self._known is not None:
+                        self._ms += self._known
+                    else:
+                        continue
+                    self._started = self._known = None
+                    self._timed = self._closed = True
+
+    @staticmethod
+    def _elapsed(started: float) -> int:
+        # One rounding for the live time and the saved one: a measured block
+        # is at least 1 ms, so it never reads as untimed after a reload.
+        return max(1, int((time.monotonic() - started) * 1000))
+
+    def closed_ms(self) -> int | None:
+        """Once per finished, timed thinking block: how long the row being
+        shown has thought so far, for the live "Thought for" line."""
+        if not self._closed:
+            return None
+        self._closed = False
+        return self._ms
 
     def take(self) -> str:
         """The text shown since the last take, with its reasoning tags balanced."""
         text, self.parts, self.taken = ''.join(self.parts), [], True
         return self.balanced(text)
+
+    def _take_ms(self) -> int | None:
+        ms, timed = self._ms, self._timed
+        if self._started is not None:
+            # A block still open when its words are saved counts up to now.
+            ms += self._elapsed(self._started)
+            timed = True
+            self._started = time.monotonic()
+        elif self._known is not None:
+            ms += self._known
+            timed = True
+            self._known = None
+        self._ms, self._timed, self._closed = 0, False, False
+        return ms if timed else None
+
+    def take_entry(self) -> dict[str, Any]:
+        """take() as a saved entry's fields: the words with their reasoning
+        inline, and how long the CLI thought in them."""
+        ms = self._take_ms()
+        content = self.take()
+        return {'content': content, **({'reasoning_ms': ms} if ms and '<think>' in content else {})}
+
+    def take_reasoning(self) -> dict[str, Any]:
+        """The reasoning shown since the last take, as display-only fields
+        for a reply whose words are saved as the CLI gave them (a reply with
+        no tool card before it): what a reload shows, never sent back."""
+        ms = self._take_ms()
+        text = self.take()
+        thought = '\n\n'.join(p.strip() for p in re.findall(r'<think>(.*?)</think>', text, re.S) if p.strip())
+        if not thought:
+            return {}
+        return {'reasoning': thought, **({'reasoning_ms': ms} if ms else {})}
 
     @classmethod
     def balanced(cls, text: str) -> str:
@@ -191,6 +356,19 @@ class _ShownText:
         if depth:
             joined = joined.rstrip() + '\n</think>'
         return re.sub(r'<think>\s*</think>', '', joined).strip()
+
+
+def _saved_reply_event(entry: dict[str, Any]) -> dict[str, Any]:
+    """Tells a live chat window the step it is showing was saved, as saved:
+    the words apart from the thinking (which streamed inline in <think> tags).
+    It closes that step's row, so the next words start a new one. No
+    'content' key, so collectors of reply text pass it by."""
+    event: dict[str, Any] = {'type': 'reply_saved', 'words': str(entry.get('content') or '')}
+    if entry.get('reasoning'):
+        event['thinking'] = entry['reasoning']
+    if entry.get('reasoning_ms'):
+        event['ms'] = entry['reasoning_ms']
+    return event
 
 
 def _stopped_tool_messages(tool_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -532,6 +710,12 @@ class Session(Model):
     visitor_key: str | None = None
     """Hash of the visitor token that may read and continue a public-link chat."""
 
+    chat_model: dict[str, Any] | None = None
+    """The model this chat runs on when it isn't the agent's own:
+    {provider, model, agent_id}, picked in the chat box or by the agent
+    (Switch Model). {} once set back to the agent's own; None when never set.
+    See cognitrix/providers/chat_model.py."""
+
     token_usage: dict[str, Any] | None = None
     """Tokens this chat's turns used, by model, for the chat's side panel:
     {models, last_turn, context}. See cognitrix/usage/chat.py."""
@@ -541,6 +725,7 @@ class Session(Model):
         from cognitrix.devices import chat_merge
 
         object.__setattr__(self, '_saved_runs_on', self.runs_on)
+        self._remember_choices()
         if chat_merge.active():
             # The messages this copy started from (devices/chat_merge.py):
             # a save keeps stored messages it never saw. Kept outside the
@@ -561,11 +746,15 @@ class Session(Model):
                 merged = chat_merge.keep_arrived(stored.chat, list(self.chat or []), seen)
                 if merged is not None:
                     self.chat = merged
+        keep = self._unchanged_choices() if getattr(self, 'id', None) else set()
         if chat_merge.active() and self.id is not None:
-            await self._save_synced_checkpoint()
+            await self._save_synced_checkpoint(keep)
+        elif keep:
+            await self._save_keeping(keep)
         else:
             await super().save()
         object.__setattr__(self, '_saved_runs_on', self.runs_on)
+        self._remember_choices(skip=keep)
         if chat_merge.active():
             object.__setattr__(self, '_chat_seen', chat_merge.seen_hashes(self.chat))
         from cognitrix.sessions import index as chat_index
@@ -573,10 +762,102 @@ class Session(Model):
         await chat_index.record(self)
         return self
 
-    async def _save_synced_checkpoint(self) -> None:
+    def _remember_choices(self, skip: set[str] | frozenset[str] = frozenset()) -> None:
+        """What this copy holds of the chat's own choices (computer, sandbox,
+        folders), as loaded or last saved. A save leaves out the ones this copy
+        never changed, so a turn that loaded the chat before the person picked
+        another computer doesn't put the old one back when it ends."""
+        saved = dict(self.__dict__.get('_saved_choices') or {})
+        for field in CHAT_CHOICES:
+            if field not in skip:
+                saved[field] = copy.deepcopy(getattr(self, field, None))
+        object.__setattr__(self, '_saved_choices', saved)
+
+    def mark_saved(self, *fields: str) -> None:
+        """These choices were just written on their own (Session.update_one): this
+        copy now holds what is stored, so its next save doesn't write them again."""
+        self._remember_choices(skip={f for f in CHAT_CHOICES if f not in fields})
+
+    async def save_choices(self, *extra: str) -> None:
+        """Save the chat's own choices this copy changed (computer, sandbox,
+        folders), and only those, with ``extra`` fields (a new chat's project)."""
+        changed = {field: getattr(self, field, None) for field in CHAT_CHOICES
+                   if field not in self._unchanged_choices()}
+        changed.update({field: getattr(self, field, None) for field in extra})
+        if not changed or not getattr(self, 'id', None):
+            return
+        await type(self).update_one({'id': str(self.id)}, changed)
+        self._remember_choices()
+
+    def _unchanged_choices(self) -> set[str]:
+        saved = self.__dict__.get('_saved_choices')
+        if saved is None:
+            return set()
+        return {field for field in CHAT_CHOICES if field in saved and getattr(self, field, None) == saved[field]}
+
+    def _where(self) -> dict[str, Any]:
+        # This row as the database spells its id (``_id`` on MongoDB), as Model.save does.
+        return self.normalise({'id': self.id}, 'params')
+
+    async def _granted_for_save(self, keep: set[str] | frozenset[str]) -> tuple[bool, Any]:
+        """(replace, value): what to write for granted_access when this copy keeps
+        a computer that was changed elsewhere since it loaded. Sites allowed in a
+        linked browser belong to that browser: the stored ones (the newer
+        computer's) stay, and tools and apps allowed anywhere are joined."""
+        if 'computer' not in keep:
+            return False, None
+        try:
+            row = await self._db().find_one(self.table_name(), self._where(),
+                                            projection=['computer', 'granted_access'])
+        except Exception:  # noqa: BLE001 - save as before
+            logger.debug('Could not read the chat computer before saving', exc_info=True)
+            return False, None
+        if not row or str(row.get('computer') or '') == str(self.computer or ''):
+            return False, None
+        stored = row.get('granted_access')
+        if isinstance(stored, str):
+            try:
+                stored = json.loads(stored)
+            except ValueError:
+                stored = None
+        stored = stored if isinstance(stored, dict) else {}
+        mine = self.granted_access if isinstance(self.granted_access, dict) else {}
+        merged: dict[str, Any] = {k: v for k, v in mine.items() if k != 'sites'}
+        for key, value in stored.items():
+            if key == 'sites':
+                merged['sites'] = value
+            elif isinstance(value, list) and isinstance(merged.get(key), list):
+                merged[key] = list(dict.fromkeys([*merged[key], *value]))
+            elif key not in merged:
+                merged[key] = value
+        return True, merged or None
+
+    async def _save_keeping(self, keep: set[str]) -> None:
+        """Save every field but ``keep``, which stay as stored (the chat box or
+        an agent may have changed them since this copy loaded). This turn goes
+        on with what it had: a new pick counts from the next one."""
+        replace, granted = await self._granted_for_save(keep)
+        await self._run_hooks('before_save')
+        self.compute_fields()
+        self.validate_fields()
+        self.updated_at = datetime.now()
+        dump = self.model_dump(exclude=set(keep))
+        if replace:
+            dump['granted_access'] = granted
+        data = self._prepare_data(dump)
+        if not await self._db().update_one(self.table_name(), self._where(), data):
+            # Not stored yet (or gone): a whole save puts every field in.
+            await super().save()
+            return
+        await self._run_hooks('after_save')
+
+    async def _save_synced_checkpoint(self, keep: set[str] | frozenset[str] = frozenset()) -> None:
         """Save this turn without replacing a newer device choice or heartbeat."""
         # odbms Model.save writes every field. Keep its hooks and validation
         # for a checkpoint whose UPDATE must exclude independently written fields.
+        # Read before the transaction: on SQLite one that reads before it writes
+        # fails at once if device sync wrote in between.
+        replace, granted = await self._granted_for_save(keep)
         await self._run_hooks('before_save')
         self.compute_fields()
         self.validate_fields()
@@ -584,9 +865,14 @@ class Session(Model):
         preserve = {'turn_on', 'turn_at'}
         if self.runs_on == self.__dict__.get('_saved_runs_on'):
             preserve.add('runs_on')
-        data = self._prepare_data(self.model_dump(exclude=preserve))
+        # The chat's own choices this copy never changed are left as stored, and
+        # not read back: this turn goes on with what it had.
+        dump = self.model_dump(exclude=preserve | set(keep))
+        if replace:
+            dump['granted_access'] = granted
+        data = self._prepare_data(dump)
         db = self._db()
-        where = {'id': self.id}
+        where = self._where()
         async with db.transaction():
             # Supply all original fields if a later edit recreates a deleted chat.
             # update_many, not update_one: on SQLite update_one reads the table's
@@ -594,11 +880,19 @@ class Session(Model):
             # once ("database is locked") if device sync wrote in between. The id
             # matches one row, so the UPDATE is the same.
             await db.update_many(self.table_name(), where, data, upsert=True,
-                                 on_insert={field: getattr(self, field) for field in preserve})
+                                 on_insert={**{field: getattr(self, field) for field in preserve},
+                                            **self._prepare_data({field: getattr(self, field) for field in keep})})
             stored = await db.find_one(self.table_name(), where, projection=sorted(preserve))
             for field in preserve:
                 setattr(self, field, stored[field])
         await self._run_hooks('after_save')
+
+    async def set_folders(self, folders: list[dict[str, Any]] | None) -> None:
+        """Persist the chat's folders now, on their own. A turn still running
+        from an older copy leaves them as stored when it saves (CHAT_CHOICES)."""
+        await type(self).update_one({'id': str(self.id)}, {'folders': folders})
+        self.folders = folders
+        self.mark_saved('folders')
 
     async def set_runs_on(self, device: str | None) -> None:
         """Persist a device choice immediately, independently of turn checkpoints."""
@@ -721,14 +1015,9 @@ class Session(Model):
         """Retrieve a session by team_id"""
         return await cls.find_one({'team_id': str(team_id)})
 
-    async def _maybe_compact(self, agent: 'Agent'):
-        """Fold the oldest turns into a summary once history nears the budget.
-
-        Runs at turn end only. Destroys nothing without a produced summary:
-        if the summarizer errors or returns nothing, history is left as-is.
-        The summary is stored as a user message (type 'summary') so every
-        provider accepts it and the window shaper anchors on it.
-        """
+    def _compaction_plan(self, agent: 'Agent') -> tuple[Any, int, list[dict[str, Any]]] | None:
+        """What end-of-turn compaction would fold, or None when history is
+        still under the budget: (llm, how many entries, summarizer prompt)."""
         from cognitrix.providers.base import effective_turn_llm
         from cognitrix.sessions.context import partition_turns
 
@@ -736,12 +1025,13 @@ class Session(Model):
         # the next request goes to, so its window decides.
         llm = effective_turn_llm(agent.llm)
         if _prompt_history_tokens(self.chat) <= _compact_trigger(llm, COMPACT_THRESHOLD):
-            return
+            return None
 
         turns = partition_turns(self.chat)
         if len(turns) <= COMPACT_KEEP_TURNS:
-            return
+            return None
         fold_turns = turns[:-COMPACT_KEEP_TURNS]
+        fold_count = sum(len(turn) for turn in fold_turns)
 
         lines = []
         for turn in fold_turns:
@@ -765,24 +1055,161 @@ class Session(Model):
             )},
             {'role': 'user', 'content': f"Summarize this conversation history:\n\n{convo}"},
         ]
+        return llm, fold_count, prompt
+
+    @staticmethod
+    async def _summarize_history(llm: Any, prompt: list[dict[str, Any]]) -> str:
         from cognitrix.usage import chat as chat_usage
         with chat_usage.side_call():
             resp = await llm(prompt, stream=False)
-        summary = ''
         if resp and not getattr(resp, 'error', None):
-            summary = (resp.llm_response or '').strip()
-        if not summary:
-            logger.warning("Compaction skipped: summarizer returned no summary")
-            return
+            return (resp.llm_response or '').strip()
+        return ''
 
+    def _fold_history(self, fold_count: int, fingerprint: str, summary: str) -> bool:
+        """Put ``summary`` in place of the first ``fold_count`` entries, if
+        they are still the ones it summarizes (an edit or a regenerate since
+        may have changed them: then nothing changes)."""
+        chat = list(self.chat or [])
+        if fold_count <= 0 or len(chat) < fold_count or _history_fingerprint(chat[:fold_count]) != fingerprint:
+            return False
         head = {
             'role': 'user',
             'type': 'summary',
             'content': f"[Summary of the earlier conversation]\n{summary}",
         }
-        self.chat = [head] + [m for turn in turns[-COMPACT_KEEP_TURNS:] for m in turn]
-        await self.save()
-        logger.info("Compacted session history: folded %s turns into a summary", len(fold_turns))
+        self.chat = [head] + chat[fold_count:]
+        return True
+
+    async def _maybe_compact(self, agent: 'Agent'):
+        """Fold the oldest turns into a summary once history nears the budget.
+
+        Runs at turn end only. Destroys nothing without a produced summary:
+        if the summarizer errors or returns nothing, history is left as-is.
+        The summary is stored as a user message (type 'summary') so every
+        provider accepts it and the window shaper anchors on it.
+        """
+        plan = self._compaction_plan(agent)
+        if plan is None:
+            return
+        llm, fold_count, prompt = plan
+        fingerprint = _history_fingerprint(self.chat[:fold_count])
+        summary = await self._summarize_history(llm, prompt)
+        if not summary:
+            logger.warning("Compaction skipped: summarizer returned no summary")
+            return
+        if self._fold_history(fold_count, fingerprint, summary):
+            await self.save()
+            logger.info("Compacted session history: folded %s entries into a summary", fold_count)
+
+    def _compact_later(self, agent: 'Agent') -> None:
+        """End-of-turn compaction without holding the turn open.
+
+        The summary is one more model call over up to 60k characters of
+        history (tens of seconds, minutes on a coding agent CLI). Done before
+        the turn ended, the chat showed the finished reply under "Still
+        working…" all that time. Now the summary is written in the
+        background once the turn is over, and folded in when the chat's next
+        turn starts (``_take_compaction``), so nothing races the history the
+        turn just saved. A failed or slow summary is retried only after
+        COMPACT_RETRY_AFTER_S, not at the end of every turn.
+        """
+        key = str(getattr(self, 'id', '') or '')
+        if not key or key in _COMPACTING:
+            return
+        failed_at = _COMPACT_FAILED_AT.get(key)
+        if failed_at is not None and time.monotonic() - failed_at < COMPACT_RETRY_AFTER_S:
+            return
+        try:
+            plan = self._compaction_plan(agent)
+        except Exception:
+            logger.exception("Could not plan history compaction")
+            return
+        if plan is None:
+            _READY_COMPACTIONS.pop(key, None)
+            return
+        llm, fold_count, prompt = plan
+        fingerprint = _history_fingerprint(self.chat[:fold_count])
+        ready = _READY_COMPACTIONS.get(key)
+        if ready is not None and ready[0] == fold_count and ready[1] == fingerprint:
+            return  # already written, waiting for the next turn
+        from cognitrix import usage as usage_log
+        owner = usage_log.current_owner()
+
+        def sink(counts: dict) -> None:
+            try:
+                provider, model = usage_log.current_model()
+            except Exception:
+                provider, model = '', ''
+            _SIDE_USAGE.setdefault(key, []).append((dict(counts), provider, model))
+
+        async def run() -> None:
+            # A context of its own (see below): only who pays and where its
+            # usage is counted come from the chat.
+            if owner:
+                usage_log.set_owner(owner.get('user_id'), owner.get('agent_id'))
+            usage_log.set_sink(sink)
+            summary = ''
+            try:
+                from cognitrix.providers.side import background_llm
+
+                # A coding agent CLI only runs inside a chat turn, with its
+                # tools and the chat's session: an API model writes this instead.
+                use, why = background_llm(llm)
+                if use is None:
+                    logger.warning("Compaction skipped: %s", why)
+                else:
+                    summary = await asyncio.wait_for(self._summarize_history(use, prompt), COMPACT_TIMEOUT_S)
+            except asyncio.CancelledError:
+                raise
+            except TimeoutError:
+                logger.warning("Compaction skipped: the summary took over %ss", COMPACT_TIMEOUT_S)
+            except Exception:
+                logger.exception("History compaction failed; keeping history as-is")
+            if not summary:
+                logger.warning("Compaction skipped: the summarizer returned no summary")
+                _COMPACT_FAILED_AT[key] = time.monotonic()
+                return
+            _COMPACT_FAILED_AT.pop(key, None)
+            _READY_COMPACTIONS[key] = (fold_count, fingerprint, summary)
+            while len(_READY_COMPACTIONS) > MAX_READY_COMPACTIONS:
+                _READY_COMPACTIONS.pop(next(iter(_READY_COMPACTIONS)))
+
+        # A fresh context, not a copy of the turn's: the turn's live run,
+        # output, tool and approval callbacks, CLI session and attachments
+        # must not reach a call made after the turn ended.
+        task = asyncio.get_running_loop().create_task(run(), context=contextvars.Context())
+        _COMPACTING[key] = task
+        task.add_done_callback(lambda _t: _COMPACTING.pop(key, None))
+
+    def _take_compaction(self) -> bool:
+        """Fold in a summary written after the last turn, if there is one
+        and the history it summarizes is unchanged. Saved with this turn,
+        as is what the summary cost (counted whether it is used or not)."""
+        key = str(getattr(self, 'id', '') or '')
+        if not key:
+            return False
+        from cognitrix.usage import chat as chat_usage
+        for counts, provider, model in _SIDE_USAGE.pop(key, []):
+            chat_usage.add_side(self, counts, provider, model)
+        ready = _READY_COMPACTIONS.pop(key, None)
+        if ready is None:
+            return False
+        fold_count, fingerprint, summary = ready
+        before = len(self.chat or [])
+        if not self._fold_history(fold_count, fingerprint, summary):
+            return False
+        # The running turn's run marks where saved history ends and this turn
+        # begins (a page reopening the chat replays the turn on top of it).
+        # Until this turn's first save the stored history is still unfolded,
+        # so the run gives both boundaries and the start of the summary: the
+        # page uses the one that matches the history it loaded.
+        run = self._steering_run()
+        if run is not None and int(run.history_len or 0) == before:
+            run.history_fold = {'before': before, 'head': str(self.chat[0].get('content') or '')[:200]}
+            run.history_len = len(self.chat)
+        logger.info("Compacted session history: folded %s entries into a summary", fold_count)
+        return True
 
     async def _maybe_compact_turn(self, agent: 'Agent') -> bool:
         """Fold the older tool rounds of the running turn into a progress summary.
@@ -945,7 +1372,18 @@ class Session(Model):
             logger.debug('Could not load the chat project', exc_info=True)
             turn_project = None
         project_token = project_context.set_project(turn_project)
+        # A chat another chat started works in that chat's sandbox work folder
+        # (common/sandbox_work.py work_identity). Left as it is otherwise: a
+        # worker that runs inside its lead's own turn keeps the lead's.
+        from cognitrix.common import sandbox_work as _sandbox_work
+        _started = getattr(self, 'started_by', None) or {}
+        _work_as = str(_started.get('work_as') or '') if isinstance(_started, dict) else ''
+        work_token = _sandbox_work.set_work_as(_work_as) if _work_as else None
         live_token = live_session.set(self)
+        # A model switch made during the turn (the chat's model, Switch Model)
+        # ends with it: the next turn reads the chat's model again.
+        from cognitrix.providers.base import turn_llm_override
+        override_token = turn_llm_override.set(turn_llm_override.get())
         try:
             from cognitrix.safety.caller_limits import of_turn as _caller_limit
             limit = _caller_limit(kwargs.get('tool_context'))
@@ -959,9 +1397,24 @@ class Session(Model):
         from cognitrix.devices import turns as device_turns
         try:
             async with device_turns.hold(self):
+                _compacts = kwargs.get('compact_history')
+                if _compacts is None:
+                    _compacts = kwargs.get('persist_history')
+                if _compacts is None:
+                    _compacts = kwargs.get('save_history', True)
+                if _compacts:
+                    try:
+                        self._take_compaction()
+                    except Exception:
+                        logger.exception('Could not fold in the history summary')
                 return await self._run_turn(message, agent, *args, **kwargs)
         finally:
+            await self._keep_sandbox_switch()
+            turn_llm_override.reset(override_token)
+            self.__dict__.pop('_chat_model_pinned_at', None)
             live_session.reset(live_token)
+            if work_token is not None:
+                _sandbox_work.reset_work_as(work_token)
             project_context.reset(project_token)
             usage.reset_sink(sink_token)
             usage.reset_owner(usage_token)
@@ -979,6 +1432,12 @@ class Session(Model):
             persist_history = save_history
         if compact_history is None:
             compact_history = persist_history
+        # The chat's model, before anything sized to it (compaction, budgets).
+        try:
+            from cognitrix.providers import chat_model as _chat_model
+            _chat_model.follow(self, agent, mid_turn=False)
+        except Exception:
+            logger.debug('Could not follow the chat model', exc_info=True)
 
         # Add timing for turn duration
         turn_start_time = time.monotonic()
@@ -1057,6 +1516,26 @@ class Session(Model):
             agent = with_trigger_tools(agent)
         except Exception:
             logger.debug('Trigger tools unavailable', exc_info=True)
+
+        # Switch Model: every agent can move its chat up to a stronger model
+        # for hard work or down to a cheaper one, like the chat box picker.
+        # Not for a chat on a public link (the visitor's chat runs on the
+        # owner's keys at the model the owner set).
+        # Nor for a turn that must stay on its model (an Arena contender).
+        from cognitrix.providers.chat_model import fixed as _fixed_model
+        if getattr(getattr(agent, 'llm', None), 'supports_tool_use', False) and not getattr(self, 'public_link_id', None) \
+                and not _fixed_model.get():
+            try:
+                from cognitrix.safety.permissions import is_denied
+                from cognitrix.tools.base import ToolManager
+
+                if not any(str(getattr(t, 'name', '')).lower() == 'switch model' for t in agent.tools) \
+                        and not is_denied(agent, 'Switch Model'):
+                    switch_tool = ToolManager.get_by_name('switch_model')
+                    if switch_tool:
+                        agent = agent.model_copy(update={'tools': [*agent.tools, switch_tool]})
+            except Exception:
+                logger.debug('Switch Model tool unavailable', exc_info=True)
 
         # Memory (save, update, forget what the agent remembers about the
         # person) and Search Chats / Read Chat (look through past chats) are
@@ -1373,7 +1852,9 @@ class Session(Model):
                 # The shell and file tools come along only when the chat or
                 # the agent chose the sandbox. When the agent has them itself,
                 # it may move to the person's computer if they ask for it.
-                chosen = self._sandbox_chosen(agent) and not getattr(tool_context, 'sandbox', False)
+                # A helper of a chat that works in the sandbox works there
+                # with its caller's access, so it gets them too.
+                chosen = self._sandbox_chosen(agent) or bool(getattr(tool_context, 'sandbox', False))
                 wanted = ('bash', 'read', 'write', 'edit', 'glob', 'grep') if chosen else ()
                 gives_shell = any(ToolManager.get_by_name(n) is not None and ToolManager.get_by_name(n).name.lower()
                                   not in have for n in wanted)
@@ -1386,6 +1867,30 @@ class Session(Model):
                     agent = agent.model_copy(update={'tools': [*agent.tools, *extra]})
             except Exception:
                 logger.debug('sandbox tools unavailable', exc_info=True)
+
+        # A project with GitHub repositories: every agent in it can open its own
+        # checkout and push it (cognitrix/projects/repos.py), and git/gh in the
+        # sandbox are signed in with the person's GitHub connection.
+        if interface in ('web', 'ws', 'task') and not getattr(tool_context, 'restricted', False):
+            try:
+                from cognitrix.projects.context import get as _repo_project
+                _rp = _repo_project()
+                if _rp is not None and _rp.repos:
+                    from cognitrix.projects.repos import prime_token
+                    from cognitrix.tools.base import ToolManager
+                    from cognitrix.tools.project_repos import TOOL_NAMES as _REPO_TOOLS
+                    # The GitHub sign-in is the project owner's, for their own turns only.
+                    _repo_owner = getattr(tool_context, 'user_id', None) if tool_context is not None \
+                        else self.user_id
+                    if _repo_owner and str(_repo_owner) == str(_rp.user_id):
+                        await prime_token(_rp.user_id)
+                    have = {str(getattr(t, 'name', '')).lower() for t in agent.tools}
+                    extra = [t for t in (ToolManager.get_by_name(n) for n in _REPO_TOOLS)
+                             if t is not None and t.name.lower() not in have]
+                    if extra:
+                        agent = agent.model_copy(update={'tools': [*agent.tools, *extra]})
+            except Exception:
+                logger.debug('Project repository tools unavailable', exc_info=True)
 
         # The person's own linked browser, when this chat doesn't already work in one:
         # the window tools follow the agent into its tabs by themselves (cognitrix/browser/act.py,
@@ -1558,6 +2063,8 @@ class Session(Model):
         # a copy of the agent's defaults. A delegated turn keeps the folders
         # its parent passed down (read only).
         turn_folders = self._turn_folders(agent, interface)
+        if self.__dict__.pop('_folders_defaulted', False):
+            await self._save_default_folders()
         inherited_folders = tuple(getattr(tool_context, 'folders', ()) or ())
         try:
             from cognitrix.produced_files.service import turn_key, turn_started
@@ -1572,11 +2079,15 @@ class Session(Model):
         if any(str(getattr(t, 'name', '')).lower() == 'publish artifact' for t in agent.tools):
             try:
                 from cognitrix.artifact_pages.guidance import context_block
+                from cognitrix.projects.library import turn_may_see_library
 
                 turn_task = str(getattr(tool_context, 'task_id', '') or self.task_id or '')
                 artifact_block = await context_block(
                     str(owner) if owner else None,
-                    session_id='' if turn_task else str(self.id or ''), task_id=turn_task)
+                    session_id='' if turn_task else str(self.id or ''), task_id=turn_task,
+                    # A guest, a public visitor or an outside caller never sees what the
+                    # project's other chats made.
+                    library=turn_may_see_library(tool_context))
             except Exception:
                 logger.debug('Artifact guidance unavailable', exc_info=True)
 
@@ -1712,6 +2223,10 @@ class Session(Model):
         from cognitrix.file_changes import turns as _file_snapshots
         file_snapshot = None
         try:
+            # The chat's last CLI, closing down after its answer, has finished
+            # writing before this turn's baseline is taken.
+            from cognitrix.providers import harness as _harness
+            await _harness._wait_exited(str(self.id))
             file_snapshot = await _file_snapshots.start(self, agent, interface, tool_context, turn_folders,
                                                         inherited_folders, turn_sandbox, turn_device)
             while True:  # The loop now primarily handles tool calls, not initial message processing
@@ -1750,6 +2265,13 @@ class Session(Model):
                     # and resumes its own session (providers/harness.py).
                     from cognitrix.providers import harness as _harness
                     from cognitrix.providers.base import turn_llm_override as _turn_override
+                    # The chat's model (picked in the chat box, or by the agent
+                    # with Switch Model a step ago): this call goes to it.
+                    try:
+                        from cognitrix.providers import chat_model as _chat_model
+                        _chat_model.follow(self, agent, mid_turn=tool_rounds > 0)
+                    except Exception:
+                        logger.debug('Could not follow the chat model', exc_info=True)
                     # A CLI picked for this chat in the model picker counts too.
                     _picked = _turn_override.get()
                     _turn_provider = str(
@@ -1772,8 +2294,11 @@ class Session(Model):
                             call_tool=self._cli_tool_caller(
                                 agent, interface, output, tool_context, turn_folders, inherited_folders,
                                 record_history, turn_sandbox, browser_turn, shown_text,
-                                browser_offer=browser_offer),
+                                browser_offer=browser_offer, turn_device=turn_device),
                             show_tool=self._cli_tool_cards(agent, interface, output, record_history, shown_text),
+                            show_status=(
+                                (lambda text: output({'type': 'status', 'content': text}))
+                                if interface in ('web', 'ws', 'task') else None),
                             works_elsewhere=(
                                 str(turn_device.get('name') or 'your paired computer')
                                 if isinstance(turn_device, dict) and turn_device
@@ -1782,11 +2307,17 @@ class Session(Model):
                                                        interface, turn_folders, inherited_folders),
                             documents=tuple(_ctx.document_capabilities or ()),
                             chat=str(self.id),
+                            # Messages sent while it works reach the CLI mid-turn.
+                            steer=(_CliSteering(self, agent, interface, output, wsquery, shown_text,
+                                                checkpoint=lambda: self._checkpoint(interface, persist_history))
+                                   if record_history and self._steering_run() is not None else None),
                         ))
 
                     from cognitrix.providers import backup as _backup
                     _backup.show_notice.set(True)
                     # The prompt is now a complete history, not a single message
+                    from cognitrix.providers import chat_model as _chat_model
+                    _called_model = _chat_model.running(agent)
                     llm_result = await agent.llm(prompt, stream=stream, tools=_sent_tools())
 
                     if stream:
@@ -1797,14 +2328,34 @@ class Session(Model):
 
                         async_iter = _single_resp()
 
+                    timed_thinking: set[int] = set()
+                    # A streamed API turn in a chat window (not a coding agent
+                    # CLI, whose words are saved with its tool cards).
+                    live_api_steps = stream and interface != 'cli' and shown_text is None
                     async for response in async_iter:  # type: ignore[misc]
+                        thought_ms: int | None = None
                         if shown_text is not None:
-                            shown_text.add(response.current_chunk)
+                            # A coding agent CLI: one clock per chat row, timed
+                            # here as its reasoning streams in (the reused
+                            # response's own clock spans the whole turn).
+                            shown_text.add(response.current_chunk, done=bool(getattr(response, 'reasoning_done', False)),
+                                           done_ms=getattr(response, 'reasoning_done_ms', None))
+                            thought_ms = shown_text.closed_ms()
+                        elif id(response) not in timed_thinking:
+                            # The server's own time, so a page that joined mid-reply
+                            # (or replays the run) still shows how long it thought.
+                            thought_ms = getattr(response, 'thinking_ms', None)
+                            if thought_ms is not None:
+                                timed_thinking.add(id(response))
                         if stream:
                             if interface == 'cli':
                                 output(f"{response.current_chunk}", end="")
                             else:
                                 await output({'type': wsquery.get('type'), 'content': response.current_chunk, 'action': wsquery.get('action'), 'complete': False})
+                                if thought_ms is not None:
+                                    # After the words it came with, so the row it
+                                    # times already exists in the chat window.
+                                    await output({'type': 'thinking_time', 'ms': thought_ms})
                         else:
                             if response.result:
                                 if interface == 'cli':
@@ -1827,13 +2378,17 @@ class Session(Model):
                             # Unconditional (like the tool-results append below): the
                             # loop needs both in history to rebuild the next prompt.
                             if record_history:
-                                self.update_history({
+                                step_entry = {
                                     'role': 'assistant',
                                     'name': agent.name,
                                     'type': 'tool_calls',
                                     'content': response.llm_response or '',
                                     'tool_calls': response.tool_calls,
-                                })
+                                    **({**response.saved_reasoning(), **response.saved_format()} if shown_text is None else {}),
+                                }
+                                self.update_history(step_entry)
+                                if live_api_steps:
+                                    await output(_saved_reply_event(step_entry))
                                 # Saved before the tools run: after a restart
                                 # the turn knows these were started, and marks
                                 # them interrupted instead of silently
@@ -2044,6 +2599,14 @@ class Session(Model):
                                 if record_history:
                                     await self._take_steering(interface, output, wsquery)
 
+                                # A model switch made in this round (Switch Model)
+                                # applies now, so compaction and the next prompt
+                                # are sized to the model that will read them.
+                                try:
+                                    _chat_model.follow(self, agent, mid_turn=True)
+                                except Exception:
+                                    logger.debug('Could not follow the chat model', exc_info=True)
+
                                 if record_history:
                                     try:
                                         await self._maybe_compact_turn(agent)
@@ -2081,6 +2644,15 @@ class Session(Model):
                     if stop_turn:
                         break
 
+                    # A model the agent just switched to failed its first call
+                    # (a misspelt name, say): the chat goes back and the agent
+                    # is told, instead of every later message failing too.
+                    _went_back = _chat_model.end_trial(
+                        self, agent, _called_model, failed=bool(response and getattr(response, 'error', None)))
+                    if _went_back:
+                        prompt = [*prompt, {'role': 'user', 'type': 'text', 'content': _went_back}]
+                        continue
+
                     # Provider/transport error: already surfaced to the user above;
                     # don't persist it as a normal answer or re-prompt the tool loop.
                     if response and getattr(response, 'error', None):
@@ -2100,6 +2672,18 @@ class Session(Model):
                         and not self.__dict__.get('_empty_nudged') and record_history
                     ):
                         self.__dict__['_empty_nudged'] = True
+                        if shown_text is None and response.saved_reasoning():
+                            # It thought but said nothing: keep the thinking the
+                            # chat showed. Its own entry type, which no provider
+                            # formatter sends back to the model.
+                            thought_entry = {
+                                'role': 'assistant', 'name': agent.name, 'type': THINKING_ENTRY,
+                                'content': '', **response.saved_reasoning(),
+                            }
+                            self.update_history(thought_entry)
+                            if live_api_steps:
+                                # Ends this round's row: the retry writes a new one.
+                                await output(_saved_reply_event(thought_entry))
                         self.update_history({
                             'role': 'User', 'type': 'text',
                             'content': '[System: your last reply was empty. Continue the task, '
@@ -2118,13 +2702,21 @@ class Session(Model):
                             'role': 'assistant',
                             'name': agent.name,
                             'type': 'text',
-                            'content': response.llm_response
+                            'content': response.llm_response,
+                            # Coding agent CLIs keep theirs in <think> tags in the content.
+                            **({**response.saved_reasoning(), **response.saved_format()} if shown_text is None else {}),
                         }
                         if shown_text is not None and shown_text.taken:
                             # The words before each tool card went in with it:
                             # only what came after the last one is left.
-                            response_dict['content'] = shown_text.take()
+                            response_dict.update(shown_text.take_entry())
+                        elif shown_text is not None:
+                            # No card before it: the words stay as the CLI gave
+                            # them, its thinking saved beside them for a reload.
+                            response_dict.update(shown_text.take_reasoning())
                         self.update_history(response_dict)
+                        if live_api_steps:
+                            await output(_saved_reply_event(response_dict))
 
                     if (
                         not called_tools
@@ -2154,7 +2746,7 @@ class Session(Model):
                         not called_tools
                         and record_history
                         and not wrap_up_requested
-                        and await self._take_steering(interface, output, wsquery)
+                        and await self._take_steering(interface, output, wsquery, answered=True)
                     ):
                         # A message arrived while the model was writing its
                         # answer: keep the turn going so it gets read now
@@ -2221,8 +2813,13 @@ class Session(Model):
                 })
 
             if turn_sandbox and not self.last_turn_error and not getattr(tool_context, 'sandbox', False):
-                await self._sandbox_review(agent, interface, output, tool_context, turn_folders,
-                                           inherited_folders, record_history)
+                try:
+                    await asyncio.wait_for(
+                        self._sandbox_review(agent, interface, output, tool_context, turn_folders,
+                                             inherited_folders, record_history),
+                        AFTER_REPLY_STEP_TIMEOUT_S)
+                except TimeoutError:
+                    logger.warning('The sandbox review took over %ss; skipped', AFTER_REPLY_STEP_TIMEOUT_S)
 
             # Calculate turn duration for all exit paths
             turn_duration = time.monotonic() - turn_start_time
@@ -2257,7 +2854,11 @@ class Session(Model):
                     chat_titles.schedule(self, agent)
             if compact_history:
                 try:
-                    await self._maybe_compact(agent)
+                    if interface == 'cli':
+                        await self._maybe_compact(agent)
+                    else:
+                        # Not before the turn ends: see _compact_later.
+                        self._compact_later(agent)
                 except Exception:
                     logger.exception("History compaction failed; keeping history as-is")
 
@@ -2283,19 +2884,26 @@ class Session(Model):
             _offer_act.leave_offer(offer_token)
             if browser_offer is not None:
                 try:
-                    await _offer_act.switch_back(browser_offer)  # the reply ended: the browser lets go of its tabs
+                    await asyncio.wait_for(_offer_act.switch_back(browser_offer), BROWSER_LET_GO_TIMEOUT_S)  # the reply ended: the browser lets go of its tabs
                 except Exception:
                     logger.debug('Could not switch back from the linked browser', exc_info=True)
             _access_mod.reset_grant_sink(access_token)
             if file_snapshot is not None:
                 try:
+                    # A coding agent CLI that answered may still be closing
+                    # down (the turn no longer waits for it): its stop hooks
+                    # can still write, so they get a moment to be compared too.
+                    from cognitrix.providers import harness as _harness
+                    await _harness.wait_exited(str(self.id), CLI_HOOKS_WAIT_S)
+                    # Compared before the turn ends, so only what was there when
+                    # it ended counts as the agent's (Reject puts back nothing else).
                     await asyncio.shield(_file_snapshots.finish(file_snapshot))
                 except Exception:
                     logger.debug('Could not compare the chat folders after the turn', exc_info=True)
             if turn_browser:
                 try:
                     from cognitrix.browser import act as _browser_act
-                    await _browser_act.end_turn(browser_turn)
+                    await asyncio.wait_for(_browser_act.end_turn(browser_turn), BROWSER_LET_GO_TIMEOUT_S)
                 except Exception:
                     logger.debug('Could not close the browser turn', exc_info=True)
 
@@ -2364,12 +2972,27 @@ class Session(Model):
             return None
         return run
 
-    async def _take_steering(self, interface: str, output: Callable, wsquery: dict[str, str] | None) -> bool:
-        """Move messages sent during the turn into history. True if any."""
+    async def _take_steering(self, interface: str, output: Callable, wsquery: dict[str, str] | None,
+                             *, answered: bool = False) -> bool:
+        """Move messages sent during the turn into history. True if any.
+
+        ``answered``: the model has just given its answer. Notes that only
+        matter while the turn works (wrap up soon, a file someone waits for)
+        then never ask it for another answer."""
         run = self._steering_run()
+        if run is not None and answered and run.inbox:
+            from cognitrix.sessions.runs import ADVISORY_SOURCES
+
+            run.inbox = [m for m in run.inbox if m.source not in ADVISORY_SOURCES]
         if run is None or not run.inbox:
             return False
-        messages = run.take_inbox()
+        await self._record_steering(run.take_inbox(), interface, output, wsquery)
+        return True
+
+    async def _record_steering(self, messages: list[Any], interface: str, output: Callable,
+                               wsquery: dict[str, str] | None, saved: Callable[[], Any] | None = None) -> None:
+        """Save messages the model has now read and tell the page they were
+        delivered (after ``saved()``, which can save the chat first)."""
         for message in messages:
             self.update_history({
                 'role': 'User',
@@ -2380,6 +3003,8 @@ class Session(Model):
                 'steer_id': message.id,
                 'source': message.source,
             })
+        if saved is not None:
+            await saved()
         if interface != 'cli':
             try:
                 await output({
@@ -2390,7 +3015,6 @@ class Session(Model):
                 })
             except Exception:
                 logger.warning('Could not report delivered messages', exc_info=True)
-        return True
 
     def _cli_tool_cards(self, agent: 'Agent', interface: str, output: Callable, record_history: bool | None,
                         shown_text: '_ShownText | None' = None):
@@ -2415,7 +3039,7 @@ class Session(Model):
                     # until it finishes: a turn stopped mid-call keeps its card.
                     call_entry = {
                         'role': 'assistant', 'name': agent.name, 'type': 'tool_calls',
-                        'content': shown_text.take() if shown_text is not None else '',
+                        **(shown_text.take_entry() if shown_text is not None else {'content': ''}),
                         'tool_calls': [{'name': card['name'], 'tool_call_id': cid,
                                         'arguments': card.get('params') or {}}],
                     }
@@ -2435,7 +3059,7 @@ class Session(Model):
                     # Never shown starting: the call and its result go in together.
                     self.update_history([
                         {'role': 'assistant', 'name': agent.name, 'type': 'tool_calls',
-                         'content': shown_text.take() if shown_text is not None else '',
+                         **(shown_text.take_entry() if shown_text is not None else {'content': ''}),
                          'tool_calls': [{'name': card['name'], 'tool_call_id': cid,
                                          'arguments': card.get('params') or first.get('params') or {}}]},
                         {'role': 'tool', 'tool_call_id': cid, 'content': result,
@@ -2453,7 +3077,8 @@ class Session(Model):
     def _cli_tool_caller(self, agent: 'Agent', interface: str, output: Callable, tool_context,
                          turn_folders: list, inherited_folders: tuple, record_history: bool | None = False,
                          turn_sandbox: bool = False, browser_turn: str = '',
-                         shown_text: '_ShownText | None' = None, browser_offer: dict | None = None):
+                         shown_text: '_ShownText | None' = None, browser_offer: dict | None = None,
+                         turn_device: Any = None):
         """Runs one of the agent's tools for a coding agent CLI (providers/harness.py).
 
         The CLI calls it over MCP while its turn runs. The call goes through
@@ -2484,7 +3109,7 @@ class Session(Model):
             tcid = f'cli_{_uuid.uuid4().hex[:16]}'
             shows_cards = interface in ('web', 'ws', 'task')
             # The words the chat showed before this call go above its card.
-            preamble = shown_text.take() if shown_text is not None and record_history else ''
+            preamble = shown_text.take_entry() if shown_text is not None and record_history else {'content': ''}
             if shows_cards:
                 await output({'type': 'tool', 'status': 'started', 'tool_name': name,
                               'tool_call_id': tcid, 'params': _tool_preview(arguments)})
@@ -2495,6 +3120,10 @@ class Session(Model):
             if turn_sandbox and not bound.sandbox:
                 import dataclasses as _dc
                 bound = _dc.replace(bound, sandbox=True)
+            # A chat on a paired PC: the shell and file tools lent to the CLI run there.
+            if isinstance(turn_device, dict) and turn_device.get('id') and not bound.device:
+                import dataclasses as _dc
+                bound = _dc.replace(bound, device=turn_device['id'])
             # A chat that works in the person's browser: the CLI's window tools go there too.
             _browser_id = _browser_act.turn_browser_id(_browser_turn)
             if _browser_id and not getattr(bound, 'browser', None):
@@ -2523,7 +3152,7 @@ class Session(Model):
                                 'outcome': {'status': 'stopped', 'text': ''}}
                 self.update_history([
                     {'role': 'assistant', 'name': agent.name, 'type': 'tool_calls',
-                     'content': preamble, 'tool_calls': [dict(tool_call)]},
+                     **preamble, 'tool_calls': [dict(tool_call)]},
                     saved_result,
                 ])
             try:
@@ -2587,10 +3216,9 @@ class Session(Model):
         if interface not in ('web', 'ws', 'task') or getattr(tool_context, 'restricted', False):
             return False
         from cognitrix.common.sandbox_work import sandbox_choice, take_chat_switch
-        switched = take_chat_switch(self.id)
-        if switched is not None:
-            # Switch Computer For Code in the last turn: the chat keeps it.
-            self.run_in_sandbox = switched
+        # A switch left from an earlier turn was saved when that turn ended
+        # (_keep_sandbox_switch): the chat's stored choice is the one to use.
+        take_chat_switch(self.id)
         choice = self.run_in_sandbox
         if choice is None:
             # A project set to the shared sandbox: its chats and tasks code there.
@@ -2635,10 +3263,14 @@ class Session(Model):
             if not folders and not sandbox_ws and not device_id:
                 from cognitrix.common.folders import legacy_default_folders
                 folders = list(legacy_default_folders())
-            made = await files_made(
+            made = await asyncio.wait_for(files_made(
                 owner_id=str(owner), agent_id=str(agent.id or ''), session_id='' if task_id else str(self.id or ''),
                 task_id=task_id, run_id=str(getattr(tool_context, 'run_id', None) or ''), since=since,
-                folders=folders, sandbox_ws=sandbox_ws, device_id=device_id, device_ctx=device_ctx)
+                folders=folders, sandbox_ws=sandbox_ws, device_id=device_id, device_ctx=device_ctx),
+                AFTER_REPLY_STEP_TIMEOUT_S)
+        except TimeoutError:
+            logger.info('Listing the files this turn made took over %ss; skipped', AFTER_REPLY_STEP_TIMEOUT_S)
+            return []
         except Exception:
             logger.debug('Could not list the files this turn made', exc_info=True)
             return []
@@ -2656,9 +3288,8 @@ class Session(Model):
         buttons to copy them back or keep them there. Also keeps a Switch
         Computer For Code choice on the chat."""
         from cognitrix.common import sandbox_work as sw
+        # The switch itself is kept when the turn ends (_keep_sandbox_switch).
         switched = sw.chat_switch(self.id)
-        if switched is not None:
-            self.run_in_sandbox = switched
         if switched is False or interface not in ('web', 'ws', 'task'):
             return
         if interface in ('web', 'ws') and not getattr(self, 'team_id', None):
@@ -2683,6 +3314,22 @@ class Session(Model):
                 await call('sandbox_changes', {'project': name, 'show_diff': False, 'review': True})
             except Exception:
                 logger.debug('Could not show the sandbox review card', exc_info=True)
+
+    async def _keep_sandbox_switch(self) -> None:
+        """A Switch Computer For Code made in this turn is the chat's choice
+        from now on: saved once, on its own, when the turn ends (however it
+        ends), so it isn't played again over a pick the person makes later."""
+        from cognitrix.common.sandbox_work import take_chat_switch
+
+        try:
+            switched = take_chat_switch(self.id)
+            if switched is None or not getattr(self, 'id', None):
+                return
+            await type(self).update_one({'id': str(self.id)}, {'run_in_sandbox': switched})
+            self.run_in_sandbox = switched
+            self.mark_saved('run_in_sandbox')
+        except Exception:  # noqa: BLE001 - the turn's own result stands
+            logger.debug('Could not keep the sandbox switch', exc_info=True)
 
     def _sandbox_chosen(self, agent: 'Agent') -> bool:
         from cognitrix.common.sandbox_work import sandbox_choice
@@ -2715,8 +3362,23 @@ class Session(Model):
         folders = normalize_folders(source, validate=False, scratch=self.scratch_path())
         if not folders:
             folders = [scratch_folder(self.scratch_key())]
+        defaulted = self.folders is None
         self.folders = folders_to_dicts(folders)
+        if defaulted and getattr(self, 'id', None):
+            # Defaults, not a pick: kept only while the chat has none of its own
+            # (_save_default_folders), never written over a pick made meanwhile.
+            self.mark_saved('folders')
+            object.__setattr__(self, '_folders_defaulted', True)
         return folders
+
+    async def _save_default_folders(self) -> None:
+        """Store the folders a first turn copied in, if the chat still has none."""
+        try:
+            row = await self._db().find_one(self.table_name(), self._where(), projection=['folders'])
+            if row is not None and row.get('folders') in (None, '', 'null'):
+                await type(self).update_one({'id': str(self.id)}, {'folders': self.folders})
+        except Exception:  # noqa: BLE001 - the turn uses them anyway; the next one copies them again
+            logger.debug('Could not keep the chat default folders', exc_info=True)
 
     def scratch_key(self) -> str:
         return f"task-{self.task_id}" if self.task_id else f"chat-{self.id or 'new'}"

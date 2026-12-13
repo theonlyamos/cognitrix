@@ -9,4 +9,4 @@ export const composerDanger = 'bg-danger/10 text-danger-ink hover:bg-danger/20 h
 export const composerWarn = 'bg-warn-ink/10 text-warn-ink hover:bg-warn-ink/20 hover:text-warn-ink';
 /** Popover that opens above the row on desktop and as a bottom sheet on phones. */
 export const composerPopover =
-  'animate-rise fixed inset-x-0 bottom-0 z-50 max-h-[75vh] overflow-y-auto rounded-t-2xl border-t border-line bg-panel px-2.5 pb-6 pt-2 shadow-lg md:absolute md:inset-x-auto md:bottom-full md:left-0 md:mb-2 md:max-h-[min(60vh,440px)] md:rounded-xl md:border md:p-1.5';
+  'animate-rise fixed inset-x-0 bottom-0 z-50 max-h-[75dvh] overflow-y-auto overscroll-contain rounded-t-2xl border-t border-line bg-panel px-2.5 pb-[max(1.5rem,env(safe-area-inset-bottom))] pt-2 shadow-lg md:absolute md:inset-x-auto md:bottom-full md:left-0 md:mb-2 md:max-h-[min(60vh,440px)] md:rounded-xl md:border md:p-1.5';

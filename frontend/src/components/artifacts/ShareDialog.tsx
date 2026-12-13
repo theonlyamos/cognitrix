@@ -105,7 +105,7 @@ export function ShareDialog({ page, onClose, onChanged }: { page: PageDetail; on
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 md:items-center" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div ref={dialog} role="dialog" aria-modal="true" aria-label={tr('ui.artifacts.shareDialog.shareTitle', { title: page.title })}
-        className="flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-t-2xl border border-line bg-panel shadow-2xl md:w-[520px] md:rounded-2xl">
+        className="sheet-safe flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-t-2xl border border-line bg-panel shadow-2xl md:w-[520px] md:rounded-2xl">
         <header className="flex flex-none items-center gap-2 border-b border-line px-4 py-3">
           <h2 className="min-w-0 flex-1 truncate text-[15px] font-semibold">{tr('ui.artifacts.shareDialog.shareTitle_9a26', { title: page.title })}</h2>
           <button type="button" onClick={onClose} aria-label={tr('ui.artifacts.shareDialog.close')} className="grid h-9 w-9 place-items-center rounded-md text-fg-dim hover:bg-panel-2 hover:text-fg"><X size={16} /></button>

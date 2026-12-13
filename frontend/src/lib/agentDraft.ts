@@ -259,9 +259,9 @@ export function promptSummary(draft: AgentDraft, teamLine: string): string {
   const lines = [`You are ${draft.name || 'this agent'} (${handleFor(draft.name || 'agent')}).`];
   if (draft.description.trim()) lines.push(draft.description.trim());
   lines.push('', '[your instructions]', '');
-  if (draft.folders === null) lines.push("Folders: the app's working folder (read & write).");
+  if (draft.folders === null) lines.push("Folders: the app's working folder.");
   else if (draft.folders.length === 0) lines.push('Folders: a private scratch folder for each chat.');
-  else lines.push(`Folders: ${draft.folders.map((f) => `${folderName(f)} (${f.access === 'write' ? 'read & write' : 'read only'}${f.primary ? ', primary' : ''})`).join(', ')}.`);
+  else lines.push(`Folders: ${draft.folders.map((f) => `${folderName(f)}${f.primary ? ' (primary)' : ''}`).join(', ')}.`);
   const asks = draft.tools.filter((t) => draft.toolPermissions[t] === 'ask');
   const never = draft.tools.filter((t) => draft.toolPermissions[t] === 'deny');
   let tools = `Tools: ${draft.tools.length - never.length} available.`;

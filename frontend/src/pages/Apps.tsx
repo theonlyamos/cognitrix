@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { AppWindow, LayoutGrid, Pin, Rows3, Search } from 'lucide-react';
-import { AccessLabel, AppStatusBadge, AppThumbnail, Sparkline } from '@/components/hosted-apps/parts';
+import { AccessLabel, AppStatusBadge, Sparkline } from '@/components/hosted-apps/parts';
+import { AppTile } from '@/components/hosted-apps/AppTile';
 import { AppIcon } from '@/components/hosted-apps/InstallApp';
 import { refreshShortcutIcons, useInstalledApps } from '@/lib/installedApps';
 import { EmptyState, ErrorState, LoadingState } from '@/components/list-ui';
@@ -14,10 +15,11 @@ import Knowledge from '@/pages/Knowledge';
 import { PageHeader, NewButton } from '@/components/list-ui';
 import { tr } from '@/lib/i18n';
 
-type Tab = 'apps' | 'knowledge' | ArtifactKind;
+type Tab = 'all' | 'apps' | 'knowledge' | ArtifactKind;
 type Filter = 'all' | 'online' | 'asleep' | 'pinned' | 'mine';
 
 const TABS: { id: Tab; label: string }[] = [
+  { id: 'all', get label() { return tr('ui.apps.allTab'); } },
   { id: 'apps', get label() { return tr('ui.apps.apps'); } },
   { id: 'pages', get label() { return tr('ui.apps.pages'); } },
   { id: 'boards', get label() { return tr('ui.apps.sheetsBoards'); } },
@@ -33,35 +35,6 @@ const FILTERS: { id: Filter; label: string }[] = [
   { id: 'pinned', get label() { return tr('ui.apps.pinned'); } },
   { id: 'mine', get label() { return tr('ui.apps.mine'); } },
 ];
-
-function AgentChip({ app }: { app: AppSummary }) {
-  const name = app.role === 'owner' ? app.agent?.name || 'agent' : `shared by ${app.owner.name}`;
-  return <span className="truncate font-mono text-[11px] text-fg-dim">{name} · {ago(app.updated)}</span>;
-}
-
-function AppCard({ app }: { app: AppSummary }) {
-  return (
-    <Link to={`/apps/${app.id}`} className={cn('group flex min-w-0 flex-col overflow-hidden rounded-[12px] border border-line bg-panel transition-colors hover:border-fg-dim')}>
-      <div className="relative border-b border-line">
-        <AppThumbnail app={app} className={cn('aspect-[16/9] w-full', app.status === 'asleep' && 'opacity-70 grayscale')} />
-        <span className="absolute left-2.5 top-2.5 rounded-full border border-line bg-panel px-2 py-0.5"><AppStatusBadge app={app} /></span>
-        {app.pinned && <span className="absolute right-2.5 top-2.5 inline-flex items-center gap-1 rounded-md bg-panel px-1.5 py-0.5 font-mono text-[10.5px] text-fg-dim"><Pin size={10} />{tr('ui.apps.pinned')}</span>}
-      </div>
-      <div className="flex min-w-0 flex-col gap-1.5 p-3">
-        <div className="flex items-center gap-2">
-          <AppIcon title={app.title} slug={app.slug} src={app.icon_url} size={24} />
-          <h3 className="min-w-0 flex-1 truncate text-[14px] font-semibold group-hover:text-accent-ink" title={app.title}>{app.title}</h3>
-          {app.branch && <span className="flex-none rounded border border-line px-1.5 font-mono text-[10px] text-fg-dim">{app.branch}</span>}
-        </div>
-        <div className="flex items-center gap-2">
-          <AccessLabel access={app.access} />
-          <span className="ml-auto">{app.status !== 'building' && <Sparkline values={app.visits_7d} width={70} height={20} />}</span>
-        </div>
-        <AgentChip app={app} />
-      </div>
-    </Link>
-  );
-}
 
 function AppTable({ apps }: { apps: AppSummary[] }) {
   const navigate = useNavigate();
@@ -209,7 +182,7 @@ function AppsTab() {
           <div className="mt-4 hidden md:block">
             {view === 'table' ? <AppTable apps={apps} /> : (
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
-                {apps.map((app) => <AppCard key={app.id} app={app} />)}
+                {apps.map((app) => <AppTile key={app.id} app={app} />)}
               </div>
             )}
           </div>
@@ -219,10 +192,11 @@ function AppsTab() {
   );
 }
 
-/** The Library: live apps agents built, the pages, images and documents they made, and the knowledge they read. */
+/** The Library: live apps agents built, the pages, images and documents they made, and the knowledge they read.
+ *  The first tab, All, lists all of it together; the others show one kind. */
 export default function Apps() {
   const [params, setParams] = useSearchParams();
-  const tab = (TABS.find((t) => t.id === params.get('tab'))?.id ?? 'apps') as Tab;
+  const tab = (TABS.find((t) => t.id === params.get('tab'))?.id ?? 'all') as Tab;
   return (
     <div className="flex h-full min-h-0 flex-col">
       <PageHeader title={tr('ui.apps.library')} subtitle={tr('ui.apps.whatYourAgentsMadeAnd')}>
@@ -231,14 +205,14 @@ export default function Apps() {
       <nav role="tablist" aria-label={tr('ui.apps.whatToShow')} className="flex flex-none gap-1 overflow-x-auto border-b border-line px-2 md:px-5">
         {TABS.map((t) => (
           <button key={t.id} type="button" role="tab" aria-selected={tab === t.id}
-            onClick={() => setParams(t.id === 'apps' ? {} : { tab: t.id }, { replace: true })}
+            onClick={() => setParams(t.id === 'all' ? {} : { tab: t.id }, { replace: true })}
             className={cn('-mb-px whitespace-nowrap border-b-2 px-3 py-2.5 text-[13.5px]',
               tab === t.id ? 'border-accent font-medium text-fg' : 'border-transparent text-fg-dim hover:text-fg')}>
             {t.label}
           </button>
         ))}
       </nav>
-      {tab === 'apps' ? <AppsTab /> : tab === 'knowledge' ? <div className="min-h-0 flex-1"><Knowledge embedded /></div> : <div className="min-h-0 flex-1"><Artifacts kind={tab} /></div>}
+      {tab === 'apps' ? <AppsTab /> : tab === 'knowledge' ? <div className="min-h-0 flex-1"><Knowledge embedded /></div> : <div className="min-h-0 flex-1"><Artifacts key={tab} kind={tab} /></div>}
     </div>
   );
 }

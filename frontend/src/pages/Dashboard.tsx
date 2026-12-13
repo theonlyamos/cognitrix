@@ -191,7 +191,7 @@ function CardLink({ to, children }: { to: string; children: ReactNode }) {
   return (
     <Link
       to={to}
-      className="group inline-flex items-center gap-1 rounded px-1.5 py-1 font-mono text-[11px] text-fg-dim transition-colors hover:text-fg"
+      className="group -my-2 inline-flex min-h-11 items-center gap-1 rounded px-1.5 py-1 font-mono text-[11px] text-fg-dim transition-colors hover:text-fg md:my-0 md:min-h-0"
     >
       {children}
       <ArrowRight className="h-3 w-3 transition-transform group-hover:translate-x-0.5" aria-hidden="true" />
@@ -338,7 +338,7 @@ function TryNext({ ready, hasChat, hasTask, hasSchedule, className }: {
     <section aria-labelledby="try-next" className={cn('rounded-[14px] border border-line bg-panel', className)}>
       <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-3">
         <h2 id="try-next" className="text-[14px] font-semibold">{tr('ui.dashboard.tryNext')}</h2>
-        <button type="button" onClick={hide} className="text-[12.5px] text-fg-dim hover:text-fg">{tr('ui.dashboard.hide')}</button>
+        <button type="button" onClick={hide} className="-my-2 min-h-11 px-1 text-[12.5px] text-fg-dim hover:text-fg md:my-0 md:min-h-0">{tr('ui.dashboard.hide')}</button>
       </div>
       <ul className="grid gap-px sm:grid-cols-2">
         {steps.map((step) => (

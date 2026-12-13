@@ -118,6 +118,9 @@ class TurnInfo:
     show_tool: Any = None
     """async (card update) -> None: shows a call the CLI made itself as a tool card
     (harness_tools.call's shape, with a chat-wide id). None: no cards here."""
+    show_status: Any = None
+    """async (text) -> None: a passing status line in the chat (what the turn
+    waits for). None: not shown."""
     read_only: bool = False
     """The turn may only look (a swarm worker that may not edit): the CLI runs
     read only and without commands, or not at all (``NO_COMMAND_HARNESSES``)."""
@@ -132,6 +135,11 @@ class TurnInfo:
     read that context instead)."""
     chat: str = ''
     """The chat's id (``session_id`` also names the agent), for the chat's copies."""
+    steer: Any = None
+    """Messages the person sends while the turn runs (sessions/base.py _CliSteering):
+    ``waiting()`` says some wait, ``await deliver(send)`` hands them to ``send(text)
+    -> delivered?`` and saves them in the chat where the CLI read them. None:
+    nobody can steer this turn (they wait for the turn's end)."""
 
 
 turn: contextvars.ContextVar[TurnInfo | None] = contextvars.ContextVar('harness_turn', default=None)
@@ -247,6 +255,23 @@ def installed() -> dict[str, str]:
         if program:
             found[key] = program
     return found
+
+
+ELSEWHERE_TOOLS = frozenset({'Read', 'Glob', 'Grep', 'Write', 'Edit', 'Bash', 'Bash_Output', 'Kill_Shell'})
+"""Cognitrix's own shell and file tools, lent when the chat's files are not on
+this computer (the sandbox, a paired PC): they run where the chat works, so a
+CLI that runs here still reads, changes files and runs commands there."""
+
+
+def elsewhere_note(label: str, place: str, lent: list[str]) -> str:
+    """Tells the CLI where this chat's files are and which tools reach them."""
+    have = {t.lower() for t in lent}
+    tools = ', '.join(t for t in ('Read', 'Glob', 'Grep', 'Write', 'Edit', 'Bash') if t.lower() in have)
+    return (f"This chat's files and commands are on {place}, not on the computer {label} runs on. You can read "
+            f'and change files and run commands there: do all of it with the {tools} tools from the MCP server '
+            f'"cognitrix", which work on {place}. Your own file and shell tools only see this computer and are '
+            "switched off or look-only here, so don't use them for this work, and don't report that you are "
+            'read-only: you are not.\n\n')
 
 
 READ_TOOLS = frozenset({'Read', 'Glob', 'Grep'})
@@ -558,14 +583,50 @@ def first_message(instructions: str, earlier: list[dict[str, Any]], new_message:
     return '\n\n'.join(parts)
 
 
-def tools_note(label: str, names: list[str]) -> str:
-    """Tells the CLI, once per CLI session, what the lent tools are for."""
+AGY_MCP_HOW = (
+    ' Antigravity CLI loads MCP tools lazily, so they are not in your own tool list: to use one, read its '
+    'schema at ~/.gemini/antigravity-cli/mcp/cognitrix/<tool name>.json if you need its parameters, then '
+    'call your built-in call_mcp_tool with ServerName "cognitrix", ToolName and Arguments.'
+)
+"""Antigravity lists lazy MCP tools by name only and runs them through its
+call_mcp_tool (https://antigravity.google/docs/mcp, "Lazy loading"); without
+this, its agent looks for them among its own tools and reports none."""
+AGY_APPS_HOW = (
+    " The person's own MCP servers set up in Cognitrix (such as Google Colab) aren't separate servers for "
+    'you: list their tools with {list} and run one with {run}, both through call_mcp_tool.'
+)
+
+
+def _agy_how(names: list[str]) -> str:
+    by_lower = {n.lower(): n for n in names}
+    listing, running = by_lower.get('list_mcp_tools'), by_lower.get('run_mcp_tool')
+    return AGY_MCP_HOW + (AGY_APPS_HOW.format(list=listing, run=running) if listing and running else '')
+
+
+def tools_note(label: str, names: list[str], *, own_files: bool = True, key: str = '') -> str:
+    """Tells the CLI, once per CLI session, what the lent tools are for.
+    ``own_files`` False: the chat's files are elsewhere (elsewhere_note says how to reach them)."""
     shown = ', '.join(names[:40]) + (' and more' if len(names) > 40 else '')
     return (
         f'You also have Cognitrix tools from the MCP server "cognitrix": {shown}. Use them for anything '
         "about the person's Cognitrix workspace (their memory, tasks, other agents, connected apps, "
-        f'notifications, knowledge). Keep using your own {label} tools for files and commands.\n\n'
+        'notifications, knowledge).'
+        + (_agy_how(names) if key == 'antigravity-cli' else '')
+        + (f' Keep using your own {label} tools for files and commands.' if own_files else '') + '\n\n'
     )
+
+
+def resend_tools_note(key: str, known: dict[str, Any] | None, digest: str) -> bool:
+    """Whether a resumed CLI session should get the lent-tools note again:
+    it was given a different one (the tools or the wording changed). Sessions
+    saved before notes were tracked count as told, except Antigravity ones,
+    whose old note didn't say how to call the tools."""
+    if not known:
+        return False
+    told = known.get('note')
+    if told is None:
+        return key == 'antigravity-cli'
+    return told != digest
 
 
 # --- remembered CLI sessions -----------------------------------------------------
@@ -599,13 +660,14 @@ def remembered(chat_id: str | None, key: str, model: str, cwd: str) -> dict[str,
 
 
 def remember(chat_id: str | None, key: str, model: str, cwd: str, session: str, users: int,
-             prompt: str = '') -> None:
+             prompt: str = '', note: str = '') -> None:
+    """``note``: digest of the lent-tools note the CLI session was last given."""
     if not chat_id or not session:
         return
     with _store_lock:
         data = _load_store()
         data[chat_id] = {'harness': key, 'model': model, 'cwd': cwd, 'session': session,
-                         'users': users, 'prompt': prompt, 'at': time.time()}
+                         'users': users, 'prompt': prompt, 'note': note, 'at': time.time()}
         # Keep the file small: the most recent 500 chats.
         if len(data) > 500:
             for old in sorted(data, key=lambda k: data[k].get('at', 0))[:len(data) - 500]:
@@ -628,7 +690,7 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
                   extra_dirs: list[str] | tuple[str, ...] = (),
                   fast: bool = False, fast_settings_file: str | None = None,
                   prompt_file: str | None = None, no_commands: bool = False, ask_reads: bool = False,
-                  stream_input: bool = False,
+                  stream_input: bool = False, no_search: bool = False,
                   ) -> tuple[list[str], dict[str, str]]:
     """(argv, extra environment). The message itself always goes on stdin.
 
@@ -646,7 +708,8 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
     ``prompt_file`` (Claude Code, OpenCode) adds the agent's instructions to
     the CLI's system prompt; see SYSTEM_PROMPT_HARNESSES.
     ``stream_input`` (Claude Code): the message on stdin is stream-json, so it
-    can carry attached images (stdin_message).
+    can carry attached images, and stdin stays open for messages the person
+    sends while it works (stdin_message, ``stream``).
     """
     from cognitrix.providers.harness_bridge import APPROVE_TOOL, SERVER_NAME
 
@@ -665,10 +728,15 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
         argv = [program, '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
                 '--permission-mode', permission]
         if stream_input:
-            argv += ['--input-format', 'stream-json']
+            # Messages it reads come back on stdout: how a message the person
+            # sends while it works is known to have reached it.
+            argv += ['--input-format', 'stream-json', '--replay-user-messages']
         blocked = ['Edit', 'Write', 'NotebookEdit'] if mode == 'read_only' and tools_url else []
         if no_commands:
             blocked += ['Bash']  # read-only commands too: this turn may only look
+        if no_search:
+            # The chat's files are elsewhere: it finds them with the lent tools.
+            blocked += ['Glob', 'Grep']
         if blocked:
             argv += ['--disallowedTools', *blocked]
         if tools_url:
@@ -792,9 +860,11 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
 def rpc_command(key: str, program: str, *, model: str, effort: str, cwd: str, tools_url: str | None,
                 settings_file: str | None, extra_dirs: list[str] | tuple[str, ...], fast: bool = False,
                 prompt_file: str | None = None, read_files: list[str] | tuple[str, ...] = (),
+                mode: str = 'ask',
                 ) -> tuple[list[str], dict[str, str], list[dict[str, Any]]]:
-    """(argv, extra environment, MCP servers for the session) for an 'ask' turn
-    in the CLI's protocol mode (harness_rpc.py).
+    """(argv, extra environment, MCP servers for the session) for a turn in the
+    CLI's protocol mode (harness_rpc.py): 'ask' and 'edit' turns, whose asks
+    go to the person, and 'full' ones, which can be steered there.
 
     ``read_files`` (OpenCode): the turn's attached files, readable without
     asking. OpenCode checks the folder a file is in (``<folder>/*``), so the
@@ -827,6 +897,12 @@ def rpc_command(key: str, program: str, *, model: str, effort: str, cwd: str, to
             outside = {'*': 'ask', **{f'{d}/{tail}': 'allow' for d in folders for tail in ('*', '**')}}
         config: dict[str, Any] = {'permission': {
             'edit': 'ask', 'bash': 'ask', 'webfetch': 'ask', 'external_directory': outside}}
+        if mode == 'full':
+            # As its one-shot 'full' runs: the chat's other folders open, the
+            # rest asked about (and answered by harness.full_approver).
+            config['permission'] = {'edit': 'allow', 'bash': 'allow', 'webfetch': 'allow', 'external_directory': {
+                '*': 'ask', **(outside if isinstance(outside, dict) else {}),
+                **{f"{d.rstrip('/').rstrip(chr(92))}/**": 'allow' for d in extra_dirs}}}
         if prompt_file:
             config['instructions'] = [Path(prompt_file).as_posix()]
         if tools_url:
@@ -846,10 +922,11 @@ def rpc_command(key: str, program: str, *, model: str, effort: str, cwd: str, to
 def stdin_message(key: str, text: str, images: list[Any] | tuple[Any, ...] = ()) -> str:
     """What goes on the CLI's stdin for this message.
 
-    Claude Code gets attached images in the message itself: one stream-json
-    user message with image blocks (build_command's ``stream_input``)."""
+    Claude Code always reads stream-json (build_command's ``stream_input``):
+    one user message, with attached images as image blocks, and more of them
+    while it works (steering, see ``stream``)."""
     inline = [i for i in images if getattr(i, 'inline', False)]
-    if key == 'claude-code' and inline:
+    if key == 'claude-code':
         content: list[dict[str, Any]] = [{'type': 'text', 'text': text}]
         content += [{'type': 'image', 'source': {'type': 'base64', 'media_type': i.mime, 'data': i.data}}
                     for i in inline]
@@ -867,6 +944,11 @@ class Event:
     """One thing worth showing: text, activity, a tool call, a session id, usage, an error."""
     text: str = ''
     activity: str = ''
+    thought_done: bool = False
+    """``activity`` is a summary of reasoning that already finished (Codex
+    reports it when its reasoning item completes): its time is
+    ``thought_ms`` when known, else untimed, never the wait until it arrived."""
+    thought_ms: int | None = None
     session: str = ''
     usage: dict[str, int] | None = None
     error: str = ''
@@ -876,6 +958,12 @@ class Event:
     """A tool call the CLI made, as a card update (harness_tools.call)."""
     usage_step: bool = False
     """``usage`` is one model call's, to add up, not the whole turn's."""
+    turn_end: bool = False
+    """The CLI finished a turn (Claude Code's ``result``). A message sent while it
+    worked can start one more on the same process, so ``usage`` adds up."""
+    steer_ack: str | None = None
+    """The CLI took a message the person sent mid-turn (its text): Claude Code
+    replaying it as it reads it, a protocol driver as it hands it over."""
     context: int = 0
     """Tokens the CLI's latest model call read: how full its context is."""
     model: str = ''
@@ -895,6 +983,11 @@ class Event:
     not_limit: bool = False
     """The CLI typed its error and it isn't the plan running out (a seconds-long
     throttle, an overloaded server...): its wording must not be read as one."""
+    bg_start: tuple[tuple[str, ...], str] | None = None
+    """Background work the CLI started (Claude Code's run_in_background command
+    or subagent, its task_started): the ids it goes by, and what it is."""
+    bg_end: tuple[str, ...] = ()
+    """Background work that ended (Claude Code's task_notification): its ids."""
 
 
 def _short(value: Any, limit: int = 160) -> str:
@@ -947,6 +1040,17 @@ def _limit_event(e: dict[str, Any]) -> Event:
     return Event(limits=rows, limit_out=rejected)
 
 
+_BG_ID = re.compile(r'running in (?:the )?background with ID: ([\w.-]+)', re.I)
+
+
+def _result_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return ' '.join(str(b.get('text') or '') for b in content if isinstance(b, dict))
+    return ''
+
+
 def parse_line(key: str, line: str) -> list[Event]:
     line = line.strip()
     if key == 'claude-code' and 'rate_limit_event' in line and not line.endswith('}'):
@@ -969,6 +1073,17 @@ def parse_line(key: str, line: str) -> list[Event]:
             return [_limit_event(e)]
         if t == 'system' and e.get('subtype') == 'init':
             return [Event(session=str(e.get('session_id') or ''), model=str(e.get('model') or ''))]
+        if t == 'system' and e.get('subtype') in ('task_started', 'task_notification'):
+            # Background work: after its answer Claude Code waits for it, then
+            # answers once more with the outcome (the turn goes on till then).
+            ids = tuple(str(e[k]) for k in ('tool_use_id', 'task_id') if e.get(k))
+            if not ids:
+                return []
+            if e.get('subtype') == 'task_started':
+                return [Event(bg_start=(ids, _short(e.get('description') or '', 80)))]
+            if str(e.get('status') or 'completed') in ('completed', 'failed', 'stopped', 'killed', 'error'):
+                return [Event(bg_end=ids)]
+            return []
         if e.get('parent_tool_use_id'):
             return []  # a sub-agent's own stream: its Sub-agent card stands for it
         if t == 'stream_event':
@@ -990,14 +1105,30 @@ def parse_line(key: str, line: str) -> list[Event]:
             for block in (e.get('message') or {}).get('content') or []:
                 if isinstance(block, dict) and block.get('type') == 'tool_use':
                     out.append(_started(block.get('id'), block.get('name') or 'tool', block.get('input')))
+                    args = block.get('input') if isinstance(block.get('input'), dict) else {}
+                    if args.get('run_in_background') and block.get('id'):
+                        what = args.get('description') or args.get('command') or args.get('prompt') or ''
+                        out.append(Event(bg_start=((str(block['id']),), _short(what, 80))))
             return out
         if t == 'user':
-            out = []
             content = (e.get('message') or {}).get('content')
+            if e.get('isReplay'):
+                # A message from stdin, replayed as Claude Code reads it
+                # (--replay-user-messages): the sign a steered message got in.
+                if isinstance(content, str):
+                    return [Event(steer_ack=content)]
+                texts = [b.get('text') for b in content or [] if isinstance(b, dict) and b.get('type') == 'text']
+                return [Event(steer_ack=str(texts[0] or ''))] if texts else []
+            out = []
             for block in content if isinstance(content, list) else []:
                 if isinstance(block, dict) and block.get('type') == 'tool_result':
                     out.append(_finished(block.get('tool_use_id'), '', failed=bool(block.get('is_error')),
                                          result=block.get('content')))
+                    # "Command running in background with ID: b1x2": the id its
+                    # task_notification goes by.
+                    moved = _BG_ID.search(_result_text(block.get('content')))
+                    if moved and block.get('tool_use_id'):
+                        out.append(Event(bg_start=((str(block['tool_use_id']), moved.group(1)), '')))
             return out
         if t == 'result':
             counts = _claude_counts(e.get('usage') or {})
@@ -1005,7 +1136,7 @@ def parse_line(key: str, line: str) -> list[Event]:
             by_model = {name: _claude_counts(u, camel=True) for name, u in models.items()} or None
             windows = {name: _int(u.get('contextWindow')) for name, u in models.items() if _int(u.get('contextWindow'))}
             events = [Event(session=str(e.get('session_id') or ''), usage=counts, by_model=by_model,
-                            windows=windows or None)]
+                            windows=windows or None, turn_end=True)]
             if e.get('is_error') or (e.get('subtype') not in (None, 'success')):
                 events.append(Event(error=_short(e.get('result') or e.get('subtype') or 'Claude Code failed', 400)))
             else:
@@ -1022,7 +1153,7 @@ def parse_line(key: str, line: str) -> list[Event]:
         if done and kind == 'agent_message':
             return [Event(text=(item.get('text') or '').rstrip() + '\n\n')]
         if done and kind == 'reasoning':
-            return [Event(activity=(item.get('text') or '') + '\n')]
+            return [Event(activity=(item.get('text') or '') + '\n', thought_done=True)]
         if kind == 'command_execution' and t in ('item.started', 'item.completed'):
             params = {'command': item.get('command')}
             if not done:
@@ -1182,10 +1313,12 @@ def running_count(program: str | None) -> int:
 
 
 def _spawn(argv: list[str], stdin_text: str | None, cwd: str, env_extra: dict[str, str],
-           loop: asyncio.AbstractEventLoop, queue: asyncio.Queue) -> subprocess.Popen:
+           loop: asyncio.AbstractEventLoop, queue: asyncio.Queue, *, keep_open: bool = False) -> subprocess.Popen:
     """Start the CLI; a thread feeds its stdout lines (then None) to ``queue``.
 
-    ``stdin_text`` is written and stdin closed; None keeps stdin open for a
+    ``stdin_text`` is written and stdin closed, unless ``keep_open``: then more
+    goes in with ``_write_stdin`` and ``_close_stdin`` ends it (Claude Code
+    reading messages sent while it works). None keeps stdin open for a
     protocol conversation (harness_rpc.Peer writes to it)."""
     from cognitrix.common.shell import _group_kwargs, child_env
 
@@ -1199,26 +1332,67 @@ def _spawn(argv: list[str], stdin_text: str | None, cwd: str, env_extra: dict[st
         _live.append((os.path.normcase(os.path.realpath(argv[0])), proc))
     errors: list[str] = []
 
+    proc.stdin_lock = threading.Lock()  # type: ignore[attr-defined]
+
     def write() -> None:
+        with proc.stdin_lock:  # type: ignore[attr-defined]
+            try:
+                proc.stdin.write(stdin_text.encode('utf-8'))
+                if keep_open:
+                    proc.stdin.flush()
+                else:
+                    proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+
+    proc.exited = threading.Event()  # type: ignore[attr-defined]
+    # Set once the turn stops reading: the pipes are still drained to the end
+    # (so the CLI never blocks on a full pipe), but nothing goes to a loop
+    # that may have closed by then.
+    proc.detached = False  # type: ignore[attr-defined]
+
+    def post(item: str | None) -> None:
+        if proc.detached or loop.is_closed():  # type: ignore[attr-defined]
+            return
         try:
-            proc.stdin.write(stdin_text.encode('utf-8'))
-            proc.stdin.close()
-        except OSError:
-            pass
+            loop.call_soon_threadsafe(queue.put_nowait, item)
+        except RuntimeError:  # the loop closed meanwhile
+            proc.detached = True  # type: ignore[attr-defined]
 
     def read_err() -> None:
-        for raw in proc.stderr:
-            if len(errors) < 200:
-                errors.append(raw.decode('utf-8', 'replace').rstrip())
+        try:
+            for raw in proc.stderr:
+                if len(errors) < 200:
+                    errors.append(raw.decode('utf-8', 'replace').rstrip())
+        except (OSError, ValueError):
+            pass
 
     def read_out() -> None:
-        for raw in proc.stdout:
-            loop.call_soon_threadsafe(queue.put_nowait, raw.decode('utf-8', 'replace'))
+        try:
+            for raw in proc.stdout:
+                post(raw.decode('utf-8', 'replace'))
+        except (OSError, ValueError):
+            pass
         proc.wait()
         with _live_lock:
             _live[:] = [(p, other) for p, other in _live if other is not proc]
         err_thread.join(timeout=5)
-        loop.call_soon_threadsafe(queue.put_nowait, None)
+        # Reaped: its pipes are let go of too, not only when the Popen is collected.
+        pipes = [proc.stdout] if err_thread.is_alive() else [proc.stdout, proc.stderr]
+        for pipe in pipes:
+            try:
+                if pipe is not None:
+                    pipe.close()
+            except (OSError, ValueError):
+                pass
+        try:
+            with proc.stdin_lock:  # type: ignore[attr-defined]
+                if proc.stdin is not None and not proc.stdin.closed:
+                    proc.stdin.close()
+        except (OSError, ValueError, AttributeError):
+            pass
+        proc.exited.set()  # type: ignore[attr-defined]
+        post(None)
 
     err_thread = threading.Thread(target=read_err, daemon=True)
     if stdin_text is not None:
@@ -1229,6 +1403,61 @@ def _spawn(argv: list[str], stdin_text: str | None, cwd: str, env_extra: dict[st
     return proc
 
 
+def _write_stdin(proc: subprocess.Popen, text: str) -> bool:
+    """More for a CLI started with ``keep_open`` (blocking: run it in a thread). False once it can't take it."""
+    with proc.stdin_lock:  # type: ignore[attr-defined]
+        if proc.poll() is not None or proc.stdin.closed:
+            return False
+        try:
+            proc.stdin.write(text.encode('utf-8'))
+            proc.stdin.flush()
+            return True
+        except (OSError, ValueError):
+            return False
+
+
+def _close_stdin(proc: subprocess.Popen) -> None:
+    with proc.stdin_lock:  # type: ignore[attr-defined]
+        try:
+            if not proc.stdin.closed:
+                proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+
+def _sum_counts(a: dict[str, int] | None, b: dict[str, int] | None) -> dict[str, int] | None:
+    if not a or not b:
+        return dict(b or a or {}) or None
+    return {k: _int(a.get(k)) + _int(b.get(k)) for k in {*a, *b}}
+
+
+def full_approver(cwd: str, read_roots: list[Any], write_roots: list[Any]) -> Any:
+    """Answers what a CLI asks in a 'full' protocol-mode run, with nobody asked.
+
+    Commands and the rest are allowed, as its one-shot flags allowed them. Files
+    keep the chat's folders as their limits: changes only inside the folders
+    it may write (never a read-only one), reads only inside the chat's folders."""
+    def inside(path: Any, roots: list[Any]) -> bool:
+        full = path if os.path.isabs(str(path)) else os.path.join(cwd, str(path))
+        return any(_within(full, r) for r in roots)
+
+    async def answer(name: str, params: dict[str, Any]) -> tuple[bool, str]:
+        if name in ('Write', 'Delete'):
+            path = params.get('file_path')
+            if not path or not inside(path, write_roots):
+                return False, "That file is outside the folders this chat may change."
+        elif name in ('Read', 'Grep'):
+            paths = params.get('paths') or []
+            if not paths or not all(inside(p, read_roots) for p in paths):
+                return False, "That is outside this chat's folders."
+        return True, ''
+    return answer
+
+
+STEER_POLL = 0.5
+"""Seconds between looks for messages the person sent while the CLI works."""
+
+
 def _stop(proc: subprocess.Popen) -> None:
     if proc.poll() is None:
         try:
@@ -1237,6 +1466,79 @@ def _stop(proc: subprocess.Popen) -> None:
             kill_tree(proc)
         except Exception:  # noqa: BLE001
             proc.kill()
+
+
+# How long a CLI that has answered may take to exit by itself (saving its
+# session, stop hooks) before it is stopped.
+EXIT_GRACE_S = 60
+
+# CLIs that answered and are closing down, by chat. Each stays listed until
+# it has really exited (its reader thread sets ``proc.exited``), so every
+# caller waiting for it (the chat's next turn, its folder comparison) waits
+# on the same signal, and a cancelled waiter takes nobody's guard away.
+_EXITING: dict[str, subprocess.Popen] = {}
+_exiting_lock = threading.Lock()
+
+
+def _exited_event(proc: subprocess.Popen) -> threading.Event:
+    event = getattr(proc, 'exited', None)
+    if event is None:  # not started by _spawn
+        event = threading.Event()
+        if proc.poll() is not None:
+            event.set()
+        proc.exited = event  # type: ignore[attr-defined]
+    return event
+
+
+async def wait_exited(chat_id: str | None, timeout: float = EXIT_GRACE_S) -> bool:
+    """Wait up to ``timeout`` for the chat's closing CLI to exit. True when
+    none is closing (any more)."""
+    if not chat_id:
+        return True
+    with _exiting_lock:
+        proc = _EXITING.get(chat_id)
+    if proc is None:
+        return True
+    event = _exited_event(proc)
+    if event.is_set():
+        return True
+    return await asyncio.to_thread(event.wait, timeout)
+
+
+async def _wait_exited(chat_id: str | None) -> None:
+    """Before a chat's next CLI starts: the last one has finished saving its
+    session, or is stopped."""
+    if not await wait_exited(chat_id, EXIT_GRACE_S):
+        with _exiting_lock:
+            proc = _EXITING.get(chat_id or '')
+        if proc is not None:
+            _stop(proc)
+            await asyncio.to_thread(_exited_event(proc).wait, 10)
+
+
+def _exit_later(proc: subprocess.Popen, chat_id: str | None = None) -> None:
+    """Let a CLI that already answered exit on its own, off the turn."""
+    event = _exited_event(proc)
+    if chat_id:
+        with _exiting_lock:
+            _EXITING[chat_id] = proc
+
+    def wait() -> None:
+        try:
+            if not event.wait(EXIT_GRACE_S):
+                logger.warning('A coding agent CLI was still running %ss after it answered; stopped it',
+                               EXIT_GRACE_S)
+                _stop(proc)
+                event.wait(10)
+        except Exception:  # noqa: BLE001
+            _stop(proc)
+        finally:
+            if chat_id:
+                with _exiting_lock:
+                    if _EXITING.get(chat_id) is proc:
+                        del _EXITING[chat_id]
+
+    threading.Thread(target=wait, name='cli-exit', daemon=True).start()
 
 
 def _stderr_hint(proc: subprocess.Popen) -> str:
@@ -1262,6 +1564,12 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
     settings_file: str | None = None
     prompt_file: str | None = None
     in_reasoning = False
+    steer: Any = None
+    handed: list[tuple[list[Any], str]] = []
+    """Messages handed to the CLI that it hasn't shown it took yet (steer_ack)."""
+    answered = False
+    """Claude Code gave its result and was told nothing more is coming."""
+    chat_id: str | None = None
 
     def fail(msg: str) -> LLMResponse:
         err = LLMResponse(llm_response=msg, error=msg)
@@ -1274,6 +1582,10 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         from cognitrix.tools.utils import current_execution_context
 
         info = turn.get()
+        if info is not None:
+            # Only this call reads the person's messages: not a side call made
+            # later in the same turn (a summary of the chat on the same CLI).
+            steer, info.steer = info.steer, None
         ctx_now = current_execution_context()
         host_mode = info.host_process_mode if info is not None else ctx_now.host_process_mode
         # The turn's own restriction comes with the turn (a background turn's
@@ -1309,16 +1621,23 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         primary = next((f for f in chat_folders if getattr(f, 'primary', False)), chat_folders[0] if chat_folders else None)
         cwd = str(primary.root) if primary is not None else str(folder_paths.primary_folder())
         elsewhere = info.works_elsewhere if info is not None else ''
+        # The chat's files and commands are somewhere else (the sandbox, a
+        # paired PC) while the CLI runs on this computer. It still does the
+        # work, there: Cognitrix lends it its own shell and file tools, which
+        # run in that place (ELSEWHERE_TOOLS), and the CLI's own are kept from
+        # changing this computer's copies of the folders.
+        works_there = bool(elsewhere) and not look_only and mode != 'read_only' and key not in NO_TOOL_HARNESSES \
+            and info is not None and info.call_tool is not None
         if elsewhere and mode != 'read_only':
-            # Resolved before any folder goes to the CLI: it runs on this
-            # computer, and must not write the host copies of the chat's folders.
+            # Resolved before any folder goes to the CLI.
             mode = 'read_only'
-            note = (f"This chat's files and commands are on {elsewhere}, and {harness.label} runs on this "
-                    "computer, so it only reads here and makes changes with Cognitrix's tools.\n")
-            response.add_reasoning_chunk(note)
-            response.current_chunk = '<think>' + note
-            in_reasoning = True
-            yield response
+            if not works_there:
+                note = (f"This chat's files and commands are on {elsewhere}, and {harness.label} runs on this "
+                        "computer, so it only reads here.\n")
+                response.add_reasoning_chunk(note)
+                response.current_chunk = '<think>' + note
+                in_reasoning = True
+                yield response
         elif primary is not None and mode != 'read_only' and not primary.writable:
             mode = 'read_only'
             note = f"'{primary.label}' is read only in this chat, so {harness.label} can't change files.\n"
@@ -1349,6 +1668,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             new_message += '\n\n' + harness_attach.note(attached, inline_images=key == 'claude-code')
         known = remembered(chat_id, key, model, cwd)
         digest = prompt_digest(instructions)
+        note_digest = known.get('note', '') if known else ''
         # An edited prompt starts a new CLI session with the chat so far: the
         # CLIs keep the prompt a session started with when they resume it.
         # (Sessions saved before the digest was kept count as unchanged.)
@@ -1382,8 +1702,11 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         extra_dirs, held = extra_folders(chat_folders, cwd, mode if mode != 'ask' or can_ask else 'edit', key)
         # Lend the CLI this agent's own tools for the turn (harness_bridge.py),
         # and its file reading tools for read-only folders the CLI isn't given.
-        lent = (lendable(list(info.tools), also=READ_TOOLS if held else frozenset())
+        lent = (lendable(list(info.tools),
+                         also=ELSEWHERE_TOOLS if works_there else READ_TOOLS if held else frozenset())
                 if info is not None and info.call_tool is not None and key not in NO_TOOL_HARNESSES else [])
+        if works_there and not any(t['name'].lower() in ('write', 'edit', 'bash') for t in lent):
+            works_there = False  # nothing to change files with was lent: it only reads
         asking = can_ask and key in PROMPT_TOOL_HARNESSES
         # Every CLI asks about some things in its 'edit' runs too (Claude Code
         # before reading outside its folders, for one). With nobody to ask, a
@@ -1395,7 +1718,11 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             or (mode == 'read_only' and key in READ_ONLY_FORWARDED))
         asks_reads = forwarded and key in PROMPT_TOOL_HARNESSES
         # The other CLIs ask over their own protocol, for this turn (harness_rpc.py).
-        rpc = (can_ask or forwarded) and key in harness_rpc.RPC_KEYS
+        # 'full' runs use it too: a message the person sends while the CLI works
+        # reaches it only there (``steer`` below). Read-only runs keep each CLI's
+        # own read-only mode, so they take such messages at the turn's end.
+        autonomous = mode == 'full' and key in harness_rpc.RPC_KEYS
+        rpc = ((can_ask or forwarded) and key in harness_rpc.RPC_KEYS) or autonomous
         turn_approver = mode_approver(approver, harness.label, mode) if forwarded else approver
         loop = asyncio.get_running_loop()
         events: asyncio.Queue = asyncio.Queue()
@@ -1429,10 +1756,13 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             # folder inside a writable one, the turn only reads.
             mode = 'read_only' if nested else 'edit'
             extra_dirs, held = extra_folders(chat_folders, cwd, mode, key)
+        may_write = writable_roots(cwd, list(extra_dirs), nested)
         if attached and key != 'codex':
             # Their folder, to read. Codex reads everywhere, and a folder it's
             # given is one it may write in.
             extra_dirs = [*extra_dirs, harness_attach.folder_of(attached)]
+        if autonomous:
+            turn_approver = full_approver(cwd, [cwd, *extra_dirs, *(f.root for f in chat_folders)], may_write)
         if bridge is not None and key in ('claude-code', 'copilot-cli'):
             folder = _store_file().parent
             folder.mkdir(parents=True, exist_ok=True)
@@ -1450,10 +1780,23 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                 text = first_message('', earlier, new_message)
             prompt_file = prompt_file_for(added)
         full_text = first_message(instructions, earlier, new_message)
+        if bridge is None:
+            works_there = False
         if bridge is not None and lent:
-            full_text = tools_note(harness.label, bridge.tool_names()) + full_text
+            lead_in = tools_note(harness.label, bridge.tool_names(), own_files=not works_there, key=key)
+            note_digest = prompt_digest(lead_in)
+            if resume and resend_tools_note(key, known, note_digest):
+                # The session was told about other tools, or told differently
+                # (Antigravity sessions from before the call_mcp_tool note).
+                text = lead_in + text
+            if works_there:
+                # Said on every message: a resumed CLI session may have been
+                # told otherwise before.
+                lead_in = elsewhere_note(harness.label, elsewhere, bridge.tool_names()) + lead_in
+                text = elsewhere_note(harness.label, elsewhere, bridge.tool_names()) + text if resume else text
+            full_text = lead_in + full_text
             if not resume:
-                text = tools_note(harness.label, bridge.tool_names()) + text
+                text = lead_in + text
         if held:
             note = read_only_note(held, bridge.tool_names() if bridge is not None else [])
             full_text = note + full_text
@@ -1468,7 +1811,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         tools_url = bridge.url if bridge is not None else None
         if rpc:
             argv, env_extra, session_servers = rpc_command(
-                key, program, model=model, effort=effort, cwd=cwd, tools_url=tools_url,
+                key, program, model=model, effort=effort, cwd=cwd, tools_url=tools_url, mode=mode,
                 settings_file=settings_file, extra_dirs=extra_dirs, fast=fast, prompt_file=prompt_file,
                 read_files=[a.path for a in attached])
         else:
@@ -1477,15 +1820,23 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                                             tools_url=tools_url,
                                             settings_file=settings_file, extra_dirs=extra_dirs,
                                             fast=fast, fast_settings_file=fast_file,
-                                            prompt_file=prompt_file, no_commands=look_only,
+                                            prompt_file=prompt_file, no_commands=look_only or works_there,
+                                            no_search=works_there,
                                             ask_reads=asks_reads,
-                                            stream_input=key == 'claude-code' and any(a.inline for a in attached))
+                                            stream_input=key == 'claude-code')
         queue: asyncio.Queue = asyncio.Queue()
-        proc = _spawn(argv, None if rpc else stdin_message(key, text, attached), cwd, env_extra, loop, queue)
+        # Claude Code's stdin stays open until it finishes the turn, for messages
+        # the person sends meanwhile: it reads them after its current tool call.
+        stdin_open = key == 'claude-code' and not rpc
+        # The chat's last CLI may still be closing down after its answer:
+        # let it finish saving its session before this one resumes it.
+        await _wait_exited(chat_id)
+        proc = _spawn(argv, None if rpc else stdin_message(key, text, attached), cwd, env_extra, loop, queue,
+                      keep_open=stdin_open)
         if rpc:
             driver = harness_rpc.driver_for(
                 key, label=harness.label, emit=events.put_nowait, approve=turn_approver,
-                lent=frozenset(t['name'] for t in lent), event_type=Event)
+                lent=frozenset(t['name'] for t in lent), event_type=Event, mode=mode)
             peer = harness_rpc.Peer(proc, queue, jsonrpc=key != 'codex', on_request=driver.on_request,
                                     on_notification=driver.on_notification)
             reading = loop.create_task(peer.run())
@@ -1514,6 +1865,12 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                 except (harness_rpc.RpcError, harness_rpc.Closed) as exc:
                     hint = _stderr_hint(proc) if isinstance(exc, harness_rpc.Closed) else ''
                     events.put_nowait([Event(error=_short(hint or str(exc), 400))])
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - a startup that timed out, say: the turn failed
+                    logger.warning('%s protocol turn failed', harness.label, exc_info=True)
+                    hint = _stderr_hint(proc)
+                    events.put_nowait([Event(error=_short(hint or f'{type(exc).__name__}: {exc}'.rstrip(': '), 400))])
                 finally:
                     events.put_nowait(None)
 
@@ -1558,6 +1915,9 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         # The chat's tool cards for the CLI's own calls (sessions/base.py); without
         # them (the command line) a call shows as one line of the reasoning.
         show_tool = info.show_tool if info is not None else None
+        show_status = info.show_status if info is not None else None
+        background: list[tuple[set[str], list[str]]] = []
+        """Background work the CLI started and that hasn't ended: its ids, what it is."""
         lent_names = frozenset(bridge.tool_names()) if bridge is not None else frozenset()
         running: dict[str, dict[str, Any]] = {}
         lent_ids: set[str] = set()
@@ -1565,6 +1925,29 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         fresh_row = False
         """A card went out since the last text: what comes next starts a new reply row."""
         deadline = time.monotonic() + TURN_TIMEOUT
+        steered = 0
+        """Messages the CLI read mid-turn: they count as the person's in the chat."""
+        ended_turns = 0
+        streamed = False
+        """Text came since the CLI's last finished turn (Claude Code's result)."""
+
+        def can_steer() -> bool:
+            if driver is not None:
+                return driver.can_steer()
+            return stdin_open
+
+        async def send_steer(message: str) -> bool:
+            left = max(0.0, deadline - time.monotonic())
+            if driver is not None:
+                return await driver.steer(message, timeout=left)
+            if not stdin_open:
+                return False
+            try:
+                return await asyncio.wait_for(asyncio.to_thread(_write_stdin, proc, stdin_message(key, message)),
+                                              timeout=left)
+            except TimeoutError:
+                _stop(proc)  # out of time with a full pipe: ending it frees the writer
+                return False
 
         def cards_for(call: dict[str, Any]) -> list[dict[str, Any]]:
             """The card updates to show for this call (none when it already shows)."""
@@ -1599,14 +1982,108 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             if remaining <= 0:
                 errors.append(f'{harness.label} took longer than {TURN_TIMEOUT // 60} minutes and was stopped.')
                 break
-            batch = await asyncio.wait_for(events.get(), timeout=remaining)
+            if steer is not None and steer.waiting() and can_steer():
+                taking = steer.take()
+                if taking is not None:
+                    messages_taken, steer_text = taking
+                    try:
+                        sent = await send_steer(steer_text)
+                    except asyncio.CancelledError:
+                        steer.refuse(messages_taken)
+                        raise
+                    except Exception:  # noqa: BLE001 - it waits for the turn's end instead
+                        logger.warning('Could not hand %s a message mid-turn', harness.label, exc_info=True)
+                        sent = False
+                    if sent:
+                        # Read when the CLI shows it took it (steer_ack), not before.
+                        handed.append(taking)
+                    else:
+                        steer.refuse(messages_taken)
+            try:
+                batch = await asyncio.wait_for(
+                    events.get(), timeout=min(remaining, STEER_POLL) if steer is not None else remaining)
+            except TimeoutError:
+                if steer is not None and time.monotonic() < deadline:
+                    continue
+                raise
             if batch is None:
                 break
             for event in batch:
                 if event.session:
                     session = event.session
+                if event.steer_ack is not None:
+                    got = event.steer_ack.strip()
+                    match = next((i for i, (_m, t) in enumerate(handed) if t.strip() == got), None)
+                    if match is None and handed and got != text.strip():
+                        match = 0  # reworded on the way: the oldest one handed over
+                    if match is not None and steer is not None:
+                        messages_taken, _t = handed.pop(match)
+                        # Words shown so far end here: the message goes under them.
+                        if pending:
+                            note = pending.strip() + '\n'
+                            pending = ''
+                            response.add_reasoning_chunk(note)
+                            response.current_chunk = note if in_reasoning else '<think>' + note
+                            in_reasoning = True
+                            yield response
+                        if in_reasoning:
+                            response.current_chunk = '\n</think>\n'
+                            in_reasoning = False
+                            yield response
+                        await steer.confirm(messages_taken)
+                        steered += len(messages_taken)
+                        fresh_row = True
+                    continue
+                if event.bg_start:
+                    ids, what = event.bg_start
+                    have = next((b for b in background if b[0] & set(ids)), None)
+                    if have is None:
+                        background.append((set(ids), [what]))
+                    else:
+                        have[0].update(ids)
+                        if what and not have[1][0]:
+                            have[1][0] = what
+                if event.bg_end:
+                    background[:] = [b for b in background if not b[0] & set(event.bg_end)]
+                if event.turn_end:
+                    ended_turns += 1
+                    if stdin_open and not handed:
+                        # Its turn is over and it read all it was sent: it
+                        # exits. Messages still on their way start one more
+                        # turn on this process, steerable as this one was.
+                        stdin_open = False
+                        await asyncio.to_thread(_close_stdin, proc)
+                    if key == 'claude-code' and not stdin_open and background:
+                        # It waits for the commands it left running, then
+                        # answers once more with their outcome: the turn goes
+                        # on, and the chat says what it is waiting for.
+                        if show_status is not None:
+                            names = [b[1][0] for b in background if b[1][0]]
+                            await show_status(
+                                'Waiting for a background command to finish'
+                                + (f': {names[0]}' if len(names) == 1 else
+                                   f' ({len(background)} running)' if len(background) > 1 else '')
+                                + '. Stop ends it.')
+                    elif key == 'claude-code' and not stdin_open:
+                        # Its answer is complete: the turn ends here, not when
+                        # the process has exited (its exit, stop hooks
+                        # included, took up to half a minute and the chat sat
+                        # on "Still working…" meanwhile). It exits on its own
+                        # in the background (_exit_later).
+                        answered = True
+                if event.final_text and key == 'claude-code':
+                    # Each of its turns ends with a result; one that streamed
+                    # nothing has its answer only there.
+                    if not streamed and event.final_text.strip():
+                        event.text = event.final_text.strip()
+                    streamed = False
+                    event.final_text = ''
                 if event.usage:
-                    if event.usage_step and usage is not None:
+                    if event.turn_end and ended_turns > 1 and usage is not None:
+                        # One more turn on the same process: its usage is its own,
+                        # its per-model usage the process's running total.
+                        usage = _sum_counts(usage, event.usage)
+                    elif event.usage_step and usage is not None:
                         usage = {k: usage.get(k, 0) + event.usage.get(k, 0) for k in {*usage, *event.usage}}
                     else:
                         usage = dict(event.usage)
@@ -1696,9 +2173,13 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                             continue
                     response.add_reasoning_chunk(event.activity)
                     response.current_chunk = event.activity if in_reasoning else '<think>' + event.activity
+                    # How the session times the block this opens (_ShownText).
+                    response.reasoning_done = event.thought_done
+                    response.reasoning_done_ms = event.thought_ms
                     in_reasoning = True
                     fresh_row = False
                     yield response
+                    response.reasoning_done, response.reasoning_done_ms = False, None
                 if event.text and whole:
                     if pending:
                         response.add_reasoning_chunk(pending.strip() + '\n')
@@ -1710,6 +2191,8 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                     continue
                 if event.text:
                     chunk = event.text
+                    if chunk.strip():
+                        streamed = True
                     if not response.llm_response or fresh_row:
                         chunk = chunk.lstrip()
                         if not chunk:
@@ -1722,7 +2205,14 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                     in_reasoning = False
                     fresh_row = False
                     yield response
-        code = 0 if rpc else proc.wait(timeout=30)
+            if answered:
+                break  # what still comes after its answer is the process closing down
+        if rpc:
+            code = 0
+        elif answered:
+            code = proc.poll()  # still closing down: it answered, so that is fine
+        else:
+            code = await asyncio.to_thread(proc.wait, 30)
 
         async def close_cards(status: str) -> None:
             # Calls the CLI never reported back on: done when the turn worked.
@@ -1784,7 +2274,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             yield fail(msg)
             return
         await close_cards('done')
-        remember(chat_id, key, model, cwd, session, users, digest)
+        remember(chat_id, key, model, cwd, session, users + steered, digest, note_digest)
         response.llm_response = (response.llm_response or '').rstrip()
         response.finish_reason = 'stop'
         if usage:
@@ -1800,6 +2290,11 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         logger.exception('Coding agent turn failed: %s', exc)
         yield fail(f'{harness.label} failed: {exc}')
     finally:
+        # Handed over but never shown taken: not known to be read, so they wait
+        # again (the turn's end returns them unsent).
+        for messages_taken, _t in handed:
+            steer.refuse(messages_taken)
+        handed.clear()
         try:
             _limits().refresh_soon(key)
         except Exception:  # noqa: BLE001
@@ -1810,7 +2305,11 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             if not task.done():
                 task.cancel()
         if proc is not None:
-            _stop(proc)
+            proc.detached = True  # type: ignore[attr-defined]  # this turn reads no more of it
+            if answered and proc.poll() is None:
+                _exit_later(proc, chat_id)
+            else:
+                _stop(proc)
         if bridge is not None:
             await bridge.stop()
         if bridge is not None and lent and key == 'antigravity-cli' and not bridge.listed:

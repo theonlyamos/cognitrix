@@ -164,8 +164,10 @@ With no `--agent`, the command line uses your **main assistant**: the agent the 
 | `cognitrix mcp list` / `add` / `import` / `test` / `tools` / `attach` | Manage MCP servers and give them to agents (below) |
 | `cognitrix acp` | Run as an Agent Client Protocol server for code editors (`--agent NAME` for another agent) |
 | `cognitrix pair [address code]` | Add this install to your device group (show a code, or join with one) |
+| `cognitrix pair --leave` | Take this install out of its device group |
 | `cognitrix reset-password <email>` | Set a new password for a local account |
 | `cognitrix --resume <id>` | Continue a saved chat (`-r`; `--session` works too) |
+| `cognitrix update` / `--check` / `--auto on` | Update a server install and restart its service, or turn on daily updates ([docs/updating.md](docs/updating.md)); `cognitrix-engine update` for the engine download |
 
 Run `cognitrix --help` or `cognitrix <command> --help` for every option.
 

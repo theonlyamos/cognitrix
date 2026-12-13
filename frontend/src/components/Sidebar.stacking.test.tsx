@@ -1,4 +1,5 @@
-import { render } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import Sidebar from '@/components/Sidebar';
@@ -28,5 +29,23 @@ describe('Sidebar stacking', () => {
     const classes = container.querySelector('#primary-navigation')!.className.split(/\s+/);
     expect(classes).toContain('md:transform-none');
     expect(classes.filter((c) => c.startsWith('md:') && /translate|rotate|scale|skew/.test(c))).toEqual([]);
+  });
+
+  // On a short screen (small phone, phone sideways, More open) the menu items
+  // were cut off with no way to scroll to them. Everything between the brand
+  // and the account row now scrolls as one, with the account row kept outside.
+  it('scrolls the menu items and chats together, with the account row outside', async () => {
+    localStorage.removeItem('sidebar.collapsed');
+    render(
+      <MemoryRouter initialEntries={['/home']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <ThemeProvider><Sidebar mobileOpen /></ThemeProvider>
+      </MemoryRouter>,
+    );
+    const scroller = screen.getByTestId('sidebar-scroll');
+    expect(scroller).toHaveClass('min-h-0', 'flex-1', 'overflow-y-auto');
+    const nav = within(scroller).getByRole('navigation', { name: 'Main' });
+    await userEvent.click(within(nav).getByRole('button', { name: 'More' }));
+    expect(within(scroller).getByRole('link', { name: /Payments/ })).toBeInTheDocument();
+    expect(scroller).not.toContainElement(screen.getByText('Test User'));
   });
 });

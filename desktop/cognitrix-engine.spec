@@ -16,6 +16,11 @@ datas = [
     (str(ROOT / 'frontend' / 'dist'), 'frontend/dist'),
     (str(ROOT / 'pyproject.toml'), '.'),
 ]
+# The release signing key's public half, when the build has one
+# (build_engine.py): `cognitrix-engine update` checks downloads with it.
+_pubkey = ROOT / 'desktop' / 'build' / 'update-pubkey.txt'
+if _pubkey.is_file():
+    datas.append((str(_pubkey), '.'))
 # Built-in skills ship .md files and helper scripts that are read as files.
 # cognitrix/webui is the pip package's copy of frontend/dist (added above).
 datas += collect_data_files('cognitrix', include_py_files=True, excludes=['**/__pycache__', 'webui/**'])

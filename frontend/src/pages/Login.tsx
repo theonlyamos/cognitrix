@@ -303,10 +303,18 @@ export default function Login() {
                     on ? 'bg-accent text-accent-foreground ring-[3px] ring-accent/35' : 'bg-panel-2 text-fg')}>{initials(p.name, p.email)}</span>
                   <span className={cn('block w-full truncate text-[13px]', on ? 'font-bold' : 'text-fg-dim')}>{p.name || p.email.split('@')[0]}</span>
                 </button>
+                {/* A mouse gets a small x on the corner when it hovers. A touch
+                    screen gets its own Forget button under the name instead,
+                    so a tap on the picture can never land on it. */}
                 <button type="button" aria-label={tr('ui.login.forgetName', { name: p.name || p.email })}
                   onClick={() => { forgetPerson(p.email); setPeople(knownPeople()); if (on) setEmail(''); }}
-                  className="absolute -right-1 -top-1 hidden h-6 w-6 place-items-center rounded-full border border-line bg-panel text-fg-dim hover:text-fg group-hover:grid group-focus-within:grid">
+                  className="absolute -right-1 -top-1 hidden h-6 w-6 place-items-center rounded-full border border-line bg-panel text-fg-dim hover:text-fg group-hover:grid group-focus-within:grid [@media(pointer:coarse)]:!hidden">
                   <X size={12} aria-hidden />
+                </button>
+                <button type="button" aria-label={tr('ui.login.forgetName', { name: p.name || p.email })}
+                  onClick={() => { forgetPerson(p.email); setPeople(knownPeople()); if (on) setEmail(''); }}
+                  className="mt-0.5 hidden min-h-9 w-full items-center justify-center rounded-md text-[12px] text-fg-dim hover:text-fg [@media(pointer:coarse)]:flex">
+                  {tr('ui.login.forget')}
                 </button>
               </div>
             );

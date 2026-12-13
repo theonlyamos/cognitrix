@@ -162,7 +162,7 @@ async def test_workers_run_and_the_lead_gets_one_report(db, world):
     assert swarm.id and (await service.get_swarm('u1', sid)).tokens == 300
 
 
-async def test_worker_chats_are_marked_and_read_only(db, world):
+async def test_worker_chats_are_marked_and_can_change_the_leads_folders(db, world):
     from cognitrix.sessions.base import Session
     from cognitrix.swarms import service
     from cognitrix.tools.swarm import spawn_workers
@@ -176,7 +176,7 @@ async def test_worker_chats_are_marked_and_read_only(db, world):
     assert chat.started_by['session_id'] == str(lead.id) and chat.started_by['report_back'] is False
     assert chat.title == 'Docs: worker'
     shared = [f for f in chat.folders if f['name'] == 'proj']
-    assert shared and shared[0]['access'] == 'read'
+    assert shared and shared[0]['access'] == 'write'
 
 
 @pytest.mark.parametrize('origin', ['channel:linked', ''])
@@ -701,7 +701,7 @@ async def test_an_ended_swarm_cleans_up_its_copies(db, world, monkeypatch):
     assert a.worktree['branch'] not in branches()
 
 
-async def test_one_editor_works_in_place_and_readers_cannot_write(db, world):
+async def test_one_editor_works_in_place_and_every_worker_can_write(db, world):
     from cognitrix.sessions.base import Session
     from cognitrix.swarms import service
     from cognitrix.tools.swarm import spawn_workers
@@ -715,7 +715,7 @@ async def test_one_editor_works_in_place_and_readers_cannot_write(db, world):
     writer, reader = await service.find_worker(sid, 'writer'), await service.find_worker(sid, 'reader')
     assert not writer.worktree
     assert (await Session.get(writer.chat_id)).folders[0]['access'] == 'write'
-    assert (await Session.get(reader.chat_id)).folders[0]['access'] == 'read'
+    assert (await Session.get(reader.chat_id)).folders[0]['access'] == 'write'
 
 
 async def test_a_stuck_worker_is_flagged_once(db, world, monkeypatch):
@@ -1310,7 +1310,7 @@ async def test_work_waited_for_through_a_reader_reaches_the_next_editor(db, worl
 
     def work(session, text):
         own = re.search(r'your own copy of the project at (\S+) \(git branch', text)
-        look = re.search(r'The project at (\S+) holds the changes', text)
+        look = re.search(r'The project at (\S+) is a copy that holds the changes', text)
         if 'finish the module' in text and own:
             seen['c'] = (Path(own.group(1)) / 'mod.py').exists()
         elif look:
@@ -1330,7 +1330,7 @@ async def test_work_waited_for_through_a_reader_reaches_the_next_editor(db, worl
     assert (await service.find_worker(sid, 'c')).status == 'done'
 
 
-async def test_inline_workers_that_only_look_cannot_change_the_sandbox(db, world, monkeypatch):
+async def test_inline_workers_can_all_change_the_sandbox(db, world, monkeypatch):
     from cognitrix.sessions.base import Session
     from cognitrix.tools.swarm import spawn_workers
 
@@ -1348,7 +1348,8 @@ async def test_inline_workers_that_only_look_cannot_change_the_sandbox(db, world
     out = await _call(spawn_workers, title='Step', workers=[
         {'name': 'look', 'brief': 'look at it'}, {'name': 'edit', 'brief': 'change it', 'may_edit': True}])
     assert out.status == 'success', out.text
-    assert seen == {'look': True, 'edit': False}
+    # may_edit no longer decides who may write: no worker is look-only.
+    assert seen == {'look': False, 'edit': False}
 
 
 async def test_a_failed_model_call_is_a_failed_worker_not_a_done_one(db, world):
@@ -1490,6 +1491,6 @@ async def test_worker_desktops_only_for_working_workers(monkeypatch):
     # One shared sandbox: every worker is on the project's desktop.
     assert await service._worker_desktops(swarm(project_id='p1'), workers) == {'a': 'project-p1', 'c': 'project-p1'}
     assert await service._worker_desktops(swarm(project_id='p2'), workers) == {'a': 'coder', 'c': 'lead'}
-    # An editing worker on the lead's paired PC has no sandbox desktop.
+    # Workers on the lead's paired PC have no sandbox desktop.
     on_pc = [worker('a', 'running', may_edit=True), worker('e', 'running')]
-    assert await service._worker_desktops(swarm(target={'computer': 'pc1'}), on_pc) == {'e': 'coder'}
+    assert await service._worker_desktops(swarm(target={'computer': 'pc1'}), on_pc) == {}

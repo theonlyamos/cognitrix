@@ -16,6 +16,8 @@ const en = {
   'nav.apps': 'Library',
   'nav.knowledge': 'Knowledge',
   'nav.board': 'Message board',
+  'nav.arena': 'Arena',
+  'nav.new': 'New',
   'nav.meetings': 'Meetings',
   'nav.payments': 'Payments',
   'nav.settings': 'Settings',

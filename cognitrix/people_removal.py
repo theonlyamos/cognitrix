@@ -76,6 +76,8 @@ PRIVATE = (
     ('cognitrix.swarms.models', 'SwarmSettings', 'user_id'),
     ('cognitrix.swarms.models', 'SwarmWorker', 'user_id'),
     ('cognitrix.swarms.models', 'SwarmRun', 'user_id'),
+    ('cognitrix.arena.models', 'ArenaMatch', 'user_id'),
+    ('cognitrix.arena.models', 'ArenaPromptSet', 'user_id'),
     ('cognitrix.meetings.notes', 'MeetingNote', 'user_id'),
     ('cognitrix.artifact_pages.models', 'ArtifactConsent', 'user_id'),
     ('cognitrix.artifact_pages.models', 'ArtifactData', 'user_id'),
@@ -242,6 +244,13 @@ async def remove(user: Any, *, new_owner: str | None) -> dict[str, Any]:
         await _delete_shared_voices(key)
     except Exception:
         logger.exception('Removing a person: could not delete their Fish voices')
+
+    try:
+        from cognitrix.arena import service as arena
+
+        await arena.forget_user(key)  # their code matches' copies of projects
+    except Exception:
+        logger.exception('Removing a person: could not remove their arena copies')
 
     for module, name, field in PRIVATE:
         try:

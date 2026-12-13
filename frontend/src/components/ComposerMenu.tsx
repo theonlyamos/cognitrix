@@ -3,6 +3,7 @@ import { REASONING_LEVELS, reasoningLabel, reasoningShort } from '@/lib/reasonin
 import { cn } from '@/lib/utils';
 import { composerBtn, composerDanger, composerIconBtn, composerPopover, composerWarn } from '@/components/composerStyles';
 import { tr } from '@/lib/i18n';
+import { BubbleIcon } from '@/components/SideQuestions';
 
 const LEVELS = [{ value: '', label: 'default' }, ...REASONING_LEVELS.map((l) => ({ value: l.value, label: l.label.toLowerCase() }))];
 
@@ -123,9 +124,14 @@ interface Props {
   model?: ReactNode;
   /** A phone-width screen: the row keeps only the + button and what is switched on. */
   phone?: boolean;
+  /** The phone chat box is resting as one line: only the + button and the
+   *  risky switches that are on (auto-approve, incognito) show. */
+  resting?: boolean;
   /** Hands-free talking. On a phone it is offered in the sheet instead of the row. */
   onLiveVoice?: () => void;
   liveVoiceDisabled?: boolean;
+  /** Ask on the side without interrupting the chat. On a phone it is offered in the sheet instead of the row. */
+  onSideQuestion?: () => void;
 }
 
 /**
@@ -214,6 +220,12 @@ export default function ComposerMenu(p: Props) {
                 <button type="button" role="menuitem" className={item} disabled={p.liveVoiceDisabled} onClick={() => { setOpen(false); p.onLiveVoice?.(); }}>
                   <WavesIcon />
                   <span className="min-w-0 flex-1">{tr('ui.composerMenu.talkOutLoud')}<span className={sub}>{tr('ui.composerMenu.handsFreeBackAndForth')}</span></span>
+                </button>
+              )}
+              {p.phone && p.onSideQuestion && (
+                <button type="button" role="menuitem" className={item} onClick={() => { setOpen(false); p.onSideQuestion?.(); }}>
+                  <BubbleIcon />
+                  <span className="min-w-0 flex-1">{tr('ui.sideQuestions.sideQuestion')}<span className={sub}>{tr('ui.composerMenu.askWithoutInterrupting')}</span></span>
                 </button>
               )}
               <div className="mx-1 my-1 h-px bg-line" />
@@ -324,10 +336,10 @@ export default function ComposerMenu(p: Props) {
           </>
         )}
       </div>
-      {p.children}
+      {!p.resting && p.children}
       {!p.phone && p.model}
-      {p.reasoning && <EffortChip value={p.reasoning} onChange={p.onReasoning} />}
-      {p.fast?.on && (
+      {p.reasoning && !p.resting && <EffortChip value={p.reasoning} onChange={p.onReasoning} />}
+      {p.fast?.on && !p.resting && (
         <button
           type="button"
           onClick={p.fast.onToggle}
@@ -338,7 +350,7 @@ export default function ComposerMenu(p: Props) {
           <FastIcon size={15} />
         </button>
       )}
-      {p.swarm?.on && (
+      {p.swarm?.on && !p.resting && (
         <button
           type="button"
           onClick={p.swarm.onToggle}
@@ -349,7 +361,7 @@ export default function ComposerMenu(p: Props) {
           <SwarmIcon size={15} />
         </button>
       )}
-      {p.sandbox?.on && !p.sandbox.hideTag && !p.phone && (
+      {p.sandbox?.on && !p.sandbox.hideTag && !p.phone && !p.resting && (
         <button
           type="button"
           onClick={p.sandbox.onToggle}

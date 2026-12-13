@@ -73,7 +73,9 @@ def test_message_goes_on_stdin_as_a_user_event():
     line = h.stdin_message('antigravity-cli', 'Fix "this" & that')
     assert line.endswith('\n')
     assert json.loads(line) == {'event': 'user', 'message': {'content': 'Fix "this" & that'}}
-    assert h.stdin_message('claude-code', 'hi') == 'hi'
+    # Claude Code always reads stream-json (messages can follow while it works).
+    assert json.loads(h.stdin_message('claude-code', 'hi'))['message']['content'] == [{'type': 'text', 'text': 'hi'}]
+    assert h.stdin_message('copilot-cli', 'hi') == 'hi'
 
 
 def _ev(kind, **body):

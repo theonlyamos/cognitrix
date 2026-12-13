@@ -144,7 +144,7 @@ export function SignInCodeDialog({ onClose, onSignedIn }: { onClose: () => void;
         aria-label={tr('ui.signIns.signInAnotherDevice')}
         tabIndex={-1}
         onKeyDown={(e) => { if (e.key === 'Escape') close(); }}
-        className="w-full max-w-[480px] rounded-t-2xl border border-line bg-panel p-5 shadow-lg outline-none sm:rounded-2xl"
+        className="w-full max-w-[480px] rounded-t-2xl border border-line bg-panel p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] shadow-lg outline-none sm:rounded-2xl sm:pb-5"
       >
         <h2 className="text-[16px] font-semibold">{device ? tr('ui.signIns.signedIn') : tr('ui.signIns.signInAnotherDevice')}</h2>
         {device ? (

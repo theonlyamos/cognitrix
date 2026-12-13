@@ -37,7 +37,7 @@ export function TranscriptView({ entries, live }: { entries: TranscriptEntry[]; 
           case 'user':
           case 'assistant': {
             const isUser = e.kind === 'user';
-            const content = isUser ? e.content : said(e.content);
+            const content = isUser || e.plain ? e.content : said(e.content);
             if (!isUser && !content && !e.live && !e.filesMade?.length) return null;
             return (
               <div key={i} className={ROW}>
@@ -79,8 +79,8 @@ export function TranscriptView({ entries, live }: { entries: TranscriptEntry[]; 
               <div key={i} className={ROW}>
                 <div className={cn(GUTTER, 'text-fg-dim')}>{speaker(e.name)}</div>
                 <div className="min-w-0 space-y-1.5">
-                  {said(e.content) && (
-                    <div className="whitespace-pre-wrap break-words leading-relaxed">{said(e.content)}</div>
+                  {(e.plain ? e.content.trim() : said(e.content)) && (
+                    <div className="whitespace-pre-wrap break-words leading-relaxed">{e.plain ? e.content.trim() : said(e.content)}</div>
                   )}
                   {e.tools.map((tool, toolIndex) => (
                     <div key={tool.id || toolIndex} className="space-y-2">

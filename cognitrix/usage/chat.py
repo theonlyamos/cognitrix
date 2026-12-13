@@ -118,6 +118,17 @@ def record(session: Any, usage: dict, provider: str, model: str, llm: Any = None
     session.token_usage = data
 
 
+def add_side(session: Any, usage: dict, provider: str, model: str) -> None:
+    """A call made for the chat outside its turns (a history summary): it
+    counts toward the chat's totals, not its last reply or context meter."""
+    counts = {field: _int(usage.get(field)) for field in TOKEN_FIELDS}
+    if not counts['prompt_tokens'] and not counts['completion_tokens']:
+        return
+    data = session.token_usage if isinstance(session.token_usage, dict) else {}
+    _add(data.setdefault('models', {}), provider, model, counts)
+    session.token_usage = data
+
+
 def turn_sink(session: Any, llm: Any = None, previous: Any = None):
     """A ``cognitrix.usage.set_sink`` callback for one chat turn.
 

@@ -25,6 +25,7 @@ class TurnProject:
     instructions: str = ''
     agents: tuple[str, ...] = ()
     folders: tuple[dict[str, Any], ...] = ()
+    repos: tuple[dict[str, Any], ...] = ()
     knowledge: tuple[str, ...] = ()
     computer: str = ''
     pc_folders: tuple[str, ...] = ()
@@ -38,6 +39,7 @@ class TurnProject:
             instructions=str(row.instructions or ''),
             agents=tuple(str(a) for a in (row.agents or [])),
             folders=tuple(dict(f) for f in (row.folders or []) if isinstance(f, dict)),
+            repos=tuple(dict(r) for r in (getattr(row, 'repos', None) or []) if isinstance(r, dict)),
             knowledge=tuple(str(k) for k in (row.knowledge or [])),
             computer=str(row.computer or ''),
             pc_folders=tuple(str(p) for p in (row.pc_folders or [])),
@@ -117,6 +119,8 @@ def prompt_note(project: TurnProject | None = None) -> str:
     if project.shared_sandbox:
         lines += ['', 'Every agent in this project shares one sandbox computer: the same desktop, '
                       'Linux user and ~/work folder. Expect files other project agents made.']
+    from cognitrix.projects.repos import prompt_lines
+    lines += prompt_lines(project)
     return '\n'.join(lines)
 
 

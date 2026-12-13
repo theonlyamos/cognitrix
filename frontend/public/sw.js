@@ -1,11 +1,53 @@
 // Cognitrix service worker: shows push notifications and opens the app when
-// one is pressed. It caches nothing, so the app is never served stale.
+// one is pressed. It caches nothing, so the app is never served stale: pages
+// and API calls always go to the server, and only when a page can't be
+// reached at all (no network, server down) is a small offline page drawn
+// here instead of the browser's error screen.
 //
 // An approval arrives with Approve and Deny buttons (where the platform shows
 // them) and a signed token: pressing one answers it without opening the app.
 
 self.addEventListener('install', () => self.skipWaiting());
-self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
+self.addEventListener('activate', (event) => event.waitUntil((async () => {
+  // No navigation preload: it sends every navigation in scope, /api/ ones
+  // included, and the worker then makes its own request too. A one-use
+  // address (a sign-in callback) would be spent by the first. An earlier
+  // version of this worker turned it on, so it is turned off here.
+  if (self.registration.navigationPreload) await self.registration.navigationPreload.disable().catch(() => {});
+  await self.clients.claim();
+})()));
+
+// Windows showing the offline page. They can't show alerts themselves, so
+// push messages are not held back for them. Kept in a cache entry because
+// the browser stops an idle worker and its memory goes with it.
+const OFFLINE_CACHE = 'cognitrix-offline';
+const OFFLINE_KEY = '/__offline/clients';
+
+async function offlineClientIds() {
+  try {
+    const cache = await caches.open(OFFLINE_CACHE);
+    const kept = await cache.match(OFFLINE_KEY);
+    return new Set(kept ? await kept.json() : []);
+  } catch (err) {
+    return new Set();
+  }
+}
+
+async function setOfflineClient(id, offline) {
+  if (!id) return;
+  try {
+    const ids = await offlineClientIds();
+    if (offline === ids.has(id)) return;
+    if (offline) ids.add(id); else ids.delete(id);
+    // Only windows still open are worth keeping.
+    const open = new Set((await self.clients.matchAll({ type: 'window', includeUncontrolled: true })).map((c) => c.id));
+    const keep = [...ids].filter((kept) => kept === id || open.has(kept));
+    const cache = await caches.open(OFFLINE_CACHE);
+    await cache.put(OFFLINE_KEY, new Response(JSON.stringify(keep), { headers: { 'Content-Type': 'application/json' } }));
+  } catch (err) {
+    // Not kept: a push may be held back for that window, as before.
+  }
+}
 
 function safeUrl(url) {
   return typeof url === 'string' && url.startsWith('/') && !url.startsWith('//') ? url : '/inbox';
@@ -20,8 +62,9 @@ self.addEventListener('push', (event) => {
   }
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-    // The open, focused app already shows its own notice.
-    if (data.tag !== 'test' && windows.some((client) => client.focused)) return;
+    const offline = await offlineClientIds();
+    // The open, focused app already shows its own notice (an offline page doesn't).
+    if (data.tag !== 'test' && windows.some((client) => client.focused && !offline.has(client.id))) return;
     const token = typeof data.action_token === 'string' ? data.action_token : '';
     const actions = token && Array.isArray(data.actions)
       ? data.actions
@@ -121,9 +164,67 @@ async function keepShare(request) {
   return Response.redirect(new URL('/home?new=1&shared=1', self.location.origin).href, 303);
 }
 
+// The offline page, in the person's language where the app has one. Built
+// here, not cached, so there is nothing to go stale.
+const OFFLINE_TEXT = {
+  en: { title: 'You’re offline', body: 'Cognitrix can’t reach its server right now. Check your connection; this page opens the app by itself as soon as the server answers again.', retry: 'Try again' },
+  fr: { title: 'Vous êtes hors ligne', body: 'Cognitrix ne parvient pas à joindre son serveur pour le moment. Vérifiez votre connexion ; cette page rouvre l’app d’elle-même dès que le serveur répond à nouveau.', retry: 'Réessayer' },
+  es: { title: 'Sin conexión', body: 'Cognitrix no puede conectar con su servidor ahora mismo. Revisa tu conexión; esta página vuelve a abrir la app sola en cuanto el servidor responda de nuevo.', retry: 'Reintentar' },
+};
+
+function offlinePage() {
+  const lang = String((self.navigator && self.navigator.language) || 'en').slice(0, 2).toLowerCase();
+  const text = OFFLINE_TEXT[lang] || OFFLINE_TEXT.en;
+  const html = `<!doctype html><html lang="${OFFLINE_TEXT[lang] ? lang : 'en'}"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0c0e"><title>Cognitrix</title>
+<style>
+:root{color-scheme:dark light;--bg:#0b0c0e;--fg:#ececea;--dim:#9a9b97;--accent:#c6f24e;--ink:#0b0c0e}
+@media (prefers-color-scheme:light){:root{--bg:#f7f7f4;--fg:#18191b;--dim:#5f605c}}
+html,body{height:100%;margin:0}
+body{display:grid;place-items:center;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+main{max-width:340px;padding:24px;text-align:center}
+.logo{width:56px;height:56px;margin:0 auto 18px;border-radius:14px;background:var(--accent);display:grid;place-items:center}
+h1{font-size:20px;margin:0 0 8px}
+p{color:var(--dim);margin:0 0 20px}
+button{min-height:44px;padding:0 20px;border:0;border-radius:10px;background:var(--accent);color:var(--ink);font:inherit;font-weight:600;cursor:pointer}
+</style></head><body><main>
+<div class="logo"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#0b0c0e" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg></div>
+<h1>${text.title}</h1><p>${text.body}</p>
+<button type="button" onclick="location.reload()">${text.retry}</button>
+</main><script>
+// Back as soon as the server answers again: when the network returns, and
+// also while the browser thinks it is online all along (a server restart, a
+// tunnel that dropped), checked less and less often, up to once a minute.
+(function(){var wait=3000;function check(){fetch('/health',{cache:'no-store'}).then(function(r){if(r.ok)location.reload();else later()},later)}function later(){wait=Math.min(wait*1.6,60000);setTimeout(check,wait)}setTimeout(check,wait);addEventListener('online',check)})();
+</script></body></html>`;
+  return new Response(html, {
+    status: 503,
+    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+  });
+}
+
 self.addEventListener('fetch', (event) => {
-  const url = new URL(event.request.url);
-  if (event.request.method === 'POST' && url.origin === self.location.origin && url.pathname === '/share-target') {
-    event.respondWith(keepShare(event.request));
+  const request = event.request;
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin) return;
+  if (request.method === 'POST' && url.pathname === '/share-target') {
+    event.respondWith(keepShare(request));
+    return;
+  }
+  // Opening a page: straight from the network, every time. Only when the
+  // server can't be reached at all is the offline page shown. API calls,
+  // assets and everything else are left to the browser untouched.
+  if (request.method === 'GET' && request.mode === 'navigate' && !url.pathname.startsWith('/api/')) {
+    event.respondWith((async () => {
+      try {
+        const response = await fetch(request);
+        event.waitUntil(setOfflineClient(event.resultingClientId, false));
+        return response;
+      } catch (err) {
+        event.waitUntil(setOfflineClient(event.resultingClientId, true));
+        return offlinePage();
+      }
+    })());
   }
 });

@@ -124,10 +124,10 @@ export async function getSpeechOptions(): Promise<SpeechOptions> {
 export const browserSpeechAvailable = () =>
   typeof window !== 'undefined' && 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined';
 
-/** What a person would read aloud: no code, markup, links' addresses or reasoning. */
-export function speakableText(markdown: string): string {
-  return markdown
-    .replace(/<think>[\s\S]*?<\/think>/g, ' ')
+/** What a person would read aloud: no code, markup, links' addresses or reasoning.
+ *  `plain` text is only the reply's words (its thinking was saved apart). */
+export function speakableText(markdown: string, { plain = false }: { plain?: boolean } = {}): string {
+  return (plain ? markdown : markdown.replace(/<think>[\s\S]*?<\/think>/g, ' '))
     .replace(/```[\s\S]*?(```|$)/g, ' (code omitted) ')
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
@@ -271,9 +271,11 @@ async function describe(err: unknown): Promise<string> {
 /** Read `markdown` aloud. Reading something else, or the same thing again, stops what was playing.
  *  When the service picked automatically fails (no credit, rate limit), the
  *  next ready one is tried, then the browser's own voices. */
-export async function speakText(id: string, markdown: string, options?: SpeechOptions | null): Promise<void> {
+export async function speakText(
+  id: string, markdown: string, options?: SpeechOptions | null, { plain = false }: { plain?: boolean } = {},
+): Promise<void> {
   stopSpeaking();
-  const text = speakableText(markdown);
+  const text = speakableText(markdown, { plain });
   if (!text) return;
   const mine = ++run;
   const prefs = getSpeechPrefs();

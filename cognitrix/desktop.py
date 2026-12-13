@@ -23,6 +23,12 @@ has two jobs, picked by its first argument:
         (never 0.0.0.0 on a machine the internet can reach: the engine runs
         commands on its host for whoever signs in).
 
+    cognitrix-engine update [--check | --auto on]
+        Updates a server's engine (the download in /opt/cognitrix-engine, or
+        the .deb/.rpm) to the newest release, checks the download and restarts
+        its systemd service; ``--auto on`` does that daily (cognitrix/self_update.py).
+        The desktop app updates itself instead.
+
     cognitrix-engine acp [--agent NAME]
         Runs the Agent Client Protocol server on stdin/stdout, so a code editor
         (Zed, JetBrains, ...) can chat with the app's agents. Same agents,
@@ -218,6 +224,8 @@ def run_pair(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog='cognitrix-engine', description=__doc__.splitlines()[0])
+    from cognitrix.config import VERSION
+    parser.add_argument('--version', action='version', version=VERSION)
     sub = parser.add_subparsers(dest='command', required=True)
 
     engine = sub.add_parser('engine', help='Run the API server for the desktop app')
@@ -234,6 +242,10 @@ def build_parser() -> argparse.ArgumentParser:
     # `cognitrix pair`, for a machine with the desktop app but no screen (a cloud VM).
     from cognitrix.devices.cli import add_parser as add_pair_parser
     add_pair_parser(sub)
+
+    # Servers have no desktop updater: `cognitrix-engine update`.
+    from cognitrix.self_update import add_parser as add_update_parser
+    add_update_parser(sub, engine=True)
 
     acp = sub.add_parser('acp', help='Run the Agent Client Protocol server for code editors')
     acp.add_argument('--agent', default='', help='Agent to start with (default Assistant)')
@@ -298,6 +310,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_acp(args)
     if args.command == 'pair':
         return run_pair(args)
+    if args.command == 'update':
+        args.func(args)  # exits with its own code
     return 2
 
 

@@ -466,11 +466,13 @@ async def _ensure_schema():
     from cognitrix.agent_email.models import MODELS as EMAIL_MODELS
     from cognitrix.agents import Agent
     from cognitrix.agents.bench import MODELS as BENCH_MODELS
+    from cognitrix.arena.models import MODELS as ARENA_MODELS
     from cognitrix.artifact_pages.models import MODELS as ARTIFACT_PAGE_MODELS
     from cognitrix.artifacts import Artifact, DocumentArtifact
     from cognitrix.assistant.models import MODELS as ASSISTANT_MODELS
     from cognitrix.audit import AuditEvent
     from cognitrix.board.models import MODELS as BOARD_MODELS
+    from cognitrix.devices.callbacks import TaskCallbackReceipt
     from cognitrix.file_changes.models import MODELS as FILE_CHANGE_MODELS
     from cognitrix.hosted_apps.models import MODELS as HOSTED_APP_MODELS
     from cognitrix.knowledge.models import KnowledgeCollection, KnowledgeDocument
@@ -512,7 +514,6 @@ async def _ensure_schema():
     from cognitrix.tasks.approvals import TaskApproval
     from cognitrix.tasks.automation import AgentNotification, TaskTrigger, TriggerEvent
     from cognitrix.tasks.base import Task
-    from cognitrix.devices.callbacks import TaskCallbackReceipt
     from cognitrix.tasks.events import TaskRunEvent
     from cognitrix.tasks.metrics import TaskRunPhaseMetric
     from cognitrix.tasks.pr_watch import MODELS as PR_WATCH_MODELS
@@ -541,6 +542,7 @@ async def _ensure_schema():
         *HOSTED_APP_MODELS,
         *APP_VIEW_MODELS,
         *SWARM_MODELS,
+        *ARENA_MODELS,
         *BOARD_MODELS,
         *PUBLIC_AGENT_MODELS,
         *CHAT_SHARE_MODELS,

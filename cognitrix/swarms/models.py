@@ -245,6 +245,16 @@ class SwarmWorker(Model):
     added_by: str = ''
     """Name of the worker that added this job (Add Work); '' for the lead."""
     stalled: bool = False
+    cut_short: str = ''
+    """Why its result is only partial (its time limit or token cap): written up
+    from the work it did. Workers that depend on it do not start on it."""
+    branch_state: str = ''
+    """Its own copy after its result was saved: 'pending' while its changes are
+    being committed (it counts as still working), 'failed' when they could not
+    be, '' once its branch is ready (or it has no copy)."""
+    stopped_partial: str = ''
+    """What its last turn had written when it was stopped (its earlier result,
+    if any, stays in summary / result_path)."""
     position: int = 0
     started_at: str = ''
     finished_at: str = ''

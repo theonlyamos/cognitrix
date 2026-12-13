@@ -196,6 +196,15 @@ def _session() -> dict[str, Any] | None:
     return session if isinstance(session, dict) and session.get('access_token') else None
 
 
+def session_key() -> str:
+    """Which plan is connected now (its account and owner), '' when none.
+    Not a secret; changes on a sign-out, an expired session or another account."""
+    session = _session()
+    if not session:
+        return ''
+    return f"{session.get('subject') or ''}|{session.get('owner_id') or ''}|{session.get('client_id') or ''}"
+
+
 def status() -> dict[str, Any]:
     """What Settings shows. Never a token."""
     data = _read()
@@ -1043,6 +1052,8 @@ async def stream(llm: Any, params: dict[str, Any], client: Any = None) -> AsyncI
     """
     from cognitrix.providers.base import _malformed_arguments_error, record_usage
 
+    # Read by the error paths too: a failure inside a thinking block closes it first.
+    in_reasoning = False
     try:
         from cognitrix import usage as usage_log
 
@@ -1051,7 +1062,6 @@ async def stream(llm: Any, params: dict[str, Any], client: Any = None) -> AsyncI
             check_owner((owner or {}).get('user_id'))
         events = await _open_stream(params, client)
         response = LLMResponse()
-        in_reasoning = False
         calls: list[dict[str, Any]] = []
         finish_reason: str | None = None
         completed = False
@@ -1072,6 +1082,15 @@ async def stream(llm: Any, params: dict[str, Any], client: Any = None) -> AsyncI
                     response.current_chunk = ('\n</think>\n' + delta) if in_reasoning else delta
                     in_reasoning = False
                     yield response
+            elif kind == 'response.output_item.added':
+                if _field(_field(event, 'item'), 'type') == 'function_call':
+                    # Thinking ends where the first tool call starts: close
+                    # the block now, so the chat stops counting.
+                    response.end_reasoning()
+                    if in_reasoning:
+                        response.current_chunk = '\n</think>\n'
+                        in_reasoning = False
+                        yield response
             elif kind == 'response.output_item.done':
                 item = _field(event, 'item')
                 if _field(item, 'type') == 'function_call':
@@ -1125,13 +1144,13 @@ async def stream(llm: Any, params: dict[str, Any], client: Any = None) -> AsyncI
     except ChatGPTPlanError as exc:
         msg = str(exc)
         err = LLMResponse(llm_response=msg, error=msg)
-        err.current_chunk = msg
+        err.current_chunk = ('\n</think>\n' if in_reasoning else '') + msg
         yield err
     except Exception as exc:  # noqa: BLE001 - shown in the chat
         logger.exception('Error in ChatGPT plan response: %s', exc)
         msg = f'Streaming error: {exc}'
         err = LLMResponse(llm_response=msg, error=msg)
-        err.current_chunk = msg
+        err.current_chunk = ('\n</think>\n' if in_reasoning else '') + msg
         yield err
 
 
@@ -1143,12 +1162,15 @@ async def respond(llm: Any, params: dict[str, Any], client: Any = None) -> LLMRe
     if last is None:
         msg = 'ChatGPT sent no reply.'
         return LLMResponse(llm_response=msg, error=msg)
-    if last.reasoning and not last.error:
+    if last.thinking and not last.error:
         # Same shape as the non-streaming OpenAI path.
         text = last.llm_response or ''
         out = LLMResponse()
-        out.add_reasoning_chunk(last.reasoning)
-        out.add_chunk(f'<think>{last.reasoning}</think>\n\n{text}')
+        out.add_reasoning_chunk(last.thinking)
+        # The stream timed it; this whole reply is built after the fact.
+        out.thinking_started, out.thinking_ms = None, last.thinking_ms
+        out.add_chunk(f'<think>{last.thinking}</think>\n\n{text}')
+        out.thinking_embedded = True
         out.tool_calls = last.tool_calls
         out.usage = last.usage
         out.finish_reason = last.finish_reason

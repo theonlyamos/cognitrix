@@ -10,6 +10,8 @@ export interface SentPage {
   addressOnly: boolean;
   /** The id of the picture of the tab that came with it, '' when there is none. */
   shot: string;
+  /** An agent looked at it in the person's browser (not sent by the person). */
+  looked?: boolean;
 }
 
 const BLOCK = /\n*<page_content url="([^"\n]*)" title="([^"\n]*)"(?: shot="([0-9a-f]{24})")?>\n([\s\S]*?)\n<\/page_content>\s*$/;
@@ -31,6 +33,22 @@ export function splitPage(content: string): { text: string; page: SentPage | nul
       addressOnly: match[4].includes('\n[Only the address was sent'),
       shot: match[3] || '',
     },
+  };
+}
+
+/** The tab an agent looked at in the person's browser, from a tool outcome's
+ *  ``page`` (cognitrix/browser/act.py ``_page_card``). */
+export function parseLookedPage(value: unknown): SentPage | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const { url, title, shot } = value as { url?: unknown; title?: unknown; shot?: unknown };
+  if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return undefined;
+  return {
+    url,
+    title: typeof title === 'string' ? title : '',
+    selection: false,
+    addressOnly: false,
+    shot: typeof shot === 'string' && /^[0-9a-f]{24}$/.test(shot) ? shot : '',
+    looked: true,
   };
 }
 

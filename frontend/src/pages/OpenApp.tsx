@@ -50,7 +50,7 @@ export default function OpenApp({ goTo }: { goTo?: (url: string) => void } = {})
     return () => { live = false; };
   }, [slug, page]);
 
-  const back = app ? `/apps/${app.id}` : '/apps';
+  const back = app ? `/apps/${app.id}` : '/apps?tab=apps';
   const leave = useCallback(() => {
     if (!ownWindow) {
       navigate(back);
@@ -84,7 +84,7 @@ export default function OpenApp({ goTo }: { goTo?: (url: string) => void } = {})
               className="mt-4 mr-2 inline-flex h-9 items-center rounded-md border border-line px-3 text-[13px] font-medium hover:bg-panel-2">{tr('ui.openApp.removeItFromThisComputer')}</button>
           )}
           {removed && <p role="status" className="mt-3 text-[13px] text-fg-dim">{tr('ui.openApp.removedItsShortcutIsGone')}</p>}
-          <Link to="/apps" className="mt-4 inline-flex h-9 items-center rounded-md border border-line px-3 text-[13px] font-medium hover:bg-panel-2">{tr('ui.openApp.goToApps')}</Link>
+          <Link to="/apps?tab=apps" className="mt-4 inline-flex h-9 items-center rounded-md border border-line px-3 text-[13px] font-medium hover:bg-panel-2">{tr('ui.openApp.goToApps')}</Link>
         </div>
       </div>
     );
@@ -94,7 +94,7 @@ export default function OpenApp({ goTo }: { goTo?: (url: string) => void } = {})
   }
 
   return (
-    <div className="flex h-dvh flex-col bg-bg text-fg">
+    <div className="flex h-dvh flex-col bg-bg pt-safe pb-safe px-safe text-fg">
       {!bare && <header className="flex h-11 flex-none items-center gap-2 border-b border-line bg-panel px-2 md:px-3">
         {ownWindow ? (
           <button type="button" onClick={leave} title={tr('ui.openApp.closeThisWindowEsc')}

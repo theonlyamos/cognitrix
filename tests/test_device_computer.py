@@ -106,17 +106,17 @@ async def test_cognitrix_pair_shows_a_code_and_joins_with_it(two, monkeypatch, c
     from cognitrix.devices import cli
 
     a, b, sa, sb = two
-    showing = asyncio.create_task(cli._show_code(sa, 'user-a', yes=True))  # noqa: SLF001
+    showing = asyncio.create_task(cli._show_code(cli.Local(sa, 'user-a'), yes=True))  # noqa: SLF001
     await _until(lambda: sa.codes)
     code = next(iter(sa.codes))
-    assert await cli._join(sb, 'user-b', f'127.0.0.1:{sa.port}', code, False) == 0  # noqa: SLF001
+    assert await cli._join(cli.Local(sb, 'user-b'), f'127.0.0.1:{sa.port}', code, False) == 0  # noqa: SLF001
     assert await showing == 0
     out = capsys.readouterr().out
     assert 'Check number' in out and 'joined your device group' in out and 'Joined your device group' in out
     cli._print_status(await sb.status('user-b'))  # noqa: SLF001
     assert 'Laptop' in capsys.readouterr().out
     # Already in a group now: told, not joined again.
-    assert await cli._join(sb, 'user-b', f'127.0.0.1:{sa.port}', 'ABCD2345', False) == 1  # noqa: SLF001
+    assert await cli._join(cli.Local(sb, 'user-b'), f'127.0.0.1:{sa.port}', 'ABCD2345', False) == 1  # noqa: SLF001
 
 
 async def test_a_task_worker_finds_a_lent_device_through_the_web_process(lent, monkeypatch):
@@ -458,8 +458,8 @@ async def test_group_devices_in_the_paired_pc_places(lent, monkeypatch):
 def _args(**given):
     from types import SimpleNamespace
 
-    return SimpleNamespace(**{'address': '', 'code': '', 'fresh': False, 'yes': False, 'status': False, 'user': '',
-                              **given})
+    return SimpleNamespace(**{'address': '', 'code': '', 'fresh': False, 'yes': False, 'status': False, 'leave': False,
+                              'user': '', **given})
 
 
 @pytest.fixture
@@ -579,7 +579,7 @@ async def test_cognitrix_pair_show_code_without_an_answer(two, monkeypatch, caps
         raise EOFError
 
     monkeypatch.setattr(builtins, 'input', no_keyboard)
-    showing = asyncio.create_task(cli._show_code(sa, 'user-a', yes=False))  # noqa: SLF001
+    showing = asyncio.create_task(cli._show_code(cli.Local(sa, 'user-a'), yes=False))  # noqa: SLF001
     await _until(lambda: sa.codes)
     await sb.start_join('user-b', f'127.0.0.1:{sa.port}', next(iter(sa.codes)))
     assert await showing == 1
@@ -588,13 +588,46 @@ async def test_cognitrix_pair_show_code_without_an_answer(two, monkeypatch, caps
     await _until(lambda: sb.join_status().get('state') == 'denied')
     # A request that ran out while the question was open.
     sb.cancel_join()
-    showing = asyncio.create_task(cli._show_code(sa, 'user-a', yes=True))  # noqa: SLF001
+    showing = asyncio.create_task(cli._show_code(cli.Local(sa, 'user-a'), yes=True))  # noqa: SLF001
     await _until(lambda: sa.codes)
 
-    def gone(request_id, allow):
+    def gone(request_id, allow, invite=None):
         raise DeviceError('That request is gone. Ask the other device to try again.', 404)
 
     monkeypatch.setattr(sa, 'decide', gone)
     await sb.start_join('user-b', f'127.0.0.1:{sa.port}', next(iter(sa.codes)))
     assert await showing == 1
     assert 'ran out before it was answered' in capsys.readouterr().err
+
+
+async def test_cognitrix_pair_asks_the_running_app_to_pair(pair_command, capsys, monkeypatch):
+    """A service holds the lock: the command pairs through it, then can leave through it."""
+    import asyncio
+
+    from cognitrix.devices.identity import Home
+    from cognitrix.devices.service import DeviceSync
+
+    cli, sa, sb = pair_command
+    await sb.stop()
+    app = DeviceSync(sb._db_path, host='127.0.0.1', port=0, home=Home(sb.home.folder()))  # noqa: SLF001
+    app.serve_control = True
+    await app.start()
+    try:
+        assert (app.home.folder() / 'control.json').exists()
+        command = DeviceSync(sb._db_path, host='127.0.0.1', port=0, home=Home(sb.home.folder()))  # noqa: SLF001
+        monkeypatch.setattr(service_module, 'service', lambda: command)
+        made = await sa.make_code('user-a')
+        job = asyncio.create_task(cli.run(_args(address=f'127.0.0.1:{sa.port}', code=made['code'])))
+        request = await _until(lambda: sa.pending_requests())
+        sa.decide(request[0]['id'], True)
+        assert await job == 0
+        assert 'The Cognitrix running here keeps syncing' in capsys.readouterr().out
+        assert app.home.group() and command.engine is None  # the app joined, not the command
+        await cli.run(_args(status=True))
+        assert '- Laptop (' in capsys.readouterr().out
+        assert await cli.run(_args(leave=True, yes=True)) == 0
+        assert 'Left the device group' in capsys.readouterr().out
+        assert not app.home.group()
+    finally:
+        await app.stop()
+    assert not (app.home.folder() / 'control.json').exists()

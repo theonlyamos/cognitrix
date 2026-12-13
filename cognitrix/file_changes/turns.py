@@ -100,6 +100,8 @@ async def finish(snap: TurnSnapshot | None) -> int:
     """Compare again and keep what changed. The number of changed files."""
     if snap is None:
         return 0
+    import time
+    began = time.monotonic()
     try:
         if snap.where == PC:
             changes = await asyncio.wait_for(_pc_changes(snap), timeout=FINISH_WAIT * 3)
@@ -108,6 +110,9 @@ async def finish(snap: TurnSnapshot | None) -> int:
                 asyncio.shield(asyncio.to_thread(snapshots.finish, snap.session_id, True, snap.roots)),
                 timeout=FINISH_WAIT)
         await keep(snap, changes)
+        took = time.monotonic() - began
+        if took > 20:
+            logger.warning('Comparing the folders of chat %s after its turn took %.0fs', snap.session_id, took)
         return sum(1 for c in changes if not c.same)
     except Exception:
         logger.debug('Could not compare the chat folders with their baseline', exc_info=True)

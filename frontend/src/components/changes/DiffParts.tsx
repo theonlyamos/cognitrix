@@ -62,6 +62,18 @@ export function StateChip({ state }: { state: 'accepted' | 'pending' }) {
     : <span className="flex-none whitespace-nowrap rounded border border-line px-1.5 font-mono text-[11px] text-fg-dim">{tr('ui.fileChanges.toReview')}</span>;
 }
 
+/** A sandbox file the agent committed in the copy's own git: still not on
+ *  the person's computer until Copy back. */
+export function CommittedChip({ file }: { file: ChangedFile }) {
+  if (!file.committed) return null;
+  const label = tr('ui.fileChanges.committedNotCopied');
+  return (
+    <span title={label} className="hidden max-w-[16rem] flex-none truncate whitespace-nowrap rounded border border-line px-1.5 font-mono text-[11px] text-warn-ink sm:inline">
+      {label}
+    </span>
+  );
+}
+
 /** Where the changes are: the sandbox copy, a paired PC, or this computer. */
 export function WherePill({ source, className }: { source: ChangeSource; className?: string }) {
   const Icon = source.kind === 'sandbox' ? Package : Monitor;

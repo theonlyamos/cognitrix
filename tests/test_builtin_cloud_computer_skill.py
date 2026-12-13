@@ -144,10 +144,63 @@ def test_skill_installs_the_sandbox_tools():
                  'git', 'sqlite3', 'ffmpeg', 'ripgrep', 'jq', 'openssh-client', 'xterm', 'corepack enable',
                  '@anthropic-ai/claude-code', '@openai/codex', 'astral.sh/uv/install.sh',
                  'antigravity.google/cli/install.sh', 'firefox-esr', 'novnc', 'websockify', 'pulseaudio',
-                 'pulseaudio-utils'):
+                 'pulseaudio-utils', 'https://cli.github.com/packages stable main',
+                 'githubcli-archive-keyring.gpg'):
         assert tool in dockerfile, tool
         assert tool in body, tool
     assert 'Not optional' in body
+
+
+def test_skill_installs_the_github_cli():
+    """gh comes from GitHub's apt repo on Ubuntu/Debian and dnf on Fedora, and signs in on the machine."""
+    body = SKILL.read_text(encoding='utf-8')
+    assert 'https://cli.github.com/packages stable main' in body
+    assert 'githubcli-archive-keyring.gpg' in body
+    assert 'sudo apt-get install -y gh' in body
+    assert 'liberation-fonts gh' in body
+    assert 'gh-cli.repo' in body
+    assert '`gh --version`' in body
+    assert 'gh auth login' in body and 'gh auth setup-git' in body
+    # Signing in is optional, scoped and revocable; never in the chat.
+    assert 'Signing gh in is optional' in body and 'fine-grained personal access' in body
+    assert 'gh auth logout' in body and '~/.config/gh/hosts.yml' in body
+    # The key replaces the live one only after it downloaded and reads as a key.
+    assert 'gpg --show-keys "$key"' in body and '| sudo tee /etc/apt/keyrings/githubcli' not in body
+    assert "dnf-command(config-manager)" in body and 'dnf5-plugins' in body
+
+
+def test_skill_covers_a_person_without_a_tailnet():
+    """Making the tailnet and putting the person's other devices on it come before the machine joins."""
+    body = SKILL.read_text(encoding='utf-8')
+    step = body.index('3. **Install Tailscale and join the tailnet.**')
+    assert step < body.index('No tailnet yet') < body.index('sudo tailscale up')
+    assert 'https://login.tailscale.com/start' in body
+    assert 'https://tailscale.com/download' in body
+    assert 'tailscale ping <device>' in body
+
+
+def test_skill_sets_up_tailscale_ssh():
+    """Tailscale SSH: a non-root admin login, `tailscale set --ssh`, policy rules, and a check."""
+    body = SKILL.read_text(encoding='utf-8')
+    section = body[body.index('### Tailscale SSH'):]
+    assert 'sudo tailscale set --ssh' in section
+    assert '"action": "check"' in section and '"action": "accept"' in section
+    assert '"users": ["cognitrix-admin"]' in section
+    assert 'ssh cognitrix-admin@<machine>' in section
+    assert 'never root' in section
+    assert '**List Tailnet Devices**' in section and '**Run On Tailnet Device**' in section
+    # Rules name only this machine's tag and only the admin login; never every member or login.
+    assert '"dst": ["tag:cloud-computer:22"]' in section          # network access to TCP 22
+    assert '"autogroup:nonroot"]' not in section
+    assert '"src": ["autogroup:member"]' not in section
+    assert '"users": ["autogroup' not in section
+    # The person's own rule keeps its check; the check link is retried, not removed.
+    assert '"action": "check", "src": ["you@example.com"]' in section
+    assert 'Keep the `check`' in section and 'change it' not in section
+    # Policy tests deny other members and the agents' own login.
+    assert '"sshTests"' in section and '"deny": ["cognitrix-admin", "cognitrix", "root"]' in section
+    assert 'SSH` beside' not in section
+    assert 'sudo useradd -m cognitrix-admin' in section
 
 
 def test_vnc_and_novnc_listen_on_the_tailnet_address_only():

@@ -303,3 +303,83 @@ async def test_deleting_a_project_with_its_chats_removes_their_cli_copies(client
     assert (await client.http.delete(f"/projects/{p['id']}?delete_chats=true")).status_code == 200
     assert await Session.get(session.id) is None
     assert not copies.exists()
+
+
+async def test_project_chat_states_and_waiting(client, monkeypatch):
+    """Lists and the project page show which chats are running and which wait on the person."""
+    from cognitrix.api.routes import projects as routes
+    from cognitrix.safety import approval_gate
+    from cognitrix.sessions.base import Session
+
+    p = (await client.http.post('/projects', json={'name': 'Shop'})).json()
+    busy, asking, quiet = Session(agent_id='a1', user_id='u1'), Session(agent_id='a1', user_id='u1'), Session(agent_id='a1', user_id='u1')
+    for s in (busy, asking, quiet):
+        await s.save()
+        assert (await client.http.put(f'/projects/chats/{s.id}', json={'project_id': p['id']})).status_code == 200
+    # One look at the run registry per request; the blocked chat is running too.
+    monkeypatch.setattr(routes, '_running_now', lambda key: {str(busy.id), str(asking.id)} if key == 'u1' else set())
+    future = asyncio.get_running_loop().create_future()
+    monkeypatch.setitem(approval_gate._WEB_PENDING, 'web-approval-x', {
+        'future': future, 'session_id': str(asking.id), 'tool_name': 'Bash', 'agent_name': 'Coder',
+        'risk_level': 'medium', 'created_at': '2026-12-11T06:00:00Z'})
+    # Someone else's chat waiting is never counted.
+    monkeypatch.setitem(approval_gate._WEB_PENDING, 'web-approval-y', {
+        'future': asyncio.get_running_loop().create_future(), 'session_id': 'not-mine'})
+
+    listed = (await client.http.get('/projects')).json()
+    row = next(x for x in listed['projects'] if x['id'] == p['id'])
+    assert (row['chats'], row['running'], row['waiting']) == (3, 1, 1)
+    assert [(w['project_id'], w['tool_name']) for w in listed['waiting']] == [(p['id'], 'Bash')]
+
+    one = (await client.http.get(f"/projects/{p['id']}")).json()
+    states = {c['id']: c['state'] for c in one['chats']}
+    assert states == {str(busy.id): 'running', str(asking.id): 'waiting', str(quiet.id): ''}
+    assert [w['agent_name'] for w in one['waiting']] == ['Coder']
+
+    future.set_result(True)  # answered: no longer waiting
+    assert (await client.http.get(f"/projects/{p['id']}")).json()['waiting'] == []
+
+
+async def test_project_waiting_questions_workers_and_other_devices(client, monkeypatch):
+    """Questions are found by chat (not the page's stream id), a swarm worker's prompt opens its
+    lead chat, and a prompt asked by a turn running on another device counts too."""
+    from cognitrix.devices import turns
+    from cognitrix.questions import broker
+    from cognitrix.safety import approval_gate
+    from cognitrix.sessions import runs as chat_runs
+    from cognitrix.sessions.base import Session
+
+    p = (await client.http.post('/projects', json={'name': 'Shop'})).json()
+    lead, asker, remote = (Session(agent_id='a1', user_id='u1') for _ in range(3))
+    for s in (lead, asker, remote):
+        await s.save()
+        assert (await client.http.put(f'/projects/chats/{s.id}', json={'project_id': p['id']})).status_code == 200
+    worker = Session(agent_id='a1', user_id='u1', started_by={'agent_id': 'a1', 'agent_name': 'Lead', 'swarm_id': 'sw1', 'session_id': str(lead.id)})
+    await worker.save()
+    assert (await client.http.put(f'/projects/chats/{worker.id}', json={'project_id': p['id']})).status_code == 200
+
+    loop = asyncio.get_running_loop()
+    context = broker.QuestionTurnContext(emit=None, session_id=str(asker.id), stream_id='stream-123', user_key='u1')
+    monkeypatch.setitem(broker._PENDING, 'q-real', broker.PendingQuestion(
+        request_id='q-real', context=context, spec=None, future=loop.create_future(), auto_submit_at=None))
+    monkeypatch.setitem(approval_gate._WEB_PENDING, 'web-approval-w', {
+        'future': loop.create_future(), 'session_id': str(worker.id), 'tool_name': 'Bash', 'agent_name': 'Worker'})
+    mirror = chat_runs.start_run('u1', 'a1', str(remote.id))
+    mirror.events.append({'type': 'approval_request', 'request_id': 'remote-1', 'tool_name': 'Shell'})
+    monkeypatch.setitem(turns.REMOTE_REQUESTS, ('u1', 'approval', 'remote-1'), turns.RemotePrompt('pc', None))
+    try:
+        listed = (await client.http.get('/projects')).json()
+        row = next(x for x in listed['projects'] if x['id'] == p['id'])
+        assert row['chats'] == 3  # the worker's chat opens from its lead chat
+        assert (row['running'], row['waiting']) == (0, 3)
+        by_chat = {w['session_id']: w for w in listed['waiting']}
+        assert by_chat[str(asker.id)]['id'] == 'q-real'
+        assert by_chat[str(lead.id)]['worker_session_id'] == str(worker.id)
+        assert by_chat[str(remote.id)]['tool_name'] == 'Shell'
+
+        one = (await client.http.get(f"/projects/{p['id']}")).json()
+        assert str(worker.id) not in {c['id'] for c in one['chats']}
+        assert {c['id']: c['state'] for c in one['chats']} == {
+            str(lead.id): 'waiting', str(asker.id): 'waiting', str(remote.id): 'waiting'}
+    finally:
+        chat_runs._RUNS.pop(('u1', str(remote.id)), None)

@@ -100,7 +100,7 @@ function InstallDialog({ app, installed, onClose, onChanged }: {
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 md:items-center"
       onMouseDown={(e) => { if (e.target === e.currentTarget && !busy) onClose(); }}>
       <div role="dialog" aria-modal="true" aria-labelledby="install-app-title"
-        className="flex w-full flex-col overflow-hidden rounded-t-2xl border border-line bg-panel shadow-2xl md:w-[460px] md:rounded-2xl">
+        className="sheet-safe flex w-full flex-col overflow-hidden rounded-t-2xl border border-line bg-panel shadow-2xl md:w-[460px] md:rounded-2xl">
         <header className="flex items-center gap-3 border-b border-line px-4 py-3.5">
           <AppIcon title={app.title} slug={app.slug} src={app.icon_url} />
           <span className="min-w-0 flex-1">

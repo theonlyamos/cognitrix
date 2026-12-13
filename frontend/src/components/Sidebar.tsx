@@ -1,11 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   House as DashboardIcon, Bot as BotIcon, ListChecks as ListChecksIcon,
   LibraryBig as LibraryIcon, Mic as MicIcon, CreditCard as CardIcon, FolderKanban as ProjectsIcon,
-  Plus as PlusIcon, MessagesSquare as BoardIcon, Search as SearchIcon, Ellipsis as MoreIcon, PanelLeft as PanelLeftIcon, type LucideIcon,
+  Plus as PlusIcon, MessagesSquare as BoardIcon, Search as SearchIcon, Swords as ArenaIcon, Ellipsis as MoreIcon, PanelLeft as PanelLeftIcon, type LucideIcon,
 } from 'lucide-react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useOptionalNotifications } from '@/context/NotificationsContext';
+import { InstallIconButton, InstallOffer } from '@/components/InstallCognitrix';
 import AccountMenu from '@/components/AccountMenu';
 import { SidebarArtwork } from '@/components/ThemeArtwork';
 import NotificationPopover from '@/components/NotificationPopover';
@@ -15,7 +16,7 @@ import { newChatHref } from '@/lib/chatNav';
 import { useT, type MessageKey, tr } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 
-type NavItem = { path: string; label: MessageKey; icon: LucideIcon };
+type NavItem = { path: string; label: MessageKey; icon: LucideIcon; badge?: MessageKey };
 
 // The everyday places. Chats are the list below, so there is no Chat item;
 // the inbox is the bell at the bottom, next to the account.
@@ -25,6 +26,7 @@ const NAV: NavItem[] = [
   { path: '/projects', label: 'nav.projects', icon: ProjectsIcon },
   { path: '/apps', label: 'nav.apps', icon: LibraryIcon },
   { path: '/tasks', label: 'nav.tasks', icon: ListChecksIcon },
+  { path: '/arena', label: 'nav.arena', icon: ArenaIcon, badge: 'nav.new' },
 ];
 // Behind "More".
 const MORE: NavItem[] = [
@@ -71,6 +73,7 @@ export default function Sidebar({ mobileOpen = false, onNavigate, onOpenSearch }
   const isActive = (path: string) => under(path) || (ALSO[path] ?? []).some(under);
   const moreActive = MORE.some((item) => isActive(item.path));
   const [moreOpen, setMoreOpen] = useState(moreActive);
+  const moreList = useRef<HTMLDivElement>(null);
   const [bellOpen, setBellOpen] = useState(false);
   useEffect(() => { if (moreActive) setMoreOpen(true); }, [moreActive]);
   useEffect(() => setBellOpen(false), [location.pathname]);
@@ -109,6 +112,11 @@ export default function Sidebar({ mobileOpen = false, onNavigate, onOpenSearch }
           <Icon className="h-[17px] w-[17px]" strokeWidth={1.9} aria-hidden="true" />
         </span>
         <span className={cn('flex-1 truncate', slim('md:sr-only'))}>{label}</span>
+        {item.badge && (
+          <span className={cn('flex-none rounded-full bg-accent px-1.5 py-px text-[10.5px] font-semibold text-accent-foreground', slim('md:hidden'))}>
+            {t(item.badge)}
+          </span>
+        )}
       </Link>
     );
   };
@@ -125,7 +133,7 @@ export default function Sidebar({ mobileOpen = false, onNavigate, onOpenSearch }
       data-mobile-open={mobileOpen}
       data-collapsed={collapsed}
       className={cn(
-        'fixed inset-y-0 left-0 z-50 flex h-dvh w-[min(88vw,300px)] flex-none flex-col border-r border-line bg-panel transition-transform duration-200 md:visible md:relative md:z-auto md:h-full md:transform-none md:transition-[width]',
+        'fixed inset-y-0 left-0 z-50 flex h-dvh w-[min(88vw,300px)] flex-none flex-col border-r border-line bg-panel pb-safe pl-safe pt-safe transition-transform duration-200 md:visible md:p-0 md:relative md:z-auto md:h-full md:transform-none md:transition-[width]',
         mobileOpen ? 'visible translate-x-0' : 'invisible -translate-x-full',
         collapsed ? 'md:w-16' : 'md:w-[264px]',
       )}
@@ -153,6 +161,11 @@ export default function Sidebar({ mobileOpen = false, onNavigate, onOpenSearch }
         </button>
       </div>
 
+      {/* Everything between the brand and the account row scrolls as one when
+          the screen is short (a small phone, a phone turned sideways, More
+          open), so no menu item is ever out of reach. The chat list keeps a
+          usable height of its own and scrolls inside that. */}
+      <div data-testid="sidebar-scroll" className="relative flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain [scrollbar-width:thin]">
       {/* New chat and search */}
       <div className={cn('relative flex flex-none flex-col gap-1 px-2.5', slim('md:items-center md:px-0'))}>
         <button
@@ -188,7 +201,17 @@ export default function Sidebar({ mobileOpen = false, onNavigate, onOpenSearch }
         <button
           type="button"
           aria-expanded={moreOpen}
-          onClick={() => setMoreOpen((v) => !v)}
+          onClick={() => {
+            const opening = !moreOpen;
+            setMoreOpen(opening);
+            // On a short screen the opened items can land below the fold: bring them into view.
+            if (opening) {
+              // Smooth unless the computer or Settings > Appearance asks for less motion.
+              const still = document.documentElement.classList.contains('reduce-motion')
+                || !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+              requestAnimationFrame(() => moreList.current?.scrollIntoView?.({ block: 'nearest', behavior: still ? 'auto' : 'smooth' }));
+            }
+          }}
           title={collapsed ? t('nav.more') : undefined}
           className={cn(
             'flex min-h-11 items-center gap-3 rounded-lg px-2.5 text-[14px] text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg md:min-h-[34px]',
@@ -200,7 +223,7 @@ export default function Sidebar({ mobileOpen = false, onNavigate, onOpenSearch }
           <svg aria-hidden width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" className={cn('flex-none transition-transform', !moreOpen && '-rotate-90', slim('md:hidden'))}><path d="m6 9 6 6 6-6" /></svg>
         </button>
         {moreOpen && (
-          <div className={cn('flex flex-col gap-px pl-3', slim('md:pl-0'))}>
+          <div ref={moreList} className={cn('flex flex-col gap-px pl-3', slim('md:pl-0'))}>
             {MORE.map(link)}
           </div>
         )}
@@ -209,15 +232,20 @@ export default function Sidebar({ mobileOpen = false, onNavigate, onOpenSearch }
       {collapsed && <span aria-hidden className="mx-auto my-2 hidden h-px w-7 flex-none bg-line md:block" />}
 
       {/* Every chat (the phone drawer always shows the full list) */}
-      <div className={cn('relative flex min-h-0 flex-1 flex-col px-2', slim('md:px-0'))}>
+      <div className={cn('relative flex min-h-[220px] flex-1 flex-col px-2', slim('md:min-h-0 md:px-0'))}>
         <SidebarChats collapsed={collapsed} onExpand={toggle} onNavigate={onNavigate} />
       </div>
+      </div>
+
+      {/* Install as an app (browsers only, until installed or closed) */}
+      <InstallOffer collapsed={collapsed} onNavigate={onNavigate} />
 
       {/* Account and notifications */}
       <div className={cn('relative flex flex-none items-center gap-1 border-t border-line p-2', slim('md:flex-col-reverse md:px-0'))}>
         <div className={cn('min-w-0 flex-1', slim('md:flex-none'))}>
           <AccountMenu collapsed={collapsed} onNavigate={onNavigate} />
         </div>
+        <InstallIconButton onNavigate={onNavigate} />
         {notifications && (
           <div className="relative flex-none">
             <button

@@ -85,6 +85,8 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
   const [name, setName] = useState(status.suggested.name || 'Assistant');
   const [provider, setProvider] = useState(status.suggested.provider);
   const [model, setModel] = useState(status.suggested.model);
+  // Only a suggestion until the person picks one (the picker swaps a retired one).
+  const [modelPicked, setModelPicked] = useState(false);
   const [apiKey, setApiKey] = useState('');
   const [harnessMode, setHarnessMode] = useState('edit');
   const [error, setError] = useState('');
@@ -158,7 +160,7 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
   };
 
   return (
-    <div className="fixed inset-0 z-[75] flex items-start justify-center overflow-y-auto bg-[rgba(5,6,7,.6)] p-4 sm:items-center">
+    <div className="fixed inset-0 z-[75] flex items-start justify-center overflow-y-auto bg-[rgba(5,6,7,.6)] p-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] sm:items-center">
       <form
         role="dialog"
         aria-modal="true"
@@ -213,7 +215,8 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
               </ProviderSelect>
             </Field>
             <Field label={tr('ui.assistantSetup.model')} required>
-              <ModelPicker provider={provider} value={model} onChange={setModel} />
+              <ModelPicker provider={provider} value={model} provisional={!modelPicked}
+                onChange={(next) => { setModelPicked(true); setModel(next); }} />
             </Field>
           </div>
 

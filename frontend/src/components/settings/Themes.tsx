@@ -57,7 +57,7 @@ function ImportDialog({ onImported, onClose }: { onImported: (theme: ThemeFile) 
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 md:items-center" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div role="dialog" aria-modal="true" aria-label={tr('ui.settings.themes.importATheme')}
-        className="flex w-full flex-col overflow-hidden rounded-t-2xl border border-line bg-panel shadow-2xl md:w-[520px] md:rounded-2xl">
+        className="sheet-safe flex w-full flex-col overflow-hidden rounded-t-2xl border border-line bg-panel shadow-2xl md:w-[520px] md:rounded-2xl">
         <header className="border-b border-line px-4 py-3.5">
           <div className="text-[15px] font-semibold">{tr('ui.settings.themes.importATheme')}</div>
           <p className="mt-0.5 text-[12.5px] text-fg-dim">

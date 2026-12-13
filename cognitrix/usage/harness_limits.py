@@ -1379,6 +1379,7 @@ async def _send(item: dict[str, Any]) -> tuple[str, datetime | None]:
         return 'gone', None
     setup = None
     if provider and getattr(agent, 'llm', None) is not None:
+        from cognitrix.providers import chat_model
         from cognitrix.providers.base import build_turn_llm, turn_llm_override
 
         own = (str(agent.llm.provider or '').lower(), str(agent.llm.model or ''))
@@ -1388,9 +1389,12 @@ async def _send(item: dict[str, Any]) -> tuple[str, datetime | None]:
             def setup() -> None:
                 # The model the chat was on when the message was held, not the agent's own now.
                 turn_llm_override.set((agent.llm.id, picked))
+                # ...and not the chat's saved model either (providers/chat_model.py).
+                chat_model.pinned.set(True)
         else:
             def setup() -> None:
                 turn_llm_override.set(None)
+                chat_model.pinned.set(True)
     # The failed turn is sent again as itself: its reply note goes, the message
     # (with its uploads) stays and is answered, no second copy is added.
     end = index + 1

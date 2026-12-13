@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { api } from '@/lib/api';
-import { MODELS, PROVIDER_LABELS, isHarness } from '@/lib/providers';
+import { PROVIDER_LABELS, isHarness } from '@/lib/providers';
 import ProviderIcon from '@/components/ProviderIcon';
-import { fetchProviderModels } from '@/components/ModelPicker';
+import { MODELS_CHANGED_EVENT, currentModels, useProviderModels } from '@/lib/liveModels';
 import { composerBtn, composerPopover } from '@/components/composerStyles';
 import { cn } from '@/lib/utils';
 import { modelName } from '@/lib/plain';
@@ -57,19 +57,43 @@ interface Props {
   disabled?: boolean;
   /** Text on the button instead of the model's name. */
   buttonLabel?: string;
+  /** The chat's agent, so its own key's models are listed. */
+  agentId?: string | number | null;
+}
+
+const listedTime = (iso?: string) =>
+  iso ? new Date(iso).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '';
+
+/** Names for the list: the provider's own, or the familiar one. Where two
+ *  differ only by route (openai/gpt-5.5 and github-copilot/gpt-5.5) both
+ *  get the route added, so they can be told apart by sight and by ear. */
+export function modelLabels(models: string[], names: Record<string, string> = {}): Record<string, string> {
+  const base = Object.fromEntries(models.map((m) => [m, names[m] || shortModel(m)]));
+  const count = new Map<string, number>();
+  for (const m of models) count.set(base[m], (count.get(base[m]) || 0) + 1);
+  const out: Record<string, string> = {};
+  for (const m of models) {
+    if ((count.get(base[m]) || 0) < 2) { out[m] = base[m]; continue; }
+    const cut = m.lastIndexOf('/');
+    out[m] = cut > 0 ? `${base[m]} (${m.slice(0, cut)})` : `${base[m]} (${m})`;
+  }
+  // Still the same (e.g. no route to tell them apart): use the full id.
+  const again = new Map<string, number>();
+  for (const m of models) again.set(out[m], (again.get(out[m]) || 0) + 1);
+  for (const m of models) if ((again.get(out[m]) || 0) > 1) out[m] = `${base[m]} (${m})`;
+  return out;
 }
 
 /**
  * Provider -> model choice for the chat box. Picks only change what this chat
  * sends with each message; the agent's saved model stays as it is.
  */
-export default function ChatModelPicker({ agentLlm, value, onChange, disabled, buttonLabel }: Props) {
+export default function ChatModelPicker({ agentLlm, value, onChange, disabled, buttonLabel, agentId }: Props) {
   const agentProvider = (agentLlm?.provider || '').toLowerCase();
   const agentModel = agentLlm?.model || '';
   const [open, setOpen] = useState(false);
   const [providers, setProviders] = useState<ProviderOption[]>([]);
   const [provider, setProvider] = useState(value?.provider || agentProvider);
-  const [live, setLive] = useState<string[]>([]);
   const [custom, setCustom] = useState('');
   const rootRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -96,13 +120,20 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
+  // A saved key or address changes which providers are usable: ask again.
   useEffect(() => {
-    if (!open || !provider) return;
+    if (!open) return;
     let alive = true;
-    setLive([]);
-    void fetchProviderModels(provider).then((r) => { if (alive) setLive(r.models); });
-    return () => { alive = false; };
-  }, [open, provider]);
+    const onChanged = (e: Event) => {
+      if ((e as CustomEvent<{ key: string }>).detail?.key !== '*') return;
+      clearChatProviderCache();
+      void fetchChatProviders().then((rows) => { if (alive) setProviders(rows); });
+    };
+    window.addEventListener(MODELS_CHANGED_EVENT, onChanged);
+    return () => { alive = false; window.removeEventListener(MODELS_CHANGED_EVENT, onChanged); };
+  }, [open]);
+
+  const { found: live, refreshing, refreshFailed, refresh } = useProviderModels(provider, open, agentId != null ? String(agentId) : null);
 
   // The rail: coding agent CLIs first, then API keys; the agent's own first in its group.
   const providerIds = useMemo(() => {
@@ -116,11 +147,13 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
   }, [providers, agentProvider]);
 
   const models = useMemo(() => {
-    const list = [...(MODELS[provider] || []), ...live];
+    // Built-in models the provider hasn't retired, then the rest of its list.
+    const list = [...currentModels(provider, live), ...live.models];
     if (provider === agentProvider && agentModel) list.unshift(agentModel);
     if (value?.provider === provider && value.model) list.unshift(value.model);
     return Array.from(new Set(list.filter(Boolean)));
   }, [provider, live, agentProvider, agentModel, value]);
+  const labels = useMemo(() => modelLabels(models, live.names), [models, live.names]);
 
   // Agents on a coding agent CLI get it too: a model picked for the CLI goes
   // to it with --model (or -m) on the next turn, which starts a new CLI
@@ -213,7 +246,26 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
                 <span className="truncate text-[11.5px] text-fg-dim">
                   {tr(isHarness(provider) ? 'ui.chatModelPicker.cliSub' : 'ui.chatModelPicker.apiSub')}
                 </span>
+                <button
+                  type="button"
+                  onClick={() => void refresh()}
+                  disabled={refreshing}
+                  aria-label={tr('ui.chatModelPicker.refreshModels')}
+                  title={live.fetched_at
+                    ? tr('ui.chatModelPicker.refreshModelsListedAt', { time: listedTime(live.fetched_at) })
+                    : tr('ui.chatModelPicker.refreshModels')}
+                  className="ml-auto grid h-9 w-9 flex-none place-items-center rounded-md text-fg-dim hover:bg-panel-2 hover:text-fg disabled:opacity-60 md:h-7 md:w-7"
+                >
+                  <svg aria-hidden width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={cn(refreshing && 'animate-spin motion-reduce:animate-none')}>
+                    <path d="M21 12a9 9 0 0 1-15.5 6.2L3 16" /><path d="M3 21v-5h5" /><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8" /><path d="M21 3v5h-5" />
+                  </svg>
+                </button>
               </div>
+              {!refreshing && (refreshFailed || !live.live) && (live.fetched_at ? (
+                <p role="status" className="px-2 pb-1 text-[11.5px] text-fg-dim">{tr('ui.chatModelPicker.savedListShown', { time: listedTime(live.fetched_at) })}</p>
+              ) : (refreshFailed || live.reason) ? (
+                <p role="status" className="px-2 pb-1 text-[11.5px] text-fg-dim">{tr('ui.chatModelPicker.builtInListShown', { reason: live.reason || tr('ui.chatModelPicker.couldNotUpdate') })}</p>
+              ) : null)}
               <div role="listbox" aria-label={tr('ui.chatModelPicker.itemModels', { item: PROVIDER_LABELS[provider] || provider })} className="max-h-56 overflow-y-auto md:max-h-none md:min-h-0 md:flex-1">
                 {models.map((m) => (
                   <button
@@ -221,12 +273,12 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
                     type="button"
                     role="option"
                     aria-selected={isSelected(m)}
-                    aria-label={shortModel(m)}
+                    aria-label={labels[m]}
                     onClick={() => pick({ provider, model: m })}
                     className={cn('flex min-h-11 w-full items-center gap-2.5 rounded-lg px-2 text-left text-[13px] text-fg hover:bg-panel-2 md:min-h-8', isSelected(m) && 'bg-panel-2')}
                   >
                     <ProviderIcon provider={provider} size={14} />
-                    <span className="min-w-0 flex-1 truncate">{shortModel(m)}</span>
+                    <span className="min-w-0 flex-1 truncate">{labels[m]}</span>
                     <span className="hidden max-w-[45%] truncate font-mono text-[11px] text-fg-dim sm:inline" title={m}>{m}</span>
                     {isSelected(m) && <Check />}
                   </button>
