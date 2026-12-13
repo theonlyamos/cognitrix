@@ -19,6 +19,8 @@ export interface LiveModels {
   fetched_at?: string;
   /** The engine couldn't be reached at all (this page's own request failed). */
   failed?: boolean;
+  /** An older list, shown while the engine fetches a new one: ask again shortly. */
+  updating?: boolean;
 }
 
 export const EMPTY_MODELS: LiveModels = { models: [], live: false };
@@ -28,6 +30,12 @@ export const MODELS_CHANGED_EVENT = 'cognitrix:models-changed';
 
 // The engine keeps lists 10 minutes; a page asks again after that, on its own.
 export const MODELS_TTL_MS = 10 * 60 * 1000;
+// A list the engine couldn't get (only the built-in one shows) is asked for
+// again this soon, so opening the picker again never needs a Refresh.
+export const MISSING_TTL_MS = 20 * 1000;
+// While the engine fetches a new list behind an older one, ask this often.
+export const UPDATING_POLL_MS = 1500;
+const UPDATING_MAX_POLLS = 60;
 
 const record = (value: unknown): Record<string, string> =>
   value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, string>) : {};
@@ -36,11 +44,19 @@ const record = (value: unknown): Record<string, string> =>
 export const listKey = (provider: string, agentId?: string | null) => `${provider}|${agentId || ''}`;
 
 let generation = 0;
-const cache = new Map<string, { at: number; gen: number; pending: Promise<LiveModels> }>();
+const cache = new Map<string, { at: number; gen: number; ttl: number; pending: Promise<LiveModels> }>();
 
 function stale(key: string): boolean {
   const hit = cache.get(key);
-  return !hit || Date.now() - hit.at > MODELS_TTL_MS;
+  return !hit || Date.now() - hit.at > hit.ttl;
+}
+
+/** How long an answer stands: a real list 10 minutes, an older one being
+ *  updated not at all, no list (or a saved one) briefly. */
+function ttlFor(found: LiveModels): number {
+  if (found.updating) return 0;
+  if (found.live && !found.failed) return MODELS_TTL_MS;
+  return MISSING_TTL_MS;
 }
 
 function announce(key: string, origin?: number) {
@@ -72,13 +88,16 @@ export function fetchProviderModels(
       retired: record(r.data?.retired),
       complete: Boolean(r.data?.complete),
       fetched_at: r.data?.fetched_at,
+      updating: Boolean(r.data?.updating),
     }))
     .catch((): LiveModels => {
       // Only the latest request may drop the entry: an older failure leaves a newer one be.
       if (cache.get(key)?.gen === gen) cache.delete(key);
       return { ...EMPTY_MODELS, failed: true };
     });
-  cache.set(key, { at: Date.now(), gen, pending });
+  const entry = { at: Date.now(), gen, ttl: MODELS_TTL_MS, pending };
+  cache.set(key, entry);
+  void pending.then((found) => { entry.ttl = ttlFor(found); });
   if (opts.refresh) void pending.then(() => announce(key, opts.origin));
   return pending;
 }
@@ -125,8 +144,10 @@ export function useProviderModels(provider: string, active = true, agentId?: str
   const apply = useCallback((forKey: string, ticket: number, next: LiveModels, keepOnFailure: boolean) => {
     if (ticket !== latest.current || forKey !== current.current) return;
     setState((prev) => {
-      // The engine itself unreachable: keep what was shown for this same list.
-      if (next.failed && keepOnFailure && prev.key === forKey && prev.found.models.length > 0) return prev;
+      // The engine (or the provider) gave no list this time: keep the one
+      // shown for this same list rather than drop to the built-in one.
+      if ((next.failed || (!next.live && next.models.length === 0)) && keepOnFailure
+          && prev.key === forKey && prev.found.models.length > 0) return prev;
       return { key: forKey, found: next };
     });
   }, []);
@@ -134,9 +155,20 @@ export function useProviderModels(provider: string, active = true, agentId?: str
   useEffect(() => {
     if (!active || !provider) return;
     let alive = true;
+    let polls = 0;
+    let poll: number | undefined;
     const load = () => {
       const ticket = ++latest.current;
-      void fetchProviderModels(provider, { agentId }).then((r) => { if (alive) apply(key, ticket, r, true); });
+      void fetchProviderModels(provider, { agentId }).then((r) => {
+        if (!alive) return;
+        apply(key, ticket, r, true);
+        // An older list came first: ask again until the new one is in.
+        window.clearTimeout(poll);
+        if (r.updating && ticket === latest.current && polls < UPDATING_MAX_POLLS) {
+          polls += 1;
+          poll = window.setTimeout(load, UPDATING_POLL_MS);
+        }
+      });
     };
     setState((prev) => (prev.key === key ? prev : { key, found: EMPTY_MODELS }));
     setRefreshFailed(null);
@@ -156,6 +188,7 @@ export function useProviderModels(provider: string, active = true, agentId?: str
     document.addEventListener('visibilitychange', onBack);
     return () => {
       alive = false;
+      window.clearTimeout(poll);
       window.clearInterval(timer);
       window.removeEventListener(MODELS_CHANGED_EVENT, onChanged);
       window.removeEventListener('focus', onBack);

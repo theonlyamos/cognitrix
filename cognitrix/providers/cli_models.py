@@ -30,7 +30,9 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-TIMEOUT = 30
+# A first run can be slow (an update check, a virus scan on Windows); pickers
+# show the last list meanwhile, so waiting longer costs nothing.
+TIMEOUT = 60
 
 
 class NotListed(RuntimeError):

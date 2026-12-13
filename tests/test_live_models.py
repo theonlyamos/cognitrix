@@ -25,6 +25,8 @@ CHANGED: list = []
 def fresh(tmp_path, monkeypatch):
     monkeypatch.setattr(live_models, '_cache_dir', lambda: tmp_path / 'model-lists')
     monkeypatch.setattr(live_models, '_memory', {})
+    monkeypatch.setattr(live_models, '_failed', {})
+    monkeypatch.setattr(live_models, '_inflight', {})
     monkeypatch.setattr(live_models, '_config', config_for)
     KEYS.clear()
     CHANGED.clear()
@@ -472,20 +474,127 @@ def test_cli_identity_follows_the_sign_in(tmp_path, monkeypatch):
     assert live_models.get('codex')[0].models == ['m1']
     live_models._memory.clear()
     assert live_models.get('codex')[0].models == ['m1']  # saved, same sign-in
-    # Another account (or a sign-out): another list, never the first one's.
+    # Another account (or the CLI rewriting its sign-in on a token refresh):
+    # the last list is shown, marked as updating, while the new one comes.
     (home / 'auth.json').write_text('{"account": "bb"}')
-    assert live_models.get('codex')[0].models == ['m2']
+    shown, live = live_models.get('codex')
+    assert shown.models == ['m1'] and shown.updating and live
+    assert settle(lambda: live_models.get('codex')[0]).models == ['m2']
+    assert live_models.get('codex')[0].updating is False
     (home / 'auth.json').unlink()
     monkeypatch.setattr(cli_models, 'fetch', lambda key: (_ for _ in ()).throw(cli_models.NotListed('signed out')))
     with pytest.raises(cli_models.NotListed):
         live_models.get('codex', refresh=True)
 
 
-def test_cli_with_unknown_sign_in_is_never_saved(tmp_path, monkeypatch):
+def test_cli_with_unknown_sign_in_is_saved_too(tmp_path, monkeypatch):
+    (tmp_path / 'agy').write_text('x')
     monkeypatch.setattr(cli_models, 'program', lambda key: str(tmp_path / 'agy'))
     monkeypatch.setattr(cli_models, 'fetch', lambda key: live_models.ModelList(models=['gemini-x-high']))
     live_models.get('antigravity-cli')
-    assert not list((tmp_path / 'model-lists').glob('*')) if (tmp_path / 'model-lists').exists() else True
+    live_models._memory.clear()
+    monkeypatch.setattr(cli_models, 'fetch', lambda key: (_ for _ in ()).throw(cli_models.NotListed('slow')))
+    # A restart still has it, even when the CLI can't answer.
+    found, live = live_models.get('antigravity-cli', refresh=True)
+    assert found.models == ['gemini-x-high'] and not live
+
+
+def settle(ask, tries=100):
+    """Ask until the answer is no longer an older list being updated."""
+    for _ in range(tries):
+        found = ask()
+        if not found.updating:
+            return found
+        time.sleep(0.02)
+    raise AssertionError('still updating')
+
+
+def test_an_old_list_comes_back_at_once_while_a_new_one_is_fetched(monkeypatch):
+    gate = threading.Event()
+    calls = []
+
+    def fake_fetch(t):
+        calls.append(t.provider)
+        if len(calls) > 1:
+            gate.wait(5)
+        return live_models.ModelList(models=[f'm{len(calls)}'])
+
+    monkeypatch.setattr(live_models, 'fetch', fake_fetch)
+    assert live_models.get('openai')[0].models == ['m1']
+    # Ten minutes on: the picker gets the old list straight away, not an empty wait.
+    monkeypatch.setattr(live_models, 'TTL', 0)
+    for _ in range(3):
+        shown, live = live_models.get('openai')
+        assert shown.models == ['m1'] and shown.updating and live
+        assert shown.public(live=live)['updating'] is True
+    assert calls == ['openai', 'openai']  # one background fetch, shared
+    # A Refresh meanwhile joins that same fetch.
+    gate.set()
+    assert live_models.get('openai', refresh=True)[0].models == ['m2']
+    assert calls == ['openai', 'openai']
+    # The kept list is not marked as updating.
+    assert not live_models._memory[next(iter(live_models._memory))][1].updating
+
+
+def test_a_failed_background_fetch_shows_the_old_list_as_old(monkeypatch):
+    monkeypatch.setattr(live_models, 'fetch', lambda t: live_models.ModelList(models=['a']))
+    live_models.get('openai')
+    monkeypatch.setattr(live_models, 'TTL', 0)
+    calls = []
+
+    def down(t):
+        calls.append(1)
+        raise httpx.ConnectError('down')
+
+    monkeypatch.setattr(live_models, 'fetch', down)
+    assert live_models.get('openai')[0].updating
+    found = settle(lambda: live_models.get('openai')[0])
+    shown, live = live_models.get('openai')
+    assert found.models == shown.models == ['a'] and not live and not shown.updating
+    assert calls == [1]  # no new try every time it's asked
+
+
+def test_a_cli_that_fails_leaves_no_other_sign_ins_list(tmp_path, monkeypatch):
+    home = tmp_path / 'codex-home'
+    home.mkdir()
+    monkeypatch.setenv('CODEX_HOME', str(home))
+    (tmp_path / 'codex').write_text('x')
+    monkeypatch.setattr(cli_models, 'program', lambda key: str(tmp_path / 'codex'))
+    monkeypatch.setattr(cli_models, 'fetch', lambda key: live_models.ModelList(models=['m1']))
+    (home / 'auth.json').write_text('{"account": "a"}')
+    live_models.get('codex')
+    (home / 'auth.json').write_text('{"account": "bb"}')
+    monkeypatch.setattr(cli_models, 'fetch', lambda key: (_ for _ in ()).throw(cli_models.NotListed('signed out')))
+    assert live_models.get('codex')[0].updating
+    for _ in range(100):
+        try:
+            found = live_models.get('codex')[0]
+        except cli_models.NotListed:
+            break
+        assert found.updating
+        time.sleep(0.02)
+    else:
+        pytest.fail('the other sign-in\'s list stayed')
+
+
+def test_a_cli_rewriting_its_sign_in_while_listing_keeps_the_list(tmp_path, monkeypatch):
+    home = tmp_path / 'codex-home'
+    home.mkdir()
+    monkeypatch.setenv('CODEX_HOME', str(home))
+    (tmp_path / 'codex').write_text('x')
+    monkeypatch.setattr(cli_models, 'program', lambda key: str(tmp_path / 'codex'))
+    (home / 'auth.json').write_text('{"token": "a"}')
+    calls = []
+
+    def fake_fetch(key):
+        calls.append(key)
+        (home / 'auth.json').write_text('{"token": "refreshed"}')  # as Codex does
+        return live_models.ModelList(models=['m1'])
+
+    monkeypatch.setattr(cli_models, 'fetch', fake_fetch)
+    live_models.get('codex')
+    found, live = live_models.get('codex')
+    assert found.models == ['m1'] and live and not found.updating and calls == ['codex']
 
 
 def test_cli_not_installed_falls_back(monkeypatch):

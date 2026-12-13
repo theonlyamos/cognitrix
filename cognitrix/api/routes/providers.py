@@ -332,7 +332,9 @@ async def _plan_models(refresh: bool) -> dict[str, Any]:
         models = [m['slug'] for m in await chatgpt_plan.list_models()]
     except Exception:  # noqa: BLE001 - the picker falls back to its own list
         logging.getLogger(__name__).info('Listing ChatGPT plan models failed', exc_info=True)
-        return {'models': [], 'live': False, 'reason': "Couldn't list your ChatGPT plan's models"}
+        # The last list stands (it's still the plan's), only marked as old.
+        return {'models': cached[1] if cached else [], 'live': False,
+                'reason': "Couldn't list your ChatGPT plan's models"}
     _models_cache['chatgpt'] = (time.monotonic(), models)
     return {'models': models, 'live': True}
 
