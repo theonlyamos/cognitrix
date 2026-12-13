@@ -81,28 +81,114 @@ def _sign_in_files(key: str) -> tuple[list[Path], bool]:
     return [], False
 
 
-def _stamp(path: Path) -> str:
+# Keys a CLI rewrites on its own (token renewals, timestamps): left out, so
+# a renewal is the same account. Matched on the lowercased key.
+_VOLATILE = re.compile(r'token|access|refresh|expir|nonce|last_|_at$|^at$|updated|timestamp|session|cache')
+# Per file name, the settings that decide which models a CLI offers. Other
+# settings (trusted folders, notices, history) don't change the list.
+_SETTINGS = {
+    'config.toml': ('model_provider', 'model_providers', 'profile', 'profiles', 'preferred_auth_method',
+                    'forced_login_method', 'forced_chatgpt_workspace_id', 'chatgpt_base_url', 'oss_provider'),
+    'opencode.json': ('provider', 'enabled_providers', 'disabled_providers', 'model'),
+    'opencode.jsonc': ('provider', 'enabled_providers', 'disabled_providers', 'model'),
+    'config.json': ('logged_in_users', 'last_logged_in_user', 'staff', 'model'),
+}
+
+
+def _jwt_subject(value: str) -> str | None:
+    """A JWT's issuer and subject (who it is for), or None when not a JWT."""
+    parts = value.split('.')
+    if len(parts) != 3 or len(value) < 40:
+        return None
     try:
-        st = path.stat()
-        return f'{path}:{st.st_mtime_ns}:{st.st_size}'
+        import base64
+
+        payload = parts[1] + '=' * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload))
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(claims, dict):
+        return None
+    auth = claims.get('https://api.openai.com/auth')
+    account = auth.get('chatgpt_account_id') if isinstance(auth, dict) else None
+    return f"jwt:{claims.get('iss', '')}:{claims.get('sub', '')}:{account or ''}"
+
+
+def _steady(value: Any) -> Any:
+    """``value`` without what a renewal changes; JWTs become who they're for."""
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            name = str(k).lower()
+            if isinstance(v, str) and _jwt_subject(v):
+                out[k] = _jwt_subject(v)
+            elif _VOLATILE.search(name) and not isinstance(v, dict | list):
+                continue
+            else:
+                out[k] = _steady(v)
+        return out
+    if isinstance(value, list):
+        return [_steady(v) for v in value]
+    if isinstance(value, str):
+        return _jwt_subject(value) or value
+    return value
+
+
+def _strip_jsonc(text: str) -> str:
+    return re.sub(r'^\s*//.*$', '', text, flags=re.MULTILINE)
+
+
+def _account_view(path: Path) -> str:
+    """What in ``path`` says which account and setup a list is for: a hash of
+    it, with token renewals and unrelated settings left out (the whole file
+    when it can't be read as JSON or TOML)."""
+    import hashlib
+
+    try:
+        raw = path.read_bytes()
     except OSError:
-        return f'{path}:none'
+        # The same as a file with nothing that matters in it.
+        raw = b'{}' if path.suffix != '.toml' else b''
+    data: Any = None
+    try:
+        text = raw.decode('utf-8')
+        if path.suffix == '.toml':
+            import tomllib
+
+            data = tomllib.loads(text)
+        elif path.suffix in ('.json', '.jsonc'):
+            data = json.loads(_strip_jsonc(text) if path.suffix == '.jsonc' else text)
+    except (ValueError, UnicodeDecodeError):
+        data = None
+    if isinstance(data, dict):
+        keep = _SETTINGS.get(path.name)
+        if keep and path.name != 'auth.json':
+            data = {k: v for k, v in data.items() if k in keep}
+        body = json.dumps(_steady(data), sort_keys=True, default=str).encode()
+    else:
+        body = raw
+    return f'{path}:{hashlib.sha256(body).hexdigest()}'
 
 
 def identity(key: str) -> tuple[str, bool]:
-    """(what the list depends on, whether it may be saved on disk). Only file
-    names, times and sizes, plus OpenCode's provider key variables (hashed by
-    the caller, never saved as is)."""
+    """(which install, account and setup a list is for; whether that account
+    can be told apart at all). Token renewals and the CLI's own bookkeeping
+    leave it the same; another account, profile or provider setup changes it.
+    Only hashes, plus OpenCode's provider key variables (hashed by the
+    caller, never saved as is)."""
+    import hashlib
+
     path = program(key)
-    parts = [_stamp(Path(path))]
+    parts = [str(Path(path).resolve())]
     files, known = _sign_in_files(key)
-    parts += [_stamp(f) for f in files]
+    parts += [_account_view(f) for f in files]
     if key == 'opencode':
         # OpenCode also lists the providers whose keys are in its environment.
         from cognitrix.common.shell import child_env
 
         env = child_env()
-        parts += sorted(f'{k}={v}' for k, v in env.items() if k.endswith(('_API_KEY', '_TOKEN')))
+        parts += sorted(f'{k}={hashlib.sha256(v.encode()).hexdigest()}' for k, v in env.items()
+                        if k.endswith(('_API_KEY', '_TOKEN')))
     return '\n'.join(parts), known
 
 

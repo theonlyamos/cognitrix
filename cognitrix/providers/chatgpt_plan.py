@@ -196,6 +196,15 @@ def _session() -> dict[str, Any] | None:
     return session if isinstance(session, dict) and session.get('access_token') else None
 
 
+def session_key() -> str:
+    """Which plan is connected now (its account and owner), '' when none.
+    Not a secret; changes on a sign-out, an expired session or another account."""
+    session = _session()
+    if not session:
+        return ''
+    return f"{session.get('subject') or ''}|{session.get('owner_id') or ''}|{session.get('client_id') or ''}"
+
+
 def status() -> dict[str, Any]:
     """What Settings shows. Never a token."""
     data = _read()

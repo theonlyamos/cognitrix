@@ -21,6 +21,9 @@ export interface LiveModels {
   failed?: boolean;
   /** An older list, shown while the engine fetches a new one: ask again shortly. */
   updating?: boolean;
+  /** It may be another sign-in's list (a CLI's previous account): shown, but
+   *  never used to hide models, and never kept if its replacement fails. */
+  provisional?: boolean;
 }
 
 export const EMPTY_MODELS: LiveModels = { models: [], live: false };
@@ -44,6 +47,9 @@ const record = (value: unknown): Record<string, string> =>
 export const listKey = (provider: string, agentId?: string | null) => `${provider}|${agentId || ''}`;
 
 let generation = 0;
+// Moves on whenever keys or addresses change (clearModelCache): a list shown
+// before that may not be the new settings' list.
+let settingsGen = 0;
 const cache = new Map<string, { at: number; gen: number; ttl: number; pending: Promise<LiveModels> }>();
 
 function stale(key: string): boolean {
@@ -89,6 +95,7 @@ export function fetchProviderModels(
       complete: Boolean(r.data?.complete),
       fetched_at: r.data?.fetched_at,
       updating: Boolean(r.data?.updating),
+      provisional: Boolean(r.data?.provisional),
     }))
     .catch((): LiveModels => {
       // Only the latest request may drop the entry: an older failure leaves a newer one be.
@@ -106,6 +113,7 @@ export function fetchProviderModels(
  *  address change: open pickers ask again. */
 export function clearModelCache() {
   generation += 1;
+  settingsGen += 1;
   cache.clear();
   announce('*');
 }
@@ -117,9 +125,10 @@ export function clearModelCache() {
  */
 export function currentModels(provider: string, found: LiveModels, keep: string[] = []): string[] {
   const builtIn = MODELS[provider] || [];
-  const retired = found.retired || {};
+  // Another account's list says nothing about what this one has.
+  const retired = found.provisional ? {} : found.retired || {};
   const listed = new Set(found.models);
-  const checkListed = Boolean(found.complete);
+  const checkListed = Boolean(found.complete) && !found.provisional;
   return builtIn.filter((m) => keep.includes(m) || (!(m in retired) && (!checkListed || listed.has(m))));
 }
 
@@ -132,7 +141,8 @@ export function currentModels(provider: string, found: LiveModels, keep: string[
  */
 export function useProviderModels(provider: string, active = true, agentId?: string | null) {
   const key = listKey(provider, agentId);
-  const [state, setState] = useState<{ key: string; found: LiveModels }>({ key, found: EMPTY_MODELS });
+  // gen: which settings the shown list belongs to (settingsGen).
+  const [state, setState] = useState<{ key: string; gen: number; found: LiveModels }>({ key, gen: settingsGen, found: EMPTY_MODELS });
   const [refreshing, setRefreshing] = useState<string | null>(null);
   const [refreshFailed, setRefreshFailed] = useState<string | null>(null);
   const latest = useRef(0);
@@ -140,43 +150,65 @@ export function useProviderModels(provider: string, active = true, agentId?: str
   if (!me.current) me.current = ++pickers;
   const current = useRef(key);
   current.current = key;
+  // The one follow-up ask while an older list is shown, and how many this round.
+  const poll = useRef<number | undefined>(undefined);
+  const polls = useRef(0);
+  // A Refresh in progress owns the next step: timers and other asks wait.
+  const busy = useRef(false);
 
-  const apply = useCallback((forKey: string, ticket: number, next: LiveModels, keepOnFailure: boolean) => {
+  const apply = useCallback((forKey: string, ticket: number, next: LiveModels) => {
     if (ticket !== latest.current || forKey !== current.current) return;
+    const gen = settingsGen;
     setState((prev) => {
-      // The engine (or the provider) gave no list this time: keep the one
-      // shown for this same list rather than drop to the built-in one.
-      if ((next.failed || (!next.live && next.models.length === 0)) && keepOnFailure
-          && prev.key === forKey && prev.found.models.length > 0) return prev;
-      return { key: forKey, found: next };
+      // No list this time (the engine or provider unreachable): keep what was
+      // shown for this same list and these same settings, unless it may be
+      // another account's. A dated saved list is an answer, not a gap.
+      const missing = next.failed || (!next.live && next.models.length === 0 && !next.fetched_at);
+      if (missing && prev.key === forKey && prev.gen === gen && prev.found.models.length > 0 && !prev.found.provisional) {
+        return prev.found.updating ? { ...prev, found: { ...prev.found, updating: false } } : prev;
+      }
+      return { key: forKey, gen, found: next };
+    });
+  }, []);
+
+  /** Stop waiting on an update: what's shown is what there is. */
+  const settle = useCallback((forKey: string) => {
+    setState((prev) => {
+      if (prev.key !== forKey || !prev.found.updating) return prev;
+      // Another account's list never stays once its replacement isn't coming.
+      if (prev.found.provisional) return { ...prev, found: EMPTY_MODELS };
+      return { ...prev, found: { ...prev.found, updating: false } };
     });
   }, []);
 
   useEffect(() => {
     if (!active || !provider) return;
     let alive = true;
-    let polls = 0;
-    let poll: number | undefined;
+    polls.current = 0;
+    const stopPoll = () => { window.clearTimeout(poll.current); poll.current = undefined; };
     const load = () => {
+      if (busy.current) return;
+      stopPoll();
       const ticket = ++latest.current;
       void fetchProviderModels(provider, { agentId }).then((r) => {
-        if (!alive) return;
-        apply(key, ticket, r, true);
-        // An older list came first: ask again until the new one is in.
-        window.clearTimeout(poll);
-        if (r.updating && ticket === latest.current && polls < UPDATING_MAX_POLLS) {
-          polls += 1;
-          poll = window.setTimeout(load, UPDATING_POLL_MS);
-        }
+        // Superseded (or closed): a newer ask owns the list and its timer.
+        if (!alive || ticket !== latest.current) return;
+        apply(key, ticket, r);
+        const waiting = r.updating || (r.failed && polls.current > 0);
+        if (!waiting) { polls.current = 0; return; }
+        if (polls.current >= UPDATING_MAX_POLLS) { polls.current = 0; settle(key); return; }
+        polls.current += 1;
+        poll.current = window.setTimeout(() => { if (alive && ticket === latest.current) load(); }, UPDATING_POLL_MS);
       });
     };
-    setState((prev) => (prev.key === key ? prev : { key, found: EMPTY_MODELS }));
+    setState((prev) => (prev.key === key ? prev : { key, gen: settingsGen, found: EMPTY_MODELS }));
     setRefreshFailed(null);
     load();
     const onChanged = (e: Event) => {
       const detail = (e as CustomEvent<{ key: string; origin?: number }>).detail;
       // The picker that refreshed already has the answer.
       if (detail?.origin === me.current) return;
+      if (detail?.key === '*') polls.current = 0;
       if (detail?.key === key || detail?.key === '*') load();
     };
     const onBack = () => {
@@ -188,28 +220,37 @@ export function useProviderModels(provider: string, active = true, agentId?: str
     document.addEventListener('visibilitychange', onBack);
     return () => {
       alive = false;
-      window.clearTimeout(poll);
+      stopPoll();
+      polls.current = 0;
       window.clearInterval(timer);
       window.removeEventListener(MODELS_CHANGED_EVENT, onChanged);
       window.removeEventListener('focus', onBack);
       document.removeEventListener('visibilitychange', onBack);
     };
-  }, [key, provider, agentId, active, apply]);
+  }, [key, provider, agentId, active, apply, settle]);
 
   const refresh = useCallback(async () => {
     if (!provider) return;
     const forKey = key;
+    busy.current = true;
+    window.clearTimeout(poll.current);
+    poll.current = undefined;
+    polls.current = 0;
     const ticket = ++latest.current;
     setRefreshing(forKey);
     setRefreshFailed(null);
     try {
       const next = await fetchProviderModels(provider, { refresh: true, agentId, origin: me.current });
-      apply(forKey, ticket, next, true);
-      if (ticket === latest.current && forKey === current.current && (next.failed || !next.live)) setRefreshFailed(forKey);
+      apply(forKey, ticket, next);
+      if (ticket === latest.current && forKey === current.current && (next.failed || !next.live)) {
+        setRefreshFailed(forKey);
+        settle(forKey);
+      }
     } finally {
+      busy.current = false;
       setRefreshing((r) => (r === forKey ? null : r));
     }
-  }, [key, provider, agentId, apply]);
+  }, [key, provider, agentId, apply, settle]);
 
   const found = state.key === key ? state.found : EMPTY_MODELS;
   return { found, refreshing: refreshing === key, refreshFailed: refreshFailed === key, refresh };
