@@ -26,6 +26,9 @@ class Project(Model):
     folders: list[dict[str, Any]] = Field(default_factory=list)
     """Working folders new chats start with ({path, access, name, primary}),
     on this server or in the sandbox."""
+    repos: list[dict[str, Any]] = Field(default_factory=list)
+    """GitHub repositories agents work on ({repo: 'owner/name', branch,
+    default_branch, private, can_push}); see projects/repos.py."""
     knowledge: list[str] = Field(default_factory=list)
     """Knowledge collection ids every agent in the project can search."""
     computer: str = ''
@@ -50,7 +53,7 @@ class Project(Model):
     def _text(cls, value):
         return '' if value is None else str(value)
 
-    @field_validator('agents', 'knowledge', 'pc_folders', 'folders', mode='before')
+    @field_validator('agents', 'knowledge', 'pc_folders', 'folders', 'repos', mode='before')
     @classmethod
     def _list(cls, value):
         if value in (None, ''):
