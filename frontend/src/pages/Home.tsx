@@ -983,6 +983,16 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       .catch(() => {});
     return () => { cancelled = true; };
   }, [activeSessionId]);
+  // Read it again when a turn ends: a new chat's first message saves the pick
+  // made before it, and an agent can switch it during a turn.
+  useEffect(() => {
+    if (busy || !activeSessionId) return;
+    let cancelled = false;
+    getChatSandbox(activeSessionId)
+      .then((v) => { if (!cancelled && activeRef.current === activeSessionId) setChatSandboxState(v); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [busy, activeSessionId]);
   // Code runs in the sandbox unless the agent is set to use this computer.
   const pickedAgent = agents.find((a) => a.id === agentId);
   const agentSandboxDefault = !!pickedAgent && (!!pickedAgent.run_in_sandbox || (!pickedAgent.code_on_my_computer && sandboxOn));

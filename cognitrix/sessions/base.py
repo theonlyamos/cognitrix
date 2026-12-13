@@ -1,5 +1,6 @@
 import asyncio
 import contextvars
+import copy
 import json
 import logging
 import re
@@ -26,6 +27,10 @@ if TYPE_CHECKING:
     from cognitrix.teams.base import Team
 
 logger = logging.getLogger('cognitrix.log')
+
+# A chat's own choices, picked in the chat box or by an agent and saved on their own
+# (sessions/base.py Session.save keeps a newer stored value over a stale copy).
+CHAT_CHOICES = ('computer', 'run_in_sandbox', 'folders')
 
 # The chat whose turn is running, so a tool that changes one of its fields
 # (Manage Paired Computers 'use') changes the copy the turn saves at its end too.
@@ -720,6 +725,7 @@ class Session(Model):
         from cognitrix.devices import chat_merge
 
         object.__setattr__(self, '_saved_runs_on', self.runs_on)
+        self._remember_choices()
         if chat_merge.active():
             # The messages this copy started from (devices/chat_merge.py):
             # a save keeps stored messages it never saw. Kept outside the
@@ -740,11 +746,15 @@ class Session(Model):
                 merged = chat_merge.keep_arrived(stored.chat, list(self.chat or []), seen)
                 if merged is not None:
                     self.chat = merged
+        keep = self._unchanged_choices() if getattr(self, 'id', None) else set()
         if chat_merge.active() and self.id is not None:
-            await self._save_synced_checkpoint()
+            await self._save_synced_checkpoint(keep)
+        elif keep:
+            await self._save_keeping(keep)
         else:
             await super().save()
         object.__setattr__(self, '_saved_runs_on', self.runs_on)
+        self._remember_choices(skip=keep)
         if chat_merge.active():
             object.__setattr__(self, '_chat_seen', chat_merge.seen_hashes(self.chat))
         from cognitrix.sessions import index as chat_index
@@ -752,7 +762,47 @@ class Session(Model):
         await chat_index.record(self)
         return self
 
-    async def _save_synced_checkpoint(self) -> None:
+    def _remember_choices(self, skip: set[str] | frozenset[str] = frozenset()) -> None:
+        """What this copy holds of the chat's own choices (computer, sandbox,
+        folders), as loaded or last saved. A save leaves out the ones this copy
+        never changed, so a turn that loaded the chat before the person picked
+        another computer doesn't put the old one back when it ends."""
+        saved = dict(self.__dict__.get('_saved_choices') or {})
+        for field in CHAT_CHOICES:
+            if field not in skip:
+                saved[field] = copy.deepcopy(getattr(self, field, None))
+        object.__setattr__(self, '_saved_choices', saved)
+
+    async def save_choices(self) -> None:
+        """Save the chat's own choices this copy changed (computer, sandbox,
+        folders), and only those."""
+        changed = {field: getattr(self, field, None) for field in CHAT_CHOICES
+                   if field not in self._unchanged_choices()}
+        if not changed or not getattr(self, 'id', None):
+            return
+        await type(self).update_one({'id': str(self.id)}, changed)
+        self._remember_choices()
+
+    def _unchanged_choices(self) -> set[str]:
+        saved = self.__dict__.get('_saved_choices')
+        if saved is None:
+            return set()
+        return {field for field in CHAT_CHOICES if field in saved and getattr(self, field, None) == saved[field]}
+
+    async def _save_keeping(self, keep: set[str]) -> None:
+        """Save every field but ``keep``, which stay as stored (the chat box or
+        an agent may have changed them since this copy loaded). This turn goes
+        on with what it had: a new pick counts from the next one."""
+        await self._run_hooks('before_save')
+        self.compute_fields()
+        self.validate_fields()
+        self.updated_at = datetime.now()
+        data = self._prepare_data(self.model_dump(exclude=set(keep)))
+        await self._db().update_many(self.table_name(), {'id': self.id}, data, upsert=True,
+                                     on_insert=self._prepare_data({field: getattr(self, field) for field in keep}))
+        await self._run_hooks('after_save')
+
+    async def _save_synced_checkpoint(self, keep: set[str] | frozenset[str] = frozenset()) -> None:
         """Save this turn without replacing a newer device choice or heartbeat."""
         # odbms Model.save writes every field. Keep its hooks and validation
         # for a checkpoint whose UPDATE must exclude independently written fields.
@@ -763,7 +813,9 @@ class Session(Model):
         preserve = {'turn_on', 'turn_at'}
         if self.runs_on == self.__dict__.get('_saved_runs_on'):
             preserve.add('runs_on')
-        data = self._prepare_data(self.model_dump(exclude=preserve))
+        # The chat's own choices this copy never changed are left as stored, and
+        # not read back: this turn goes on with what it had.
+        data = self._prepare_data(self.model_dump(exclude=preserve | set(keep)))
         db = self._db()
         where = {'id': self.id}
         async with db.transaction():
@@ -773,7 +825,8 @@ class Session(Model):
             # once ("database is locked") if device sync wrote in between. The id
             # matches one row, so the UPDATE is the same.
             await db.update_many(self.table_name(), where, data, upsert=True,
-                                 on_insert={field: getattr(self, field) for field in preserve})
+                                 on_insert={**{field: getattr(self, field) for field in preserve},
+                                            **self._prepare_data({field: getattr(self, field) for field in keep})})
             stored = await db.find_one(self.table_name(), where, projection=sorted(preserve))
             for field in preserve:
                 setattr(self, field, stored[field])
