@@ -618,7 +618,9 @@ async def update_project(project: str, name: str | None = None, description: str
 @tool(category=CATEGORY, retryable=False, max_attempts=1, approval_mode='always')
 async def delete_project(project: str, delete_chats: bool = False) -> ToolOutcome:
     """Delete a project for good. Its chats and tasks stay (taken out of the project) unless delete_chats is
-    true; its project memories are removed. The person is asked first. To only hide it, archive it with Update
+    true; its project memories are removed. Its GitHub repository checkouts on this computer are removed, except
+    ones with changes or commits not pushed to GitHub, which are kept aside (the result says where): push work
+    you want in a pull request first. The person is asked first. To only hide it, archive it with Update
     Project instead.
 
     :param project: The project's id or its full name (part of a name is not enough to delete).
@@ -632,12 +634,15 @@ async def delete_project(project: str, delete_chats: bool = False) -> ToolOutcom
         from cognitrix.sessions.index import ChatIndex
 
         affected = [e.session_id for e in await ChatIndex.find({'project_id': str(row.id)}) or []]
-        touched = await store.delete(row, delete_chats=delete_chats)
+        report: dict[str, Any] = {}
+        touched = await store.delete(row, delete_chats=delete_chats, report=report)
         await _refresh_index(affected)
     except Exception as exc:  # noqa: BLE001
         return _failure(exc)
     what = f'deleted its {touched} chats' if delete_chats else f'kept its {touched} chats outside any project'
-    return ToolOutcome.success(f'Deleted the project "{row.name}" and {what}.')
+    kept = (f" Repository checkouts with work not on GitHub were kept in {report['kept_repos']}."
+            if report.get('kept_repos') else '')
+    return ToolOutcome.success(f'Deleted the project "{row.name}" and {what}.{kept}')
 
 
 @tool(category=CATEGORY, retryable=False, max_attempts=1)

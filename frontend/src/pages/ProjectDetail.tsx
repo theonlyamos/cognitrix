@@ -21,7 +21,7 @@ import { useChatChanges } from '@/lib/fileChanges';
 import { useLiveRefresh } from '@/lib/useLiveRefresh';
 import { tr, trn } from '@/lib/i18n';
 import {
-  computerLabel, deleteProject, getProject, listProjects, moveChatToProject, newProjectChatHref, projectChanges, projectSwatch,
+  adoptUntouched, changedFields, computerLabel, deleteProject, getProject, listProjects, moveChatToProject, newProjectChatHref, projectChanges, projectSwatch, settingsOf,
   updateProject, waitingText, type Project, type ProjectChanges, type ProjectChat, type ProjectInput, type ProjectWaiting,
 } from '@/lib/projects';
 import { cn } from '@/lib/utils';
@@ -810,23 +810,37 @@ const SETTINGS_SECTIONS: { id: FieldsSection; label: () => string }[] = [
 function SettingsTab({ project, options, onSaved, onDeleted }: {
   project: Project; options: Options; onSaved: (p: Project) => void; onDeleted: () => void;
 }) {
-  const initial = (): ProjectInput => ({
-    name: project.name, description: project.description, instructions: project.instructions, color: project.color ?? '',
-    agents: project.agents, folders: project.folders, repos: project.repos ?? [], knowledge: project.knowledge, computer: project.computer ?? '',
-    pc_folders: project.pc_folders, use_account_memory: project.use_account_memory, watch_prs: project.watch_prs ?? true,
-  });
-  const [value, setValue] = useState<ProjectInput>(initial);
+  // `base` is the project as last seen from the server. Only fields edited here
+  // are sent, so a save never undoes what an agent or another tab changed
+  // meanwhile, and fields not edited follow the server when the project reloads.
+  const [base, setBase] = useState<ProjectInput>(() => settingsOf(project));
+  const [value, setValue] = useState<ProjectInput>(base);
   const [busy, setBusy] = useState(false);
   // 'saved' shows only until the next edit; a failed save's message stays until the next try.
   const [note, setNote] = useState<{ kind: 'saved' | 'error'; text: string } | null>(null);
   const [at, setAt] = useState<string>('general');
   const keep = (p: Project) => onSaved({ ...project, ...p, chats: project.chats, tasks: project.tasks, waiting: project.waiting });
-  const dirty = JSON.stringify(value) !== JSON.stringify(initial());
+  const baseRef = useRef(base);
+  useEffect(() => {
+    const fresh = settingsOf(project);
+    const old = baseRef.current;
+    if (JSON.stringify(old) === JSON.stringify(fresh)) return;
+    baseRef.current = fresh;
+    setBase(fresh);
+    setValue((v) => adoptUntouched(v, old, fresh));
+  }, [project]);
+  const changed = changedFields(value, base);
+  const dirty = Object.keys(changed).length > 0;
   const save = async () => {
     setBusy(true);
     setNote(null);
     try {
-      keep(await updateProject(project.id, value));
+      const saved = await updateProject(project.id, changed);
+      const fresh = settingsOf({ ...project, ...saved });
+      baseRef.current = fresh;
+      setBase(fresh);
+      setValue(fresh);
+      keep(saved);
       setNote({ kind: 'saved', text: tr('ui.projects.saved') });
     } catch (e) {
       setNote({ kind: 'error', text: errorMessage(e) });
@@ -835,7 +849,9 @@ function SettingsTab({ project, options, onSaved, onDeleted }: {
     }
   };
   const remove = async () => {
-    if (!window.confirm(tr('ui.projects.deleteConfirm', { name: project.name }))) return;
+    const ask = tr('ui.projects.deleteConfirm', { name: project.name })
+      + ((project.repos ?? []).length ? `\n\n${tr('ui.projects.deleteConfirmRepos')}` : '');
+    if (!window.confirm(ask)) return;
     await deleteProject(project.id);
     onDeleted();
   };
@@ -872,7 +888,7 @@ function SettingsTab({ project, options, onSaved, onDeleted }: {
         </section>
         <div className="sticky bottom-3 z-10 flex flex-wrap items-center gap-2 rounded-xl border border-line bg-panel/95 px-3.5 py-2.5 shadow-panel backdrop-blur">
           <span role="status" className="min-w-0 flex-1 truncate text-[12.5px] text-fg-dim">{note?.kind === 'error' ? note.text : dirty ? tr('ui.projects.unsaved') : note?.text || tr('ui.projects.allSaved')}</span>
-          <Button size="sm" variant="outline" disabled={!dirty} onClick={() => { setValue(initial()); setNote(null); }}>{tr('ui.projects.reset')}</Button>
+          <Button size="sm" variant="outline" disabled={!dirty} onClick={() => { setValue(base); setNote(null); }}>{tr('ui.projects.reset')}</Button>
           <Button size="sm" disabled={busy || !dirty || !value.name?.trim()} onClick={() => void save()}>{busy ? tr('ui.projects.saving') : tr('ui.projects.save')}</Button>
         </div>
       </div>

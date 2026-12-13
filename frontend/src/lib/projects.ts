@@ -161,7 +161,8 @@ export async function listGithubRepos(): Promise<{ connected: boolean; repos: Gi
 
 /** owner/name from owner/name, a github.com link or a git@ address; '' when it isn't one. */
 export function parseRepo(text: string): string {
-  const raw = text.trim();
+  // A pasted link may carry ?tab=readme or #readme: only the owner/name matter.
+  const raw = text.trim().replace(/[?#].*$/, '');
   const m = raw.match(/^(?:https?:\/\/)?(?:www\.)?github\.com[/:]([\w.-]+)\/([\w.-]+?)(?:\.git)?(?:\/.*)?$/i)
     || raw.match(/^git@github\.com:([\w.-]+)\/([\w.-]+?)(?:\.git)?$/i)
     || raw.match(/^([\w.-]+)\/([\w.-]+?)(?:\.git)?$/);
@@ -219,4 +220,42 @@ export function waitingText(w: ProjectWaiting): string {
   if (w.kind === 'question') return tr('ui.projects.waitingQuestion', { chat: w.chat_title || tr('ui.projects.untitled') });
   if (w.agent_name && w.tool_name) return tr('ui.projects.waitingApproval', { agent: w.agent_name, tool: w.tool_name });
   return tr('ui.projects.waitingApprovalIn', { chat: w.chat_title || tr('ui.projects.untitled') });
+}
+
+/* ---------------------------------------------------------- settings form */
+
+/** The editable settings of a project, as the Settings tab holds them. */
+export function settingsOf(project: Project): ProjectInput {
+  return {
+    name: project.name, description: project.description, instructions: project.instructions, color: project.color ?? '',
+    agents: project.agents, folders: project.folders, repos: project.repos ?? [], knowledge: project.knowledge, computer: project.computer ?? '',
+    pc_folders: project.pc_folders, use_account_memory: project.use_account_memory, watch_prs: project.watch_prs ?? true,
+  };
+}
+
+const sameJson = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+/** Repositories count as changed only when the list of names or base branches does. */
+function sameField(key: keyof ProjectInput, a: unknown, b: unknown): boolean {
+  if (key !== 'repos') return sameJson(a, b);
+  const pick = (v: unknown) => ((v as ProjectRepo[] | undefined) ?? []).map((r) => [r.repo.toLowerCase(), r.branch ?? '']);
+  return sameJson(pick(a), pick(b));
+}
+
+/** The fields of `value` edited since `base`, to send on save. */
+export function changedFields(value: ProjectInput, base: ProjectInput): Partial<ProjectInput> {
+  const out: Partial<ProjectInput> = {};
+  for (const key of Object.keys(value) as (keyof ProjectInput)[]) {
+    if (!sameField(key, value[key], base[key])) (out as Record<string, unknown>)[key] = value[key];
+  }
+  return out;
+}
+
+/** `value` with every field not edited since `old` taken from `fresh`. */
+export function adoptUntouched(value: ProjectInput, old: ProjectInput, fresh: ProjectInput): ProjectInput {
+  const out = { ...value } as Record<string, unknown>;
+  for (const key of Object.keys(fresh) as (keyof ProjectInput)[]) {
+    if (sameField(key, value[key], old[key])) out[key] = fresh[key];
+  }
+  return out as ProjectInput;
 }

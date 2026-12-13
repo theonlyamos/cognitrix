@@ -28,9 +28,13 @@ class _Stop(Exception):
         self.message = message
 
 
-def _turn() -> tuple[Any, Any]:
-    """(project, context) for a turn that may work on the project's repositories."""
+def _turn() -> tuple[Any, Any, str]:
+    """(project, context, work key) for a turn that may work on the project's
+    repositories. A chat works under its own id, a task run under its run's id
+    (the same for all its steps and retries). Only the project's owner's own
+    turns get here: the GitHub sign-in used is theirs."""
     from cognitrix.projects.context import get as turn_project
+    from cognitrix.projects.repos import context_key
 
     ctx = current_execution_context()
     project = turn_project()
@@ -38,12 +42,16 @@ def _turn() -> tuple[Any, Any]:
         raise _Stop('not_in_project', 'This chat is not in a project, so it has no project repositories.')
     if not project.repos:
         raise _Stop('no_repos', 'This project has no GitHub repositories. The person adds them in the project\'s '
-                                'Settings, Computer section (or Update Project with repos=[...]).')
+                                'Settings, GitHub repositories section (or Update Project with repos=[...]).')
     if ctx.restricted:
         raise _Stop('not_allowed', "Project repositories can't be used with an API key.")
-    if not ctx.session_id:
-        raise _Stop('no_chat', 'Project repositories are opened for a chat or task run.')
-    return project, ctx
+    if not ctx.user_id or str(ctx.user_id) != str(project.user_id):
+        raise _Stop('not_allowed', "Project repositories are used only in the project owner's own chats and task "
+                                   'runs (this run has no owner, like a scheduled system job).')
+    key = context_key(ctx)
+    if not key:
+        raise _Stop('no_chat', 'Project repositories are opened for a chat or a task run.')
+    return project, ctx, key
 
 
 def _entry(project: Any, repo: str) -> dict[str, Any]:
@@ -72,6 +80,16 @@ def _where(project: Any) -> Any:
         raise _Stop(exc.code, exc.message) from None
 
 
+def _host_allowed(ctx: Any) -> None:
+    """Running git on this computer needs the same right as any host process."""
+    from cognitrix.common.process_security import HostProcessAccessError, require_host_process_authority
+
+    try:
+        require_host_process_authority(ctx.host_process_mode)
+    except HostProcessAccessError as exc:
+        raise _Stop('not_allowed', str(exc)) from None
+
+
 def _fail(exc: Exception) -> ToolOutcome:
     from cognitrix.projects.repos import RepoError
 
@@ -88,8 +106,8 @@ def _fail(exc: Exception) -> ToolOutcome:
 async def open_project_repo(repo: str = '') -> ToolOutcome:
     """Get your own checkout of one of this project's GitHub repositories, ready to work in.
 
-    The first call clones it (or reuses the project's clone) and makes a git worktree for this chat on its
-    own branch (cognitrix/<chat>), from the latest base branch. Later calls return the same checkout with
+    The first call clones it (or reuses the project's clone) and makes a git worktree for this chat (or task
+    run) on its own branch (cognitrix/c-<chat> or cognitrix/r-<run>), from the latest base branch. Later calls return the same checkout with
     its git status. Work in the returned path (as working_dir for Bash, or full paths in file tools).
     When you are done, call Push Project Repo.
 
@@ -102,23 +120,19 @@ async def open_project_repo(repo: str = '') -> ToolOutcome:
     from cognitrix.projects import repos
 
     try:
-        project, ctx = _turn()
+        project, ctx, key = _turn()
         entry = _entry(project, repo)
         if ctx.read_only:
             raise _Stop('read_only', 'You are here to look only, so you cannot open a checkout to work in.')
         sandbox = _where(project)
-        token = await repos.prime_token(ctx.user_id)
-        folder = repos.folder_names(project.repos)[entry['repo']]
+        if sandbox is None:
+            _host_allowed(ctx)
+        token = await repos.prime_token(project.user_id)
+        folder = repos.folder_name(entry['repo'])
         if sandbox is not None:
-            checkout = await asyncio.to_thread(repos.sandbox_checkout, sandbox, entry, folder, ctx.session_id, token)
+            checkout = await asyncio.to_thread(repos.sandbox_checkout, sandbox, entry, folder, key, token)
         else:
-            from cognitrix.common.process_security import HostProcessAccessError, require_host_process_authority
-
-            try:
-                require_host_process_authority(ctx.host_process_mode)
-            except HostProcessAccessError as exc:
-                raise _Stop('not_allowed', str(exc)) from None
-            checkout = await asyncio.to_thread(repos.host_checkout, project.id, ctx.session_id, entry, folder, token)
+            checkout = await asyncio.to_thread(repos.host_checkout, project.id, key, entry, folder, token)
     except Exception as exc:
         return _fail(exc)
     where = 'in the sandbox' if checkout.where == 'sandbox' else 'on this computer'
@@ -143,8 +157,9 @@ async def push_project_repo(repo: str = '', commit_message: str = '', open_pull_
                             title: str = '', body: str = '', draft: bool = False) -> ToolOutcome:
     """Push your checkout of a project repository to GitHub and open a pull request for it.
 
-    Commits anything not committed yet (with commit_message), pushes this chat's branch, and opens a pull
-    request into the base branch (or finds the one already open). Pull requests opened here are watched:
+    Commits anything not committed yet (with commit_message), pushes this chat's own branch to the project's
+    repository, and opens a pull request into the base branch the checkout was made from (or finds the one
+    already open). Pull requests opened here are watched:
     reviews, comments and checks come back to this chat.
 
     Args:
@@ -161,30 +176,34 @@ async def push_project_repo(repo: str = '', commit_message: str = '', open_pull_
     from cognitrix.projects import repos
 
     try:
-        project, ctx = _turn()
+        project, ctx, key = _turn()
         entry = _entry(project, repo)
         if ctx.read_only:
             raise _Stop('read_only', 'You are here to look only, so you cannot push.')
         sandbox = _where(project)
-        token = await repos.prime_token(ctx.user_id)
+        if sandbox is None:
+            _host_allowed(ctx)
+        token = await repos.prime_token(project.user_id)
         if not token:
             raise _Stop('github_not_connected', 'GitHub is not connected, so nothing can be pushed. Ask the person '
                                                 'to connect GitHub in Settings > Connected apps.')
-        folder = repos.folder_names(project.repos)[entry['repo']]
-        # Always the chat's own branch, whatever the checkout has switched to:
-        # this tool never updates the base branch or any other existing branch.
-        branch = repos.work_branch(ctx.session_id)
+        folder = repos.folder_name(entry['repo'])
+        # Always this chat's (or run's) own branch of the project's own
+        # repository, whatever the checkout has switched to or origin is set
+        # to: this tool never updates the base branch or any other branch.
+        branch = repos.work_branch(key)
         if sandbox is not None:
-            checkout = await asyncio.to_thread(repos.sandbox_checkout, sandbox, entry, folder, ctx.session_id, token)
+            checkout = await asyncio.to_thread(repos.sandbox_checkout, sandbox, entry, folder, key, token)
             state = await asyncio.to_thread(repos.sandbox_state, sandbox, checkout.path)
             if state.get('dirty') and not commit_message.strip():
                 raise _Stop('commit_message_required', 'There are changes not committed yet. Pass commit_message '
                                                        '(or commit them yourself) and call again.')
-            pushed = await asyncio.to_thread(repos.sandbox_push, sandbox, checkout.path, branch, token,
-                                             commit_message.strip())
+            pushed = await asyncio.to_thread(repos.sandbox_push, sandbox, checkout.path, entry['repo'], branch,
+                                             token, commit_message.strip())
             subject = '' if title.strip() else await asyncio.to_thread(repos.sandbox_subject, sandbox, checkout.path)
+            base = checkout.base
         else:
-            trees = {p.name: p for p in repos.host_folders(project.id, ctx.session_id)}
+            trees = {p.name: p for p in repos.host_folders(project.id, key, [folder])}
             tree = trees.get(folder)
             if tree is None:
                 raise _Stop('not_open', f"{entry['repo']} isn't open in this chat yet. Call Open Project Repo first.")
@@ -194,13 +213,15 @@ async def push_project_repo(repo: str = '', commit_message: str = '', open_pull_
                     raise _Stop('commit_message_required', 'There are changes not committed yet. Pass '
                                                            'commit_message (or commit them yourself) and call again.')
                 await asyncio.to_thread(repos.host_commit_all, str(tree), commit_message.strip(), token)
-            pushed = await asyncio.to_thread(repos.host_push, str(tree), branch, token)
+            pushed = await asyncio.to_thread(repos.host_push, str(tree), entry['repo'], branch, token)
             subject = '' if title.strip() else await asyncio.to_thread(repos.host_subject, str(tree), token)
+            clone = repos.project_root(project.id) / '_clones' / folder
+            base = await asyncio.to_thread(repos.recorded_base, clone, branch, entry, token)
         lines = [f"Pushed {branch} to {entry['repo']}."]
         if pushed and 'Everything up-to-date' in pushed:
             lines = [f"{branch} on {entry['repo']} was already up to date."]
         if open_pull_request:
-            pr = await repos.open_pull_request(token, entry['repo'], branch, repos.base_branch(entry),
+            pr = await repos.open_pull_request(token, entry['repo'], branch, base,
                                                title.strip() or subject or f'Changes from {branch}', body, draft)
             url = str(pr.get('html_url') or '')
             if pr.get('existing'):
@@ -210,4 +231,3 @@ async def push_project_repo(repo: str = '', commit_message: str = '', open_pull_
     except Exception as exc:
         return _fail(exc)
     return ToolOutcome.success('\n'.join(lines))
-

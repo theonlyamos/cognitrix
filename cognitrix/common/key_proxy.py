@@ -105,6 +105,15 @@ class HiddenValue(str):
         return (HiddenValue, (str(self), self.hosts, self.label))
 
 
+class ProxyOnlyValue(HiddenValue):
+    """A secret that only ever reaches the sandbox as a placeholder, even with
+    hiding off (the person's GitHub sign-in for project repositories). With
+    no key proxy, the command gets no value at all instead of the real one."""
+
+    def __reduce__(self):
+        return (ProxyOnlyValue, (str(self), self.hosts, self.label))
+
+
 class PlanValue(HiddenValue):
     """A plan sign-in token (common/sandbox_plans.py): always proxied, even
     with hiding off, and the command it goes to gets no competing credentials."""

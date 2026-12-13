@@ -564,7 +564,14 @@ class SandboxWork:
             repo = _repo_env(self.user_id)
         except Exception:
             repo = {}
-        merged = self.hide_keys(without_competing({**base, **sandbox_env(self.user_id), **repo, **(env or {})}))
+        try:
+            merged = self.hide_keys(without_competing({**base, **sandbox_env(self.user_id), **repo, **(env or {})}))
+        except SandboxWorkError as exc:
+            if exc.code != 'key_proxy' or not repo:
+                raise
+            # Only the project's GitHub sign-in needed the proxy: run the
+            # command without it rather than not at all (or in plain text).
+            merged = self.hide_keys(without_competing({**base, **sandbox_env(self.user_id), **(env or {})}))
         drop = competing_for(env or {})
         # Codex's sign-in file: there only while the command runs.
         before, after = files_script(env or {})
@@ -623,12 +630,13 @@ class SandboxWork:
         """Swap every hidden value for its placeholder and send the command's
         HTTPS through the key proxy, which fills the real values in for their
         own sites only. The real values never reach the container."""
-        from cognitrix.common.key_proxy import HiddenValue, PlanValue, hiding_enabled
+        from cognitrix.common.key_proxy import HiddenValue, PlanValue, ProxyOnlyValue, hiding_enabled
         if not hiding_enabled():
-            # Hiding is off: values go in as they are, except plan sign-ins,
-            # which only ever reach the sandbox as placeholders.
-            env = {k: (v if isinstance(v, PlanValue) else str(v) if isinstance(v, HiddenValue) else v)
-                   for k, v in env.items()}
+            # Hiding is off: values go in as they are, except plan sign-ins
+            # and other proxy-only values, which only ever reach the sandbox
+            # as placeholders.
+            env = {k: (v if isinstance(v, PlanValue | ProxyOnlyValue) else str(v) if isinstance(v, HiddenValue)
+                       else v) for k, v in env.items()}
         hidden = {k: v for k, v in env.items() if isinstance(v, HiddenValue)}
         if not hidden:
             return env
@@ -648,6 +656,10 @@ class SandboxWork:
                 raise SandboxWorkError('key_proxy', 'Claude Code in the sandbox runs on your plan, and the plan '
                                        "sign-in only reaches the sandbox through Cognitrix's key proxy, which didn't "
                                        f'start ({exc}). Ask the person to check Docker.') from None
+            if any(isinstance(v, ProxyOnlyValue) for v in hidden.values()):
+                raise SandboxWorkError('key_proxy', "The GitHub sign-in only reaches the sandbox through Cognitrix's "
+                                       f"key proxy, which didn't start ({exc}). Ask the person to check Docker.") \
+                    from None
             raise SandboxWorkError('key_proxy', "This command needs keys the sandbox only gets through Cognitrix's key "
                                    f"proxy, and the proxy didn't start ({exc}). Ask the person to check Docker, or "
                                    'to turn off "Hide keys from the computer" in Settings, Computers.') from None

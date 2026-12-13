@@ -3830,6 +3830,7 @@ const uiEn = {
   "ui.projects.defaultColor": "Default",
   "ui.projects.delete": "Delete",
   "ui.projects.deleteConfirm": "Delete {name}? Its chats and tasks stay, outside the project. Its project memories are removed.",
+  "ui.projects.deleteConfirmRepos": "Repository checkouts on this computer with work not pushed to GitHub are kept in the data folder (repos/_kept); the rest are removed.",
   "ui.projects.description": "Description",
   "ui.projects.descriptionPlaceholder": "What this project is for",
   "ui.projects.drop": "Drop",

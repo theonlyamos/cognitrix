@@ -79,7 +79,9 @@ export default function Projects() {
     }
   };
   const remove = async (p: Project) => {
-    if (!window.confirm(tr('ui.projects.deleteConfirm', { name: p.name }))) return;
+    const ask = tr('ui.projects.deleteConfirm', { name: p.name })
+      + ((p.repos ?? []).length ? `\n\n${tr('ui.projects.deleteConfirmRepos')}` : '');
+    if (!window.confirm(ask)) return;
     try {
       await deleteProject(p.id);
       await load();

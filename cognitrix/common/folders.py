@@ -547,21 +547,24 @@ def _repos_root() -> Path:
 
 
 def with_repo_folders(folders: Iterable[Folder]) -> tuple[Folder, ...]:
-    """``folders`` plus the worktrees Open Project Repo made for this chat on
-    this computer (projects/repos.py). Worked out from the turn's own project
-    and chat, never stored, so no other chat's checkout can be reached."""
+    """``folders`` plus the worktrees Open Project Repo made for this chat (or
+    task run) on this computer (projects/repos.py). Worked out from the turn's
+    own project and chat, never stored, so no other chat's checkout can be
+    reached."""
     folders = tuple(folders)
     from cognitrix.tools.utils import current_execution_context
     ctx = current_execution_context()
-    if getattr(ctx, 'device_host', False) or ctx.restricted or not ctx.session_id:
+    if getattr(ctx, 'device_host', False) or ctx.restricted:
         return folders
     try:
         from cognitrix.projects.context import get as turn_project
-        from cognitrix.projects.repos import host_folders
+        from cognitrix.projects.repos import context_key, folder_names, host_folders
         project = turn_project()
-        if project is None or not project.repos:
+        key = context_key(ctx)
+        if project is None or not project.repos or not key or str(ctx.user_id or '') != str(project.user_id):
             return folders
-        trees = host_folders(project.id, ctx.session_id)
+        # Only the repositories on the project now: one taken off is out of reach.
+        trees = host_folders(project.id, key, folder_names(project.repos).values())
     except Exception:
         return folders
     if not trees:

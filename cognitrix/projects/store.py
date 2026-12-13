@@ -210,9 +210,12 @@ async def update(row: Project, data: dict[str, Any]) -> Project:
     return await Project.get(row.id) or row
 
 
-async def delete(row: Project, *, delete_chats: bool = False) -> int:
+async def delete(row: Project, *, delete_chats: bool = False, report: dict[str, Any] | None = None) -> int:
     """Remove a project. Its chats and tasks stay (out of the project) unless
-    ``delete_chats``. Its project memories are removed. Returns chats touched."""
+    ``delete_chats``. Its project memories are removed. Its repository
+    checkouts on this computer are removed, or kept in repos/_kept when they
+    hold work that isn't on GitHub (``report['kept_repos']`` says where).
+    Returns chats touched."""
     from cognitrix.models.memory import Memory
     from cognitrix.sessions.base import Session
 
@@ -240,7 +243,9 @@ async def delete(row: Project, *, delete_chats: bool = False) -> int:
     try:
         from cognitrix.projects.repos import remove_project
 
-        await asyncio.to_thread(remove_project, row.id)
+        kept = await asyncio.to_thread(remove_project, row.id)
+        if kept and report is not None:
+            report['kept_repos'] = kept
     except Exception:
         logger.debug('Could not remove the project repositories', exc_info=True)
     return len(sessions)

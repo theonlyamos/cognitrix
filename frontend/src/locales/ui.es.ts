@@ -3831,6 +3831,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.projects.defaultColor": "Predeterminado",
   "ui.projects.delete": "Eliminar",
   "ui.projects.deleteConfirm": "¿Eliminar {name}? Sus chats y tareas se quedan, fuera del proyecto. Se borran sus recuerdos del proyecto.",
+  "ui.projects.deleteConfirmRepos": "Las copias de repositorios en este equipo con trabajo sin subir a GitHub se guardan en la carpeta de datos (repos/_kept); el resto se borra.",
   "ui.projects.description": "Descripción",
   "ui.projects.descriptionPlaceholder": "Para qué es este proyecto",
   "ui.projects.drop": "Descartar",

@@ -1763,8 +1763,11 @@ class Session(Model):
                     from cognitrix.projects.repos import prime_token
                     from cognitrix.tools.base import ToolManager
                     from cognitrix.tools.project_repos import TOOL_NAMES as _REPO_TOOLS
-                    _repo_owner = getattr(tool_context, 'user_id', None) or self.user_id
-                    await prime_token(_repo_owner)
+                    # The GitHub sign-in is the project owner's, for their own turns only.
+                    _repo_owner = getattr(tool_context, 'user_id', None) if tool_context is not None \
+                        else self.user_id
+                    if _repo_owner and str(_repo_owner) == str(_rp.user_id):
+                        await prime_token(_rp.user_id)
                     have = {str(getattr(t, 'name', '')).lower() for t in agent.tools}
                     extra = [t for t in (ToolManager.get_by_name(n) for n in _REPO_TOOLS)
                              if t is not None and t.name.lower() not in have]

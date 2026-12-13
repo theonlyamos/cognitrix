@@ -327,13 +327,14 @@ async def update_project(project_id: str, body: ProjectBody, ctx: AuthContext = 
 async def delete_project(project_id: str, delete_chats: bool = False,
                          ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
     row = await _mine(ctx, project_id)
-    touched = await store.delete(row, delete_chats=delete_chats)
+    report: dict[str, Any] = {}
+    touched = await store.delete(row, delete_chats=delete_chats, report=report)
     if touched:
         from cognitrix.sessions.index import ChatIndex, refresh
 
         for entry in await ChatIndex.find({'project_id': str(row.id)}) or []:
             await refresh(entry.session_id)
-    return {'deleted': True, 'chats': touched}
+    return {'deleted': True, 'chats': touched, 'kept_repos': report.get('kept_repos', '')}
 
 
 @projects_api.put('/chats/{session_id}')

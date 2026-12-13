@@ -248,9 +248,9 @@ _FOLDER_REQUEST_TOOLS = frozenset({'request_folder'})
 
 
 def _project_risk(name: str, params: dict) -> RiskAssessment:
-    """Create/Update Project: settings changes run, but folders and a paired
-    computer give every agent in the project access to new places, so those ask
-    as Request Folder does."""
+    """Create/Update Project: settings changes run, but folders, GitHub
+    repositories and a paired computer give every agent in the project access
+    to new places, so those ask as Request Folder does."""
     from cognitrix.tools.projects import FOLDER_RISK, names_paired_computer, refusal
 
     if refusal():
@@ -262,19 +262,30 @@ def _project_risk(name: str, params: dict) -> RiskAssessment:
             paths += [str(v.get('path') if isinstance(v, dict) else v) for v in value if v]
         elif value:
             paths.append(str(value))
+    repos = []
+    for key in ('repos', 'add_repos'):
+        value = params.get(key)
+        if isinstance(value, list | tuple):
+            repos += [str(v.get('repo') if isinstance(v, dict) else v) for v in value if v]
+        elif value:
+            repos.append(str(value))
     computer = params.get('computer')
     paired = names_paired_computer(computer)
-    if not paths and not paired and params.get('pc_folders') is None:
+    if not paths and not repos and not paired and params.get('pc_folders') is None:
         return _low()
     bits = []
     if paths:
         bits.append(f"access to {', '.join(paths)[:300]}")
+    if repos:
+        bits.append(f"your GitHub sign-in to push to {', '.join(repos)[:300]}")
     if paired:
         bits.append(f'work on your paired computer {str(computer)[:80]}')
     elif params.get('pc_folders') is not None:
         bits.append('a different set of folders on its paired computer')
     what = 'a new project' if name == 'create_project' else 'the project'
-    return RiskAssessment(RiskLevel.MEDIUM, [FOLDER_RISK],
+    categories = ([FOLDER_RISK] if paths or paired or params.get('pc_folders') is not None else []) \
+        + (['repo_access'] if repos else [])
+    return RiskAssessment(RiskLevel.MEDIUM, categories,
                           f"Gives the agents of {what} {' and '.join(bits)}")
 
 

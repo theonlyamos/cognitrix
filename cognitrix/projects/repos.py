@@ -18,13 +18,16 @@ work on them where their code runs, with the person's GitHub connection
 - On a paired PC: agents clone it there with Bash and the PC's own git
   sign-in.
 
-Every chat gets its own git worktree on its own branch (``cognitrix/<chat>``)
-made from the latest base branch, so agents working in parallel chats never
-edit the same files. The clone itself is shared by the project's chats.
+Every chat (and every task run, across its steps and retries) gets its own
+git worktree on its own branch (``cognitrix/c-<chat>`` or ``cognitrix/r-<run>``)
+made from the latest base branch, so agents working in parallel never edit the
+same files. The clone itself is shared by the project's chats and is never
+deleted while it may hold someone's work.
 """
 from __future__ import annotations
 
 import base64
+import hashlib
 import logging
 import os
 import re
@@ -49,9 +52,10 @@ GIT_TIMEOUT = 300
 
 _REPO = re.compile(r'^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$')
 _URL = re.compile(r'^(?:https?://)?(?:www\.)?github\.com[/:]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?'
-                  r'(?:(?:tree|blob)/[^?#]*)?(?:[?#].*)?$', re.IGNORECASE)
+                  r'(?:(?:tree|blob|pulls?|issues|commits?)(?:/[^?#]*)?)?(?:[?#].*)?$', re.IGNORECASE)
 _SSH = re.compile(r'^git@github\.com:([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?$', re.IGNORECASE)
-_BRANCH = re.compile(r'^(?!-)(?!.*\.\.)(?!.*//)[A-Za-z0-9._/-]{1,200}(?<![./])$')
+_BARE = re.compile(r'^[A-Za-z0-9_.-]{1,100}$')
+_BAD_BRANCH_CHARS = re.compile(r'[\x00-\x20\x7f~^:?*\[\\]')
 
 
 class RepoError(ValueError):
@@ -81,9 +85,19 @@ def parse_repo(value: Any) -> str:
     return text
 
 
+def branch_ok(name: str) -> bool:
+    """git check-ref-format --branch, for a branch name (refs/heads/<name>)."""
+    if not name or len(name) > 200 or name in ('@', 'HEAD') or name.startswith('-'):
+        return False
+    if _BAD_BRANCH_CHARS.search(name) or '..' in name or '@{' in name or name.endswith('.'):
+        return False
+    parts = name.split('/')
+    return all(p and not p.startswith('.') and not p.endswith('.lock') for p in parts)
+
+
 def clean_branch(value: Any) -> str:
     text = str(value or '').strip()
-    if text and (not _BRANCH.match(text) or text.endswith('.lock') or '@{' in text):
+    if text and not branch_ok(text):
         raise RepoError('bad_branch', f"'{text}' isn't a branch name git accepts.")
     return text
 
@@ -128,13 +142,30 @@ def folder_names(repos: Any) -> dict[str, str]:
     return {repo: folder_name(repo) for repo in names}
 
 
-def chat_key(session_id: Any) -> str:
-    safe = re.sub(r'[^A-Za-z0-9]', '', str(session_id or ''))
-    return (safe[-8:] or 'task').lower()
+_KEY = re.compile(r'^[a-z0-9][a-z0-9_-]{0,63}$')
 
 
-def work_branch(session_id: Any) -> str:
-    return f'{BRANCH_PREFIX}{chat_key(session_id)}'
+def work_key(session_id: Any = None, run_id: Any = None) -> str:
+    """Whose checkout this is: ``c-<chat id>`` for a chat, ``r-<run id>`` for a
+    task run (the same for all its steps and retries). The whole id is used, so
+    two chats never share a checkout; an id that isn't a plain lowercase name
+    is replaced by a long digest of it. '' when there is neither."""
+    for prefix, raw in (('c', session_id), ('r', run_id)):
+        text = str(raw or '').strip()
+        if not text:
+            continue
+        safe = text if _KEY.match(text) else hashlib.sha256(text.encode()).hexdigest()[:40]
+        return f'{prefix}-{safe}'
+    return ''
+
+
+def context_key(ctx: Any) -> str:
+    """work_key for a tool call's context."""
+    return work_key(getattr(ctx, 'session_id', None), getattr(ctx, 'run_id', None))
+
+
+def work_branch(key: str) -> str:
+    return f'{BRANCH_PREFIX}{key}'
 
 
 def find(repos: Any, ref: Any) -> dict[str, Any] | None:
@@ -150,7 +181,9 @@ def find(repos: Any, ref: Any) -> dict[str, Any] | None:
     for item in items:
         if str(item['repo']).lower() == full:
             return item
-    short = text.lower().rstrip('/').split('/')[-1]
+    if not _BARE.match(text):
+        return None  # owner/name (or a link) names one repository exactly: never another owner's
+    short = text.lower()
     matches = [i for i in items if str(i['repo']).split('/')[-1].lower() == short]
     return matches[0] if len(matches) == 1 else None
 
@@ -218,48 +251,53 @@ async def _get(path: str, token: str, params: dict[str, Any] | None = None) -> A
 async def verify(owner: Any, repos: list[dict[str, Any]], known: list[dict[str, Any]] | None = None
                  ) -> list[dict[str, Any]]:
     """Check each repository with GitHub and fill in its default branch, whether
-    it's private and whether the person can push. Repositories already on the
-    project (``known``) with the same name aren't asked about again."""
+    it's private and whether the person can push, fresh on every save.
+    A repository already on the project (``known``) keeps what was saved for it
+    when GitHub can't be asked right now; a new one must check out."""
     if not repos:
         return []
     old = {str(r.get('repo')).lower(): r for r in known or [] if isinstance(r, dict)}
-    token = ''
-    looked_up = False
+    token = await token_for(owner)
     out: list[dict[str, Any]] = []
     for entry in repos:
         previous = old.get(entry['repo'].lower())
-        if previous and previous.get('default_branch'):
-            out.append({**previous, 'branch': entry.get('branch', previous.get('branch', ''))})
-            continue
-        if not looked_up:
-            token, looked_up = await token_for(owner), True
         try:
-            response = await _get(f"/repos/{entry['repo']}", token)
-        except Exception as exc:
-            raise RepoError('github_unreachable', f"Couldn't reach GitHub to check {entry['repo']} ({exc}).",
-                            502) from None
-        if response.status_code in (403, 429) and response.headers.get('x-ratelimit-remaining') == '0':
-            raise RepoError('github_rate_limited', "GitHub's limit on requests ran out for now"
-                            + ('' if token else ' (it is low without a sign-in: connect GitHub in Settings > '
-                               'Connected apps)') + '. Try again in a few minutes.', 429)
-        if response.status_code in (401, 403, 404):
-            if not token:
-                raise RepoError('github_not_connected', f"{entry['repo']} isn't a public repository. Connect "
-                                'GitHub in Settings > Connected apps so agents can use private ones.')
-            raise RepoError('repo_not_found', f"GitHub says {entry['repo']} doesn't exist or your GitHub account "
-                            "can't see it.")
-        if response.status_code >= 400:
-            raise RepoError('github_error', f"GitHub answered {response.status_code} for {entry['repo']}.", 502)
-        data = response.json()
-        perms = data.get('permissions') or {}
-        out.append({
-            **entry,
-            'repo': str(data.get('full_name') or entry['repo']),
-            'default_branch': str(data.get('default_branch') or 'main'),
-            'private': bool(data.get('private')),
-            'can_push': bool(perms.get('push')) if token else False,
-        })
+            out.append(await _verify_one(entry, token))
+        except RepoError as exc:
+            if previous is None or not previous.get('default_branch'):
+                raise
+            logger.info('Keeping the saved details of %s: %s', entry['repo'], exc.message)
+            out.append({**previous, 'branch': entry.get('branch', previous.get('branch', ''))})
     return out
+
+
+async def _verify_one(entry: dict[str, Any], token: str) -> dict[str, Any]:
+    try:
+        response = await _get(f"/repos/{entry['repo']}", token)
+    except Exception as exc:
+        raise RepoError('github_unreachable', f"Couldn't reach GitHub to check {entry['repo']} ({exc}).",
+                        502) from None
+    if response.status_code in (403, 429) and response.headers.get('x-ratelimit-remaining') == '0':
+        raise RepoError('github_rate_limited', "GitHub's limit on requests ran out for now"
+                        + ('' if token else ' (it is low without a sign-in: connect GitHub in Settings > '
+                           'Connected apps)') + '. Try again in a few minutes.', 429)
+    if response.status_code in (401, 403, 404):
+        if not token:
+            raise RepoError('github_not_connected', f"{entry['repo']} isn't a public repository. Connect "
+                            'GitHub in Settings > Connected apps so agents can use private ones.')
+        raise RepoError('repo_not_found', f"GitHub says {entry['repo']} doesn't exist or your GitHub account "
+                        "can't see it.")
+    if response.status_code >= 400:
+        raise RepoError('github_error', f"GitHub answered {response.status_code} for {entry['repo']}.", 502)
+    data = response.json()
+    perms = data.get('permissions') or {}
+    return {
+        **entry,
+        'repo': str(data.get('full_name') or entry['repo']),
+        'default_branch': str(data.get('default_branch') or 'main'),
+        'private': bool(data.get('private')),
+        'can_push': bool(perms.get('push')) if token else False,
+    }
 
 
 async def list_github_repos(owner: Any, query: str = '') -> dict[str, Any]:
@@ -311,25 +349,38 @@ def credential_env(token: Any) -> dict[str, Any]:
 
 def sandbox_env(owner: Any) -> dict[str, Any]:
     """What every sandbox command in a project turn with repositories gets: the
-    person's GitHub token, hidden behind the key proxy for GitHub's sites."""
+    project owner's GitHub token, only ever as a placeholder the key proxy
+    fills in for GitHub's sites (never in plain text, even with hiding off)."""
     from cognitrix.projects.context import get as turn_project
+    from cognitrix.tools.utils import current_execution_context
 
     project = turn_project()
-    if project is None or not project.repos:
+    if project is None or not project.repos or not owner or str(project.user_id) != str(owner):
         return {}
+    ctx = current_execution_context()
+    if ctx.restricted or str(ctx.user_id or '') != str(project.user_id):
+        return {}  # an API key's or a system job's command: no GitHub sign-in
     token = cached_token(owner)
     if not token:
         return {}
-    from cognitrix.common.key_proxy import HiddenValue
-
-    return credential_env(HiddenValue(token, GITHUB_HOSTS, 'GITHUB_TOKEN'))
+    return credential_env(hidden_token(token))
 
 
-def _host_env(token: str) -> dict[str, str]:
+def hidden_token(token: str) -> Any:
+    from cognitrix.common.key_proxy import ProxyOnlyValue
+
+    return ProxyOnlyValue(token, GITHUB_HOSTS, 'GITHUB_TOKEN')
+
+
+def _host_env(token: str, isolated: bool = False) -> dict[str, str]:
     """git on this computer: the token goes in a header for github.com only, as
-    variables of the one git process (never in its arguments or .git/config)."""
+    variables of the one git process (never in its arguments or .git/config).
+    ``isolated`` leaves out the person's own git settings (~/.gitconfig and the
+    system's), for pushes: nothing there may send the token's work elsewhere."""
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_CONFIG_')}
     env.update({'GIT_TERMINAL_PROMPT': '0', 'GIT_ASKPASS': '', 'SSH_ASKPASS': ''})
+    if isolated:
+        env.update({'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'})
     if token:
         basic = base64.b64encode(f'x-access-token:{token}'.encode()).decode()
         env.update({'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'http.https://github.com/.extraheader',
@@ -344,12 +395,13 @@ def _hide(text: str, token: str) -> str:
     return text
 
 
-def _git(args: list[str], cwd: Path | None, token: str, timeout: int = GIT_TIMEOUT) -> subprocess.CompletedProcess:
+def _git(args: list[str], cwd: Path | None, token: str, timeout: int = GIT_TIMEOUT,
+         isolated: bool = False) -> subprocess.CompletedProcess:
     git = shutil.which('git')
     if not git:
         raise RepoError('no_git', "git isn't installed on this computer, so repositories can't be cloned here.")
     try:
-        done = subprocess.run([git, *args], cwd=str(cwd) if cwd else None, env=_host_env(token),
+        done = subprocess.run([git, *args], cwd=str(cwd) if cwd else None, env=_host_env(token, isolated),
                               capture_output=True, text=True, timeout=timeout, encoding='utf-8', errors='replace')
     except subprocess.TimeoutExpired:
         raise RepoError('git_timeout', f"git {args[0]} took longer than {timeout // 60} minutes and was stopped.") \
@@ -390,28 +442,51 @@ class Checkout:
 
 
 _host_locks: dict[str, threading.Lock] = {}
+_host_locks_guard = threading.Lock()
+BASE_KEY = 'cognitrixBase'
+"""Recorded per work branch in the clone's config: the base it was made from,
+so a later change of the project's base branch never retargets work in progress."""
 
 
-def host_checkout(project_id: Any, session_id: Any, entry: dict[str, Any], folder: str, token: str) -> Checkout:
-    """This chat's worktree of the repository on this computer, made on first use."""
+def _lock(path: Path) -> threading.Lock:
+    with _host_locks_guard:
+        return _host_locks.setdefault(str(path), threading.Lock())
+
+
+def _clone_error(repo: str, clone: Path, why: str) -> RepoError:
+    return RepoError('clone_in_the_way', f"The project's clone of {repo} at {clone} {why}, so it was left as it is "
+                     '(it may hold work). Move it away or delete it, then try again.', 409)
+
+
+def host_checkout(project_id: Any, key: str, entry: dict[str, Any], folder: str, token: str) -> Checkout:
+    """This chat's (or task run's) worktree of the repository on this computer,
+    made on first use. The shared clone is never deleted or replaced here."""
+    if not key:
+        raise RepoError('no_chat', 'Project repositories are opened for a chat or a task run.')
     root = project_root(project_id)
     clone = root / '_clones' / folder
-    tree = root / chat_key(session_id) / folder
-    branch, base = work_branch(session_id), base_branch(entry)
+    tree = root / key / folder
+    branch = work_branch(key)
     url = clone_url(entry['repo'])
-    with _host_locks.setdefault(str(clone), threading.Lock()):
-        if (clone / '.git').exists() and not _same_origin(clone, url, token):
-            shutil.rmtree(clone, ignore_errors=True)  # not this repository's clone: start again
-        if not (clone / '.git').exists():
+    with _lock(clone):
+        if (clone / '.git').exists():
+            if not _same_origin(clone, url, token):
+                raise _clone_error(entry['repo'], clone, f'is set to fetch from somewhere other than {url}')
+        elif clone.exists():
+            raise _clone_error(entry['repo'], clone, "is there but isn't a git clone")
+        else:
             clone.parent.mkdir(parents=True, exist_ok=True)
-            if clone.exists():
-                shutil.rmtree(clone, ignore_errors=True)
             _check(_git(['clone', '--no-checkout', '--filter=blob:none', url, str(clone)], None, token,
                         CLONE_TIMEOUT), f"Cloning {entry['repo']}", token)
         if (tree / '.git').exists():
             status = _check(_git(['status', '--short', '--branch'], tree, token), 'git status', token)
             current = _check(_git(['rev-parse', '--abbrev-ref', 'HEAD'], tree, token), 'git rev-parse', token)
-            return Checkout(entry['repo'], str(tree), current or branch, base, 'computer', status)
+            return Checkout(entry['repo'], str(tree), current or branch, recorded_base(clone, branch, entry, token),
+                            'computer', status)
+        if tree.exists() and any(tree.iterdir()):
+            raise RepoError('checkout_in_the_way', f"{tree} is there but isn't a git checkout, so it was left as it "
+                            'is. Move it away or delete it, then try again.', 409)
+        base = recorded_base(clone, branch, entry, token)
         _check(_git(['fetch', '--prune', 'origin'], clone, token, CLONE_TIMEOUT), f"Fetching {entry['repo']}", token)
         _git(['worktree', 'prune'], clone, token)
         start = f'origin/{base}'
@@ -420,8 +495,15 @@ def host_checkout(project_id: Any, session_id: Any, entry: dict[str, Any], folde
         tree.parent.mkdir(parents=True, exist_ok=True)
         _check(_git(['worktree', 'add', '-B', branch, str(tree), start], clone, token),
                f'Making the worktree for {entry["repo"]}', token)
-        _git(['branch', f'--set-upstream-to=origin/{branch}', branch], tree, token)
+        _git(['config', f'branch.{branch}.{BASE_KEY}', base], clone, token)
     return Checkout(entry['repo'], str(tree), branch, base, 'computer', '', new=True)
+
+
+def recorded_base(clone: Path, branch: str, entry: dict[str, Any], token: str = '') -> str:
+    """The base the work branch was made from, else the project's base now."""
+    found = _git(['config', '--get', f'branch.{branch}.{BASE_KEY}'], clone, token)
+    value = (found.stdout or '').strip() if found.returncode == 0 else ''
+    return value if branch_ok(value) else base_branch(entry)
 
 
 def _same_origin(clone: Path, url: str, token: str) -> bool:
@@ -429,21 +511,45 @@ def _same_origin(clone: Path, url: str, token: str) -> bool:
     return found.returncode == 0 and found.stdout.strip().rstrip('/').lower() == url.rstrip('/').lower()
 
 
-def host_folders(project_id: Any, session_id: Any) -> list[Path]:
-    """The chat's repository worktrees on this computer that exist now."""
-    if not project_id or not session_id:
+def host_folders(project_id: Any, key: str, folders: Any = None) -> list[Path]:
+    """The worktrees of this chat (or task run) on this computer that exist now,
+    only of ``folders`` (folder names) when given: a repository taken off the
+    project isn't reachable any more."""
+    if not project_id or not key:
         return []
-    folder = project_root(project_id) / chat_key(session_id)
+    allowed = None if folders is None else set(folders)
+    folder = project_root(project_id) / key
     try:
-        return sorted(p for p in folder.iterdir() if (p / '.git').exists())
+        return sorted(p for p in folder.iterdir()
+                      if (p / '.git').exists() and (allowed is None or p.name in allowed))
     except OSError:
         return []
 
 
-def host_push(path: str, branch: str, token: str) -> str:
+def _rewrites(config: str, url: str) -> bool:
+    """Whether ``git config --get-regexp '^url\\.'`` output has an insteadOf or
+    pushInsteadOf rule that would change ``url``."""
+    for line in (config or '').splitlines():
+        key, _, prefix = line.partition(' ')
+        if key.lower().endswith(('.insteadof', '.pushinsteadof')) and prefix and url.startswith(prefix):
+            return True
+    return False
+
+
+def host_push(path: str, repo: str, branch: str, token: str) -> str:
+    """Push the worktree's HEAD to ``branch`` of ``repo`` itself (its GitHub
+    address, not whatever origin is set to), with the person's own git settings
+    and hooks left out, and refuse when the clone's settings rewrite addresses."""
     tree = Path(path)
-    out = _git(['push', '--set-upstream', 'origin', f'HEAD:refs/heads/{branch}'], tree, token, CLONE_TIMEOUT)
+    found = _git(['config', '--get-regexp', r'^url\.'], tree, token, isolated=True)
+    if _rewrites(found.stdout or '', clone_url(repo)):
+        raise RepoError('push_redirected', "This checkout's git settings rewrite GitHub addresses (url.*.insteadOf), "
+                        'so the push could go somewhere else. Remove them (git config --unset) and try again.')
+    out = _git(['-c', f'core.hooksPath={os.devnull}', 'push', clone_url(repo), f'HEAD:refs/heads/{branch}'],
+               tree, token, CLONE_TIMEOUT, isolated=True)
     _check(out, 'git push', token)
+    # The remote-tracking branch follows, so the work counts as published.
+    _git(['update-ref', f'refs/remotes/origin/{branch}', 'HEAD'], tree, token)
     return _hide((out.stderr or out.stdout or '').strip(), token)
 
 
@@ -451,8 +557,7 @@ def host_state(path: str, token: str = '') -> dict[str, Any]:
     tree = Path(path)
     branch = _check(_git(['rev-parse', '--abbrev-ref', 'HEAD'], tree, token), 'git rev-parse', token)
     dirty = _check(_git(['status', '--porcelain'], tree, token), 'git status', token)
-    ahead = _git(['rev-list', '--count', '@{upstream}..HEAD'], tree, token)
-    return {'branch': branch, 'dirty': bool(dirty.strip()), 'ahead': (ahead.stdout or '').strip()}
+    return {'branch': branch, 'dirty': bool(dirty.strip())}
 
 
 def host_subject(path: str, token: str = '') -> str:
@@ -468,69 +573,136 @@ def host_commit_all(path: str, message: str, token: str = '') -> str:
     return _check(_git(args, tree, token), 'git commit', token)
 
 
-def remove_project(project_id: Any) -> None:
-    """Remove a deleted project's clones and worktrees on this computer."""
+def unpublished_work(project_id: Any) -> list[str]:
+    """The project's checkouts on this computer with work that isn't on GitHub:
+    changes not committed, or commits on no remote branch. A checkout that
+    can't be read counts as having some."""
+    root = project_root(project_id)
+    out: list[str] = []
+    try:
+        keys = [p for p in root.iterdir() if p.is_dir() and not p.name.startswith('_')]
+    except OSError:
+        return []
+    for key in keys:
+        for tree in sorted(p for p in key.iterdir() if p.is_dir()):
+            if not (tree / '.git').exists():
+                if any(tree.iterdir()):
+                    out.append(str(tree))
+                continue
+            dirty = _git(['status', '--porcelain'], tree, '')
+            local = _git(['rev-list', '--count', 'HEAD', '--not', '--remotes'], tree, '')
+            if dirty.returncode != 0 or dirty.stdout.strip() or local.returncode != 0 \
+                    or (local.stdout.strip() or '0') != '0':
+                out.append(str(tree))
+    return out
+
+
+def remove_project(project_id: Any) -> str:
+    """A deleted project's clones and worktrees on this computer: removed when
+    everything in them is on GitHub, else moved (whole) to repos/_kept so no
+    work is lost. Returns where they were kept, or ''."""
     if not project_id:
-        return
-    shutil.rmtree(project_root(project_id), ignore_errors=True)
+        return ''
+    root = project_root(project_id)
+    if not root.exists():
+        return ''
+    try:
+        unpublished = unpublished_work(project_id)
+    except Exception:
+        logger.warning('Could not check project checkouts for unpushed work', exc_info=True)
+        unpublished = [str(root)]
+    if not unpublished:
+        shutil.rmtree(root, ignore_errors=True)
+        return ''
+    kept = repos_root() / '_kept' / f"{root.name}-{time.strftime('%Y%m%d-%H%M%S')}"
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(root), str(kept))
+    # The worktrees point at their clone by full path: point them at the moved one.
+    for clone in (kept / '_clones').glob('*'):
+        trees = [str(t) for t in kept.glob(f'*/{clone.name}') if t.parent.name != '_clones']
+        if trees:
+            _git(['worktree', 'repair', *trees], clone, '')
+    logger.info('Kept checkouts with unpushed work of deleted project %s in %s', project_id, kept)
+    return str(kept)
 
 
 # ---------------------------------------------------------------- checkouts in the sandbox
 
-def sandbox_script(entry: dict[str, Any], folder: str, session_id: Any, root: str) -> tuple[str, str, str]:
+def sandbox_script(entry: dict[str, Any], folder: str, key: str, root: str) -> tuple[str, str, str]:
     """The shell script that makes (or reports) this chat's worktree in the
-    sandbox, and the worktree's path and branch."""
-    clone = f'{root}/repos/{folder}'
-    tree = f'{root}/repos/{folder}--{chat_key(session_id)}'
-    branch, base = work_branch(session_id), base_branch(entry)
+    sandbox, and the worktree's path and branch. Clones live in repos/_clones,
+    worktrees in repos/<c-chat or r-run>/, so the two can never meet; nothing
+    found in the way is deleted."""
+    if not key:
+        raise RepoError('no_chat', 'Project repositories are opened for a chat or a task run.')
+    clones = f'{root}/repos/_clones'
+    clone = f'{clones}/{folder}'
+    tree = f'{root}/repos/{key}/{folder}'
+    branch, base = work_branch(key), base_branch(entry)
     url = clone_url(entry['repo'])
+    base_key = f'branch.{branch}.{BASE_KEY}'
     q = shlex.quote
     script = '\n'.join([
         'set -e',
-        f'mkdir -p {q(root + "/repos")}',
+        f'mkdir -p {q(clones)} {q(root + "/repos/" + key)}',
         # One at a time per repository: the project's chats share this clone.
-        f'exec 9>{q(f"{root}/repos/.{folder}.lock")}',
+        f'exec 9>{q(f"{clones}/.{folder}.lock")}',
         'if command -v flock >/dev/null 2>&1; then flock -w 900 9 || true; fi',
-        f'if [ -d {q(tree + "/.git")} ] || [ -f {q(tree + "/.git")} ]; then',
-        f'  cd {q(tree)}; echo "COGNITRIX_EXISTING"; git status --short --branch; exit 0',
+        f'if [ -e {q(tree + "/.git")} ]; then',
+        f'  cd {q(tree)}; echo "COGNITRIX_BASE=$(git config --get {q(base_key)} || echo {q(base)})"',
+        '  echo "COGNITRIX_EXISTING"; git status --short --branch; exit 0',
         'fi',
-        f'if [ -d {q(clone + "/.git")} ] && [ "$(git -C {q(clone)} remote get-url origin 2>/dev/null)" != {q(url)} ]; '
-        f'then rm -rf {q(clone)}; fi',
-        f'if [ ! -d {q(clone + "/.git")} ]; then',
-        f'  rm -rf {q(clone)}',
+        f'if [ -e {q(tree)} ] && [ -n "$(ls -A {q(tree)} 2>/dev/null)" ]; then',
+        f'  echo {q(f"{tree} is there but is not a git checkout, so it was left as it is. Move it away or delete it.")}'
+        ' >&2; exit 3',
+        'fi',
+        f'if [ -d {q(clone + "/.git")} ]; then',
+        f'  if [ "$(git -C {q(clone)} remote get-url origin 2>/dev/null)" != {q(url)} ]; then',
+        f'    echo {q(f"The clone at {clone} fetches from somewhere other than {url}, so it was left as it is (it may hold work). Move it away or delete it.")} >&2; exit 3',  # noqa: E501
+        '  fi',
+        f'elif [ -e {q(clone)} ]; then',
+        f'  echo {q(f"{clone} is there but is not a git clone, so it was left as it is. Move it away or delete it.")}'
+        ' >&2; exit 3',
+        'else',
         f'  git clone --no-checkout --filter=blob:none {q(url)} {q(clone)}',
         'fi',
         f'cd {q(clone)}',
+        f'base=$(git config --get {q(base_key)} || echo {q(base)})',
         'git fetch --prune origin',
         'git worktree prune || true',
-        f'start={q("origin/" + base)}',
+        'start="origin/$base"',
         f'if git rev-parse --verify --quiet {q("refs/remotes/origin/" + branch)} >/dev/null; then '
         f'start={q("origin/" + branch)}; fi',
         f'git worktree add -B {q(branch)} {q(tree)} "$start"',
+        f'git config {q(base_key)} "$base"',
         f'cd {q(tree)}',
-        f'git branch --set-upstream-to={q("origin/" + branch)} {q(branch)} >/dev/null 2>&1 || true',
+        'echo "COGNITRIX_BASE=$base"',
         'echo "COGNITRIX_NEW"',
     ])
     return script, tree, branch
 
 
-def sandbox_checkout(ws: Any, entry: dict[str, Any], folder: str, session_id: Any, token: str) -> Checkout:
-    from cognitrix.common.key_proxy import HiddenValue
+def _sandbox_base(text: str, entry: dict[str, Any]) -> str:
+    found = re.search(r'^COGNITRIX_BASE=(.*)$', text, re.MULTILINE)
+    value = found.group(1).strip() if found else ''
+    return value if branch_ok(value) else base_branch(entry)
 
-    script, tree, branch = sandbox_script(entry, folder, session_id, ws.root)
-    env = credential_env(HiddenValue(token, GITHUB_HOSTS, 'GITHUB_TOKEN')) if token else {'GIT_TERMINAL_PROMPT': '0'}
+
+def sandbox_checkout(ws: Any, entry: dict[str, Any], folder: str, key: str, token: str) -> Checkout:
+    script, tree, branch = sandbox_script(entry, folder, key, ws.root)
+    env = credential_env(hidden_token(token)) if token else {'GIT_TERMINAL_PROMPT': '0'}
     out = ws.run(script, ws.root, CLONE_TIMEOUT, False, env=env, label=f"Open {entry['repo']}")
     text = str(out.get('output') or '')
     if out.get('exit_code') or out.get('killed'):
         raise RepoError('git_failed', f"Getting {entry['repo']} in the sandbox failed: {text.strip()[-1500:]}")
     existing = 'COGNITRIX_EXISTING' in text
     status = text.split('COGNITRIX_EXISTING', 1)[1].strip() if existing else ''
-    return Checkout(entry['repo'], tree, branch, base_branch(entry), 'sandbox', status, new=not existing)
+    return Checkout(entry['repo'], tree, branch, _sandbox_base(text, entry), 'sandbox', status, new=not existing)
 
 
-def sandbox_push(ws: Any, path: str, branch: str, token: str, message: str = '') -> str:
-    from cognitrix.common.key_proxy import HiddenValue
-
+def sandbox_push(ws: Any, path: str, repo: str, branch: str, token: str, message: str = '') -> str:
+    """Like host_push, in the sandbox: to ``repo``'s own address, without the
+    computer's git settings or hooks, refused when the clone rewrites addresses."""
     q = shlex.quote
     lines = ['set -e', f'cd {q(path)}']
     if message:
@@ -540,11 +712,24 @@ def sandbox_push(ws: Any, path: str, branch: str, token: str, message: str = '')
                   'git -c user.name="Cognitrix agent" -c user.email=agent@cognitrix.local commit -q -m '
                   + q(message) + '; fi',
                   'fi']
-    lines.append(f'git push --set-upstream origin {q("HEAD:refs/heads/" + branch)} 2>&1')
-    env = credential_env(HiddenValue(token, GITHUB_HOSTS, 'GITHUB_TOKEN')) if token else {'GIT_TERMINAL_PROMPT': '0'}
+    lines += [
+        'export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null',
+        f'url={q(clone_url(repo))}',
+        "if git config --get-regexp '^url\\.' 2>/dev/null | awk -v u=\"$url\" '{ k = tolower($1); "
+        "p = substr($0, length($1) + 2) } k ~ /\\.(push)?insteadof$/ && p != \"\" && index(u, p) == 1 { f = 1 } "
+        "END { exit !f }'; then",
+        "  echo 'COGNITRIX_REDIRECTED: the git settings of this checkout rewrite GitHub addresses (url.*.insteadOf), "
+        "so the push could go somewhere else. Remove them (git config --unset) and try again.' >&2; exit 3",
+        'fi',
+        f'git -c core.hooksPath=/dev/null push "$url" {q("HEAD:refs/heads/" + branch)} 2>&1',
+        f'git update-ref {q("refs/remotes/origin/" + branch)} HEAD',
+    ]
+    env = credential_env(hidden_token(token)) if token else {'GIT_TERMINAL_PROMPT': '0'}
     out = ws.run('\n'.join(lines), path, CLONE_TIMEOUT, False, env=env, label='Push to GitHub')
     text = str(out.get('output') or '').strip()
     if out.get('exit_code') or out.get('killed'):
+        if 'COGNITRIX_REDIRECTED' in text:
+            raise RepoError('push_redirected', text.split('COGNITRIX_REDIRECTED:', 1)[1].strip())
         raise RepoError('git_failed', f'git push failed: {text[-1500:]}')
     return text
 
@@ -575,10 +760,13 @@ async def open_pull_request(token: str, repo: str, head: str, base: str, title: 
         response = await client.post(f'{API}/repos/{repo}/pulls', headers=headers, json=payload)
         if response.status_code == 422 and 'already exists' in response.text:
             found = await client.get(f'{API}/repos/{repo}/pulls', headers=headers,
-                                     params={'head': f"{repo.split('/')[0]}:{head}", 'state': 'open'})
+                                     params={'head': f"{repo.split('/')[0]}:{head}", 'base': base, 'state': 'open'})
             items = found.json() if found.status_code < 400 else []
-            if items:
-                return {**items[0], 'existing': True}
+            for item in items if isinstance(items, list) else []:
+                if _same_pr(item, repo, head, base):
+                    return {**item, 'existing': True}
+            raise RepoError('pr_failed', f'GitHub says a pull request from {head} already exists, but none is open '
+                            f'from {head} into {base} on {repo}. Check the pull requests on GitHub.')
     if response.status_code >= 400:
         try:
             detail = response.json()
@@ -589,6 +777,15 @@ async def open_pull_request(token: str, repo: str, head: str, base: str, title: 
         raise RepoError('pr_failed', f"GitHub didn't open the pull request ({response.status_code}): "
                         f"{message}{' - ' + errors if errors else ''}")
     return response.json()
+
+
+def _same_pr(item: Any, repo: str, head: str, base: str) -> bool:
+    if not isinstance(item, dict):
+        return False
+    h, b = item.get('head') or {}, item.get('base') or {}
+    head_repo = str((h.get('repo') or {}).get('full_name') or '').lower()
+    return (str(h.get('ref') or '') == head and str(b.get('ref') or '') == base
+            and head_repo == repo.lower())
 
 
 # ---------------------------------------------------------------- prompt
@@ -610,11 +807,15 @@ def prompt_lines(project: Any) -> list[str]:
         lines.append('This project works on a paired computer: clone a repository there with Bash '
                      '(git clone https://github.com/<owner>/<name>.git) in one of its shared folders; the computer\'s '
                      'own git sign-in is used.')
+        return lines
+    lines.append('To work on one, call Open Project Repo first: you get your own checkout (a git worktree on '
+                 "your own branch, made from the latest base branch) and its path. Do the work there, then call "
+                 'Push Project Repo: it commits what is left, pushes your branch and opens a pull request (watched '
+                 'for reviews and checks).')
+    if cached_token(getattr(project, 'user_id', '')):
+        lines.append('In the sandbox, git is signed in to GitHub (GH_TOKEN is set), so you can also run git '
+                     'yourself there.')
     else:
-        lines.append('To work on one, call Open Project Repo first: you get your own checkout (a git worktree on '
-                     "this chat's own branch, made from the latest base branch) and its path. Do the work there, then "
-                     'call Push Project Repo: it commits what is left, pushes the branch and opens a pull request '
-                     "(watched for reviews and checks). In the sandbox, git and gh are signed in to GitHub, so "
-                     'you can also run them yourself.')
+        lines.append("GitHub isn't connected: public repositories can be opened, but nothing can be pushed until the "
+                     'person connects GitHub in Settings > Connected apps.')
     return lines
-
