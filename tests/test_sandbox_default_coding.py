@@ -80,10 +80,22 @@ def test_switching_to_the_persons_computer(ctx, monkeypatch):
     # At once in this turn, safety checks included...
     assert sw.for_turn() is None
     assert sw.turn_in_sandbox() is False
-    # ...and the chat keeps it from the next turn.
+    # ...and the chat keeps it from the next turn: saved once when this turn ends.
+    saved = []
+
+    async def update_one(_conditions, data):
+        saved.append(data)
+        return 1
+
+    monkeypatch.setattr(Session, 'update_one', update_one)
     session = Session(id='chat1')
-    assert session._turn_sandbox(_agent('Bash'), 'web') is False
+    asyncio.run(session._keep_sandbox_switch())
+    assert saved == [{'run_in_sandbox': False}]
     assert session.run_in_sandbox is False
+    assert session._turn_sandbox(_agent('Bash'), 'web') is False
+    # Played once: a later pick by the person isn't overridden by it.
+    session.run_in_sandbox = True
+    assert session._turn_sandbox(_agent('Bash'), 'web') is True
 
 
 # -- folders copied in on first use -------------------------------------------------

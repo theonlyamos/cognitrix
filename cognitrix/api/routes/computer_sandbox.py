@@ -327,8 +327,13 @@ async def put_chat_sandbox(session_id: str, body: ChatSandboxBody,
     _, session = await _load_authorized_session(session_id, ctx)
     if session.run_id:
         raise HTTPException(status_code=400, detail="A task run's setting can't be changed")
+    # Only this field: a whole save of this copy could put back a reply saved since it loaded.
+    from cognitrix.sessions.base import Session
+    await Session.update_one({'id': str(session.id)}, {'run_in_sandbox': body.run_in_sandbox})
     session.run_in_sandbox = body.run_in_sandbox
-    await session.save()
+    # A Switch Computer For Code the agent made in a turn still running loses to this pick.
+    from cognitrix.common.sandbox_work import supersede_chat_switch
+    supersede_chat_switch(session.id)
     return await _chat_sandbox_view(session, ctx)
 
 

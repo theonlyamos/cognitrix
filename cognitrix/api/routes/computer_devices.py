@@ -184,12 +184,16 @@ async def put_chat_computer(session_id: str, body: ChatComputerBody,
         from cognitrix.browser import companion_on
         if not companion_on():
             raise HTTPException(status_code=400, detail='Linked browsers are switched off on this server')
+    fields: dict[str, Any] = {'computer': body.computer or None}
     if str(session.computer or '') != str(body.computer or ''):
         # Sites allowed in a linked browser were for that browser: they don't follow the chat to another.
         from cognitrix.browser.act import without_sites
-        session.granted_access = without_sites(getattr(session, 'granted_access', None))
-    session.computer = body.computer or None
-    await session.save()
+        fields['granted_access'] = without_sites(getattr(session, 'granted_access', None))
+    # Only these fields: a whole save of this copy could put back a reply saved since it loaded.
+    from cognitrix.sessions.base import Session
+    await Session.update_one({'id': str(session.id)}, fields)
+    for key, value in fields.items():
+        setattr(session, key, value)
     return await _chat_view(session, ctx)
 
 

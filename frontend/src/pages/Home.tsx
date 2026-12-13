@@ -974,25 +974,30 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   useEffect(() => {
     if (!busyRef.current) setDraftSandbox(null);
   }, [activeSessionId, agentId]);
+  // One sequence for every read and save of it, so an older answer never
+  // lands over a newer one (a read started before a turn ended, or a toggle).
+  const sandboxSeq = useRef(0);
+  const readSandbox = useCallback((sid: string) => {
+    const seq = ++sandboxSeq.current;
+    getChatSandbox(sid)
+      .then((v) => { if (sandboxSeq.current === seq && activeRef.current === sid) setChatSandboxState(v); })
+      .catch(() => {});
+  }, []);
+  // Read when a chat opens (a running turn included) and again when a turn ends:
+  // a new chat's first message saves the pick made before it, and an agent can
+  // switch it in a turn. Only the latest read lands.
+  const sandboxReadFor = useRef<string | null>(null);
   useEffect(() => {
     setChatSandboxState(null);
-    if (!activeSessionId) return;
-    let cancelled = false;
-    getChatSandbox(activeSessionId)
-      .then((v) => { if (!cancelled) setChatSandboxState(v); })
-      .catch(() => {});
-    return () => { cancelled = true; };
+    ++sandboxSeq.current;
+    sandboxReadFor.current = null;
   }, [activeSessionId]);
-  // Read it again when a turn ends: a new chat's first message saves the pick
-  // made before it, and an agent can switch it during a turn.
   useEffect(() => {
-    if (busy || !activeSessionId) return;
-    let cancelled = false;
-    getChatSandbox(activeSessionId)
-      .then((v) => { if (!cancelled && activeRef.current === activeSessionId) setChatSandboxState(v); })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, [busy, activeSessionId]);
+    if (!activeSessionId) return;
+    if (busy && sandboxReadFor.current === activeSessionId) return;
+    sandboxReadFor.current = activeSessionId;
+    readSandbox(activeSessionId);
+  }, [busy, activeSessionId, readSandbox]);
   // Code runs in the sandbox unless the agent is set to use this computer.
   const pickedAgent = agents.find((a) => a.id === agentId);
   const agentSandboxDefault = !!pickedAgent && (!!pickedAgent.run_in_sandbox || (!pickedAgent.code_on_my_computer && sandboxOn));
@@ -1001,13 +1006,17 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     const sid = activeRef.current;
     const next = !runInSandbox;
     if (sid) {
+      const seq = ++sandboxSeq.current;
       try {
-        setChatSandboxState(await setChatSandbox(sid, next));
-      } catch { /* keep the old state */ }
+        const saved = await setChatSandbox(sid, next);
+        if (sandboxSeq.current === seq && activeRef.current === sid) setChatSandboxState(saved);
+      } catch {
+        if (activeRef.current === sid) readSandbox(sid); /* show what is saved */
+      }
     } else {
       setDraftSandbox(next);
     }
-  }, [runInSandbox]);
+  }, [runInSandbox, readSandbox]);
 
   // ── The person's own paired PCs ──
   // A chat can work on one of them instead of its usual computer. A new chat

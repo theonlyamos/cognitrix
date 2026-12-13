@@ -782,13 +782,15 @@ class SSEManager:
                 # null: the usual computer was picked, over the project's.
                 if session is not None and not requested_sid and 'computer' in action:
                     session.computer = str(action['computer']) if action['computer'] else None
-                # Saved now, not with the turn: the chat reopens with them even if this
-                # turn never gets to save (stopped, failed, the app closed).
-                if session is not None and not requested_sid:
-                    await session.save_choices()
                 # Project team on or off (cognitrix/projects/team.py): only in a project.
                 if apply_team_choice(session, action.get('project_team')) and requested_sid:
                     await Session.update_one({'id': str(session.id)}, {'project_team': session.project_team})
+                # A new chat's setup is saved now, in one write, not with the turn: it
+                # reopens (or is sent again) with its computer, sandbox and folders and
+                # the project they came with, even if this turn never saves (a refused
+                # device, stopped, failed, the app closed).
+                if session is not None and not requested_sid:
+                    await session.save_choices('project_id', 'project_team')
                 # The device of the person's group this chat runs on (picked in the computer chip).
                 if session is not None and 'runs_on' in action:
                     from cognitrix.devices import turns as device_turns

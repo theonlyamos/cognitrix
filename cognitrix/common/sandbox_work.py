@@ -151,22 +151,42 @@ _chat_switch: dict[str, bool] = {}
 _switch_lock = threading.Lock()
 
 
+# Chats whose person picked Run in sandbox after the agent's switch: the
+# running turn goes on as switched, but the chat keeps the person's pick.
+_superseded: set[str] = set()
+
+
 def set_chat_switch(session_id: Any, on: bool) -> None:
     if session_id:
         with _switch_lock:
             _chat_switch[str(session_id)] = bool(on)
+            _superseded.discard(str(session_id))
 
 
 def chat_switch(session_id: Any) -> bool | None:
     return _chat_switch.get(str(session_id)) if session_id else None
 
 
+def supersede_chat_switch(session_id: Any) -> None:
+    """The person picked Run in sandbox for the chat: an agent's switch from a
+    turn still running isn't kept when that turn ends."""
+    if session_id:
+        with _switch_lock:
+            if str(session_id) in _chat_switch:
+                _superseded.add(str(session_id))
+
+
 def take_chat_switch(session_id: Any) -> bool | None:
-    """The switch made in the chat's last turn, once (the chat saves it)."""
+    """The switch made in the chat's last turn, once, for the chat to keep;
+    None when there was none or the person picked since."""
     if not session_id:
         return None
     with _switch_lock:
-        return _chat_switch.pop(str(session_id), None)
+        value = _chat_switch.pop(str(session_id), None)
+        if str(session_id) in _superseded:
+            _superseded.discard(str(session_id))
+            return None
+        return value
 
 
 def _turn_session() -> str:
