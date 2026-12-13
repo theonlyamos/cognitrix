@@ -123,5 +123,6 @@ async def set_session_folders(
     except FolderError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     session.folders = folders_to_dicts(folders)
-    await session.save()
+    # Only this field: a whole save of this copy could put back a reply saved since it loaded.
+    await type(session).update_one({'id': str(session.id)}, {'folders': session.folders})
     return {'folders': session.folders}

@@ -625,6 +625,9 @@ async def _follow_computer(session: Any, owner: str, value: Any) -> None:
     await Session.update_one({'id': str(session.id)}, {'computer': target, 'granted_access': granted})
     session.computer = target
     session.granted_access = granted
+    mark = getattr(session, 'mark_saved', None)
+    if callable(mark):
+        mark('computer')
 
 
 @op('chat_turn')

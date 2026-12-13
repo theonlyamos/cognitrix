@@ -226,6 +226,10 @@ def _apply_to_live(session_id: str, fields: dict[str, Any]) -> None:
     for key in ('computer', 'granted_access'):
         if key in fields:
             setattr(live, key, fields[key])
+    # Already stored: the turn's own saves leave it, so a later pick by the person stays.
+    mark = getattr(live, 'mark_saved', None)
+    if callable(mark) and 'computer' in fields:
+        mark('computer')
 
 
 def pair_steps() -> str:
