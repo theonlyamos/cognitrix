@@ -2959,7 +2959,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               } : undefined}
             />
           )}
-          {!chatPc && (
+          {/* Local folders don't apply when the chat runs on another device or works on a paired PC. */}
+          {!chatPc && !runsRemotely && (
             <FolderChips
               variant="button"
               className="min-w-0"
