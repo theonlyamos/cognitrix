@@ -595,6 +595,11 @@ def test_a_cli_rewriting_its_sign_in_while_listing_keeps_the_list(tmp_path, monk
     live_models.get('codex')
     found, live = live_models.get('codex')
     assert found.models == ['m1'] and live and not found.updating and calls == ['codex']
+    # The same when a chat asks with its agent (whose LLM a CLI list ignores).
+    agent = SimpleNamespace(provider='codex', base_url='', api_key='')
+    live_models.get('codex', refresh=True, llm=agent)
+    found, live = live_models.get('codex', llm=agent)
+    assert found.models == ['m1'] and not found.updating and calls == ['codex', 'codex']
 
 
 def test_cli_not_installed_falls_back(monkeypatch):

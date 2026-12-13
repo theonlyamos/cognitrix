@@ -362,7 +362,8 @@ def _keep(t: Target, found: ModelList, llm: Any = None) -> None:
     found.source = t.source
     found.provider = t.provider
     sources = [t.source]
-    if llm is None:
+    # A CLI's list never comes from an agent's key, so its sign-in is checked either way.
+    if llm is None or _is_cli(t.provider):
         try:
             now = target(t.provider).source
         except Exception:
