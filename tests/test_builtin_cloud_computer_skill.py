@@ -161,6 +161,12 @@ def test_skill_installs_the_github_cli():
     assert 'gh-cli.repo' in body
     assert '`gh --version`' in body
     assert 'gh auth login' in body and 'gh auth setup-git' in body
+    # Signing in is optional, scoped and revocable; never in the chat.
+    assert 'Signing gh in is optional' in body and 'fine-grained personal access' in body
+    assert 'gh auth logout' in body and '~/.config/gh/hosts.yml' in body
+    # The key replaces the live one only after it downloaded and reads as a key.
+    assert 'gpg --show-keys "$key"' in body and '| sudo tee /etc/apt/keyrings/githubcli' not in body
+    assert "dnf-command(config-manager)" in body and 'dnf5-plugins' in body
 
 
 def test_skill_covers_a_person_without_a_tailnet():
@@ -183,6 +189,18 @@ def test_skill_sets_up_tailscale_ssh():
     assert 'ssh cognitrix-admin@<machine>' in section
     assert 'never root' in section
     assert '**List Tailnet Devices**' in section and '**Run On Tailnet Device**' in section
+    # Rules name only this machine's tag and only the admin login; never every member or login.
+    assert '"dst": ["tag:cloud-computer:22"]' in section          # network access to TCP 22
+    assert '"autogroup:nonroot"]' not in section
+    assert '"src": ["autogroup:member"]' not in section
+    assert '"users": ["autogroup' not in section
+    # The person's own rule keeps its check; the check link is retried, not removed.
+    assert '"action": "check", "src": ["you@example.com"]' in section
+    assert 'Keep the `check`' in section and 'change it' not in section
+    # Policy tests deny other members and the agents' own login.
+    assert '"sshTests"' in section and '"deny": ["cognitrix-admin", "cognitrix", "root"]' in section
+    assert 'SSH` beside' not in section
+    assert 'sudo useradd -m cognitrix-admin' in section
 
 
 def test_vnc_and_novnc_listen_on_the_tailnet_address_only():

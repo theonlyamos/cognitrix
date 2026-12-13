@@ -14,7 +14,7 @@ args:
     default: not named yet (ask which provider and Linux distribution)
 tags: [tailscale, tailnet, vps, cloud, vm, pair, computer, devices, ssh]
 category: setup
-version: "3.6.0"
+version: "3.7.0"
 author: cognitrix
 safety:
   risk-level: low
@@ -91,7 +91,8 @@ instead of assuming it worked.
    A machine signed in as a person has a key that expires (180 days by default): for a server, turn
    off key expiry for it in Tailscale's admin page, or join it with a tag. If the tailnet policy is not
    "allow all", it must let the person's devices and this machine reach each other on port 48215, and
-   reach the machine's web page (port 8000 below).
+   reach the machine's web page (port 8000 below). Tailscale SSH (optional, at the end) also needs port
+   22 from the devices that log in.
 4. **Install Cognitrix's engine** from the latest release on GitHub
    (https://github.com/theonlyamos/cognitrix/releases/latest). Two ways; both give the same
    `cognitrix-engine`, which needs no screen and no Python.
@@ -140,11 +141,13 @@ instead of assuming it worked.
      sudo apt-get install -y nodejs python3 python3-venv python3-pip python3-dev build-essential pkg-config \
        git sqlite3 ffmpeg ripgrep jq less zip unzip file openssh-client procps xterm xdg-utils \
        fonts-dejavu-core fonts-liberation
-     # GitHub CLI (gh), from GitHub's own apt repo
-     sudo install -d -m 755 /etc/apt/keyrings
-     curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
-       | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg >/dev/null
-     sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
+     # GitHub CLI (gh), from GitHub's own apt repo. The key goes to a temporary file first and
+     # replaces the live one only if it downloaded and reads as a key.
+     key=$(mktemp)
+     curl -fsSL -o "$key" https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+       && gpg --show-keys "$key" \
+       && sudo install -D -m 644 "$key" /etc/apt/keyrings/githubcli-archive-keyring.gpg
+     rm -f "$key"
      echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
        | sudo tee /etc/apt/sources.list.d/github-cli.list >/dev/null
      sudo apt-get update && sudo apt-get install -y gh
@@ -156,9 +159,17 @@ instead of assuming it worked.
        git sqlite ffmpeg-free ripgrep jq less zip unzip file openssh-clients procps-ng xterm xdg-utils \
        dejavu-sans-fonts liberation-fonts gh
      ```
-     Fedora ships `gh` itself. On RHEL-like systems without it, add GitHub's repo first with
-     `sudo dnf config-manager --add-repo https://cli.github.com/packages/rpm/gh-cli.repo`
-     (dnf5: `sudo dnf config-manager addrepo --from-repofile=https://cli.github.com/packages/rpm/gh-cli.repo`).
+     Fedora ships `gh` itself. On RHEL-like systems without it, drop `gh` from that line, run it, then
+     add GitHub's repo (the config-manager command comes from a plugin package that minimal images
+     lack) and install it:
+     ```
+     # dnf 4 (RHEL/Rocky/Alma 8-9, Amazon Linux 2023):
+     sudo dnf install -y 'dnf-command(config-manager)'
+     sudo dnf config-manager --add-repo https://cli.github.com/packages/rpm/gh-cli.repo
+     # dnf 5 (Fedora 41+): sudo dnf install -y dnf5-plugins
+     #   sudo dnf config-manager addrepo --from-repofile=https://cli.github.com/packages/rpm/gh-cli.repo
+     sudo dnf install -y gh --repo gh-cli
+     ```
    Then, on both, pnpm and yarn, uv, and the coding agent CLIs the Coding Agent tool runs (Claude Code,
    Codex and Antigravity CLI):
    ```
@@ -169,8 +180,19 @@ instead of assuming it worked.
    ```
    Check with `node --version` (22 or newer), `uv --version`, `claude --version`, `codex --version`,
    `agy --version` and `gh --version`. The CLIs sign in with the person's own keys or plans, typed on
-   the machine as the agents' user, never in the chat. For GitHub that is `gh auth login` then
-   `gh auth setup-git` as the agents' user (`sudo -iu cognitrix`), so their git pushes use it too. To
+   the machine as the agents' user, never in the chat.
+
+   **Signing gh in is optional**, and a separate choice from installing it. Explain before it happens:
+   a sign-in on this machine belongs to the agents' user, so every agent's command there can use it,
+   for every repository that GitHub account can reach, until it is revoked. On a server with no
+   keyring, gh keeps the token in plain text in `~/.config/gh/hosts.yml` (`gh auth status` says where
+   it went). So suggest a dedicated identity with the least access: a fine-grained personal access
+   token limited to the repositories the agents need (or a separate machine account), not the
+   person's own full login. If they go ahead, as the agents' user (`sudo -iu cognitrix`) they run
+   `gh auth login` and paste that token at its prompt on the machine, then `gh auth setup-git` so
+   git pushes use it too. Never ask for the token, or `gh auth token`'s output, in the chat. To
+   revoke: `gh auth logout` on the machine and delete the token on GitHub (Settings › Developer
+   settings › Personal access tokens). To
    update them later, run the `npm install -g`, uv and Antigravity lines again (gh updates with the
    system's packages). Other toolchains (Go, Rust, Java) install into the agents' home folder
    without root, as on the sandbox. A browser comes in section 6 (Chrome).
@@ -438,43 +460,81 @@ agent's settings; **Always allow** only remembers the start of a command for tha
 
 Tailscale SSH lets tailnet devices log in over the tailnet with no SSH keys or passwords: Tailscale
 checks who is connecting and the tailnet policy says which logins they may use. It serves both the
-person (a shell on the machine from their own devices) and the agents above.
+person (a shell on the machine from their own devices) and the agents above. Keep the provider's web
+console (or the machine's own `sshd`) working until step 5 has passed: it is the way back in if a
+policy change locks the person out.
 
-1. **Make the admin login** (not the agents' `cognitrix` user, never root), for example
-   `sudo adduser --disabled-password cognitrix-admin`, and give it only the rights its jobs need.
+1. **Make the admin login** (not the agents' `cognitrix` user, never root) and give it only the rights
+   its jobs need. Ubuntu or Debian: `sudo adduser --disabled-password --gecos "" cognitrix-admin`.
+   Fedora/RHEL: `sudo useradd -m cognitrix-admin` (no password is set, so it can't log in with one).
 2. **Turn it on** on the machine: `sudo tailscale set --ssh` (or `sudo tailscale up --ssh` when
    joining). It answers on port 22 of the tailnet address only; the machine's own `sshd` and public
-   port are not touched, and can be closed in the provider's firewall.
-3. **Allow it in the tailnet policy** (Tailscale admin page › Access controls). New tailnets already
-   have a rule that lets the person into their own devices with a browser check every 12 hours:
+   port are not touched.
+3. **Allow it in the tailnet policy** (Tailscale admin page › Access controls). Two things are needed,
+   and only for this machine and only as `cognitrix-admin`:
+   - **Network access to TCP 22.** A tailnet that allows only what it lists (not "allow all") needs a
+     rule letting each source reach port 22 on the machine, besides 48215 and 8000 from section 1.
+   - **An `ssh` rule** saying who may log in as which login.
+
+   Never widen a rule to `autogroup:member` on a tag, or to `autogroup:nonroot`: on a shared tailnet
+   that lets every member in, as every non-root login, including the agents' `cognitrix` user. A tag
+   matches every machine that carries it, so give this machine a tag of its own
+   (`--advertise-tags=tag:cloud-computer` when it joins, listed under `tagOwners`) if it is tagged.
+
+   **For the person**, named by their own login (or a group of admins), with a `check`: Tailscale
+   asks them to confirm in a browser now and then. If the machine is signed in as the person (not
+   tagged), `autogroup:self` already means "only their own devices":
    ```
+   "acls": [
+     {"action": "accept", "src": ["you@example.com"], "dst": ["tag:cloud-computer:22"]}
+   ],
    "ssh": [
-     {"action": "check", "src": ["autogroup:member"], "dst": ["autogroup:self"],
-      "users": ["autogroup:nonroot"]}
+     {"action": "check", "src": ["you@example.com"], "dst": ["tag:cloud-computer"],
+      "users": ["cognitrix-admin"]}
    ]
    ```
-   For agents, add a rule from the device the Cognitrix server runs on to this machine, as the admin
-   login only. It must be `accept`: agents can't answer `check`'s browser sign-in. With tags (the
-   machine joined with `--advertise-tags=tag:cloud-computer`, the server with `tag:cognitrix`, both
-   listed under `tagOwners`):
+   **For agents**, the source is the device the Cognitrix server runs on:
+   - The server runs on the person's own (untagged) device: the person's rule above already covers
+     it, `check` included. When Tailscale wants the check, Run On Tailnet Device returns a link; the
+     person opens it and the agent runs the command again. Keep the `check`.
+   - The server is a tagged, unattended device (for example `tag:cognitrix`): nobody is there to open a
+     check link, so it gets its own `accept` rule, from that tag only, to this machine's tag only, as
+     `cognitrix-admin` only. A tagged source can only reach tagged machines. The person still approves
+     every command in Cognitrix.
+     ```
+     "acls": [
+       {"action": "accept", "src": ["tag:cognitrix"], "dst": ["tag:cloud-computer:22"]}
+     ],
+     "ssh": [
+       {"action": "accept", "src": ["tag:cognitrix"], "dst": ["tag:cloud-computer"],
+        "users": ["cognitrix-admin"]}
+     ]
+     ```
+   Add tests to the same policy file, so Tailscale refuses to save a policy that lets others in. Use
+   another member's login (or a made-up one) for the denied case:
    ```
-   {"action": "accept", "src": ["tag:cognitrix"], "dst": ["tag:cloud-computer"],
-    "users": ["cognitrix-admin"]}
+   "sshTests": [
+     {"src": "you@example.com", "dst": ["tag:cloud-computer"],
+      "check": ["cognitrix-admin"], "deny": ["cognitrix", "root"]},
+     {"src": "someone-else@example.com", "dst": ["tag:cloud-computer"],
+      "deny": ["cognitrix-admin", "cognitrix", "root"]}
+   ]
    ```
-   A tagged source can only reach tagged machines this way, and `autogroup:self` never matches a tagged
-   machine, so with tags the person needs their own rule too (`"src": ["autogroup:member"]`,
-   `"dst": ["tag:cloud-computer"]`).
-4. **Check it** from one of the person's devices: `ssh cognitrix-admin@<machine>` (the machine's
-   tailnet name or `100.x` address). With `check` it opens a sign-in link the first time. `tailscale
-   status` on the machine shows `SSH` beside its own entry once it is on.
+   (For the tagged server, add `{"src": "tag:cognitrix", ... "accept": ["cognitrix-admin"],
+   "deny": ["cognitrix", "root"]}`.)
+4. **Check it** from one of the person's devices: `ssh cognitrix-admin@<machine>` (its tailnet name or
+   `100.x` address) logs in, after a sign-in link the first time; `ssh cognitrix@<machine>` and
+   `ssh root@<machine>` are refused. If a second member is on the tailnet, their
+   `ssh cognitrix-admin@<machine>` must be refused too.
 5. **Give it to the agents.** Add the machine in **Settings › Tailscale › Devices agents may use** with
    `cognitrix-admin` as the login and Tailscale SSH as the way in, then add **List Tailnet Devices** and
    **Run On Tailnet Device** to the agents that need it (no agent has them by default). Check it from a
    chat: List Tailnet Devices should show the machine as online with "you may run commands as
    cognitrix-admin (Tailscale SSH)", and a harmless Run On Tailnet Device call (`uptime`) should come
-   back once the person approves it. If it fails with "Tailscale wants the person to confirm it's
-   them", the rule is `check`, not `accept`: change it. If it says Tailscale SSH isn't on, run step 2
-   again.
+   back once the person approves it. "Tailscale wants the person to confirm it's them" is the `check`
+   working: open the link and run it again. If it can't connect at all, check the port 22 rule, then
+   that step 2 was run. Once this works from both the person's device and the server, the public SSH
+   port can be closed in the provider's firewall.
 
 ## When it doesn't work
 

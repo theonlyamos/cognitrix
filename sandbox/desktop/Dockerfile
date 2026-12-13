@@ -56,7 +56,12 @@ COPY --from=docker.io/tailscale/tailscale:stable /usr/local/bin/tailscale /usr/l
 # project with GitHub repositories signs git and gh in per command through the
 # key proxy (cognitrix/projects/repos.py, sandbox_env), so nothing is stored
 # here. Its own layer, so a new gh release doesn't rebuild the big one above.
-RUN install -d -m 755 /etc/apt/keyrings \
+# The CI build passes gh's latest version (.github/workflows/sandbox-image.yml),
+# so this layer is rebuilt when gh has a new release and comes from the build
+# cache otherwise.
+ARG GH_VERSION=latest
+RUN echo "GitHub CLI ${GH_VERSION}" \
+    && install -d -m 755 /etc/apt/keyrings \
     && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
         -o /etc/apt/keyrings/githubcli-archive-keyring.gpg \
     && chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg \
