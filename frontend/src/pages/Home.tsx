@@ -2869,6 +2869,26 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     const { text, ...turn } = failedTurn;
     void send(text, 'chat', turn, { keepComposer: true });
   };
+  // On a phone the chat box rests as one line (+, text, mic, Send) and grows
+  // to the full box once it is tapped. It stays open while anything is in it
+  // or anything around it needs it; auto-approve and incognito stay visible.
+  const [composerOpen, setComposerOpen] = useState(false);
+  const composerBoxRef = useRef<HTMLDivElement>(null);
+  const composerResting = isPhone && !composerOpen && !hasInput && attachments.length === 0
+    && quotes.length === 0 && !editSource && !rework && !reworkError && !question && !playbookNote
+    && !voice.active && !liveVoice && !confirmAutoApprove && !uploadError;
+  useEffect(() => {
+    if (!isPhone || !composerOpen) return;
+    const onDown = (e: PointerEvent) => {
+      const t = e.target as Element | null;
+      if (!t || composerBoxRef.current?.contains(t)) return;
+      // Pickers and dialogs that float over the page belong to the open box.
+      if (t.closest?.('[role="dialog"],[role="menu"],[role="listbox"],[aria-modal="true"]')) return;
+      setComposerOpen(false);
+    };
+    document.addEventListener('pointerdown', onDown);
+    return () => document.removeEventListener('pointerdown', onDown);
+  }, [isPhone, composerOpen]);
   const composer = (
     <div className="relative mx-auto max-w-3xl">
       <OutOfUsageCard
@@ -2925,8 +2945,14 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
         onDragLeave={() => setDragOver(false)}
         onDrop={(e) => { e.preventDefault(); setDragOver(false); void addFiles(e.dataTransfer.files); }}
+        ref={composerBoxRef}
+        data-testid="composer-box"
+        data-resting={composerResting ? 'true' : undefined}
+        onFocus={() => { if (isPhone) setComposerOpen(true); }}
+        onClickCapture={() => { if (isPhone) setComposerOpen(true); }}
         className={cn(
           'relative rounded-2xl border bg-panel shadow-[0_6px_24px_rgba(0,0,0,0.06)] transition-colors dark:shadow-[0_6px_24px_rgba(0,0,0,0.35)]',
+          composerResting && 'flex items-center gap-0.5 p-1.5',
           // subtle 1px accent border on focus/drag — no glow ring
           dragOver ? 'border-accent' : 'border-line focus-within:border-fg-dim',
         )}
@@ -2957,7 +2983,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           </div>
         )}
         {/* Where the agent works: the computer, then the folder, at the top of the box. */}
-        <div data-testid="composer-location" className={cn('flex min-w-0 flex-wrap items-center gap-0.5 px-2 pt-2', voice.active && '!hidden')}>
+        <div data-testid="composer-location" className={cn('flex min-w-0 flex-wrap items-center gap-0.5 px-2 pt-2', (voice.active || composerResting) && '!hidden')}>
           {(pcs.length > 0 || actBrowsers.length > 0 || chatComputerId || (inDeviceGroup && !incognito)) && (
             <ComputerChip
               devices={pcs}
@@ -3119,10 +3145,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             : busy && question === null
             ? tr('ui.home.addToWhatItS')
             : empty ? tr('ui.home.askAnything') : tr('ui.home.replyToName', { name: currentAgent?.name || 'the agent' })}
-          className={cn('block min-h-11 max-h-48 w-full resize-none bg-transparent outline-none focus-visible:outline-none px-4 pb-1 pt-3.5 text-[15px] text-fg placeholder:text-fg-dim', voice.active && '!hidden')}
+          className={cn('block min-h-11 max-h-48 w-full resize-none bg-transparent outline-none focus-visible:outline-none px-4 pb-1 pt-3.5 text-[15px] text-fg placeholder:text-fg-dim', voice.active && '!hidden',
+            composerResting && 'order-2 !h-11 min-w-0 flex-1 overflow-hidden whitespace-nowrap !px-1.5 !pb-0 !pt-[11px]')}
         />
-        <div className={cn('flex min-w-0 items-center gap-0.5 px-2 pb-2 pt-1', voice.active && '!hidden')}>
-          <div className="min-w-0">
+        <div data-testid="composer-controls" className={cn(composerResting ? 'contents' : 'flex min-w-0 items-center gap-0.5 px-2 pb-2 pt-1', voice.active && '!hidden')}>
+          <div className={cn('min-w-0', composerResting && 'order-1 flex-none')}>
           {confirmAutoApprove && (
             <AutoApproveConfirm onConfirm={() => setAutoApproveOn(true)} onClose={() => setConfirmAutoApprove(false)} />
           )}
@@ -3152,6 +3179,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               hideTag: pcs.length > 0,
             } : undefined}
             phone={isPhone}
+            resting={composerResting}
             onLiveVoice={() => setLiveVoice(true)}
             onSideQuestion={activeSessionId ? () => setSideOpen(true) : undefined}
             liveVoiceDisabled={!isConnected}
@@ -3196,16 +3224,16 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             )}
           </ComposerMenu>
           </div>
-          <span className="flex-1" />
+          <span className={cn('flex-1', composerResting && 'hidden')} />
           {/* Plan limits sit on the right, next to the send controls. */}
-          <div className="flex-none"><LimitsGauge provider={turnProvider} /></div>
+          <div className={cn('flex-none', composerResting && 'hidden')}><LimitsGauge provider={turnProvider} /></div>
           {!voice.active && !liveVoice && !(busy && hasInput) && (
             <>
               {activeSessionId && (
                 <SideQuestionButton onClick={() => setSideOpen((v) => !v)} active={sideOpen} className="rounded-lg max-sm:hidden" />
               )}
               {!isPhone && <LiveVoiceButton onClick={() => setLiveVoice(true)} disabled={!isConnected} className="rounded-lg" />}
-              <MicButton voice={voice} className="rounded-lg" />
+              <MicButton voice={voice} className={cn('rounded-lg', composerResting && 'order-3')} />
             </>
           )}
           {busy && !!hasInput && !voice.active && (
@@ -3228,6 +3256,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               'grid h-11 w-11 flex-none place-items-center rounded-full transition disabled:cursor-not-allowed disabled:opacity-50 hover:brightness-105 md:h-8 md:w-8',
               busy && !hasInput ? 'bg-danger text-bg' : 'bg-accent text-accent-foreground',
               voice.active && '!hidden',
+              composerResting && 'order-3',
             )}
           >
             {busy && !hasInput && stopping ? (

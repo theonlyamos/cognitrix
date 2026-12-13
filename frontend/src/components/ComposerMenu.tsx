@@ -124,6 +124,9 @@ interface Props {
   model?: ReactNode;
   /** A phone-width screen: the row keeps only the + button and what is switched on. */
   phone?: boolean;
+  /** The phone chat box is resting as one line: only the + button and the
+   *  risky switches that are on (auto-approve, incognito) show. */
+  resting?: boolean;
   /** Hands-free talking. On a phone it is offered in the sheet instead of the row. */
   onLiveVoice?: () => void;
   liveVoiceDisabled?: boolean;
@@ -333,10 +336,10 @@ export default function ComposerMenu(p: Props) {
           </>
         )}
       </div>
-      {p.children}
+      {!p.resting && p.children}
       {!p.phone && p.model}
-      {p.reasoning && <EffortChip value={p.reasoning} onChange={p.onReasoning} />}
-      {p.fast?.on && (
+      {p.reasoning && !p.resting && <EffortChip value={p.reasoning} onChange={p.onReasoning} />}
+      {p.fast?.on && !p.resting && (
         <button
           type="button"
           onClick={p.fast.onToggle}
@@ -347,7 +350,7 @@ export default function ComposerMenu(p: Props) {
           <FastIcon size={15} />
         </button>
       )}
-      {p.swarm?.on && (
+      {p.swarm?.on && !p.resting && (
         <button
           type="button"
           onClick={p.swarm.onToggle}
@@ -358,7 +361,7 @@ export default function ComposerMenu(p: Props) {
           <SwarmIcon size={15} />
         </button>
       )}
-      {p.sandbox?.on && !p.sandbox.hideTag && !p.phone && (
+      {p.sandbox?.on && !p.sandbox.hideTag && !p.phone && !p.resting && (
         <button
           type="button"
           onClick={p.sandbox.onToggle}
