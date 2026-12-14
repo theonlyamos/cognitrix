@@ -56,6 +56,8 @@ class SessionUpdate(BaseModel):
     title: str | None = Field(default=None, max_length=120)
     pinned: bool | None = None
     archived: bool | None = None
+    # Record what agents do on a computer in this chat (cognitrix/recordings).
+    record: bool | None = None
 
 
 class SessionBranch(BaseModel):
@@ -138,6 +140,13 @@ async def cleanup_owned_session_resources(
     except Exception:  # noqa: BLE001 - delivery checks the chat's generation too
         logger.debug('Could not drop held messages for %s', session_id, exc_info=True)
     try:
+        # Recordings of what agents did on a computer in this chat.
+        from cognitrix import recordings
+
+        await recordings.remove_for(chat_id=session_id)
+    except Exception:  # noqa: BLE001 - the retention sweep removes them later
+        logger.debug('Could not delete recordings for %s', session_id, exc_info=True)
+    try:
         # Copies of the chat's attachments made for coding agent CLIs.
         from cognitrix.providers import harness_attach
 
@@ -171,6 +180,7 @@ def _session_summary(session: Session) -> dict:
         'renamed': bool((getattr(session, 'title', None) or '').strip()),
         'pinned': bool(getattr(session, 'pinned', False)),
         'archived': bool(getattr(session, 'archived', False)),
+        'record': bool(getattr(session, 'record', False)),
         'datetime': session.datetime,
         'updated_at': data.get('updated_at'),
         'started_at': session.started_at,
@@ -584,6 +594,8 @@ async def update_session(
         session.pinned = bool(changes['pinned'])
     if changes.get('archived') is not None:
         session.archived = bool(changes['archived'])
+    if changes.get('record') is not None:
+        session.record = bool(changes['record'])
     await session.save()
     return _session_summary(session)
 

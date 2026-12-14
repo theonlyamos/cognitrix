@@ -254,6 +254,9 @@ class ChatRun:
         self.finished_at = time.monotonic()
         self.stop = None
         self._notify()
+        # A recording of this turn the recorder left open ends with it (cognitrix/recordings).
+        from cognitrix import recordings
+        recordings.finish_open_soon(chat_id=self.session_id)
         hooks, self.on_finish = self.on_finish, []
         for hook in hooks:
             try:

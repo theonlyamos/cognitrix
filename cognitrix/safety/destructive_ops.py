@@ -95,6 +95,7 @@ _KNOWN_LOW = frozenset({
     # to that branch only, with a pull request the person reviews before merging
     'open_project_repo', 'push_project_repo',
     'switch_model',  # moves this chat to another model, as the chat box picker does
+    'record_screen',  # turns this chat's recording on or off, as the chat settings switch does
     'list_tailnet_devices',  # reads the tailnet's machine list (Run On Tailnet Device always asks, below)
     'run_mcp_tool',  # the MCP action itself is checked in the agent loop
     # always-on agents: notes and alerts go to the run's own owner

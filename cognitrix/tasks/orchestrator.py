@@ -1620,6 +1620,9 @@ async def run(
         error_classifier=_run_error_code,
     )
     emitter = TaskRunEventEmitter(run_rec.id, claim=claim)
+    # Recordings of this run say on its stream when they start and stop (cognitrix/recordings).
+    from cognitrix import recordings
+    recordings.run_emitters[run_rec.id] = emitter
     lease_controller = LeaseController(claim, repository=repository)
     cancel_event = asyncio.Event()
     lease_errors: list[BaseException] = []
@@ -1990,6 +1993,13 @@ async def run(
             watcher.cancel()
         if watchers:
             await asyncio.gather(*watchers, return_exceptions=True)
+        try:
+            # A recorder that never said it finished: its recording ends with
+            # the run (before the lease goes, so the stream still takes the event).
+            await recordings.finish_open(run_id=run_rec.id)
+        except Exception:
+            logger.debug("Could not finish the run's recordings", exc_info=True)
+        recordings.run_emitters.pop(run_rec.id, None)
         if lease_entered:
             await lease_controller.__aexit__(*sys.exc_info())
         await deliver_completion_notification(run_rec.id)

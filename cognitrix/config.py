@@ -492,6 +492,7 @@ async def _ensure_schema():
     from cognitrix.models.push_subscription import PushSubscription
     from cognitrix.models.shared_provider_key import SharedProviderKey
     from cognitrix.models.sign_in import MODELS as SIGN_IN_MODELS
+    from cognitrix.recordings import MODELS as RECORDING_MODELS
     from cognitrix.models.tailnet_device import MODELS as TAILNET_DEVICE_MODELS
     from cognitrix.models.tool import Tool
     from cognitrix.models.usage import UsageDay
@@ -555,6 +556,7 @@ async def _ensure_schema():
         *PR_WATCH_MODELS,
         *PAIRED_DEVICE_MODELS,
         *SIGN_IN_MODELS,
+        *RECORDING_MODELS,
         *TAILNET_DEVICE_MODELS,
         *PROJECT_MODELS,
         *COMMAND_RULE_MODELS,

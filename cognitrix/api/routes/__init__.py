@@ -17,6 +17,7 @@ from ...api.routes.automations import automations_api, hooks_api
 from ...api.routes.base import api_router
 from ...api.routes.board import board_api
 from ...api.routes.browser import browser_api
+from ...api.routes.recordings import recordings_api
 from ...api.routes.channels import channel_hooks_api, channels_api
 from ...api.routes.chat_sharing import chat_sharing_api
 from ...api.routes.computer import computer_api
@@ -135,4 +136,5 @@ api_router.include_router(sandbox_api)
 api_router.include_router(devices_api)
 api_router.include_router(my_devices_api)
 api_router.include_router(browser_api)
+api_router.include_router(recordings_api)
 api_router.include_router(projects_api)

@@ -690,6 +690,10 @@ class Session(Model):
     pinned: bool | None = None
     """Kept at the top of the chat list."""
 
+    record: bool | None = None
+    """Record what agents do on a computer in this chat's turns
+    (cognitrix/recordings). Task runs are always recorded."""
+
     archived: bool | None = None
     """Hidden from the chat list until the person looks at archived chats."""
 

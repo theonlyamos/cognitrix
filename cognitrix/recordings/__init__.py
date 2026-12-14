@@ -1,0 +1,344 @@
+"""Video recordings of what an agent did on a computer.
+
+A task run is always recorded; a chat turn only when its chat has ``record``
+on (the chat settings PATCH, or the Record Screen tool when the person asks
+the agent). The recorder (the browser extension, the desktop app, or the
+sandbox's ffmpeg on the server) calls ``start``, sends the video in pieces
+(``append``) and calls ``finish``; over HTTP that is
+cognitrix/api/routes/recordings.py, and a server-side recorder calls these
+functions directly. A run or turn that ends finishes any recording still open
+(``finish_open``). Starting and stopping are told on the chat's or run's live
+stream as ``{"type": "recording", "id", "state": "started"|"stopped"}``.
+
+Files: ``settings.workdir/recordings/<safe user id>/<id>.<webm|mp4>``. Kept for
+``KEEP_DAYS`` (``prune``, run by the attachment maintenance sweep) and deleted
+with their task, chat or account.
+
+Persistence rule: ``save()`` once at creation; later writes are partial
+``update_one`` calls (``save()`` writes the whole row).
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from cognitrix.db import Model
+
+logger = logging.getLogger('cognitrix.recordings')
+
+KEEP_DAYS = 14
+MAX_SECONDS = 3600
+"""Longest recording a recorder should make (told to it by ``start``)."""
+MAX_BYTES = 500 * 1024 * 1024
+"""Most one recording may grow to; pieces past it are refused (413)."""
+MAX_CHUNK_BYTES = 16 * 1024 * 1024
+SOURCES = ('browser', 'desktop', 'sandbox')
+_ID = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+_EXT = {'video/webm': 'webm', 'video/mp4': 'mp4'}
+
+
+class Recording(Model):
+    user_id: str
+    source: str
+    """'browser' | 'desktop' | 'sandbox'."""
+    run_id: str = ''
+    task_id: str = ''
+    chat_id: str = ''
+    started_at: str = ''
+    ended_at: str = ''
+    """Naive UTC 'YYYY-MM-DD HH:MM:SS'; '' while recording."""
+    status: str = 'recording'
+    """'recording' | 'ready' | 'failed'."""
+    duration_s: float = 0.0
+    size: int = 0
+    chunks: int = 0
+    """Pieces received: the next piece's number."""
+    mime: str = ''
+    """'video/webm' or 'video/mp4', from the first piece."""
+    path: str = ''
+    """The file's name in the person's recordings folder."""
+
+
+MODELS = (Recording,)
+
+
+class Refused(Exception):
+    """``status``: the HTTP status the routes answer with."""
+
+    def __init__(self, status: int, reason: str):
+        super().__init__(reason)
+        self.status, self.reason = status, reason
+
+
+def _now(delta: timedelta = timedelta()) -> str:
+    return (datetime.now(UTC).replace(tzinfo=None) + delta).strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _iso(stamp: str) -> str:
+    return stamp.replace(' ', 'T') + 'Z' if stamp else ''
+
+
+def _root() -> Path:
+    from cognitrix.config import settings
+    return Path(settings.workdir) / 'recordings'
+
+
+def _folder(user_id: str) -> Path:
+    safe = re.sub(r'[^A-Za-z0-9_-]', '_', str(user_id))[:80] or '_'
+    return _root() / safe
+
+
+def file_of(rec: Recording) -> Path | None:
+    """The recording's file, built from its id (never from a stored path)."""
+    if not _ID.match(str(rec.id or '')) or rec.mime not in _EXT:
+        return None
+    return _folder(rec.user_id) / f'{rec.id}.{_EXT[rec.mime]}'
+
+
+def view(rec: Recording) -> dict[str, Any]:
+    return {'id': rec.id, 'source': rec.source, 'run_id': rec.run_id, 'chat_id': rec.chat_id,
+            'started_at': _iso(rec.started_at), 'duration_s': rec.duration_s, 'size': rec.size,
+            'mime': rec.mime, 'status': rec.status}
+
+
+def _mime(data: bytes) -> str:
+    if data[:4] == b'\x1a\x45\xdf\xa3':
+        return 'video/webm'
+    if data[4:8] == b'ftyp':
+        return 'video/mp4'
+    return ''
+
+
+# ---------------------------------------------------------------- who records what
+
+async def _run_of(user_id: str, run_id: str) -> Any:
+    """The person's task run, or None (unknown, or not theirs)."""
+    from cognitrix.tasks.base import Task
+    from cognitrix.tasks.run import TaskRun
+
+    run = await TaskRun.get(run_id)
+    if run is None:
+        return None
+    task = await Task.get(run.task_id)
+    owners = {str(run.requested_by or ''), str(getattr(task, 'owner_id', '') or '')} - {''}
+    return run if str(user_id) in owners else None
+
+
+async def _chat_of(user_id: str, chat_id: str) -> Any:
+    from cognitrix.sessions.base import Session
+
+    session = await Session.get(chat_id)
+    return session if session is not None and str(getattr(session, 'user_id', '') or '') == str(user_id) else None
+
+
+async def should_record(user_id: str, run_id: str | None = None, chat_id: str | None = None) -> bool:
+    """Task runs always record; a chat when its ``record`` is on. False for
+    anything that isn't this person's."""
+    if not user_id:
+        return False
+    if run_id:
+        return await _run_of(user_id, run_id) is not None
+    if chat_id:
+        session = await _chat_of(user_id, chat_id)
+        return bool(session is not None and getattr(session, 'record', False))
+    return False
+
+
+# ---------------------------------------------------------------- recording
+
+async def start(user_id: str, *, source: str, run_id: str | None = None, chat_id: str | None = None) -> Recording:
+    """Start a recording of a run or chat. Raises ``Refused`` (404 not theirs,
+    409 recording is off, 400 a bad request)."""
+    if source not in SOURCES or bool(run_id) == bool(chat_id):
+        raise Refused(400, 'Give a source and one of run_id or chat_id.')
+    task_id = ''
+    if run_id:
+        run = await _run_of(user_id, run_id)
+        if run is None:
+            raise Refused(404, 'Run not found.')
+        task_id = str(run.task_id)
+    else:
+        session = await _chat_of(user_id, chat_id or '')
+        if session is None:
+            raise Refused(404, 'Chat not found.')
+        if not getattr(session, 'record', False):
+            raise Refused(409, 'Recording is off for this chat.')
+    rec = Recording(user_id=str(user_id), source=source, run_id=str(run_id or ''), task_id=task_id,
+                    chat_id=str(chat_id or ''), started_at=_now())
+    await rec.save()
+    await announce(rec, 'started')
+    return rec
+
+
+async def owned(user_id: str, recording_id: str) -> Recording | None:
+    if not user_id or not _ID.match(str(recording_id or '')):
+        return None
+    rec = await Recording.get(recording_id)
+    return rec if rec is not None and rec.user_id == str(user_id) else None
+
+
+async def append(rec: Recording, n: int, data: bytes) -> Recording:
+    """Add piece ``n`` (0, 1, ...) to the file. A piece already taken is
+    accepted again without writing it twice (a resend after a lost answer)."""
+    if rec.status != 'recording':
+        raise Refused(409, 'This recording has finished.')
+    if n < rec.chunks:
+        return rec
+    if n != rec.chunks:
+        raise Refused(409, f'Expected piece {rec.chunks}.')
+    if not data:
+        raise Refused(400, 'Empty piece.')
+    if len(data) > MAX_CHUNK_BYTES or rec.size + len(data) > MAX_BYTES:
+        raise Refused(413, 'This recording is full.')
+    mime = rec.mime or _mime(data)
+    if not mime:
+        raise Refused(415, 'Send WebM or MP4 video.')
+    # Claim the piece first, so two senders can't both write it.
+    if not await Recording.update_one({'id': rec.id, 'chunks': n},
+                                      {'chunks': n + 1, 'size': rec.size + len(data), 'mime': mime}):
+        raise Refused(409, 'Piece already taken; ask again.')
+    rec.chunks, rec.size, rec.mime = n + 1, rec.size + len(data), mime
+    path = file_of(rec)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, 'ab') as out:
+            out.write(data)
+    except OSError:
+        # The count moved on without the bytes: the file can't be trusted now.
+        logger.exception('Could not write recording %s', rec.id)
+        await Recording.update_one({'id': rec.id}, {'status': 'failed', 'ended_at': _now()})
+        raise Refused(500, 'Could not store the video.') from None
+    if n == 0:
+        await Recording.update_one({'id': rec.id}, {'path': path.name})
+        rec.path = path.name
+    return rec
+
+
+async def finish(rec: Recording, duration_s: float | None = None) -> Recording:
+    """End a recording: 'ready' with video, 'failed' without. Repeating it is harmless."""
+    if rec.status != 'recording':
+        return rec
+    status = 'ready' if rec.size > 0 else 'failed'
+    changes: dict[str, Any] = {'status': status, 'ended_at': _now()}
+    if duration_s is not None and duration_s >= 0:
+        changes['duration_s'] = min(float(duration_s), float(MAX_SECONDS * 4))
+    elif rec.started_at:
+        started = datetime.strptime(rec.started_at, '%Y-%m-%d %H:%M:%S')
+        changes['duration_s'] = max(0.0, (datetime.now(UTC).replace(tzinfo=None) - started).total_seconds())
+    if await Recording.update_one({'id': rec.id, 'status': 'recording'}, changes):
+        for key, value in changes.items():
+            setattr(rec, key, value)
+        await announce(rec, 'stopped')
+    return await Recording.get(rec.id) or rec
+
+
+async def finish_open(*, run_id: str = '', chat_id: str = '') -> int:
+    """Finish what a recorder left open when its run or chat turn ended."""
+    scope = {'run_id': str(run_id)} if run_id else {'chat_id': str(chat_id)} if chat_id else None
+    if scope is None:
+        return 0
+    rows = list(await Recording.find({**scope, 'status': 'recording'}) or [])
+    for rec in rows:
+        await finish(rec)
+    return len(rows)
+
+
+def finish_open_soon(*, chat_id: str) -> None:
+    """``finish_open`` from code that can't wait (a chat turn's sync finish)."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    task = loop.create_task(finish_open(chat_id=chat_id))
+    _pending.add(task)
+    task.add_done_callback(_pending.discard)
+
+
+_pending: set[asyncio.Task] = set()
+
+
+# ---------------------------------------------------------------- live events
+
+# The emitter of each task run executing in this process (tasks/orchestrator.py).
+run_emitters: dict[str, Any] = {}
+
+
+async def announce(rec: Recording, state: str) -> None:
+    """``{"type": "recording", "id", "state"}`` on the chat's or run's live stream. Never raises."""
+    event = {'type': 'recording', 'id': rec.id, 'state': state}
+    try:
+        if rec.chat_id:
+            from cognitrix.sessions import runs as chat_runs
+            run = chat_runs.get_run(rec.user_id, rec.chat_id)
+            if run is not None and run.running:
+                run.record(event)
+        elif rec.run_id and rec.run_id in run_emitters:
+            # ponytail: only when the run executes in this process; a worker elsewhere misses it.
+            await run_emitters[rec.run_id].emit('recording', data=event)
+    except Exception:
+        logger.debug('Could not tell the stream about recording %s', rec.id, exc_info=True)
+
+
+# ---------------------------------------------------------------- reading, deleting
+
+async def listing(user_id: str, *, run_id: str = '', chat_id: str = '') -> list[Recording]:
+    if not user_id or not (run_id or chat_id):
+        return []
+    scope = {'run_id': str(run_id)} if run_id else {'chat_id': str(chat_id)}
+    return list(await Recording.find({**scope, 'user_id': str(user_id)}) or [])
+
+
+async def _delete(rows: list[Recording]) -> int:
+    for rec in rows:
+        path = file_of(rec)
+        try:
+            if path is not None:
+                path.unlink(missing_ok=True)
+        except OSError:
+            logger.debug('Could not delete %s', path, exc_info=True)
+        await Recording.delete_many({'id': rec.id})
+    return len(rows)
+
+
+async def remove_for(*, task_id: str = '', run_id: str = '', chat_id: str = '') -> int:
+    """Delete the recordings of a task (all its runs), a run or a chat."""
+    scope = ({'task_id': str(task_id)} if task_id else {'run_id': str(run_id)} if run_id
+             else {'chat_id': str(chat_id)} if chat_id else None)
+    return await _delete(list(await Recording.find(scope) or [])) if scope else 0
+
+
+async def remove_all(user_id: str) -> int:
+    """Delete every recording of a person, rows and files (their account is being removed)."""
+    if not user_id:
+        return 0
+    count = await _delete(list(await Recording.find({'user_id': str(user_id)}) or []))
+    folder = _folder(user_id)
+    try:
+        for path in folder.iterdir():
+            path.unlink(missing_ok=True)
+        folder.rmdir()
+    except OSError:
+        pass
+    return count
+
+
+async def prune() -> int:
+    """Delete recordings started more than ``KEEP_DAYS`` ago, and files that
+    old left without a record."""
+    # ponytail: reads every row; filter in the query if recordings get numerous.
+    cutoff = _now(-timedelta(days=KEEP_DAYS))
+    old = [r for r in await Recording.find() or [] if r.started_at and r.started_at < cutoff]
+    count = await _delete(old)
+    limit = (datetime.now(UTC) - timedelta(days=KEEP_DAYS)).timestamp()
+    try:
+        for folder in _root().iterdir():
+            for path in folder.iterdir():
+                if path.is_file() and path.stat().st_mtime < limit:
+                    path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return count

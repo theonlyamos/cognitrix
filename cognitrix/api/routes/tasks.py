@@ -1526,6 +1526,13 @@ async def soft_delete_task(task: Task) -> None:
             'next_run_at': None,
         },
     )
+    try:
+        # Recordings of the task's runs go with it.
+        from cognitrix import recordings
+
+        await recordings.remove_for(task_id=task.id)
+    except Exception:
+        logger.debug('Could not delete recordings of task %s', task.id, exc_info=True)
 
 
 @tasks_api.delete('/{task_id}')
