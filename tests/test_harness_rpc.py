@@ -589,6 +589,18 @@ def test_opencode_reads_the_attached_files_without_asking():
     assert json.loads(env['OPENCODE_CONFIG_CONTENT'])['permission']['external_directory'] == 'ask'
 
 
+def test_antigravity_gets_the_lent_tools_on_the_session(tmp_path):
+    # Not through a per-turn workspace folder: a resumed session keeps the
+    # first turn's folder, deleted by then, and loses call_mcp_tool.
+    folder = tmp_path / (h.AGY_TOOLS_DIR_PREFIX + 'abc')
+    argv, _, servers = h.rpc_command('antigravity-cli', 'agy', model='', effort='', cwd='/w',
+                                     tools_url='http://127.0.0.1:9/mcp', settings_file=str(folder),
+                                     extra_dirs=['/other'])
+    assert servers == [{'type': 'http', 'name': 'cognitrix', 'url': 'http://127.0.0.1:9/mcp', 'headers': []}]
+    assert str(folder) not in argv and not folder.exists()
+    assert argv[argv.index('--add-dir') + 1] == '/other'
+
+
 @pytest.mark.asyncio
 async def test_codex_sends_no_image_input_for_a_text_only_model():
     from cognitrix.providers.harness_attach import Attached

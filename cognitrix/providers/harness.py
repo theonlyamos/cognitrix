@@ -872,8 +872,8 @@ def rpc_command(key: str, program: str, *, model: str, effort: str, cwd: str, to
     data folder around it stays asked about.
 
     The lent Cognitrix tools reach each CLI the way its one-shot mode gets
-    them where that works in protocol mode too (OpenCode's config, Antigravity's workspace folder, Codex's -c options);
-    Copilot gets them on the ACP session."""
+    them where that works in protocol mode too (OpenCode's config, Codex's -c options);
+    Copilot and Antigravity get them on the ACP session."""
     from cognitrix.providers.harness_bridge import SERVER_NAME
 
     if key == 'codex':
@@ -908,12 +908,10 @@ def rpc_command(key: str, program: str, *, model: str, effort: str, cwd: str, to
         if tools_url:
             config['mcp'] = {SERVER_NAME: {'type': 'remote', 'url': tools_url, 'enabled': True, 'oauth': False}}
         env['OPENCODE_CONFIG_CONTENT'] = json.dumps(config)
-    elif key == 'antigravity-cli':
-        if tools_url and settings_file:
-            build_command(key, program, mode='edit', model=model, effort=effort, resume=None, new_session=None,
-                          cwd=cwd, tools_url=tools_url, settings_file=settings_file, extra_dirs=())
-            dirs.append(settings_file)
-    elif key == 'copilot-cli' and tools_url:
+    elif key in ('copilot-cli', 'antigravity-cli') and tools_url:
+        # On the session, not agy's per-turn workspace folder: a resumed agy
+        # session keeps the folder of the turn that made it, deleted by then,
+        # and loses the tools (and call_mcp_tool) for good.
         servers.append({'type': 'http', 'name': SERVER_NAME, 'url': tools_url, 'headers': []})
     argv = harness_rpc.acp_argv(key, program, model=model, extra_dirs=dirs, effort=effort)
     return argv, env, servers
