@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChatHorizon } from '@/components/ThemeArtwork';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
 import { answerWords } from '@/components/ThinkingBlock';
@@ -35,6 +35,9 @@ import { ChatApprovalCard } from '@/components/ChatApprovalCard';
 import { AccessRequestCard } from '@/components/AccessRequestCard';
 import { announceArtifactUpdate, onArtifactUpdate, onOpenArtifact, parseStamp, publishedFrom, type ArtifactList } from '@/lib/artifactPages';
 import { desktopName, getChatSandbox, sandboxStatus, setChatSandbox, type ChatSandbox, type SandboxDesktop } from '@/lib/sandbox';
+import { RecordingCards } from '@/components/RecordingCard';
+import { useRecordings } from '@/hooks/useRecordings';
+import { parseRecordingEvent, placeRecordings } from '@/lib/recordings';
 import { ChatSidebar, loadSidebarOpen, saveSidebarOpen, type SidebarActivity, type SidebarDesktop, type SidebarWaiting } from '@/components/ChatSidebar';
 import { loadDrawerOpen, newDraftKey, saveDrawerOpen } from '@/lib/terminals';
 import { QuestionCard, type QuestionAnswer, type QuestionRequest } from '@/components/QuestionCard';
@@ -101,6 +104,8 @@ interface ConvoSummary {
   started_by?: { agent_id: string; agent_name: string; session_id?: string | null } | null;
   pinned?: boolean;
   archived?: boolean;
+  /** Screen recordings are made of this chat's runs. */
+  record?: boolean;
 }
 
 /** An earlier message being reworded; sending replaces it and what followed. */
@@ -784,6 +789,18 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     return () => window.removeEventListener('keydown', onKey);
   }, [changesExpanded]);
   const chatSwarms = useChatSwarms(incognito ? null : activeSessionId, busy);
+
+  // Screen recordings: the ones still going (started, not yet stopped), told
+  // by the stream for one chat at a time, and this chat's saved recordings.
+  const [liveRecordings, setLiveRecordings] = useState<{ chat: string | null; ids: string[]; seen: number }>({ chat: null, ids: [], seen: 0 });
+  const { recordings: chatRecordings } = useRecordings(
+    { chatId: incognito ? null : activeSessionId },
+    { refreshKey: liveRecordings.seen },
+  );
+  // A stop the stream missed still ends it: the server lists it as finished.
+  const recordingNow = liveRecordings.chat === activeSessionId && liveRecordings.ids.some(
+    (id) => !chatRecordings.some((r) => r.id === id && r.status !== 'recording'),
+  );
   const busyRef = useRef(busy);
 
   // What this chat made (pages, documents), for its side panel.
@@ -1837,6 +1854,16 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           setQuestion((pending) => pending?.request_id === event.request_id ? null : pending);
           break;
         }
+        case 'recording': {
+          const rec = parseRecordingEvent(event as { type: string; id?: unknown; state?: unknown });
+          if (!rec) break;
+          const chat = sid || activeRef.current;
+          setLiveRecordings((prev) => {
+            const ids = prev.chat === chat ? prev.ids.filter((id) => id !== rec.id) : [];
+            return { chat, ids: rec.state === 'started' ? [...ids, rec.id] : ids, seen: prev.seen + 1 };
+          });
+          break;
+        }
         default:
           break;
       }
@@ -2762,6 +2789,24 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     pageCount ? `${pageCount} ${pageCount === 1 ? 'artifact' : 'artifacts'}` : '',
   ].filter(Boolean).join(' · ');
   const activeChat = allChats.find((c) => c.id === activeSessionId);
+  const recordingsByMessage = useMemo(() => placeRecordings(messages, chatRecordings), [messages, chatRecordings]);
+  // "Record this chat": the chat list's value, or what was picked here.
+  const [recordChoice, setRecordChoice] = useState<{ chat: string; on: boolean } | null>(null);
+  const recordOn = recordChoice && recordChoice.chat === activeSessionId ? recordChoice.on : !!activeChat?.record;
+  const changeRecord = useCallback(async (on: boolean) => {
+    const chat = activeRef.current;
+    if (!chat) return;
+    setRecordChoice({ chat, on });
+    try {
+      await api.patch(`/sessions/${encodeURIComponent(chat)}`, { record: on });
+    } catch (error) {
+      setRecordChoice((choice) => (choice?.chat === chat ? null : choice));
+      throw new Error(errorMessage(error, tr('ui.recordings.couldNotChangeRecording')));
+    }
+    // The saved choice stays shown even if the list is slow to carry it.
+    void refetchConvos({ silent: true });
+    void refetchAllChats({ silent: true });
+  }, [refetchAllChats, refetchConvos]);
   const currentAgent = agentById.get(agentId);
   // Fast mode is offered when this chat runs on a CLI that has one.
   const fastProvider = hasFastMode(chatModel?.provider || currentAgent?.llm?.provider);
@@ -3824,6 +3869,13 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             </h1>
           </div>
           <div className="flex flex-none items-center gap-1">
+            {recordingNow && (
+              <span role="status" title={tr('ui.recordings.thisChatIsBeingRecorded')}
+                className="inline-flex h-7 flex-none items-center gap-1.5 rounded-full border border-danger/40 bg-danger/10 px-2 text-[12px] font-medium text-danger-ink">
+                <span aria-hidden className="h-2 w-2 flex-none rounded-full bg-danger motion-safe:animate-pulse" />
+                <span className="max-sm:sr-only">{tr('ui.recordings.recordingNow')}</span>
+              </span>
+            )}
             {isConnected ? (
               <span className="sr-only">{tr('ui.home.connectionStatusConnected')}</span>
             ) : (
@@ -3920,8 +3972,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           ) : (
             <div className="py-4">
               {messages.map((message, index) => (
+                <Fragment key={message.id}>
                 <ChatMessageRow
-                  key={message.id}
                   message={message}
                   isLast={index === messages.length - 1}
                   streaming={streaming && index === messages.length - 1 && message.role === 'assistant'}
@@ -3934,6 +3986,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                   onNextStep={index === messages.length - 1 && index === lastReplyIndex && !busy ? acceptNextStep : undefined}
                   supersededCards={supersededCards.get(message.id)}
                 />
+                {recordingsByMessage.has(message.id) && (
+                  <div className="mx-auto w-full max-w-3xl px-4 py-2 sm:px-6">
+                    <RecordingCards recordings={recordingsByMessage.get(message.id)!} />
+                  </div>
+                )}
+                </Fragment>
               ))}
 
               {(waiting || (quiet && canGoQuiet)) && (
@@ -4138,6 +4196,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             folderPickerKey={folderPickerKey}
             foldersDisabled={busy || foldersUnavailable}
             sessionId={activeSessionId}
+            record={activeSessionId && !incognito ? { on: recordOn, onChange: changeRecord } : undefined}
             changes={chatChanges.changes?.sources ?? []}
             onOpenChanges={openChanges}
             about={{
