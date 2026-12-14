@@ -648,10 +648,39 @@ def _load_store() -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def remembered(chat_id: str | None, key: str, model: str, cwd: str) -> dict[str, Any] | None:
+def _session_key(chat_id: str, rpc: bool = False) -> str:
+    return f'{chat_id}|rpc' if rpc else chat_id
+
+
+def _valid_agy_tools_dir(value: Any) -> str | None:
+    """Only accept a direct child of the store folder named ``.agy-tools-*``."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        base = _store_file().parent.resolve()
+        candidate = Path(value).resolve()
+    except OSError:
+        return None
+    if candidate.parent != base or not candidate.name.startswith(AGY_TOOLS_DIR_PREFIX):
+        return None
+    return str(candidate)
+
+
+def _remove_agy_tools_dir(path: Any, active: set[str]) -> None:
+    valid = _valid_agy_tools_dir(path)
+    if not valid or valid in active:
+        return
+    try:
+        if os.path.isdir(valid):
+            shutil.rmtree(valid, ignore_errors=True)
+    except OSError:
+        pass
+
+
+def remembered(chat_id: str | None, key: str, model: str, cwd: str, *, rpc: bool = False) -> dict[str, Any] | None:
     if not chat_id:
         return None
-    entry = _load_store().get(chat_id)
+    entry = _load_store().get(_session_key(chat_id, rpc=rpc))
     if not isinstance(entry, dict):
         return None
     if (entry.get('harness'), entry.get('model'), entry.get('cwd')) != (key, model, cwd):
@@ -660,24 +689,46 @@ def remembered(chat_id: str | None, key: str, model: str, cwd: str) -> dict[str,
 
 
 def remember(chat_id: str | None, key: str, model: str, cwd: str, session: str, users: int,
-             prompt: str = '', note: str = '') -> None:
+             prompt: str = '', note: str = '', *, rpc: bool = False, tools_dir: str = '') -> None:
     """``note``: digest of the lent-tools note the CLI session was last given."""
     if not chat_id or not session:
         return
+    store_key = _session_key(chat_id, rpc=rpc)
+    clean_tools_dir = _valid_agy_tools_dir(tools_dir) or ''
+    stale_dirs: list[str] = []
     with _store_lock:
         data = _load_store()
-        data[chat_id] = {'harness': key, 'model': model, 'cwd': cwd, 'session': session,
-                         'users': users, 'prompt': prompt, 'note': note, 'at': time.time()}
+        previous = data.get(store_key)
+        if isinstance(previous, dict):
+            prev_dir = previous.get('tools_dir')
+            if prev_dir and prev_dir != clean_tools_dir:
+                stale_dirs.append(prev_dir)
+        entry: dict[str, Any] = {
+            'harness': key, 'model': model, 'cwd': cwd, 'session': session,
+            'users': users, 'prompt': prompt, 'note': note,
+            'transport': 'rpc' if rpc else 'oneshot', 'at': time.time(),
+        }
+        if clean_tools_dir:
+            entry['tools_dir'] = clean_tools_dir
+        data[store_key] = entry
         # Keep the file small: the most recent 500 chats.
         if len(data) > 500:
             for old in sorted(data, key=lambda k: data[k].get('at', 0))[:len(data) - 500]:
-                data.pop(old, None)
+                evicted = data.pop(old, None)
+                if isinstance(evicted, dict) and evicted.get('tools_dir'):
+                    stale_dirs.append(evicted['tools_dir'])
         path = _store_file()
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.harness_sessions.', suffix='.tmp')
         with os.fdopen(fd, 'w', encoding='utf-8') as fh:
             json.dump(data, fh)
         os.replace(tmp, path)
+        active = {
+            v for item in data.values() if isinstance(item, dict)
+            for v in (_valid_agy_tools_dir(item.get('tools_dir')),) if v
+        }
+    for old_dir in stale_dirs:
+        _remove_agy_tools_dir(old_dir, active)
 
 
 # --- command lines ---------------------------------------------------------------
@@ -858,7 +909,7 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
 
 
 def rpc_command(key: str, program: str, *, model: str, effort: str, cwd: str, tools_url: str | None,
-                settings_file: str | None, extra_dirs: list[str] | tuple[str, ...], fast: bool = False,
+                extra_dirs: list[str] | tuple[str, ...], fast: bool = False,
                 prompt_file: str | None = None, read_files: list[str] | tuple[str, ...] = (),
                 mode: str = 'ask',
                 ) -> tuple[list[str], dict[str, str], list[dict[str, Any]]]:
@@ -1560,6 +1611,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
     helpers: list[asyncio.Task] = []
     bridge: Any = None
     settings_file: str | None = None
+    keep_settings_dir = False
     prompt_file: str | None = None
     in_reasoning = False
     steer: Any = None
@@ -1664,18 +1716,6 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             attached = []
         if attached:
             new_message += '\n\n' + harness_attach.note(attached, inline_images=key == 'claude-code')
-        known = remembered(chat_id, key, model, cwd)
-        digest = prompt_digest(instructions)
-        note_digest = known.get('note', '') if known else ''
-        # An edited prompt starts a new CLI session with the chat so far: the
-        # CLIs keep the prompt a session started with when they resume it.
-        # (Sessions saved before the digest was kept count as unchanged.)
-        if (known and known.get('users') == users - 1 and known.get('session')
-                and known.get('prompt', digest) == digest):
-            resume, text = known['session'], new_message
-        else:
-            resume, text = None, first_message(instructions, earlier, new_message)
-        new_session = str(uuid.uuid4()) if harness.resumes_with_new_id and not resume else None
 
         # A read-only folder inside a writable one: the CLIs only take whole
         # folders, so Cognitrix answers this turn's file changes (or, with
@@ -1721,6 +1761,18 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         # own read-only mode, so they take such messages at the turn's end.
         autonomous = mode == 'full' and key in harness_rpc.RPC_KEYS
         rpc = ((can_ask or forwarded) and key in harness_rpc.RPC_KEYS) or autonomous
+        known = remembered(chat_id, key, model, cwd, rpc=rpc)
+        digest = prompt_digest(instructions)
+        note_digest = known.get('note', '') if known else ''
+        # An edited prompt starts a new CLI session with the chat so far: the
+        # CLIs keep the prompt a session started with when they resume it.
+        # (Sessions saved before the digest was kept count as unchanged.)
+        if (known and known.get('users') == users - 1 and known.get('session')
+                and known.get('prompt', digest) == digest):
+            resume, text = known['session'], new_message
+        else:
+            resume, text = None, first_message(instructions, earlier, new_message)
+        new_session = str(uuid.uuid4()) if harness.resumes_with_new_id and not resume else None
         turn_approver = mode_approver(approver, harness.label, mode) if forwarded else approver
         loop = asyncio.get_running_loop()
         events: asyncio.Queue = asyncio.Queue()
@@ -1761,14 +1813,16 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             extra_dirs = [*extra_dirs, harness_attach.folder_of(attached)]
         if autonomous:
             turn_approver = full_approver(cwd, [cwd, *extra_dirs, *(f.root for f in chat_folders)], may_write)
-        if bridge is not None and key in ('claude-code', 'copilot-cli'):
+        if not rpc and bridge is not None and key in ('claude-code', 'copilot-cli'):
             folder = _store_file().parent
             folder.mkdir(parents=True, exist_ok=True)
             settings_file = str(folder / f'.cli-tools-{uuid.uuid4().hex}.json')
-        elif bridge is not None and key == 'antigravity-cli':
+        elif not rpc and bridge is not None and key == 'antigravity-cli':
             folder = _store_file().parent
             folder.mkdir(parents=True, exist_ok=True)
-            settings_file = str(folder / f'{AGY_TOOLS_DIR_PREFIX}{uuid.uuid4().hex}')
+            reused = _valid_agy_tools_dir(known.get('tools_dir')) if resume and known else None
+            settings_file = reused or str(folder / f'{AGY_TOOLS_DIR_PREFIX}{uuid.uuid4().hex}')
+            keep_settings_dir = bool(reused)
         # The instructions go in the CLI's system prompt where it adds to its
         # own (the same file on every turn); otherwise in the first message.
         added = system_prompt(instructions) if takes_system_prompt(key) else ''
@@ -1810,7 +1864,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         if rpc:
             argv, env_extra, session_servers = rpc_command(
                 key, program, model=model, effort=effort, cwd=cwd, tools_url=tools_url, mode=mode,
-                settings_file=settings_file, extra_dirs=extra_dirs, fast=fast, prompt_file=prompt_file,
+                extra_dirs=extra_dirs, fast=fast, prompt_file=prompt_file,
                 read_files=[a.path for a in attached])
         else:
             argv, env_extra = build_command(key, program, mode=mode, model=model, effort=effort,
@@ -2272,7 +2326,16 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             yield fail(msg)
             return
         await close_cards('done')
-        remember(chat_id, key, model, cwd, session, users + steered, digest, note_digest)
+        saved_tools_dir = ''
+        if not rpc and key == 'antigravity-cli':
+            if settings_file:
+                saved_tools_dir = settings_file
+            elif resume and known:
+                saved_tools_dir = _valid_agy_tools_dir(known.get('tools_dir')) or ''
+        if chat_id and session and saved_tools_dir and saved_tools_dir == settings_file:
+            keep_settings_dir = True
+        remember(chat_id, key, model, cwd, session, users + steered, digest, note_digest,
+                 rpc=rpc, tools_dir=saved_tools_dir)
         response.llm_response = (response.llm_response or '').rstrip()
         response.finish_reason = 'stop'
         if usage:
@@ -2313,7 +2376,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         if bridge is not None and lent and key == 'antigravity-cli' and not bridge.listed:
             # The tools reach agy through a workspace folder; say so if it never looked.
             logger.warning('%s did not load the lent Cognitrix tools this turn.', harness.label)
-        if settings_file:
+        if settings_file and not keep_settings_dir:
             try:
                 if os.path.isdir(settings_file):
                     shutil.rmtree(settings_file, ignore_errors=True)
