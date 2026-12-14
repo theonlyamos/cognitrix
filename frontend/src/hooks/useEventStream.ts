@@ -22,6 +22,19 @@ export interface UseEventStreamOptions<T> {
   initialLastEventId?: string;
 }
 
+/** A connection attempt that gets no answer in this long is dropped and tried
+ * again: a server stuck behind slow work otherwise leaves it "reconnecting"
+ * for good, since nothing else retries an attempt that never fails. */
+export const CONNECT_TIMEOUT_MS = 20_000;
+/** The server sends a ping at least every 15 seconds; this long without a byte
+ * means the connection is dead even though it never closed. */
+export const IDLE_TIMEOUT_MS = 60_000;
+
+function clearTimer(timer: { current: ReturnType<typeof setTimeout> | null }) {
+  if (timer.current) clearTimeout(timer.current);
+  timer.current = null;
+}
+
 function cancelReader(reader: ReadableStreamReader<Uint8Array>) {
   const cancellation = reader.cancel();
   if (cancellation && typeof cancellation.catch === 'function') {
@@ -61,12 +74,15 @@ export function useEventStream<T>(options: UseEventStreamOptions<T>) {
   const abortRef = useRef<AbortController | null>(null);
   const retryCountRef = useRef(0);
   const retryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // The current attempt's answer deadline, then its silence deadline.
+  const watchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastEventIdRef = useRef(initialLastEventId);
   const connectRef = useRef<() => void>(() => undefined);
 
   const disconnect = useCallback(() => {
     if (retryTimeoutRef.current) clearTimeout(retryTimeoutRef.current);
     retryTimeoutRef.current = null;
+    clearTimer(watchdogRef);
     abortRef.current?.abort();
     abortRef.current = null;
     if (readerRef.current) {
@@ -94,6 +110,7 @@ export function useEventStream<T>(options: UseEventStreamOptions<T>) {
     abortRef.current?.abort();
     if (readerRef.current) cancelReader(readerRef.current);
     if (retryTimeoutRef.current) clearTimeout(retryTimeoutRef.current);
+    clearTimer(watchdogRef);
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -104,8 +121,9 @@ export function useEventStream<T>(options: UseEventStreamOptions<T>) {
     const timezone = browserTimezone();
     if (timezone) headers['X-Timezone'] = timezone;
 
-    const scheduleReconnect = (streamError?: Error) => {
-      if (controller.signal.aborted) return;
+    const scheduleReconnect = (streamError?: Error, dropped = false) => {
+      if (controller.signal.aborted && !dropped) return;
+      clearTimer(watchdogRef);
       if (autoReconnect && retryCountRef.current < maxRetries) {
         const delay = Math.min(1000 * (2 ** retryCountRef.current), 30000);
         phaseRef.current = 'waiting';
@@ -124,6 +142,23 @@ export function useEventStream<T>(options: UseEventStreamOptions<T>) {
       }
     };
 
+    // Drop this attempt (and try again) when it goes quiet for too long.
+    const watch = (ms: number, why: string) => {
+      clearTimer(watchdogRef);
+      watchdogRef.current = setTimeout(() => {
+        if (abortRef.current !== controller || controller.signal.aborted) return;
+        controller.abort();
+        if (readerRef.current) {
+          cancelReader(readerRef.current);
+          readerRef.current = null;
+        }
+        setIsConnected(false);
+        if (phaseRef.current === 'connected') onDisconnectRef.current?.();
+        scheduleReconnect(new Error(why), true);
+      }, ms);
+    };
+    watch(CONNECT_TIMEOUT_MS, 'The server took too long to answer');
+
     void fetch(`${API_BASE}${path}`, { headers, signal: controller.signal })
       .then((response) => {
         if (!response.ok) {
@@ -134,6 +169,7 @@ export function useEventStream<T>(options: UseEventStreamOptions<T>) {
         if (!reader) throw new Error('Failed to get reader from response');
 
         readerRef.current = reader;
+        watch(IDLE_TIMEOUT_MS, 'The connection went quiet');
         phaseRef.current = 'connected';
         setIsConnected(true);
         setIsConnecting(false);
@@ -155,6 +191,7 @@ export function useEventStream<T>(options: UseEventStreamOptions<T>) {
                 return;
               }
 
+              watch(IDLE_TIMEOUT_MS, 'The connection went quiet');
               buffer += decoder.decode(value, { stream: true });
               const parsed = consumeSSE(buffer);
               buffer = parsed.rest;
