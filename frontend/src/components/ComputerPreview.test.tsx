@@ -211,4 +211,50 @@ describe('ComputerPreview', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(300_000); });
     expect(lib.openViewer).toHaveBeenCalledTimes(6);
   });
+
+  it('resumes an idle-paused preview when the pointer comes back', async () => {
+    vi.useFakeTimers();
+    const { container } = render(<ComputerPreview desktop="a1" label="Researcher" idleTimeoutMs={1000} onOpen={() => {}} />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    act(() => { rfb.made[0].dispatchEvent(new Event('connect')); });
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
+    expect(screen.getByText('PAUSED')).toBeInTheDocument();
+    expect(rfb.made.length).toBe(1);
+
+    // Still paused with no one around.
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(rfb.made.length).toBe(1);
+
+    fireEvent.pointerMove(container.firstElementChild!);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(lib.openViewer).toHaveBeenCalledTimes(2);
+    expect(rfb.made.length).toBe(2);
+    act(() => { rfb.made[1].dispatchEvent(new Event('connect')); });
+    expect(screen.getByText('LIVE')).toBeInTheDocument();
+  });
+
+  it('tries again on pointer activity after the retry cap is reached', async () => {
+    vi.useFakeTimers();
+    lib.openViewer.mockRejectedValue(new Error('offline'));
+    const { container } = render(<ComputerPreview desktop="a1" label="Researcher" idleTimeoutMs={0} onOpen={() => {}} />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    for (const delay of [5_000, 10_000, 20_000, 40_000, 60_000]) {
+      await act(async () => { await vi.advanceTimersByTimeAsync(delay); });
+    }
+    expect(lib.openViewer).toHaveBeenCalledTimes(6);
+    await act(async () => { await vi.advanceTimersByTimeAsync(300_000); });
+    expect(lib.openViewer).toHaveBeenCalledTimes(6);
+
+    fireEvent.pointerDown(container.firstElementChild!);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(lib.openViewer).toHaveBeenCalledTimes(7);
+
+    // The backoff starts over rather than retrying on every event.
+    fireEvent.pointerMove(container.firstElementChild!);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(lib.openViewer).toHaveBeenCalledTimes(7);
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(lib.openViewer).toHaveBeenCalledTimes(8);
+  });
 });

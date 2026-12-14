@@ -130,6 +130,28 @@ export function ComputerPreview({ desktop, label, onOpen, className, idleTimeout
     return () => window.clearTimeout(timer);
   }, [active, state, attempt]);
 
+  // Someone pointing at or focusing a preview that paused while idle (or gave up
+  // retrying) is watching again: bring the picture back.
+  const retriesExhausted = state === 'closed' && retryCountRef.current >= RETRY_DELAYS_MS.length;
+  useEffect(() => {
+    if (!pageVisible || !inView || (!idlePaused && !retriesExhausted)) return;
+    const container = containerRef.current;
+    if (!container) return;
+    const wake = () => {
+      retryCountRef.current = 0;
+      if (idlePaused) setIdlePaused(false);
+      else setAttempt((n) => n + 1);
+    };
+    container.addEventListener('pointermove', wake);
+    container.addEventListener('pointerdown', wake);
+    container.addEventListener('focusin', wake);
+    return () => {
+      container.removeEventListener('pointermove', wake);
+      container.removeEventListener('pointerdown', wake);
+      container.removeEventListener('focusin', wake);
+    };
+  }, [pageVisible, inView, idlePaused, retriesExhausted]);
+
   return (
     <div ref={containerRef} className={cn('group relative aspect-[16/10] w-full overflow-hidden rounded-lg border border-line bg-[#1d2126]', className)}>
       {/* The picture is under the button, so every click opens the panel. */}
