@@ -1,6 +1,7 @@
 """The agents' sandboxed computer: driver sandbox mode, the worker wire format,
 RemoteDriver, approvals and the live screen API. Runs anywhere (fake backend,
 no Docker); the live container test is tests/test_sandbox_computer_live.py."""
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -578,3 +579,72 @@ def test_browser_skills_get_a_reminder_while_the_agent_has_a_computer(monkeypatc
     monkeypatch.setenv('COGNITRIX_COMPUTER_SANDBOX', 'docker')
     assert "person's own computer" in _host_browser_note(skill)
     assert _host_browser_note(other) == ''
+
+
+def test_a_stalled_docker_fails_fast_instead_of_piling_up(monkeypatch):
+    """Docker Desktop stalled (a full disk): one read call times out, then the
+    next ones fail at once for a while instead of each waiting minutes."""
+    import subprocess as _sp
+
+    from cognitrix.computer import DriverError
+    from cognitrix.computer.sandbox import client as sandbox_client
+    mgr = sandbox_client.SandboxManager(image='img', docker='docker')
+    calls = []
+
+    def hanging(argv, **kwargs):
+        calls.append((argv, kwargs['timeout']))
+        raise _sp.TimeoutExpired(argv, kwargs['timeout'])
+    monkeypatch.setattr(sandbox_client.subprocess, 'run', hanging)
+    with pytest.raises(DriverError):
+        mgr.existing('u1')
+    assert calls[0][1] == sandbox_client.DOCKER_READ_TIMEOUT_S  # not the 120 s default
+    assert mgr.docker_stalled()
+    with pytest.raises(sandbox_client.DockerNotAnswering):
+        mgr.existing('u1')
+    assert len(calls) == 1  # no second hanging call
+
+    # Once the pause is over and Docker answers again, it's used as before.
+    mgr._stalled_until = 0.0
+    monkeypatch.setattr(sandbox_client.subprocess, 'run',
+                        lambda argv, **kw: SimpleNamespace(returncode=1, stdout='', stderr='No such object'))
+    assert mgr.existing('u1') is None and not mgr.docker_stalled()
+
+
+def test_inspect_answers_are_shared(monkeypatch):
+    """Callers asking at the same moment (the panel, terminals, plan limits)
+    share one `docker inspect` instead of starting one each."""
+    from cognitrix.computer.sandbox import client as sandbox_client
+    mgr = sandbox_client.SandboxManager(image='img', docker='docker')
+    started = threading.Event()
+    release = threading.Event()
+    runs = []
+
+    def slow(argv, **kwargs):
+        runs.append(argv)
+        started.set()
+        release.wait(5)
+        return SimpleNamespace(returncode=1, stdout='', stderr='')
+    monkeypatch.setattr(sandbox_client.subprocess, 'run', slow)
+    answers = []
+    threads = [threading.Thread(target=lambda: answers.append(mgr._inspect('box'))) for _ in range(5)]
+    threads[0].start()
+    started.wait(5)
+    for t in threads[1:]:
+        t.start()
+    time.sleep(0.1)
+    release.set()
+    for t in threads:
+        t.join(5)
+    assert answers == [None] * 5 and len(runs) == 1
+    assert mgr._inspect('box') is None and len(runs) == 1  # still fresh
+    assert mgr._inspect('box', fresh=True) is None and len(runs) == 2
+
+
+def test_key_proxy_doesnt_ask_docker_desktop_for_its_os(monkeypatch):
+    from cognitrix.computer.sandbox import client as sandbox_client
+    mgr = sandbox_client.SandboxManager(image='img', docker='docker')
+    monkeypatch.setattr(sys, 'platform', 'win32')
+    monkeypatch.delenv('COGNITRIX_SANDBOX_PROXY_BIND', raising=False)
+    monkeypatch.delenv('COGNITRIX_SANDBOX_PROXY_HOST', raising=False)
+    monkeypatch.setattr(mgr, '_docker', lambda *a, **k: pytest.fail('asked docker'))
+    assert mgr._proxy_addresses() == ('127.0.0.1', 'host.docker.internal')
