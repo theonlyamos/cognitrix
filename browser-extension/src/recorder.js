@@ -21,7 +21,8 @@ import { load } from './lib/store.js';
 const CHECK_MS = 300;             // how often the page the agent is in is checked
 const CHECK_TIMEOUT_MS = 1500;    // a check that takes longer counts as "no"
 const RUN_GRACE_MS = 90_000;      // a task run's steps let go of their tabs between steps
-const OFF_MS = 12 * 3600_000;     // not recorded (the server said so, or the person stopped it)
+const OFF_MS = 12 * 3600_000;     // the person stopped it here: not recorded again for a while
+const NOT_RECORDED_MS = 30_000;   // the server said this chat is not recorded: ask again soon, it can be turned on
 const STOPPED_MS = 180_000;       // the agent's Stop: its winding-down calls start nothing new
 const FAILED_MS = 5 * 60_000;     // the server could not start one: not asked again for a while
 const UPLOAD_TRIES = 3;
@@ -130,8 +131,9 @@ async function start(rec) {
   try {
     made = await (await call('/recordings/start', { method: 'POST', body: startBody(rec.session), link: rec.link })).json();
   } catch (error) {
-    // 409: this run or chat is not recorded. Anything else: not now.
-    off.set(rec.session, Date.now() + (error?.status === 409 ? OFF_MS : FAILED_MS));
+    // 409: this run or chat is not recorded (yet: the person or the agent may turn it on).
+    // Anything else: not now.
+    off.set(rec.session, Date.now() + (error?.status === 409 ? NOT_RECORDED_MS : FAILED_MS));
     if (sessions.get(rec.session) === rec) sessions.delete(rec.session);
     return;
   }

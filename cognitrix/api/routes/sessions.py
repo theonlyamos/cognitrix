@@ -583,20 +583,33 @@ async def update_session(
     _, session = await _load_authorized_session(session_id, ctx)
     if session.task_id or session.run_id:
         raise _not_found()
+    changes = body.model_dump(exclude_unset=True)
+    if set(changes) == {'record'} and changes['record'] is not None:
+        # Saved on its own: a running turn leaves it as stored when it saves
+        # (CHAT_CHOICES), so it can change mid-turn.
+        session.record = bool(changes['record'])
+        await type(session).update_one({'id': str(session.id)}, {'record': session.record})
+        if not session.record:
+            from cognitrix import recordings
+            await recordings.turned_off(str(session.id))
+        return _session_summary(session)
     # A running turn saves its own copy of the chat when it ends and would
     # undo this change.
     if _chat_is_running(ctx, session_id):
         raise HTTPException(status_code=409, detail='This chat is still working. Try again when it finishes.')
-    changes = body.model_dump(exclude_unset=True)
     if 'title' in changes:
         session.title = (changes['title'] or '').strip() or None
     if changes.get('pinned') is not None:
         session.pinned = bool(changes['pinned'])
     if changes.get('archived') is not None:
         session.archived = bool(changes['archived'])
+    stop_recording = changes.get('record') is False and bool(session.record)
     if changes.get('record') is not None:
         session.record = bool(changes['record'])
     await session.save()
+    if stop_recording:
+        from cognitrix import recordings
+        await recordings.turned_off(str(session.id))
     return _session_summary(session)
 
 

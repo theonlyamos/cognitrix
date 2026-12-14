@@ -30,7 +30,7 @@ logger = logging.getLogger('cognitrix.log')
 
 # A chat's own choices, picked in the chat box or by an agent and saved on their own
 # (sessions/base.py Session.save keeps a newer stored value over a stale copy).
-CHAT_CHOICES = ('computer', 'run_in_sandbox', 'folders')
+CHAT_CHOICES = ('computer', 'run_in_sandbox', 'folders', 'record')
 
 # The chat whose turn is running, so a tool that changes one of its fields
 # (Manage Paired Computers 'use') changes the copy the turn saves at its end too.

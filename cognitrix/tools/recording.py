@@ -31,7 +31,9 @@ async def record_screen(on: bool = True, *, parent: Any | None = None):
     # The live copy (saved when the turn ends) and the stored row (read by recorders now).
     session.record = bool(on)
     await Session.update_one({'id': session.id}, {'record': bool(on)})
+    session.mark_saved('record')
     if not on:
+        # Stops this turn's screen video too, not only the stored rows.
         from cognitrix import recordings
-        await recordings.finish_open(chat_id=str(session.id))
+        await recordings.turned_off(str(session.id))
     return ToolOutcome.success('Recording is on for this chat.' if on else 'Recording is off for this chat.')

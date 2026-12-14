@@ -34,8 +34,13 @@ KEEP_DAYS = 14
 MAX_SECONDS = 3600
 """Longest recording a recorder should make (told to it by ``start``)."""
 DESKTOP_STALE_AFTER = timedelta(seconds=MAX_SECONDS) + timedelta(minutes=10)
-"""How long a desktop recording may stay open before ``finish_open`` gives up on
-its recorder: the ffmpeg hard cap plus time to upload."""
+"""How long a desktop (or browser) recording may stay open before it is taken
+as abandoned: the longest recording plus time to upload."""
+BROWSER_FLUSH = timedelta(minutes=3)
+"""How long a browser recording may go without a piece once its run or turn
+has ended before the server closes it. The extension keeps a run's tabs for 90 s
+between steps, waits up to 10 s for its recorder to stop and then sends the
+last piece and finishes the recording itself."""
 MAX_BYTES = 500 * 1024 * 1024
 """Most one recording may grow to; pieces past it are refused (413)."""
 MAX_CHUNK_BYTES = 16 * 1024 * 1024
@@ -64,6 +69,8 @@ class Recording(Model):
     """'video/webm' or 'video/mp4', from the first piece."""
     path: str = ''
     """The file's name in the person's recordings folder."""
+    touched_at: str = ''
+    """When the last piece came (naive UTC, like ``started_at``)."""
 
 
 MODELS = (Recording,)
@@ -201,10 +208,12 @@ async def append(rec: Recording, n: int, data: bytes) -> Recording:
     if not mime:
         raise Refused(415, 'Send WebM or MP4 video.')
     # Claim the piece first, so two senders can't both write it.
+    touched = _now()
     if not await Recording.update_one({'id': rec.id, 'chunks': n},
-                                      {'chunks': n + 1, 'size': rec.size + len(data), 'mime': mime}):
+                                      {'chunks': n + 1, 'size': rec.size + len(data), 'mime': mime,
+                                       'touched_at': touched}):
         raise Refused(409, 'Piece already taken; ask again.')
-    rec.chunks, rec.size, rec.mime = n + 1, rec.size + len(data), mime
+    rec.chunks, rec.size, rec.mime, rec.touched_at = n + 1, rec.size + len(data), mime, touched
     path = file_of(rec)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -239,8 +248,14 @@ async def finish(rec: Recording, duration_s: float | None = None) -> Recording:
     return await Recording.get(rec.id) or rec
 
 
-async def finish_open(*, run_id: str = '', chat_id: str = '') -> int:
-    """Finish what a recorder left open when its run or chat turn ended."""
+async def finish_open(*, run_id: str = '', chat_id: str = '', now: bool = False) -> int:
+    """Finish what a recorder left open when its run or chat turn ended.
+
+    Browser recorders send their last piece and finish the recording themselves
+    a little after the run or turn ends (``BROWSER_FLUSH``), so theirs are
+    closed later, once they have gone quiet, unless ``now`` (recording was
+    turned off: pieces still on their way are refused and the extension stops).
+    Returns how many were finished now."""
     scope = {'run_id': str(run_id)} if run_id else {'chat_id': str(chat_id)} if chat_id else None
     if scope is None:
         return 0
@@ -249,15 +264,51 @@ async def finish_open(*, run_id: str = '', chat_id: str = '') -> int:
     # Past DESKTOP_STALE_AFTER their recorder is gone (say the engine died
     # mid-upload), so finish those too rather than leave them open forever.
     stale = _now(-DESKTOP_STALE_AFTER)
-    rows = [rec for rec in await Recording.find({**scope, 'status': 'recording'}) or []
-            if rec.source != 'desktop' or _abandoned(rec, stale)]
+    rows, later = [], []
+    for rec in await Recording.find({**scope, 'status': 'recording'}) or []:
+        if rec.source == 'desktop':
+            if _abandoned(rec, stale):
+                rows.append(rec)
+        elif rec.source == 'browser' and not now and not _quiet(rec):
+            later.append(str(rec.id))
+        else:
+            rows.append(rec)
     for rec in rows:
         await finish(rec, _rescued_duration(rec) if rec.source == 'desktop' else None)
+    if later:
+        _spawn(_finish_when_quiet(later))
     return len(rows)
 
 
+def _quiet(rec: Recording) -> bool:
+    """A browser recording that has had no piece for ``BROWSER_FLUSH``."""
+    return (rec.touched_at or rec.started_at or '') < _now(-BROWSER_FLUSH)
+
+
+async def _finish_when_quiet(ids: list[str]) -> None:
+    """Close browser recordings whose run or turn ended once their recorder
+    has stopped sending, if it never finished them itself. Never raises."""
+    try:
+        while ids:
+            await asyncio.sleep(BROWSER_FLUSH.total_seconds())
+            waiting = []
+            for rec_id in ids:
+                rec = await Recording.get(rec_id)
+                if rec is None or rec.status != 'recording':
+                    continue
+                if _quiet(rec):
+                    await finish(rec)
+                else:
+                    waiting.append(rec_id)
+            ids = waiting
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.debug('Could not close browser recordings %s', ids, exc_info=True)
+
+
 def _abandoned(rec: Recording, stale: str) -> bool:
-    """A desktop recording open so long its recorder can't still be uploading."""
+    """A recording open so long its recorder can't still be recording or uploading."""
     return not rec.started_at or rec.started_at < stale
 
 
@@ -271,12 +322,13 @@ def _rescued_duration(rec: Recording) -> float | None:
 
 
 async def finish_abandoned() -> int:
-    """Finish desktop recordings of any run or chat left open past
+    """Finish desktop and browser recordings of any run or chat left open past
     ``DESKTOP_STALE_AFTER``. A run calls ``finish_open`` only once, as it ends,
-    when its desktop recording is still fresh; the maintenance sweep calls this."""
+    when such a recording is still fresh (and a server restart loses the wait
+    for a browser one); the maintenance sweep calls this."""
     stale = _now(-DESKTOP_STALE_AFTER)
-    rows = [rec for rec in await Recording.find({'source': 'desktop', 'status': 'recording'}) or []
-            if _abandoned(rec, stale)]
+    rows = [rec for rec in await Recording.find({'status': 'recording'}) or []
+            if rec.source in ('desktop', 'browser') and _abandoned(rec, stale)]
     for rec in rows:
         await finish(rec, _rescued_duration(rec))
     return len(rows)
@@ -284,16 +336,33 @@ async def finish_abandoned() -> int:
 
 def finish_open_soon(*, chat_id: str) -> None:
     """``finish_open`` from code that can't wait (a chat turn's sync finish)."""
+    _spawn(finish_open(chat_id=chat_id))
+
+
+def _spawn(coro: Any) -> None:
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
+        coro.close()
         return
-    task = loop.create_task(finish_open(chat_id=chat_id))
+    task = loop.create_task(coro)
     _pending.add(task)
     task.add_done_callback(_pending.discard)
 
 
 _pending: set[asyncio.Task] = set()
+
+
+async def turned_off(chat_id: str) -> None:
+    """Recording was turned off for a chat: stop its screen video now (it is
+    saved in the background, keeping what was recorded) and close its browser
+    recordings, so the extension's next piece is refused and it stops. Never raises."""
+    try:
+        from cognitrix.computer import run_video
+        run_video.end_chat(chat_id, 'recording turned off')
+        await finish_open(chat_id=str(chat_id), now=True)
+    except Exception:
+        logger.debug('Could not stop the recordings of chat %s', chat_id, exc_info=True)
 
 
 # ---------------------------------------------------------------- live events
