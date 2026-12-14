@@ -181,6 +181,17 @@ async def should_record(user_id: str, run_id: str | None = None, chat_id: str | 
     return False
 
 
+async def whole_screen_allowed(user_id: str, chat_id: str | None = None) -> bool:
+    """Did the person allow (on the Record Screen card) recording a paired
+    computer's whole screen in this chat? Its own Record the screen switch
+    allows it otherwise (computer/paired/connector.py)."""
+    if not user_id or not chat_id:
+        return False
+    session = await _chat_of(user_id, chat_id)
+    return bool(session is not None and getattr(session, 'record', False)
+                and getattr(session, 'record_whole_screen', False))
+
+
 # ---------------------------------------------------------------- recording
 
 async def start(user_id: str, *, source: str, run_id: str | None = None, chat_id: str | None = None) -> Recording:

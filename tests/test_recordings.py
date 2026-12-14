@@ -293,6 +293,43 @@ async def test_record_screen_off_stops_the_running_screen_video(db, monkeypatch)
     assert turn.record is False and (await Session.get(chat.id)).record is False
 
 
+async def test_agent_asks_to_record_and_allowing_covers_the_whole_screen(db, monkeypatch):
+    from cognitrix.api.routes import sessions as routes
+    from cognitrix.computer import run_video
+    from cognitrix.safety.approval_gate import ALWAYS_ASK_CATEGORIES
+    from cognitrix.safety.destructive_ops import DestructiveOpDetector, RiskLevel
+    from cognitrix.sessions.base import Session, live_session
+    from cognitrix.tools.recording import record_screen
+    from cognitrix.tools.utils import ToolExecutionContext, reset_execution_context, set_execution_context
+
+    asking = DestructiveOpDetector().analyze('record_screen', {'on': True, 'reason': 'so you can check it'})
+    assert asking.risk_level == RiskLevel.MEDIUM and 'screen_record' in asking.categories
+    assert set(asking.categories) & ALWAYS_ASK_CATEGORIES and 'so you can check it' in asking.details
+    assert DestructiveOpDetector().analyze('record_screen', {'on': False}).risk_level == RiskLevel.LOW
+
+    chat = await _chat(record=False)
+    assert not await recordings.whole_screen_allowed('u1', chat.id)
+    turn = await Session.get(chat.id)
+    token, live = set_execution_context(ToolExecutionContext(user_id='u1')), live_session.set(turn)
+    try:
+        await record_screen.run(on=True, reason='long job')  # the person allowed the card
+    finally:
+        live_session.reset(live)
+        reset_execution_context(token)
+    assert await recordings.whole_screen_allowed('u1', chat.id)
+    assert not await recordings.whole_screen_allowed('u2', chat.id)
+    # The chat switch turning it off takes the whole-screen allowance away too.
+    monkeypatch.setattr(run_video, 'end_chat', lambda chat_id, why='': None)
+    monkeypatch.setattr(routes, '_chat_is_running', lambda ctx, sid: False)
+
+    async def load(session_id, ctx, **_):
+        return None, await Session.get(session_id)
+    monkeypatch.setattr(routes, '_load_authorized_session', load)
+    await routes.update_session(chat.id, routes.SessionUpdate(record=False), _ctx('u1'))
+    assert not await recordings.whole_screen_allowed('u1', chat.id)
+    assert (await Session.get(chat.id)).record_whole_screen is False
+
+
 async def test_start_and_stop_reach_the_chat_page_live_tagged(db, monkeypatch):
     from cognitrix.sessions import runs as chat_runs
 

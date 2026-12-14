@@ -339,15 +339,17 @@ function LendComputer() {
       .catch((err) => { if (live) setError(errorMessage(err, tr('ui.settings.devices.lend.couldNotLoad'))); });
     return () => { live = false; };
   }, []);
-  // While screen recording is allowed here, show when an agent's video is being made.
+  // While apps are lent (recording needs them), show when an agent's video is being made:
+  // by this device's switch, or allowed by the person in a chat.
   const recordAllowed = !!lent?.powers.includes('record');
+  const appsLent = !!lent?.powers.includes('apps');
   useEffect(() => {
-    if (!recordAllowed) return undefined;
+    if (!appsLent) return undefined;
     const timer = setInterval(() => {
       devicesApi.computer().then((c) => setLent((prev) => (prev ? { ...prev, recording: c.recording } : c))).catch(() => {});
     }, 5000);
     return () => clearInterval(timer);
-  }, [recordAllowed]);
+  }, [appsLent]);
 
   const save = async (change: Partial<LentComputer>) => {
     setBusy(true);

@@ -290,6 +290,37 @@ async def test_turned_on_later_in_the_turn_records(server, monkeypatch):
     await run_video.end_chat('c1')
 
 
+async def test_paired_pc_switched_off_waits_for_the_person_to_allow_it_in_the_chat(server, monkeypatch):
+    class PcScreen(_Screen):
+        source = 'desktop'
+        person_allowed = False
+
+        async def start(self, max_seconds, token):
+            self.calls.append(('start', self.person_allowed))
+            if not self.person_allowed:
+                raise run_video._Unavailable('Screen recording is switched off on this PC.')
+
+    screen = PcScreen('pc:1')
+    monkeypatch.setattr(run_video, '_screen_for', lambda *a: screen)
+    monkeypatch.setattr(run_video, 'RECHECK_S', 0)
+    server.mod.allowed = False
+    server.mod.whole_screen_allowed = lambda user_id, chat_id=None: server.mod.allowed
+    token = _in_chat()
+    try:
+        run_video.note_window_call('Click Element', {})
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert screen.calls == [('start', False)] and not any(c[0] == 'start' for c in server)
+        server.mod.allowed = True  # the person allowed the Record Screen card
+        run_video.note_window_call('Click Element', {})
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    finally:
+        reset_execution_context(token)
+    assert screen.calls[-1] == ('start', True) and ('start', None, 'desktop') in server
+    await run_video.end_chat('c1')
+
+
 async def test_next_turn_records_while_the_last_uploads_and_two_screens_both_record(server, monkeypatch):
     screens = {'a': _Screen('sandbox:u1:a'), 'b': _Screen('sandbox:u1:b')}
     pick = {'now': 'a'}
@@ -390,7 +421,11 @@ async def test_paired_pc_ends_its_video_when_paused_or_record_is_off(monkeypatch
                                               'args': {'action': action, 'token': 't1', **args}})
 
     no_record = {**cfg, 'powers': ['files', 'apps']}
-    assert (await call('start', cfg=no_record))['error'] == 'unavailable'  # the owner didn't allow it
+    off = await call('start', cfg=no_record)
+    assert off['error'] == 'unavailable' and 'switched off' in off['message']  # the owner didn't allow it
+    # ...unless they allowed it in the chat (the Record Screen card).
+    assert (await call('start', cfg=no_record, person_allowed=True))['ok'] and connector.screen_recording()
+    assert (await call('discard'))['ok'] and not connector.screen_recording()
     assert (await call('start'))['ok'] and connector.screen_recording()
     paused = {**cfg, 'paused': True}
     # Paused: nothing new starts, but stopping and deleting still work.

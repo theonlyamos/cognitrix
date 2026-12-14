@@ -4516,7 +4516,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.settings.devices.lend.stopSharing": "Ne plus partager",
   "ui.settings.devices.lend.title": "Utiliser cet appareil comme ordinateur",
   "ui.settings.devices.lend.powerRecord": "Enregistrer l'écran",
-  "ui.settings.devices.lend.recordHint": "Pendant qu'un agent travaille ici dans un chat ou une exécution de tâche enregistrés, tout l'écran de cet appareil est enregistré, y compris toute autre fenêtre au premier plan. La pause l'arrête.",
+  "ui.settings.devices.lend.recordHint": "Pendant qu'un agent travaille ici dans un chat ou une exécution de tâche enregistrés, tout l'écran de cet appareil est enregistré, y compris toute autre fenêtre au premier plan. Un agent peut aussi vous demander dans un chat de l'enregistrer. La pause l'arrête.",
   "ui.settings.devices.lend.recordingNow": "L'écran de cet appareil est enregistré pour un agent.",
   "ui.settings.devices.lend.stopRecording": "Arrêter l'enregistrement",
   "ui.settings.devices.loading": "Chargement…",

@@ -30,7 +30,7 @@ logger = logging.getLogger('cognitrix.log')
 
 # A chat's own choices, picked in the chat box or by an agent and saved on their own
 # (sessions/base.py Session.save keeps a newer stored value over a stale copy).
-CHAT_CHOICES = ('computer', 'run_in_sandbox', 'folders', 'record')
+CHAT_CHOICES = ('computer', 'run_in_sandbox', 'folders', 'record', 'record_whole_screen')
 
 # The chat whose turn is running, so a tool that changes one of its fields
 # (Manage Paired Computers 'use') changes the copy the turn saves at its end too.
@@ -693,6 +693,11 @@ class Session(Model):
     record: bool | None = None
     """Record what agents do on a computer in this chat's turns
     (cognitrix/recordings). Task runs are always recorded."""
+
+    record_whole_screen: bool | None = None
+    """The person allowed (on the Record Screen card) recording a paired
+    computer's whole screen in this chat, even where that computer's own Record
+    the screen switch is off. Cleared when recording is turned off."""
 
     archived: bool | None = None
     """Hidden from the chat list until the person looks at archived chats."""

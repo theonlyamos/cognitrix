@@ -4515,7 +4515,7 @@ const uiEn = {
   "ui.settings.devices.lend.stopSharing": "Stop sharing",
   "ui.settings.devices.lend.title": "Use this device as a computer",
   "ui.settings.devices.lend.powerRecord": "Record the screen",
-  "ui.settings.devices.lend.recordHint": "While an agent works here in a recorded chat or task run, this device's whole screen is recorded, including any other window in front. Pausing stops it.",
+  "ui.settings.devices.lend.recordHint": "While an agent works here in a recorded chat or task run, this device's whole screen is recorded, including any other window in front. An agent can also ask you in a chat to record it. Pausing stops it.",
   "ui.settings.devices.lend.recordingNow": "This device's screen is being recorded for an agent.",
   "ui.settings.devices.lend.stopRecording": "Stop recording",
   "ui.settings.devices.loading": "Loading…",

@@ -4516,7 +4516,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.settings.devices.lend.stopSharing": "Dejar de compartir",
   "ui.settings.devices.lend.title": "Usar este dispositivo como ordenador",
   "ui.settings.devices.lend.powerRecord": "Grabar la pantalla",
-  "ui.settings.devices.lend.recordHint": "Mientras un agente trabaja aquí en un chat o una ejecución de tarea grabados, se graba toda la pantalla de este dispositivo, incluida cualquier otra ventana delante. Pausar lo detiene.",
+  "ui.settings.devices.lend.recordHint": "Mientras un agente trabaja aquí en un chat o una ejecución de tarea grabados, se graba toda la pantalla de este dispositivo, incluida cualquier otra ventana delante. Un agente también puede pedirte en un chat que la grabe. Pausar lo detiene.",
   "ui.settings.devices.lend.recordingNow": "La pantalla de este dispositivo se está grabando para un agente.",
   "ui.settings.devices.lend.stopRecording": "Detener grabación",
   "ui.settings.devices.loading": "Cargando…",

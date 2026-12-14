@@ -183,8 +183,10 @@ async def run_call(cfg: dict[str, Any], message: dict[str, Any]) -> dict[str, An
     if name == SCREEN_VIDEO and args.get('action') != 'start':
         # Ending a video is always allowed (paused or not): it stops the capture.
         return await _run_video_call(call_id, args, fail)
-    if name == SCREEN_VIDEO and RECORD not in clean_powers(cfg.get('powers')):
-        return fail('unavailable', 'Screen recording is switched off on this PC.')
+    if name == SCREEN_VIDEO and RECORD not in clean_powers(cfg.get('powers')) and not args.get('person_allowed'):
+        # Its owner can switch it on here, or allow it in the chat (Record Screen asks them).
+        return fail('unavailable', 'Screen recording is switched off on this PC. Turn on recording with Record '
+                    'Screen: it asks the person, and allows this screen for the chat.')
     if cfg.get('paused'):
         return fail('paused', 'Agents are paused on this PC.')
     if power not in clean_powers(cfg.get('powers')):

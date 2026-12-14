@@ -589,7 +589,10 @@ async def update_session(
         # Saved on its own: a running turn leaves it as stored when it saves
         # (CHAT_CHOICES), so it can change mid-turn.
         session.record = bool(changes['record'])
-        await type(session).update_one({'id': str(session.id)}, {'record': session.record})
+        data = {'record': session.record}
+        if not session.record:  # a paired computer's whole screen needs asking again
+            data['record_whole_screen'] = False
+        await type(session).update_one({'id': str(session.id)}, data)
         if not session.record:
             from cognitrix import recordings
             await recordings.turned_off(str(session.id))
@@ -607,6 +610,8 @@ async def update_session(
     stop_recording = changes.get('record') is False and bool(session.record)
     if changes.get('record') is not None:
         session.record = bool(changes['record'])
+        if not session.record:
+            session.record_whole_screen = False
     await session.save()
     if stop_recording:
         from cognitrix import recordings

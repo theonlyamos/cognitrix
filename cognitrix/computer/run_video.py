@@ -140,6 +140,8 @@ class _PcScreen:
 
     def __init__(self, device_id: str):
         self.device_id = device_id
+        # The person allowed its whole screen in this chat (Record Screen card).
+        self.person_allowed = False
         self.label = f'pc:{device_id}'
 
     async def _do(self, action: str, **args: Any) -> dict:
@@ -156,7 +158,7 @@ class _PcScreen:
         return out if isinstance(out, dict) else {}
 
     async def start(self, max_seconds: float, token: str) -> None:
-        await self._do('start', max_seconds=max_seconds, token=token)
+        await self._do('start', max_seconds=max_seconds, token=token, person_allowed=self.person_allowed)
 
     async def stop(self, token: str) -> dict:
         return await self._do('stop', token=token)
@@ -190,9 +192,17 @@ class _Recording:
                 _done.pop(self.key, None)
                 _skipped[self.key] = time.monotonic()
                 return
+            if hasattr(self.screen, 'person_allowed') and self.chat_id:
+                allowed = getattr(server, 'whole_screen_allowed', None)
+                self.screen.person_allowed = bool(allowed and await _call(allowed, self.user_id, chat_id=self.chat_id))
             try:
                 await self.screen.start(HARD_MAX_S, self.token)
             except _Unavailable as exc:
+                if 'switched off' in str(exc):
+                    # Its owner's switch is off: allowed later in the chat (Record Screen card)?
+                    _done.pop(self.key, None)
+                    _skipped[self.key] = time.monotonic()
+                    return
                 _warn_once(self.screen.label, 'No screen video for %s: %s', self.screen.label, exc)
                 return
             try:
