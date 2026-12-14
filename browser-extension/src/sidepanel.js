@@ -875,7 +875,18 @@ chrome.tabs.onUpdated.addListener((tabId, change) => {
 });
 chrome.storage.session.onChanged.addListener((changes) => {
   if (changes.intent?.newValue) handleIntent();
+  if (changes.recordings) drawRecording(changes.recordings.newValue);
 });
+
+// While a run or chat is recorded, the agent's tabs are being filmed: say so, with a Stop.
+function drawRecording(recordings) {
+  $('recbar').classList.toggle('hidden', !(Array.isArray(recordings) && recordings.length));
+}
+chrome.storage.session.get('recordings').then(({ recordings }) => drawRecording(recordings)).catch(() => {});
+$('rec-stop').onclick = () => {
+  chrome.runtime.sendMessage({ type: 'rec-person-stop' }).catch(() => {});
+  drawRecording([]);
+};
 onChange(async (changes) => {
   const before = linked(state.config || {});
   state.config = await load();

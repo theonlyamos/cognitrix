@@ -32,14 +32,16 @@ async function failure(response) {
   return errorOf(response.status, body);
 }
 
-async function raw(server, path, { method = 'GET', body, token = '', signal } = {}) {
+/** `body` is sent as JSON; `bytes` (a recording's video) as they are. */
+async function raw(server, path, { method = 'GET', body, bytes, token = '', signal } = {}) {
   const headers = { Accept: 'application/json' };
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (bytes !== undefined) headers['Content-Type'] = 'video/webm';
+  else if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (token) headers.Authorization = `Bearer ${token}`;
   try {
     return await fetch(`${server}/api/v1${path}`, {
       method, headers, signal, credentials: 'omit', cache: 'no-store',
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: bytes !== undefined ? bytes : body === undefined ? undefined : JSON.stringify(body),
     });
   } catch (error) {
     if (error?.name === 'AbortError') throw error;

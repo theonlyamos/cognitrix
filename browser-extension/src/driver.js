@@ -9,9 +9,11 @@ import { clickNeedsOk, keyNeedsOk, typeNeedsOk } from './lib/commit.js';
 import { install } from './lib/inpage.js';
 import { activates, parseKeys } from './lib/keys.js';
 import { readPage } from './lib/page.js';
+import { privateFields } from './lib/screenrec.js';
 import { prepare } from './lib/scriptworld.js';
 import { neverAllowed, siteOf, siteOk } from './lib/sites.js';
 import { load, save } from './lib/store.js';
+import { isRecording, sessionStopped, stopAll as stopRecordings, tabDropped, tabUsed } from './recorder.js';
 
 const WORLD = 'cognitrix';
 const IDLE_MS = 60_000;          // let go of a tab this long after the last call
@@ -164,12 +166,14 @@ function listen() {
     clearTimeout(tab.idle);
     clearInterval(tab.beat);
     attached.delete(source.tabId);
+    tabDropped(source.tabId);
     badge();
     // The person closed the browser's "is being debugged" bar: that is a Stop.
     if (reason === 'canceled_by_user') stopChat(tab.session, tab.turn);
   });
   chrome.tabs.onRemoved.addListener((tabId) => {
     attached.delete(tabId);
+    tabDropped(tabId);
     forget(tabId);
     badge();
   });
@@ -241,6 +245,7 @@ async function attach(tabId, ctx) {
   tab.sites = Array.isArray(ctx.sites) ? ctx.sites : [];
   clearTimeout(tab.idle);
   tab.idle = setTimeout(() => release(tabId), IDLE_MS);
+  tabUsed(tabId, tab.session); // recorded, while the server records this work
   return tab;
 }
 
@@ -258,6 +263,7 @@ export async function release(tabId) {
     // the page is gone
   }
   attached.delete(tabId);
+  tabDropped(tabId);
   try {
     await chrome.debugger.detach({ tabId });
   } catch {
@@ -289,6 +295,7 @@ function stopChat(session, turn = '') {
   // A task run is stopped as a whole (the server cancels it), whichever step was in the tab.
   stopped.set(session, { turn: session.startsWith('run:') ? '' : turn, at: Date.now() });
   onStop(session, turn);
+  sessionStopped(session);
   releaseChat(session);
 }
 
@@ -305,10 +312,12 @@ function wasStopped(ctx) {
   return true;
 }
 
-function badge() {
+export function badge() {
   try {
-    chrome.action.setBadgeBackgroundColor({ color: '#6d5ef5' });
-    chrome.action.setBadgeText({ text: attached.size ? '●' : '' });
+    const recording = isRecording();
+    chrome.action.setBadgeBackgroundColor({ color: recording ? '#d93025' : '#6d5ef5' });
+    chrome.action.setBadgeText({ text: recording ? 'REC' : attached.size ? '●' : '' });
+    chrome.action.setTitle({ title: recording ? 'Cognitrix: recording the tabs an agent works in' : 'Ask Cognitrix about this page' });
   } catch {
     // no toolbar button here
   }
@@ -1032,7 +1041,57 @@ export async function handleMessage(message) {
 
 /** Let go of everything (paused, switched off, unlinked). */
 export async function releaseAll() {
+  // Recordings end at once (the last chunks are still sent); the tabs are not kept waiting for that.
+  const ending = stopRecordings();
   for (const tabId of [...attached.keys()]) await release(tabId);
+  await ending;
+}
+
+/** For the recorder: may frames of this tab be kept right now? Looks at the page and at every
+ *  embedded page in it, as `cover` does for a picture: { never } on a page (or embedded page)
+ *  agents may never use, { failed } when something could not be checked, else { fields }. */
+export async function recordCheck(tabId) {
+  const tab = attached.get(tabId);
+  if (!tab) return { failed: true };
+  const config = await load();
+  const info = (await targets()).get(tabId);
+  if (!info) return { failed: true };
+  if (neverAllowed(info.url, config.server)) return { never: true };
+  const site = siteOf(info.url);
+  const fields = [];
+  let never = false;
+  const look = async (session, frameId) => {
+    const contextId = await frameWorld(tabId, tab, session, frameId);
+    const out = await cmd(tabId, session, 'Runtime.evaluate', { expression: `(${privateFields.toString()})()`, contextId, returnByValue: true });
+    if (out.exceptionDetails || !Array.isArray(out.result?.value)) throw new Error('not checked');
+    fields.push(...out.result.value);
+  };
+  const scan = async (session, node, depth) => {
+    const inner = [];
+    // An embedded page running apart from this one is looked at through its own session.
+    const apart = new Set([...tab.kids.values()].map((kid) => kid.target));
+    for (const child of node.childFrames || []) {
+      if (!apart.has(child.frame.id)) inner.push({ session, id: child.frame.id, frame: child.frame, node: child });
+    }
+    for (const kid of tab.kids.values()) {
+      if (kid.parent !== session || kid.type !== 'iframe') continue;
+      const tree = await treeOf(tabId, kid.session);
+      inner.push({ session: kid.session, id: kid.target, frame: tree?.frame, node: tree });
+    }
+    for (const item of inner) {
+      if (!item.frame || depth >= 6) throw new Error('not checked');
+      if (frameRefusal(urlOf(item.frame), site, config, {})) never = true;
+      await look(item.session, item.id);
+      await scan(item.session, item.node, depth + 1);
+    }
+  };
+  try {
+    await look('', tab.frameId);
+    await scan('', await treeOf(tabId, ''), 0);
+  } catch {
+    return { failed: true };
+  }
+  return never ? { never: true } : { fields };
 }
 
 export function setStopHandler(fn) {
