@@ -1,6 +1,7 @@
 import { useEffect, useImperativeHandle, useRef, forwardRef } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
+import { SearchAddon } from '@xterm/addon-search';
 import '@xterm/xterm/css/xterm.css';
 import { terminalTheme, type TerminalFrame } from '@/lib/terminals';
 
@@ -10,6 +11,9 @@ export interface XtermHandle {
   focus: () => void;
   selection: () => string;
   clearSelection: () => void;
+  findNext: (term: string, opts?: { caseSensitive?: boolean; regex?: boolean; incremental?: boolean }) => boolean;
+  findPrevious: (term: string, opts?: { caseSensitive?: boolean; regex?: boolean }) => boolean;
+  clearSearch: () => void;
 }
 
 interface Props {
@@ -21,6 +25,8 @@ interface Props {
   visible: boolean;
   /** Ctrl+J (and Ctrl+`) belong to the app: they toggle the drawer. */
   onToggleKey?: () => void;
+  /** Cmd+F / Ctrl+Shift+F open scrollback search in the drawer. */
+  onFindKey?: () => void;
   onSelection?: (text: string) => void;
   onExit?: (code: number | null) => void;
   onClosed?: () => void;
@@ -36,6 +42,7 @@ export const XtermView = forwardRef<XtermHandle, Props>(function XtermView(props
   const box = useRef<HTMLDivElement>(null);
   const term = useRef<Terminal | null>(null);
   const fit = useRef<FitAddon | null>(null);
+  const search = useRef<SearchAddon | null>(null);
   const socket = useRef<WebSocket | null>(null);
   const latest = useRef(props);
   latest.current = props;
@@ -51,6 +58,12 @@ export const XtermView = forwardRef<XtermHandle, Props>(function XtermView(props
     focus: () => term.current?.focus(),
     selection: () => term.current?.getSelection() ?? '',
     clearSelection: () => term.current?.clearSelection(),
+    findNext: (query, opts) => search.current?.findNext(query, opts) ?? false,
+    findPrevious: (query, opts) => search.current?.findPrevious(query, opts) ?? false,
+    clearSearch: () => {
+      search.current?.clearDecorations();
+      term.current?.clearSelection();
+    },
   }));
 
   useEffect(() => {
@@ -68,10 +81,13 @@ export const XtermView = forwardRef<XtermHandle, Props>(function XtermView(props
       theme: terminalTheme(),
     });
     const fitter = new FitAddon();
+    const searcher = new SearchAddon();
     xterm.loadAddon(fitter);
+    xterm.loadAddon(searcher);
     xterm.open(box.current);
     term.current = xterm;
     fit.current = fitter;
+    search.current = searcher;
 
     xterm.attachCustomKeyEventHandler((event) => {
       if (event.type !== 'keydown') return true;
@@ -80,6 +96,17 @@ export const XtermView = forwardRef<XtermHandle, Props>(function XtermView(props
       if (mod && !event.altKey && (key === 'j' || event.code === 'Backquote')) {
         event.preventDefault();
         latest.current.onToggleKey?.();
+        return false;
+      }
+      // Find in terminal: Cmd+F or Ctrl+Shift+F (leave plain Ctrl+F for shell readline).
+      if (
+        !event.altKey &&
+        key === 'f' &&
+        ((event.metaKey && !event.ctrlKey) || (event.ctrlKey && event.shiftKey))
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        latest.current.onFindKey?.();
         return false;
       }
       // Copy: Ctrl+Shift+C, or Ctrl+C with text selected (otherwise Ctrl+C interrupts).
@@ -202,6 +229,10 @@ export const XtermView = forwardRef<XtermHandle, Props>(function XtermView(props
       resize.dispose();
       socket.current?.close();
       socket.current = null;
+      search.current?.clearDecorations();
+      search.current?.dispose();
+      search.current = null;
+      fit.current = null;
       xterm.dispose();
       term.current = null;
     };
