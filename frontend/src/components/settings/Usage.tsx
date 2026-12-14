@@ -484,6 +484,8 @@ export function UsageSettings() {
   const total = data?.total;
   const days = data?.by_day ?? [];
   const byProvider = data?.by_provider ?? [];
+  const hasProviders = byProvider.length > 0;
+  const effectiveSplit: Split = split === 'provider' && !hasProviders ? 'type' : split;
 
   const providerSub = (p: Totals & { provider: string }) => {
     const calls = trn(p.calls, 'ui.chatTokens.modelCalls_one', 'ui.chatTokens.modelCalls_other', {
@@ -499,7 +501,7 @@ export function UsageSettings() {
     }
     const parts = [calls, formatTokens(tokensOf(p))];
     if (!unpriced && paidText !== listText) {
-      parts.push(`${paidText} ${tr('ui.settings.usage.paid').toLowerCase()}`);
+      parts.push(tr('ui.settings.usage.amountPaid', { amount: paidText }));
     }
     return parts.join(' · ');
   };
@@ -586,24 +588,22 @@ export function UsageSettings() {
                   <span className="text-[12px] text-fg-dim">{tr('ui.settings.usage.splitBy')}</span>
                   <Segmented<Split>
                     label={tr('ui.settings.usage.splitBy')}
-                    value={split}
+                    value={effectiveSplit}
                     onChange={setSplit}
                     options={[
                       { value: 'type', label: tr('ui.settings.usage.type') },
-                      { value: 'provider', label: tr('ui.chatModelPicker.provider') },
+                      ...(hasProviders ? [{ value: 'provider' as const, label: tr('ui.chatModelPicker.provider') }] : []),
                       { value: 'model', label: tr('ui.settings.usage.model') },
                       { value: 'agent', label: tr('ui.settings.usage.agent') },
                     ]}
                   />
                 </div>
-                <DayChart data={data} metric={shown} split={split} names={names} />
+                <DayChart data={data} metric={shown} split={effectiveSplit} names={names} />
               </div>
 
-              {byProvider.length > 0 && (
-                // i18n-ignore
-                <section className="mt-3 min-w-0 rounded-[12px] border border-line bg-panel p-3.5" aria-label="By provider">
-                  {/* i18n-ignore */}
-                  <div className="mb-1 font-mono text-[10.5px] tracking-[0.12em] text-fg-dim">BY PROVIDER</div>
+              {hasProviders && (
+                <section className="mt-3 min-w-0 rounded-[12px] border border-line bg-panel p-3.5" aria-label={tr('ui.settings.usage.byProvider')}>
+                  <div className="mb-1 font-mono text-[10.5px] tracking-[0.12em] text-fg-dim">{tr('ui.settings.usage.byProvider_upper')}</div>
                   <ShareBars
                     metric={shown}
                     rows={panelRows(byProvider, names.providerColours, (p) => p.provider, (p) => providerName(p.provider), providerSub)}

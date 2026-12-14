@@ -1417,7 +1417,7 @@ def test_shown_text_done_blocks_and_zero_ms(monkeypatch):
     assert shown.take_reasoning() == {'reasoning': 'note', 'reasoning_ms': 1}
 
 
-def test_codex_defaults_to_gpt_6_3_astra_and_catalog_has_note():
+def test_codex_defaults_to_gpt_6_3_astra_and_catalog_excludes_it(monkeypatch):
     from cognitrix.config import settings
     from cognitrix.providers import catalog
 
@@ -1426,12 +1426,17 @@ def test_codex_defaults_to_gpt_6_3_astra_and_catalog_has_note():
     )
     assert h.HARNESSES['codex'].models[0] == 'gpt-6.3-astra'
 
-    note = catalog.note_for('openai', 'gpt-6.3-astra')
-    assert note is not None
-    assert note.size == 'large'
-    assert note.tags == ('reasoning', 'coding', 'vision', 'long')
-    models = [(n.provider, n.model) for n in catalog.NOTES]
-    assert models.index(('openai', 'gpt-6.3-astra')) < models.index(('openai', 'gpt-6.2-astra'))
+    # gpt-6.3-astra is Codex-only: not projected onto OpenAI or OpenRouter and never auto-picked.
+    assert catalog.note_for('openai', 'gpt-6.3-astra') is None
+    assert catalog.note_for('openrouter', 'openai/gpt-6.3-astra') is None
+    assert all(n.model != 'gpt-6.3-astra' and not n.model.endswith('/gpt-6.3-astra') for n in catalog.all_notes())
+
+    monkeypatch.setattr(catalog, '_usable', lambda provider, model='': provider in ('openai', 'openrouter'))
+    monkeypatch.setattr(catalog, '_prices', lambda: {})
+    choices = catalog.menu()
+    assert all('gpt-6.3-astra' not in c.model for c in choices)
+    picked = catalog.pick(choices, size='large', tags=('reasoning', 'coding'))
+    assert picked is not None and picked.model != 'gpt-6.3-astra'
 
     # OpenAI and ChatGPT API defaults remain unchanged.
     assert settings.get_default_model('openai') == 'gpt-6.2-sol'

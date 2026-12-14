@@ -155,12 +155,15 @@ describe('UsageSettings', () => {
     expect(legend('Anthropic')).toHaveTextContent('$4.20');
   });
 
-  it('handles responses without by_provider cleanly', async () => {
+  it('handles legacy responses without by_provider by hiding Provider split and falling back to type', async () => {
+    localStorage.setItem('usage.split', 'provider');
     get.mockResolvedValue({ data: summary() });
     render(<UsageSettings />);
     expect(await screen.findByText('Tokens per day')).toBeInTheDocument();
     expect(screen.queryByRole('region', { name: 'By provider' })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('radio', { name: 'Provider' }));
-    expect(screen.getByText('Tokens per day')).toBeInTheDocument();
+    expect(screen.queryByRole('radio', { name: 'Provider' })).not.toBeInTheDocument();
+    // Saved 'provider' preference falls back to 'type' so the chart never renders blank.
+    expect(screen.getByRole('radio', { name: 'Type' })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByText(/^New input/)).toBeInTheDocument();
   });
 });
