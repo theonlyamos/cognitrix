@@ -250,9 +250,35 @@ async def finish_open(*, run_id: str = '', chat_id: str = '') -> int:
     # mid-upload), so finish those too rather than leave them open forever.
     stale = _now(-DESKTOP_STALE_AFTER)
     rows = [rec for rec in await Recording.find({**scope, 'status': 'recording'}) or []
-            if rec.source != 'desktop' or not rec.started_at or rec.started_at < stale]
+            if rec.source != 'desktop' or _abandoned(rec, stale)]
     for rec in rows:
-        await finish(rec)
+        await finish(rec, _rescued_duration(rec) if rec.source == 'desktop' else None)
+    return len(rows)
+
+
+def _abandoned(rec: Recording, stale: str) -> bool:
+    """A desktop recording open so long its recorder can't still be uploading."""
+    return not rec.started_at or rec.started_at < stale
+
+
+def _rescued_duration(rec: Recording) -> float | None:
+    """Start-until-now for a recording its recorder never finished, capped at the
+    longest one it could have made (``MAX_SECONDS``)."""
+    if not rec.started_at:
+        return None
+    started = datetime.strptime(rec.started_at, '%Y-%m-%d %H:%M:%S')
+    return min(float(MAX_SECONDS), max(0.0, (datetime.now(UTC).replace(tzinfo=None) - started).total_seconds()))
+
+
+async def finish_abandoned() -> int:
+    """Finish desktop recordings of any run or chat left open past
+    ``DESKTOP_STALE_AFTER``. A run calls ``finish_open`` only once, as it ends,
+    when its desktop recording is still fresh; the maintenance sweep calls this."""
+    stale = _now(-DESKTOP_STALE_AFTER)
+    rows = [rec for rec in await Recording.find({'source': 'desktop', 'status': 'recording'}) or []
+            if _abandoned(rec, stale)]
+    for rec in rows:
+        await finish(rec, _rescued_duration(rec))
     return len(rows)
 
 

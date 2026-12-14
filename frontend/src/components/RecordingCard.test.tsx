@@ -23,26 +23,38 @@ describe('RecordingCard', () => {
     expect(screen.getByRole('figure', { name: 'Recording from Your browser' })).toBeInTheDocument();
     expect(screen.getByText('1:15')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Play' }));
+    fireEvent.click(screen.getByRole('button', { name: /^Play recording from / }));
     expect(blob).toHaveBeenLastCalledWith('r1', 'original', true, '/recordings/r1/video');
     const video = container.querySelector('video')!;
     expect(video).toHaveAttribute('controls');
     expect(video.autoplay).toBe(true);
     expect(video.getAttribute('src')).toBe('blob:/recordings/r1/video');  // fetched signed in, not a bare src
-    expect(screen.queryByRole('button', { name: 'Play' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Play recording from / })).toBeNull();
+  });
+
+  it('names each Play button by where and when it was recorded', () => {
+    render(<>
+      <RecordingCard recording={rec()} />
+      <RecordingCard recording={rec({ id: 'r2', source: 'desktop', started_at: '2026-12-13T09:00:00Z' })} />
+    </>);
+    const names = screen.getAllByRole('button').map((b) => b.getAttribute('aria-label'));
+    expect(names[0]).toMatch(/^Play recording from Your browser, .+/);
+    expect(names[1]).toMatch(/^Play recording from Sandbox desktop, .+/);
+    expect(new Set(names).size).toBe(2);
+    for (const button of screen.getAllByRole('button')) expect(button).toHaveTextContent('Play');
   });
 
   it('shows a loading status while the video downloads', () => {
     blob.mockImplementation((_id: string, _v: string, enabled: boolean) =>
       ({ url: null, state: enabled ? 'loading' : 'idle', retry: () => {} }) as ReturnType<typeof readyBlob>);
     render(<RecordingCard recording={rec()} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Play' }));
+    fireEvent.click(screen.getByRole('button', { name: /^Play recording from / }));
     expect(screen.getByRole('status', { name: 'Recording from Your browser' })).toHaveAttribute('aria-busy', 'true');
   });
 
   it('never offers Play for a recording still in progress', () => {
     render(<RecordingCard recording={rec({ status: 'recording' })} />);
-    expect(screen.queryByRole('button', { name: 'Play' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Play recording from / })).toBeNull();
     expect(blob.mock.calls.every(([, , enabled]) => !enabled)).toBe(true);
   });
 
@@ -57,7 +69,7 @@ describe('RecordingCard', () => {
 
   it('says so when the video cannot be played', () => {
     const { container } = render(<RecordingCard recording={rec()} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Play' }));
+    fireEvent.click(screen.getByRole('button', { name: /^Play recording from / }));
     fireEvent.error(container.querySelector('video')!);
     expect(screen.getByRole('note')).toHaveTextContent("Couldn't play this recording.");
   });

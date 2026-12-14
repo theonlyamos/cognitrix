@@ -105,7 +105,7 @@ describe('Home recordings', () => {
     // Nothing downloads until the person asks to watch it.
     expect(card.querySelector('video')).toBeNull();
     expect(blob.mock.calls.some(([, , enabled]) => enabled)).toBe(false);
-    await userEvent.setup().click(within(card).getByRole('button', { name: 'Play' }));
+    await userEvent.setup().click(within(card).getByRole('button', { name: /^Play recording from / }));
     expect(blob).toHaveBeenLastCalledWith('rec-1', 'original', true, '/recordings/rec-1/video');
     expect(card.querySelector('video')).toHaveAttribute('src', 'blob:/recordings/rec-1/video');
   });

@@ -4059,6 +4059,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.recordings.couldNotChangeRecording": "Impossible de modifier l'enregistrement de cette discussion.",
   "ui.recordings.couldNotPlayThisRecording": "Impossible de lire cet enregistrement.",
   "ui.recordings.play": "Lire",
+  "ui.recordings.playRecordingFromSourceAt": "Lire l’enregistrement : {source}, {time}",
   "ui.recordings.recordThisChat": "Enregistrer cette discussion",
   "ui.recordings.recordThisChatHint": "Garder une vidéo du navigateur ou du bureau sandbox pendant que l'agent travaille.",
   "ui.recordings.recording": "Enregistrement…",

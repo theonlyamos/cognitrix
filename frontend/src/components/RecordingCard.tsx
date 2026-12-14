@@ -46,6 +46,8 @@ export function RecordingCard({ recording, className }: { recording: Recording; 
         <button
           type="button"
           onClick={() => setRequested(true)}
+          // Visible text stays "Play"; the name tells several cards' buttons apart.
+          aria-label={tr('ui.recordings.playRecordingFromSourceAt', { source, time: when })}
           className="flex aspect-video w-full items-center justify-center gap-2 bg-panel-2 text-[12.5px] font-medium text-fg-dim hover:text-fg focus-visible:-outline-offset-2"
         >
           <Play size={18} aria-hidden />

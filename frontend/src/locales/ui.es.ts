@@ -4059,6 +4059,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.recordings.couldNotChangeRecording": "No se pudo cambiar la grabación de este chat.",
   "ui.recordings.couldNotPlayThisRecording": "No se pudo reproducir esta grabación.",
   "ui.recordings.play": "Reproducir",
+  "ui.recordings.playRecordingFromSourceAt": "Reproducir grabación: {source}, {time}",
   "ui.recordings.recordThisChat": "Grabar este chat",
   "ui.recordings.recordThisChatHint": "Guardar un vídeo del navegador o del escritorio del sandbox mientras el agente trabaja.",
   "ui.recordings.recording": "Grabando…",

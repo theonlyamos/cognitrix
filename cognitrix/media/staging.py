@@ -1598,9 +1598,11 @@ async def _run_attachment_maintenance(
             except Exception:
                 logger.exception('CLI attachment sweep failed')
             try:
-                # Computer recordings older than two weeks.
+                # Computer recordings older than two weeks, and desktop ones
+                # whose recorder died before finishing them.
                 from cognitrix import recordings
 
+                await recordings.finish_abandoned()
                 await recordings.prune()
             except asyncio.CancelledError:
                 raise

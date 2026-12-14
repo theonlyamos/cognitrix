@@ -106,9 +106,30 @@ async def test_store_pieces_finish_and_owner_only_reading(db):
     assert await recordings.finish_open(chat_id=chat.id) == 2
     assert (await recordings.owned('u1', other_rec.id)).status == 'failed'   # no video came
     assert (await recordings.owned('u1', desktop.id)).status == 'recording'  # still fresh
-    assert (await recordings.owned('u1', stuck.id)).status == 'ready'        # kept what was uploaded
+    stuck = await recordings.owned('u1', stuck.id)
+    assert stuck.status == 'ready' and stuck.duration_s == recordings.MAX_SECONDS  # kept the upload, capped
     assert await recordings.remove_for(chat_id=chat.id) == 4
     assert not path.exists() and await recordings.owned('u1', rec_id) is None
+
+
+async def test_sweep_finishes_abandoned_desktop_recordings_of_runs(db):
+    # A run calls finish_open once, as it ends, while its desktop recording is
+    # still fresh; the maintenance sweep closes it once its recorder is gone.
+    old = (datetime.now(UTC).replace(tzinfo=None)
+           - recordings.DESKTOP_STALE_AFTER - timedelta(hours=2)).strftime('%Y-%m-%d %H:%M:%S')
+    rows = {name: recordings.Recording(user_id='u1', source=source, run_id='run-1', started_at=started)
+            for name, source, started in (('stuck', 'desktop', old), ('fresh', 'desktop', recordings._now()),
+                                          ('browser', 'browser', old))}
+    for rec in rows.values():
+        await rec.save()
+    stuck = await recordings.append(rows['stuck'], 0, WEBM)
+
+    assert await recordings.finish_abandoned() == 1
+    stuck = await recordings.owned('u1', stuck.id)
+    assert stuck.status == 'ready' and stuck.duration_s == recordings.MAX_SECONDS  # not start-until-now
+    assert (await recordings.owned('u1', rows['fresh'].id)).status == 'recording'
+    assert (await recordings.owned('u1', rows['browser'].id)).status == 'recording'  # finish_open's job
+    assert await recordings.finish_abandoned() == 0
 
 
 async def test_prune_deletes_recordings_older_than_two_weeks(db):
