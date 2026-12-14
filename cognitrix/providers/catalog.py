@@ -57,6 +57,7 @@ NOTES: tuple[Note, ...] = (
     # OpenAI
     _n('openai', 'gpt-5.4-mini', 'small', 'fast cheap'),
     _n('openai', 'gpt-6.2-sol', 'medium', 'coding reasoning writing vision long'),
+    _n('openai', 'gpt-6.3-astra', 'large', 'reasoning coding vision long'),
     _n('openai', 'gpt-6.2-astra', 'large', 'reasoning coding vision long'),
     # Google
     _n('google', 'gemini-3.5-flash-lite', 'small', 'fast cheap long vision'),

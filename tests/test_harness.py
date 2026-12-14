@@ -1415,3 +1415,24 @@ def test_shown_text_done_blocks_and_zero_ms(monkeypatch):
     shown.add('\n</think>\n')  # same tick
     assert shown.closed_ms() == 1
     assert shown.take_reasoning() == {'reasoning': 'note', 'reasoning_ms': 1}
+
+
+def test_codex_defaults_to_gpt_6_3_astra_and_catalog_has_note():
+    from cognitrix.config import settings
+    from cognitrix.providers import catalog
+
+    assert h.HARNESSES['codex'].models == (
+        'gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-5.5',
+    )
+    assert h.HARNESSES['codex'].models[0] == 'gpt-6.3-astra'
+
+    note = catalog.note_for('openai', 'gpt-6.3-astra')
+    assert note is not None
+    assert note.size == 'large'
+    assert note.tags == ('reasoning', 'coding', 'vision', 'long')
+    models = [(n.provider, n.model) for n in catalog.NOTES]
+    assert models.index(('openai', 'gpt-6.3-astra')) < models.index(('openai', 'gpt-6.2-astra'))
+
+    # OpenAI and ChatGPT API defaults remain unchanged.
+    assert settings.get_default_model('openai') == 'gpt-6.2-sol'
+    assert settings.get_default_model('chatgpt') == 'gpt-6.2-sol'
