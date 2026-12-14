@@ -7,6 +7,7 @@ import { LoadingState, PageHeader, ListToolbar, FilterChips } from '@/components
 import { RecentNotifications } from '@/pages/Notifications';
 import { cn } from '@/lib/utils';
 import { answerApproval } from '@/lib/approvals';
+import { updateMcpServer } from '@/lib/mcp';
 import { tr } from '@/lib/i18n';
 
 function itemTitle(item: InboxItem): string {
@@ -201,12 +202,25 @@ function QuestionDetail({ item, onDone }: { item: InboxQuestion; onDone: () => v
   );
 }
 
+function reauthServerId(item: InboxNotification): string | null {
+  if (!item.title.startsWith('Reconnect ') || !item.link || !item.link.startsWith('/') || item.link.startsWith('//')) {
+    return null;
+  }
+  try {
+    const serverId = new URL(item.link, 'http://localhost').searchParams.get('server')?.trim();
+    return serverId || null;
+  } catch {
+    return null;
+  }
+}
+
 function NotificationDetail({ item, onDone }: { item: InboxNotification; onDone: () => void }) {
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<'dismiss' | 'disable' | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const serverId = reauthServerId(item);
 
   const dismiss = async () => {
-    setBusy(true);
+    setBusy('dismiss');
     setError(null);
     try {
       await api.post(`/notifications/${item.id}/read`);
@@ -214,7 +228,22 @@ function NotificationDetail({ item, onDone }: { item: InboxNotification; onDone:
     } catch (err) {
       setError(errorMessage(err, tr('ui.inbox.couldNotDismissThisAlert')));
     } finally {
-      setBusy(false);
+      setBusy(null);
+    }
+  };
+
+  const disable = async () => {
+    if (!serverId) return;
+    setBusy('disable');
+    setError(null);
+    try {
+      await updateMcpServer(serverId, { enabled: false });
+      await api.post(`/notifications/${item.id}/read`);
+      onDone();
+    } catch (err) {
+      setError(errorMessage(err, 'Could not disable this connection.'));
+    } finally {
+      setBusy(null);
     }
   };
 
@@ -226,9 +255,14 @@ function NotificationDetail({ item, onDone }: { item: InboxNotification; onDone:
         subtitle={itemSource(item)}
         footer={(
           <>
-            <PanelButton kind="primary" disabled={busy} onClick={() => void dismiss()}>
-              {busy ? tr('ui.inbox.dismissing') : tr('ui.inbox.dismiss')}
+            <PanelButton kind="primary" disabled={busy !== null} onClick={() => void dismiss()}>
+              {busy === 'dismiss' ? tr('ui.inbox.dismissing') : tr('ui.inbox.dismiss')}
             </PanelButton>
+            {serverId && (
+              <PanelButton kind="default" disabled={busy !== null} onClick={() => void disable()}>
+                {busy === 'disable' ? 'Disabling…' : 'Disable'}
+              </PanelButton>
+            )}
             <span className="flex-1" />
             {item.link && item.link.startsWith('/') && (
               <Link to={item.link} className="text-[13px] font-medium text-accent-ink hover:underline">

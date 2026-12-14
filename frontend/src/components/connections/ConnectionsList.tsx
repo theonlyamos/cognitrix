@@ -52,7 +52,7 @@ type Mine =
   | { kind: 'custom'; key: string; name: string; conn: AppConnection; server?: McpServer }
   | { kind: 'server'; key: string; name: string; server: McpServer };
 
-const needsAttention = (item: Mine) => item.kind !== 'server' && item.conn.status === 'needs_reauth';
+const needsAttention = (item: Mine) => item.kind !== 'server' && item.conn.status === 'needs_reauth' && item.conn.enabled !== false;
 
 const matches = (query: string, ...texts: (string | null | undefined)[]) =>
   !query || texts.some((t) => (t ?? '').toLowerCase().includes(query));
@@ -70,6 +70,7 @@ export function ConnectionsList({ addSignal = 0 }: {
   const [filter, setFilter] = useState<Filter>('all');
   const [open, setOpen] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [signingIn, setSigningIn] = useState<string | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [checks, setChecks] = useState<Record<string, CheckResult>>({});
   // Allow / Ask / Off for each whole connection, for every agent.
@@ -198,13 +199,23 @@ export function ConnectionsList({ addSignal = 0 }: {
   // A new sign-in can grant (or lose) tools: the list from before is out of date.
   const connect = async (app: CatalogApp) => {
     const key = `app:${app.id}`;
-    const ok = await run(key, () => signInWithBrowser(() => startAppSignIn(app.id)));
-    toolsChanged(key, ok ? app.connection?.server_id : null);
+    setSigningIn(key);
+    try {
+      const ok = await run(key, () => signInWithBrowser(() => startAppSignIn(app.id)));
+      toolsChanged(key, ok ? app.connection?.server_id : null);
+    } finally {
+      setSigningIn((cur) => (cur === key ? null : cur));
+    }
   };
   const signIn = async (conn: AppConnection) => {
     const key = `srv:${conn.server_id}`;
-    const ok = await run(key, () => signInWithBrowser(() => startServerSignIn(conn.server_id)));
-    toolsChanged(key, ok ? conn.server_id : null);
+    setSigningIn(key);
+    try {
+      const ok = await run(key, () => signInWithBrowser(() => startServerSignIn(conn.server_id)));
+      toolsChanged(key, ok ? conn.server_id : null);
+    } finally {
+      setSigningIn((cur) => (cur === key ? null : cur));
+    }
   };
 
   const saveToken = (app: CatalogApp) => (e: FormEvent) => {
@@ -316,7 +327,7 @@ export function ConnectionsList({ addSignal = 0 }: {
   const row = (item: Mine) => {
     const expanded = open === item.key;
     const working = busy === item.key;
-    const stale = needsAttention(item);
+    const stale = item.kind !== 'server' && item.conn.status === 'needs_reauth';
     const counted = tools[item.key];
     const count = counted && counted !== 'loading' && counted.connected ? counted.tools.length : null;
     let sub: ReactNode;
@@ -340,27 +351,60 @@ export function ConnectionsList({ addSignal = 0 }: {
       );
     } else {
       const c = item.conn;
+      const disabled = c.enabled === false;
+      const canEdit = item.kind === 'custom' ? item.server?.can_edit !== false : true;
       if (item.kind === 'custom') tag = 'remote';
       subMono = item.kind === 'custom' && !(c.status !== 'signed_out' && c.account);
       sub = c.status !== 'signed_out' && c.account ? tr('ui.connections.connectionsList.signedInAsAccount', { account: c.account }) : item.kind === 'app' ? item.app.description : c.url;
-      pill = stale ? <StatusPill tone="warn">{tr('ui.connections.connectionsList.needsReconnect')}</StatusPill>
-        : c.status === 'signed_out' ? <StatusPill tone="off">{tr('ui.connections.connectionsList.signedOut')}</StatusPill>
-        : <StatusPill tone="ok">{tr('ui.connections.connectionsList.connected')}</StatusPill>;
-      dot = stale ? 'warn' : c.status === 'connected' ? 'ok' : null;
-      if (stale || c.status === 'signed_out') {
-        const can = item.kind === 'custom' || item.app.available;
-        control = can ? (
-          <button type="button" disabled={working} className={stale ? primaryButtonClass : buttonClass}
-            onClick={() => void (item.kind === 'app' ? connect(item.app) : signIn(c))}>
-            {working ? tr('ui.connections.connectionsList.waitingForSignIn') : stale ? tr('ui.connections.connectionsList.reconnect') : tr('ui.connections.connectionsList.signIn')}
-          </button>
-        ) : item.kind === 'app' && item.app.token_help ? (
-          // No browser sign-in on this server: a new token is the way back in.
-          <button type="button" className={stale ? primaryButtonClass : buttonClass}
-            onClick={() => { setOpen(item.key); setTokenFor(item.app.id); setToken(''); }}>
-            {tr('ui.connections.connectionsList.useAToken')}
+      if (disabled) {
+        pill = <StatusPill tone="off">{tr('ui.connections.connectionsList.off')}</StatusPill>;
+        dot = null;
+        control = canEdit ? (
+          <button type="button" disabled={working} className={buttonClass}
+            onClick={() => void run(item.key, async () => { await updateMcpServer(c.server_id, { enabled: true }); }).then((ok) => {
+              if (ok) toolsChanged(item.key, c.status === 'connected' ? c.server_id : null);
+            })}>
+            Enable
           </button>
         ) : null;
+      } else {
+        pill = stale ? <StatusPill tone="warn">{tr('ui.connections.connectionsList.needsReconnect')}</StatusPill>
+          : c.status === 'signed_out' ? <StatusPill tone="off">{tr('ui.connections.connectionsList.signedOut')}</StatusPill>
+          : <StatusPill tone="ok">{tr('ui.connections.connectionsList.connected')}</StatusPill>;
+        dot = stale ? 'warn' : c.status === 'connected' ? 'ok' : null;
+        if (stale || c.status === 'signed_out') {
+          const can = item.kind === 'custom' || item.app.available;
+          const primary = can ? (
+            <button type="button" disabled={working} className={stale ? primaryButtonClass : buttonClass}
+              onClick={() => void (item.kind === 'app' ? connect(item.app) : signIn(c))}>
+              {signingIn === item.key ? tr('ui.connections.connectionsList.waitingForSignIn') : stale ? tr('ui.connections.connectionsList.reconnect') : tr('ui.connections.connectionsList.signIn')}
+            </button>
+          ) : item.kind === 'app' && item.app.token_help ? (
+            // No browser sign-in on this server: a new token is the way back in.
+            <button type="button" className={stale ? primaryButtonClass : buttonClass}
+              onClick={() => { setOpen(item.key); setTokenFor(item.app.id); setToken(''); }}>
+              {tr('ui.connections.connectionsList.useAToken')}
+            </button>
+          ) : null;
+          const disableBtn = stale && canEdit ? (
+            <button type="button" disabled={working} className={buttonClass}
+              onClick={() => void run(item.key, async () => { await updateMcpServer(c.server_id, { enabled: false }); }).then((ok) => {
+                if (ok) toolsChanged(item.key, null);
+              })}>
+              Disable
+            </button>
+          ) : null;
+          if (primary && disableBtn) {
+            control = (
+              <div className="flex flex-none items-center gap-2">
+                {primary}
+                {disableBtn}
+              </div>
+            );
+          } else {
+            control = primary || disableBtn;
+          }
+        }
       }
     }
 
@@ -415,7 +459,7 @@ export function ConnectionsList({ addSignal = 0 }: {
                   </label>
                   {pending && (
                     <button type="button" disabled={working} onClick={() => void connect(item.app)} className={buttonClass}>
-                      {working ? tr('ui.connections.connectionsList.waitingForSignIn') : tr('ui.connections.connectionsList.reconnectToAllow')}
+                      {signingIn === item.key ? tr('ui.connections.connectionsList.waitingForSignIn') : tr('ui.connections.connectionsList.reconnectToAllow')}
                     </button>
                   )}
                 </div>
@@ -427,7 +471,7 @@ export function ConnectionsList({ addSignal = 0 }: {
             {item.kind === 'app' && checks[item.key] && <CheckList result={checks[item.key]} label={tr('ui.connections.connectionsList.nameTest', { name: item.name })} />}
             <div className="flex flex-wrap items-center gap-2">
               {item.kind === 'app' && !stale && (
-                <button type="button" disabled={working} aria-label={tr('ui.connections.connectionsList.testName', { name: item.name })} className={cn(buttonClass, 'gap-1.5')}
+                <button type="button" disabled={working || !item.conn.enabled} aria-label={tr('ui.connections.connectionsList.testName', { name: item.name })} className={cn(buttonClass, 'gap-1.5')}
                   onClick={() => void run(item.key, async () => { const r = await testApp(item.app.id); setChecks((c) => ({ ...c, [item.key]: r })); })}>
                   <Play size={12} aria-hidden />{tr('ui.connections.connectionsList.test')}
                 </button>

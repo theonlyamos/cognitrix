@@ -42,7 +42,7 @@ import secrets
 import time
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlencode, urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 import httpx
 
@@ -697,12 +697,13 @@ async def mark_needs_reauth(row: Any, reason: str = 'expired') -> None:
     try:
         from cognitrix.tasks.automation import create_notification
 
+        link = f'{APPS_PAGE}?server={quote(str(row.id), safe="")}' if getattr(row, 'id', None) else APPS_PAGE
         await create_notification(
             str(row.owner_id),
             f'Reconnect {name}',
             f'The sign-in for {name} {"was revoked" if reason == "revoked" else "expired"}. '
             f'Agents can’t use {name} until you reconnect it.',
-            link=APPS_PAGE,
+            link=link,
         )
     except Exception:
         logger.exception('Could not add the reconnect alert for %s', name)

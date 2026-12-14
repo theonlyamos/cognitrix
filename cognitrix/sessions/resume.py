@@ -341,6 +341,26 @@ async def _on_done_for(lease: ChatTurnLease, agent: Any, session: Any):
     from cognitrix.sessions import agent_chats
 
     started_by = getattr(session, 'started_by', None) or {}
+    if started_by.get('via') == 'call_agent' and started_by.get('handoff') and started_by.get('session_id'):
+        from cognitrix.tools.misc import _deliver_handoff_report
+
+        caller_agent_id = str(started_by.get('caller_agent_id') or '')
+        caller_id = str(started_by['session_id'])
+        caller_limit = getattr(session, 'caller_limit', '') or ''
+
+        async def handoff_done(status: str, reply: str) -> None:
+            await _deliver_handoff_report(
+                lease.user_id,
+                caller_agent_id,
+                caller_id,
+                agent.name,
+                str(session.id),
+                status,
+                reply,
+                caller_limit=caller_limit,
+            )
+
+        return handoff_done
 
     async def done(status: str, reply: str) -> None:
         if started_by.get('report_back'):
@@ -387,11 +407,25 @@ async def resume(lease: ChatTurnLease) -> bool:
     await session.save()
 
     on_done = await _on_done_for(lease, agent, session)
+    started_by = getattr(session, 'started_by', None) or {}
+    setup = None
+    if started_by.get('via') == 'call_agent' and started_by.get('handoff'):
+        from cognitrix.tools.misc import HANDOFF_TURN_SECONDS, _CALL_AGENT_DEPTH
+
+        try:
+            depth = int(started_by.get('depth') or 1)
+        except (TypeError, ValueError):
+            depth = 1
+
+        def setup():
+            _CALL_AGENT_DEPTH.set(depth)
+            return HANDOFF_TURN_SECONDS
+
     # A lease is recorded on the executing device. A changed device pick
     # applies to the next message, not to this interrupted turn.
     # Recovery is unattended even if a person originally sent the message.
     run = agent_chats.run_in_background(user, agent, session, ContinueTurn(goal=lease.prompt), on_done=on_done,
-                                        force_local=True, caller_limit=lease.caller_limit)
+                                        setup=setup, force_local=True, caller_limit=lease.caller_limit)
     run.started_by_agent = lease.kind == 'agent'
     track(run, lease.kind, prompt=lease.prompt, resumes=lease.resumes + 1, started_at=lease.started_at)
     await ChatTurnLease.update_one({'id': lease.id}, {'status': 'resumed'})
