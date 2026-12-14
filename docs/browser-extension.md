@@ -258,6 +258,41 @@ view of the tab inside the chat, a log of the agent's steps in the extension,
 a way for other automation tools to drive the browser through the extension,
 and a listing in the Edge Add-ons store.
 
+## Recordings of an agent's tabs
+
+When a run or chat is being recorded on the server, the extension films the
+tabs the agent works in, as video (`src/recorder.js`, `src/offscreen.js`).
+
+- **When.** The first time the agent works in a tab for that run or chat, the
+  extension asks `POST /recordings/start` (`{run_id}` or `{chat_id}`, with
+  `source: "browser"`). A `409` means it is not recorded and nothing happens.
+  It ends when the agent lets go of its last tab or that tab closes (for a
+  task run, after 90 seconds without a tab, since its steps let go between
+  steps), at the server's `max_seconds`, when you press the agent's
+  Stop, or when you pause or unlink the extension. It is then closed with
+  `POST /recordings/{id}/finish` and the seconds actually recorded.
+- **What.** Only the tab the agent last acted in, with `chrome.tabCapture`,
+  drawn about 5 times a second and recorded as webm at about 1 Mbps. A chunk
+  is posted to the recording's `upload_url` (on your server only) about every
+  5 seconds, numbered `?n=0,1,2…` and in order. A `413` ends the recording; so
+  does a chunk that can't be delivered, since the video after it would be
+  broken. No sound is recorded.
+- **What is left out.** Nothing is sent while the tab shows a page agents may
+  never use (also inside an embedded page), or while a password field or a
+  card field (`autocomplete="cc-…"`) is focused or on screen, in the page or
+  any embedded page. Each frame is held until a check that began after it was
+  taken says the page was fine to show; if that check says no, fails or does
+  not come, the frame is dropped and the recording pauses, so that time is
+  simply not in the video.
+- **Seeing it, stopping it.** While recording, the toolbar button shows a red
+  **REC** badge and the side panel shows **Recording the tabs the agent works
+  in** with **Stop**. Stop ends the recording (the agent carries on) and that
+  run or chat is not recorded again in this browser session.
+
+Chrome may only give tab capture for a tab you have opened the extension on
+(the way `activeTab` works). A tab it refuses is left out of the recording,
+and the extension's worker console says so.
+
 ## What is shared, and when
 
 - Nothing is read until you ask about a page or send it.
