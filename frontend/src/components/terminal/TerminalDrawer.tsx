@@ -4,7 +4,7 @@ import { cn } from '@/lib/utils';
 import { errorMessage } from '@/lib/api';
 import { tr } from '@/lib/i18n';
 import {
-  adoptDraft, closeTerminal, folderName, jobSocket, listTerminals, loadDrawerHeight, loadPlaces, openTerminal,
+  adoptDraft, closeTerminal, folderName, isTerminalFindShortcut, jobSocket, listTerminals, loadDrawerHeight, loadPlaces, openTerminal,
   saveDrawerHeight, stopJob, terminalSocket, type AgentJob, type TerminalDraft, type TerminalInfo, type TerminalList,
   type TerminalPlace,
 } from '@/lib/terminals';
@@ -32,6 +32,7 @@ type Tab = { kind: 'term'; id: string } | { kind: 'job'; key: string };
 
 const POLL_MS = 4000;
 const MIN_HEIGHT = 140;
+const FIND_DEBOUNCE_MS = 120;
 // A failed list is asked again this often before the drawer says so (and it
 // never opens a shell on a list it couldn't read).
 const LIST_RETRY_MS = [400, 1200, 3000];
@@ -69,6 +70,7 @@ export function TerminalDrawer({ sessionId, draft, agentId, agentName, onClose, 
   const [findNotFound, setFindNotFound] = useState(false);
   const [findFocusTick, setFindFocusTick] = useState(0);
   const findInputRef = useRef<HTMLInputElement>(null);
+  const findDebounceRef = useRef<number | undefined>(undefined);
   const views = useRef(new Map<string, XtermHandle | null>());
   const started = useRef(false);
   // Live tabs connect once they are first opened, not while hidden.
@@ -200,22 +202,41 @@ export function TerminalDrawer({ sessionId, draft, agentId, agentName, onClose, 
 
   const activeJob = active?.kind === 'job' ? jobs.find((j) => j.key === active.key) : undefined;
   const activeTerm = active?.kind === 'term' ? terms.find((t) => t.id === active.id) : undefined;
+  const activeMounted = active ? (active.kind !== 'job' || visited.includes(active.key)) : false;
+
+  const cancelFindDebounce = useCallback(() => {
+    if (findDebounceRef.current !== undefined) {
+      window.clearTimeout(findDebounceRef.current);
+      findDebounceRef.current = undefined;
+    }
+  }, []);
+
+  useEffect(() => () => cancelFindDebounce(), [cancelFindDebounce]);
 
   const openFind = useCallback(() => {
+    cancelFindDebounce();
+    setSelection('');
     setFindOpen(true);
     setFindFocusTick((n) => n + 1);
     if (findQuery) {
-      const matched = views.current.get(activeKey)?.findNext(findQuery, { caseSensitive: findCase, incremental: true }) ?? false;
+      const view = views.current.get(activeKey);
+      if (!activeMounted || !view) {
+        setFindNotFound(false);
+        return;
+      }
+      const matched = view.findNext(findQuery, { caseSensitive: findCase, incremental: true });
       setFindNotFound(!matched);
     }
-  }, [activeKey, findQuery, findCase]);
+  }, [activeKey, activeMounted, cancelFindDebounce, findQuery, findCase]);
 
   const closeFind = useCallback(() => {
+    cancelFindDebounce();
     setFindOpen(false);
     setFindNotFound(false);
+    setSelection('');
     views.current.get(activeKey)?.clearSearch();
     views.current.get(activeKey)?.focus();
-  }, [activeKey]);
+  }, [activeKey, cancelFindDebounce]);
 
   const toggleFind = useCallback(() => {
     if (findOpen) closeFind();
@@ -223,45 +244,69 @@ export function TerminalDrawer({ sessionId, draft, agentId, agentName, onClose, 
   }, [findOpen, closeFind, openFind]);
 
   const runFindNext = useCallback(() => {
+    cancelFindDebounce();
     if (!findQuery) return;
-    const matched = views.current.get(activeKey)?.findNext(findQuery, { caseSensitive: findCase }) ?? false;
+    const view = views.current.get(activeKey);
+    if (!activeMounted || !view) {
+      setFindNotFound(false);
+      return;
+    }
+    const matched = view.findNext(findQuery, { caseSensitive: findCase });
     setFindNotFound(!matched);
-  }, [activeKey, findQuery, findCase]);
+  }, [activeKey, activeMounted, cancelFindDebounce, findQuery, findCase]);
 
   const runFindPrev = useCallback(() => {
+    cancelFindDebounce();
     if (!findQuery) return;
-    const matched = views.current.get(activeKey)?.findPrevious(findQuery, { caseSensitive: findCase }) ?? false;
+    const view = views.current.get(activeKey);
+    if (!activeMounted || !view) {
+      setFindNotFound(false);
+      return;
+    }
+    const matched = view.findPrevious(findQuery, { caseSensitive: findCase });
     setFindNotFound(!matched);
-  }, [activeKey, findQuery, findCase]);
+  }, [activeKey, activeMounted, cancelFindDebounce, findQuery, findCase]);
 
   const onFindChange = (value: string) => {
     setFindQuery(value);
+    cancelFindDebounce();
     if (!value) {
       views.current.get(activeKey)?.clearSearch();
       setFindNotFound(false);
       return;
     }
-    const matched = views.current.get(activeKey)?.findNext(value, { caseSensitive: findCase, incremental: true }) ?? false;
-    setFindNotFound(!matched);
+    const targetKey = activeKey;
+    const caseSensitive = findCase;
+    findDebounceRef.current = window.setTimeout(() => {
+      findDebounceRef.current = undefined;
+      const view = views.current.get(targetKey);
+      if (!view) {
+        setFindNotFound(false);
+        return;
+      }
+      const matched = view.findNext(value, { caseSensitive, incremental: true });
+      setFindNotFound(!matched);
+    }, FIND_DEBOUNCE_MS);
   };
 
   const toggleFindCase = () => {
+    cancelFindDebounce();
     const nextCase = !findCase;
     setFindCase(nextCase);
     if (findQuery) {
-      const matched = views.current.get(activeKey)?.findNext(findQuery, { caseSensitive: nextCase, incremental: true }) ?? false;
+      const view = views.current.get(activeKey);
+      if (!activeMounted || !view) {
+        setFindNotFound(false);
+        return;
+      }
+      const matched = view.findNext(findQuery, { caseSensitive: nextCase, incremental: true });
       setFindNotFound(!matched);
     }
   };
 
   const onDrawerKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
     if (event.defaultPrevented) return;
-    const keyLower = event.key.toLowerCase();
-    if (
-      !event.altKey &&
-      keyLower === 'f' &&
-      ((event.metaKey && !event.ctrlKey) || (event.ctrlKey && event.shiftKey))
-    ) {
+    if (isTerminalFindShortcut(event)) {
       event.preventDefault();
       openFind();
     }
@@ -275,19 +320,33 @@ export function TerminalDrawer({ sessionId, draft, agentId, agentName, onClose, 
     el.select();
   }, [findOpen, findFocusTick]);
 
-  const prevActiveKey = useRef(activeKey);
+  const prevTab = useRef({ key: activeKey, mounted: activeMounted });
   useEffect(() => {
-    const prev = prevActiveKey.current;
-    prevActiveKey.current = activeKey;
-    if (prev === activeKey) return;
-    if (prev) views.current.get(prev)?.clearSearch?.();
+    const prev = prevTab.current;
+    prevTab.current = { key: activeKey, mounted: activeMounted };
+    const switched = prev.key !== activeKey;
+    const justMounted = !switched && !prev.mounted && activeMounted;
+    if (!switched && !justMounted) return;
+    if (switched) {
+      cancelFindDebounce();
+      if (prev.key) {
+        views.current.get(prev.key)?.clearSearch?.();
+        views.current.get(prev.key)?.clearSelection?.();
+      }
+      setSelection('');
+    }
     if (findOpen && findQuery && activeKey) {
-      const matched = views.current.get(activeKey)?.findNext(findQuery, { caseSensitive: findCase, incremental: true }) ?? false;
+      const view = views.current.get(activeKey);
+      if (!activeMounted || !view) {
+        setFindNotFound(false);
+        return;
+      }
+      const matched = view.findNext(findQuery, { caseSensitive: findCase, incremental: true });
       setFindNotFound(!matched);
     } else {
       setFindNotFound(false);
     }
-  }, [activeKey, findOpen, findQuery, findCase]);
+  }, [activeKey, activeMounted, findOpen, findQuery, findCase, cancelFindDebounce]);
 
   const ask = () => {
     const text = selection.trim();
@@ -460,8 +519,8 @@ export function TerminalDrawer({ sessionId, draft, agentId, agentName, onClose, 
               type="button"
               onClick={toggleFind}
               aria-pressed={findOpen}
-              aria-label="Find in terminal"
-              title="Find in terminal (Ctrl+Shift+F / ⌘F)"
+              aria-label={tr('ui.terminal.findInTerminal')}
+              title={tr('ui.terminal.findInTerminalShortcut')}
               className={cn(
                 'rounded-md p-1.5 text-fg-dim hover:bg-panel-2 hover:text-fg',
                 findOpen && 'bg-panel-2 text-fg',
@@ -483,7 +542,18 @@ export function TerminalDrawer({ sessionId, draft, agentId, agentName, onClose, 
 
         {/* Inline find bar */}
         {findOpen && (
-          <div className="flex flex-none items-center gap-1.5 border-b border-line bg-panel px-2.5 py-1.5 text-[12.5px]">
+          <div
+            role="search"
+            aria-label={tr('ui.terminal.findInTerminal')}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                closeFind();
+              }
+            }}
+            className="flex flex-none items-center gap-1.5 border-b border-line bg-panel px-2.5 py-1.5 text-[12.5px]"
+          >
             <Search aria-hidden size={13} className="flex-none text-fg-dim" />
             <input
               ref={findInputRef}
@@ -495,26 +565,28 @@ export function TerminalDrawer({ sessionId, draft, agentId, agentName, onClose, 
                   e.preventDefault();
                   if (e.shiftKey) runFindPrev();
                   else runFindNext();
-                } else if (e.key === 'Escape') {
-                  e.preventDefault();
-                  closeFind();
                 }
               }}
-              aria-label="Search terminal"
-              placeholder="Find in terminal..."
+              aria-label={tr('ui.terminal.searchTerminal')}
+              placeholder={tr('ui.terminal.findInTerminalPlaceholder')}
               className="min-w-0 flex-1 rounded border border-line bg-bg px-2 py-0.5 text-[12.5px] text-fg outline-none focus:border-accent"
             />
-            {findQuery && findNotFound && (
-              <span role="status" className="flex-none text-[11.5px] text-fg-dim">
-                No matches
-              </span>
-            )}
+            <span
+              role="status"
+              aria-live="polite"
+              className={cn(
+                'flex-none text-[11.5px] text-fg-dim',
+                !(findQuery && findNotFound) && 'sr-only',
+              )}
+            >
+              {findQuery && findNotFound ? tr('ui.terminal.noMatches') : ''}
+            </span>
             <button
               type="button"
               onClick={toggleFindCase}
               aria-pressed={findCase}
-              aria-label="Match case"
-              title="Match case"
+              aria-label={tr('ui.terminal.matchCase')}
+              title={tr('ui.terminal.matchCase')}
               className={cn(
                 'flex-none rounded border px-1.5 py-0.5 font-mono text-[11px]',
                 findCase
@@ -522,14 +594,14 @@ export function TerminalDrawer({ sessionId, draft, agentId, agentName, onClose, 
                   : 'border-line text-fg-dim hover:bg-panel-2 hover:text-fg',
               )}
             >
-              Aa
+              {tr('ui.terminal.matchCaseShort')}
             </button>
             <button
               type="button"
               onClick={runFindPrev}
               disabled={!findQuery}
-              aria-label="Previous match"
-              title="Previous match (Shift+Enter)"
+              aria-label={tr('ui.terminal.previousMatch')}
+              title={tr('ui.terminal.previousMatchShiftEnter')}
               className="flex-none rounded p-1 text-fg-dim hover:bg-panel-2 hover:text-fg disabled:opacity-40"
             >
               <ChevronUp aria-hidden size={14} />
@@ -538,8 +610,8 @@ export function TerminalDrawer({ sessionId, draft, agentId, agentName, onClose, 
               type="button"
               onClick={runFindNext}
               disabled={!findQuery}
-              aria-label="Next match"
-              title="Next match (Enter)"
+              aria-label={tr('ui.terminal.nextMatch')}
+              title={tr('ui.terminal.nextMatchEnter')}
               className="flex-none rounded p-1 text-fg-dim hover:bg-panel-2 hover:text-fg disabled:opacity-40"
             >
               <ChevronDown aria-hidden size={14} />
@@ -547,8 +619,8 @@ export function TerminalDrawer({ sessionId, draft, agentId, agentName, onClose, 
             <button
               type="button"
               onClick={closeFind}
-              aria-label="Close find bar"
-              title="Close (Escape)"
+              aria-label={tr('ui.terminal.closeFindBar')}
+              title={tr('ui.terminal.closeEscape')}
               className="flex-none rounded p-1 text-fg-dim hover:bg-panel-2 hover:text-fg"
             >
               <X aria-hidden size={14} />
@@ -563,6 +635,7 @@ export function TerminalDrawer({ sessionId, draft, agentId, agentName, onClose, 
               <XtermView
                 ref={(h) => { views.current.set(`t:${t.id}`, h); }}
                 visible={activeKey === `t:${t.id}`}
+                autoFocus={!findOpen}
                 connect={() => terminalSocket(t.id)}
                 onToggleKey={onClose}
                 onFindKey={openFind}
@@ -580,6 +653,7 @@ export function TerminalDrawer({ sessionId, draft, agentId, agentName, onClose, 
                 ref={(h) => { views.current.set(`j:${j.key}`, h); }}
                 readOnly
                 visible={activeKey === `j:${j.key}`}
+                autoFocus={!findOpen}
                 connect={() => jobSocket(sessionId, j.key)}
                 onToggleKey={onClose}
                 onFindKey={openFind}

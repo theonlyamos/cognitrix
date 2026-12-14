@@ -3,7 +3,7 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon } from '@xterm/addon-search';
 import '@xterm/xterm/css/xterm.css';
-import { terminalTheme, type TerminalFrame } from '@/lib/terminals';
+import { isTerminalFindShortcut, terminalTheme, type TerminalFrame } from '@/lib/terminals';
 
 export interface XtermHandle {
   /** Send keys to the shell (the phone key row). */
@@ -23,6 +23,8 @@ interface Props {
   readOnly?: boolean;
   /** Shown in the drawer: fit to the box whenever it becomes visible. */
   visible: boolean;
+  /** Focus the terminal when it becomes visible (defaults to true). */
+  autoFocus?: boolean;
   /** Ctrl+J (and Ctrl+`) belong to the app: they toggle the drawer. */
   onToggleKey?: () => void;
   /** Cmd+F / Ctrl+Shift+F open scrollback search in the drawer. */
@@ -43,6 +45,7 @@ export const XtermView = forwardRef<XtermHandle, Props>(function XtermView(props
   const term = useRef<Terminal | null>(null);
   const fit = useRef<FitAddon | null>(null);
   const search = useRef<SearchAddon | null>(null);
+  const suppressSelection = useRef(false);
   const socket = useRef<WebSocket | null>(null);
   const latest = useRef(props);
   latest.current = props;
@@ -53,17 +56,26 @@ export const XtermView = forwardRef<XtermHandle, Props>(function XtermView(props
     ws.send(JSON.stringify({ t: 'in', d: data }));
   };
 
+  const runSearchAction = <T,>(fn: () => T): T => {
+    suppressSelection.current = true;
+    try {
+      return fn();
+    } finally {
+      suppressSelection.current = false;
+    }
+  };
+
   useImperativeHandle(ref, () => ({
     send,
     focus: () => term.current?.focus(),
     selection: () => term.current?.getSelection() ?? '',
     clearSelection: () => term.current?.clearSelection(),
-    findNext: (query, opts) => search.current?.findNext(query, opts) ?? false,
-    findPrevious: (query, opts) => search.current?.findPrevious(query, opts) ?? false,
-    clearSearch: () => {
+    findNext: (query, opts) => runSearchAction(() => search.current?.findNext(query, opts) ?? false),
+    findPrevious: (query, opts) => runSearchAction(() => search.current?.findPrevious(query, opts) ?? false),
+    clearSearch: () => runSearchAction(() => {
       search.current?.clearDecorations();
       term.current?.clearSelection();
-    },
+    }),
   }));
 
   useEffect(() => {
@@ -99,11 +111,7 @@ export const XtermView = forwardRef<XtermHandle, Props>(function XtermView(props
         return false;
       }
       // Find in terminal: Cmd+F or Ctrl+Shift+F (leave plain Ctrl+F for shell readline).
-      if (
-        !event.altKey &&
-        key === 'f' &&
-        ((event.metaKey && !event.ctrlKey) || (event.ctrlKey && event.shiftKey))
-      ) {
+      if (isTerminalFindShortcut(event)) {
         event.preventDefault();
         event.stopPropagation();
         latest.current.onFindKey?.();
@@ -132,7 +140,10 @@ export const XtermView = forwardRef<XtermHandle, Props>(function XtermView(props
       }
       send(data);
     });
-    const selection = xterm.onSelectionChange(() => latest.current.onSelection?.(xterm.getSelection()));
+    const selection = xterm.onSelectionChange(() => {
+      if (suppressSelection.current) return;
+      latest.current.onSelection?.(xterm.getSelection());
+    });
     const resize = xterm.onResize(({ cols, rows }) => {
       const ws = socket.current;
       if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: 'resize', c: cols, r: rows }));
@@ -230,7 +241,6 @@ export const XtermView = forwardRef<XtermHandle, Props>(function XtermView(props
       socket.current?.close();
       socket.current = null;
       search.current?.clearDecorations();
-      search.current?.dispose();
       search.current = null;
       fit.current = null;
       xterm.dispose();
@@ -244,7 +254,7 @@ export const XtermView = forwardRef<XtermHandle, Props>(function XtermView(props
     if (!props.visible) return;
     const id = window.requestAnimationFrame(() => {
       try { fit.current?.fit(); } catch { /* hidden */ }
-      if (!props.readOnly) term.current?.focus();
+      if (!props.readOnly && (latest.current.autoFocus ?? true)) term.current?.focus();
     });
     return () => window.cancelAnimationFrame(id);
   }, [props.visible, props.readOnly]);
