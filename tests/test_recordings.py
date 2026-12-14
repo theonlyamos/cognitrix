@@ -103,15 +103,18 @@ async def test_store_pieces_finish_and_owner_only_reading(db, monkeypatch):
     started = (datetime.now(UTC).replace(tzinfo=None)
                - recordings.DESKTOP_STALE_AFTER - timedelta(minutes=1)).strftime('%Y-%m-%d %H:%M:%S')
     await recordings.Recording.update_one({'id': stuck.id}, {'started_at': started})
-    # The browser recorder sends its last piece after the turn ends: closed only once quiet.
+    # The browser recorder sends its last piece after the turn ends: closed only
+    # once quiet, counted from the turn's end, even for one started long ago.
     waited = []
-    monkeypatch.setattr(recordings, '_spawn', lambda coro: (waited.append(coro), coro.close()))
-    assert await recordings.finish_open(chat_id=chat.id) == 1
+    monkeypatch.setattr(recordings, '_spawn', lambda coro: waited.append(coro))
+    long_ago = (datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=10)).strftime('%Y-%m-%d %H:%M:%S')
+    await recordings.Recording.update_one({'id': other_rec.id}, {'started_at': long_ago})
+    assert await recordings.finish_open(chat_id=chat.id) == 1  # the stuck desktop one
     assert len(waited) == 1 and (await recordings.owned('u1', other_rec.id)).status == 'recording'
-    quiet = (datetime.now(UTC).replace(tzinfo=None)
-             - recordings.BROWSER_FLUSH - timedelta(seconds=5)).strftime('%Y-%m-%d %H:%M:%S')
-    await recordings.Recording.update_one({'id': other_rec.id}, {'started_at': quiet})
-    assert await recordings.finish_open(chat_id=chat.id) == 1
+    monkeypatch.setattr(recordings, 'BROWSER_FLUSH', timedelta(seconds=0.05))
+    real_sleep = recordings.asyncio.sleep
+    monkeypatch.setattr(recordings.asyncio, 'sleep', lambda s: real_sleep(1.1))
+    await waited[0]
     assert (await recordings.owned('u1', other_rec.id)).status == 'failed'   # no video came
     assert (await recordings.owned('u1', desktop.id)).status == 'recording'  # still fresh
     stuck = await recordings.owned('u1', stuck.id)
@@ -146,16 +149,15 @@ async def test_browser_recording_keeps_its_last_piece_after_the_run_ends(db, mon
     # piece and finishes the recording itself: the run's end must not refuse it.
     chat = await _chat()
     rec = await recordings.start('u1', source='browser', chat_id=chat.id)
-    monkeypatch.setattr(recordings, 'BROWSER_FLUSH', timedelta(seconds=0.05))
-    sleeps = []
-    real_sleep = recordings.asyncio.sleep
-    monkeypatch.setattr(recordings.asyncio, 'sleep', lambda s: (sleeps.append(s), real_sleep(0.06))[1])
     spawned = []
     monkeypatch.setattr(recordings, '_spawn', spawned.append)
     assert await recordings.finish_open(chat_id=chat.id) == 0
     rec = await recordings.append(rec, 0, WEBM)  # the last piece arrives after the turn ended
     await recordings.finish(rec, 1.0)
     assert (await recordings.owned('u1', rec.id)).status == 'ready'
+    monkeypatch.setattr(recordings, 'BROWSER_FLUSH', timedelta(seconds=0.05))
+    real_sleep = recordings.asyncio.sleep
+    monkeypatch.setattr(recordings.asyncio, 'sleep', lambda s: real_sleep(1.1))
     await spawned[0]  # the later close finds it finished and leaves it
     assert (await recordings.owned('u1', rec.id)).status == 'ready'
 
@@ -168,15 +170,61 @@ async def test_browser_recording_keeps_its_last_piece_after_the_run_ends(db, mon
     assert (await recordings.owned('u1', gone.id)).status == 'ready'
 
 
-async def test_turning_recording_off_stops_the_screen_video_and_closes_browser_rows(db, monkeypatch):
+async def test_pieces_never_change_a_finished_recording(db):
+    chat = await _chat()
+    rec = await recordings.start('u1', source='browser', chat_id=chat.id)
+    loaded = await recordings.owned('u1', rec.id)  # the chunk route's copy, read before the body
+    await recordings.finish(await recordings.owned('u1', rec.id))  # finished meanwhile
+    with pytest.raises(recordings.Refused) as refused:
+        await recordings.append(loaded, 0, WEBM)
+    assert refused.value.status == 409
+    row = await recordings.owned('u1', rec.id)
+    assert row.status == 'failed' and row.size == 0 and row.chunks == 0
+    assert not (recordings.file_of(row) or recordings._root() / 'x').exists()
+
+
+async def test_a_short_upload_is_marked_incomplete(db):
+    chat = await _chat()
+    rec = await recordings.start('u1', source='desktop', chat_id=chat.id)
+    rec = await recordings.append(rec, 0, WEBM)
+    rec = await recordings.finish(rec, 4.0, complete=False)
+    assert rec.status == 'ready' and rec.incomplete and recordings.view(rec)['incomplete'] is True
+
+
+async def test_ended_runs_and_deleted_tasks_take_no_new_recording(db, monkeypatch):
+    from cognitrix.tasks.base import Task
+    from cognitrix.tasks.run import TaskRun
+
+    run = SimpleNamespace(task_id='t1', requested_by='u1', status='running')
+    task = SimpleNamespace(owner_id='u1', deleted_at=None)
+
+    async def get_run(run_id):
+        return run if run_id == 'r1' else None
+
+    async def get_task(task_id):
+        return task
+    monkeypatch.setattr(TaskRun, 'get', get_run)
+    monkeypatch.setattr(Task, 'get', get_task)
+    assert await recordings.should_record('u1', run_id='r1')
+    run.status = 'completed'
+    with pytest.raises(recordings.Refused) as refused:
+        await recordings.start('u1', source='browser', run_id='r1')
+    assert refused.value.status == 404
+    run.status, task.deleted_at = 'running', '2026-12-14 10:00:00'
+    assert not await recordings.should_record('u1', run_id='r1')
+
+
+async def test_turning_recording_off_stops_the_screen_video_and_tells_the_browser(db, monkeypatch):
+    from cognitrix.api.routes import recordings as rec_routes
     from cognitrix.api.routes import sessions as routes
     from cognitrix.computer import run_video
     from cognitrix.sessions.base import Session
 
     chat = await _chat()
     rec = await recordings.start('u1', source='browser', chat_id=chat.id)
-    ended = []
+    ended, spawned = [], []
     monkeypatch.setattr(run_video, 'end_chat', lambda chat_id, why='': ended.append(str(chat_id)))
+    monkeypatch.setattr(recordings, '_spawn', lambda coro: spawned.append(coro) or coro.close())
     monkeypatch.setattr(routes, '_chat_is_running', lambda ctx, sid: True)  # mid-turn is fine for record alone
 
     async def load(session_id, ctx, **_):
@@ -184,8 +232,12 @@ async def test_turning_recording_off_stops_the_screen_video_and_closes_browser_r
     monkeypatch.setattr(routes, '_load_authorized_session', load)
     out = await routes.update_session(chat.id, routes.SessionUpdate(record=False), _ctx('u1'))
     assert out['record'] is False and ended == [chat.id]
-    assert (await recordings.owned('u1', rec.id)).status == 'failed'  # refused now: the extension stops
     assert (await Session.get(chat.id)).record is False
+    # The extension is told to stop (with each piece and when it asks); what it
+    # already took is still accepted until it finishes.
+    assert (await rec_routes.state(rec.id, _ctx('u1')))['stop'] is True
+    row = await recordings.append(await recordings.owned('u1', rec.id), 0, WEBM)
+    assert row.size == len(WEBM) and spawned
 
 
 async def test_a_running_turn_keeps_a_record_choice_made_meanwhile(db):
@@ -239,3 +291,31 @@ async def test_record_screen_off_stops_the_running_screen_video(db, monkeypatch)
         reset_execution_context(token)
     assert ended == [chat.id]
     assert turn.record is False and (await Session.get(chat.id)).record is False
+
+
+async def test_start_and_stop_reach_the_chat_page_live_tagged(db, monkeypatch):
+    from cognitrix.sessions import runs as chat_runs
+
+    sent, logged = [], []
+
+    async def live_emit(event):
+        sent.append(event)
+    live = SimpleNamespace(running=True, live_emit=live_emit, record=logged.append)
+    monkeypatch.setattr(chat_runs, 'get_run', lambda user, chat: live)
+    chat = await _chat()
+    rec = await recordings.start('u1', source='browser', chat_id=chat.id)
+    assert sent == [{'type': 'recording', 'id': rec.id, 'state': 'started'}]  # the turn's emit tags the chat
+    live.live_emit = None  # a turn without one: still logged with the chat's id for replay
+    await recordings.finish(rec)
+    assert logged == [{'type': 'recording', 'id': rec.id, 'state': 'stopped', 'session_id': chat.id}]
+
+
+async def test_chat_lists_carry_the_record_switch(db):
+    from cognitrix.sessions import index as chat_index
+    from cognitrix.sessions.base import Session
+
+    chat = await _chat(record=True)
+    assert chat_index._fields(chat, 'u1')['record'] is True
+    await Session.update_one({'id': chat.id}, {'record': False})
+    row = chat_index.ChatIndex(**chat_index._fields(await Session.get(chat.id), 'u1'))
+    assert row.record is False

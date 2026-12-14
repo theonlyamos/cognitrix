@@ -37,6 +37,8 @@ class ChatIndex(Model):
     pinned: bool = False
     archived: bool = False
     incognito: bool = False
+    record: bool = False
+    """Recording of computer work is on for this chat (cognitrix/recordings)."""
     message_count: int = 0
     started: str = ''
     changed: str = ''
@@ -48,7 +50,7 @@ class ChatIndex(Model):
     def _text(cls, value):
         return '' if value is None else str(value)
 
-    @field_validator('pinned', 'archived', 'incognito', mode='before')
+    @field_validator('pinned', 'archived', 'incognito', 'record', mode='before')
     @classmethod
     def _flag(cls, value):
         return bool(value)
@@ -124,6 +126,7 @@ def _fields(session, owner: str) -> dict[str, Any]:
         'pinned': bool(getattr(session, 'pinned', False)),
         'archived': bool(getattr(session, 'archived', False)),
         'incognito': bool(getattr(session, 'incognito', False)),
+        'record': bool(getattr(session, 'record', False)),
         'message_count': len(chat),
         'started': str(session.datetime or ''),
         'changed': changed.isoformat() if hasattr(changed, 'isoformat') else str(changed or ''),

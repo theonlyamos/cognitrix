@@ -9,7 +9,7 @@ import { codeProblem } from '../src/lib/link.js';
 import { escapeHtml, renderMarkdown, withoutThinking } from '../src/lib/markdown.js';
 import { doneText, sendBody, targetOf, webLink, whatIsSent } from '../src/lib/send.js';
 import { browserName, hostOf, isPlain, normalizeServer, originPattern, readable } from '../src/lib/server.js';
-import { chunkPath, fromBase64, privateInput, shouldPause, startBody, toBase64, uploadPath } from '../src/lib/screenrec.js';
+import { chunkPath, fromBase64, privateFields, privateInput, shouldPause, startBody, toBase64, uploadPath } from '../src/lib/screenrec.js';
 import { fitSize } from '../src/lib/shot.js';
 import { cleanSite, cleanSites, neverAllowed, siteOf, siteOk } from '../src/lib/sites.js';
 import { hello, socketUrl, stateOf } from '../src/lib/socket.js';
@@ -573,4 +573,32 @@ test('a recording is started for the run or chat and uploaded only to the linked
 test('the manifest asks for tab capture and an offscreen page for recordings', () => {
   const manifest = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
   assert.ok(manifest.permissions.includes('tabCapture') && manifest.permissions.includes('offscreen'));
+});
+
+
+test('a private field shown and gone between two checks still pauses the recording', () => {
+  let observed = null;
+  let focusin = null;
+  const doc = { activeElement: null, querySelectorAll: () => [], addEventListener: (type, fn) => { if (type === 'focusin') focusin = fn; } };
+  globalThis.window = { innerHeight: 800, innerWidth: 1200 };
+  globalThis.document = doc;
+  globalThis.MutationObserver = class { constructor(fn) { observed = fn; } observe() {} };
+  try {
+    const transient = (fields) => fields.some((f) => f.transient);
+    assert.equal(transient(privateFields()), true, 'a new document is unknown until a second check');
+    assert.equal(transient(privateFields()), false);
+    assert.equal(shouldPause({ fields: privateFields() }), false);
+    const password = { nodeType: 1, tagName: 'INPUT', getAttribute: (name) => (name === 'type' ? 'password' : '') };
+    observed([{ type: 'childList', addedNodes: [password] }]); // shown, then removed before the next check
+    assert.equal(shouldPause({ fields: privateFields() }), true);
+    assert.equal(shouldPause({ fields: privateFields() }), false);
+    focusin({ target: password, composedPath: () => [password] });
+    assert.equal(shouldPause({ fields: privateFields() }), true);
+    globalThis.document = { ...doc }; // navigated: a new document
+    assert.equal(shouldPause({ fields: privateFields() }), true);
+  } finally {
+    delete globalThis.window;
+    delete globalThis.document;
+    delete globalThis.MutationObserver;
+  }
 });

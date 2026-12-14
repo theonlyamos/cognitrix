@@ -35,7 +35,7 @@ describe('RecordingCard', () => {
   it('names each Play button by where and when it was recorded', () => {
     render(<>
       <RecordingCard recording={rec()} />
-      <RecordingCard recording={rec({ id: 'r2', source: 'desktop', started_at: '2026-12-13T09:00:00Z' })} />
+      <RecordingCard recording={rec({ id: 'r2', source: 'sandbox', started_at: '2026-12-13T09:00:00Z' })} />
     </>);
     const names = screen.getAllByRole('button').map((b) => b.getAttribute('aria-label'));
     expect(names[0]).toMatch(/^Play recording from Your browser, .+/);
@@ -59,12 +59,19 @@ describe('RecordingCard', () => {
   });
 
   it('shows the desktop label, the recording state and the failed state', () => {
-    const { rerender, container } = render(<RecordingCard recording={rec({ source: 'desktop', status: 'recording' })} />);
+    const { rerender, container } = render(<RecordingCard recording={rec({ source: 'sandbox', status: 'recording' })} />);
     expect(screen.getByText('Sandbox desktop')).toBeInTheDocument();
+    rerender(<RecordingCard recording={rec({ source: 'desktop', status: 'recording' })} />);
+    expect(screen.getByText('Paired computer screen')).toBeInTheDocument();
     expect(screen.getByRole('status')).toHaveTextContent('Recording…');
     expect(container.querySelector('video')).toBeNull();
     rerender(<RecordingCard recording={rec({ status: 'failed' })} />);
     expect(screen.getByRole('note')).toHaveTextContent('This recording failed.');
+  });
+
+  it('says when part of a recording is missing', () => {
+    render(<RecordingCard recording={rec({ incomplete: true })} />);
+    expect(screen.getByRole('note')).toHaveTextContent('Part of this recording is missing.');
   });
 
   it('says so when the video cannot be played', () => {

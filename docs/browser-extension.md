@@ -283,11 +283,25 @@ tabs the agent works in, as video (`src/recorder.js`, `src/offscreen.js`).
   any embedded page. Each frame is held until a check that began after it was
   taken says the page was fine to show; if that check says no, fails or does
   not come, the frame is dropped and the recording pauses, so that time is
-  simply not in the video.
+  simply not in the video. A check also says no when, since the check before
+  it, such a field was added, shown or focused (even if it is gone again), or
+  the page changed to a new document. This is a best effort made from the
+  page, a few times a second: fields drawn by the page in other ways (a
+  canvas, an image, a field of another kind) are not recognised, so don't
+  have agents record work on pages that show secrets.
+- **Moving between tabs.** When the agent moves to another tab, the tab it
+  was in stops showing at once. The new tab shows only once Chrome has given
+  it and it has been checked; a tab Chrome refuses keeps the recording paused.
+- **Turned off from the app.** When recording is turned off for the chat
+  (the chat's switch or the agent's Record Screen), the extension hears it
+  with the next chunk's answer or within about 3 seconds, stops taking
+  frames and sends what it already took. The chat is asked again on its next
+  turn, so turning recording back on works from the next tab action.
 - **Seeing it, stopping it.** While recording, the toolbar button shows a red
   **REC** badge and the side panel shows **Recording the tabs the agent works
   in** with **Stop**. Stop ends the recording (the agent carries on) and that
-  run or chat is not recorded again in this browser session.
+  run or chat is not recorded again in this browser session, also after the
+  extension's worker restarts (kept per server in Chrome's session storage).
 
 Chrome may only give tab capture for a tab you have opened the extension on
 (the way `activeTab` works). A tab it refuses is left out of the recording,

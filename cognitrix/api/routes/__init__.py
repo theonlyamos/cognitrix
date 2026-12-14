@@ -17,7 +17,6 @@ from ...api.routes.automations import automations_api, hooks_api
 from ...api.routes.base import api_router
 from ...api.routes.board import board_api
 from ...api.routes.browser import browser_api
-from ...api.routes.recordings import recordings_api
 from ...api.routes.channels import channel_hooks_api, channels_api
 from ...api.routes.chat_sharing import chat_sharing_api
 from ...api.routes.computer import computer_api
@@ -46,6 +45,7 @@ from ...api.routes.providers import providers_api
 from ...api.routes.public import public_api
 from ...api.routes.public_agents import public_agent_api, public_links_api
 from ...api.routes.push import push_api
+from ...api.routes.recordings import recordings_api
 from ...api.routes.server_setup import server_setup_api
 from ...api.routes.sessions import sessions_api
 from ...api.routes.sign_ins import sign_ins_api

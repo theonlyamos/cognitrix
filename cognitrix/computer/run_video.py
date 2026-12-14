@@ -9,10 +9,19 @@ recorded starts ffmpeg on the machine that owns the screen
 - a paired PC: the PC records its own screen
   (computer/paired/connector.py, ``__screen_video__``).
 
-It stops when the run or turn ends (cancelled ones too), or at the longest
-length the server allows; then the file is read back in pieces and handed to
-the server's recordings (``cognitrix.recordings``: ``should_record``,
+It stops when the run or turn ends (cancelled ones too), when recording is
+turned off for the chat (checked every few seconds against the stored chat, so
+a switch flipped in another process or on another device is seen too), or at
+the longest length the server allows; then the file is read back in pieces and
+handed to the server's recordings (``cognitrix.recordings``: ``should_record``,
 ``start``, ``append``, ``finish``).
+
+One recorder per run or chat turn and screen: a run that works on two
+agents' sandbox desktops records both. A recorder leaves the list of live ones
+as soon as it stops capturing, so the chat's next turn can record while the
+last one is still uploading (each recording on a screen has its own token
+there). A turn that wasn't recorded asks again after ``RECHECK_S``, so turning
+recording on mid-turn takes effect.
 
 Recording must never slow or break the window tools: everything runs in the
 background, and every failure is logged and swallowed. A screen that can't
@@ -26,6 +35,8 @@ import importlib
 import inspect
 import json
 import logging
+import time
+import uuid
 from typing import Any
 
 logger = logging.getLogger('cognitrix.recordings')
@@ -35,11 +46,18 @@ SANDBOX_READ = 1 << 20
 PC_READ = 128 << 10  # a PC's answer is cut at 200k characters (paired.MAX_RESULT_CHARS)
 DEFAULT_MAX_S = 1800  # when the server doesn't say
 HARD_MAX_S = 3600  # ffmpeg's own limit, so it ends even if nobody stops it
+WATCH_S = 3.0  # how often a recorder checks recording is still on
+RECHECK_S = 10.0  # a turn not recorded asks again after this long
+READ_TRIES = 3
+UPLOAD_WAIT_S = 900.0  # how long a worker waits for a run's video to upload before it goes idle
 _DONE_KEPT = 2000
 
-_live: dict[tuple[str, str], _Recording] = {}
-# Runs (and chat turns) already recorded, or not to be: no second recorder.
-_done: dict[tuple[str, str], None] = {}
+# (kind, id, screen): runs and chat turns recorded per screen.
+_live: dict[tuple[str, str, str], _Recording] = {}
+# Ones already recorded, or that can't be (no ffmpeg there): no second recorder.
+_done: dict[tuple[str, str, str], None] = {}
+# Ones not recorded because recording was off: asked again after RECHECK_S.
+_skipped: dict[tuple[str, str, str], float] = {}
 _tasks: set[asyncio.Task] = set()
 _warned: set[str] = set()
 
@@ -82,9 +100,11 @@ class _Unavailable(Exception):
 class _SandboxScreen:
     """The agent's desktop in the user's sandbox."""
 
+    source = 'sandbox'
+
     def __init__(self, user_id: str, agent_id: str | None):
         self.user_id, self.agent_id = user_id, agent_id
-        self.label = f'sandbox:{user_id}'
+        self.label = f'sandbox:{user_id}:{agent_id or ""}'
         self._driver: Any = None
 
     async def _do(self, method: str, **args: Any) -> Any:
@@ -95,26 +115,28 @@ class _SandboxScreen:
             return self._driver._call(method, **args)
         return await asyncio.to_thread(go)
 
-    async def start(self, max_seconds: float) -> None:
+    async def start(self, max_seconds: float, token: str) -> None:
         from cognitrix.computer import DriverError, Unsupported
         try:
-            await self._do('video_start', max_seconds=max_seconds)
+            await self._do('video_start', max_seconds=max_seconds, token=token)
         except (Unsupported, DriverError) as exc:  # no ffmpeg, an old image, already recording
             raise _Unavailable(str(exc)) from None
 
-    async def stop(self) -> dict:
-        return await self._do('video_stop') or {}
+    async def stop(self, token: str) -> dict:
+        return await self._do('video_stop', token=token) or {}
 
-    async def read(self, offset: int) -> bytes:
-        out = await self._do('video_read', offset=offset, length=SANDBOX_READ) or {}
+    async def read(self, offset: int, token: str) -> bytes:
+        out = await self._do('video_read', offset=offset, length=SANDBOX_READ, token=token) or {}
         return base64.b64decode(out.get('data') or '')
 
-    async def discard(self) -> None:
-        await self._do('video_discard')
+    async def discard(self, token: str) -> None:
+        await self._do('video_discard', token=token)
 
 
 class _PcScreen:
     """A paired PC's own screen."""
+
+    source = 'desktop'
 
     def __init__(self, device_id: str):
         self.device_id = device_id
@@ -133,23 +155,24 @@ class _PcScreen:
             raise _Unavailable(text[:300]) from None
         return out if isinstance(out, dict) else {}
 
-    async def start(self, max_seconds: float) -> None:
-        await self._do('start', max_seconds=max_seconds)
+    async def start(self, max_seconds: float, token: str) -> None:
+        await self._do('start', max_seconds=max_seconds, token=token)
 
-    async def stop(self) -> dict:
-        return await self._do('stop')
+    async def stop(self, token: str) -> dict:
+        return await self._do('stop', token=token)
 
-    async def read(self, offset: int) -> bytes:
-        out = await self._do('read', offset=offset, length=PC_READ)
+    async def read(self, offset: int, token: str) -> bytes:
+        out = await self._do('read', offset=offset, length=PC_READ, token=token)
         return base64.b64decode(out.get('data') or '')
 
-    async def discard(self) -> None:
-        await self._do('discard')
+    async def discard(self, token: str) -> None:
+        await self._do('discard', token=token)
 
 
 class _Recording:
-    def __init__(self, key: tuple[str, str], user_id: str, run_id: str | None, chat_id: str | None, screen: Any):
+    def __init__(self, key: tuple[str, str, str], user_id: str, run_id: str | None, chat_id: str | None, screen: Any):
         self.key, self.user_id, self.run_id, self.chat_id, self.screen = key, user_id, run_id, chat_id, screen
+        self.token = uuid.uuid4().hex  # this recording's name on the screen's machine
         self.rec: Any = None  # the server's Recording
         self.recording = False  # ffmpeg runs there, for a recording the server knows
         self._began: asyncio.Task | None = None
@@ -163,40 +186,63 @@ class _Recording:
             return
         try:
             if not await _call(server.should_record, self.user_id, run_id=self.run_id, chat_id=self.chat_id):
+                # Not now: this run or turn may be turned on later.
+                _done.pop(self.key, None)
+                _skipped[self.key] = time.monotonic()
                 return
             try:
-                await self.screen.start(HARD_MAX_S)
+                await self.screen.start(HARD_MAX_S, self.token)
             except _Unavailable as exc:
                 _warn_once(self.screen.label, 'No screen video for %s: %s', self.screen.label, exc)
                 return
             try:
                 self.rec = await _call(server.start, self.user_id, run_id=self.run_id, chat_id=self.chat_id,
-                                       source='desktop')
+                                       source=getattr(self.screen, 'source', 'desktop'))
                 if getattr(self.rec, 'id', None) is None:
                     raise ValueError('the server gave no recording id')
             except Exception:
                 logger.warning('Could not start a screen recording for %s', self.key, exc_info=True)
-                await self._quietly(self.screen.stop)
-                await self._quietly(self.screen.discard)
+                await self._quietly(lambda: self.screen.discard(self.token))
                 return
             self.recording = True
             limit = float(getattr(server, 'MAX_SECONDS', 0) or DEFAULT_MAX_S)
-            self._timer = _spawn(self._stop_after(min(limit, HARD_MAX_S)))
+            self._timer = _spawn(self._watch(min(limit, HARD_MAX_S)))
         except Exception:
             logger.warning('Could not start the screen video for %s', self.key, exc_info=True)
         finally:
-            # Nothing to stop later: let go of it now (the key stays done).
+            # Nothing to stop later: let go of it now.
             if not self.recording and _live.get(self.key) is self:
                 del _live[self.key]
 
-    async def _stop_after(self, seconds: float) -> None:
-        await asyncio.sleep(seconds)
-        await self.end('max_seconds')
+    async def _watch(self, seconds: float) -> None:
+        """End at the length limit, or as soon as recording is turned off
+        (wherever that was done: the stored chat is what is checked)."""
+        server = _server()
+        deadline = time.monotonic() + seconds
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                await self.end('max_seconds')
+                return
+            await asyncio.sleep(min(WATCH_S, left))
+            if self._ended:
+                return
+            try:
+                still = await _call(server.should_record, self.user_id, run_id=self.run_id, chat_id=self.chat_id)
+            except Exception:
+                logger.debug('Could not check recording is still on for %s', self.key, exc_info=True)
+                continue
+            if not still:
+                await self.end('recording turned off')
+                return
 
     async def end(self, why: str) -> None:
         if self._ended:
             return
         self._ended = True
+        # No longer capturing: the chat's next turn may record (its own token).
+        if _live.get(self.key) is self:
+            del _live[self.key]
         if self._timer is not None and self._timer is not asyncio.current_task():
             self._timer.cancel()
         try:
@@ -205,18 +251,26 @@ class _Recording:
             if not self.recording:
                 return
             self.recording = False
-            info = await self.screen.stop()
+            info = await self.screen.stop(self.token)
             await self._upload(int(info.get('size') or 0), info.get('duration_s'))
         except Exception:
             logger.warning('Could not save the screen video for %s (%s)', self.key, why, exc_info=True)
             server = _server()
-            if self.rec is not None and server is not None and not self._finished:  # keep what arrived; the recording isn't left open
-                await self._quietly(lambda: _call(server.finish, self.rec, duration_s=None))
+            if self.rec is not None and server is not None and not self._finished:
+                # Keep what arrived, marked as not all there; the recording isn't left open.
+                await self._quietly(lambda: _call(server.finish, self.rec, duration_s=None, complete=False))
         finally:
             if self.rec is not None:  # the file there is uploaded (or lost): remove it
-                await self._quietly(self.screen.discard)
-            if _live.get(self.key) is self:
-                del _live[self.key]
+                await self._quietly(lambda: self.screen.discard(self.token))
+
+    async def _read(self, offset: int) -> bytes:
+        """A piece of the file, asking again when one comes back empty early."""
+        for attempt in range(READ_TRIES):
+            piece = await self.screen.read(offset, self.token)
+            if piece:
+                return piece
+            await asyncio.sleep(0.5 * (attempt + 1))
+        return b''
 
     async def _upload(self, size: int, duration_s: Any) -> None:
         server = _server()
@@ -225,7 +279,7 @@ class _Recording:
         offset = n = 0
         buffer = b''
         while offset < size:
-            piece = await self.screen.read(offset)
+            piece = await self._read(offset)
             if not piece:
                 break
             offset += len(piece)
@@ -236,7 +290,10 @@ class _Recording:
         if buffer:
             self.rec = await _call(server.append, self.rec, n, buffer) or self.rec
         self._finished = True  # tried once, whatever it answers
-        await _call(server.finish, self.rec, duration_s=duration_s)
+        complete = offset >= size
+        if not complete:
+            logger.warning('Screen video for %s: read %s of %s bytes', self.key, offset, size)
+        await _call(server.finish, self.rec, duration_s=duration_s if complete else None, complete=complete)
 
     @staticmethod
     async def _quietly(fn: Any) -> None:
@@ -254,7 +311,7 @@ def _key(ctx: Any) -> tuple[str, str] | None:
     return None
 
 
-def _mark_done(key: tuple[str, str]) -> None:
+def _mark_done(key: tuple[str, str, str]) -> None:
     _done[key] = None
     while len(_done) > _DONE_KEPT:
         del _done[next(iter(_done))]
@@ -281,17 +338,24 @@ def _screen_for(tool_name: str, params: dict[str, Any], ctx: Any) -> Any:
 
 def note_window_call(tool_name: str, params: dict[str, Any]) -> None:
     """Called before every tool call (resilient_tool_wrapper): the first
-    window call of a run or chat turn starts its video, in the background.
-    Never raises, never waits."""
+    window call of a run or chat turn on a screen starts its video, in the
+    background. Never raises, never waits."""
     try:
         from cognitrix.tools.utils import current_execution_context
         ctx = current_execution_context()
-        key = _key(ctx)
-        if key is None or key in _live or key in _done or not getattr(ctx, 'user_id', None):
+        base = _key(ctx)
+        if base is None or not getattr(ctx, 'user_id', None):
             return
         screen = _screen_for(tool_name, params, ctx)
         if screen is None:
             return
+        key = (*base, screen.label)
+        if key in _live or key in _done:
+            return
+        skipped = _skipped.get(key)
+        if skipped is not None and time.monotonic() - skipped < RECHECK_S:
+            return
+        _skipped.pop(key, None)
         rec = _Recording(key, str(ctx.user_id), getattr(ctx, 'run_id', None), getattr(ctx, 'session_id', None),
                          screen)
         rec._began = _spawn(rec.begin())
@@ -303,13 +367,26 @@ def note_window_call(tool_name: str, params: dict[str, Any]) -> None:
         logger.debug('Could not start a screen video', exc_info=True)
 
 
-def _end(key: tuple[str, str], why: str) -> asyncio.Task | None:
-    rec = _live.get(key)
-    return _spawn(rec.end(why)) if rec is not None else None
+def _end(base: tuple[str, str], why: str) -> asyncio.Task | None:
+    """Stop every screen video of this run or chat turn. The task finishes once
+    they are all uploaded."""
+    recs = [rec for key, rec in list(_live.items()) if key[:2] == base]
+    for rec in recs:  # not capturing any more: a next turn may start its own now
+        if _live.get(rec.key) is rec:
+            del _live[rec.key]
+    for key in [k for k in _skipped if k[:2] == base]:
+        del _skipped[key]
+    if not recs:
+        return None
+    return _spawn(_gather([rec.end(why) for rec in recs]))
+
+
+async def _gather(coros: list[Any]) -> None:
+    await asyncio.gather(*coros, return_exceptions=True)
 
 
 def end_run(run_id: Any, why: str = 'run ended') -> asyncio.Task | None:
-    """A task run ended (finished, failed or cancelled): stop and save its video."""
+    """A task run ended (finished, failed or cancelled): stop and save its videos."""
     try:
         return _end(('run', str(run_id)), why) if run_id else None
     except Exception:
@@ -318,15 +395,33 @@ def end_run(run_id: Any, why: str = 'run ended') -> asyncio.Task | None:
 
 
 def end_chat(chat_id: Any, why: str = 'turn ended') -> asyncio.Task | None:
-    """A chat turn ended (or was stopped): stop and save its video. The
-    chat's next turn may record again."""
+    """A chat turn ended (or was stopped, or recording was turned off): stop
+    and save its videos. The chat's next turn may record again."""
     try:
         if not chat_id:
             return None
-        key = ('chat', str(chat_id))
-        task = _end(key, why)
-        _done.pop(key, None)
+        base = ('chat', str(chat_id))
+        task = _end(base, why)
+        for key in [k for k in _done if k[:2] == base]:
+            del _done[key]
         return task
     except Exception:
         logger.debug('Could not stop a screen video', exc_info=True)
         return None
+
+
+async def wait_saved(task: asyncio.Task | None, timeout: float = UPLOAD_WAIT_S) -> None:
+    """Wait (at most ``timeout``) for videos that ``end_run`` is saving: a task
+    worker drives its event loop only while a job runs, so an upload left
+    behind would stall until the next job. Never raises but on cancellation,
+    which leaves the upload running."""
+    if task is None or task.done():
+        return
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout)
+    except TimeoutError:
+        logger.warning('A run\'s screen video was still uploading after %ss', timeout)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.debug('Screen video upload failed', exc_info=True)

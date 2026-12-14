@@ -1,10 +1,12 @@
 import { API_BASE } from '@/lib/api';
 import { parseServerTime } from '@/lib/plain';
 
-// Screen recordings of an agent's run: the person's own browser or the
-// sandbox desktop, kept as a video the run's page and the chat can play.
+// Screen recordings of an agent's run: the person's own browser, the sandbox
+// desktop or a paired computer's screen, kept as a video the run's page and
+// the chat can play.
 
-export type RecordingSource = 'browser' | 'desktop';
+/** 'desktop' is a paired computer's whole screen; 'sandbox' the sandbox desktop. */
+export type RecordingSource = 'browser' | 'desktop' | 'sandbox';
 export type RecordingStatus = 'recording' | 'ready' | 'failed';
 
 export interface Recording {
@@ -17,6 +19,8 @@ export interface Recording {
   size: number | null;
   mime: string | null;
   status: RecordingStatus;
+  /** Ready, but not all of the video reached the server. */
+  incomplete?: boolean;
 }
 
 /** `GET /recordings?run_id=…` or `?chat_id=…`. */
@@ -44,7 +48,7 @@ export function parseRecordings(data: unknown): Recording[] {
     if (!id) continue;
     out.push({
       id,
-      source: r.source === 'desktop' ? 'desktop' : 'browser',
+      source: r.source === 'desktop' || r.source === 'sandbox' ? r.source : 'browser',
       run_id: str(r.run_id),
       chat_id: str(r.chat_id),
       started_at: str(r.started_at),
@@ -52,6 +56,7 @@ export function parseRecordings(data: unknown): Recording[] {
       size: num(r.size),
       mime: str(r.mime),
       status: r.status === 'recording' || r.status === 'failed' ? r.status : 'ready',
+      incomplete: r.incomplete === true,
     });
   }
   const at = (r: Recording) => parseServerTime(r.started_at)?.getTime() ?? 0;

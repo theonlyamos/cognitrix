@@ -5,8 +5,9 @@ When another device of the person's group uses this one as a computer
 limits are enforced here, whatever the caller asks:
 
 - only the folders shared on this device (links can't lead out of them),
-- only the powers switched on (files, commands, apps),
-- nothing at all while paused.
+- only the powers switched on (files, commands, apps, record),
+- nothing at all while paused (a screen video may still be stopped and
+  deleted then, and pausing does that by itself).
 
 A local record of what agents did here is kept in ~/.cognitrix/paired-log.jsonl.
 """
@@ -26,6 +27,7 @@ from cognitrix.computer.paired import (
     FILES,
     HARNESS_MEMORY,
     MAX_RESULT_CHARS,
+    RECORD,
     SCREEN,
     SCREEN_VIDEO,
     clean_folders,
@@ -178,11 +180,18 @@ async def run_call(cfg: dict[str, Any], message: dict[str, Any]) -> dict[str, An
              else FILES if name in special or name == HARNESS_MEMORY else tool_power(name))
     if power is None:
         return fail('not_allowed', f"{name} doesn't run on a paired PC.")
+    if name == SCREEN_VIDEO and args.get('action') != 'start':
+        # Ending a video is always allowed (paused or not): it stops the capture.
+        return await _run_video_call(call_id, args, fail)
+    if name == SCREEN_VIDEO and RECORD not in clean_powers(cfg.get('powers')):
+        return fail('unavailable', 'Screen recording is switched off on this PC.')
     if cfg.get('paused'):
         return fail('paused', 'Agents are paused on this PC.')
     if power not in clean_powers(cfg.get('powers')):
         return fail(f'no_{power}', f'{power} is switched off on this PC.')
     if name == SCREEN_VIDEO:
+        global _video_peer
+        _video_peer = str(cfg.get('peer') or '')  # its link lost: the video stops here
         return await _run_video_call(call_id, args, fail)
     if power == APPS:
         return await _run_app_call(call_id, name, args, ctx, fail)
@@ -397,31 +406,64 @@ async def _run_app_call(call_id: Any, name: str, args: dict[str, Any], ctx: dict
 
 
 _video: Any = None  # this PC's screen video (cognitrix/computer/screen_video.py)
+_video_peer = ''  # the device that started the last one
+
+
+def _screen_video() -> Any:
+    global _video
+    if _video is None:
+        from cognitrix.computer.screen_video import ScreenVideo
+        _video = ScreenVideo()
+    return _video
+
+
+def screen_recording() -> bool:
+    """Is an agent's screen video being made on this PC right now?"""
+    return _video is not None and _video.running
+
+
+def link_lost(peer: str) -> None:
+    """The device that started this PC's screen video went away: stop it here."""
+    if peer and peer == _video_peer and screen_recording():
+        stop_screen_video()
+
+
+def stop_screen_video() -> None:
+    """Stop and delete every screen video here, now (pause, a power switched
+    off, the person's Stop, the link to the server lost). Never raises."""
+    if _video is None:
+        return
+    try:
+        _video.discard(None)
+        _log({'at': time.time(), 'tool': 'Screen video', 'ok': True, 'action': 'stopped here'})
+    except Exception:
+        logger.warning('Could not stop the screen video here', exc_info=True)
 
 
 async def _run_video_call(call_id: Any, args: dict[str, Any], fail) -> dict[str, Any]:
     """A video of this PC's screen while an agent works on it: 'start',
-    'stop', 'read' (a piece, base64) or 'discard'. 'unavailable' when this PC
-    can't record (no ffmpeg), so the server stops asking."""
+    'stop', 'read' (a piece, base64) or 'discard', each for the recording
+    named by ``token``. 'unavailable' when this PC can't record (no ffmpeg,
+    or recording is switched off here), so the server stops asking."""
     import base64
 
-    from cognitrix.computer.screen_video import ScreenVideo, VideoUnavailable
+    from cognitrix.computer.screen_video import VideoUnavailable
 
-    global _video
-    if _video is None:
-        _video = ScreenVideo()
+    video = _screen_video()
     action = args.get('action')
+    token = str(args.get('token') or '') or None
     try:
         if action == 'start':
-            out = await asyncio.to_thread(_video.start, float(args.get('max_seconds') or 0))
+            # A pause while ffmpeg starts waits for it (one lock) and then ends it.
+            out = await asyncio.to_thread(video.start, float(args.get('max_seconds') or 0), token or '')
         elif action == 'stop':
-            out = await asyncio.to_thread(_video.stop)
+            out = await asyncio.to_thread(video.stop, token)
         elif action == 'read':
-            data = await asyncio.to_thread(_video.read, int(args.get('offset') or 0),
-                                           int(args.get('length') or (1 << 20)))
+            data = await asyncio.to_thread(video.read, int(args.get('offset') or 0),
+                                           int(args.get('length') or (1 << 20)), token)
             out = {'data': base64.b64encode(data).decode(), 'size': len(data)}
         elif action == 'discard':
-            await asyncio.to_thread(_video.discard)
+            await asyncio.to_thread(video.discard, token)
             out = {}
         else:
             return fail('bad_call', "Say 'start', 'stop', 'read' or 'discard'.")

@@ -290,6 +290,7 @@ async def test_legacy_team_session_list_filters_task_run_acl(monkeypatch):
         "renamed": False,
         "pinned": False,
         "archived": False,
+        "record": False,
         "datetime": ordinary.datetime,
         "updated_at": ordinary.json().get("updated_at"),
         "started_at": ordinary.started_at,

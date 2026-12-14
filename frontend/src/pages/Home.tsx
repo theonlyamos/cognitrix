@@ -793,9 +793,21 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // Screen recordings: the ones still going (started, not yet stopped), told
   // by the stream for one chat at a time, and this chat's saved recordings.
   const [liveRecordings, setLiveRecordings] = useState<{ chat: string | null; ids: string[]; seen: number }>({ chat: null, ids: [], seen: 0 });
+  // "Record this chat": the chat list's value, or what was just picked here
+  // until the list carries it.
+  const activeChat = allChats.find((c) => c.id === activeSessionId);
+  const [recordChoice, setRecordChoice] = useState<{ chat: string; on: boolean } | null>(null);
+  const listedRecord = !!activeChat?.record;
+  useEffect(() => {
+    // The list caught up with the pick (or moved on, e.g. the agent's Record Screen).
+    setRecordChoice((choice) => (choice && choice.chat === activeSessionId && choice.on === listedRecord ? null : choice));
+  }, [activeSessionId, listedRecord]);
+  const recordOn = recordChoice && recordChoice.chat === activeSessionId ? recordChoice.on : listedRecord;
+  // Read again when a turn starts or ends, and every few seconds while a
+  // recorded chat is working, so a start the stream missed still shows.
   const { recordings: chatRecordings } = useRecordings(
     { chatId: incognito ? null : activeSessionId },
-    { refreshKey: liveRecordings.seen },
+    { refreshKey: `${liveRecordings.seen}:${busy}`, live: busy && recordOn },
   );
   // A stop the stream missed still ends it: the server lists it as finished.
   const recordingNow = liveRecordings.chat === activeSessionId && liveRecordings.ids.some(
@@ -2788,11 +2800,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     agentDesktop ? 'Computer' : '',
     pageCount ? `${pageCount} ${pageCount === 1 ? 'artifact' : 'artifacts'}` : '',
   ].filter(Boolean).join(' · ');
-  const activeChat = allChats.find((c) => c.id === activeSessionId);
   const recordingsByMessage = useMemo(() => placeRecordings(messages, chatRecordings), [messages, chatRecordings]);
-  // "Record this chat": the chat list's value, or what was picked here.
-  const [recordChoice, setRecordChoice] = useState<{ chat: string; on: boolean } | null>(null);
-  const recordOn = recordChoice && recordChoice.chat === activeSessionId ? recordChoice.on : !!activeChat?.record;
   const changeRecord = useCallback(async (on: boolean) => {
     const chat = activeRef.current;
     if (!chat) return;
@@ -2803,9 +2811,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       setRecordChoice((choice) => (choice?.chat === chat ? null : choice));
       throw new Error(errorMessage(error, tr('ui.recordings.couldNotChangeRecording')));
     }
-    // The saved choice stays shown even if the list is slow to carry it.
+    // The saved choice stays shown until the list carries it; then the list
+    // (which also sees the agent's Record Screen) is what is shown.
     void refetchConvos({ silent: true });
-    void refetchAllChats({ silent: true });
+    await refetchAllChats({ silent: true });
   }, [refetchAllChats, refetchConvos]);
   const currentAgent = agentById.get(agentId);
   // Fast mode is offered when this chat runs on a CLI that has one.

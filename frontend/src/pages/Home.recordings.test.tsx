@@ -25,7 +25,7 @@ const CHATS = vi.hoisted(() => [
 ]);
 const RECORDINGS = vi.hoisted(() => ({
   recordings: [
-    { id: 'rec-1', source: 'desktop', run_id: 'run-1', chat_id: 'c1', started_at: '2026-12-14T10:00:30Z', duration_s: 42, size: 1000, mime: 'video/webm', status: 'ready' },
+    { id: 'rec-1', source: 'sandbox', run_id: 'run-1', chat_id: 'c1', started_at: '2026-12-14T10:00:30Z', duration_s: 42, size: 1000, mime: 'video/webm', status: 'ready' },
   ],
 }));
 const apiGet = vi.hoisted(() => vi.fn().mockResolvedValue({ data: [] }));

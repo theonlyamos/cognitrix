@@ -21,10 +21,56 @@ export function shouldPause(check) {
 
 /** Runs in a page or an embedded page (injected as text, so it stands alone): the fields of
  *  this document that might be private, with whether each is focused or on screen. Looks
- *  into open shadow roots. Embedded pages are each checked on their own by the driver. */
+ *  into open shadow roots. Embedded pages are each checked on their own by the driver.
+ *
+ *  A private field can also appear and go again between two checks, and be in a frame taken
+ *  then. So the first check of a document starts watching it, and every check also reports
+ *  (as a `transient` field that pauses the recording) whether a private field was added,
+ *  shown or focused since the last check, or the document is new since then: frames from
+ *  that time are never kept. */
 export function privateFields() {
   const out = [];
   const view = window;
+  const isPrivate = (el) => {
+    if (!el || el.tagName !== 'INPUT') return false;
+    const type = (el.getAttribute('type') || 'text').toLowerCase();
+    return type === 'password' || /cc-/i.test(el.getAttribute('autocomplete') || '');
+  };
+  const holds = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    if (isPrivate(node)) return true;
+    if (node.querySelector && node.querySelector('input')) {
+      for (const el of node.querySelectorAll('input')) if (isPrivate(el)) return true;
+    }
+    return !!(node.shadowRoot && holds(node.shadowRoot.firstElementChild));
+  };
+  let watch = view.__cgxRecWatch;
+  if (!watch || watch.doc !== document) {
+    // A new document (navigation): nothing is known about what it showed before this check.
+    watch = { doc: document, seen: true };
+    view.__cgxRecWatch = watch;
+    try {
+      new MutationObserver((changes) => {
+        for (const change of changes) {
+          if (change.type === 'attributes' ? isPrivate(change.target) || holds(change.target)
+            : [...change.addedNodes].some(holds)) {
+            watch.seen = true;
+            return;
+          }
+        }
+      }).observe(document, { subtree: true, childList: true, attributes: true,
+        attributeFilter: ['type', 'autocomplete', 'style', 'class', 'hidden', 'open'] });
+      document.addEventListener('focusin', (event) => {
+        const target = event.composedPath ? event.composedPath()[0] : event.target;
+        if (isPrivate(target)) watch.seen = true;
+      }, true);
+    } catch {
+      // can't watch: every check pauses (seen stays true below)
+      watch.broken = true;
+    }
+  }
+  if (watch.seen || watch.broken) out.push({ type: 'password', autocomplete: '', focused: false, visible: true, transient: true });
+  watch.seen = false;
   let focused = document.activeElement;
   while (focused && focused.shadowRoot && focused.shadowRoot.activeElement) focused = focused.shadowRoot.activeElement;
   const seen = (el) => {

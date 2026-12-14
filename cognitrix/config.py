@@ -492,7 +492,6 @@ async def _ensure_schema():
     from cognitrix.models.push_subscription import PushSubscription
     from cognitrix.models.shared_provider_key import SharedProviderKey
     from cognitrix.models.sign_in import MODELS as SIGN_IN_MODELS
-    from cognitrix.recordings import MODELS as RECORDING_MODELS
     from cognitrix.models.tailnet_device import MODELS as TAILNET_DEVICE_MODELS
     from cognitrix.models.tool import Tool
     from cognitrix.models.usage import UsageDay
@@ -502,6 +501,7 @@ async def _ensure_schema():
     from cognitrix.produced_files.models import MODELS as PRODUCED_FILE_MODELS
     from cognitrix.projects.models import MODELS as PROJECT_MODELS
     from cognitrix.public_agents.models import MODELS as PUBLIC_AGENT_MODELS
+    from cognitrix.recordings import MODELS as RECORDING_MODELS
     from cognitrix.safety.command_rules import MODELS as COMMAND_RULE_MODELS
     from cognitrix.session_ownership import SessionOwnership
     from cognitrix.sessions.base import Session

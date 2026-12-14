@@ -12,7 +12,7 @@ from cognitrix.tools.utils import ToolOutcome
 async def record_screen(on: bool = True, *, parent: Any | None = None):
     """Turn video recording on or off for this chat: while on, what you do on a computer (the person's
     linked browser, their PC or the sandboxed computer) is recorded and they can watch it back. Use it
-    only when the person asks you to record (or to stop). Task runs are always recorded.
+    only when the person asks you to record (or to stop). Task runs a person started are recorded anyway.
 
     on: true to start recording this chat's computer work, false to stop.
 

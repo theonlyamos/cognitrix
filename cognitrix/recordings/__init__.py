@@ -1,6 +1,7 @@
 """Video recordings of what an agent did on a computer.
 
-A task run is always recorded; a chat turn only when its chat has ``record``
+A task run a person started is recorded while it goes (a scheduler or system
+run with no person behind it is not); a chat turn only when its chat has ``record``
 on (the chat settings PATCH, or the Record Screen tool when the person asks
 the agent). The recorder (the browser extension, the desktop app, or the
 sandbox's ffmpeg on the server) calls ``start``, sends the video in pieces
@@ -45,6 +46,9 @@ MAX_BYTES = 500 * 1024 * 1024
 """Most one recording may grow to; pieces past it are refused (413)."""
 MAX_CHUNK_BYTES = 16 * 1024 * 1024
 SOURCES = ('browser', 'desktop', 'sandbox')
+SCREEN_SOURCES = ('desktop', 'sandbox')
+"""Recorded by ffmpeg where the screen is and uploaded whole after it stops
+(computer/run_video.py): 'desktop' a paired computer, 'sandbox' the sandbox desktop."""
 _ID = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
 _EXT = {'video/webm': 'webm', 'video/mp4': 'mp4'}
 
@@ -71,6 +75,12 @@ class Recording(Model):
     """The file's name in the person's recordings folder."""
     touched_at: str = ''
     """When the last piece came (naive UTC, like ``started_at``)."""
+    stop_at: str = ''
+    """When recording was turned off for its chat: its recorder is told to
+    stop (``wants_stop``) and pieces still on their way are taken until it
+    finishes or ``BROWSER_FLUSH`` passes."""
+    incomplete: bool = False
+    """Ready, but not all of the video reached the server."""
 
 
 MODELS = (Recording,)
@@ -112,7 +122,12 @@ def file_of(rec: Recording) -> Path | None:
 def view(rec: Recording) -> dict[str, Any]:
     return {'id': rec.id, 'source': rec.source, 'run_id': rec.run_id, 'chat_id': rec.chat_id,
             'started_at': _iso(rec.started_at), 'duration_s': rec.duration_s, 'size': rec.size,
-            'mime': rec.mime, 'status': rec.status}
+            'mime': rec.mime, 'status': rec.status, 'incomplete': bool(rec.incomplete)}
+
+
+def wants_stop(rec: Recording) -> bool:
+    """Should its recorder stop taking video now (finished, or turned off)?"""
+    return rec.status != 'recording' or bool(rec.stop_at)
 
 
 def _mime(data: bytes) -> str:
@@ -125,8 +140,12 @@ def _mime(data: bytes) -> str:
 
 # ---------------------------------------------------------------- who records what
 
+_ACTIVE_RUN = ('queued', 'running')
+
+
 async def _run_of(user_id: str, run_id: str) -> Any:
-    """The person's task run, or None (unknown, or not theirs)."""
+    """The person's task run while it is going, or None (unknown, not theirs,
+    ended, or its task deleted): nothing new is recorded for it then."""
     from cognitrix.tasks.base import Task
     from cognitrix.tasks.run import TaskRun
 
@@ -134,6 +153,10 @@ async def _run_of(user_id: str, run_id: str) -> Any:
     if run is None:
         return None
     task = await Task.get(run.task_id)
+    if task is None or getattr(task, 'deleted_at', None):
+        return None
+    if str(getattr(run.status, 'value', run.status) or '') not in _ACTIVE_RUN:
+        return None
     owners = {str(run.requested_by or ''), str(getattr(task, 'owner_id', '') or '')} - {''}
     return run if str(user_id) in owners else None
 
@@ -146,8 +169,8 @@ async def _chat_of(user_id: str, chat_id: str) -> Any:
 
 
 async def should_record(user_id: str, run_id: str | None = None, chat_id: str | None = None) -> bool:
-    """Task runs always record; a chat when its ``record`` is on. False for
-    anything that isn't this person's."""
+    """Task runs record while they are going; a chat when its ``record`` is
+    on. False for anything that isn't this person's."""
     if not user_id:
         return False
     if run_id:
@@ -193,7 +216,15 @@ async def owned(user_id: str, recording_id: str) -> Recording | None:
 
 async def append(rec: Recording, n: int, data: bytes) -> Recording:
     """Add piece ``n`` (0, 1, ...) to the file. A piece already taken is
-    accepted again without writing it twice (a resend after a lost answer)."""
+    accepted again without writing it twice (a resend after a lost answer).
+
+    The piece is claimed (only while the recording is open), written, and only
+    then counted in ``size``; a recording finished or deleted while the piece
+    was being written is left as it was (the file cut back to what it counts)."""
+    fresh = await Recording.get(rec.id)
+    if fresh is None:
+        raise Refused(404, 'Recording not found.')
+    rec = fresh
     if rec.status != 'recording':
         raise Refused(409, 'This recording has finished.')
     if n < rec.chunks:
@@ -207,35 +238,63 @@ async def append(rec: Recording, n: int, data: bytes) -> Recording:
     mime = rec.mime or _mime(data)
     if not mime:
         raise Refused(415, 'Send WebM or MP4 video.')
-    # Claim the piece first, so two senders can't both write it.
-    touched = _now()
-    if not await Recording.update_one({'id': rec.id, 'chunks': n},
-                                      {'chunks': n + 1, 'size': rec.size + len(data), 'mime': mime,
-                                       'touched_at': touched}):
-        raise Refused(409, 'Piece already taken; ask again.')
-    rec.chunks, rec.size, rec.mime, rec.touched_at = n + 1, rec.size + len(data), mime, touched
+    # Claim the piece first, so two senders can't both write it, and a finished
+    # recording takes nothing.
+    if not await Recording.update_one({'id': rec.id, 'chunks': n, 'status': 'recording'},
+                                      {'chunks': n + 1, 'mime': mime}):
+        raise Refused(409, 'Piece already taken, or the recording finished; ask again.')
+    before = rec.size
+    rec.chunks, rec.mime = n + 1, mime
     path = file_of(rec)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, 'ab') as out:
+            out.seek(before)
+            out.truncate(before)  # anything past what is counted is from a piece that didn't finish
             out.write(data)
     except OSError:
         # The count moved on without the bytes: the file can't be trusted now.
         logger.exception('Could not write recording %s', rec.id)
-        await Recording.update_one({'id': rec.id}, {'status': 'failed', 'ended_at': _now()})
+        await Recording.update_one({'id': rec.id, 'status': 'recording'}, {'status': 'failed', 'ended_at': _now()})
         raise Refused(500, 'Could not store the video.') from None
+    touched = _now()
+    changes: dict[str, Any] = {'size': before + len(data), 'touched_at': touched}
     if n == 0:
-        await Recording.update_one({'id': rec.id}, {'path': path.name})
+        changes['path'] = path.name
+    if not await Recording.update_one({'id': rec.id, 'chunks': n + 1, 'status': 'recording'}, changes):
+        # Finished (or deleted) while this piece was written: it isn't part of it.
+        current = await Recording.get(rec.id)
+        _cut(path, current.size if current is not None else None)
+        raise Refused(409, 'This recording has finished.')
+    rec.size, rec.touched_at = before + len(data), touched
+    if n == 0:
         rec.path = path.name
     return rec
 
 
-async def finish(rec: Recording, duration_s: float | None = None) -> Recording:
-    """End a recording: 'ready' with video, 'failed' without. Repeating it is harmless."""
+def _cut(path: Path, size: int | None) -> None:
+    """Cut the file back to ``size`` bytes, or delete it (None: its record is gone)."""
+    try:
+        if size is None or size <= 0:
+            path.unlink(missing_ok=True)
+        else:
+            with open(path, 'r+b') as fh:
+                fh.truncate(size)
+    except OSError:
+        logger.debug('Could not cut back %s', path, exc_info=True)
+
+
+async def finish(rec: Recording, duration_s: float | None = None, complete: bool = True) -> Recording:
+    """End a recording: 'ready' with video, 'failed' without. ``complete``
+    False: the recorder knows part of it never arrived (``incomplete``).
+    Repeating it is harmless."""
+    rec = await Recording.get(rec.id) or rec  # the counted size, not a copy's
     if rec.status != 'recording':
         return rec
     status = 'ready' if rec.size > 0 else 'failed'
     changes: dict[str, Any] = {'status': status, 'ended_at': _now()}
+    if not complete and status == 'ready':
+        changes['incomplete'] = True
     if duration_s is not None and duration_s >= 0:
         changes['duration_s'] = min(float(duration_s), float(MAX_SECONDS * 4))
     elif rec.started_at:
@@ -251,41 +310,44 @@ async def finish(rec: Recording, duration_s: float | None = None) -> Recording:
 async def finish_open(*, run_id: str = '', chat_id: str = '', now: bool = False) -> int:
     """Finish what a recorder left open when its run or chat turn ended.
 
-    Browser recorders send their last piece and finish the recording themselves
-    a little after the run or turn ends (``BROWSER_FLUSH``), so theirs are
-    closed later, once they have gone quiet, unless ``now`` (recording was
-    turned off: pieces still on their way are refused and the extension stops).
-    Returns how many were finished now."""
+    Browser recorders send their last piece and finish the recording
+    themselves a little after the run or turn ends: theirs are closed only once
+    they have sent nothing for ``BROWSER_FLUSH`` counted from now. ``now``
+    (recording was turned off): browser recorders are told to stop at once
+    (``stop_at``), and closed the same way. Screen recorders upload after the
+    run ends and finish it themselves (computer/run_video.py); closing one here
+    would fail it empty, so only abandoned ones are. Returns how many were
+    finished now."""
     scope = {'run_id': str(run_id)} if run_id else {'chat_id': str(chat_id)} if chat_id else None
     if scope is None:
         return 0
-    # Desktop recorders upload the whole file after the run ends and finish it
-    # themselves (computer/run_video.py); closing it here would fail it empty.
-    # Past DESKTOP_STALE_AFTER their recorder is gone (say the engine died
-    # mid-upload), so finish those too rather than leave them open forever.
     stale = _now(-DESKTOP_STALE_AFTER)
+    since = _now()
     rows, later = [], []
     for rec in await Recording.find({**scope, 'status': 'recording'}) or []:
-        if rec.source == 'desktop':
+        if rec.source in SCREEN_SOURCES:
             if _abandoned(rec, stale):
                 rows.append(rec)
-        elif rec.source == 'browser' and not now and not _quiet(rec):
+        elif rec.source == 'browser':
+            if now and not rec.stop_at:
+                await Recording.update_one({'id': rec.id, 'status': 'recording'}, {'stop_at': since})
             later.append(str(rec.id))
         else:
             rows.append(rec)
     for rec in rows:
-        await finish(rec, _rescued_duration(rec) if rec.source == 'desktop' else None)
+        await finish(rec, _rescued_duration(rec) if rec.source in SCREEN_SOURCES else None)
     if later:
-        _spawn(_finish_when_quiet(later))
+        _spawn(_finish_when_quiet(later, since))
     return len(rows)
 
 
-def _quiet(rec: Recording) -> bool:
-    """A browser recording that has had no piece for ``BROWSER_FLUSH``."""
-    return (rec.touched_at or rec.started_at or '') < _now(-BROWSER_FLUSH)
+def _quiet(rec: Recording, since: str) -> bool:
+    """A browser recording that has sent nothing for ``BROWSER_FLUSH`` since
+    ``since`` (its run or turn ending) or its last piece, whichever is later."""
+    return max(rec.touched_at or '', since) < _now(-BROWSER_FLUSH)
 
 
-async def _finish_when_quiet(ids: list[str]) -> None:
+async def _finish_when_quiet(ids: list[str], since: str) -> None:
     """Close browser recordings whose run or turn ended once their recorder
     has stopped sending, if it never finished them itself. Never raises."""
     try:
@@ -296,7 +358,7 @@ async def _finish_when_quiet(ids: list[str]) -> None:
                 rec = await Recording.get(rec_id)
                 if rec is None or rec.status != 'recording':
                     continue
-                if _quiet(rec):
+                if _quiet(rec, since):
                     await finish(rec)
                 else:
                     waiting.append(rec_id)
@@ -327,8 +389,7 @@ async def finish_abandoned() -> int:
     when such a recording is still fresh (and a server restart loses the wait
     for a browser one); the maintenance sweep calls this."""
     stale = _now(-DESKTOP_STALE_AFTER)
-    rows = [rec for rec in await Recording.find({'status': 'recording'}) or []
-            if rec.source in ('desktop', 'browser') and _abandoned(rec, stale)]
+    rows = [rec for rec in await Recording.find({'status': 'recording'}) or [] if _abandoned(rec, stale)]
     for rec in rows:
         await finish(rec, _rescued_duration(rec))
     return len(rows)
@@ -354,9 +415,11 @@ _pending: set[asyncio.Task] = set()
 
 
 async def turned_off(chat_id: str) -> None:
-    """Recording was turned off for a chat: stop its screen video now (it is
-    saved in the background, keeping what was recorded) and close its browser
-    recordings, so the extension's next piece is refused and it stops. Never raises."""
+    """Recording was turned off for a chat: stop its screen videos made in this
+    process now (saved in the background, keeping what was recorded; a recorder
+    in another process sees the stored chat within a few seconds, see
+    computer/run_video.py) and tell its browser recorders to stop (``stop_at``,
+    read by the extension with each piece and every few seconds). Never raises."""
     try:
         from cognitrix.computer import run_video
         run_video.end_chat(chat_id, 'recording turned off')
@@ -379,7 +442,10 @@ async def announce(rec: Recording, state: str) -> None:
             from cognitrix.sessions import runs as chat_runs
             run = chat_runs.get_run(rec.user_id, rec.chat_id)
             if run is not None and run.running:
-                run.record(event)
+                if run.live_emit is not None:  # the page's stream and the run log, tagged
+                    await run.live_emit(event)
+                else:
+                    run.record({**event, 'session_id': rec.chat_id})
         elif rec.run_id and rec.run_id in run_emitters:
             # ponytail: only when the run executes in this process; a worker elsewhere misses it.
             await run_emitters[rec.run_id].emit('recording', data=event)

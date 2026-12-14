@@ -245,7 +245,7 @@ async function attach(tabId, ctx) {
   tab.sites = Array.isArray(ctx.sites) ? ctx.sites : [];
   clearTimeout(tab.idle);
   tab.idle = setTimeout(() => release(tabId), IDLE_MS);
-  tabUsed(tabId, tab.session); // recorded, while the server records this work
+  tabUsed(tabId, tab.session, tab.turn); // recorded, while the server records this work
   return tab;
 }
 

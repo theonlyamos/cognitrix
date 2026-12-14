@@ -158,23 +158,23 @@ class Worker:
             self._video = ScreenVideo()
         return self._video
 
-    def video_start(self, max_seconds: float = 0) -> dict:
+    def video_start(self, max_seconds: float = 0, token: str = '') -> dict:
         from cognitrix.computer.screen_video import VideoUnavailable
         try:
-            return self._screen_video().start(float(max_seconds or 0))
+            return self._screen_video().start(float(max_seconds or 0), token=str(token or ''))
         except VideoUnavailable as exc:
             raise Unsupported(str(exc)) from None
 
-    def video_stop(self) -> dict:
-        return self._screen_video().stop()
+    def video_stop(self, token: str | None = None) -> dict:
+        return self._screen_video().stop(token)
 
-    def video_read(self, offset: int = 0, length: int = 1 << 20) -> dict:
+    def video_read(self, offset: int = 0, length: int = 1 << 20, token: str | None = None) -> dict:
         import base64
-        data = self._screen_video().read(int(offset), int(length))
+        data = self._screen_video().read(int(offset), int(length), token)
         return {'data': base64.b64encode(data).decode(), 'size': len(data)}
 
-    def video_discard(self) -> None:
-        self._screen_video().discard()
+    def video_discard(self, token: str | None = None) -> None:
+        self._screen_video().discard(token)
 
     # Code in a page of this desktop's own browser (see sandbox/pages.py).
     def _browser_window(self, window_id: int):

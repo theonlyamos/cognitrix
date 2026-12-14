@@ -7,7 +7,8 @@ import { useArtifactBlob } from '@/hooks/useArtifactBlob';
 import { type Recording } from '@/lib/recordings';
 import { cn } from '@/lib/utils';
 
-const sourceLabel = (r: Recording) => (r.source === 'desktop' ? tr('ui.recordings.sandboxDesktop') : tr('ui.recordings.yourBrowser'));
+const sourceLabel = (r: Recording) => (r.source === 'sandbox' ? tr('ui.recordings.sandboxDesktop')
+  : r.source === 'desktop' ? tr('ui.recordings.pairedComputer') : tr('ui.recordings.yourBrowser'));
 
 /** One recording of a run: the video to play, where it was recorded, how long and when. */
 export function RecordingCard({ recording, className }: { recording: Recording; className?: string }) {
@@ -17,7 +18,7 @@ export function RecordingCard({ recording, className }: { recording: Recording; 
   const source = sourceLabel(recording);
   const duration = fmtDuration(recording.duration_s ?? undefined);
   const when = friendlyTime(recording.started_at);
-  const Icon = recording.source === 'desktop' ? Monitor : Globe;
+  const Icon = recording.source === 'browser' ? Globe : Monitor;
   const title = tr('ui.recordings.recordingFromSource', { source });
   // <video src> can't send the bearer token: fetch it signed in and play a blob URL.
   // ponytail: whole file in memory (capped server-side); range-streamed signed links if they get long.
@@ -76,6 +77,9 @@ export function RecordingCard({ recording, className }: { recording: Recording; 
           <time dateTime={recording.started_at ?? undefined} className="ml-auto flex-none text-[11.5px] text-fg-dim">
             {when}
           </time>
+        )}
+        {recording.incomplete && recording.status === 'ready' && (
+          <span role="note" className="w-full text-[11.5px] text-danger-ink">{tr('ui.recordings.partMissing')}</span>
         )}
       </figcaption>
     </figure>

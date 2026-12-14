@@ -6,6 +6,8 @@ gets 404.
     POST /recordings/start            {run_id?|chat_id?, source: browser|desktop}
                                       -> {id, upload_url, max_seconds}; 409 {reason} when recording is off
     POST /recordings/{id}/chunk?n=N   raw video/webm or video/mp4 bytes, pieces in order from 0; 413 past the cap
+                                      -> {id, size, next, stop}: stop true when recording was turned off
+    GET  /recordings/{id}/state       {id, status, stop}: the recorder asks every few seconds
     POST /recordings/{id}/finish      {duration_s?} -> {id, status}
     GET  /recordings?run_id=|chat_id= -> {recordings: [...]}
     GET  /recordings/{id}/video       the file (Range supported)
@@ -70,7 +72,13 @@ async def chunk(recording_id: str, request: Request, n: int = Query(ge=0), ctx: 
         rec = await recordings.append(rec, n, bytes(data))
     except recordings.Refused as refused:
         return _refused(refused)
-    return {'id': rec.id, 'size': rec.size, 'next': rec.chunks}
+    return {'id': rec.id, 'size': rec.size, 'next': rec.chunks, 'stop': recordings.wants_stop(rec)}
+
+
+@recordings_api.get('/{recording_id}/state')
+async def state(recording_id: str, ctx: AuthContext = Depends(jwt_only)):
+    rec = await _owned(recording_id, ctx)
+    return {'id': rec.id, 'status': rec.status, 'stop': recordings.wants_stop(rec)}
 
 
 class FinishBody(BaseModel):
