@@ -338,6 +338,10 @@ async def _turn(
     finally:
         web_turn_ctx.reset(approval_token)
         question_turn_ctx.reset(question_token)
+        from cognitrix.sessions import resume as chat_resume
+
+        # Read before finish(): finishing drops a non-deferred run from _TRACKED.
+        follow_kind = recovery_kind or chat_resume.tracked_kind(run)
         run.finish(terminal)
     if run.forwarded_from and run.unsent and not run.follows_up:
         # A disconnected browser can recover its unread steering on reopen.
@@ -349,13 +353,11 @@ async def _turn(
     if run.follows_up and unread and run.status != 'stopped' and follow_up_session is not None:
         # Arrived too late for this turn: they start the next one, which
         # then reports back in this one's place.
-        from cognitrix.sessions import resume as chat_resume
-
         follow_up = '\n\n'.join(str(m.get('content') or '') for m in unread)
         run_in_background(user_key, agent, follow_up_session, follow_up, on_done=on_done, setup=setup,
                           tool_context=tool_context, swarm_id=run.swarm_id, caller_limit=run.caller_limit,
                           attended=attended, force_local=force_local, bypass_permissions=bypass_permissions,
-                          recovery_kind=recovery_kind or ('agent' if run.started_by_agent else ''))
+                          recovery_kind=follow_kind)
         chat_resume.finish(run)
         return
     if on_done is not None:

@@ -207,6 +207,12 @@ def track(run: chat_runs.ChatRun, kind: str, *, prompt: str = '', resumes: int =
         run.on_finish.append(_finished)
 
 
+def tracked_kind(run: chat_runs.ChatRun) -> str:
+    """The recovery kind ``run`` is tracked under, or '' when it is not tracked."""
+    state = _TRACKED.get(run.run_id)
+    return state.kind if state else ''
+
+
 def finish(run: chat_runs.ChatRun) -> None:
     """Mark a tracked run's lease ended once post-turn follow-up is done."""
     _finished(run)
