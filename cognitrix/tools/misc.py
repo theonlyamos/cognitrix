@@ -1723,6 +1723,8 @@ async def _handoff_chat(authority):
 
     if authority.restricted or not authority.user_id:
         return None, 'only a signed-in person\'s chat can receive the answer later'
+    if getattr(authority, 'read_only', False) or getattr(authority, 'device_read_only', False):
+        return None, 'this turn may only look, so it cannot hand off background chats'
     if authority.task_id or not authority.session_id:
         return None, 'this turn has no chat for the answer to come back to'
     current = await Session.get(authority.session_id)
@@ -1760,9 +1762,11 @@ async def _deliver_handoff_report(
     reply: str,
     caller_limit: str = '',
 ) -> None:
-    from cognitrix.sessions import agent_chats  # noqa: WPS433
+    from cognitrix.sessions import agent_chats, resume as chat_resume  # noqa: WPS433
     from cognitrix.teams.group_chat import _strip_think  # noqa: WPS433
 
+    if status == 'stopped' and chat_resume.is_shutting_down():
+        return
     text = _handoff_report(agent_name, sid, status, _strip_think(reply or '').strip())
     try:
         outcome = await agent_chats.deliver_report(
@@ -1774,6 +1778,24 @@ async def _deliver_handoff_report(
         await agent_chats._alert_once(
             user_key, caller_id, f'{agent_name} finished a handed-off job',
             'The chat that asked for it was busy. Open it and ask for the result.')
+
+
+def _can_recover_handoff(child_context) -> bool:
+    """True when ``child_context`` carries no unpersisted restrictions that
+    restart recovery would drop."""
+    if child_context is None:
+        return True
+    if (
+        getattr(child_context, 'restricted', False)
+        or getattr(child_context, 'read_only', False)
+        or getattr(child_context, 'device_read_only', False)
+        or getattr(child_context, 'device_host', False)
+        or getattr(child_context, 'scopes', None) is not None
+        or getattr(child_context, 'allowed_agents', None) is not None
+        or getattr(child_context, 'allowed_teams', None) is not None
+    ):
+        return False
+    return True
 
 
 def _start_handoff(authority, agent, saved, current, task: str, child_context, depth: int) -> None:
@@ -1797,9 +1819,10 @@ def _start_handoff(authority, agent, saved, current, task: str, child_context, d
             user_key, caller_agent_id, caller_id, agent.name, sid, status, reply,
             caller_limit=saved.caller_limit or '')
 
+    recovery_kind = 'agent' if _can_recover_handoff(child_context) else ''
     agent_chats.run_in_background(
         user_key, agent, saved, task, on_done=done, setup=setup, tool_context=child_context,
-        recovery_kind='agent')
+        recovery_kind=recovery_kind)
 
 
 # Waits for another agent's whole reply, whose own tool calls need slots:
@@ -1918,7 +1941,8 @@ async def call_agent(name: str, task: str, mode: str = 'wait', wait_minutes: int
                     'report_back': True,
                     'handoff': True,
                     'caller_agent_id': caller_agent_id,
-                    'depth': depth + 1,
+                    'call_depth': depth + 1,
+                    'host_process_mode': child_context.host_process_mode.value,
                 }
                 await Session.update_one({'id': str(saved.id)}, {'started_by': started_by})
                 saved.started_by = started_by

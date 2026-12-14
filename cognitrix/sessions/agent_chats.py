@@ -305,7 +305,8 @@ async def _turn(
         if recovery_kind:
             from cognitrix.sessions import resume as chat_resume
 
-            chat_resume.track(run, recovery_kind, prompt=text if isinstance(text, str) else '')
+            chat_resume.track(run, recovery_kind, prompt=text if isinstance(text, str) else '',
+                              defer_end=on_done is not None)
         await asyncio.wait_for(
             session(text, agent, interface='web', stream=True, output=output,
                     wsquery={'type': 'generate', 'action': 'chat_message'},
@@ -348,11 +349,14 @@ async def _turn(
     if run.follows_up and unread and run.status != 'stopped' and follow_up_session is not None:
         # Arrived too late for this turn: they start the next one, which
         # then reports back in this one's place.
+        from cognitrix.sessions import resume as chat_resume
+
         follow_up = '\n\n'.join(str(m.get('content') or '') for m in unread)
         run_in_background(user_key, agent, follow_up_session, follow_up, on_done=on_done, setup=setup,
                           tool_context=tool_context, swarm_id=run.swarm_id, caller_limit=run.caller_limit,
                           attended=attended, force_local=force_local, bypass_permissions=bypass_permissions,
-                          recovery_kind=recovery_kind)
+                          recovery_kind=recovery_kind or ('agent' if run.started_by_agent else ''))
+        chat_resume.finish(run)
         return
     if on_done is not None:
         try:
@@ -361,6 +365,10 @@ async def _turn(
             await on_done(run.status, reply)
         except Exception:
             logger.exception('Follow-up for chat %s failed', sid)
+        finally:
+            from cognitrix.sessions import resume as chat_resume
+
+            chat_resume.finish(run)
 
 
 _REPORT_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}

@@ -202,12 +202,28 @@ function QuestionDetail({ item, onDone }: { item: InboxQuestion; onDone: () => v
   );
 }
 
+function isSafeInternalLink(link: string | null | undefined): link is string {
+  if (!link || !link.startsWith('/') || link.startsWith('//') || link.startsWith('/\\')) {
+    return false;
+  }
+  try {
+    const url = new URL(link, 'http://localhost');
+    return url.origin === 'http://localhost';
+  } catch {
+    return false;
+  }
+}
+
 function reauthServerId(item: InboxNotification): string | null {
-  if (!item.title.startsWith('Reconnect ') || !item.link || !item.link.startsWith('/') || item.link.startsWith('//')) {
+  if (!item.title.startsWith('Reconnect ') || !isSafeInternalLink(item.link)) {
     return null;
   }
   try {
-    const serverId = new URL(item.link, 'http://localhost').searchParams.get('server')?.trim();
+    const url = new URL(item.link, 'http://localhost');
+    if (url.origin !== 'http://localhost' || url.pathname !== '/settings/apps') {
+      return null;
+    }
+    const serverId = url.searchParams.get('server')?.trim();
     return serverId || null;
   } catch {
     return null;
@@ -223,7 +239,7 @@ function NotificationDetail({ item, onDone }: { item: InboxNotification; onDone:
     setBusy('dismiss');
     setError(null);
     try {
-      await api.post(`/notifications/${item.id}/read`);
+      await api.post(`/notifications/${encodeURIComponent(item.id)}/read`);
       onDone();
     } catch (err) {
       setError(errorMessage(err, tr('ui.inbox.couldNotDismissThisAlert')));
@@ -238,10 +254,16 @@ function NotificationDetail({ item, onDone }: { item: InboxNotification; onDone:
     setError(null);
     try {
       await updateMcpServer(serverId, { enabled: false });
-      await api.post(`/notifications/${item.id}/read`);
+    } catch (err) {
+      setError(errorMessage(err, tr('ui.inbox.couldNotDisableThisConnection')));
+      setBusy(null);
+      return;
+    }
+    try {
+      await api.post(`/notifications/${encodeURIComponent(item.id)}/read`);
       onDone();
     } catch (err) {
-      setError(errorMessage(err, 'Could not disable this connection.'));
+      setError(errorMessage(err, tr('ui.inbox.couldNotDismissThisAlert')));
     } finally {
       setBusy(null);
     }
@@ -260,11 +282,11 @@ function NotificationDetail({ item, onDone }: { item: InboxNotification; onDone:
             </PanelButton>
             {serverId && (
               <PanelButton kind="default" disabled={busy !== null} onClick={() => void disable()}>
-                {busy === 'disable' ? 'Disabling…' : 'Disable'}
+                {busy === 'disable' ? tr('ui.inbox.disabling') : tr('ui.inbox.disable')}
               </PanelButton>
             )}
             <span className="flex-1" />
-            {item.link && item.link.startsWith('/') && (
+            {isSafeInternalLink(item.link) && (
               <Link to={item.link} className="text-[13px] font-medium text-accent-ink hover:underline">
                 {item.title.startsWith('Reconnect ') ? item.title : tr('ui.inbox.open')}
               </Link>

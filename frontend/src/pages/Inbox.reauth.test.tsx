@@ -99,5 +99,33 @@ describe('Inbox OAuth reauth Disable action', () => {
     ];
     view.rerender(<MemoryRouter initialEntries={['/inbox']}><Inbox /></MemoryRouter>);
     expect(screen.queryByRole('button', { name: 'Disable' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Reconnect Google Calendar' })).not.toBeInTheDocument();
+
+    ctx.inbox = [
+      { ...reauthAlert, id: 'n-backslash', link: '/\\evil.example/settings/apps?server=srv-cal' },
+    ];
+    view.rerender(<MemoryRouter initialEntries={['/inbox']}><Inbox /></MemoryRouter>);
+    expect(screen.queryByRole('button', { name: 'Disable' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Reconnect Google Calendar' })).not.toBeInTheDocument();
+
+    ctx.inbox = [
+      { ...reauthAlert, id: 'n-wrong-path', link: '/other/page?server=srv-cal' },
+    ];
+    view.rerender(<MemoryRouter initialEntries={['/inbox']}><Inbox /></MemoryRouter>);
+    expect(screen.queryByRole('button', { name: 'Disable' })).not.toBeInTheDocument();
+  });
+
+  it('encodes item ids and reports dismiss error separately if mark-read fails after disable succeeds', async () => {
+    ctx.inbox = [{ ...reauthAlert, id: 'n/reauth 1' }];
+    mcp.updateMcpServer.mockResolvedValue({ id: 'srv-cal', enabled: false });
+    const postSpy = vi.spyOn(api, 'post').mockRejectedValue(new Error('network blip'));
+
+    renderInbox();
+    fireEvent.click(screen.getByRole('button', { name: 'Disable' }));
+
+    await waitFor(() => expect(mcp.updateMcpServer).toHaveBeenCalledWith('srv-cal', { enabled: false }));
+    await waitFor(() => expect(postSpy).toHaveBeenCalledWith('/notifications/n%2Freauth%201/read'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not dismiss this alert.');
+    expect(ctx.refreshInbox).not.toHaveBeenCalled();
   });
 });

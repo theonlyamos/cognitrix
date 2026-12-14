@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useInRouterContext, useLocation } from 'react-router-dom';
 import { ChevronDown, ChevronRight, Pencil, Play, Plus, Search, Trash2 } from 'lucide-react';
 import { errorMessage } from '@/lib/api';
 import {
@@ -57,11 +58,29 @@ const needsAttention = (item: Mine) => item.kind !== 'server' && item.conn.statu
 const matches = (query: string, ...texts: (string | null | undefined)[]) =>
   !query || texts.some((t) => (t ?? '').toLowerCase().includes(query));
 
+function ConnectionsListWithRouter({ addSignal }: { addSignal: number }) {
+  const { search } = useLocation();
+  const focusServer = useMemo(() => new URLSearchParams(search).get('server')?.trim() || null, [search]);
+  return <ConnectionsListInner addSignal={addSignal} focusServer={focusServer} />;
+}
+
 /** Settings › Connections › Apps and servers: everything agents can reach in
  *  one list. Signed-in apps and MCP servers first, then the apps still to connect. */
 export function ConnectionsList({ addSignal = 0 }: {
   /** Bumped by the page's "Add server" button to open the add dialog. */
   addSignal?: number;
+}) {
+  const inRouter = useInRouterContext();
+  if (inRouter) return <ConnectionsListWithRouter addSignal={addSignal} />;
+  const focusServer = typeof window !== 'undefined'
+    ? new URLSearchParams(window.location.search).get('server')?.trim() || null
+    : null;
+  return <ConnectionsListInner addSignal={addSignal} focusServer={focusServer} />;
+}
+
+function ConnectionsListInner({ addSignal = 0, focusServer = null }: {
+  addSignal?: number;
+  focusServer?: string | null;
 }) {
   const [apps, setApps] = useState<AppList | null>(null);
   const [servers, setServers] = useState<McpServerList | null>(null);
@@ -103,6 +122,8 @@ export function ConnectionsList({ addSignal = 0 }: {
   const openRef = useRef(open);
   openRef.current = open;
   const seenSignal = useRef(addSignal);
+  const focusedRowRef = useRef<HTMLDivElement | null>(null);
+  const scrolledFocus = useRef<string | null>(null);
   useEffect(() => {
     if (addSignal === seenSignal.current) return;
     seenSignal.current = addSignal;
@@ -126,6 +147,12 @@ export function ConnectionsList({ addSignal = 0 }: {
     // Anything that needs a new sign-in goes first.
     return list.sort((a, b) => Number(needsAttention(b)) - Number(needsAttention(a)));
   }, [apps, servers]);
+
+  useEffect(() => {
+    if (!focusServer || scrolledFocus.current === focusServer || !focusedRowRef.current) return;
+    scrolledFocus.current = focusServer;
+    focusedRowRef.current.scrollIntoView?.({ block: 'nearest' });
+  }, [focusServer, mine]);
 
   if (loadError) return <p role="alert" className="text-[12.5px] text-danger-ink">{loadError}</p>;
   if (!apps || !servers) return <p className="text-[13px] text-fg-dim">{tr('ui.connections.connectionsList.loading')}</p>;
@@ -364,7 +391,7 @@ export function ConnectionsList({ addSignal = 0 }: {
             onClick={() => void run(item.key, async () => { await updateMcpServer(c.server_id, { enabled: true }); }).then((ok) => {
               if (ok) toolsChanged(item.key, c.status === 'connected' ? c.server_id : null);
             })}>
-            Enable
+            {tr('ui.connections.connectionsList.enable')}
           </button>
         ) : null;
       } else {
@@ -391,7 +418,7 @@ export function ConnectionsList({ addSignal = 0 }: {
               onClick={() => void run(item.key, async () => { await updateMcpServer(c.server_id, { enabled: false }); }).then((ok) => {
                 if (ok) toolsChanged(item.key, null);
               })}>
-              Disable
+              {tr('ui.connections.connectionsList.disable')}
             </button>
           ) : null;
           if (primary && disableBtn) {
@@ -408,8 +435,16 @@ export function ConnectionsList({ addSignal = 0 }: {
       }
     }
 
+    const itemServerId = item.kind === 'server' ? (item.server.id ?? item.server.ref) : item.conn.server_id;
+    const highlighted = Boolean(focusServer && itemServerId === focusServer);
+
     return (
-      <div key={item.key} className={cn(expanded && 'bg-panel-2/40')}>
+      <div
+        key={item.key}
+        ref={highlighted ? focusedRowRef : undefined}
+        data-highlighted={highlighted ? 'true' : undefined}
+        className={cn(expanded && 'bg-panel-2/40', highlighted && 'bg-accent/10 ring-1 ring-inset ring-accent/40')}
+      >
         <div className="flex items-center gap-3 px-3.5 py-2.5">
           <span className="relative flex-none">
             <AppTile id={item.kind === 'app' ? item.app.id : ''} name={item.name} />

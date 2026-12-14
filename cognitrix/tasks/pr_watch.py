@@ -357,6 +357,8 @@ async def github_connection(owner: str | None, connection_id: str | None = None)
     if not owner:
         return None
     for row in await MCPServer.find({'owner_id': str(owner)}) or []:
+        if not getattr(row, 'enabled', True):
+            continue
         if (row.catalog_id or '') != GITHUB_APP or (row.auth_type or '') not in ('oauth', 'header'):
             continue
         if connection_id and str(row.id) != str(connection_id):

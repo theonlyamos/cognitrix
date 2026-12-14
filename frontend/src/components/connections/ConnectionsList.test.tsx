@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import { ConnectionsList } from './ConnectionsList';
 import { signInNeeded } from '@/components/SafetyNotices';
 import type { AppList, CatalogApp, ProviderSetup } from '@/lib/apps';
@@ -420,5 +421,17 @@ describe('signInNeeded', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Enable' }));
     await waitFor(() => expect(mcp.updateMcpServer).toHaveBeenCalledWith('s-cal', { enabled: true }));
     expect(await screen.findByText('list_events')).toBeInTheDocument();
+  });
+
+  it('highlights the row matching the ?server= query parameter', async () => {
+    render(
+      <MemoryRouter initialEntries={['/settings/apps?server=s-gh']}>
+        <ConnectionsList />
+      </MemoryRouter>,
+    );
+    const ghDetails = await screen.findByRole('button', { name: 'GitHub details' });
+    const calDetails = screen.getByRole('button', { name: 'Google Calendar details' });
+    expect(ghDetails.closest('[data-highlighted]')).toHaveAttribute('data-highlighted', 'true');
+    expect(calDetails.closest('[data-highlighted]')).toBeNull();
   });
 });

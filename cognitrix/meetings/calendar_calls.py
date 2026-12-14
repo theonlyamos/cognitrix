@@ -284,7 +284,9 @@ async def calendar_connection(user_id: str) -> Any | None:
     from cognitrix.models.mcp_server import MCPServer
 
     found = [row for row in await MCPServer.find({'owner_id': str(user_id)}) or []
-             if (row.catalog_id or '') in CALENDAR_APPS and (row.auth_type or '') == 'oauth']
+             if getattr(row, 'enabled', True)
+             and (row.catalog_id or '') in CALENDAR_APPS
+             and (row.auth_type or '') == 'oauth']
     found.sort(key=lambda r: ((r.status or '') != 'connected', CALENDAR_APPS.index(r.catalog_id)))
     return found[0] if found else None
 

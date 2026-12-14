@@ -686,20 +686,24 @@ async def mark_needs_reauth(row: Any, reason: str = 'expired') -> None:
     """Record that the sign-in stopped working and tell the owner, once."""
     from cognitrix.models.mcp_server import MCPServer
 
-    if (getattr(row, 'status', None) or '') == 'needs_reauth':
+    fresh = await MCPServer.get(row.id) if getattr(row, 'id', None) else None
+    current = fresh or row
+    if not getattr(current, 'enabled', True):
         return
-    await MCPServer.update_one({'id': row.id}, {'status': 'needs_reauth'})
+    if (getattr(current, 'status', None) or '') == 'needs_reauth':
+        return
+    await MCPServer.update_one({'id': current.id}, {'status': 'needs_reauth'})
     row.status = 'needs_reauth'
-    await _disconnect(str(row.id))
-    if not row.owner_id:
+    await _disconnect(str(current.id))
+    if not current.owner_id:
         return
-    name = app_name(row)
+    name = app_name(current)
     try:
         from cognitrix.tasks.automation import create_notification
 
-        link = f'{APPS_PAGE}?server={quote(str(row.id), safe="")}' if getattr(row, 'id', None) else APPS_PAGE
+        link = f'{APPS_PAGE}?server={quote(str(current.id), safe="")}' if getattr(current, 'id', None) else APPS_PAGE
         await create_notification(
-            str(row.owner_id),
+            str(current.owner_id),
             f'Reconnect {name}',
             f'The sign-in for {name} {"was revoked" if reason == "revoked" else "expired"}. '
             f'Agents can’t use {name} until you reconnect it.',
@@ -773,19 +777,27 @@ async def access_token(row: Any) -> str:
     """
     from cognitrix.models.mcp_server import MCPServer
 
-    if (getattr(row, 'status', None) or '') == 'needs_reauth':
-        raise ReconnectNeeded(app_name(row))
-    data = load(row)
+    fresh = await MCPServer.get(row.id) if getattr(row, 'id', None) else None
+    current = fresh or row
+    if not getattr(current, 'enabled', True):
+        raise ReconnectNeeded(app_name(current), 'disabled')
+    if (getattr(current, 'status', None) or '') == 'needs_reauth':
+        raise ReconnectNeeded(app_name(current))
+    data = load(current)
     tokens = data.get('tokens') or {}
     if not tokens.get('access_token'):
-        raise ReconnectNeeded(app_name(row), 'never')
+        raise ReconnectNeeded(app_name(current), 'never')
     if not _stale(tokens):
         return str(tokens['access_token'])
 
-    lock = _refresh_locks.setdefault(str(row.id), asyncio.Lock())
+    lock = _refresh_locks.setdefault(str(current.id), asyncio.Lock())
     async with lock:
-        # Another call (or process) may have refreshed it meanwhile.
-        fresh = await MCPServer.get(row.id) or row
+        # Another call (or process) may have refreshed or disabled it meanwhile.
+        fresh = await MCPServer.get(current.id) or current
+        if not getattr(fresh, 'enabled', True):
+            raise ReconnectNeeded(app_name(fresh), 'disabled')
+        if (getattr(fresh, 'status', None) or '') == 'needs_reauth':
+            raise ReconnectNeeded(app_name(fresh))
         data = load(fresh)
         tokens = data.get('tokens') or {}
         if tokens.get('access_token') and not _stale(tokens):
@@ -795,12 +807,14 @@ async def access_token(row: Any) -> str:
         except ReconnectNeeded as exc:
             # A worker in another process may have used a rotating refresh
             # token first; its new token is in the database.
-            latest = await MCPServer.get(row.id)
+            latest = await MCPServer.get(current.id)
+            if latest is not None and not getattr(latest, 'enabled', True):
+                raise ReconnectNeeded(app_name(latest), 'disabled') from exc
             latest_tokens = load(latest).get('tokens') or {} if latest else {}
             if latest_tokens.get('access_token') and not _stale(latest_tokens):
                 return str(latest_tokens['access_token'])
             if exc.reason != 'setup':
-                await mark_needs_reauth(fresh)
+                await mark_needs_reauth(latest or fresh)
             raise
         return str(data['tokens']['access_token'])
 
