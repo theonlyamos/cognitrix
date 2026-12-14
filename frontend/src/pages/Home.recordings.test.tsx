@@ -68,6 +68,7 @@ describe('Home recordings', () => {
   beforeEach(() => {
     apiGet.mockReset().mockResolvedValue({ data: [] });
     apiPatch.mockReset().mockResolvedValue({ data: {} });
+    blob.mockClear();
     harness.messages = [
       { id: 'u1', role: 'user', content: 'Check the site', timestamp: '2026-12-14T10:00:00Z' },
       { id: 'a1', role: 'assistant', content: 'Done, it loads.' },
@@ -100,8 +101,13 @@ describe('Home recordings', () => {
     renderHome();
     await waitFor(() => expect(chatLoads()).toBe(1));
     const card = await screen.findByRole('figure', { name: 'Recording from Sandbox desktop' });
-    expect(card.querySelector('video')).toHaveAttribute('preload', 'metadata');
     expect(within(card).getByText('0:42')).toBeInTheDocument();
+    // Nothing downloads until the person asks to watch it.
+    expect(card.querySelector('video')).toBeNull();
+    expect(blob.mock.calls.some(([, , enabled]) => enabled)).toBe(false);
+    await userEvent.setup().click(within(card).getByRole('button', { name: 'Play' }));
+    expect(blob).toHaveBeenLastCalledWith('rec-1', 'original', true, '/recordings/rec-1/video');
+    expect(card.querySelector('video')).toHaveAttribute('src', 'blob:/recordings/rec-1/video');
   });
 
   it('saves "Record this chat" on the chat', async () => {

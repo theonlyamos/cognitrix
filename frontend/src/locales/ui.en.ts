@@ -4057,6 +4057,7 @@ const uiEn = {
   "ui.reasoningPicker.reasoningLevelLabel": "Reasoning level: {label}",
   "ui.recordings.couldNotChangeRecording": "Couldn't change recording for this chat.",
   "ui.recordings.couldNotPlayThisRecording": "Couldn't play this recording.",
+  "ui.recordings.play": "Play",
   "ui.recordings.recordThisChat": "Record this chat",
   "ui.recordings.recordThisChatHint": "Keep a video of the browser or sandbox desktop while the agent works.",
   "ui.recordings.recording": "Recording…",

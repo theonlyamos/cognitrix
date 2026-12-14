@@ -33,6 +33,9 @@ logger = logging.getLogger('cognitrix.recordings')
 KEEP_DAYS = 14
 MAX_SECONDS = 3600
 """Longest recording a recorder should make (told to it by ``start``)."""
+DESKTOP_STALE_AFTER = timedelta(seconds=MAX_SECONDS) + timedelta(minutes=10)
+"""How long a desktop recording may stay open before ``finish_open`` gives up on
+its recorder: the ffmpeg hard cap plus time to upload."""
 MAX_BYTES = 500 * 1024 * 1024
 """Most one recording may grow to; pieces past it are refused (413)."""
 MAX_CHUNK_BYTES = 16 * 1024 * 1024
@@ -243,8 +246,11 @@ async def finish_open(*, run_id: str = '', chat_id: str = '') -> int:
         return 0
     # Desktop recorders upload the whole file after the run ends and finish it
     # themselves (computer/run_video.py); closing it here would fail it empty.
+    # Past DESKTOP_STALE_AFTER their recorder is gone (say the engine died
+    # mid-upload), so finish those too rather than leave them open forever.
+    stale = _now(-DESKTOP_STALE_AFTER)
     rows = [rec for rec in await Recording.find({**scope, 'status': 'recording'}) or []
-            if rec.source != 'desktop']
+            if rec.source != 'desktop' or not rec.started_at or rec.started_at < stale]
     for rec in rows:
         await finish(rec)
     return len(rows)

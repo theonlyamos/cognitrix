@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import time
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -96,10 +97,17 @@ async def test_store_pieces_finish_and_owner_only_reading(db):
     # A recording left open ends when its turn does; deleting the chat deletes it.
     other_rec = await recordings.start('u1', source='browser', chat_id=chat.id)
     desktop = await recordings.start('u1', source='desktop', chat_id=chat.id)  # finishes itself after upload
-    assert await recordings.finish_open(chat_id=chat.id) == 1
+    # A desktop recorder that outlived the ffmpeg cap plus upload time is gone.
+    stuck = await recordings.start('u1', source='desktop', chat_id=chat.id)
+    stuck = await recordings.append(stuck, 0, WEBM)
+    started = (datetime.now(UTC).replace(tzinfo=None)
+               - recordings.DESKTOP_STALE_AFTER - timedelta(minutes=1)).strftime('%Y-%m-%d %H:%M:%S')
+    await recordings.Recording.update_one({'id': stuck.id}, {'started_at': started})
+    assert await recordings.finish_open(chat_id=chat.id) == 2
     assert (await recordings.owned('u1', other_rec.id)).status == 'failed'   # no video came
-    assert (await recordings.owned('u1', desktop.id)).status == 'recording'
-    assert await recordings.remove_for(chat_id=chat.id) == 3
+    assert (await recordings.owned('u1', desktop.id)).status == 'recording'  # still fresh
+    assert (await recordings.owned('u1', stuck.id)).status == 'ready'        # kept what was uploaded
+    assert await recordings.remove_for(chat_id=chat.id) == 4
     assert not path.exists() and await recordings.owned('u1', rec_id) is None
 
 

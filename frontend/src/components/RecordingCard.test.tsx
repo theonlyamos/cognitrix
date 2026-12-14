@@ -1,10 +1,11 @@
 import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { RecordingCard, RecordingCards } from './RecordingCard';
 import type { Recording } from '@/lib/recordings';
 
-const blob = vi.hoisted(() => vi.fn((_id: string, _v: string, enabled: boolean, endpoint?: string) =>
-  ({ url: enabled ? `blob:${endpoint}` : null, state: enabled ? 'ready' : 'idle', retry: () => {} })));
+const readyBlob = vi.hoisted(() => (_id: string, _v: string, enabled: boolean, endpoint?: string) =>
+  ({ url: enabled ? `blob:${endpoint}` : null, state: enabled ? 'ready' : 'idle', retry: () => {} }));
+const blob = vi.hoisted(() => vi.fn(readyBlob));
 vi.mock('@/hooks/useArtifactBlob', () => ({ useArtifactBlob: blob }));
 
 const rec = (extra: Partial<Recording> = {}): Recording => ({
@@ -13,14 +14,36 @@ const rec = (extra: Partial<Recording> = {}): Recording => ({
 });
 
 describe('RecordingCard', () => {
-  it('plays a ready recording with native controls, labelled by where it was made', () => {
+  beforeEach(() => blob.mockReset().mockImplementation(readyBlob));
+
+  it('downloads nothing until Play is pressed, then plays it with native controls', () => {
     const { container } = render(<RecordingCard recording={rec()} />);
-    const video = container.querySelector('video')!;
-    expect(video).toHaveAttribute('controls');
-    expect(video).toHaveAttribute('preload', 'metadata');
-    expect(video.getAttribute('src')).toBe('blob:/recordings/r1/video');  // fetched signed in, not a bare src
+    expect(container.querySelector('video')).toBeNull();
+    expect(blob.mock.calls.every(([, , enabled]) => !enabled)).toBe(true);
     expect(screen.getByRole('figure', { name: 'Recording from Your browser' })).toBeInTheDocument();
     expect(screen.getByText('1:15')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Play' }));
+    expect(blob).toHaveBeenLastCalledWith('r1', 'original', true, '/recordings/r1/video');
+    const video = container.querySelector('video')!;
+    expect(video).toHaveAttribute('controls');
+    expect(video.autoplay).toBe(true);
+    expect(video.getAttribute('src')).toBe('blob:/recordings/r1/video');  // fetched signed in, not a bare src
+    expect(screen.queryByRole('button', { name: 'Play' })).toBeNull();
+  });
+
+  it('shows a loading status while the video downloads', () => {
+    blob.mockImplementation((_id: string, _v: string, enabled: boolean) =>
+      ({ url: null, state: enabled ? 'loading' : 'idle', retry: () => {} }) as ReturnType<typeof readyBlob>);
+    render(<RecordingCard recording={rec()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Play' }));
+    expect(screen.getByRole('status', { name: 'Recording from Your browser' })).toHaveAttribute('aria-busy', 'true');
+  });
+
+  it('never offers Play for a recording still in progress', () => {
+    render(<RecordingCard recording={rec({ status: 'recording' })} />);
+    expect(screen.queryByRole('button', { name: 'Play' })).toBeNull();
+    expect(blob.mock.calls.every(([, , enabled]) => !enabled)).toBe(true);
   });
 
   it('shows the desktop label, the recording state and the failed state', () => {
@@ -34,6 +57,7 @@ describe('RecordingCard', () => {
 
   it('says so when the video cannot be played', () => {
     const { container } = render(<RecordingCard recording={rec()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Play' }));
     fireEvent.error(container.querySelector('video')!);
     expect(screen.getByRole('note')).toHaveTextContent("Couldn't play this recording.");
   });
