@@ -648,3 +648,32 @@ def test_key_proxy_doesnt_ask_docker_desktop_for_its_os(monkeypatch):
     monkeypatch.delenv('COGNITRIX_SANDBOX_PROXY_HOST', raising=False)
     monkeypatch.setattr(mgr, '_docker', lambda *a, **k: pytest.fail('asked docker'))
     assert mgr._proxy_addresses() == ('127.0.0.1', 'host.docker.internal')
+
+
+def test_a_fresh_inspect_doesnt_take_an_older_lookups_answer(monkeypatch):
+    """After a start, the computer is looked up again: a lookup another caller
+    began before the start (container not there yet) doesn't count."""
+    from cognitrix.computer.sandbox import client as sandbox_client
+    mgr = sandbox_client.SandboxManager(image='img', docker='docker')
+    started, release = threading.Event(), threading.Event()
+    runs = []
+
+    def docker(argv, **kwargs):
+        runs.append(argv)
+        if len(runs) == 1:
+            started.set()
+            release.wait(5)
+            return SimpleNamespace(returncode=1, stdout='', stderr='No such object')
+        return SimpleNamespace(returncode=0, stdout='[{"Id": "new"}]', stderr='')
+    monkeypatch.setattr(sandbox_client.subprocess, 'run', docker)
+    old = threading.Thread(target=lambda: mgr._inspect('box'))
+    old.start()
+    started.wait(5)
+    got = []
+    fresh = threading.Thread(target=lambda: got.append(mgr._inspect('box', fresh=True)))
+    fresh.start()
+    time.sleep(0.1)
+    release.set()
+    old.join(5)
+    fresh.join(5)
+    assert got == [{'Id': 'new'}] and len(runs) == 2

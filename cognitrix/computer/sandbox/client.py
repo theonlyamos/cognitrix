@@ -363,33 +363,35 @@ class SandboxManager:
     def _inspect(self, name: str, fresh: bool = False) -> dict | None:
         """The container's `docker inspect` (None if there's none). Answers
         are shared for a moment, and callers asking at the same time wait for
-        one call instead of each starting their own."""
+        one call instead of each starting their own. ``fresh``: only an answer
+        from a lookup started after this call (after a start or a removal)."""
+        asked = time.monotonic()
+
+        def usable(started: float) -> bool:
+            return started >= asked if fresh else (started > 0 and time.monotonic() - started < _INSPECT_TTL_S)
+
         while True:
             with self._inspect_guard:
-                at, info = self._inspected.get(name, (0.0, None))
-                if not fresh and at and time.monotonic() - at < _INSPECT_TTL_S:
+                started, info = self._inspected.get(name, (0.0, None))
+                if usable(started):
                     return info
                 running = self._inspecting.get(name)
-                if running is None:
+                mine = running is None
+                if mine:
                     running = self._inspecting[name] = threading.Event()
-                    mine = True
-                else:
-                    mine = False
+                    started = time.monotonic()
             if not mine:
+                # Another caller's lookup: share it if it counts, else start
+                # one once it's done.
                 running.wait(DOCKER_READ_TIMEOUT_S + 5)
-                with self._inspect_guard:
-                    at, info = self._inspected.get(name, (0.0, None))
-                    if at and time.monotonic() - at < _INSPECT_TTL_S:
-                        return info
                 if self.docker_stalled():
                     raise DockerNotAnswering("Docker isn't answering right now, so the agents' computer can't be "
                                              'reached. Restart Docker Desktop (and check there is free disk space).')
-                fresh = False
                 continue
             try:
                 info = self._inspect_now(name)
                 with self._inspect_guard:
-                    self._inspected[name] = (time.monotonic(), info)
+                    self._inspected[name] = (started, info)
                 return info
             finally:
                 with self._inspect_guard:
