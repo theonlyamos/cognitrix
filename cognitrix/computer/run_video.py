@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import importlib
 import inspect
 import json
 import logging
@@ -51,7 +52,7 @@ def _warn_once(key: str, message: str, *args: Any) -> None:
 
 def _server() -> Any:
     try:
-        from cognitrix import recordings
+        recordings = importlib.import_module('cognitrix.recordings')
     except Exception:
         _warn_once('server', 'Screen videos are off: cognitrix.recordings is not available')
         return None
@@ -149,7 +150,7 @@ class _PcScreen:
 class _Recording:
     def __init__(self, key: tuple[str, str], user_id: str, run_id: str | None, chat_id: str | None, screen: Any):
         self.key, self.user_id, self.run_id, self.chat_id, self.screen = key, user_id, run_id, chat_id, screen
-        self.id: Any = None
+        self.rec: Any = None  # the server's Recording
         self.recording = False  # ffmpeg runs there, for a recording the server knows
         self._began: asyncio.Task | None = None
         self._timer: asyncio.Task | None = None
@@ -169,10 +170,9 @@ class _Recording:
                 _warn_once(self.screen.label, 'No screen video for %s: %s', self.screen.label, exc)
                 return
             try:
-                info = await _call(server.start, self.user_id, run_id=self.run_id, chat_id=self.chat_id,
-                                   source='desktop') or {}
-                self.id = info.get('id')
-                if self.id is None:
+                self.rec = await _call(server.start, self.user_id, run_id=self.run_id, chat_id=self.chat_id,
+                                       source='desktop')
+                if getattr(self.rec, 'id', None) is None:
                     raise ValueError('the server gave no recording id')
             except Exception:
                 logger.warning('Could not start a screen recording for %s', self.key, exc_info=True)
@@ -180,7 +180,7 @@ class _Recording:
                 await self._quietly(self.screen.discard)
                 return
             self.recording = True
-            limit = float(info.get('max_seconds') or DEFAULT_MAX_S)
+            limit = float(getattr(server, 'MAX_SECONDS', 0) or DEFAULT_MAX_S)
             self._timer = _spawn(self._stop_after(min(limit, HARD_MAX_S)))
         except Exception:
             logger.warning('Could not start the screen video for %s', self.key, exc_info=True)
@@ -210,10 +210,10 @@ class _Recording:
         except Exception:
             logger.warning('Could not save the screen video for %s (%s)', self.key, why, exc_info=True)
             server = _server()
-            if self.id is not None and server is not None and not self._finished:  # keep what arrived; the recording isn't left open
-                await self._quietly(lambda: _call(server.finish, self.id, duration_s=None))
+            if self.rec is not None and server is not None and not self._finished:  # keep what arrived; the recording isn't left open
+                await self._quietly(lambda: _call(server.finish, self.rec, duration_s=None))
         finally:
-            if self.id is not None:  # the file there is uploaded (or lost): remove it
+            if self.rec is not None:  # the file there is uploaded (or lost): remove it
                 await self._quietly(self.screen.discard)
             if _live.get(self.key) is self:
                 del _live[self.key]
@@ -231,12 +231,12 @@ class _Recording:
             offset += len(piece)
             buffer += piece
             while len(buffer) >= UPLOAD_CHUNK:
-                await _call(server.append, self.id, n, buffer[:UPLOAD_CHUNK])
+                self.rec = await _call(server.append, self.rec, n, buffer[:UPLOAD_CHUNK]) or self.rec
                 buffer, n = buffer[UPLOAD_CHUNK:], n + 1
         if buffer:
-            await _call(server.append, self.id, n, buffer)
+            self.rec = await _call(server.append, self.rec, n, buffer) or self.rec
         self._finished = True  # tried once, whatever it answers
-        await _call(server.finish, self.id, duration_s=duration_s)
+        await _call(server.finish, self.rec, duration_s=duration_s)
 
     @staticmethod
     async def _quietly(fn: Any) -> None:

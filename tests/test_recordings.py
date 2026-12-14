@@ -94,10 +94,12 @@ async def test_store_pieces_finish_and_owner_only_reading(db):
         assert denied.value.status_code == 404
 
     # A recording left open ends when its turn does; deleting the chat deletes it.
-    other_rec = await recordings.start('u1', source='desktop', chat_id=chat.id)
+    other_rec = await recordings.start('u1', source='browser', chat_id=chat.id)
+    desktop = await recordings.start('u1', source='desktop', chat_id=chat.id)  # finishes itself after upload
     assert await recordings.finish_open(chat_id=chat.id) == 1
     assert (await recordings.owned('u1', other_rec.id)).status == 'failed'   # no video came
-    assert await recordings.remove_for(chat_id=chat.id) == 2
+    assert (await recordings.owned('u1', desktop.id)).status == 'recording'
+    assert await recordings.remove_for(chat_id=chat.id) == 3
     assert not path.exists() and await recordings.owned('u1', rec_id) is None
 
 

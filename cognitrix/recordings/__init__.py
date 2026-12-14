@@ -241,7 +241,10 @@ async def finish_open(*, run_id: str = '', chat_id: str = '') -> int:
     scope = {'run_id': str(run_id)} if run_id else {'chat_id': str(chat_id)} if chat_id else None
     if scope is None:
         return 0
-    rows = list(await Recording.find({**scope, 'status': 'recording'}) or [])
+    # Desktop recorders upload the whole file after the run ends and finish it
+    # themselves (computer/run_video.py); closing it here would fail it empty.
+    rows = [rec for rec in await Recording.find({**scope, 'status': 'recording'}) or []
+            if rec.source != 'desktop']
     for rec in rows:
         await finish(rec)
     return len(rows)

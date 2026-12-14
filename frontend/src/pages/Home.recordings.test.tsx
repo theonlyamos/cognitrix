@@ -36,6 +36,9 @@ vi.mock('@/lib/api', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/lib/api')>(),
   api: { get: apiGet, post: apiPost, patch: apiPatch, delete: vi.fn().mockResolvedValue({ data: {} }) },
 }));
+const blob = vi.hoisted(() => vi.fn((_id: string, _v: string, enabled: boolean, endpoint?: string) =>
+  ({ url: enabled ? `blob:${endpoint}` : null, state: enabled ? 'ready' : 'idle', retry: () => {} })));
+vi.mock('@/hooks/useArtifactBlob', () => ({ useArtifactBlob: blob }));
 vi.mock('@/context/SessionContext', () => ({ useSession: () => ({ ...harness }) }));
 vi.mock('@/hooks/useResource', () => ({
   useResource: (path: string | null) => ({

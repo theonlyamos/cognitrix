@@ -114,11 +114,12 @@ def server(monkeypatch):
 
     async def start(user_id, run_id=None, chat_id=None, source='desktop'):
         calls.append(('start', run_id, source))
-        return {'id': 'rec1', 'max_seconds': 300}
+        return types.SimpleNamespace(id='rec1')
 
     mod.start = start
-    mod.append = lambda rec_id, n, data: calls.append(('append', rec_id, n, data))
-    mod.finish = lambda rec_id, duration_s=None: calls.append(('finish', rec_id, duration_s))
+    mod.append = lambda rec, n, data: calls.append(('append', rec.id, n, data)) or rec
+    mod.finish = lambda rec, duration_s=None: calls.append(('finish', rec.id, duration_s))
+    mod.MAX_SECONDS = 300
     monkeypatch.setitem(sys.modules, 'cognitrix.recordings', mod)
     monkeypatch.setattr(run_video, '_live', {})
     monkeypatch.setattr(run_video, '_done', {})

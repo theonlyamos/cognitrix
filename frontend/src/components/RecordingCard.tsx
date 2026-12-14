@@ -3,7 +3,8 @@ import { AlertTriangle, Monitor, Globe } from 'lucide-react';
 import { tr } from '@/lib/i18n';
 import { friendlyTime } from '@/lib/plain';
 import { fmtDuration } from '@/lib/producedFiles';
-import { recordingVideoUrl, type Recording } from '@/lib/recordings';
+import { useArtifactBlob } from '@/hooks/useArtifactBlob';
+import { type Recording } from '@/lib/recordings';
 import { cn } from '@/lib/utils';
 
 const sourceLabel = (r: Recording) => (r.source === 'desktop' ? tr('ui.recordings.sandboxDesktop') : tr('ui.recordings.yourBrowser'));
@@ -16,7 +17,11 @@ export function RecordingCard({ recording, className }: { recording: Recording; 
   const when = friendlyTime(recording.started_at);
   const Icon = recording.source === 'desktop' ? Monitor : Globe;
   const title = tr('ui.recordings.recordingFromSource', { source });
-  const failed = recording.status === 'failed' || broken;
+  // <video src> can't send the bearer token: fetch it signed in and play a blob URL.
+  // ponytail: whole file in memory (capped server-side); range-streamed signed links if they get long.
+  const video = useArtifactBlob(recording.id, 'original', recording.status === 'ready',
+    `/recordings/${encodeURIComponent(recording.id)}/video`);
+  const failed = recording.status === 'failed' || broken || video.state === 'error';
 
   return (
     <figure aria-label={title} className={cn('overflow-hidden rounded-lg border border-line bg-panel', className)}>
@@ -30,12 +35,14 @@ export function RecordingCard({ recording, className }: { recording: Recording; 
           <AlertTriangle size={18} aria-hidden />
           {recording.status === 'failed' ? tr('ui.recordings.thisRecordingFailed') : tr('ui.recordings.couldNotPlayThisRecording')}
         </div>
+      ) : !video.url ? (
+        <div aria-busy="true" aria-label={title} className="aspect-video w-full animate-pulse bg-panel-2" />
       ) : (
         <video
           controls
           preload="metadata"
           playsInline
-          src={recordingVideoUrl(recording.id)}
+          src={video.url}
           aria-label={title}
           onError={() => setBroken(true)}
           className="aspect-video w-full bg-black"
