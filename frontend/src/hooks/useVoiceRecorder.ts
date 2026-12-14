@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { concatFloat32, encodeWav, resample } from '@/lib/wav';
+import { normalizeAudioMimeType } from '@/lib/voice';
+
+export { normalizeAudioMimeType };
 
 export type RecorderState = 'idle' | 'starting' | 'recording';
 
@@ -11,6 +14,7 @@ const COMPRESSED_MIME_TYPES = [
 ] as const;
 
 const COMPRESSED_AUDIO_BPS = 24_000;
+const STOP_TIMEOUT_MS = 1800;
 
 /** Pick the best browser-supported compressed audio MIME type, or null to fall back to WAV. */
 export function pickCompressedMimeType(): string | null {
@@ -68,6 +72,9 @@ interface Session {
   encodedMime: string | null;
   startedAt: number;
   timer: number;
+  stopping: boolean;
+  cleanedUp: boolean;
+  finishStop?: () => void;
 }
 
 function stopRecorderQuietly(recorder: MediaRecorder | null) {
@@ -90,12 +97,15 @@ export function useVoiceRecorder({
   maxSeconds = 600,
   onLimit,
   onBlock,
+  onError,
   preferCompressed = true,
 }: {
   maxSeconds?: number;
   onLimit?: () => void;
   /** Every block of raw samples as it arrives (for pause detection). */
   onBlock?: (block: Float32Array, sampleRate: number) => void;
+  /** Called if the underlying MediaRecorder errors mid-recording. */
+  onError?: (err: unknown) => void;
   /** Use compressed MediaRecorder output when the browser supports it (default true). */
   preferCompressed?: boolean;
 } = {}) {
@@ -110,10 +120,14 @@ export function useVoiceRecorder({
   onLimitRef.current = onLimit;
   const onBlockRef = useRef(onBlock);
   onBlockRef.current = onBlock;
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
   const preferCompressedRef = useRef(preferCompressed);
   preferCompressedRef.current = preferCompressed;
 
-  const cleanupSession = useCallback((s: Session, stopRecorder: boolean) => {
+  const cleanupSession = useCallback((s: Session, stopRecorder: boolean, clearUi = true) => {
+    if (s.cleanedUp) return;
+    s.cleanedUp = true;
     window.clearInterval(s.timer);
     if (stopRecorder) {
       stopRecorderQuietly(s.mediaRecorder);
@@ -125,7 +139,7 @@ export function useVoiceRecorder({
     try { s.source.disconnect(); s.node?.disconnect(); s.mute?.disconnect(); } catch { /* already gone */ }
     s.stream.getTracks().forEach((t) => t.stop());
     void s.context.close().catch(() => undefined);
-    setAnalyser(null);
+    if (clearUi) setAnalyser(null);
   }, []);
 
   const teardown = useCallback(() => {
@@ -133,7 +147,10 @@ export function useVoiceRecorder({
     const s = session.current;
     session.current = null;
     if (!s) return;
-    cleanupSession(s, true);
+    const abort = s.finishStop;
+    s.finishStop = undefined;
+    cleanupSession(s, true, true);
+    abort?.();
   }, [cleanupSession]);
 
   useEffect(() => teardown, [teardown]);
@@ -189,8 +206,19 @@ export function useVoiceRecorder({
           recorder.ondataavailable = (e: BlobEvent) => {
             if (e.data && e.data.size > 0) encodedChunks.push(e.data);
           };
+          recorder.onerror = (event: Event) => {
+            if (stale()) return;
+            const err = (event as Event & { error?: unknown }).error ?? new Error('Audio recording failed.');
+            const active = session.current;
+            if (active && active.mediaRecorder === recorder) {
+              if (active.stopping) return;
+              teardown();
+              setState('idle');
+              onErrorRef.current?.(err);
+            }
+          };
           recorder.start();
-          encodedMime = recorder.mimeType || candidateMime;
+          encodedMime = normalizeAudioMimeType(recorder.mimeType || candidateMime, candidateMime);
         } catch {
           stopRecorderQuietly(mediaRecorder);
           mediaRecorder = null;
@@ -261,6 +289,8 @@ export function useVoiceRecorder({
         encodedMime,
         startedAt,
         timer,
+        stopping: false,
+        cleanedUp: false,
       };
       setAnalyser(meter);
       setState('recording');
@@ -272,36 +302,43 @@ export function useVoiceRecorder({
       setState('idle');
       throw err;
     }
-  }, [maxSeconds, state]);
+  }, [maxSeconds, state, teardown]);
 
   /** Stop and return the recorded audio (null when nothing was captured). */
   const stop = useCallback(async (): Promise<Blob | null> => {
     const s = session.current;
-    if (!s) return null;
+    if (!s || s.stopping) return null;
 
     if (s.mediaRecorder) {
       const gen = generation.current;
+      s.stopping = true;
       const elapsedSeconds = (performance.now() - s.startedAt) / 1000;
-      session.current = null;
       window.clearInterval(s.timer);
 
       const recorder = s.mediaRecorder;
+      let timedOut = false;
       if (recorder.state !== 'inactive') {
         await new Promise<void>((resolve) => {
           let settled = false;
+          let timeoutId: number | undefined;
           const finish = () => {
             if (settled) return;
             settled = true;
+            if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+            s.finishStop = undefined;
             resolve();
           };
+          s.finishStop = finish;
+          timeoutId = window.setTimeout(() => {
+            timedOut = true;
+            finish();
+          }, STOP_TIMEOUT_MS);
           const prevOnStop = recorder.onstop;
-          const prevOnError = recorder.onerror;
           recorder.onstop = (ev) => {
             prevOnStop?.call(recorder, ev);
             finish();
           };
-          recorder.onerror = (ev) => {
-            prevOnError?.call(recorder, ev);
+          recorder.onerror = () => {
             finish();
           };
           try {
@@ -312,15 +349,19 @@ export function useVoiceRecorder({
         });
       }
 
-      cleanupSession(s, false);
+      if (session.current === s) {
+        session.current = null;
+      }
+      const stillCurrent = gen === generation.current;
+      cleanupSession(s, timedOut, stillCurrent);
+      if (!stillCurrent) return null;
       setState('idle');
-      if (gen !== generation.current) return null;
+      if (timedOut) return null;
 
       const totalSize = s.encodedChunks.reduce((sum, chunk) => sum + chunk.size, 0);
       if (elapsedSeconds < 0.3 || totalSize === 0) return null;
 
-      const rawMime = recorder.mimeType || s.encodedMime || 'audio/webm';
-      const baseMime = rawMime.split(';')[0].trim() || 'audio/webm';
+      const baseMime = normalizeAudioMimeType(recorder.mimeType || s.encodedMime, s.encodedMime || 'audio/webm');
       return new Blob(s.encodedChunks, { type: baseMime });
     }
 

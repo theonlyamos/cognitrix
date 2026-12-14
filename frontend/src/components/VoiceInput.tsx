@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { errorMessage } from '@/lib/api';
-import { formatDuration, getVoiceSettings, transcribeAudio, type VoiceSettings } from '@/lib/voice';
+import { formatDuration, getVoiceSettings, onVoiceSettingsChanged, transcribeAudio, type VoiceSettings } from '@/lib/voice';
 import { micErrorMessage, useVoiceRecorder } from '@/hooks/useVoiceRecorder';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 
 export type VoiceStatus = 'idle' | 'starting' | 'recording' | 'transcribing';
+
+const prefersCompressed = (s: VoiceSettings | null): boolean =>
+  Boolean(s?.effective?.provider && s.effective.provider !== 'google');
 
 /**
  * Click the mic, speak, click stop: the recording is transcribed by the
@@ -24,6 +27,10 @@ export function useVoiceInput({
   keys?: boolean;
 }) {
   const [settings, setSettings] = useState<VoiceSettings | null>(null);
+  const settingsRef = useRef<VoiceSettings | null>(null);
+  const refreshPromiseRef = useRef<Promise<VoiceSettings | null> | null>(null);
+  const refreshSeqRef = useRef(0);
+  const mountedRef = useRef(true);
   const [transcribing, setTranscribing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [needsSetup, setNeedsSetup] = useState(false);
@@ -36,34 +43,61 @@ export function useVoiceInput({
     maxSeconds: settings?.max_seconds ?? 600,
     onLimit: () => stopRef.current(),
     onBlock,
-    preferCompressed: settings?.effective.provider !== 'google',
+    onError: (err) => setError(micErrorMessage(err)),
+    preferCompressed: prefersCompressed(settings),
   });
 
-  useEffect(() => {
-    let live = true;
-    getVoiceSettings().then((s) => { if (live) setSettings(s); }).catch(() => undefined);
-    return () => { live = false; abortRef.current?.abort(); };
+  const refreshSettings = useCallback((): Promise<VoiceSettings | null> => {
+    const seq = ++refreshSeqRef.current;
+    const req = getVoiceSettings()
+      .then((s) => {
+        if (mountedRef.current && seq === refreshSeqRef.current) {
+          const valid = s && typeof s === 'object' && 'effective' in s ? s : null;
+          if (valid) {
+            settingsRef.current = valid;
+            setSettings(valid);
+            if (valid.effective?.ready) setNeedsSetup(false);
+          }
+        }
+        return settingsRef.current;
+      })
+      .catch(() => settingsRef.current)
+      .finally(() => {
+        if (refreshPromiseRef.current === req) refreshPromiseRef.current = null;
+      });
+    refreshPromiseRef.current = req;
+    return req;
   }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    void refreshSettings();
+    const stopListening = onVoiceSettingsChanged(() => { void refreshSettings(); });
+    return () => {
+      mountedRef.current = false;
+      stopListening();
+      abortRef.current?.abort();
+    };
+  }, [refreshSettings]);
 
   const start = useCallback(async () => {
     setError(null);
     setNeedsSetup(false);
-    // Check again in case the user just set it up in another tab.
-    let current = settings;
-    if (!current?.effective.ready) {
-      current = await getVoiceSettings().catch(() => current);
-      if (current) setSettings(current);
+    // Wait for any in-flight refresh, and check again if not ready yet.
+    let current = refreshPromiseRef.current ? await refreshPromiseRef.current : settingsRef.current;
+    if (!current?.effective?.ready) {
+      current = await refreshSettings();
     }
-    if (current && !current.effective.ready) {
+    if (current && !current.effective?.ready) {
       setNeedsSetup(true);
       return;
     }
     try {
-      await recorder.start({ preferCompressed: current?.effective.provider !== 'google' });
+      await recorder.start({ preferCompressed: prefersCompressed(current) });
     } catch (err) {
       setError(micErrorMessage(err));
     }
-  }, [recorder, settings]);
+  }, [recorder, refreshSettings]);
 
   const stop = useCallback(async () => {
     const audio = await recorder.stop();
@@ -113,6 +147,7 @@ export function useVoiceInput({
     error,
     needsSetup,
     dismiss: () => { setError(null); setNeedsSetup(false); },
+    refreshSettings,
     start,
     stop,
     cancel,

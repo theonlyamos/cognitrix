@@ -3,7 +3,7 @@ import { errorMessage } from '@/lib/api';
 import { Input } from '@/lib/components/ui/input';
 import { Select } from '@/lib/components/ui/select';
 import { Field } from '@/components/form';
-import { getVoiceSettings, saveVoiceSettings, type VoiceSettings } from '@/lib/voice';
+import { getVoiceSettings, notifyVoiceSettingsChanged, saveVoiceSettings, type VoiceSettings } from '@/lib/voice';
 import { notifySpeechOptionsChanged } from '@/lib/speech';
 import { tr } from '@/lib/i18n';
 
@@ -46,6 +46,7 @@ export function VoiceSettingsCard() {
       setSettings(next);
       setModel(next.model);
       setSaved(message);
+      notifyVoiceSettingsChanged();
       if (update.api_key !== undefined) notifySpeechOptionsChanged();  // read-aloud voices follow the keys
     } catch (e) {
       setError(errorMessage(e, tr('ui.voiceSettingsCard.couldNotSaveVoiceSettings')));

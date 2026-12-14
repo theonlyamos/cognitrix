@@ -65,7 +65,11 @@ export function OwnVoiceSettings() {
   /** Bumped by every new recording or file: a slower, older one never wins. */
   const picks = useRef(0);
   const mounted = useRef(Date.now());
-  const recorder = useVoiceRecorder({ maxSeconds: MAX_RECORD_SECONDS, onLimit: () => void stopRecording() });
+  const recorder = useVoiceRecorder({
+    maxSeconds: MAX_RECORD_SECONDS,
+    onLimit: () => void stopRecording(),
+    preferCompressed: false,
+  });
 
   const load = () => getSpeechOptions()
     .then((o) => setFish(o.providers.find((p) => p.id === 'fish') ?? null))
