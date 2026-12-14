@@ -63,7 +63,7 @@ function FilePathLink({ path, children }: { path: string; children?: ReactNode }
         <span className="inline-flex items-baseline gap-0.5 align-baseline">
           <button
             type="button"
-            title={`Open diff: ${path}`}
+            title={tr('ui.markdownMessage.openDiffPath', { path })}
             onClick={() => onOpenFile?.(path)}
             className="inline cursor-pointer rounded bg-panel px-1 font-mono text-[0.9em] text-accent-ink underline decoration-accent-ink/40 underline-offset-2 hover:brightness-110"
           >
@@ -71,8 +71,8 @@ function FilePathLink({ path, children }: { path: string; children?: ReactNode }
           </button>
           <button
             type="button"
-            aria-label={`Copy path ${path}`}
-            title={`Copy path ${path}`}
+            aria-label={tr('ui.markdownMessage.copyPath', { path })}
+            title={tr('ui.markdownMessage.copyPath', { path })}
             onClick={() => void copy()}
             className="inline-flex cursor-copy items-center rounded px-1 py-0.5 text-[0.75em] text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg"
           >

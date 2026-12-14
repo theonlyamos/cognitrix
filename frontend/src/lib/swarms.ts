@@ -69,6 +69,8 @@ export interface Swarm {
   /** cli_note / cli_note_look: what a part given to this agent will run on when its coding CLI can't run here. */
   team?: { id: string; name: string; lead: boolean; cli_note?: string; cli_note_look?: string }[];
   project_id?: string;
+  task_id?: string;
+  run_id?: string;
   judge: { winner?: string; verdict?: string };
   ledger: { total: number; done: number; failed: number; stopped: number; running: number; queued: number; tokens: number; token_budget: number };
   started_at: string;
@@ -298,6 +300,7 @@ export async function stopSwarm(swarmId: string): Promise<void> {
 
 const POLL_ACTIVE_MS = 5_000;
 const POLL_IDLE_MS = 20_000;
+const EMPTY_SWARMS: Swarm[] = [];
 
 /**
  * Every currently running swarm for the signed-in user across all chats.
@@ -305,9 +308,11 @@ const POLL_IDLE_MS = 20_000;
  * otherwise, pauses while the tab is hidden, and refreshes when visible again.
  */
 export function useRunningSwarms(open = false) {
-  const [swarms, setSwarms] = useState<Swarm[]>([]);
+  const [swarms, setSwarms] = useState<Swarm[]>(EMPTY_SWARMS);
   const [loading, setLoading] = useState(true);
   const mountedRef = useRef(true);
+  const seqRef = useRef(0);
+  const fetchedRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -315,23 +320,26 @@ export function useRunningSwarms(open = false) {
   }, []);
 
   const refresh = useCallback(async () => {
+    const seq = ++seqRef.current;
     try {
       const { data } = await api.get<Swarm[]>('/swarms');
-      if (mountedRef.current) {
-        setSwarms(Array.isArray(data) ? data : []);
+      if (mountedRef.current && seq === seqRef.current) {
+        const rows = Array.isArray(data) && data.length > 0 ? data : EMPTY_SWARMS;
+        setSwarms((prev) => (rows.length === 0 && prev.length === 0 ? prev : rows));
       }
     } catch {
       // Keep the last known list; the next poll tries again.
     } finally {
-      if (mountedRef.current) setLoading(false);
+      if (mountedRef.current && seq === seqRef.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
-
-  useEffect(() => {
+    if (!fetchedRef.current) {
+      fetchedRef.current = true;
+      void refresh();
+      return;
+    }
     if (open) void refresh();
   }, [open, refresh]);
 

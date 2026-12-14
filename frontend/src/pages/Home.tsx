@@ -89,6 +89,7 @@ import { ComputerPreview } from '@/components/ComputerPreview';
 import { InfoCard } from '@/components/cards/InfoCard';
 import { FilesShelf } from '@/components/files/FilesShelf';
 import { CHILL_PATH, isModeSwitchKey, setUiMode } from '@/lib/uiMode';
+import { matchChangedFile } from '@/lib/changedFileMatch';
 
 
 interface ConvoSummary {
@@ -163,15 +164,6 @@ interface Skill {
 }
 
 const humanizeToolName = (name: string) => name.replace(/_/g, ' ');
-
-/** Normalize a local file link path for matching against chatChanges entries. */
-function normalizeFileLinkPath(rawPath: string): string {
-  let p = rawPath.trim().replace(/\\/g, '/');
-  p = p.replace(/#L\d+(?:-L?\d+)?$/i, '');
-  p = p.replace(/:\d+(?::\d+)?$/, '');
-  p = p.replace(/^\.\//, '');
-  return p;
-}
 
 /** Keep a chat's model in this browser too (shown at once when the chat opens). */
 function rememberChatModel(sid: string, next: ChatModel | null) {
@@ -781,37 +773,19 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setAppViewOpen(null);
     setChangesOpen({ source, path });
   }, []);
-  const findChangedFile = useCallback((rawPath: string): { source: string; path: string } | null => {
+  const changedFilesKey = useMemo(() => {
     const sources = chatChanges.changes?.sources;
-    if (!sources?.length) return null;
-    const clean = normalizeFileLinkPath(rawPath);
-    if (!clean) return null;
-    const cleanLower = clean.toLowerCase();
-    let ciMatch: { source: string; path: string } | null = null;
-    for (const src of sources) {
-      for (const file of src.files) {
-        const normFull = normalizeFileLinkPath(file.full_path);
-        const normRel = normalizeFileLinkPath(file.path);
-        if (
-          (normFull && (clean === normFull || clean.endsWith(`/${normFull}`) || normFull.endsWith(`/${clean}`)))
-          || (normRel && (clean === normRel || clean.endsWith(`/${normRel}`)))
-        ) {
-          return { source: src.key, path: file.full_path };
-        }
-        if (!ciMatch) {
-          const normFullLower = normFull.toLowerCase();
-          const normRelLower = normRel.toLowerCase();
-          if (
-            (normFullLower && (cleanLower === normFullLower || cleanLower.endsWith(`/${normFullLower}`) || normFullLower.endsWith(`/${cleanLower}`)))
-            || (normRelLower && (cleanLower === normRelLower || cleanLower.endsWith(`/${normRelLower}`)))
-          ) {
-            ciMatch = { source: src.key, path: file.full_path };
-          }
-        }
-      }
-    }
-    return ciMatch;
+    if (!sources?.length) return '';
+    return sources
+      .map((src) => `${src.key}:${src.files.map((f) => `${f.full_path}\0${f.path}`).join('\x1f')}`)
+      .join('\x1e');
   }, [chatChanges.changes]);
+  const changedSourcesRef = useRef(chatChanges.changes?.sources);
+  changedSourcesRef.current = chatChanges.changes?.sources;
+  const findChangedFile = useCallback((rawPath: string): { source: string; path: string } | null => {
+    if (!changedFilesKey) return null;
+    return matchChangedFile(changedSourcesRef.current, rawPath);
+  }, [changedFilesKey]);
   const canOpenChangedFile = useCallback((path: string) => Boolean(findChangedFile(path)), [findChangedFile]);
   const openChangedFile = useCallback((path: string) => {
     const hit = findChangedFile(path);
@@ -2554,6 +2528,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // before calling it gone (a chat made a moment ago on the project page,
   // by an agent, or in another window).
   const linkRetriedRef = useRef<string | null>(null);
+  const linkRetryingRef = useRef<string | null>(null);
+  // Session fetched directly via GET /sessions/{id} when omitted from /sessions/chats
+  // (such as swarm worker chats).
+  const [linkedFallbackChat, setLinkedFallbackChat] = useState<ChatSummary | null>(null);
   // Bumped when that re-read ends, so a re-read that failed (and so changed
   // nothing) still settles the link instead of leaving it waiting.
   const [linkRetryDone, setLinkRetryDone] = useState(0);
@@ -2563,16 +2541,68 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     // chat as loading and the wait is bounded (see the timer by openingChat).
     if (openingChatRef.current === linkedChat) setOpeningChat(linkedChat);
     if (!allChatsData) return;
-    const chat = allChatsData.find((c) => c.id === linkedChat) ?? allChats.find((c) => c.id === linkedChat);
-    if (!chat && linkRetriedRef.current !== linkedChat) {
-      linkRetriedRef.current = linkedChat;
-      // Its own request, not refetchAllChats: that one's answer is dropped
-      // when another refresh of the list overtakes it.
-      api.get<ChatSummary[]>('/sessions/chats')
-        .then((res) => { if (Array.isArray(res.data)) setAllChatsData?.(res.data); })
-        .catch(() => { /* settled below: the link is dropped */ })
-        .finally(() => setLinkRetryDone((n) => n + 1));
-      return;
+    const chat = allChatsData.find((c) => c.id === linkedChat)
+      ?? allChats.find((c) => c.id === linkedChat)
+      ?? (linkedFallbackChat?.id === linkedChat ? linkedFallbackChat : undefined);
+    if (!chat) {
+      if (linkRetryingRef.current === linkedChat) return;
+      if (linkRetriedRef.current !== linkedChat) {
+        const requestedId = linkedChat;
+        linkRetryingRef.current = requestedId;
+        // Its own request, not refetchAllChats: that one's answer is dropped
+        // when another refresh of the list overtakes it.
+        api.get<ChatSummary[]>('/sessions/chats')
+          .then(async (res) => {
+            const rows = Array.isArray(res.data) ? res.data : [];
+            if (Array.isArray(res.data)) setAllChatsData?.(res.data);
+            if (rows.some((c) => c.id === requestedId)) return;
+            // Swarm worker chats are omitted from /sessions/chats; fall back to
+            // reading the session directly so ?chat=<worker_chat_id> opens it.
+            try {
+              const single = await api.get<{
+                id?: string;
+                title?: string;
+                agent_id?: string | null;
+                team_id?: string | null;
+                project_id?: string | null;
+                started_by?: ConvoSummary['started_by'];
+              }>(`/sessions/${encodeURIComponent(requestedId)}`);
+              const row = single.data;
+              if (row && typeof row === 'object' && !Array.isArray(row) && (row.id || row.agent_id || row.team_id || row.started_by)) {
+                const resolvedId = row.id || requestedId;
+                const summary: ChatSummary = {
+                  id: resolvedId,
+                  title: row.title || '',
+                  message_count: 0,
+                  kind: row.team_id ? 'team' : 'agent',
+                  agent_id: row.agent_id ?? null,
+                  team_id: row.team_id ?? null,
+                  project_id: row.project_id ?? null,
+                  started_by: row.started_by ?? null,
+                };
+                setLinkedFallbackChat(summary);
+                if (row.project_id) setSessionProject({ sid: resolvedId, pid: row.project_id });
+                if (row.started_by?.session_id) {
+                  setWorkerParent({
+                    sid: resolvedId,
+                    agent_id: row.started_by.agent_id || '',
+                    agent_name: row.started_by.agent_name || '',
+                    session_id: row.started_by.session_id,
+                  });
+                }
+              }
+            } catch {
+              /* settled below: the link is dropped */
+            }
+          })
+          .catch(() => { /* settled below: the link is dropped */ })
+          .finally(() => {
+            if (linkRetryingRef.current === requestedId) linkRetryingRef.current = null;
+            linkRetriedRef.current = requestedId;
+            setLinkRetryDone((n) => n + 1);
+          });
+        return;
+      }
     }
     addressChatRef.current = linkedChat;
     pendingLinkRef.current = null;
@@ -2592,7 +2622,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     }
     // openChat changes every render; this runs once per link.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [linkedChat, allChatsData, linkRetryDone]);
+  }, [linkedChat, allChatsData, allChats, linkedFallbackChat, linkRetryDone]);
   const shownChatId = incognito ? null : activeSessionId;
   useEffect(() => {
     // Wait a moment: switching agents passes through "no chat" on the way.
@@ -3945,18 +3975,42 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         {activeSessionId && activeStartedBy?.session_id && !picking && (
           <div
             role="region"
-            aria-label="Parent chat"
+            aria-label={tr('ui.home.parentChat')}
             className="flex flex-none items-center justify-between gap-2 border-b border-line bg-panel/60 px-4 py-1.5 text-[12.5px] text-fg-dim md:px-5"
           >
             <span className="min-w-0 truncate">
-              Started by <span className="font-medium text-fg">{activeStartedBy.agent_name || 'an agent'}</span>
+              {tr('ui.home.startedBy')}{' '}
+              <span className="font-medium text-fg">{activeStartedBy.agent_name || tr('ui.home.anAgent')}</span>
             </span>
             <Link
               to={`/home?chat=${encodeURIComponent(activeStartedBy.session_id)}`}
-              className="inline-flex flex-none items-center gap-1 rounded-md px-2 py-1 text-[12px] font-medium text-accent-ink transition-colors hover:bg-panel-2 hover:brightness-110"
+              onClick={(event) => {
+                if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+                const parentId = activeStartedBy.session_id;
+                if (!parentId) return;
+                const parentChat = allChatsData?.find((c) => c.id === parentId)
+                  ?? allChats.find((c) => c.id === parentId);
+                if (parentChat) {
+                  event.preventDefault();
+                  addressChatRef.current = parentId;
+                  pendingLinkRef.current = null;
+                  openChat(parentChat);
+                  setSearchParams((prev) => {
+                    const next = new URLSearchParams(prev);
+                    next.set('chat', parentId);
+                    return next;
+                  });
+                } else if (linkedChat === parentId) {
+                  event.preventDefault();
+                  addressChatRef.current = null;
+                  linkRetriedRef.current = null;
+                  setLinkRetryDone((n) => n + 1);
+                }
+              }}
+              className="inline-flex min-h-11 flex-none items-center gap-1 rounded-md px-2 py-1 text-[12px] font-medium text-accent-ink transition-colors hover:bg-panel-2 hover:brightness-110 md:min-h-0"
             >
               <span aria-hidden="true">←</span>
-              <span>Back to parent chat</span>
+              <span>{tr('ui.home.backToParentChat')}</span>
             </Link>
           </div>
         )}

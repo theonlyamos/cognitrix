@@ -128,4 +128,34 @@ describe('Home chats started by agents', () => {
     await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c1/chat'));
     expect(screen.queryByRole('region', { name: 'Parent chat' })).toBeNull();
   });
+
+  it('opens a swarm worker deep link via GET /sessions/{id} fallback when omitted from /sessions/chats', async () => {
+    apiGet.mockImplementation(async (url: string) => {
+      if (url === '/sessions/chats') return { data: CHATS };
+      if (url === '/sessions/worker-chat-99') {
+        return {
+          data: {
+            id: 'worker-chat-99',
+            title: 'Worker task',
+            agent_id: 'agent-1',
+            started_by: { agent_id: 'agent-2', agent_name: 'Boss', session_id: 'c1' },
+          },
+        };
+      }
+      return { data: [] };
+    });
+
+    renderHome('/home?chat=worker-chat-99');
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/worker-chat-99'));
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/worker-chat-99/chat'));
+
+    const banner = await screen.findByRole('region', { name: 'Parent chat' });
+    expect(banner).toHaveTextContent('Started by Boss');
+    const backLink = screen.getByRole('link', { name: /back to parent chat/i });
+    expect(backLink).toHaveAttribute('href', '/home?chat=c1');
+
+    // Clicking "Back to parent chat" immediately navigates back to c1 without a 200 ms no-op.
+    fireEvent.click(backLink);
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c1/chat'));
+  });
 });

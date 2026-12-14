@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Link } from 'react-router-dom';
 import { ExternalLink, Square, X } from 'lucide-react';
 import { progressLabel, stopAllSwarms, stopSwarm, tokensLabel, type Swarm, type WorkerStatus } from '@/lib/swarms';
+import { tr } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 
 export interface RunningSwarmsDrawerProps {
@@ -15,14 +16,20 @@ export interface RunningSwarmsDrawerProps {
   onNavigate?: () => void;
 }
 
-const WORKER_STATUS_LABEL: Record<WorkerStatus, string> = {
-  queued: 'queued',
-  running: 'running',
-  reviewing: 'reviewing',
-  done: 'done',
-  failed: 'failed',
-  stopped: 'stopped',
-};
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function workerStatusLabel(status: WorkerStatus): string {
+  switch (status) {
+    case 'queued': return tr('ui.runningSwarmsDrawer.statusQueued');
+    case 'running': return tr('ui.runningSwarmsDrawer.statusRunning');
+    case 'reviewing': return tr('ui.runningSwarmsDrawer.statusReviewing');
+    case 'done': return tr('ui.runningSwarmsDrawer.statusDone');
+    case 'failed': return tr('ui.runningSwarmsDrawer.statusFailed');
+    case 'stopped': return tr('ui.runningSwarmsDrawer.statusStopped');
+    default: return status;
+  }
+}
 
 const WORKER_DOT_CLASS: Record<WorkerStatus, string> = {
   queued: 'bg-fg-dim/50',
@@ -47,18 +54,61 @@ export default function RunningSwarmsDrawer({
   onNavigate,
 }: RunningSwarmsDrawerProps) {
   const [stoppingAll, setStoppingAll] = useState(false);
-  const [stoppingId, setStoppingId] = useState<string | null>(null);
+  const [stoppingIds, setStoppingIds] = useState<Set<string>>(() => new Set());
   const [error, setError] = useState('');
+  const dialogRef = useRef<HTMLElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
     setError('');
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusDialog = () => {
+      const dialog = dialogRef.current;
+      if (!dialog) return;
+      const first = dialog.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+      (first ?? dialog).focus();
+    };
+    focusDialog();
+
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key === 'Tab') {
+        const dialog = dialogRef.current;
+        if (!dialog) return;
+        const focusables = Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+        if (focusables.length === 0) {
+          event.preventDefault();
+          dialog.focus();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (event.shiftKey) {
+          if (active === first || !dialog.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !dialog.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      if (previousFocus && previousFocus.isConnected) {
+        previousFocus.focus();
+      }
+    };
+  }, [open]);
 
   if (!open) return null;
 
@@ -74,22 +124,31 @@ export default function RunningSwarmsDrawer({
       if (onStopAll) await onStopAll();
       else await stopAllSwarms();
     } catch {
-      setError('Could not stop all swarms. Please try again.');
+      setError(tr('ui.runningSwarmsDrawer.couldNotStopAllSwarms'));
     } finally {
       setStoppingAll(false);
     }
   };
 
   const handleStopOne = async (swarmId: string) => {
-    setStoppingId(swarmId);
+    setStoppingIds((prev) => {
+      const next = new Set(prev);
+      next.add(swarmId);
+      return next;
+    });
     setError('');
     try {
       if (onStopOne) await onStopOne(swarmId);
       else await stopSwarm(swarmId);
     } catch {
-      setError('Could not stop swarm. Please try again.');
+      setError(tr('ui.runningSwarmsDrawer.couldNotStopSwarm'));
     } finally {
-      setStoppingId((current) => (current === swarmId ? null : current));
+      setStoppingIds((prev) => {
+        if (!prev.has(swarmId)) return prev;
+        const next = new Set(prev);
+        next.delete(swarmId);
+        return next;
+      });
     }
   };
 
@@ -102,10 +161,12 @@ export default function RunningSwarmsDrawer({
         className="fixed inset-0 bg-black/40 backdrop-blur-[1px]"
       />
       <section
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby="running-swarms-title"
-        className="relative z-10 flex max-h-[85dvh] w-full flex-col overflow-hidden rounded-t-2xl border-t border-line bg-panel text-fg shadow-2xl pb-safe md:h-full md:max-h-none md:max-w-md md:rounded-none md:border-l md:border-t-0 md:pb-0"
+        className="relative z-10 flex max-h-[85dvh] w-full flex-col overflow-hidden rounded-t-2xl border-t border-line bg-panel text-fg shadow-2xl pb-safe outline-none md:h-full md:max-h-none md:max-w-md md:rounded-none md:border-l md:border-t-0 md:pb-0"
       >
         <header className="flex flex-none items-center gap-2 border-b border-line px-4 py-3">
           <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -117,7 +178,7 @@ export default function RunningSwarmsDrawer({
               )}
             />
             <h2 id="running-swarms-title" className="truncate text-[15px] font-semibold">
-              Active swarms
+              {tr('ui.runningSwarmsDrawer.activeSwarms')}
             </h2>
             <span className="rounded-full bg-panel-2 px-2 py-0.5 font-mono text-[11px] font-medium text-fg-dim">
               {swarms.length}
@@ -127,16 +188,16 @@ export default function RunningSwarmsDrawer({
             type="button"
             disabled={stoppingAll || swarms.length === 0}
             onClick={() => void handleStopAll()}
-            className="inline-flex h-8 flex-none items-center gap-1.5 rounded-lg border border-danger/40 px-2.5 text-[12px] font-medium text-danger-ink transition-colors hover:bg-danger/10 disabled:cursor-not-allowed disabled:opacity-45"
+            className="inline-flex min-h-11 flex-none items-center gap-1.5 rounded-lg border border-danger/40 px-2.5 text-[12px] font-medium text-danger-ink transition-colors hover:bg-danger/10 disabled:cursor-not-allowed disabled:opacity-45 md:min-h-0 md:h-8"
           >
             <Square className="h-3 w-3 fill-current" aria-hidden="true" />
-            <span>{stoppingAll ? 'Stopping…' : 'Stop all'}</span>
+            <span>{stoppingAll ? tr('ui.runningSwarmsDrawer.stopping') : tr('ui.runningSwarmsDrawer.stopAll')}</span>
           </button>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close"
-            className="grid h-8 w-8 flex-none place-items-center rounded-lg text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg"
+            aria-label={tr('ui.runningSwarmsDrawer.close')}
+            className="grid h-11 w-11 flex-none place-items-center rounded-lg text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg md:h-8 md:w-8"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -151,13 +212,13 @@ export default function RunningSwarmsDrawer({
 
           {loading && swarms.length === 0 ? (
             <div className="py-12 text-center text-[13px] text-fg-dim">
-              Loading active swarms…
+              {tr('ui.runningSwarmsDrawer.loadingActiveSwarms')}
             </div>
           ) : swarms.length === 0 ? (
             <div className="rounded-xl border border-dashed border-line bg-bg/50 px-4 py-10 text-center">
-              <p className="text-[13.5px] font-medium text-fg">No active swarms</p>
+              <p className="text-[13.5px] font-medium text-fg">{tr('ui.runningSwarmsDrawer.noActiveSwarms')}</p>
               <p className="mt-1 text-[12.5px] text-fg-dim">
-                Running swarms from any chat will appear here so you can jump in or stop them at once.
+                {tr('ui.runningSwarmsDrawer.runningSwarmsFromAnyChat')}
               </p>
             </div>
           ) : (
@@ -166,7 +227,17 @@ export default function RunningSwarmsDrawer({
                 const l = swarm.ledger;
                 const ended = l.done + l.failed + l.stopped;
                 const percent = l.total ? Math.round((ended / l.total) * 100) : 0;
-                const isStopping = stoppingAll || stoppingId === swarm.id;
+                const rowStopping = stoppingIds.has(swarm.id);
+                const isStopping = stoppingAll || rowStopping;
+                const displayTitle = swarm.title || tr('ui.runningSwarmsDrawer.swarm');
+                const parentHref = swarm.task_id
+                  ? `/tasks/${encodeURIComponent(swarm.task_id)}`
+                  : swarm.session_id
+                    ? `/home?chat=${encodeURIComponent(swarm.session_id)}`
+                    : null;
+                const parentLabel = swarm.task_id
+                  ? tr('ui.runningSwarmsDrawer.openTask')
+                  : tr('ui.runningSwarmsDrawer.openParentChat');
                 return (
                   <li
                     key={swarm.id}
@@ -175,7 +246,7 @@ export default function RunningSwarmsDrawer({
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0 flex-1">
                         <div className="truncate font-medium text-fg">
-                          {swarm.title || 'Swarm'}
+                          {displayTitle}
                         </div>
                         <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 font-mono text-[11px] text-fg-dim">
                           {swarm.agent_name && <span>{swarm.agent_name}</span>}
@@ -184,7 +255,7 @@ export default function RunningSwarmsDrawer({
                           {l.tokens > 0 && (
                             <>
                               <span aria-hidden="true">·</span>
-                              <span>{tokensLabel(l.tokens)} tokens</span>
+                              <span>{tr('ui.runningSwarmsDrawer.tokensCount', { tokens: tokensLabel(l.tokens) })}</span>
                             </>
                           )}
                         </div>
@@ -193,16 +264,16 @@ export default function RunningSwarmsDrawer({
                         type="button"
                         disabled={isStopping}
                         onClick={() => void handleStopOne(swarm.id)}
-                        aria-label={`Stop ${swarm.title || 'swarm'}`}
-                        className="inline-flex h-7 flex-none items-center rounded-md border border-danger/40 px-2 text-[11.5px] font-medium text-danger-ink transition-colors hover:bg-danger/10 disabled:cursor-not-allowed disabled:opacity-45"
+                        aria-label={tr('ui.runningSwarmsDrawer.stopName', { name: swarm.title || tr('ui.runningSwarmsDrawer.swarmLower') })}
+                        className="inline-flex min-h-11 flex-none items-center rounded-md border border-danger/40 px-2.5 text-[11.5px] font-medium text-danger-ink transition-colors hover:bg-danger/10 disabled:cursor-not-allowed disabled:opacity-45 md:min-h-0 md:h-7 md:px-2"
                       >
-                        {stoppingId === swarm.id ? 'Stopping…' : 'Stop'}
+                        {rowStopping ? tr('ui.runningSwarmsDrawer.stopping') : tr('ui.runningSwarmsDrawer.stop')}
                       </button>
                     </div>
 
                     <div
                       role="progressbar"
-                      aria-label={`${swarm.title || 'Swarm'} progress`}
+                      aria-label={tr('ui.runningSwarmsDrawer.nameProgress', { name: displayTitle })}
                       aria-valuemin={0}
                       aria-valuemax={l.total}
                       aria-valuenow={ended}
@@ -214,14 +285,14 @@ export default function RunningSwarmsDrawer({
                       />
                     </div>
 
-                    {swarm.session_id && (
+                    {parentHref && (
                       <div className="mt-2">
                         <Link
-                          to={`/home?chat=${encodeURIComponent(swarm.session_id)}`}
+                          to={parentHref}
                           onClick={handleNavigate}
-                          className="inline-flex items-center gap-1 text-[12px] font-medium text-accent-ink hover:underline"
+                          className="inline-flex min-h-11 items-center gap-1 text-[12px] font-medium text-accent-ink hover:underline md:min-h-0"
                         >
-                          <span>Open parent chat</span>
+                          <span>{parentLabel}</span>
                           <ExternalLink className="h-3 w-3" aria-hidden="true" />
                         </Link>
                       </div>
@@ -242,16 +313,16 @@ export default function RunningSwarmsDrawer({
                               {w.name}
                             </span>
                             <span className="flex-none font-mono text-[10.5px] text-fg-dim">
-                              {WORKER_STATUS_LABEL[w.status] ?? w.status}
+                              {workerStatusLabel(w.status)}
                             </span>
                             {w.chat_id && (
                               <Link
                                 to={`/home?chat=${encodeURIComponent(w.chat_id)}`}
                                 onClick={handleNavigate}
-                                aria-label={`Open ${w.name} chat`}
-                                className="flex-none rounded px-1.5 py-0.5 text-[11px] font-medium text-accent-ink transition-colors hover:bg-panel-2"
+                                aria-label={tr('ui.runningSwarmsDrawer.openWorkerChat', { name: w.name })}
+                                className="inline-flex min-h-11 flex-none items-center rounded px-2 py-0.5 text-[11px] font-medium text-accent-ink transition-colors hover:bg-panel-2 md:min-h-0 md:px-1.5"
                               >
-                                Chat
+                                {tr('ui.runningSwarmsDrawer.chat')}
                               </Link>
                             )}
                           </li>
