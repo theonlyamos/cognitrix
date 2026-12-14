@@ -1,4 +1,5 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { createContext, useContext, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Check, Copy } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
 import { defaultUrlTransform, type Components, type UrlTransform } from 'react-markdown';
@@ -32,10 +33,20 @@ function CodeBlock({ children }: { children?: ReactNode }) {
 const urlTransform: UrlTransform = (url, key, node) =>
   key === 'href' && node.tagName === 'a' && localFilePath(url) ? url : defaultUrlTransform(url);
 
-/** A file on the agent's computer: the browser can't open it, so show the path and copy it on click.
+interface FileLinkContextValue {
+  canOpenFile?: (path: string) => boolean;
+  onOpenFile?: (path: string) => void;
+}
+
+const FileLinkContext = createContext<FileLinkContextValue>({});
+
+/** A file on the agent's computer: opens its diff when changed in this chat (with
+ * a secondary copy button), otherwise shows the path and copies it on click.
  * "Copied" shows only once the copy worked; otherwise the full path appears to select by hand. */
 function FilePathLink({ path, children }: { path: string; children?: ReactNode }) {
+  const { canOpenFile, onOpenFile } = useContext(FileLinkContext);
   const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const openable = Boolean(onOpenFile && canOpenFile?.(path));
   const copy = async () => {
     try {
       if (!navigator.clipboard?.writeText) throw new Error('no clipboard');
@@ -48,14 +59,36 @@ function FilePathLink({ path, children }: { path: string; children?: ReactNode }
   };
   return (
     <>
-      <button
-        type="button"
-        title={path}
-        onClick={() => void copy()}
-        className="inline cursor-copy rounded bg-panel px-1 font-mono text-[0.9em] text-accent-ink hover:brightness-110"
-      >
-        {children}
-      </button>
+      {openable ? (
+        <span className="inline-flex items-baseline gap-0.5 align-baseline">
+          <button
+            type="button"
+            title={`Open diff: ${path}`}
+            onClick={() => onOpenFile?.(path)}
+            className="inline cursor-pointer rounded bg-panel px-1 font-mono text-[0.9em] text-accent-ink underline decoration-accent-ink/40 underline-offset-2 hover:brightness-110"
+          >
+            {children}
+          </button>
+          <button
+            type="button"
+            aria-label={`Copy path ${path}`}
+            title={`Copy path ${path}`}
+            onClick={() => void copy()}
+            className="inline-flex cursor-copy items-center rounded px-1 py-0.5 text-[0.75em] text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg"
+          >
+            {state === 'copied' ? <Check className="h-3 w-3 text-accent-ink" aria-hidden="true" /> : <Copy className="h-3 w-3" aria-hidden="true" />}
+          </button>
+        </span>
+      ) : (
+        <button
+          type="button"
+          title={path}
+          onClick={() => void copy()}
+          className="inline cursor-copy rounded bg-panel px-1 font-mono text-[0.9em] text-accent-ink hover:brightness-110"
+        >
+          {children}
+        </button>
+      )}
       <span role="status" className={state === 'copied' ? 'ml-1 text-[0.85em] text-fg-dim' : 'sr-only'}>
         {state === 'copied' ? tr('ui.markdownMessage.copied') : ''}
       </span>
@@ -89,15 +122,24 @@ const mdComponents: Components = {
   },
 };
 
-export default function MarkdownMessage({ content }: { content: string }) {
+export interface MarkdownMessageProps {
+  content: string;
+  canOpenFile?: (path: string) => boolean;
+  onOpenFile?: (path: string) => void;
+}
+
+export default function MarkdownMessage({ content, canOpenFile, onOpenFile }: MarkdownMessageProps) {
+  const fileLinks = useMemo(() => ({ canOpenFile, onOpenFile }), [canOpenFile, onOpenFile]);
   return (
-    <ReactMarkdown
-      remarkPlugins={[remarkGfm]}
-      rehypePlugins={[[rehypeHighlight, { detect: true, ignoreMissing: true }]]}
-      components={mdComponents}
-      urlTransform={urlTransform}
-    >
-      {content}
-    </ReactMarkdown>
+    <FileLinkContext.Provider value={fileLinks}>
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        rehypePlugins={[[rehypeHighlight, { detect: true, ignoreMissing: true }]]}
+        components={mdComponents}
+        urlTransform={urlTransform}
+      >
+        {content}
+      </ReactMarkdown>
+    </FileLinkContext.Provider>
   );
 }

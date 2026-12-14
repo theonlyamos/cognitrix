@@ -113,4 +113,19 @@ describe('Home chats started by agents', () => {
     renderHome('/home?chat=c2');
     await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c2/chat'));
   });
+
+  it('shows a parent-chat back-link banner when started_by has a session_id', async () => {
+    renderHome('/home?chat=c2');
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c2/chat'));
+    const banner = await screen.findByRole('region', { name: 'Parent chat' });
+    expect(banner).toHaveTextContent('Started by Boss');
+    const backLink = screen.getByRole('link', { name: /back to parent chat/i });
+    expect(backLink).toHaveAttribute('href', '/home?chat=c0');
+  });
+
+  it('omits the parent-chat banner for chats without started_by', async () => {
+    renderHome('/home?chat=c1');
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c1/chat'));
+    expect(screen.queryByRole('region', { name: 'Parent chat' })).toBeNull();
+  });
 });

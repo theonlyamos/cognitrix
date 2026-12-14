@@ -66,7 +66,7 @@ import { createDraftStore, useDraftHasText } from '@/lib/composerDraft';
 import { DraftTextarea } from '@/components/DraftTextarea';
 import { useLatestCallback } from '@/hooks/useLatestCallback';
 import { useStickToBottom } from '@/hooks/useStickToBottom';
-import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { CHATS_EDITED, chatHref, chatsStale, newChatHref, setChatNav, type ChatsEditedDetail } from '@/lib/chatNav';
 import { getSpeechPrefs, speakText, stopSpeaking } from '@/lib/speech';
 import { setViewingChat } from '@/lib/chatPresence';
@@ -163,6 +163,15 @@ interface Skill {
 }
 
 const humanizeToolName = (name: string) => name.replace(/_/g, ' ');
+
+/** Normalize a local file link path for matching against chatChanges entries. */
+function normalizeFileLinkPath(rawPath: string): string {
+  let p = rawPath.trim().replace(/\\/g, '/');
+  p = p.replace(/#L\d+(?:-L?\d+)?$/i, '');
+  p = p.replace(/:\d+(?::\d+)?$/, '');
+  p = p.replace(/^\.\//, '');
+  return p;
+}
 
 /** Keep a chat's model in this browser too (shown at once when the chat opens). */
 function rememberChatModel(sid: string, next: ChatModel | null) {
@@ -772,6 +781,42 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setAppViewOpen(null);
     setChangesOpen({ source, path });
   }, []);
+  const findChangedFile = useCallback((rawPath: string): { source: string; path: string } | null => {
+    const sources = chatChanges.changes?.sources;
+    if (!sources?.length) return null;
+    const clean = normalizeFileLinkPath(rawPath);
+    if (!clean) return null;
+    const cleanLower = clean.toLowerCase();
+    let ciMatch: { source: string; path: string } | null = null;
+    for (const src of sources) {
+      for (const file of src.files) {
+        const normFull = normalizeFileLinkPath(file.full_path);
+        const normRel = normalizeFileLinkPath(file.path);
+        if (
+          (normFull && (clean === normFull || clean.endsWith(`/${normFull}`) || normFull.endsWith(`/${clean}`)))
+          || (normRel && (clean === normRel || clean.endsWith(`/${normRel}`)))
+        ) {
+          return { source: src.key, path: file.full_path };
+        }
+        if (!ciMatch) {
+          const normFullLower = normFull.toLowerCase();
+          const normRelLower = normRel.toLowerCase();
+          if (
+            (normFullLower && (cleanLower === normFullLower || cleanLower.endsWith(`/${normFullLower}`) || normFullLower.endsWith(`/${cleanLower}`)))
+            || (normRelLower && (cleanLower === normRelLower || cleanLower.endsWith(`/${normRelLower}`)))
+          ) {
+            ciMatch = { source: src.key, path: file.full_path };
+          }
+        }
+      }
+    }
+    return ciMatch;
+  }, [chatChanges.changes]);
+  const canOpenChangedFile = useCallback((path: string) => Boolean(findChangedFile(path)), [findChangedFile]);
+  const openChangedFile = useCallback((path: string) => {
+    const hit = findChangedFile(path);
+    if (hit) openChanges(hit.source, hit.path);
+  }, [findChangedFile, openChanges]);
   const copyBack = useCallback((src: ChangeSource) => {
     if (src.project) void requestCardAction(copyBackMessage(src.project));
   }, []);
@@ -2470,6 +2515,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setOpeningChat(chat.id);
   };
 
+  // Fallback parent info when a swarm worker chat opens directly from a SwarmCard
+  // before the agent's conversation list has refetched its started_by metadata.
+  const [workerParent, setWorkerParent] = useState<{ sid: string; agent_id: string; agent_name: string; session_id: string } | null>(null);
   // A swarm worker's chat is not in the chat list; it opens from the Swarm card.
   const openWorkerChat = (chatId: string) => {
     const swarm = chatSwarms.swarms.find((s) => s.workers.some((w) => w.chat_id === chatId));
@@ -2477,6 +2525,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     // Workers work in the lead chat's project (its shared computer too).
     const pid = swarm?.project_id || chatProjectId;
     if (pid) setSessionProject({ sid: chatId, pid });
+    if (swarm?.session_id) {
+      setWorkerParent({ sid: chatId, agent_id: '', agent_name: swarm.agent_name || '', session_id: swarm.session_id });
+    }
     if (!isWideScreen()) setSidebar(false);
     openChat({ id: chatId, kind: 'agent', agent_id: worker?.agent_id || agentId } as ChatSummary);
   };
@@ -2512,7 +2563,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     // chat as loading and the wait is bounded (see the timer by openingChat).
     if (openingChatRef.current === linkedChat) setOpeningChat(linkedChat);
     if (!allChatsData) return;
-    const chat = allChatsData.find((c) => c.id === linkedChat);
+    const chat = allChatsData.find((c) => c.id === linkedChat) ?? allChats.find((c) => c.id === linkedChat);
     if (!chat && linkRetriedRef.current !== linkedChat) {
       linkRetriedRef.current = linkedChat;
       // Its own request, not refetchAllChats: that one's answer is dropped
@@ -2762,6 +2813,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     pageCount ? `${pageCount} ${pageCount === 1 ? 'artifact' : 'artifacts'}` : '',
   ].filter(Boolean).join(' · ');
   const activeChat = allChats.find((c) => c.id === activeSessionId);
+  const activeStartedBy = activeChat?.started_by
+    ?? (activeSessionId && workerParent?.sid === activeSessionId ? workerParent : null);
   const currentAgent = agentById.get(agentId);
   // Fast mode is offered when this chat runs on a CLI that has one.
   const fastProvider = hasFastMode(chatModel?.provider || currentAgent?.llm?.provider);
@@ -3889,6 +3942,25 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           </div>
         </header>
 
+        {activeSessionId && activeStartedBy?.session_id && !picking && (
+          <div
+            role="region"
+            aria-label="Parent chat"
+            className="flex flex-none items-center justify-between gap-2 border-b border-line bg-panel/60 px-4 py-1.5 text-[12.5px] text-fg-dim md:px-5"
+          >
+            <span className="min-w-0 truncate">
+              Started by <span className="font-medium text-fg">{activeStartedBy.agent_name || 'an agent'}</span>
+            </span>
+            <Link
+              to={`/home?chat=${encodeURIComponent(activeStartedBy.session_id)}`}
+              className="inline-flex flex-none items-center gap-1 rounded-md px-2 py-1 text-[12px] font-medium text-accent-ink transition-colors hover:bg-panel-2 hover:brightness-110"
+            >
+              <span aria-hidden="true">←</span>
+              <span>Back to parent chat</span>
+            </Link>
+          </div>
+        )}
+
         {/* Stream */}
         <div
           ref={setTranscript}
@@ -3933,6 +4005,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                   onPlaybook={canRework && index === lastReplyIndex && !busy && index === messages.length - 1 ? savePlaybook : undefined}
                   onNextStep={index === messages.length - 1 && index === lastReplyIndex && !busy ? acceptNextStep : undefined}
                   supersededCards={supersededCards.get(message.id)}
+                  canOpenFile={canOpenChangedFile}
+                  onOpenFile={openChangedFile}
                 />
               ))}
 

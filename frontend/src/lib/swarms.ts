@@ -284,3 +284,83 @@ export function useChatSwarms(sessionId: string | null, busy: boolean) {
 
   return { swarms, reload: load, stop, stopWorker, merge, startPlan, dropPlan };
 }
+
+/** Stop every running swarm owned by the current user. */
+export async function stopAllSwarms(): Promise<{ stopped: number }> {
+  const { data } = await api.post<{ stopped: number }>('/swarms/stop-all');
+  return data ?? { stopped: 0 };
+}
+
+/** Stop one swarm by id. */
+export async function stopSwarm(swarmId: string): Promise<void> {
+  await api.post(`/swarms/${encodeURIComponent(swarmId)}/stop`);
+}
+
+const POLL_ACTIVE_MS = 5_000;
+const POLL_IDLE_MS = 20_000;
+
+/**
+ * Every currently running swarm for the signed-in user across all chats.
+ * Polls every 5s while any swarm is active or the drawer is open, every 20s
+ * otherwise, pauses while the tab is hidden, and refreshes when visible again.
+ */
+export function useRunningSwarms(open = false) {
+  const [swarms, setSwarms] = useState<Swarm[]>([]);
+  const [loading, setLoading] = useState(true);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  const refresh = useCallback(async () => {
+    try {
+      const { data } = await api.get<Swarm[]>('/swarms');
+      if (mountedRef.current) {
+        setSwarms(Array.isArray(data) ? data : []);
+      }
+    } catch {
+      // Keep the last known list; the next poll tries again.
+    } finally {
+      if (mountedRef.current) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  useEffect(() => {
+    if (open) void refresh();
+  }, [open, refresh]);
+
+  const active = swarms.length > 0 || open;
+  useEffect(() => {
+    const intervalMs = active ? POLL_ACTIVE_MS : POLL_IDLE_MS;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void refresh();
+    }, intervalMs);
+    const onVisibility = () => {
+      if (!document.hidden) void refresh();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [active, refresh]);
+
+  const stopOne = useCallback(async (swarmId: string) => {
+    await stopSwarm(swarmId);
+    await refresh();
+  }, [refresh]);
+
+  const stopAll = useCallback(async () => {
+    const result = await stopAllSwarms();
+    await refresh();
+    return result;
+  }, [refresh]);
+
+  return { swarms, loading, refresh, stopOne, stopAll };
+}
