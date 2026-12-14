@@ -1984,6 +1984,9 @@ async def run(
 
     finally:
         cancel_event.set()
+        # The run's screen video, if it had one, stops and is saved (computer/run_video.py).
+        from cognitrix.computer import run_video
+        run_video.end_run(run_rec.id)
         watchers = [
             watcher
             for watcher in (cancellation_watcher, lease_failure_watcher)

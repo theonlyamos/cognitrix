@@ -1413,6 +1413,9 @@ class Session(Model):
                         logger.exception('Could not fold in the history summary')
                 return await self._run_turn(message, agent, *args, **kwargs)
         finally:
+            # This turn's screen video, if it had one, stops and is saved (computer/run_video.py).
+            from cognitrix.computer import run_video
+            run_video.end_chat(self.id)
             await self._keep_sandbox_switch()
             turn_llm_override.reset(override_token)
             self.__dict__.pop('_chat_model_pinned_at', None)

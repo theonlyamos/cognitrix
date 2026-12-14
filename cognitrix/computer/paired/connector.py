@@ -27,6 +27,7 @@ from cognitrix.computer.paired import (
     HARNESS_MEMORY,
     MAX_RESULT_CHARS,
     SCREEN,
+    SCREEN_VIDEO,
     clean_folders,
     clean_powers,
     tool_power,
@@ -173,13 +174,16 @@ async def run_call(cfg: dict[str, Any], message: dict[str, Any]) -> dict[str, An
     from cognitrix.file_changes.snapshots import FILE_SNAPSHOT
     from cognitrix.produced_files.sources import PC_FILE_BYTES, PC_NEW_FILES
     special = (undo.CHANGES, undo.UNDO, PC_NEW_FILES, PC_FILE_BYTES, FILE_SNAPSHOT)
-    power = APPS if name == SCREEN else FILES if name in special or name == HARNESS_MEMORY else tool_power(name)
+    power = (APPS if name in (SCREEN, SCREEN_VIDEO)
+             else FILES if name in special or name == HARNESS_MEMORY else tool_power(name))
     if power is None:
         return fail('not_allowed', f"{name} doesn't run on a paired PC.")
     if cfg.get('paused'):
         return fail('paused', 'Agents are paused on this PC.')
     if power not in clean_powers(cfg.get('powers')):
         return fail(f'no_{power}', f'{power} is switched off on this PC.')
+    if name == SCREEN_VIDEO:
+        return await _run_video_call(call_id, args, fail)
     if power == APPS:
         return await _run_app_call(call_id, name, args, ctx, fail)
     if name == HARNESS_MEMORY:
@@ -390,3 +394,42 @@ async def _run_app_call(call_id: Any, name: str, args: dict[str, Any], ctx: dict
     _log({'at': started, 'tool': name, 'ok': True, 'seconds': round(time.time() - started, 1),
           'target': args.get('target'), 'window': args.get('window_id')})
     return {'type': 'result', 'id': call_id, 'ok': True, 'text': text, 'images': images[:4]}
+
+
+_video: Any = None  # this PC's screen video (cognitrix/computer/screen_video.py)
+
+
+async def _run_video_call(call_id: Any, args: dict[str, Any], fail) -> dict[str, Any]:
+    """A video of this PC's screen while an agent works on it: 'start',
+    'stop', 'read' (a piece, base64) or 'discard'. 'unavailable' when this PC
+    can't record (no ffmpeg), so the server stops asking."""
+    import base64
+
+    from cognitrix.computer.screen_video import ScreenVideo, VideoUnavailable
+
+    global _video
+    if _video is None:
+        _video = ScreenVideo()
+    action = args.get('action')
+    try:
+        if action == 'start':
+            out = await asyncio.to_thread(_video.start, float(args.get('max_seconds') or 0))
+        elif action == 'stop':
+            out = await asyncio.to_thread(_video.stop)
+        elif action == 'read':
+            data = await asyncio.to_thread(_video.read, int(args.get('offset') or 0),
+                                           int(args.get('length') or (1 << 20)))
+            out = {'data': base64.b64encode(data).decode(), 'size': len(data)}
+        elif action == 'discard':
+            await asyncio.to_thread(_video.discard)
+            out = {}
+        else:
+            return fail('bad_call', "Say 'start', 'stop', 'read' or 'discard'.")
+    except VideoUnavailable as exc:
+        return fail('unavailable', str(exc))
+    except Exception as exc:
+        logger.warning('The screen video failed here', exc_info=True)
+        return fail('failed', str(exc))
+    if action in ('start', 'stop'):
+        _log({'at': time.time(), 'tool': 'Screen video', 'ok': True, 'action': action})
+    return {'type': 'result', 'id': call_id, 'ok': True, 'text': json.dumps(out)}

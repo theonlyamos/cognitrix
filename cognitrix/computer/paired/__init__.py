@@ -50,6 +50,9 @@ APP_TOOLS = ('List Windows', 'Open App', 'Look At Window', 'Click Element', 'Set
 BROWSER_TOOLS = APP_TOOLS
 # Not a tool: the web's view of the PC's screen.
 SCREEN = '__screen__'
+# Not a tool: a video of the PC's screen while an agent works there
+# (cognitrix/computer/run_video.py). Needs the apps power, like SCREEN.
+SCREEN_VIDEO = '__screen_video__'
 # Not a tool either: the person's own Settings › Memory reading what the coding
 # agent CLIs on the PC keep about them (cognitrix/memory/harness_sources.py).
 # Needs the files power; reads only those fixed places, never other files.
