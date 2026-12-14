@@ -3,6 +3,18 @@ import { openViewer } from '@/lib/sandbox';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 
+function usePageVisible(): boolean {
+  const [visible, setVisible] = useState(() => (typeof document === 'undefined' ? true : !document.hidden));
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const sync = () => setVisible(!document.hidden);
+    sync();
+    document.addEventListener('visibilitychange', sync);
+    return () => document.removeEventListener('visibilitychange', sync);
+  }, []);
+  return visible;
+}
+
 /** A small, view-only live picture of one agent desktop. Clicking it opens
  *  the full computer panel; nothing typed or clicked here reaches the desktop. */
 export function ComputerPreview({ desktop, label, onOpen, className }: {
@@ -13,11 +25,34 @@ export function ComputerPreview({ desktop, label, onOpen, className }: {
   onOpen: () => void;
   className?: string;
 }) {
+  const containerRef = useRef<HTMLDivElement>(null);
   const screenRef = useRef<HTMLDivElement>(null);
-  const [state, setState] = useState<'connecting' | 'live' | 'closed'>('connecting');
+  const pageVisible = usePageVisible();
+  const [inView, setInView] = useState(() => typeof IntersectionObserver === 'undefined');
+  const active = pageVisible && inView;
+  const [state, setState] = useState<'connecting' | 'live' | 'closed' | 'paused'>(() => (active ? 'connecting' : 'paused'));
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
+    if (typeof IntersectionObserver === 'undefined') {
+      setInView(true);
+      return;
+    }
+    const el = containerRef.current;
+    if (!el) return;
+    const observer = new IntersectionObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (entry) setInView(entry.isIntersecting);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!active) {
+      setState('paused');
+      return;
+    }
     let rfb: import('@novnc/novnc/lib/rfb').default | null = null;
     let cancelled = false;
     setState('connecting');
@@ -39,17 +74,17 @@ export function ComputerPreview({ desktop, label, onOpen, className }: {
       cancelled = true;
       rfb?.disconnect();
     };
-  }, [desktop, attempt]);
+  }, [desktop, attempt, active]);
 
   // A dropped picture comes back by itself; the panel is still one click away.
   useEffect(() => {
-    if (state !== 'closed') return;
+    if (!active || state !== 'closed') return;
     const timer = window.setTimeout(() => setAttempt((n) => n + 1), 5000);
     return () => window.clearTimeout(timer);
-  }, [state]);
+  }, [active, state]);
 
   return (
-    <div className={cn('group relative aspect-[16/10] w-full overflow-hidden rounded-lg border border-line bg-[#1d2126]', className)}>
+    <div ref={containerRef} className={cn('group relative aspect-[16/10] w-full overflow-hidden rounded-lg border border-line bg-[#1d2126]', className)}>
       {/* The picture is under the button, so every click opens the panel. */}
       <div ref={screenRef} aria-hidden className="pointer-events-none absolute inset-0" data-computer-preview />
       <button
@@ -64,8 +99,14 @@ export function ComputerPreview({ desktop, label, onOpen, className }: {
         </span>
       </button>
       <span className="pointer-events-none absolute left-1.5 top-1.5 inline-flex items-center gap-1.5 rounded bg-black/60 px-1.5 py-0.5 font-mono text-[9.5px] tracking-[0.1em] text-white">
-        <span className={cn('h-1.5 w-1.5 rounded-full', state === 'live' ? 'bg-accent' : 'bg-white/50')} />
-        {state === 'live' ? tr('ui.computerPreview.live') : state === 'connecting' ? tr('ui.computerPreview.connecting') : tr('ui.computerPreview.reconnecting')}
+        <span className={cn('h-1.5 w-1.5 rounded-full', state === 'live' ? 'bg-accent' : state === 'paused' ? 'bg-white/35' : 'bg-white/50')} />
+        {state === 'live'
+          ? tr('ui.computerPreview.live')
+          : state === 'connecting'
+            ? tr('ui.computerPreview.connecting')
+            : state === 'paused'
+              ? 'Paused'
+              : tr('ui.computerPreview.reconnecting')}
       </span>
     </div>
   );

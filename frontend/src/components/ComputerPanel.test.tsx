@@ -1,4 +1,4 @@
-import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest';
 import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { ComputerPanel } from './ComputerPanel';
 
@@ -16,7 +16,9 @@ const lib = vi.hoisted(() => ({
   saveTaughtSkill: vi.fn(),
   wakeSandbox: vi.fn(),
 }));
-const rfb = vi.hoisted(() => ({ made: [] as { url: string; password?: string; viewOnly: boolean }[] }));
+const rfb = vi.hoisted(() => ({
+  made: [] as { url: string; password?: string; viewOnly: boolean; disconnect: ReturnType<typeof vi.fn>; dispatchEvent: (e: Event) => boolean }[],
+}));
 
 vi.mock('@/lib/sandbox', async (orig) => ({ ...(await orig<typeof import('@/lib/sandbox')>()), ...lib }));
 vi.mock('@novnc/novnc/lib/rfb', () => ({
@@ -24,14 +26,19 @@ vi.mock('@novnc/novnc/lib/rfb', () => ({
     viewOnly = true;
     scaleViewport = false;
     background = '';
+    disconnect = vi.fn();
     constructor(_el: HTMLElement, public url: string, opts?: { credentials?: { password?: string } }) {
       super();
       rfb.made.push(Object.assign(this, { password: opts?.credentials?.password }));
     }
-    disconnect() {}
     focus() {}
   },
 }));
+
+function setDocumentHidden(hidden: boolean) {
+  Object.defineProperty(document, 'hidden', { configurable: true, value: hidden });
+  document.dispatchEvent(new Event('visibilitychange'));
+}
 
 const agents = [{ id: 'A1', name: 'Researcher' }, { id: 'b2', name: 'Writer' }];
 
@@ -40,6 +47,12 @@ beforeEach(() => {
   rfb.made = [];
   lib.openViewer.mockResolvedValue({ url: 'ws://x/screen?ticket=t', password: 'view' });
   lib.handBack.mockResolvedValue(undefined);
+  Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+});
+
+afterEach(() => {
+  Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+  vi.useRealTimers();
 });
 
 describe('ComputerPanel', () => {
@@ -280,5 +293,123 @@ describe('ComputerPanel', () => {
     expect(await screen.findByRole('button', { name: 'Hand back' })).toBeInTheDocument();
     fireEvent.keyDown(screenEl, { key: 'Escape' });
     expect(panel).toHaveAttribute('data-view', 'expanded');
+  });
+
+  it('pauses sandboxStatus polling while document.hidden and reloads immediately when visible again', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    lib.sandboxStatus.mockResolvedValue({
+      enabled: true, running: true, desktops: [{ name: 'a1', display: ':1', held_by: null, running: true }],
+    });
+    render(<ComputerPanel agents={agents} focusAgentId="A1" onClose={() => {}} />);
+    await waitFor(() => expect(lib.sandboxStatus).toHaveBeenCalledTimes(1));
+
+    act(() => { setDocumentHidden(true); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(12000); });
+    expect(lib.sandboxStatus).toHaveBeenCalledTimes(1);
+
+    act(() => { setDocumentHidden(false); });
+    await waitFor(() => expect(lib.sandboxStatus).toHaveBeenCalledTimes(2));
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+    await waitFor(() => expect(lib.sandboxStatus).toHaveBeenCalledTimes(3));
+  });
+
+  it('disconnects view-only RFB on document.hidden and automatically reconnects on visibility', async () => {
+    lib.sandboxStatus.mockResolvedValue({
+      enabled: true, running: true, desktops: [{ name: 'a1', display: ':1', held_by: null, running: true }],
+    });
+    render(<ComputerPanel agents={agents} focusAgentId="A1" onClose={() => {}} />);
+    await waitFor(() => expect(rfb.made.length).toBe(1));
+    act(() => { rfb.made[0].dispatchEvent(new Event('connect')); });
+
+    act(() => { setDocumentHidden(true); });
+    expect(rfb.made[0].disconnect).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/Researcher's desktop \(paused\)/)).toBeInTheDocument();
+
+    act(() => { setDocumentHidden(false); });
+    await waitFor(() => expect(rfb.made.length).toBe(2));
+  });
+
+  it('pauses view-only RFB after idle timeout, resets on panel activity, and resumes on click', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    lib.sandboxStatus.mockResolvedValue({
+      enabled: true, running: true, desktops: [{ name: 'a1', display: ':1', held_by: null, running: true }],
+    });
+    render(<ComputerPanel agents={agents} focusAgentId="A1" idleTimeoutMs={1000} onClose={() => {}} />);
+    await waitFor(() => expect(rfb.made.length).toBe(1));
+    const panel = screen.getByRole('region', { name: "Agents' computer" });
+
+    // Activity on the panel keeps the preview alive past the original deadline.
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    fireEvent.pointerMove(panel);
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    expect(rfb.made[0].disconnect).not.toHaveBeenCalled();
+
+    // Going idle past the timeout disconnects and shows the Resume banner.
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(rfb.made[0].disconnect).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Preview paused while idle')).toBeInTheDocument();
+    const resumeBtn = screen.getByRole('button', { name: 'Resume' });
+
+    // Tab visibility changes while idle-paused must not auto-reconnect.
+    act(() => { setDocumentHidden(true); });
+    act(() => { setDocumentHidden(false); });
+    expect(rfb.made.length).toBe(1);
+    expect(screen.getByText('Preview paused while idle')).toBeInTheDocument();
+
+    fireEvent.click(resumeBtn);
+    expect(screen.queryByText('Preview paused while idle')).not.toBeInTheDocument();
+    await waitFor(() => expect(rfb.made.length).toBe(2));
+  });
+
+  it('clears idle pause automatically when clicking Take over and stays connected while in control', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    lib.sandboxStatus.mockResolvedValue({
+      enabled: true, running: true, desktops: [{ name: 'a1', display: ':1', held_by: null, running: true }],
+    });
+    lib.takeOver.mockResolvedValue('full');
+    render(<ComputerPanel agents={agents} focusAgentId="A1" idleTimeoutMs={500} onClose={() => {}} />);
+    await waitFor(() => expect(rfb.made.length).toBe(1));
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    expect(screen.getByText('Preview paused while idle')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Take over' }));
+    await waitFor(() => expect(lib.takeOver).toHaveBeenCalledWith('a1'));
+    await waitFor(() => expect(rfb.made.length).toBe(2));
+    expect(rfb.made[1]).toMatchObject({ password: 'full', viewOnly: false });
+    expect(screen.queryByText('Preview paused while idle')).not.toBeInTheDocument();
+
+    // While in control, neither hiding the tab nor waiting past idleTimeoutMs disconnects RFB.
+    act(() => { setDocumentHidden(true); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(rfb.made[1].disconnect).not.toHaveBeenCalled();
+    expect(screen.queryByText('Preview paused while idle')).not.toBeInTheDocument();
+    expect(rfb.made.length).toBe(2);
+  });
+
+  it('clears idle pause automatically when clicking Teach a task and stays connected while teaching', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    lib.sandboxStatus.mockResolvedValue({
+      enabled: true, running: true, desktops: [{ name: 'a1', display: ':1', held_by: null, running: true }],
+    });
+    lib.startTeaching.mockResolvedValue('full');
+    lib.stopTeaching.mockResolvedValue({ steps: [], text: '' });
+    lib.teachingStatus.mockResolvedValue({ recording: true, steps: [], text: '' });
+    render(<ComputerPanel agents={agents} focusAgentId="A1" idleTimeoutMs={500} onClose={() => {}} />);
+    await waitFor(() => expect(rfb.made.length).toBe(1));
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    expect(screen.getByText('Preview paused while idle')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Teach a task' }));
+    await waitFor(() => expect(lib.startTeaching).toHaveBeenCalledWith('a1'));
+    await waitFor(() => expect(rfb.made.length).toBe(2));
+    expect(screen.queryByText('Preview paused while idle')).not.toBeInTheDocument();
+
+    act(() => { setDocumentHidden(true); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(rfb.made[1].disconnect).not.toHaveBeenCalled();
+    expect(screen.queryByText('Preview paused while idle')).not.toBeInTheDocument();
   });
 });
