@@ -861,6 +861,7 @@ class SSEManager:
                 history_len=len(getattr(session, 'chat', None) or []),
                 stop=self.stop_current_turn,
             )
+            run.live_emit = emit
             # Picked up again if the engine stops mid-turn (sessions/resume.py).
             from cognitrix.sessions import resume as chat_resume
             if not run_on:  # The executor registers its own recovery lease.

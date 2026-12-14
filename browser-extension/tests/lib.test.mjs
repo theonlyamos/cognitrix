@@ -9,6 +9,7 @@ import { codeProblem } from '../src/lib/link.js';
 import { escapeHtml, renderMarkdown, withoutThinking } from '../src/lib/markdown.js';
 import { doneText, sendBody, targetOf, webLink, whatIsSent } from '../src/lib/send.js';
 import { browserName, hostOf, isPlain, normalizeServer, originPattern, readable } from '../src/lib/server.js';
+import { chunkPath, fromBase64, privateFields, privateInput, shouldPause, startBody, toBase64, uploadPath } from '../src/lib/screenrec.js';
 import { fitSize } from '../src/lib/shot.js';
 import { cleanSite, cleanSites, neverAllowed, siteOf, siteOk } from '../src/lib/sites.js';
 import { hello, socketUrl, stateOf } from '../src/lib/socket.js';
@@ -530,4 +531,74 @@ test('what is taught goes only to the link it was recorded under', async () => {
   assert.equal(sent.length, 0); // nothing left the browser
   await json('/browser/teach/draft', { method: 'POST', link: { server: NEW.server, deviceToken: NEW.deviceToken }, body: { steps: [] } });
   assert.equal(sent.length, 1);
+});
+
+test('a recording leaves out never-allowed pages, private fields that show, and pages it could not check', () => {
+  const field = (type, autocomplete, focused, visible) => ({ type, autocomplete, focused, visible });
+  assert.equal(shouldPause({ fields: [] }), false);
+  assert.equal(shouldPause({ fields: [field('text', 'name', true, true)] }), false);
+  // A password box or a card field, focused or on screen.
+  assert.equal(shouldPause({ fields: [field('password', '', true, false)] }), true);
+  assert.equal(shouldPause({ fields: [field('password', '', false, true)] }), true);
+  assert.equal(shouldPause({ fields: [field('text', 'cc-number', true, false)] }), true);
+  assert.equal(shouldPause({ fields: [field('tel', 'billing CC-CSC', false, true)] }), true);
+  // One that is neither focused nor showing (further down the page, hidden) does not stop it.
+  assert.equal(shouldPause({ fields: [field('password', '', false, false)] }), false);
+  assert.equal(shouldPause({ fields: [field('text', 'section-cc cc-exp', false, false)] }), false);
+  // "cc-" must start a token: other autocomplete values are ordinary fields.
+  assert.equal(privateInput(field('text', 'acc-name', true, true)), false);
+  assert.equal(privateInput(field('PASSWORD', '', true, true)), true);
+  // Never-allowed pages, and anything that could not be checked, are left out.
+  assert.equal(shouldPause({ never: true, fields: [] }), true);
+  assert.equal(shouldPause({ failed: true }), true);
+  assert.equal(shouldPause(null), true);
+  assert.equal(shouldPause(undefined), true);
+});
+
+test('a recording is started for the run or chat and uploaded only to the linked server', () => {
+  assert.deepEqual(startBody('run:r42'), { run_id: 'r42', source: 'browser' });
+  assert.deepEqual(startBody('c7'), { chat_id: 'c7', source: 'browser' });
+  const server = 'https://cog.example.com';
+  assert.equal(uploadPath(server, '/api/v1/recordings/x1/chunks'), '/recordings/x1/chunks');
+  assert.equal(uploadPath(server, '/recordings/x1/chunks'), '/recordings/x1/chunks');
+  assert.equal(uploadPath(server, 'https://cog.example.com/api/v1/recordings/x1/chunks?k=1'), '/recordings/x1/chunks?k=1');
+  assert.equal(uploadPath(server, 'https://elsewhere.example/api/v1/recordings/x1/chunks'), '');
+  assert.equal(uploadPath(server, ''), '');
+  assert.equal(chunkPath('/recordings/x1/chunks', 0), '/recordings/x1/chunks?n=0');
+  assert.equal(chunkPath('/recordings/x1/chunks?k=1', 3), '/recordings/x1/chunks?k=1&n=3');
+  const bytes = new Uint8Array(70000).map((_, i) => i % 251);
+  assert.deepEqual(fromBase64(toBase64(bytes)), bytes);
+});
+
+test('the manifest asks for tab capture and an offscreen page for recordings', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
+  assert.ok(manifest.permissions.includes('tabCapture') && manifest.permissions.includes('offscreen'));
+});
+
+
+test('a private field shown and gone between two checks still pauses the recording', () => {
+  let observed = null;
+  let focusin = null;
+  const doc = { activeElement: null, querySelectorAll: () => [], addEventListener: (type, fn) => { if (type === 'focusin') focusin = fn; } };
+  globalThis.window = { innerHeight: 800, innerWidth: 1200 };
+  globalThis.document = doc;
+  globalThis.MutationObserver = class { constructor(fn) { observed = fn; } observe() {} };
+  try {
+    const transient = (fields) => fields.some((f) => f.transient);
+    assert.equal(transient(privateFields()), true, 'a new document is unknown until a second check');
+    assert.equal(transient(privateFields()), false);
+    assert.equal(shouldPause({ fields: privateFields() }), false);
+    const password = { nodeType: 1, tagName: 'INPUT', getAttribute: (name) => (name === 'type' ? 'password' : '') };
+    observed([{ type: 'childList', addedNodes: [password] }]); // shown, then removed before the next check
+    assert.equal(shouldPause({ fields: privateFields() }), true);
+    assert.equal(shouldPause({ fields: privateFields() }), false);
+    focusin({ target: password, composedPath: () => [password] });
+    assert.equal(shouldPause({ fields: privateFields() }), true);
+    globalThis.document = { ...doc }; // navigated: a new document
+    assert.equal(shouldPause({ fields: privateFields() }), true);
+  } finally {
+    delete globalThis.window;
+    delete globalThis.document;
+    delete globalThis.MutationObserver;
+  }
 });

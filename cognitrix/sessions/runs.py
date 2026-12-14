@@ -134,6 +134,10 @@ class ChatRun:
     # Messages handed to a coding agent CLI that hasn't said yet it took them
     # (reserve/confirm/put_back): still waiting, and they count toward MAX_INBOX.
     in_flight: list[InboxMessage] = field(default_factory=list)
+    # The turn's own emit (utils/sse.py): tags the chat, logs the event here and
+    # sends it to the page's live stream. For events from outside the turn
+    # (a screen recording starting or stopping, cognitrix/recordings).
+    live_emit: Callable[[dict[str, Any]], Any] | None = None
     _changed: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
 
     @property
@@ -254,6 +258,9 @@ class ChatRun:
         self.finished_at = time.monotonic()
         self.stop = None
         self._notify()
+        # A recording of this turn the recorder left open ends with it (cognitrix/recordings).
+        from cognitrix import recordings
+        recordings.finish_open_soon(chat_id=self.session_id)
         hooks, self.on_finish = self.on_finish, []
         for hook in hooks:
             try:

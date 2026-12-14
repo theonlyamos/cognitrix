@@ -324,7 +324,7 @@ function ThisDevice({ status, onChange }: { status: DevicesStatus; onChange: () 
   );
 }
 
-const LENT_POWERS = ['files', 'commands', 'apps'] as const;
+const LENT_POWERS = ['files', 'commands', 'apps', 'record'] as const;
 
 /** Use this device as a computer from the group's other devices: folders and switches, kept here. */
 function LendComputer() {
@@ -339,6 +339,17 @@ function LendComputer() {
       .catch((err) => { if (live) setError(errorMessage(err, tr('ui.settings.devices.lend.couldNotLoad'))); });
     return () => { live = false; };
   }, []);
+  // While apps are lent (recording needs them), show when an agent's video is being made:
+  // by this device's switch, or allowed by the person in a chat.
+  const recordAllowed = !!lent?.powers.includes('record');
+  const appsLent = !!lent?.powers.includes('apps');
+  useEffect(() => {
+    if (!appsLent) return undefined;
+    const timer = setInterval(() => {
+      devicesApi.computer().then((c) => setLent((prev) => (prev ? { ...prev, recording: c.recording } : c))).catch(() => {});
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [appsLent]);
 
   const save = async (change: Partial<LentComputer>) => {
     setBusy(true);
@@ -363,6 +374,7 @@ function LendComputer() {
     files: tr('ui.settings.devices.lend.powerFiles'),
     commands: tr('ui.settings.devices.lend.powerCommands'),
     apps: tr('ui.settings.devices.lend.powerApps'),
+    record: tr('ui.settings.devices.lend.powerRecord'),
   })[power];
   return (
     <div className="space-y-3 px-3.5 py-3">
@@ -401,6 +413,15 @@ function LendComputer() {
           {tr('ui.settings.devices.lend.paused')}
         </label>
       </div>
+      {recordAllowed && <p className="text-[12px] text-fg-dim">{tr('ui.settings.devices.lend.recordHint')}</p>}
+      {lent.recording && (
+        <div role="status" className="flex items-center gap-2 text-[12.5px]">
+          <span aria-hidden className="h-2 w-2 flex-none rounded-full bg-danger motion-safe:animate-pulse" />
+          <span className="flex-1">{tr('ui.settings.devices.lend.recordingNow')}</span>
+          <button type="button" className={quietButtonClass} disabled={busy}
+            onClick={() => save({ stop_recording: true })}>{tr('ui.settings.devices.lend.stopRecording')}</button>
+        </div>
+      )}
       {error && <p className="text-[12px] text-danger">{error}</p>}
     </div>
   );

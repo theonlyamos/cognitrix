@@ -160,6 +160,8 @@ class ComputerBody(BaseModel):
     folders: list[dict[str, Any]] | None = Field(default=None, max_length=50)
     powers: list[str] | None = Field(default=None, max_length=8)
     paused: bool | None = None
+    # Stop (and delete) an agent's screen video being made here now.
+    stop_recording: bool = False
 
 
 async def _lender(user_id: str) -> None:
@@ -192,7 +194,8 @@ async def put_computer(body: ComputerBody, ctx: AuthContext = Depends(jwt_only))
     await _lender(user_id)
     try:
         # On the loop: the group's devices are told of the change from here.
-        out = computer.save_settings(folders=body.folders, powers=body.powers, paused=body.paused)
+        out = computer.save_settings(folders=body.folders, powers=body.powers, paused=body.paused,
+                                     stop_recording=body.stop_recording)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     from cognitrix import audit

@@ -95,6 +95,10 @@ class ResilientToolManager:
                 try:
                     from cognitrix.browser.act import take_page
                     take_page()   # nothing left over from an earlier call
+                    # A recorded run's first window call starts its screen
+                    # video, in the background (cognitrix/computer/run_video.py).
+                    from cognitrix.computer import run_video
+                    run_video.note_window_call(tool.name, validated)
                     remote = run_remote(tool, validated)
                     remote_text = await remote
                     if remote_text is not None:

@@ -195,4 +195,26 @@ describe('useSSE cleanup', () => {
       type: 'chat_model', session_id: 's1', chat_model: { provider: 'anthropic', model: 'claude-opus-5-5' },
     }));
   });
+
+  it('forwards a screen recording starting to the chat consumer', async () => {
+    const encoder = new TextEncoder();
+    const reader = {
+      cancel: vi.fn().mockResolvedValue(undefined),
+      read: vi.fn()
+        .mockResolvedValueOnce({
+          done: false,
+          value: encoder.encode('data: {"type":"recording","id":"rec-1","state":"started","session_id":"session-1"}\n\n'),
+        })
+        .mockResolvedValueOnce({ done: true, value: undefined }),
+    };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, body: { getReader: () => reader } }));
+    localStorage.setItem('token', 'test-token');
+    const onMessage = vi.fn();
+
+    renderHook(() => useSSE({ onMessage, autoReconnect: false }));
+
+    await waitFor(() => expect(onMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'recording', id: 'rec-1', state: 'started', session_id: 'session-1' }),
+    ));
+  });
 });

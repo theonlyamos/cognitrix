@@ -56,6 +56,8 @@ class SessionUpdate(BaseModel):
     title: str | None = Field(default=None, max_length=120)
     pinned: bool | None = None
     archived: bool | None = None
+    # Record what agents do on a computer in this chat (cognitrix/recordings).
+    record: bool | None = None
 
 
 class SessionBranch(BaseModel):
@@ -138,6 +140,13 @@ async def cleanup_owned_session_resources(
     except Exception:  # noqa: BLE001 - delivery checks the chat's generation too
         logger.debug('Could not drop held messages for %s', session_id, exc_info=True)
     try:
+        # Recordings of what agents did on a computer in this chat.
+        from cognitrix import recordings
+
+        await recordings.remove_for(chat_id=session_id)
+    except Exception:  # noqa: BLE001 - the retention sweep removes them later
+        logger.debug('Could not delete recordings for %s', session_id, exc_info=True)
+    try:
         # Copies of the chat's attachments made for coding agent CLIs.
         from cognitrix.providers import harness_attach
 
@@ -171,6 +180,7 @@ def _session_summary(session: Session) -> dict:
         'renamed': bool((getattr(session, 'title', None) or '').strip()),
         'pinned': bool(getattr(session, 'pinned', False)),
         'archived': bool(getattr(session, 'archived', False)),
+        'record': bool(getattr(session, 'record', False)),
         'datetime': session.datetime,
         'updated_at': data.get('updated_at'),
         'started_at': session.started_at,
@@ -486,6 +496,7 @@ async def all_chats(ctx: AuthContext = Depends(get_auth_context)):
             'renamed': bool(row.custom_title),
             'pinned': row.pinned,
             'archived': row.archived,
+            'record': row.record,
             'datetime': row.started,
             'updated_at': row.changed,
             'started_at': None,
@@ -573,18 +584,38 @@ async def update_session(
     _, session = await _load_authorized_session(session_id, ctx)
     if session.task_id or session.run_id:
         raise _not_found()
+    changes = body.model_dump(exclude_unset=True)
+    if set(changes) == {'record'} and changes['record'] is not None:
+        # Saved on its own: a running turn leaves it as stored when it saves
+        # (CHAT_CHOICES), so it can change mid-turn.
+        session.record = bool(changes['record'])
+        data = {'record': session.record}
+        if not session.record:  # a paired computer's whole screen needs asking again
+            data['record_whole_screen'] = False
+        await type(session).update_one({'id': str(session.id)}, data)
+        if not session.record:
+            from cognitrix import recordings
+            await recordings.turned_off(str(session.id))
+        return _session_summary(session)
     # A running turn saves its own copy of the chat when it ends and would
     # undo this change.
     if _chat_is_running(ctx, session_id):
         raise HTTPException(status_code=409, detail='This chat is still working. Try again when it finishes.')
-    changes = body.model_dump(exclude_unset=True)
     if 'title' in changes:
         session.title = (changes['title'] or '').strip() or None
     if changes.get('pinned') is not None:
         session.pinned = bool(changes['pinned'])
     if changes.get('archived') is not None:
         session.archived = bool(changes['archived'])
+    stop_recording = changes.get('record') is False and bool(session.record)
+    if changes.get('record') is not None:
+        session.record = bool(changes['record'])
+        if not session.record:
+            session.record_whole_screen = False
     await session.save()
+    if stop_recording:
+        from cognitrix import recordings
+        await recordings.turned_off(str(session.id))
     return _session_summary(session)
 
 
@@ -1309,6 +1340,7 @@ async def _agent_chat_rows(agent_id: str, ctx: AuthContext) -> list[dict[str, An
             'renamed': bool(row.custom_title),
             'pinned': row.pinned,
             'archived': row.archived,
+            'record': row.record,
             'datetime': row.started,
             'updated_at': row.changed,
             'started_at': None,

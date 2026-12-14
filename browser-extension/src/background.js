@@ -4,8 +4,9 @@
 // the browser is linked (agents can work in tabs whenever it is open), so
 // an agent's calls can reach the tab driver.
 
-import { handleCall, handleMessage, isShared, releaseAll, setStopHandler, settingsChanged, shareTab, forgetTabs } from './driver.js';
+import { badge, handleCall, handleMessage, isShared, recordCheck, releaseAll, setStopHandler, settingsChanged, shareTab, forgetTabs } from './driver.js';
 import { keepConnected, reportOnce } from './lib/socket.js';
+import * as recorder from './recorder.js';
 import { linked, load, setIntent } from './lib/store.js';
 
 const version = chrome.runtime.getManifest().version;
@@ -145,9 +146,18 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 });
 
-// The side panel shares a tab with the agent, or takes it back.
+// Recording the agent's tabs (src/recorder.js): the page check gates frames, and the badge shows it.
+recorder.setup({ checker: recordCheck, badge });
+recorder.init();
+
+// The side panel shares a tab with the agent, or takes it back. The offscreen recorder hands
+// over chunks, and the panel's Stop ends a recording.
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
-  if (sender.id !== chrome.runtime.id || !message || typeof message.tabId !== 'number') return false;
+  if (sender.id !== chrome.runtime.id || !message) return false;
+  if (typeof message.type === 'string' && message.type.startsWith('rec-') && message.target !== 'offscreen') {
+    return recorder.onMessage(message, respond);
+  }
+  if (typeof message.tabId !== 'number') return false;
   if (message.type === 'share-tab') shareTab(message.tabId, Boolean(message.on), String(message.chat || '')).then(() => respond(true));
   else if (message.type === 'is-shared') isShared(message.tabId).then(respond);
   else return false;
