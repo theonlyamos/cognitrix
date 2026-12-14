@@ -7,6 +7,7 @@ import {
   type SandboxDesktop, type SandboxStatus, type TaughtStep,
 } from '@/lib/sandbox';
 import { TeachLive, TeachReview } from '@/components/TeachTask';
+import { usePageVisible } from '@/hooks/usePageVisible';
 import { tr } from '@/lib/i18n';
 
 interface PanelAgent {
@@ -43,7 +44,11 @@ export function ComputerPanel({
   const [status, setStatus] = useState<SandboxStatus | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [error, setError] = useState('');
+  const [panelIdlePaused, setPanelIdlePaused] = useState(false);
   const pageVisible = usePageVisible();
+  // Stays false on tab return or idle resume until sandboxStatus() refreshes, so openViewer
+  // never races a sleeping or stopped sandbox.
+  const [statusVerified, setStatusVerified] = useState(pageVisible);
 
   const load = useCallback(async () => {
     try {
@@ -54,11 +59,20 @@ export function ComputerPanel({
   }, []);
 
   useEffect(() => {
-    if (!pageVisible) return;
-    void load();
+    if (!pageVisible || panelIdlePaused) {
+      setStatusVerified(false);
+      return;
+    }
+    let live = true;
+    void load().finally(() => {
+      if (live) setStatusVerified(true);
+    });
     const timer = window.setInterval(() => void load(), 4000);
-    return () => window.clearInterval(timer);
-  }, [load, pageVisible]);
+    return () => {
+      live = false;
+      window.clearInterval(timer);
+    };
+  }, [load, pageVisible, panelIdlePaused]);
 
   const desktops = useMemo(() => status?.desktops ?? [], [status]);
   const focusName = focusDesktop || (focusAgentId ? desktopName(focusAgentId) : null);
@@ -90,6 +104,10 @@ export function ComputerPanel({
     ?? agents.find((a) => desktopName(a.id) === d.name)?.name ?? (d.name === 'main' ? 'Shared' : d.name);
   const agentIdOf = (d: SandboxDesktop) => desktopAgents?.[d.name] ?? agents.find((a) => desktopName(a.id) === d.name)?.id ?? null;
   const current = desktops.find((d) => d.name === selected) ?? null;
+  const currentName = current?.name ?? null;
+  useEffect(() => {
+    setPanelIdlePaused(false);
+  }, [currentName]);
   // The chosen desktop has stopped (or never started): say so, and offer the others.
   const gone = chosen && !!selected && !!status && !current;
 
@@ -228,6 +246,8 @@ export function ComputerPanel({
             agentId={agentIdOf(current)}
             onChange={load}
             onControl={onControl}
+            onIdlePauseChange={setPanelIdlePaused}
+            pageVisible={pageVisible && statusVerified}
             takeOverNow={takeOverName === current.name ? takeOverRequest?.at ?? null : null}
             onTakeOverStarted={onTakeOverStarted}
             panelRef={rootRef}
@@ -273,19 +293,6 @@ const iconButtonClass = 'inline-flex h-9 w-9 flex-none items-center justify-cent
 function isPhone() {
   return typeof window !== 'undefined'
     && !!window.matchMedia?.('(max-width: 767px), (orientation: landscape) and (max-height: 500px)').matches;
-}
-
-/** Whether the browser tab is currently visible. */
-function usePageVisible(): boolean {
-  const [visible, setVisible] = useState(() => (typeof document === 'undefined' ? true : !document.hidden));
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    const sync = () => setVisible(!document.hidden);
-    sync();
-    document.addEventListener('visibilitychange', sync);
-    return () => document.removeEventListener('visibilitychange', sync);
-  }, []);
-  return visible;
 }
 
 /** Whether `ref` is the element shown full screen right now. */
@@ -348,7 +355,7 @@ type View = 'docked' | 'expanded' | 'fullscreen';
 
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
 
-function DesktopScreen({ desktop, agentName, agentId, onChange, onControl, takeOverNow, onTakeOverStarted, panelRef, idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS, view, leading, trailing }: {
+function DesktopScreen({ desktop, agentName, agentId, onChange, onControl, onIdlePauseChange, pageVisible, takeOverNow, onTakeOverStarted, panelRef, idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS, view, leading, trailing }: {
   desktop: SandboxDesktop;
   agentName: string;
   agentId?: string | null;
@@ -358,9 +365,13 @@ function DesktopScreen({ desktop, agentName, agentId, onChange, onControl, takeO
   onTakeOverStarted?: () => void;
   /** Told whether you have control, so the panel leaves Esc to the desktop. */
   onControl?: (held: boolean) => void;
+  /** Told whether view-only idle pause is active, so the panel stops polling status while idle. */
+  onIdlePauseChange?: (paused: boolean) => void;
+  /** Whether the tab is visible and status has refreshed after tab return. */
+  pageVisible: boolean;
   /** Outer panel element used to observe user activity for view-only idle pause. */
   panelRef?: React.RefObject<HTMLElement>;
-  /** View-only idle pause timeout in ms (defaults to 5 minutes). */
+  /** View-only idle pause timeout in ms (defaults to 5 minutes; non-finite or <= 0 disables it). */
   idleTimeoutMs?: number;
   view: View;
   /** Expanded: the panel's own controls, put in this desktop's one bar. */
@@ -381,17 +392,21 @@ function DesktopScreen({ desktop, agentName, agentId, onChange, onControl, takeO
   const [teaching, setTeaching] = useState(false);
   const [taught, setTaught] = useState<TaughtStep[] | null>(null);
   const [idlePaused, setIdlePaused] = useState(false);
-  const pageVisible = usePageVisible();
 
   const heldByYou = control !== null;
   const interactive = heldByYou || teaching;
+  const effectiveIdlePaused = !interactive && idlePaused;
+  useEffect(() => {
+    onIdlePauseChange?.(effectiveIdlePaused);
+    return () => onIdlePauseChange?.(false);
+  }, [effectiveIdlePaused, onIdlePauseChange]);
   const shouldPause = !interactive && (idlePaused || !pageVisible);
   const [state, setState] = useState<'connecting' | 'live' | 'closed' | 'paused'>(() => (shouldPause ? 'paused' : 'connecting'));
 
   // Pause view-only connections after a period of inactivity on the panel so
   // hosted sandboxes can sleep cleanly when nobody is watching.
   useEffect(() => {
-    if (interactive || idlePaused || !pageVisible) return;
+    if (interactive || idlePaused || !pageVisible || !Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) return;
     const container = panelRef?.current ?? containerRef.current;
     if (!container) return;
     let lastActivity = Date.now();
@@ -440,7 +455,12 @@ function DesktopScreen({ desktop, agentName, agentId, onChange, onControl, takeO
         rfb.viewOnly = !control;
         rfb.scaleViewport = true;
         rfb.background = 'transparent';
-        rfb.addEventListener('connect', () => { if (!cancelled) setState('live'); });
+        rfb.addEventListener('connect', () => {
+          if (!cancelled) {
+            setError('');
+            setState('live');
+          }
+        });
         rfb.addEventListener('disconnect', () => { if (!cancelled) setState('closed'); });
       } catch (err) {
         if (!cancelled) {
@@ -555,7 +575,16 @@ function DesktopScreen({ desktop, agentName, agentId, onChange, onControl, takeO
   const actions = (
     <>
       {state === 'closed' && (
-        <button type="button" className={quietButtonClass} onClick={() => setAttempt((n) => n + 1)}>{tr('ui.computerPanel.reconnect')}</button>
+        <button
+          type="button"
+          className={quietButtonClass}
+          onClick={() => {
+            setError('');
+            setAttempt((n) => n + 1);
+          }}
+        >
+          {tr('ui.computerPanel.reconnect')}
+        </button>
       )}
       {teaching ? (
         <>
@@ -623,7 +652,7 @@ function DesktopScreen({ desktop, agentName, agentId, onChange, onControl, takeO
             role="status"
             className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-panel/85 p-4 text-center backdrop-blur-sm"
           >
-            <p className="text-[12.5px] font-medium text-fg">Preview paused while idle</p>
+            <p className="text-[12.5px] font-medium text-fg">{tr('ui.computerPanel.previewPausedWhileIdle')}</p>
             <button
               type="button"
               className={primaryButtonClass}
@@ -632,7 +661,7 @@ function DesktopScreen({ desktop, agentName, agentId, onChange, onControl, takeO
                 setIdlePaused(false);
               }}
             >
-              Resume
+              {tr('ui.computerPanel.resume')}
             </button>
           </div>
         )}

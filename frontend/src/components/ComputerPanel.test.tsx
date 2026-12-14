@@ -330,13 +330,14 @@ describe('ComputerPanel', () => {
     await waitFor(() => expect(rfb.made.length).toBe(2));
   });
 
-  it('pauses view-only RFB after idle timeout, resets on panel activity, and resumes on click', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
+  it('pauses view-only RFB after idle timeout, stops 4s polling while idlePaused, resets on panel activity, and resumes on click', async () => {
+    vi.useFakeTimers();
     lib.sandboxStatus.mockResolvedValue({
       enabled: true, running: true, desktops: [{ name: 'a1', display: ':1', held_by: null, running: true }],
     });
     render(<ComputerPanel agents={agents} focusAgentId="A1" idleTimeoutMs={1000} onClose={() => {}} />);
-    await waitFor(() => expect(rfb.made.length).toBe(1));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+    expect(rfb.made.length).toBe(1);
     const panel = screen.getByRole('region', { name: "Agents' computer" });
 
     // Activity on the panel keeps the preview alive past the original deadline.
@@ -351,15 +352,135 @@ describe('ComputerPanel', () => {
     expect(screen.getByText('Preview paused while idle')).toBeInTheDocument();
     const resumeBtn = screen.getByRole('button', { name: 'Resume' });
 
-    // Tab visibility changes while idle-paused must not auto-reconnect.
+    // 4s status polling must stop while idlePaused.
+    const statusCallsWhenPaused = lib.sandboxStatus.mock.calls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(12000); });
+    expect(lib.sandboxStatus).toHaveBeenCalledTimes(statusCallsWhenPaused);
+
+    // Tab visibility changes while idle-paused must not auto-reconnect or poll.
     act(() => { setDocumentHidden(true); });
     act(() => { setDocumentHidden(false); });
+    await act(async () => { await Promise.resolve(); });
     expect(rfb.made.length).toBe(1);
+    expect(lib.sandboxStatus).toHaveBeenCalledTimes(statusCallsWhenPaused);
     expect(screen.getByText('Preview paused while idle')).toBeInTheDocument();
 
+    // Resume refreshes status first; openViewer waits for it.
+    let resolveStatus!: (val: unknown) => void;
+    lib.sandboxStatus.mockImplementationOnce(() => new Promise((r) => { resolveStatus = r; }));
+    const viewerCalls = lib.openViewer.mock.calls.length;
     fireEvent.click(resumeBtn);
     expect(screen.queryByText('Preview paused while idle')).not.toBeInTheDocument();
-    await waitFor(() => expect(rfb.made.length).toBe(2));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+    expect(lib.sandboxStatus.mock.calls.length).toBeGreaterThan(statusCallsWhenPaused);
+    expect(lib.openViewer).toHaveBeenCalledTimes(viewerCalls);
+    expect(rfb.made.length).toBe(1);
+    await act(async () => {
+      resolveStatus({ enabled: true, running: true, desktops: [{ name: 'a1', display: ':1', held_by: null, running: true }] });
+      await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    });
+    expect(rfb.made.length).toBe(2);
+  });
+
+  it('refreshes sandboxStatus before calling openViewer on tab return and skips openViewer if asleep', async () => {
+    let resolveStatus!: (val: unknown) => void;
+    lib.sandboxStatus
+      .mockResolvedValueOnce({
+        enabled: true, running: true, desktops: [{ name: 'a1', display: ':1', held_by: null, running: true }],
+      })
+      .mockImplementationOnce(() => new Promise((r) => { resolveStatus = r; }));
+
+    render(<ComputerPanel agents={agents} focusAgentId="A1" onClose={() => {}} />);
+    await waitFor(() => expect(rfb.made.length).toBe(1));
+    expect(lib.openViewer).toHaveBeenCalledTimes(1);
+
+    act(() => { setDocumentHidden(true); });
+    expect(rfb.made[0].disconnect).toHaveBeenCalledTimes(1);
+
+    // Returning to the tab triggers sandboxStatus first; openViewer must wait for it.
+    act(() => { setDocumentHidden(false); });
+    await waitFor(() => expect(lib.sandboxStatus).toHaveBeenCalledTimes(2));
+    expect(lib.openViewer).toHaveBeenCalledTimes(1);
+
+    // Sandbox went asleep while hidden: openViewer must NOT be called.
+    await act(async () => {
+      resolveStatus({ enabled: true, running: false, desktops: [], host: 'fly', asleep: true });
+    });
+    expect(await screen.findByText(/asleep because nobody used it/)).toBeInTheDocument();
+    expect(lib.openViewer).toHaveBeenCalledTimes(1);
+  });
+
+  it('resumes idle pause after hand-back', async () => {
+    vi.useFakeTimers();
+    lib.sandboxStatus.mockResolvedValue({
+      enabled: true, running: true, desktops: [{ name: 'a1', display: ':1', held_by: null, running: true }],
+    });
+    lib.takeOver.mockResolvedValue('full');
+    render(<ComputerPanel agents={agents} focusAgentId="A1" idleTimeoutMs={500} onClose={() => {}} />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+    expect(rfb.made.length).toBe(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Take over' }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+    expect(rfb.made.length).toBe(2);
+
+    // While in control, waiting past idleTimeoutMs stays connected.
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(screen.queryByText('Preview paused while idle')).not.toBeInTheDocument();
+
+    // After handing back, view-only idle pause restarts and pauses after idleTimeoutMs.
+    fireEvent.click(screen.getByRole('button', { name: 'Hand back' }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+    expect(rfb.made.length).toBe(3);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    expect(rfb.made[2].disconnect).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Preview paused while idle')).toBeInTheDocument();
+  });
+
+  it('cancels an in-flight openViewer when hidden before it resolves', async () => {
+    let resolveViewer!: (val: { url: string; password: string }) => void;
+    lib.sandboxStatus.mockResolvedValue({
+      enabled: true, running: true, desktops: [{ name: 'a1', display: ':1', held_by: null, running: true }],
+    });
+    lib.openViewer.mockImplementationOnce(() => new Promise((r) => { resolveViewer = r; }));
+
+    render(<ComputerPanel agents={agents} focusAgentId="A1" onClose={() => {}} />);
+    await waitFor(() => expect(lib.openViewer).toHaveBeenCalledTimes(1));
+    expect(rfb.made.length).toBe(0);
+
+    // Hide the tab while openViewer is still in flight.
+    act(() => { setDocumentHidden(true); });
+    await act(async () => {
+      resolveViewer({ url: 'ws://x/screen?ticket=late', password: 'view' });
+      await Promise.resolve();
+    });
+    expect(rfb.made.length).toBe(0);
+  });
+
+  it('clears stale errors on Reconnect and on connect, and treats non-finite idleTimeoutMs as disabled', async () => {
+    vi.useFakeTimers();
+    lib.sandboxStatus.mockResolvedValue({
+      enabled: true, running: true, desktops: [{ name: 'a1', display: ':1', held_by: null, running: true }],
+    });
+    lib.openViewer.mockRejectedValueOnce(new Error('temporary glitch'));
+
+    render(<ComputerPanel agents={agents} focusAgentId="A1" idleTimeoutMs={Number.POSITIVE_INFINITY} onClose={() => {}} />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+    expect(screen.getByRole('alert')).toHaveTextContent("Couldn't open the screen.");
+
+    // Clicking Reconnect immediately clears the stale error and reconnects.
+    fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+    expect(rfb.made.length).toBe(1);
+    act(() => { rfb.made[0].dispatchEvent(new Event('connect')); });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    // Non-finite idleTimeoutMs disables idle pause.
+    await act(async () => { await vi.advanceTimersByTimeAsync(10 * 60 * 1000); });
+    expect(screen.queryByText('Preview paused while idle')).not.toBeInTheDocument();
+    expect(rfb.made[0].disconnect).not.toHaveBeenCalled();
   });
 
   it('clears idle pause automatically when clicking Take over and stays connected while in control', async () => {

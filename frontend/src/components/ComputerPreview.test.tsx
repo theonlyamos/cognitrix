@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { ComputerPreview } from './ComputerPreview';
 
 const lib = vi.hoisted(() => ({
@@ -89,7 +89,7 @@ describe('ComputerPreview', () => {
 
     act(() => { setDocumentHidden(true); });
     expect(rfb.made[0].disconnect).toHaveBeenCalledTimes(1);
-    expect(screen.getByText('Paused')).toBeInTheDocument();
+    expect(screen.getByText('PAUSED')).toBeInTheDocument();
 
     await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
     expect(lib.openViewer).toHaveBeenCalledTimes(1);
@@ -102,7 +102,7 @@ describe('ComputerPreview', () => {
     expect(screen.getByText('LIVE')).toBeInTheDocument();
   });
 
-  it('cancels any pending 5s reconnect timeout when hidden and does not open viewer while hidden', async () => {
+  it('cancels any pending reconnect timeout when hidden and does not open viewer while hidden', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     render(<ComputerPreview desktop="a1" label="Researcher" onOpen={() => {}} />);
     await waitFor(() => expect(rfb.made.length).toBe(1));
@@ -112,7 +112,7 @@ describe('ComputerPreview', () => {
 
     await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
     act(() => { setDocumentHidden(true); });
-    expect(screen.getByText('Paused')).toBeInTheDocument();
+    expect(screen.getByText('PAUSED')).toBeInTheDocument();
 
     await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
     expect(lib.openViewer).toHaveBeenCalledTimes(1);
@@ -124,7 +124,7 @@ describe('ComputerPreview', () => {
   it('does not call openViewer when mounted while document is hidden', async () => {
     Object.defineProperty(document, 'hidden', { configurable: true, value: true });
     render(<ComputerPreview desktop="a1" label="Researcher" onOpen={() => {}} />);
-    expect(screen.getByText('Paused')).toBeInTheDocument();
+    expect(screen.getByText('PAUSED')).toBeInTheDocument();
     expect(lib.openViewer).not.toHaveBeenCalled();
 
     act(() => { setDocumentHidden(false); });
@@ -136,7 +136,7 @@ describe('ComputerPreview', () => {
     const io = installControllableIntersectionObserver();
     try {
       render(<ComputerPreview desktop="a1" label="Researcher" onOpen={() => {}} />);
-      expect(screen.getByText('Paused')).toBeInTheDocument();
+      expect(screen.getByText('PAUSED')).toBeInTheDocument();
       expect(lib.openViewer).not.toHaveBeenCalled();
 
       act(() => { io.setIntersecting(true); });
@@ -146,7 +146,7 @@ describe('ComputerPreview', () => {
 
       act(() => { io.setIntersecting(false); });
       expect(rfb.made[0].disconnect).toHaveBeenCalledTimes(1);
-      expect(screen.getByText('Paused')).toBeInTheDocument();
+      expect(screen.getByText('PAUSED')).toBeInTheDocument();
 
       // Visibility changes while still offscreen must not trigger a reconnect.
       act(() => { setDocumentHidden(true); });
@@ -159,5 +159,56 @@ describe('ComputerPreview', () => {
     } finally {
       io.uninstall();
     }
+  });
+
+  it('pauses after idleTimeoutMs and resets the timer on preview activity', async () => {
+    vi.useFakeTimers();
+    const { container } = render(<ComputerPreview desktop="a1" label="Researcher" idleTimeoutMs={1000} onOpen={() => {}} />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(rfb.made.length).toBe(1);
+    act(() => { rfb.made[0].dispatchEvent(new Event('connect')); });
+    expect(screen.getByText('LIVE')).toBeInTheDocument();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    fireEvent.pointerMove(container.firstElementChild!);
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    expect(rfb.made[0].disconnect).not.toHaveBeenCalled();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(rfb.made[0].disconnect).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('PAUSED')).toBeInTheDocument();
+  });
+
+  it('uses capped exponential backoff on repeated failures and stops retrying after cap', async () => {
+    vi.useFakeTimers();
+    lib.openViewer.mockRejectedValue(new Error('offline'));
+
+    render(<ComputerPreview desktop="a1" label="Researcher" idleTimeoutMs={Number.POSITIVE_INFINITY} onOpen={() => {}} />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(lib.openViewer).toHaveBeenCalledTimes(1);
+
+    // Retry delays: 5s, 10s, 20s, 40s, 60s.
+    await act(async () => { await vi.advanceTimersByTimeAsync(4999); });
+    expect(lib.openViewer).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(lib.openViewer).toHaveBeenCalledTimes(2);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(9999); });
+    expect(lib.openViewer).toHaveBeenCalledTimes(2);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(lib.openViewer).toHaveBeenCalledTimes(3);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
+    expect(lib.openViewer).toHaveBeenCalledTimes(4);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(40_000); });
+    expect(lib.openViewer).toHaveBeenCalledTimes(5);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(lib.openViewer).toHaveBeenCalledTimes(6);
+
+    // After cap is reached, no further retries run forever.
+    await act(async () => { await vi.advanceTimersByTimeAsync(300_000); });
+    expect(lib.openViewer).toHaveBeenCalledTimes(6);
   });
 });
