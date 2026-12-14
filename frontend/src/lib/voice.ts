@@ -39,8 +39,9 @@ export async function saveVoiceSettings(update: VoiceSettingsUpdate): Promise<Vo
 }
 
 export async function transcribeAudio(audio: Blob, signal?: AbortSignal): Promise<string> {
+  const contentType = (audio.type || 'audio/wav').split(';')[0].trim() || 'audio/wav';
   const res = await api.post<{ text: string }>('/audio/transcriptions', audio, {
-    headers: { 'Content-Type': audio.type || 'audio/wav' },
+    headers: { 'Content-Type': contentType },
     signal,
     timeout: 180_000,
   });

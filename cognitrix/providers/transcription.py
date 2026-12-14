@@ -224,8 +224,12 @@ def check_audio(audio: bytes) -> WavInfo | None:
 
 # ------------------------------------------------------------------ providers
 
+def _normalize_mime(mime: str | None) -> str:
+    return (mime or '').split(';', 1)[0].strip().lower() or 'audio/wav'
+
+
 def _extension(mime: str) -> str:
-    mime = (mime or '').split(';')[0].strip().lower()
+    mime = (mime or '').split(';', 1)[0].strip().lower()
     return {
         'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/wave': 'wav',
         'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/mpeg': 'mp3',
@@ -421,6 +425,7 @@ async def transcribe(
     hints: list[str] | None = None,
 ) -> str:
     """Turn a recording into text with ``provider``. Raises TranscriptionError."""
+    mime = _normalize_mime(mime)
     return ' '.join((await _run(audio, mime=mime, provider=provider, model=model, api_key=api_key,
                                 language=language, hints=hints)).split())
 
@@ -433,6 +438,7 @@ async def transcribe_speakers(audio: bytes, *, mime: str, provider: str, model: 
                               language: str | None = None, hints: list[str] | None = None) -> str:
     """Text with a 'Speaker N:' line per turn. Raises TranscriptionError,
     also for a provider that can't tell speakers apart."""
+    mime = _normalize_mime(mime)
     if provider not in SPEAKER_PROVIDERS:
         label = VOICE_PROVIDERS[provider].label if provider in VOICE_PROVIDERS else provider
         raise TranscriptionError(f"{label} can't tell speakers apart.", 400)
@@ -443,6 +449,7 @@ async def transcribe_speakers(audio: bytes, *, mime: str, provider: str, model: 
 
 async def _run(audio: bytes, *, mime: str, provider: str, model: str, api_key: str, language: str | None,
                hints: list[str] | None, speakers: bool = False) -> str:
+    mime = _normalize_mime(mime)
     if provider not in VOICE_PROVIDERS:
         raise TranscriptionError(f"Unknown voice provider '{provider}'.", 400)
     if not api_key:

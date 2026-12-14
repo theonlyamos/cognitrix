@@ -36,6 +36,7 @@ export function useVoiceInput({
     maxSeconds: settings?.max_seconds ?? 600,
     onLimit: () => stopRef.current(),
     onBlock,
+    preferCompressed: settings?.effective.provider !== 'google',
   });
 
   useEffect(() => {
@@ -58,7 +59,7 @@ export function useVoiceInput({
       return;
     }
     try {
-      await recorder.start();
+      await recorder.start({ preferCompressed: current?.effective.provider !== 'google' });
     } catch (err) {
       setError(micErrorMessage(err));
     }
