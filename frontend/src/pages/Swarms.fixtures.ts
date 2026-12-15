@@ -2,7 +2,10 @@
 import type { Swarm } from '@/lib/swarms';
 import type { SwarmOverview } from './Swarms';
 
-const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+/** The fixtures' "now": tests that show times freeze the clock here. */
+export const NOW = Date.parse('2026-12-15T12:00:00Z');
+
+const ago = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
 
 const ledger = (o: Partial<SwarmOverview['swarms'][number]['ledger']>) => ({
   total: 0, queued: 0, running: 0, reviewing: 0, done: 0, failed: 0, stopped: 0,

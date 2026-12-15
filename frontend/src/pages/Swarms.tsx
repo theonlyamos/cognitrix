@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, Bot, ListChecks, MessagesSquare, Network, Settings2, Square } from 'lucide-react';
 import { api, errorMessage } from '@/lib/api';
@@ -10,7 +10,7 @@ import { ErrorState, FilterChips, ListSearch, LoadingState, PageHeader } from '@
 import { ENDED, costLabel, tokensLabel, type PlanChange, type Swarm, type SwarmWorker, type WorkerStatus } from '@/lib/swarms';
 import { modelName, parseServerTime, relativeTime, tookWords } from '@/lib/plain';
 import { cn } from '@/lib/utils';
-import { tr } from '@/lib/i18n';
+import { tr, trn } from '@/lib/i18n';
 
 /** One swarm as the list shows it (GET /swarms/overview). */
 export interface SwarmRow {
@@ -72,16 +72,75 @@ const workerWord = (status: string): string => ({
   done: tr('ui.swarms.done'), failed: tr('ui.swarms.failed'), stopped: tr('ui.swarms.stopped'),
 } as Record<string, string>)[status] ?? status;
 
-function seconds(from: string, to: string): number {
+/** Seconds from `from` to `to`; only something still running counts up to now when `to` is missing. */
+function seconds(from: string, to: string, running: boolean): number {
   const a = parseServerTime(from);
   if (!a) return 0;
-  const b = parseServerTime(to) ?? new Date();
+  const b = parseServerTime(to) ?? (running ? new Date() : null);
+  if (!b) return 0;
   return Math.max(0, (b.getTime() - a.getTime()) / 1000);
 }
 
-/** The tokens a swarm may still spend: the budget counts cache reads and other models at the lead's price. */
+/** The share of its budget a swarm has spent (above 1 once past it): the budget counts cache reads and other models at the lead's price. */
 function budgetShare(l: Ledger): number {
-  return l.token_budget ? Math.min(1, (l.budget_tokens || l.tokens) / l.token_budget) : 0;
+  return l.token_budget ? (l.budget_tokens || l.tokens) / l.token_budget : 0;
+}
+
+// Segments of the API's own routes under /swarms/: never a swarm id.
+const RESERVED_IDS = ['overview', 'settings', 'models', 'stop-all'];
+
+/** Whether `id` (from ?open=) can name a swarm without reaching another route. */
+function isSwarmId(id: string): boolean {
+  return id.length > 0 && !RESERVED_IDS.includes(id) && !id.includes('..') && !/[/\\?#\s]/.test(id);
+}
+
+type Refetch = (opts?: { silent?: boolean }) => Promise<void>;
+
+/**
+ * Looks again `every` ms after the last look finished (never two at once),
+ * pauses while the tab is hidden and looks at once when it comes back.
+ * `every` null: no polling.
+ */
+function usePolling(refetch: Refetch, every: number | null) {
+  useEffect(() => {
+    if (every === null) return;
+    let timer: number | undefined;
+    let inFlight = false;
+    let cancelled = false;
+    const schedule = () => {
+      window.clearTimeout(timer);
+      if (!cancelled && !document.hidden) timer = window.setTimeout(run, every);
+    };
+    const run = () => {
+      if (cancelled || inFlight || document.hidden) return;
+      inFlight = true;
+      void refetch({ silent: true }).finally(() => {
+        inFlight = false;
+        schedule();
+      });
+    };
+    const onVisibility = () => {
+      window.clearTimeout(timer);
+      if (!document.hidden) run();
+    };
+    schedule();
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [refetch, every]);
+}
+
+/** A failed refresh while older data is still on screen. */
+function StaleBanner({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <div role="alert" className="flex items-center gap-2 rounded-[10px] border border-warn/40 bg-warn/5 px-3 py-1.5 text-[12px] text-warn-ink">
+      <span className="min-w-0 flex-1 truncate" title={message}>{tr('ui.swarms.couldNotRefreshError', { error: message })}</span>
+      <button type="button" onClick={onRetry} className={small}>{tr('ui.swarms.retry')}</button>
+    </div>
+  );
 }
 
 function Pill({ label, tone }: { label: string; tone: string }) {
@@ -101,19 +160,25 @@ function StateBar({ l, className }: { l: Ledger; className?: string }) {
   );
 }
 
-/** "used / of" with a bar; warns from 80 %. */
+/**
+ * "used / of" with a bar. Amber from 80 % (at its cap a helper is asked to
+ * wrap up), red only once past it. The text shows the real share, over 100 %
+ * too; only the bar stops at full.
+ */
 function Meter({ used, of, label }: { used: number; of: number; label: string }) {
-  const share = of ? Math.min(1, used / of) : 0;
+  const share = of > 0 ? used / of : 0;
+  const percent = `${Math.round(share * 100)}%`;
   return (
     <div className="min-w-0">
       <div className="flex items-baseline justify-between gap-2 font-mono text-[11px] text-fg-dim">
         <span className="truncate">{label}</span>
-        <span className="flex-none">{of ? `${Math.round(share * 100)}%` : ''}</span>
+        <span className={cn('flex-none', share > 1 && 'text-danger-ink')}>{of > 0 ? percent : ''}</span>
       </div>
       <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-panel-2" role="meter" aria-label={label}
-        aria-valuemin={0} aria-valuemax={of || used || 1} aria-valuenow={used}>
-        <div className={cn('h-full rounded-full', share >= 1 ? 'bg-danger' : share >= 0.8 ? 'bg-warn' : 'bg-accent')}
-          style={{ width: `${of ? share * 100 : 0}%` }} />
+        aria-valuemin={0} aria-valuemax={Math.max(of, used, 1)} aria-valuenow={Math.max(0, used)}
+        aria-valuetext={of > 0 ? percent : undefined}>
+        <div className={cn('h-full rounded-full', share > 1 ? 'bg-danger' : share >= 0.8 ? 'bg-warn' : 'bg-accent')}
+          style={{ width: `${Math.min(1, Math.max(0, share)) * 100}%` }} />
       </div>
     </div>
   );
@@ -138,20 +203,23 @@ export default function Swarms() {
   const [query, setQuery] = useState('');
   const [notice, setNotice] = useState('');
   const [stopping, setStopping] = useState(false);
+  const [confirmStop, setConfirmStop] = useState(false);
+  // Bumped after Stop all so the open job shows it at once.
+  const [refreshTick, setRefreshTick] = useState(0);
   const rows = useMemo(() => data?.swarms ?? [], [data]);
   const anyActive = rows.some(isActive);
 
   // Running swarms change by the second; a quiet page looks again now and then.
-  useEffect(() => {
-    const timer = window.setInterval(() => refetch({ silent: true }), anyActive ? 3000 : 20000);
-    return () => window.clearInterval(timer);
-  }, [anyActive, refetch]);
+  usePolling(refetch, anyActive ? 3000 : 20000);
 
-  // The first visit shows everything when nothing is running.
-  const [picked, setPicked] = useState(false);
+  // The first load shows everything when nothing is running. Only the first:
+  // later polls must not move the person off the filter they are looking at.
+  const defaulted = useRef(false);
   useEffect(() => {
-    if (!picked && data && !anyActive && rows.length) setFilter('all');
-  }, [picked, data, anyActive, rows.length]);
+    if (defaulted.current || !data) return;
+    defaulted.current = true;
+    if (!rows.some(isActive) && rows.length) setFilter('all');
+  }, [data, rows]);
 
   const select = (id: string | null) => {
     const next = new URLSearchParams(params);
@@ -167,11 +235,13 @@ export default function Swarms() {
   const limits = data?.limits;
 
   const stopEverything = async () => {
+    setConfirmStop(false);
     setStopping(true);
     setNotice('');
     try {
       const { data: res } = await api.post<{ stopped: number }>('/swarms/stop-all');
-      setNotice(res.stopped === 1 ? tr('ui.swarms.stopped1Job') : tr('ui.swarms.stoppedStoppedJobs', { stopped: res.stopped }));
+      setNotice(trn(res.stopped, 'ui.swarms.stoppedJobs_one', 'ui.swarms.stoppedJobs_other'));
+      setRefreshTick((t) => t + 1);
       await refetch({ silent: true });
     } catch (e) {
       setNotice(errorMessage(e, tr('ui.swarms.couldNotStopThemTry')));
@@ -183,13 +253,22 @@ export default function Swarms() {
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-bg text-fg">
       <PageHeader title={tr('ui.swarms.helpers')} subtitle={tr('ui.swarms.everyJobYourAgentsSplit')}>
-        {(now?.running_swarms ?? 0) > 0 && (
-          <Button type="button" size="sm" variant="outline" disabled={stopping} onClick={() => void stopEverything()}
+        {(now?.running_swarms ?? 0) > 0 && (confirmStop ? (
+          <div role="group" aria-label={tr('ui.swarms.stopEveryRunningJob')} className="flex items-center gap-1.5">
+            <span className="hidden text-[12.5px] text-fg-dim sm:inline">{tr('ui.swarms.stopEveryRunningJob')}</span>
+            <Button type="button" size="sm" variant="outline" disabled={stopping} onClick={() => void stopEverything()}
+              className="border-danger/40 text-danger-ink hover:bg-danger/10">
+              {tr('ui.swarms.yesStopAll')}
+            </Button>
+            <Button type="button" size="sm" variant="outline" onClick={() => setConfirmStop(false)}>{tr('ui.swarms.cancel')}</Button>
+          </div>
+        ) : (
+          <Button type="button" size="sm" variant="outline" disabled={stopping} onClick={() => setConfirmStop(true)}
             className="border-danger/40 text-danger-ink hover:bg-danger/10">
             <Square size={13} aria-hidden className="mr-1.5" /><span className="hidden sm:inline">{tr('ui.swarms.stopAllRunning')}</span><span className="sm:hidden">{tr('ui.swarms.stopAll')}</span>
           </Button>
-        )}
-        <Link to="/settings/swarms" aria-label={tr('ui.swarms.helperLimits')} title={tr('ui.swarms.helperLimits')}
+        ))}
+        <Link to="/settings/usage#helpers" aria-label={tr('ui.swarms.helperLimits')} title={tr('ui.swarms.helperLimits')}
           className="flex h-10 w-10 items-center justify-center rounded-lg text-fg-dim hover:bg-panel-2 hover:text-fg md:h-8 md:w-8">
           <Settings2 size={17} aria-hidden />
         </Link>
@@ -203,15 +282,16 @@ export default function Swarms() {
           <div className={cn('min-h-0 w-full flex-col overflow-y-auto md:flex md:w-[380px] md:flex-none md:border-r md:border-line lg:w-[420px]', open ? 'hidden' : 'flex')}>
             {now && limits && (
               <div className="grid grid-cols-2 gap-2 px-3 pt-3">
-                <Stat label={tr('ui.swarms.helpersWorking')} value={`${now.working} / ${limits.per_person}`} hint={now.waiting ? tr('ui.swarms.waitingWaitingForASlot', { waiting: now.waiting }) : tr('ui.swarms.noneWaiting')}>
+                <Stat label={tr('ui.swarms.helpersWorking')} value={`${now.working} / ${limits.per_person}`} hint={now.waiting ? trn(now.waiting, 'ui.swarms.waitingForASlot_one', 'ui.swarms.waitingForASlot_other') : tr('ui.swarms.noneWaiting')}>
                   <Meter used={now.working} of={limits.per_person} label={tr('ui.swarms.yourSlotsInUse')} />
                 </Stat>
                 <Stat label={tr('ui.swarms.runningJobs')} value={String(now.running_swarms)}
-                  hint={[tokensLabel(now.tokens) + ' tokens', costLabel(now.cost)].filter(Boolean).join(' · ')} />
+                  hint={[tr('ui.swarms.kenslabelTokens', { kensLabel: tokensLabel(now.tokens) }), costLabel(now.cost)].filter(Boolean).join(' · ')} />
               </div>
             )}
             <div className="flex flex-col gap-2 px-3 pb-2 pt-3">
-              <FilterChips label={tr('ui.swarms.show')} value={filter} onChange={(f) => { setPicked(true); setFilter(f); }} options={[
+              {error && data && <StaleBanner message={error} onRetry={() => void refetch({ silent: true })} />}
+              <FilterChips label={tr('ui.swarms.show')} value={filter} onChange={setFilter} options={[
                 { id: 'active', label: tr('ui.swarms.active'), count: counts.active },
                 { id: 'finished', label: tr('ui.swarms.finished'), count: counts.finished },
                 { id: 'all', label: tr('ui.swarms.all') },
@@ -239,9 +319,9 @@ export default function Swarms() {
               </nav>
             )}
           </div>
-          <main className={cn('min-h-0 min-w-0 flex-1 flex-col', open ? 'flex' : 'hidden md:flex')} aria-label={tr('ui.swarms.helperJob')}>
+          <section className={cn('min-h-0 min-w-0 flex-1 flex-col', open ? 'flex' : 'hidden md:flex')} aria-label={tr('ui.swarms.helperJob')}>
             {open ? (
-              <SwarmDetail key={open} id={open} onBack={() => select(null)} onChanged={() => refetch({ silent: true })} />
+              <SwarmDetail key={open} id={open} refreshTick={refreshTick} onBack={() => select(null)} onChanged={() => void refetch({ silent: true })} />
             ) : (
               <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
                 <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-panel-2 text-fg-dim"><Network size={20} aria-hidden /></span>
@@ -251,7 +331,7 @@ export default function Swarms() {
                 </p>
               </div>
             )}
-          </main>
+          </section>
         </div>
       )}
     </div>
@@ -296,21 +376,47 @@ function SwarmListRow({ swarm: s, current, onOpen }: { swarm: SwarmRow; current:
   );
 }
 
-function SwarmDetail({ id, onBack, onChanged }: { id: string; onBack: () => void; onChanged: () => void }) {
+type SwarmDetailData = Swarm & { ledger: Ledger; task_id?: string; limits?: SwarmRow['limits'] };
+
+/** The phone's way back to the list; shown above loading and errors too. */
+function BackButton({ onBack }: { onBack: () => void }) {
+  return (
+    <button type="button" onClick={onBack} className="-ml-1 flex min-h-11 items-center gap-1 self-start text-[13px] text-fg-dim hover:text-fg md:hidden">
+      <ArrowLeft size={15} aria-hidden />{' '}{tr('ui.swarms.allJobs')}
+    </button>
+  );
+}
+
+function SwarmDetail({ id, refreshTick, onBack, onChanged }: { id: string; refreshTick: number; onBack: () => void; onChanged: () => void }) {
   const navigate = useNavigate();
-  const { data: swarm, loading, error, refetch } = useResource<Swarm & { ledger: Ledger; task_id?: string; limits?: SwarmRow['limits'] }>(`/swarms/${id}`);
-  const [busy, setBusy] = useState('');
+  const valid = isSwarmId(id);
+  const path = valid ? `/swarms/${encodeURIComponent(id)}` : null;
+  const { data, loading, error, refetch } = useResource<SwarmDetailData>(path);
+  // Only a whole swarm is shown; anything else (an error page, a list) is an error.
+  const swarm = data && data.ledger && Array.isArray(data.workers) ? data : null;
+  const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
   const [note, setNote] = useState('');
-  const live = swarm?.status === 'running' || swarm?.status === 'planned';
+  const live = swarm ? isActive(swarm) : false;
 
+  usePolling(refetch, live ? 2500 : null);
+
+  // Stop all on the list page: show what it did here at once.
+  const seenTick = useRef(refreshTick);
   useEffect(() => {
-    if (!live) return;
-    const timer = window.setInterval(() => refetch({ silent: true }), 2500);
-    return () => window.clearInterval(timer);
-  }, [live, refetch]);
+    if (seenTick.current === refreshTick) return;
+    seenTick.current = refreshTick;
+    void refetch({ silent: true });
+  }, [refreshTick, refetch]);
 
-  const act = useCallback(async (key: string, fn: () => Promise<unknown>) => {
-    setBusy(key);
+  const mark = (key: string, on: boolean) => setBusy((prev) => {
+    const next = new Set(prev);
+    if (on) next.add(key); else next.delete(key);
+    return next;
+  });
+
+  // rethrow: the caller shows the error itself (the plan card keeps its edits).
+  const act = async (key: string, fn: () => Promise<unknown>, rethrow = false) => {
+    mark(key, true);
     setNote('');
     try {
       const result = await fn();
@@ -318,36 +424,47 @@ function SwarmDetail({ id, onBack, onChanged }: { id: string; onBack: () => void
       await refetch({ silent: true });
       onChanged();
     } catch (e) {
+      if (rethrow) throw e;
       setNote(errorMessage(e, tr('ui.swarms.thatDidnTWorkTry')));
     } finally {
-      setBusy('');
+      mark(key, false);
     }
-  }, [refetch, onChanged]);
+  };
 
-  const stopSwarm = () => act('stop', () => api.post(`/swarms/${id}/stop`));
-  const stopWorker = (name: string) => act(`stop:${name}`, () => api.post(`/swarms/${id}/workers/${encodeURIComponent(name)}/stop`));
+  const base = `/swarms/${encodeURIComponent(id)}`;
+  const stopSwarm = () => act('stop', () => api.post(`${base}/stop`));
+  const stopWorker = (name: string) => act(`stop:${name}`, () => api.post(`${base}/workers/${encodeURIComponent(name)}/stop`));
   const merge = (name: string) => act(`merge:${name}`, async () => {
-    const { data } = await api.post<{ message: string }>(`/swarms/${id}/workers/${encodeURIComponent(name)}/merge`);
-    return data.message;
+    const { data: res } = await api.post<{ message: string }>(`${base}/workers/${encodeURIComponent(name)}/merge`);
+    return res.message;
   });
   const openChat = (chatId: string) => navigate(`/chat/${encodeURIComponent(chatId)}`);
 
-  if (loading && !swarm) return <LoadingState label={tr('ui.swarms.loadingTheJob')} />;
-  if (error && !swarm) return <ErrorState message={error} onRetry={refetch} />;
-  if (!swarm) return null;
+  const problem = !valid ? tr('ui.swarms.thereIsNoSuchJob')
+    : error && !swarm ? error
+      : !loading && data && !swarm ? tr('ui.swarms.couldNotReadThisJob') : '';
+  if (problem || !swarm) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col px-4 py-4 md:px-6">
+        <BackButton onBack={onBack} />
+        {problem ? <ErrorState message={problem} onRetry={() => void refetch()} />
+          : loading ? <LoadingState label={tr('ui.swarms.loadingTheJob')} /> : null}
+      </div>
+    );
+  }
 
   const l = swarm.ledger;
   const state = swarmState(swarm);
-  const took = seconds(swarm.started_at, swarm.finished_at);
+  const planned = swarm.status === 'planned';
+  const took = planned ? 0 : seconds(swarm.started_at, swarm.finished_at, swarm.status === 'running' || swarm.status === 'starting');
   const atOnce = swarm.limits?.concurrency;
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto flex max-w-[980px] flex-col gap-4 px-4 py-4 md:px-6 md:py-5">
         <div className="flex flex-col gap-2">
-          <button type="button" onClick={onBack} className="-ml-1 flex min-h-11 items-center gap-1 self-start text-[13px] text-fg-dim hover:text-fg md:hidden">
-            <ArrowLeft size={15} aria-hidden />{' '}{tr('ui.swarms.allJobs')}
-          </button>
+          <BackButton onBack={onBack} />
+          {error && <StaleBanner message={error} onRetry={() => void refetch({ silent: true })} />}
           <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
             <div className="min-w-0 flex-1 basis-[260px]">
               <h2 className="text-[18px] font-semibold leading-snug tracking-tight [overflow-wrap:anywhere]">{swarm.title || tr('ui.swarms.untitledJob')}</h2>
@@ -355,7 +472,7 @@ function SwarmDetail({ id, onBack, onChanged }: { id: string; onBack: () => void
                 {[
                   swarm.agent_name ? tr('ui.swarms.ledBy', { name: swarm.agent_name }) : '',
                   swarm.mode === 'best_of' ? tr('ui.swarms.bestOf', { total: l.total }) : '',
-                  relativeTime(swarm.started_at) ? tr('ui.swarms.startedWhen', { when: relativeTime(swarm.started_at) }) : '',
+                  !planned && relativeTime(swarm.started_at) ? tr('ui.swarms.startedWhen', { when: relativeTime(swarm.started_at) }) : '',
                   took ? (swarm.finished_at ? tr('ui.swarms.took', { took: tookWords(took) }) : tr('ui.swarms.runningFor', { took: tookWords(took) })) : '',
                 ].filter(Boolean).join(' · ')}
               </p>
@@ -379,7 +496,7 @@ function SwarmDetail({ id, onBack, onChanged }: { id: string; onBack: () => void
               </Button>
             )}
             {swarm.status === 'running' && (
-              <Button type="button" size="sm" variant="outline" disabled={busy === 'stop'} onClick={() => void stopSwarm()}
+              <Button type="button" size="sm" variant="outline" disabled={busy.has('stop')} onClick={() => void stopSwarm()}
                 className="border-danger/40 text-danger-ink hover:bg-danger/10">
                 <Square size={13} aria-hidden className="mr-1.5" />{tr('ui.swarms.stopTheJob')}
               </Button>
@@ -391,15 +508,15 @@ function SwarmDetail({ id, onBack, onChanged }: { id: string; onBack: () => void
           )}
         </div>
 
-        {swarm.status === 'planned' ? (
+        {planned ? (
           <SwarmCard swarm={swarm} onStop={() => stopSwarm()} onStopWorker={(_, name) => stopWorker(name)}
-            onStartPlan={(sid, changes: PlanChange[]) => act('start', () => api.post(`/swarms/${sid}/start`, { changes }))}
-            onDropPlan={(sid) => act('drop', () => api.post(`/swarms/${sid}/drop`))} />
+            onStartPlan={(sid, changes: PlanChange[]) => act('start', () => api.post(`/swarms/${encodeURIComponent(sid)}/start`, { changes }), true)}
+            onDropPlan={(sid) => act('drop', () => api.post(`/swarms/${encodeURIComponent(sid)}/drop`), true)} />
         ) : (
           <>
             <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
               <Stat label={tr('ui.swarms.progress')} value={`${l.done} / ${l.total}`}
-                hint={[l.failed ? tr('ui.swarms.nFailed', { n: l.failed }) : '', l.stopped ? tr('ui.swarms.nStopped', { n: l.stopped }) : '', l.running + l.reviewing ? tr('ui.swarms.nWorking', { n: l.running + l.reviewing }) : '', l.queued ? tr('ui.swarms.nWaiting', { n: l.queued }) : ''].filter(Boolean).join(' · ') || tr('ui.swarms.allFinished')}>
+                hint={[l.failed ? trn(l.failed, 'ui.swarms.nFailed_one', 'ui.swarms.nFailed_other') : '', l.stopped ? trn(l.stopped, 'ui.swarms.nStopped_one', 'ui.swarms.nStopped_other') : '', l.running + l.reviewing ? tr('ui.swarms.nWorking', { n: l.running + l.reviewing }) : '', l.queued ? tr('ui.swarms.nWaiting', { n: l.queued }) : ''].filter(Boolean).join(' · ') || tr('ui.swarms.allFinished')}>
                 <StateBar l={l} />
               </Stat>
               <Stat label={tr('ui.swarms.tokens')} value={tokensLabel(l.tokens)}
@@ -432,15 +549,17 @@ function SwarmDetail({ id, onBack, onChanged }: { id: string; onBack: () => void
 }
 
 function WorkerRow({ swarmId, worker: w, winner, busy, onStop, onMerge, onOpenChat }: {
-  swarmId: string; worker: SwarmWorker; winner: boolean; busy: string;
+  swarmId: string; worker: SwarmWorker; winner: boolean; busy: ReadonlySet<string>;
   onStop: () => void; onMerge: () => void; onOpenChat: (chatId: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [result, setResult] = useState<string | null>(null);
+  const [resultError, setResultError] = useState('');
   const [loadingResult, setLoadingResult] = useState(false);
+  const [fullLine, setFullLine] = useState(false);
   const working = w.status === 'running' || w.status === 'reviewing';
   const ended = ENDED.includes(w.status);
-  const took = w.started_at ? seconds(w.started_at, w.finished_at ?? '') : 0;
+  const took = w.started_at ? seconds(w.started_at, w.finished_at ?? '', working) : 0;
   const cap = w.max_tokens ?? 0;
   const model = w.fallback ? '' : modelName(w.model);
 
@@ -451,18 +570,27 @@ function WorkerRow({ swarmId, worker: w, winner, busy, onStop, onMerge, onOpenCh
           : w.stalled ? tr('ui.swarmCard.nothingNewForAWhile')
             : w.last_step ? tr('ui.swarmCard.usingLastStep', { last_step: w.last_step }) : tr('ui.swarms.starting');
 
-  const showResult = async () => {
-    setOpen((v) => !v);
-    if (result !== null || loadingResult) return;
+  // Only the stopped part's last words can run long; let them be read in full.
+  const partial = w.status === 'stopped' && !w.error && !!w.stopped_partial;
+
+  const loadResult = async () => {
+    if (loadingResult) return;
     setLoadingResult(true);
+    setResultError('');
     try {
-      const { data } = await api.get<{ text: string }>(`/swarms/${swarmId}/workers/${encodeURIComponent(w.name)}/result`);
+      const { data } = await api.get<{ text: string }>(`/swarms/${encodeURIComponent(swarmId)}/workers/${encodeURIComponent(w.name)}/result`);
       setResult(data.text || '');
-    } catch {
-      setResult('');
+    } catch (e) {
+      // Not cached: the next open (or Retry) asks again.
+      setResultError(errorMessage(e, tr('ui.swarms.couldNotLoadTheResult')));
     } finally {
       setLoadingResult(false);
     }
+  };
+  const showResult = () => {
+    const opening = !open;
+    setOpen(opening);
+    if (opening && result === null) void loadResult();
   };
 
   return (
@@ -477,8 +605,15 @@ function WorkerRow({ swarmId, worker: w, winner, busy, onStop, onMerge, onOpenCh
               {[w.role || w.agent_name, model, w.effort ? tr('ui.swarmCard.effortValue', { effort: w.effort }) : '', workerWord(w.status)].filter(Boolean).join(' · ')}
             </span>
           </div>
-          <p className={cn('mt-0.5 line-clamp-2 text-[12.5px] leading-relaxed', w.status === 'failed' ? 'text-danger-ink' : working ? 'text-fg' : 'text-fg-dim')}>{line}</p>
-          {w.cap_warned && working && <p className="mt-0.5 text-[12px] text-warn-ink">{tr('ui.swarms.nearItsKenslabelTokenCap', { kensLabel: tokensLabel(cap) })}</p>}
+          <p className={cn('mt-0.5 text-[12.5px] leading-relaxed', partial && fullLine ? 'whitespace-pre-wrap [overflow-wrap:anywhere]' : 'line-clamp-2', w.status === 'failed' ? 'text-danger-ink' : working ? 'text-fg' : 'text-fg-dim')}>{line}</p>
+          {partial && (
+            <button type="button" aria-expanded={fullLine} onClick={() => setFullLine((v) => !v)} className="mt-0.5 text-[12px] text-fg-dim underline-offset-2 hover:text-fg hover:underline">
+              {fullLine ? tr('ui.swarms.showLess') : tr('ui.swarms.showAll')}
+            </button>
+          )}
+          {w.fallback && <p className="mt-0.5 text-[12px] text-warn-ink [overflow-wrap:anywhere]">{tr('ui.swarmCard.fellBack', { why: w.fallback })}</p>}
+          {!w.fallback && w.instead_of && <p className="mt-0.5 text-[12px] text-fg-dim [overflow-wrap:anywhere]">{tr('ui.swarmCard.instead', { model: modelName(w.model), why: w.instead_of })}</p>}
+          {w.cap_warned && working && <p className="mt-0.5 text-[12px] text-warn-ink">{tr('ui.swarms.reachedItsKenslabelTokenCap', { kensLabel: tokensLabel(cap) })}</p>}
           {w.cut_short && <p className="mt-0.5 text-[12px] text-warn-ink">{tr('ui.swarms.cutShortItsResultIs')}</p>}
         </div>
         <div className="flex w-full flex-none flex-col gap-1 sm:w-[190px]">
@@ -489,22 +624,28 @@ function WorkerRow({ swarmId, worker: w, winner, busy, onStop, onMerge, onOpenCh
       </div>
       <div className="mt-2 flex flex-wrap gap-1.5 pl-[22px]">
         {w.status === 'done' && (
-          <button type="button" aria-expanded={open} onClick={() => void showResult()} className={small}>{open ? tr('ui.swarms.hideResult') : tr('ui.swarms.showResult')}</button>
+          <button type="button" aria-expanded={open} onClick={showResult} className={small}>{open ? tr('ui.swarms.hideResult') : tr('ui.swarms.showResult')}</button>
         )}
         {w.chat_id && <button type="button" onClick={() => onOpenChat(w.chat_id)} className={small}>{tr('ui.swarms.openItsChat')}</button>}
         {w.status === 'done' && w.branch && w.changed > 0 && !w.merged && (
-          <button type="button" disabled={busy === `merge:${w.name}`} onClick={onMerge} className={small}>
-            {w.changed === 1 ? tr('ui.swarms.merge1ChangedFile') : tr('ui.swarms.mergeChangedChangedFiles', { changed: w.changed })}
+          <button type="button" disabled={busy.has(`merge:${w.name}`)} onClick={onMerge} className={small}>
+            {trn(w.changed, 'ui.swarmCard.mergeChangedFiles_one', 'ui.swarmCard.mergeChangedFiles_other')}
           </button>
         )}
         {w.merged && <span className="self-center font-mono text-[11px] text-ok">{tr('ui.swarms.merged')}</span>}
         {!ended && (
-          <button type="button" disabled={busy === `stop:${w.name}`} onClick={onStop} className={cn(small, 'border-danger/40 text-danger-ink hover:bg-danger/10')}>{tr('ui.swarms.stop')}</button>
+          <button type="button" disabled={busy.has(`stop:${w.name}`)} onClick={onStop} className={cn(small, 'border-danger/40 text-danger-ink hover:bg-danger/10')}>{tr('ui.swarms.stop')}</button>
         )}
       </div>
       {open && (
         <div className="mt-2.5 max-h-[420px] overflow-y-auto rounded-lg border border-line bg-bg px-3 py-2.5 text-[13px]">
           {loadingResult ? <p className="text-fg-dim">{tr('ui.swarms.loading')}</p>
+            : resultError ? (
+              <div role="alert" className="flex flex-wrap items-center gap-2 text-danger-ink">
+                <span className="min-w-0 flex-1">{resultError}</span>
+                <button type="button" onClick={() => void loadResult()} className={small}>{tr('ui.swarms.retry')}</button>
+              </div>
+            )
             : result ? <MarkdownMessage content={result} />
               : <p className="text-fg-dim">{w.summary || tr('ui.swarms.noResultWasSaved')}</p>}
         </div>
