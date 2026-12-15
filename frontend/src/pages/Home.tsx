@@ -15,7 +15,7 @@ import { useResource } from '@/hooks/useResource';
 import { LIGHT } from '@/lib/sharedGet';
 import { api, errorMessage } from '@/lib/api';
 import { desktop } from '@/lib/desktop';
-import { useOptionalNotifications } from '@/context/NotificationsContext';
+import { replyPreview, useOptionalNotifications } from '@/context/NotificationsContext';
 import { AGENTS_CHANGED_EVENT, hasFastMode } from '@/lib/providers';
 import { cn } from '@/lib/utils';
 import { parseChatEntries, toChatMessages } from '@/lib/transcript';
@@ -181,6 +181,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const attachArtifactsToLatestUser = attachArtifactsToLatestUserFromSession ?? addArtifactsToLastUser;
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
+  /** The reply's text since its last tool call, as it streams: read when the
+   *  turn ends, before a re-render brings `messages` up to date. */
+  const replyTextRef = useRef('');
   const user = useOptionalUser();
   // The message box's text lives in a small store, not in this page's state,
   // so typing re-draws the box only (see lib/composerDraft.ts).
@@ -1758,6 +1761,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       switch (event.type) {
         case 'generate':
           if (event.content) {
+            replyTextRef.current += event.content;
             appendToLastMessage(event.content);
             if (!writingRef.current) {
               writingRef.current = true;
@@ -1774,7 +1778,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         }
         case 'reply_saved': {
           const saved = parseSavedReply(event as { words?: unknown; thinking?: unknown; ms?: unknown });
-          if (saved) markReplySaved(saved);
+          if (saved) {
+            if (saved.words.trim()) replyTextRef.current = saved.words;
+            markReplySaved(saved);
+          }
           break;
         }
         case 'files_made': {
@@ -1787,9 +1794,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           takeUnsent(event);
           finishTurn();
           // Raised once the reply's last words are drawn (see notifyReplyRef).
+          repliedSidRef.current = typeof event.session_id === 'string' ? event.session_id : activeRef.current;
           setRepliedTick((n) => n + 1);
           break;
         case 'turn_stopped':
+          replyTextRef.current = '';
           // Stop keeps what was waiting and sends it next ("send now").
           takeUnsent(event);
           finishTurn('stopped');
@@ -1818,6 +1827,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           break;
         }
         case 'multistep_result':
+          replyTextRef.current = '';
           if (event.content) appendToLastMessage(event.content);
           finishTurn();
           break;
@@ -1833,6 +1843,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           if (event.content) setPlanning(event.content);
           break;
         case 'error':
+          replyTextRef.current = '';
           takeUnsent(event);
           if (event.content) addMessage('assistant', tr('ui.home.errorContent', { content: event.content }), { failed: true });
           if (event.content?.includes('no longer exists') && agentId) {
@@ -1842,6 +1853,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           finishTurn('error', event.content);
           break;
         case 'tool':
+          replyTextRef.current = '';
           // The agent invoked a tool — show it running with its params, then flip
           // to done/error and attach the result.
           if (event.tool_name) {
@@ -1930,24 +1942,34 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // A reply that finishes while you're in another window raises a system
   // notification (the notification code skips it when you're looking).
   const notifications = useOptionalNotifications();
-  const notifyReplyRef = useRef<() => void>(() => undefined);
+  const notifyReplyRef = useRef<(sessionId: string | null) => void>(() => undefined);
+  const repliedSidRef = useRef<string | null>(null);
   // Ending a turn puts its last streamed words on the page in the same
   // update, so the notice is raised after that is drawn, from the reply as
   // it finally reads.
   useEffect(() => {
-    if (repliedTick) notifyReplyRef.current();
+    if (!repliedTick) return;
+    notifyReplyRef.current(repliedSidRef.current);
+    replyTextRef.current = '';
   }, [repliedTick]);
-  notifyReplyRef.current = () => {
-    if (!notifications || typeof document === 'undefined') return;
+  notifyReplyRef.current = (sessionId) => {
+    if (!notifications || typeof document === 'undefined' || incognitoRef.current) return;
     if (!document.hidden && document.hasFocus()) return;
     const name = agentById.get(agentId)?.name ?? tr('ui.home.theAgent');
-    const last = messages[messages.length - 1];
-    const text = last?.role === 'assistant' && typeof last.content === 'string' ? last.content.replace(/\s+/g, ' ').trim() : '';
+    // From refs: this runs from the stream handler, before a re-render
+    // would bring `messages` up to date with the reply's last words.
+    const all = messagesRef.current;
+    const last = all[all.length - 1];
+    const shown = last?.role === 'assistant' && typeof last.content === 'string' ? last.content : '';
+    const body = replyPreview(replyTextRef.current.trim() ? replyTextRef.current : shown);
     notifications.push({
       event: 'chat_reply',
       title: tr('ui.home.nameReplied', { name }),
-      body: text ? (text.length > 140 ? `${text.slice(0, 139)}…` : text) : tr('ui.home.openChatToReadReply'),
-      href: '/home',
+      body: body || tr('ui.home.openChatToReadReply'),
+      href: sessionId ? `/home?chat=${encodeURIComponent(sessionId)}` : '/home',
+      // The same tag as the server's push for this reply: the browser shows
+      // one. Each reply is news, so it sounds again.
+      ...(sessionId ? { tag: `reply-${sessionId}`, renotify: true } : {}),
     });
   };
 

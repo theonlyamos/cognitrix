@@ -122,6 +122,9 @@ class ChatRun:
         default_factory=lambda: datetime.now(UTC).isoformat().replace('+00:00', 'Z')
     )
     status: str = 'running'
+    # Set when the turn ended normally but produced no answer (it reported
+    # an error in the stream instead): nothing is pushed for it.
+    failed: bool = False
     unsent: list[dict[str, Any]] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
     finished_at: float | None = None

@@ -65,7 +65,7 @@ export default function Meetings() {
   const [agents, setAgents] = useState<AgentLite[]>([]);
   const [params, setParams] = useSearchParams();
   const [open, setOpen] = useState<string | null>(params.get('open'));
-  const [callId] = useState<string | null>(params.get('call'));
+  const [callId, setCallId] = useState<string | null>(params.get('call'));
   const [filter, setFilter] = useState<Filter>('all');
   const [joining, setJoining] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -78,16 +78,19 @@ export default function Meetings() {
   const meetings = data?.meetings ?? [];
 
   // An Inbox alert links here with ?open=<id> (a meeting) or ?call=<id> (a
-  // calendar call); keep the address clean after.
+  // calendar call), also while this page is already open (a notification
+  // pressed); keep the address clean after.
   useEffect(() => {
-    if (params.get('open') || params.get('call')) {
-      const next = new URLSearchParams(params);
-      next.delete('open');
-      next.delete('call');
-      setParams(next, { replace: true });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    const openParam = params.get('open');
+    const callParam = params.get('call');
+    if (!openParam && !callParam) return;
+    if (openParam) setOpen(openParam);
+    if (callParam) setCallId(callParam);
+    const next = new URLSearchParams(params);
+    next.delete('open');
+    next.delete('call');
+    setParams(next, { replace: true });
+  }, [params, setParams]);
 
   useEffect(() => {
     api.get<AgentLite[]>('/agents', { params: LIGHT }).then((r) => setAgents((r.data ?? []).filter((a) => a.id))).catch(() => {});

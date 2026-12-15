@@ -149,15 +149,41 @@ export interface SystemNotice {
   urgent?: boolean;
   /** Browser notifications with the same tag replace each other. */
   tag?: string;
+  /** Sound and show again even though one with this tag is already up
+   *  (a new reply in the same chat, a task that finished again). */
+  renotify?: boolean;
   /** An approval's id: Windows shows Approve and Deny buttons, which the
    *  shell reports back as a `notification-action` event. */
   approval?: string;
 }
 
+/** A page of this site, as path + query + hash, or null. Refuses other
+ *  origins, "//host", backslashes and control characters (some browsers
+ *  read "/\\host" as another site). */
+export function safeAppPath(url: unknown): string | null {
+  // eslint-disable-next-line no-control-regex -- control characters are what it refuses
+  if (typeof url !== 'string' || !url || /[\x00-\x1f\x7f\\]/.test(url) || url.startsWith('//')) return null;
+  if (typeof window === 'undefined') return null;
+  try {
+    const origin = window.location.origin;
+    const parsed = new URL(url, origin);
+    if (parsed.origin !== origin) return null;
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return null;
+  }
+}
+
+/** Tags for one item (an approval, a question, an alert, an offer, a skill):
+ *  shown once, not replaced by a repeat of the same item. */
+const ONE_PER_ITEM = /^(approval|question|note|offer|skill)-/;
+const ICON = '/icons/icon-192.png';
+const BADGE = '/icons/badge-monochrome.png';
+
 /** Show a system notification: a native Windows toast in the desktop app,
  *  the browser's Notification API on the web (only if the person already
- *  allowed it). Resolves true when one was shown. */
-export async function systemNotify({ title, body, href, urgent, tag, approval }: SystemNotice): Promise<boolean> {
+ *  allowed it). Resolves true when one was shown (or the same one already is). */
+export async function systemNotify({ title, body, href, urgent, tag, renotify, approval }: SystemNotice): Promise<boolean> {
   if (isDesktop()) {
     try {
       return Boolean(await desktop.notify(title, body, href, urgent, approval));
@@ -165,15 +191,55 @@ export async function systemNotify({ title, body, href, urgent, tag, approval }:
       return false;
     }
   }
-  if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-    const n = new Notification(title, { body, ...(tag ? { tag } : {}) });
+  if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return false;
+  const url = safeAppPath(href) ?? '/inbox';
+  const key = tag ? tag.slice(0, 60) : '';
+  // Through the service worker where there is one: phones only show
+  // notifications that way, it uses the same tag as a push for the same
+  // event (so the browser shows one), and a click opens the page in the app
+  // without reloading it (sw.js).
+  try {
+    const registration = 'serviceWorker' in navigator ? await navigator.serviceWorker.getRegistration('/') : undefined;
+    if (registration?.active) {
+      if (key) {
+        // The push for this item may be up already, with Approve and Deny
+        // buttons: replacing it with this plainer one would lose them.
+        const shown = await registration.getNotifications({ tag: key }).catch(() => [] as Notification[]);
+        const keep = shown.some((n) => {
+          const data = (n.data ?? {}) as { token?: string };
+          const actions = (n as Notification & { actions?: readonly unknown[] }).actions;
+          return (actions?.length ?? 0) > 0 || Boolean(data.token) || (ONE_PER_ITEM.test(key) && !renotify);
+        });
+        if (keep) return true;
+      }
+      await registration.showNotification(title, {
+        body,
+        ...(key ? { tag: key, renotify: Boolean(renotify) } : {}),
+        icon: ICON,
+        badge: BADGE,
+        requireInteraction: Boolean(urgent),
+        data: { url, token: '' },
+      } as NotificationOptions);
+      return true;
+    }
+  } catch {
+    /* fall back to a page notification */
+  }
+  try {
+    const n = new Notification(title, {
+      body,
+      ...(key ? { tag: key, renotify: Boolean(renotify) } : {}),
+      icon: ICON,
+      requireInteraction: Boolean(urgent),
+    } as NotificationOptions);
     if (href) {
       n.onclick = () => {
         window.focus();
-        window.location.assign(href);
+        window.dispatchEvent(new CustomEvent('cognitrix:open', { detail: url }));
       };
     }
     return true;
+  } catch {
+    return false;  // Android Chrome refuses page notifications
   }
-  return false;
 }

@@ -499,4 +499,15 @@ async def logout(ctx: Annotated[AuthContext, Depends(get_auth_context)]):
 
     await User.update_one({'id': ctx.user.id}, {'tokens_valid_after': int(time.time())})
     await signins.end_all(str(ctx.user.id))
+    # Signed out everywhere: no browser keeps getting this person's pushes.
+    try:
+        from cognitrix.agents.access import owner_key
+        from cognitrix.common import webpush
+        from cognitrix.models.push_subscription import PushSubscription
+
+        user_key = owner_key(ctx.user)
+        await PushSubscription.delete_many({'user_id': user_key})
+        webpush.clear_presence(user_key)
+    except Exception:
+        logger.exception('Could not remove push subscriptions on sign-out')
     return {"message": "Logged out successfully"}

@@ -861,6 +861,14 @@ class SSEManager:
                 history_len=len(getattr(session, 'chat', None) or []),
                 stop=self.stop_current_turn,
             )
+            # Tells the person's browsers when the reply is ready. Not for an
+            # incognito chat, nor for a task-mode turn (the task's own
+            # completion push covers it).
+            incognito = bool(getattr(session, 'incognito', False))
+            if not incognito and action.get('execution_mode', 'chat') != 'task':
+                from cognitrix.common import push_alerts
+                run.on_finish.append(push_alerts.reply_hook(
+                    getattr(self.agent, 'name', '') or '', push_alerts.chat_href(str(session.id))))
             # Picked up again if the engine stops mid-turn (sessions/resume.py).
             from cognitrix.sessions import resume as chat_resume
             if not run_on:  # The executor registers its own recovery lease.
@@ -870,6 +878,8 @@ class SSEManager:
                 logger.warning(
                     'Rejected chat session with wrong agent session=%s', session.id
                 )
+                # Nothing was answered: no "replied" push for this turn.
+                run.failed = True
                 await emit({
                     'type': 'error',
                     'content': (
@@ -1054,6 +1064,8 @@ class SSEManager:
                     session_id=str(session.id),
                     stream_id=str(self.stream_id or 'default'),
                     user_key=str(self.user_key or ''),
+                    push=not getattr(session, 'incognito', False),
+                    agent_name=getattr(self.agent, 'name', '') or '',
                 ))
                 from cognitrix.providers.base import (
                     normalize_reasoning_effort,
@@ -1105,6 +1117,10 @@ class SSEManager:
                             host_process_mode=signed_in_host_process_mode(),
                         ),
                     )
+                    if getattr(session, 'last_turn_error', None):
+                        # The turn reported its error in the stream and
+                        # ended normally: no "replied" push for it.
+                        run.failed = True
                     if promoted is not None and (
                         promoted.image_refs or promoted.document_paths
                     ) and not adopted:
@@ -1129,6 +1145,8 @@ class SSEManager:
             }
         except Exception as exc:
             logger.exception('SSE chat action failed')
+            if run is not None:
+                run.failed = True  # no "replied" push for a turn that failed
             await emit({
                 'type': 'error',
                 'content': _ATTACHMENT_UNAVAILABLE if has_media else str(exc),

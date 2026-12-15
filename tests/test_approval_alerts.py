@@ -241,8 +241,9 @@ def test_push_payload_carries_buttons_and_stays_small(monkeypatch):
 
     captured = {}
 
-    async def fake_post(row, payload, client):
+    async def fake_post(row, payload, client, urgency='normal'):
         captured['payload'] = json.loads(payload)
+        captured['urgency'] = urgency
         return 201
 
     class Row:
@@ -263,6 +264,7 @@ def test_push_payload_carries_buttons_and_stays_small(monkeypatch):
 
     assert asyncio.run(run()) == 1
     payload = captured['payload']
+    assert captured['urgency'] == 'high'
     assert payload['action_token'] == 't' * 200 and payload['actions'][0]['action'] == 'approve'
     assert 'ignored' not in payload and len(json.dumps(payload)) <= webpush.MAX_PAYLOAD_BYTES
 

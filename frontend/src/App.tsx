@@ -1,5 +1,6 @@
 import { lazy, Suspense } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation, useParams } from 'react-router-dom';
+import OpenFromNotifications from '@/components/OpenFromNotifications';
 import { UserProvider, useUser } from '@/context/AppContext';
 import { SessionProvider } from '@/context/SessionContext';
 import { AccountThemeSync, ThemeProvider } from '@/context/ThemeContext';
@@ -181,6 +182,7 @@ export default function App() {
       <ThemeProvider>
         <UserProvider>
           <ThemeAccount />
+          <OpenFromNotifications />
           <SessionProvider>
             <AppRoutes />
           </SessionProvider>

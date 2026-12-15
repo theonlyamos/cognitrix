@@ -111,6 +111,7 @@ async def update_coding_cli(key: str, body: CliUpdateBody | None = None,
 
 
 def _pending_questions(user_key: str) -> list[dict[str, Any]]:
+    from cognitrix.common.push_alerts import chat_href
     from cognitrix.questions import broker
 
     items = []
@@ -125,6 +126,9 @@ def _pending_questions(user_key: str) -> list[dict[str, Any]]:
             'stream_id': pending.context.stream_id,
             'question': event,
             'created_at': None,
+            # The chat the question waits in, and who asked.
+            'href': getattr(pending.context, 'href', '') or chat_href(str(pending.context.session_id)),
+            'agent_name': getattr(pending.context, 'agent_name', '') or '',
         })
     return items
 
