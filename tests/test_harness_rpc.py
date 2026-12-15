@@ -581,23 +581,22 @@ async def test_a_failed_write_ends_waiting_requests():
 
 def test_opencode_reads_the_attached_files_without_asking():
     argv, env, _ = h.rpc_command('opencode', 'opencode', model='', effort='', cwd='/w', tools_url=None,
-                                 settings_file=None, extra_dirs=[], read_files=['/d/t/a.pdf'])
+                                 extra_dirs=[], read_files=['/d/t/a.pdf'])
     outside = json.loads(env['OPENCODE_CONFIG_CONTENT'])['permission']['external_directory']
     assert outside == {'*': 'ask', '/d/t/*': 'allow', '/d/t/**': 'allow'}
     _, env, _ = h.rpc_command('opencode', 'opencode', model='', effort='', cwd='/w', tools_url=None,
-                              settings_file=None, extra_dirs=[])
+                              extra_dirs=[])
     assert json.loads(env['OPENCODE_CONFIG_CONTENT'])['permission']['external_directory'] == 'ask'
 
 
 def test_antigravity_gets_the_lent_tools_on_the_session(tmp_path):
     # Not through a per-turn workspace folder: a resumed session keeps the
     # first turn's folder, deleted by then, and loses call_mcp_tool.
-    folder = tmp_path / (h.AGY_TOOLS_DIR_PREFIX + 'abc')
     argv, _, servers = h.rpc_command('antigravity-cli', 'agy', model='', effort='', cwd='/w',
-                                     tools_url='http://127.0.0.1:9/mcp', settings_file=str(folder),
+                                     tools_url='http://127.0.0.1:9/mcp',
                                      extra_dirs=['/other'])
     assert servers == [{'type': 'http', 'name': 'cognitrix', 'url': 'http://127.0.0.1:9/mcp', 'headers': []}]
-    assert str(folder) not in argv and not folder.exists()
+    assert not any(h.AGY_TOOLS_DIR_PREFIX in a for a in argv)
     assert argv[argv.index('--add-dir') + 1] == '/other'
 
 
@@ -725,3 +724,173 @@ def test_resumed_sessions_get_a_changed_tools_note_once():
     assert resend_tools_note('codex', {'session': 's', 'note': 'd0'}, 'd1')  # tools or wording changed
     assert not resend_tools_note('antigravity-cli', {'session': 's', 'note': 'd1'}, 'd1')
     assert not resend_tools_note('antigravity-cli', None, 'd1')
+
+
+@pytest.mark.asyncio
+async def test_antigravity_acp_session_new_and_load_carry_mcp_servers(workdir, tmp_path, monkeypatch):
+    launcher, log = _launcher(tmp_path, 'antigravity-cli', FAKE_ACP)
+    monkeypatch.setenv('COGNITRIX_ANTIGRAVITY_CLI_PATH', str(launcher))
+
+    last, _ = await _turn(tmp_path, 'antigravity-cli', {}, session_id='agy-acp-1')
+    assert last.error is None, last.error
+
+    # Second turn resumes via session/load and must also carry mcpServers.
+    last, _ = await _turn(tmp_path, 'antigravity-cli', {}, messages=('hello', 'again'), session_id='agy-acp-1')
+    assert last.error is None, last.error
+
+    # RPC mode must not allocate any .agy-tools-* folder in workdir.
+    assert not list(workdir.glob(f'{h.AGY_TOOLS_DIR_PREFIX}*'))
+
+    messages = [json.loads(line) for line in log.read_text().splitlines() if line.startswith('{')]
+    new_req = [m for m in messages if m.get('method') == 'session/new']
+    load_req = [m for m in messages if m.get('method') == 'session/load']
+    assert len(new_req) == 1
+    assert len(load_req) == 1
+    for req in (new_req[0], load_req[0]):
+        servers = req['params'].get('mcpServers') or []
+        assert len(servers) == 1
+        assert servers[0]['type'] == 'http'
+        assert servers[0]['name'] == 'cognitrix'
+        assert servers[0]['url'].startswith('http://127.0.0.1:')
+        assert servers[0]['headers'] == []
+
+
+@pytest.mark.asyncio
+async def test_acp_logs_warning_when_http_mcp_servers_are_dropped(caplog):
+    sent: list[tuple[str, dict]] = []
+
+    class FakePeer:
+        closed = False
+
+        async def request(self, method, params, timeout=None):
+            sent.append((method, params))
+            if method == 'initialize':
+                return {'protocolVersion': 1, 'agentCapabilities': {'mcpCapabilities': {'http': False}}}
+            if method == 'session/new':
+                return {'sessionId': 'S1'}
+            if method == 'session/prompt':
+                return {'stopReason': 'end_turn'}
+            return {}
+
+    turn = rpc.AcpTurn(key='antigravity-cli', label='Antigravity CLI', emit=lambda e: None,
+                       approve=None, lent=frozenset({'Lookup'}), event_type=h.Event)
+    with caplog.at_level('WARNING', logger='cognitrix.log'):
+        await turn.run(
+            FakePeer(),
+            cwd='/w',
+            extra_dirs=[],
+            model='',
+            resume=None,
+            text='hi',
+            full_text='hi',
+            mcp_servers=[{'type': 'http', 'name': 'cognitrix', 'url': 'http://127.0.0.1:9/mcp', 'headers': []}],
+        )
+
+    new_params = dict(sent)['session/new']
+    assert new_params['mcpServers'] == []
+    assert any('mcpCapabilities.http' in rec.message and 'cognitrix' in rec.message for rec in caplog.records)
+
+
+FAKE_AGY_ONESHOT = textwrap.dedent('''\
+    import json, os, sys
+    log_path = sys.argv[1]
+    argv = sys.argv[2:]
+    stdin = sys.stdin.read()
+    tools_dir = None
+    cfg_url = None
+    for i, a in enumerate(argv):
+        if a == '--add-dir' and i + 1 < len(argv) and os.path.basename(argv[i + 1]).startswith('.agy-tools-'):
+            tools_dir = argv[i + 1]
+            cfg = os.path.join(tools_dir, '.agents', 'mcp_config.json')
+            if os.path.exists(cfg):
+                cfg_url = json.loads(open(cfg, encoding='utf-8').read())['mcpServers']['cognitrix']['serverUrl']
+    with open(log_path, 'a', encoding='utf-8') as fh:
+        fh.write(json.dumps({'argv': argv, 'tools_dir': tools_dir, 'cfg_url': cfg_url, 'stdin': stdin}) + '\\n')
+    conv = 'conv-oneshot-1'
+    if '--conversation' in argv:
+        conv = argv[argv.index('--conversation') + 1]
+    sys.stdout.write(json.dumps({
+        'event': 'result',
+        'result': {'conversation_id': conv, 'status': 'SUCCESS', 'response': 'oneshot ok', 'usage': {}},
+    }) + '\\n')
+    sys.stdout.flush()
+''')
+
+
+@pytest.mark.asyncio
+async def test_antigravity_oneshot_persists_tools_dir_cleans_evicted_and_separates_session_keys(
+    workdir, tmp_path, monkeypatch
+):
+    from cognitrix.providers.base import LLM
+
+    oneshot_launcher, oneshot_log = _launcher(tmp_path, 'agy-oneshot', FAKE_AGY_ONESHOT)
+    monkeypatch.setenv('COGNITRIX_ANTIGRAVITY_CLI_PATH', str(oneshot_launcher))
+
+    async def call_tool(name, args):
+        return 'ok'
+
+    async def run_oneshot(messages, mode='read_only', session_id='chat-agy', system=''):
+        llm = LLM(provider='antigravity-cli', model='', harness_mode=mode)
+        h.turn.set(h.TurnInfo(
+            session_id=session_id,
+            folders=(Folder(str(tmp_path), WRITE, 'work', True),),
+            host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+            tools=({'type': 'function', 'function': {'name': 'Lookup', 'parameters': {'type': 'object', 'properties': {}}}},),
+            call_tool=call_tool,
+            approve=None,
+        ))
+        sent = ([{'role': 'system', 'content': system}] if system else []) + [{'role': 'user', 'content': m} for m in messages]
+        last = None
+        async for item in h.stream(llm, sent):
+            last = item
+        return last
+
+    # Turn 1 (read_only one-shot): creates .agy-tools-* dir and keeps it after the turn.
+    last = await run_oneshot(['first'], mode='read_only')
+    assert last.error is None, last.error
+    calls = [json.loads(line) for line in oneshot_log.read_text().splitlines()]
+    dir1 = calls[0]['tools_dir']
+    assert dir1 and os.path.isdir(dir1)
+    assert calls[0]['cfg_url'] and calls[0]['cfg_url'].startswith('http://127.0.0.1:')
+
+    # Turn 2 (resumed --conversation): reuses the exact same tools dir and refreshes its URL.
+    last = await run_oneshot(['first', 'second'], mode='read_only')
+    assert last.error is None, last.error
+    calls = [json.loads(line) for line in oneshot_log.read_text().splitlines()]
+    assert '--conversation' in calls[1]['argv']
+    assert calls[1]['tools_dir'] == dir1
+    assert os.path.isdir(dir1)
+    assert calls[1]['cfg_url'] and calls[1]['cfg_url'] != calls[0]['cfg_url']
+
+    # ACP mode on the SAME chat_id uses a separate key in harness_sessions.json and does not clobber one-shot.
+    acp_launcher, acp_log = _launcher(tmp_path, 'agy-acp', FAKE_ACP)
+    monkeypatch.setenv('COGNITRIX_ANTIGRAVITY_CLI_PATH', str(acp_launcher))
+    last_acp, _ = await _turn(tmp_path, 'antigravity-cli', {}, messages=('acp-1',), session_id='chat-agy', mode='ask')
+    assert last_acp.error is None, last_acp.error
+    store = h._load_store()
+    assert 'chat-agy' in store and 'chat-agy|rpc' in store
+    assert store['chat-agy']['session'] == 'conv-oneshot-1'
+    assert store['chat-agy|rpc']['session'] == 'S1'
+    assert os.path.isdir(dir1)
+
+    # Replacing the one-shot session (edited prompt -> new session) cleans up the old tools dir.
+    monkeypatch.setenv('COGNITRIX_ANTIGRAVITY_CLI_PATH', str(oneshot_launcher))
+    last = await run_oneshot(['first', 'second', 'third'], mode='read_only', system='New instructions')
+    assert last.error is None, last.error
+    calls = [json.loads(line) for line in oneshot_log.read_text().splitlines()]
+    dir2 = calls[2]['tools_dir']
+    assert dir2 and dir2 != dir1 and os.path.isdir(dir2)
+    assert not os.path.exists(dir1)
+
+    # Eviction past 500 entries also cleans up the evicted session's tools dir.
+    evict_dir = workdir / f'{h.AGY_TOOLS_DIR_PREFIX}evictme'
+    evict_dir.mkdir(parents=True, exist_ok=True)
+    h.remember('old-chat', 'antigravity-cli', '', '/w', 's-old', 1, rpc=False, tools_dir=str(evict_dir))
+    data = h._load_store()
+    data['old-chat']['at'] = 1.0
+    for i in range(500):
+        data[f'fill-{i}'] = {'harness': 'codex', 'model': '', 'cwd': '/w', 'session': f's-{i}', 'users': 1, 'at': 100.0 + i}
+    h._store_file().write_text(json.dumps(data), encoding='utf-8')
+    assert evict_dir.exists()
+    h.remember('newest-chat', 'codex', '', '/w', 's-new', 1)
+    assert not evict_dir.exists()

@@ -429,7 +429,7 @@ def test_system_prompt_options_per_cli():
     _, env = _cmd('opencode', prompt_file='/d/p.md')
     assert json.loads(env['OPENCODE_CONFIG_CONTENT'])['instructions'] == ['/d/p.md']
     _, env, _ = h.rpc_command('opencode', 'prog', model='', effort='', cwd='/w', tools_url=None,
-                              settings_file=None, extra_dirs=(), prompt_file='/d/p.md')
+                              extra_dirs=(), prompt_file='/d/p.md')
     assert json.loads(env['OPENCODE_CONFIG_CONTENT'])['instructions'] == ['/d/p.md']
     # Without them, nothing is added.
     assert '--append-system-prompt-file' not in _cmd('claude-code')[0]

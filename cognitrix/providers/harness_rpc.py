@@ -531,6 +531,14 @@ class AcpTurn:
         caps = (init or {}).get('agentCapabilities') or {}
         session_caps = caps.get('sessionCapabilities') or {}
         mcp_http = bool((caps.get('mcpCapabilities') or {}).get('http'))
+        dropped_http = [s for s in mcp_servers if s.get('type') == 'http' and not mcp_http]
+        if dropped_http:
+            logger.warning(
+                '%s did not advertise mcpCapabilities.http; dropping %d HTTP MCP server(s): %s',
+                self.label,
+                len(dropped_http),
+                ', '.join(str(s.get('name') or s.get('url') or '?') for s in dropped_http),
+            )
         servers = [s for s in mcp_servers if s.get('type') != 'http' or mcp_http]
         extra = {'additionalDirectories': list(extra_dirs)} if extra_dirs and session_caps.get('additionalDirectories') is not None else {}
         opened = None
