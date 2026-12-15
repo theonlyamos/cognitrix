@@ -92,7 +92,11 @@ def fit(agent: Any, job: str) -> int:
 def pick_agent(agents: list[Any], job: str, needs: list[str], *, exclude: set[str]) -> Any | None:
     """The saved agent that best fits ``job``: it must cover ``needs`` (when
     given) and share at least one word with the job (two when no needs were
-    given), else None and a temporary worker is made instead."""
+    given), else None and a temporary worker is made instead. A computer or
+    browser need counts as words of the job: "Book a table for seven" says
+    nothing about a screen, and few agents can use one."""
+    if set(needs) & {'computer', 'browser'}:
+        job = f'{job} computer browser'
     best, best_score = None, 0
     for agent in agents:
         if str(getattr(agent, 'id', '')) in exclude or getattr(agent, 'is_sub_agent', False):
@@ -229,7 +233,10 @@ async def delegate(job: str = '', needs: list[str] | None = None, agent: str = '
     do the job yourself.
 
     Every helper works where you work (your folders, your sandbox computer or the person's paired computer, your
-    project) and can change files and run commands there, exactly as you can. Nothing needs sharing first.
+    project) and can change files and run commands there, exactly as you can. Nothing needs sharing first. When you
+    work in the person's own linked browser, the helper browses there too, in tabs of its own: it can't see yours, so
+    put the page's address in the job. When the person asks for their own browser and you aren't in it, say so in the
+    job ("in my own browser").
 
     Delegate is the one way to hand work over:
     - one job: `job` (and `agent` to name who does it).

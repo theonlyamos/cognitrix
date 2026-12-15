@@ -76,19 +76,40 @@ def _project_of(current: Any) -> str:
 def _computer_of(current: Any, ctx: Any) -> str:
     """The paired PC the starting turn works on ('' for none). Read from the
     turn, not the chat: a chat's computer can also be a linked browser, which
-    is never handed on."""
+    the new chat is told about another way (``_browser_of``)."""
     return str(getattr(ctx, 'device', None) or '')
 
 
-def _sandbox_switch(current: Any, ctx: Any, caller: Any = None) -> dict[str, Any] | None:
-    """The starting chat's "run in sandbox" choice, for a chat it starts.
+def _sandbox_chosen(current: Any, ctx: Any) -> bool:
+    """Whether the starting chat is in the sandbox because it chose to (its Run
+    in sandbox switch, or Switch Computer For Code this turn), not by default."""
+    if getattr(current, 'run_in_sandbox', None) is True:
+        return True
+    from cognitrix.common.sandbox_work import chat_switch
+
+    return chat_switch(getattr(ctx, 'session_id', None)) is True
+
+
+def _shares_sandbox(current: Any, ctx: Any, agent: Any = None) -> bool:
+    """Whether a chat this turn starts for ``agent`` works in this turn's sandbox.
+    An agent set to work on the person's own computer (the Operator) goes there
+    only when the starting chat chose the sandbox: one that is in it only by
+    default leaves it on the person's computer and linked browser."""
+    if not getattr(ctx, 'sandbox', False):
+        return False
+    return not getattr(agent, 'code_on_my_computer', False) or _sandbox_chosen(current, ctx)
+
+
+def _sandbox_switch(current: Any, ctx: Any, caller: Any = None, agent: Any = None) -> dict[str, Any] | None:
+    """The starting chat's "run in sandbox" choice, for a chat it starts for ``agent``.
 
     A caller that works on the person's computer on purpose (the chat's own
     switch, or its agent's "on my computer" setting) says so to the new chat:
     with no choice of its own the helper would default to its own sandbox and
     work on a copy. A caller that merely has no code tools says nothing, so a
-    helper with code tools still gets the sandbox."""
-    if getattr(ctx, 'sandbox', False):
+    helper with code tools still gets the sandbox. A caller in the sandbox by
+    default doesn't move an "on my computer" agent there (``_shares_sandbox``)."""
+    if _shares_sandbox(current, ctx, agent):
         return {'run_in_sandbox': True}
     choice = getattr(current, 'run_in_sandbox', None)
     if choice is not None:
@@ -98,15 +119,32 @@ def _sandbox_switch(current: Any, ctx: Any, caller: Any = None) -> dict[str, Any
     return None
 
 
-def _work_as(ctx: Any) -> dict[str, str]:
+def _work_as(ctx: Any, current: Any = None, agent: Any = None) -> dict[str, str]:
     """For a chat this turn starts while it works in the sandbox: whose
     sandbox work folder the new chat shares (common/sandbox_work.py)."""
-    if not getattr(ctx, 'sandbox', False):
+    if not _shares_sandbox(current, ctx, agent):
         return {}
     from cognitrix.common.sandbox_work import work_agent
 
     host = str(work_agent(getattr(ctx, 'agent_id', None)) or '')
     return {'work_as': host} if host else {}
+
+
+def _browser_of(ctx: Any) -> dict[str, str]:
+    """For a chat this turn starts while it works in the person's linked
+    browser: which one, so the new chat browses there too instead of on a
+    computer where the person isn't signed in (Session.__call__, the browser
+    offer). It names a place, it grants nothing: the new chat may use only the
+    browsers its person has linked, opens tabs of its own there, and every
+    ask-first step still asks. The tabs shared with this chat stay its own.
+    Not from a task run: its helpers and workers run unattended in the
+    background, and the browser is the task's own (start_swarm keeps the same rule)."""
+    if getattr(ctx, 'restricted', False) or getattr(ctx, 'read_only', False) or getattr(ctx, 'run_id', None):
+        return {}
+    from cognitrix.browser.act import browser_now
+
+    device = browser_now(ctx)
+    return {'browser': device} if device else {}
 
 
 def _shared_folders(current: Any, ctx: Any) -> list[dict[str, Any]] | None:
@@ -235,7 +273,9 @@ async def _start(message: str, agent: str, report_back: bool, computer: str, dev
             'exchanges': 1,
             **({'project_team': True} if project is not None and project_team else {}),
             # A chat started in another project works in that project's place.
-            **(_work_as(ctx) if project is None else {}),
+            **(_work_as(ctx, current, target) if project is None else {}),
+            # Linked browsers belong to this device, and a named computer is where to work instead.
+            **(_browser_of(ctx) if project is None and device is None and not runs_on else {}),
         }
         if project is not None:
             from cognitrix.projects.store import new_chat_settings
@@ -258,7 +298,7 @@ async def _start(message: str, agent: str, report_back: bool, computer: str, dev
             session = await agent_chats.create_chat(
                 user_key, target, started_by, folders=_shared_folders(current, ctx),
                 computer=on, project_id=_project_of(current),
-                runs_on=runs_on, extra=_sandbox_switch(current, ctx, parent))
+                runs_on=runs_on, extra=_sandbox_switch(current, ctx, parent, target))
     except AgentChatError as exc:
         return _failure(exc)
 

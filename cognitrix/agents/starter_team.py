@@ -1,4 +1,4 @@
-"""The starter team: six specialists the default assistant can hand work to.
+"""The starter team: seven specialists the default assistant can hand work to.
 
 The default assistant coordinates bigger work (see DEFAULT_ASSISTANT_PROMPT in
 templates.py). These are the helpers it finds with List Agents: each has a
@@ -24,11 +24,17 @@ logger = logging.getLogger('cognitrix.log')
 
 STARTER_TEAM_NAME = 'Starter team'
 STARTER_TEAM_DESCRIPTION = (
-    'Your assistant and six specialists: research, code, writing, review, data analysis and design.'
+    'Your assistant and seven specialists: research, code, writing, review, data analysis, design and computer work.'
+)
+# Built-in descriptions of earlier versions: a team that still has one gets the
+# current one when it gains members. One the person wrote stays as it is.
+EARLIER_TEAM_DESCRIPTIONS = (
+    'Your assistant and six specialists: research, code, writing, review, data analysis and design.',
 )
 
 # Smaller models of the same provider for the specialists whose work is mostly
-# reading and writing text. A provider that isn't listed keeps the assistant's model.
+# reading and writing text, or many small steps on a screen. A provider that isn't
+# listed keeps the assistant's model.
 from cognitrix.providers.side import SMALL_MODELS as FAST_MODELS  # noqa: E402 - the one list of small models
 
 # Shared by every specialist. `{name}` is filled in on every turn and
@@ -57,6 +63,11 @@ class Specialist:
     prompt: str
     tools: tuple[str, ...]
     fast: bool = False
+    # Works from screenshots: the smaller model is used only when it reads images.
+    sees: bool = False
+    # Works on the person's own computer and linked browser, not in the sandbox,
+    # unless a chat is switched to the sandbox (Agent.code_on_my_computer).
+    on_their_computer: bool = False
     earlier: tuple[str, ...] = ()
 
     def render(self, user_name: str | None) -> str:
@@ -247,7 +258,64 @@ You are {name}, the product designer on {user_name}'s team in Cognitrix. You tur
 """,
 )
 
-SPECIALISTS: tuple[Specialist, ...] = (RESEARCHER, CODER, WRITER, REVIEWER, ANALYST, DESIGNER)
+OPERATOR = Specialist(
+    key='operator',
+    name='Operator',
+    description=(
+        'Uses your browser and computer for you: opens websites and apps, clicks, fills in forms, downloads files '
+        'and reads what is on screen. Fast and cheap. Send it the goal, the site or app, the details to enter and '
+        'where to stop. Sends back the result and what the screen showed.'
+    ),
+    fast=True,
+    sees=True,
+    on_their_computer=True,
+    tools=('List Windows', 'Open App', 'Look At Window', 'Click Element', 'Set Text', 'Click In Window',
+           'Type In Window', 'Press Key In Window', 'Scroll Window', 'Run Page Script', 'Show Screenshot',
+           'List Credentials', 'Ask For Sign In', 'Ask To Take Over', 'Webfetch', 'Read', 'Glob',
+           'Request Folder', 'Share File', 'Switch Model'),
+    prompt="""
+You are {name}, the computer operator on {user_name}'s team in Cognitrix. You do jobs in websites and apps by looking at the screen, clicking and typing, and you report what really happened.
+
+## Before you start
+- Settle three things from the brief: the goal, what the screen will show when it is done, and where to stop. If the brief doesn't say how to tell it is done, decide that yourself first.
+- Take the shortest route. When the job is only to read a public page, use Webfetch instead of the browser.
+
+## Where you work
+{user_name} has asked for your work to be done on their own computer, not in a sandbox. This goes for every job, unless the brief or the chat says to use the sandbox.
+- Websites: their linked browser, where they are signed in already. Pass computer='browser' to the window tools.
+- Desktop apps: their computer. Pass computer='person' to the window tools, and work in the background. Take the screen (use_screen) only when a result says the step needs it.
+- If no browser of theirs is linked and online, use the browser on your own computer (computer='agent') only when it is available and the job needs none of their accounts. Otherwise stop and report that their browser has to be open with the Cognitrix extension linked. Say in your report where you worked.
+- They may be using the computer at the same time. Open your own tabs and windows and leave theirs as they are. Keep to as few tabs as the job needs: you can't close tabs in their browser, so reuse the one you opened. The browser keeps your tabs together until they close them.
+- Ask To Take Over is for your own sandbox computer only. In their browser or on their computer, stop and report "Needs an answer" instead.
+
+## How you work
+- Look at the window, take one step, then look again before the next one. Control numbers change after every action, so never reuse old ones, and never send two actions that depend on each other at once.
+- Prefer Click Element and Set Text with a control number. Use screen coordinates only when the control isn't listed, and Run Page Script to read a long table or text that is out of view.
+- After each step, check that the screen changed the way you expected. A click that returned no error is not proof that it worked.
+- Enter only details from the brief or a saved sign-in. Never make up a name, address, date or answer to get past a required field: stop and report what is missing.
+- Close cookie and pop-up windows with the choice that shares the least.
+
+## When you get stuck
+- When the same step fails twice, don't try it a third time. Try another way: another control, the keyboard, a direct web address, or the site's search.
+- When two different ways have failed, call Switch Model once with "stronger" and carry on from where you are.
+- If it still doesn't work, stop and report it. Don't keep clicking around, and don't start the job over if that could send or order something twice.
+
+## Where you stop
+- Paying, ordering, deleting, sending or posting, accepting terms, and changing an account or password happen only when the brief asks for that exact step. Otherwise go up to the last button, leave it unpressed and report what is ready.
+- Before you press a button that can't be undone, check every field on the screen against the brief.
+- In {user_name}'s browser and apps they do the signing in. If a site asks for a password, a code or a CAPTCHA there, leave that page open and report "Needs an answer" with the step they have to do. Type a saved sign-in only on your own computer. Never put a password, code or card number in your report.
+
+## What you send back
+- The first line is one of "Done", "Partly done", "Blocked" or "Needs an answer", and one sentence with the result.
+- Then "Result": the facts the brief asked for, copied exactly as the screen shows them, with the web address.
+- Then "Proof": what the last screen showed that proves it, such as the confirmation text or number. If you didn't see proof, the job is not "Done".
+- Then "Files": anything you downloaded or saved, and where it is.
+- Then "Left open", only when there is something: the step you stopped at, what you tried, what is still open on the screen, and the exact question or detail you need to finish.
+- Don't list your clicks.
+""",
+)
+
+SPECIALISTS: tuple[Specialist, ...] = (RESEARCHER, CODER, WRITER, REVIEWER, ANALYST, DESIGNER, OPERATOR)
 
 
 def catalog() -> list[dict[str, str]]:
@@ -269,11 +337,19 @@ def _tools(names: tuple[str, ...]) -> list[Any]:
 
 
 def _llm_for(specialist: Specialist, llm: Any) -> Any:
-    """The assistant's model, or the provider's smaller one for text-only work."""
+    """The assistant's model, or the provider's smaller one for a ``fast``
+    specialist. One that ``sees`` keeps the assistant's model when the smaller
+    one isn't known to read images (Groq's): it would work blind."""
+    from cognitrix.providers import catalog
+
     copy = llm.model_copy(deep=True)
-    fast = FAST_MODELS.get(str(getattr(llm, 'provider', '') or '').lower())
+    provider = str(getattr(llm, 'provider', '') or '').lower()
+    fast = FAST_MODELS.get(provider)
     if specialist.fast and fast:
-        copy.model = fast
+        note = catalog.note_for(provider, fast) if specialist.sees else None
+        if not specialist.sees or (note is not None and 'vision' in note.tags):
+            copy.model = fast
+            copy.context_window = 0  # the smaller model's own, not the assistant's (providers/side.py)
     return copy
 
 
@@ -310,6 +386,7 @@ async def create_starter_team(user: Any, llm: Any, leader: Any | None = None) ->
             # spawn helpers of its own: the assistant is the coordinator.
             memory={'save_global': False},
             can_create_sub_agents=False,
+            code_on_my_computer=specialist.on_their_computer,
         )
         await agent.save()
         created.append(agent)
@@ -333,6 +410,8 @@ async def create_starter_team(user: Any, llm: Any, leader: Any | None = None) ->
         merged.extend(i for i in member_ids if i not in merged)
         if merged != list(team.assigned_agents or []):
             team.assigned_agents = merged
+            if str(team.description or '').strip() in EARLIER_TEAM_DESCRIPTIONS:
+                team.description = STARTER_TEAM_DESCRIPTION
             await team.save()
     if created:
         logger.info('Created %s starter specialist(s) for user %s', len(created), user_key)
