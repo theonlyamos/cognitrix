@@ -5172,7 +5172,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.settings.swarms.providersAdmin": "Un administrador limitó tus ayudantes a {providers}.",
   "ui.settings.swarms.providersDetail": "Desmarca uno para que los ayudantes no lo usen. Solo se usan proveedores con una clave válida.",
   "ui.settings.swarms.readerCap": "Límite de tokens por ayudante que lee",
-  "ui.settings.swarms.readerCapDetail": "A un ayudante que solo lee y busca se le pide terminar cerca de este límite y se detiene un poco después, conservando lo que escribió. 0 para no poner límite.",
+  "ui.settings.swarms.readerCapDetail": "A un ayudante que solo lee y busca se le pide terminar al llegar a este límite y se detiene al triple, conservando lo que escribió. 0 para no poner límite.",
   "ui.settings.swarms.saveLimits": "Guardar límites",
   "ui.settings.swarms.saved": "Guardado.",
   "ui.settings.swarms.startWithoutAsking": "Iniciar sin preguntar",

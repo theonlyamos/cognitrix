@@ -5171,7 +5171,7 @@ const uiEn = {
   "ui.settings.swarms.providersAdmin": "An admin limited your helpers to {providers}.",
   "ui.settings.swarms.providersDetail": "Untick one to keep helpers off it. Only providers with a working key are ever used.",
   "ui.settings.swarms.readerCap": "Token cap per helper that reads",
-  "ui.settings.swarms.readerCapDetail": "A helper that only reads and searches is told to wrap up near this and stopped a little past it, keeping what it wrote. 0 for no cap.",
+  "ui.settings.swarms.readerCapDetail": "A helper that only reads and searches is told to wrap up at this and stopped at three times it, keeping what it wrote. 0 for no cap.",
   "ui.settings.swarms.saveLimits": "Save limits",
   "ui.settings.swarms.saved": "Saved.",
   "ui.settings.swarms.startWithoutAsking": "Start without asking",

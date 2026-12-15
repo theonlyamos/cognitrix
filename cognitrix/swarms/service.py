@@ -35,6 +35,7 @@ from cognitrix.providers import catalog
 from cognitrix.safety.caller_limits import of_turn
 from cognitrix.swarms import fetch_cache, tool_sets, worktrees
 from cognitrix.swarms.models import (
+    DEFAULT_CONCURRENCY,
     ENDED,
     SwarmRun,
     SwarmSettings,
@@ -189,6 +190,17 @@ def _clean_worker_models(value: Any) -> dict[str, str]:
     return out
 
 
+def _setting_ceiling(key: str) -> int:
+    """Largest value save_settings takes for a number setting: 100,000,000, or the
+    server's ceiling for it (COGNITRIX_SWARM_MAX_*) when an admin set that higher."""
+    ceiling = {
+        'token_budget': ceiling_tokens, 'reader_cap': ceiling_tokens, 'editor_cap': ceiling_tokens,
+        'concurrency': ceiling_concurrency, 'admin_concurrency': ceiling_concurrency,
+        'max_workers': ceiling_workers, 'admin_max_workers': ceiling_workers,
+    }.get(key)
+    return max(100_000_000, ceiling() if ceiling else 0)
+
+
 async def save_settings(user_key: str, changes: dict[str, Any], *, admin: bool = False) -> SwarmSettings:
     allowed = {'enabled', 'concurrency', 'max_workers', 'token_budget', 'auto_start', 'reader_cap', 'editor_cap',
                'worker_models', 'worker_effort', 'blocked_providers'}
@@ -220,7 +232,7 @@ async def save_settings(user_key: str, changes: dict[str, Any], *, admin: bool =
         except (TypeError, ValueError):
             raise SwarmError('bad_setting', f'{key} must be a whole number') from None
         low = 0 if key in ('auto_start', 'admin_concurrency', 'admin_max_workers', 'reader_cap', 'editor_cap') else 1
-        if number < low or number > 100_000_000:
+        if number < low or number > _setting_ceiling(key):
             raise SwarmError('bad_setting', f'{key} is out of range')
         clean[key] = number
     row = await SwarmSettings.find_one({'user_id': str(user_key)})
@@ -1538,7 +1550,7 @@ def _blocked_by(worker: SwarmWorker, by_name: dict[str, SwarmWorker]) -> tuple[b
 
 async def _start_ready(live: _Live, swarm: SwarmRun, workers: list[SwarmWorker]) -> None:
     limits = swarm.limits or {}
-    per_swarm = int(limits.get('concurrency') or 4)
+    per_swarm = int(limits.get('concurrency') or DEFAULT_CONCURRENCY)
     per_person = int(limits.get('per_person') or ceiling_concurrency())
     budget = int(limits.get('token_budget') or 0)
     by_name = {w.name: w for w in workers}
@@ -2038,9 +2050,9 @@ def budget_tokens(usage: dict, provider: str, model: str, lead_llm: Any = None) 
     return raw, int(round(weighted)), dollars
 
 
-WRAP_UP_AT = 0.8
-STOP_AT = 1.25
-WRAP_UP_NOTE = ('You have used most of the tokens set aside for your job ({used:,} of {cap:,}). Stop looking things '
+WRAP_UP_AT = 1.0
+STOP_AT = 3.0
+WRAP_UP_NOTE = ('You have used the tokens set aside for your job ({used:,} of {cap:,}). Stop looking things '
                 'up now: finish with your complete result from what you have (begin with "Summary:") and say what '
                 'is left undone.')
 TIME_WRAP_UP_AT = 0.8
@@ -2051,7 +2063,7 @@ TIME_NOTE = ('Your time for this job is nearly up (about {left} minute(s) left).
 
 def _counter(live: _Live, swarm: SwarmRun, worker: SwarmWorker):
     """The usage sink of a worker's turns: counts its tokens and cost, and
-    keeps it near its token cap (told to wrap up at 80%, stopped at 125%)."""
+    keeps it near its token cap (told to wrap up at it, stopped at 3x it)."""
     name = worker.name
     swarm_id = str(swarm.id)
     cap = int(worker.max_tokens or 0)

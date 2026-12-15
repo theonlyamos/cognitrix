@@ -19,13 +19,15 @@ WORKER_STATUSES = ('queued', 'running', 'reviewing', 'done', 'failed', 'stopped'
 ENDED = frozenset({'done', 'failed', 'stopped'})
 
 # Defaults a person can change in Settings > Swarms, inside the server's ceilings.
-DEFAULT_CONCURRENCY = 4
-DEFAULT_MAX_WORKERS = 25
-DEFAULT_TOKEN_BUDGET = 2_000_000
+DEFAULT_CONCURRENCY = 20
+DEFAULT_MAX_WORKERS = 100
+DEFAULT_TOKEN_BUDGET = 60_000_000
+"""Room for the workers that run at once (20) to each reach their hard stop (3x the cap)."""
 DEFAULT_AUTO_START = 5
-# Soft token caps per worker (0 = none): near one a worker is told to wrap up.
-DEFAULT_READER_CAP = 60_000
-DEFAULT_EDITOR_CAP = 200_000
+# Soft token caps per worker (0 = none): at one a worker is told to wrap up, and
+# at three times it (STOP_AT in service.py) it is stopped.
+DEFAULT_READER_CAP = 1_000_000
+DEFAULT_EDITOR_CAP = 1_000_000
 
 
 def _env_int(name: str, default: int) -> int:
@@ -37,15 +39,15 @@ def _env_int(name: str, default: int) -> int:
 
 def ceiling_concurrency() -> int:
     """Most workers one person may have running at once, across their swarms."""
-    return _env_int('COGNITRIX_SWARM_MAX_CONCURRENCY', 8)
+    return _env_int('COGNITRIX_SWARM_MAX_CONCURRENCY', 40)
 
 
 def ceiling_workers() -> int:
-    return _env_int('COGNITRIX_SWARM_MAX_WORKERS', 50)
+    return _env_int('COGNITRIX_SWARM_MAX_WORKERS', 200)
 
 
 def ceiling_tokens() -> int:
-    return _env_int('COGNITRIX_SWARM_MAX_TOKENS', 20_000_000)
+    return _env_int('COGNITRIX_SWARM_MAX_TOKENS', 100_000_000)
 
 
 def _int(value: Any, default: int = 0) -> int:
@@ -217,14 +219,14 @@ class SwarmWorker(Model):
     tools: list = Field(default_factory=list)
     """Tool bundles or names it may use (empty = what its agent has, less personal tools)."""
     max_tokens: int = 0
-    """Soft token cap: told to wrap up near it, stopped past it (0 = none)."""
+    """Soft token cap: told to wrap up at it, stopped at 3x it (STOP_AT; 0 = none)."""
     budget_tokens: int = 0
     """Tokens as the swarm budget counts them: cache reads at their price, other models
     scaled to the lead model's price."""
     cost: float = 0.0
     """Estimated dollars at list prices (0 when the model has no known price)."""
     capped: int = 0
-    """1: told to wrap up near its token cap; 2: stopped at it (no more turns)."""
+    """1: told to wrap up at its token cap; 2: stopped at 3x the cap (no more turns)."""
     brief: str = ''
     depends_on: list = Field(default_factory=list)
     """Names of workers whose results this one needs before it starts."""
