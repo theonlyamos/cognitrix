@@ -305,7 +305,8 @@ async def _turn(
         if recovery_kind:
             from cognitrix.sessions import resume as chat_resume
 
-            chat_resume.track(run, recovery_kind, prompt=text if isinstance(text, str) else '')
+            chat_resume.track(run, recovery_kind, prompt=text if isinstance(text, str) else '',
+                              defer_end=on_done is not None)
         await asyncio.wait_for(
             session(text, agent, interface='web', stream=True, output=output,
                     wsquery={'type': 'generate', 'action': 'chat_message'},
@@ -337,6 +338,10 @@ async def _turn(
     finally:
         web_turn_ctx.reset(approval_token)
         question_turn_ctx.reset(question_token)
+        from cognitrix.sessions import resume as chat_resume
+
+        # Read before finish(): finishing drops a non-deferred run from _TRACKED.
+        follow_kind = recovery_kind or chat_resume.tracked_kind(run)
         run.finish(terminal)
     if run.forwarded_from and run.unsent and not run.follows_up:
         # A disconnected browser can recover its unread steering on reopen.
@@ -352,7 +357,8 @@ async def _turn(
         run_in_background(user_key, agent, follow_up_session, follow_up, on_done=on_done, setup=setup,
                           tool_context=tool_context, swarm_id=run.swarm_id, caller_limit=run.caller_limit,
                           attended=attended, force_local=force_local, bypass_permissions=bypass_permissions,
-                          recovery_kind=recovery_kind)
+                          recovery_kind=follow_kind)
+        chat_resume.finish(run)
         return
     if on_done is not None:
         try:
@@ -361,6 +367,10 @@ async def _turn(
             await on_done(run.status, reply)
         except Exception:
             logger.exception('Follow-up for chat %s failed', sid)
+        finally:
+            from cognitrix.sessions import resume as chat_resume
+
+            chat_resume.finish(run)
 
 
 _REPORT_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}

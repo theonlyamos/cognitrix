@@ -1723,6 +1723,8 @@ async def _handoff_chat(authority):
 
     if authority.restricted or not authority.user_id:
         return None, 'only a signed-in person\'s chat can receive the answer later'
+    if getattr(authority, 'read_only', False) or getattr(authority, 'device_read_only', False):
+        return None, 'this turn may only look, so it cannot hand off background chats'
     if authority.task_id or not authority.session_id:
         return None, 'this turn has no chat for the answer to come back to'
     current = await Session.get(authority.session_id)
@@ -1750,12 +1752,57 @@ def _handoff_report(name: str, chat_id: str, status: str, reply: str) -> str:
             'before it finished. Its chat shows how far it got. Tell the person if it matters.')
 
 
+async def _deliver_handoff_report(
+    user_key: str,
+    caller_agent_id: str,
+    caller_id: str,
+    agent_name: str,
+    sid: str,
+    status: str,
+    reply: str,
+    caller_limit: str = '',
+) -> None:
+    from cognitrix.sessions import agent_chats, resume as chat_resume  # noqa: WPS433
+    from cognitrix.teams.group_chat import _strip_think  # noqa: WPS433
+
+    if status == 'stopped' and chat_resume.is_shutting_down():
+        return
+    text = _handoff_report(agent_name, sid, status, _strip_think(reply or '').strip())
+    try:
+        outcome = await agent_chats.deliver_report(
+            user_key, caller_agent_id, caller_id, text, sender=agent_name, caller_limit=caller_limit)
+    except Exception:
+        logger.exception('Could not hand the answer of chat %s back to chat %s', sid, caller_id)
+        outcome = 'dropped'
+    if outcome == 'dropped':
+        await agent_chats._alert_once(
+            user_key, caller_id, f'{agent_name} finished a handed-off job',
+            'The chat that asked for it was busy. Open it and ask for the result.')
+
+
+def _can_recover_handoff(child_context) -> bool:
+    """True when ``child_context`` carries no unpersisted restrictions that
+    restart recovery would drop."""
+    if child_context is None:
+        return True
+    if (
+        getattr(child_context, 'restricted', False)
+        or getattr(child_context, 'read_only', False)
+        or getattr(child_context, 'device_read_only', False)
+        or getattr(child_context, 'device_host', False)
+        or getattr(child_context, 'scopes', None) is not None
+        or getattr(child_context, 'allowed_agents', None) is not None
+        or getattr(child_context, 'allowed_teams', None) is not None
+    ):
+        return False
+    return True
+
+
 def _start_handoff(authority, agent, saved, current, task: str, child_context, depth: int) -> None:
     """Run the helper's chat in the background; its answer comes back to
     the caller's chat as a new message (steered into a running turn, or a
     new turn once that chat is free)."""
     from cognitrix.sessions import agent_chats  # noqa: WPS433
-    from cognitrix.teams.group_chat import _strip_think  # noqa: WPS433
 
     user_key = str(authority.user_id)
     caller_id, caller_agent_id = str(current.id), str(current.agent_id or authority.agent_id or '')
@@ -1768,21 +1815,14 @@ def _start_handoff(authority, agent, saved, current, task: str, child_context, d
         return HANDOFF_TURN_SECONDS
 
     async def done(status: str, reply: str) -> None:
-        text = _handoff_report(agent.name, sid, status, _strip_think(reply or '').strip())
-        try:
-            outcome = await agent_chats.deliver_report(
-                user_key, caller_agent_id, caller_id, text, sender=agent.name, caller_limit=saved.caller_limit or '')
-        except Exception:
-            logger.exception('Could not hand the answer of chat %s back to chat %s', sid, caller_id)
-            outcome = 'dropped'
-        if outcome == 'dropped':
-            await agent_chats._alert_once(
-                user_key, caller_id, f'{agent.name} finished a handed-off job',
-                'The chat that asked for it was busy. Open it and ask for the result.')
+        await _deliver_handoff_report(
+            user_key, caller_agent_id, caller_id, agent.name, sid, status, reply,
+            caller_limit=saved.caller_limit or '')
 
-    # Not tracked for pick-up after a restart.
+    recovery_kind = 'agent' if _can_recover_handoff(child_context) else ''
     agent_chats.run_in_background(
-        user_key, agent, saved, task, on_done=done, setup=setup, tool_context=child_context)
+        user_key, agent, saved, task, on_done=done, setup=setup, tool_context=child_context,
+        recovery_kind=recovery_kind)
 
 
 # Waits for another agent's whole reply, whose own tool calls need slots:
@@ -1891,10 +1931,29 @@ async def call_agent(name: str, task: str, mode: str = 'wait', wait_minutes: int
         if mode == 'handoff':
             from cognitrix.sessions import agent_chats  # noqa: WPS433
 
+            prev_started_by = None
+            if saved is not None and (agent_chats.running_agent_chats(str(authority.user_id))
+                                      < agent_chats.max_running()):
+                prev_started_by = dict(getattr(saved, 'started_by', None) or {})
+                caller_agent_id = str(current.agent_id or authority.agent_id or '')
+                started_by = {
+                    **prev_started_by,
+                    'report_back': True,
+                    'handoff': True,
+                    'caller_agent_id': caller_agent_id,
+                    'call_depth': depth + 1,
+                    'host_process_mode': child_context.host_process_mode.value,
+                }
+                await Session.update_one({'id': str(saved.id)}, {'started_by': started_by})
+                saved.started_by = started_by
+
             # Checked again with no await before the run is registered, so
             # hand-offs started at the same time can't pass the cap together.
             if saved is not None and (agent_chats.running_agent_chats(str(authority.user_id))
                                       >= agent_chats.max_running()):
+                if prev_started_by is not None:
+                    await Session.update_one({'id': str(saved.id)}, {'started_by': prev_started_by})
+                    saved.started_by = prev_started_by
                 note += (f"(Hand-off isn't possible here: {agent_chats.max_running()} agent chats are "
                         'already working. Waited for the answer instead.)\n\n')
             elif saved is not None:

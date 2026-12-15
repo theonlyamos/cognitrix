@@ -140,6 +140,7 @@ class _Tracked:
     resumes: int = 0
     started_at: str = ''
     lease_id: str = ''
+    defer_end: bool = False
     writes: list[asyncio.Task] = field(default_factory=list)
 
 
@@ -153,6 +154,11 @@ def shutting_down() -> None:
     not stopped by the person, so their leases stay open to be picked up."""
     global _SHUTTING_DOWN
     _SHUTTING_DOWN = True
+
+
+def is_shutting_down() -> bool:
+    """True once ``shutting_down()`` has been called for this engine process."""
+    return _SHUTTING_DOWN
 
 
 def _spawn(coro) -> asyncio.Task | None:
@@ -185,15 +191,31 @@ def _chain(state: _Tracked, coro) -> None:
 
 
 def track(run: chat_runs.ChatRun, kind: str, *, prompt: str = '', resumes: int = 0,
-          started_at: str = '') -> None:
-    """Mark ``run`` as a turn to pick up if the engine stops mid-way."""
+          started_at: str = '', defer_end: bool = False) -> None:
+    """Mark ``run`` as a turn to pick up if the engine stops mid-way.
+
+    When ``defer_end`` is true, the caller ends the lease via ``finish(run)``
+    once any post-turn delivery (such as a handoff report) has completed.
+    """
     if kind not in KINDS or run.swarm_id or not enabled():
         return
     state = _Tracked(run=run, kind=kind, prompt=(prompt or '')[:PROMPT_CHARS], resumes=resumes,
-                     started_at=started_at or run.started_at)
+                     started_at=started_at or run.started_at, defer_end=defer_end)
     _TRACKED[run.run_id] = state
     _chain(state, _create(state))
-    run.on_finish.append(_finished)
+    if not defer_end:
+        run.on_finish.append(_finished)
+
+
+def tracked_kind(run: chat_runs.ChatRun) -> str:
+    """The recovery kind ``run`` is tracked under, or '' when it is not tracked."""
+    state = _TRACKED.get(run.run_id)
+    return state.kind if state else ''
+
+
+def finish(run: chat_runs.ChatRun) -> None:
+    """Mark a tracked run's lease ended once post-turn follow-up is done."""
+    _finished(run)
 
 
 async def _create(state: _Tracked) -> None:
@@ -232,7 +254,7 @@ async def heartbeat() -> None:
     """Refresh the leases of the turns this engine is running."""
     now = _iso(_now())
     for state in list(_TRACKED.values()):
-        if not state.lease_id or not state.run.running:
+        if not state.lease_id or (not state.run.running and not state.defer_end):
             continue
         try:
             await ChatTurnLease.update_one({'id': state.lease_id, 'status': 'running'},
@@ -320,6 +342,22 @@ async def _claim(lease: ChatTurnLease) -> bool:
     return changed == 1
 
 
+def _is_handoff_session(session: Any) -> bool:
+    started_by = getattr(session, 'started_by', None) or {}
+    return (
+        started_by.get('via') == 'call_agent'
+        and bool(started_by.get('handoff'))
+        and bool(started_by.get('session_id'))
+    )
+
+
+def _last_turn_failed(chat: list[dict[str, Any]]) -> bool:
+    for entry in reversed(chat or []):
+        if isinstance(entry, dict) and _role(entry) == 'assistant':
+            return bool(entry.get('turn_error'))
+    return False
+
+
 async def _drop(lease: ChatTurnLease, why: str) -> None:
     await ChatTurnLease.update_one({'id': lease.id}, {'status': 'dropped'})
     try:
@@ -332,6 +370,32 @@ async def _drop(lease: ChatTurnLease, why: str) -> None:
         )
     except Exception:
         logger.exception('Could not tell %s about interrupted chat %s', lease.user_id, lease.session_id)
+    if lease.kind == 'agent':
+        try:
+            from cognitrix.agents.access import find_visible_agent
+            from cognitrix.sessions.base import Session
+            from cognitrix.tools.misc import _deliver_handoff_report
+
+            session = await Session.get(str(lease.session_id))
+            if session is not None and _is_handoff_session(session):
+                started_by = getattr(session, 'started_by', None) or {}
+                agent = await find_visible_agent(str(lease.user_id), agent_id=str(lease.agent_id))
+                agent_name = getattr(agent, 'name', None) or 'An agent'
+                caller_agent_id = str(started_by.get('caller_agent_id') or '')
+                caller_id = str(started_by['session_id'])
+                caller_limit = lease.caller_limit or getattr(session, 'caller_limit', '') or ''
+                await _deliver_handoff_report(
+                    str(lease.user_id),
+                    caller_agent_id,
+                    caller_id,
+                    agent_name,
+                    str(session.id),
+                    'error',
+                    '',
+                    caller_limit=caller_limit,
+                )
+        except Exception:
+            logger.exception('Could not notify caller chat about dropped handoff %s', lease.session_id)
 
 
 async def _on_done_for(lease: ChatTurnLease, agent: Any, session: Any):
@@ -341,6 +405,26 @@ async def _on_done_for(lease: ChatTurnLease, agent: Any, session: Any):
     from cognitrix.sessions import agent_chats
 
     started_by = getattr(session, 'started_by', None) or {}
+    if _is_handoff_session(session):
+        from cognitrix.tools.misc import _deliver_handoff_report
+
+        caller_agent_id = str(started_by.get('caller_agent_id') or '')
+        caller_id = str(started_by['session_id'])
+        caller_limit = lease.caller_limit or getattr(session, 'caller_limit', '') or ''
+
+        async def handoff_done(status: str, reply: str) -> None:
+            await _deliver_handoff_report(
+                lease.user_id,
+                caller_agent_id,
+                caller_id,
+                agent.name,
+                str(session.id),
+                status,
+                reply,
+                caller_limit=caller_limit,
+            )
+
+        return handoff_done
 
     async def done(status: str, reply: str) -> None:
         if started_by.get('report_back'):
@@ -371,7 +455,29 @@ async def resume(lease: ChatTurnLease) -> bool:
         await ChatTurnLease.update_one({'id': lease.id}, {'status': 'ended'})
         return False
     session = await Session.get(sid)
-    if session is None or not mid_turn(list(session.chat or [])):
+    if session is None:
+        await ChatTurnLease.update_one({'id': lease.id}, {'status': 'ended'})
+        return False
+    history = list(session.chat or [])
+    if not mid_turn(history):
+        # A handoff turn whose reply was saved before a crash during report delivery
+        # still needs its report delivered before the lease is closed.
+        if lease.kind == 'agent' and _is_handoff_session(session):
+            from cognitrix.tools.misc import _deliver_handoff_report
+
+            started_by = getattr(session, 'started_by', None) or {}
+            agent = await find_visible_agent(user, agent_id=str(lease.agent_id))
+            agent_name = getattr(agent, 'name', None) or 'An agent'
+            caller_agent_id = str(started_by.get('caller_agent_id') or '')
+            caller_id = str(started_by['session_id'])
+            caller_limit = lease.caller_limit or getattr(session, 'caller_limit', '') or ''
+            failed = _last_turn_failed(history)
+            status = 'error' if failed else 'complete'
+            reply = '' if failed else agent_chats.last_reply(session)
+            await _deliver_handoff_report(
+                user, caller_agent_id, caller_id, agent_name, str(session.id), status, reply,
+                caller_limit=caller_limit,
+            )
         await ChatTurnLease.update_one({'id': lease.id}, {'status': 'ended'})
         return False
     agent = await find_visible_agent(user, agent_id=str(lease.agent_id))
@@ -379,7 +485,7 @@ async def resume(lease: ChatTurnLease) -> bool:
         await _drop(lease, 'its agent is no longer available')
         return False
 
-    session.update_history(close_open_tool_calls(list(session.chat or [])))
+    session.update_history(close_open_tool_calls(history))
     session.update_history({
         'role': 'User', 'type': 'steer', 'content': RESUME_NOTE, 'resumed': True,
         'at': _iso(_now()),
@@ -387,13 +493,38 @@ async def resume(lease: ChatTurnLease) -> bool:
     await session.save()
 
     on_done = await _on_done_for(lease, agent, session)
+    started_by = getattr(session, 'started_by', None) or {}
+    setup = None
+    tool_context = None
+    if lease.kind == 'agent' and started_by.get('via') == 'call_agent' and started_by.get('handoff'):
+        from cognitrix.common.process_security import HostProcessMode
+        from cognitrix.tools.misc import HANDOFF_TURN_SECONDS, _CALL_AGENT_DEPTH
+        from cognitrix.tools.utils import ToolExecutionContext
+
+        try:
+            depth = int(started_by.get('call_depth') or 1)
+        except (TypeError, ValueError):
+            depth = 1
+
+        def setup():
+            _CALL_AGENT_DEPTH.set(depth)
+            return HANDOFF_TURN_SECONDS
+
+        if started_by.get('host_process_mode') == HostProcessMode.DENY.value:
+            tool_context = ToolExecutionContext(
+                session_id=sid, user_id=user, agent_id=str(agent.id),
+                host_process_mode=HostProcessMode.DENY,
+            )
+
     # A lease is recorded on the executing device. A changed device pick
     # applies to the next message, not to this interrupted turn.
     # Recovery is unattended even if a person originally sent the message.
     run = agent_chats.run_in_background(user, agent, session, ContinueTurn(goal=lease.prompt), on_done=on_done,
-                                        force_local=True, caller_limit=lease.caller_limit)
+                                        setup=setup, tool_context=tool_context, force_local=True,
+                                        caller_limit=lease.caller_limit)
     run.started_by_agent = lease.kind == 'agent'
-    track(run, lease.kind, prompt=lease.prompt, resumes=lease.resumes + 1, started_at=lease.started_at)
+    track(run, lease.kind, prompt=lease.prompt, resumes=lease.resumes + 1, started_at=lease.started_at,
+          defer_end=on_done is not None)
     await ChatTurnLease.update_one({'id': lease.id}, {'status': 'resumed'})
     logger.info('Picked up chat %s after a restart (resume %s)', sid, lease.resumes + 1)
     return True

@@ -73,6 +73,8 @@ async def mail_connection(owner: str | None, source_id: str | None = None, prefe
         return None
     found = []
     for row in await MCPServer.find({'owner_id': str(owner)}) or []:
+        if not getattr(row, 'enabled', True):
+            continue
         if (row.catalog_id or '') not in MAIL_APPS or (row.auth_type or '') != 'oauth':
             continue
         if source_id and str(row.id) != str(source_id):

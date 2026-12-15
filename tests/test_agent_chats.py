@@ -473,3 +473,72 @@ async def test_report_limit_holds_while_the_parent_is_busy(db, world, monkeypatc
         assert [a.title for a in await unread_notifications('u1')] == ['Helper replied to Boss']
     finally:
         run.finish({'type': 'turn_complete', 'content': '', 'session_id': str(parent.id)})
+
+
+@pytest.mark.parametrize('kind', ['', 'agent'])
+async def test_follow_up_keeps_recovery_only_for_tracked_turns(db, world, monkeypatch, kind):
+    # A restricted hand-off runs with recovery off; the turn its late
+    # messages start must not switch recovery on (restart would drop the limits).
+    from cognitrix.sessions import agent_chats
+    from cognitrix.sessions import resume
+    from cognitrix.sessions import runs as chat_runs
+    from cognitrix.sessions.base import Session
+
+    child = await agent_chats.create_chat('u1', HELPER, {'agent_id': BOSS.id, 'session_id': 'p1'})
+    calls = []
+
+    async def record(self, message, agent, **kwargs):
+        calls.append(message)
+        if len(calls) == 1:
+            chat_runs.current_run.get().steer('late note')
+
+    kinds = []
+    real = agent_chats.run_in_background
+
+    def spy(*args, **kwargs):
+        kinds.append(kwargs.get('recovery_kind', ''))
+        return real(*args, **kwargs)
+
+    async def done(_status, _reply):
+        return None
+
+    monkeypatch.setattr(Session, '__call__', record)
+    monkeypatch.setattr(agent_chats, 'run_in_background', spy)
+    agent_chats.run_in_background('u1', HELPER, child, 'first', on_done=done, recovery_kind=kind)
+    await _settle()
+    assert len(calls) == 2
+    assert kinds == [kind, kind]
+    assert not resume._TRACKED
+
+
+async def test_follow_up_of_a_resumed_turn_keeps_its_recovery_kind(db, world, monkeypatch):
+    # Restart recovery tracks the run after starting it, without deferral, so
+    # finishing the turn drops it from _TRACKED before the follow-up starts.
+    from cognitrix.sessions import agent_chats
+    from cognitrix.sessions import resume
+    from cognitrix.sessions import runs as chat_runs
+    from cognitrix.sessions.base import Session
+
+    child = await agent_chats.create_chat('u1', HELPER, {'agent_id': BOSS.id, 'session_id': 'p1'})
+    calls = []
+
+    async def record(self, message, agent, **kwargs):
+        calls.append(message)
+        if len(calls) == 1:
+            chat_runs.current_run.get().steer('late note')
+
+    kinds = []
+    real = agent_chats.run_in_background
+
+    def spy(*args, **kwargs):
+        kinds.append(kwargs.get('recovery_kind', ''))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(Session, '__call__', record)
+    monkeypatch.setattr(agent_chats, 'run_in_background', spy)
+    run = agent_chats.run_in_background('u1', HELPER, child, 'first')
+    resume.track(run, 'agent', prompt='first')
+    await _settle()
+    assert len(calls) == 2
+    assert kinds == ['', 'agent']
+    await asyncio.gather(*list(resume._TASKS), return_exceptions=True)

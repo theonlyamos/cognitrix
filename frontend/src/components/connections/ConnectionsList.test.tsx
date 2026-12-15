@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import { ConnectionsList } from './ConnectionsList';
 import { signInNeeded } from '@/components/SafetyNotices';
 import type { AppList, CatalogApp, ProviderSetup } from '@/lib/apps';
@@ -370,5 +371,67 @@ describe('signInNeeded', () => {
     expect(await screen.findByText('list_events')).toBeInTheDocument();
     fireEvent.click(await screen.findByRole('button', { name: 'Reconnect to allow' }));
     expect(await screen.findByText('create_event')).toBeInTheDocument();
+  });
+
+  it('offers an inline Disable action on a stale OAuth row and disables it', async () => {
+    mcp.updateMcpServer.mockResolvedValue({ ...own, id: 's-cal', enabled: false });
+    render(<ConnectionsList />);
+    expect(await screen.findByRole('button', { name: 'Reconnect' })).toBeInTheDocument();
+    const disableBtn = screen.getByRole('button', { name: 'Disable' });
+    fireEvent.click(disableBtn);
+    await waitFor(() => expect(mcp.updateMcpServer).toHaveBeenCalledWith('s-cal', { enabled: false }));
+    await waitFor(() => expect(apps.listApps).toHaveBeenCalledTimes(2));
+  });
+
+  it('shows an Off pill and inline Enable action on a disabled OAuth row', async () => {
+    const disabledCal: CatalogApp = {
+      ...base,
+      id: 'google-calendar',
+      name: 'Google Calendar',
+      connection: {
+        server_id: 's-cal',
+        name: 'google_calendar',
+        url: null,
+        auth_type: 'oauth',
+        status: 'connected',
+        account: 'bob@gmail.com',
+        enabled: false,
+      },
+    };
+    apps.listApps.mockResolvedValue(listing({ apps: [disabledCal] }));
+    mcp.updateMcpServer.mockResolvedValue({ ...own, id: 's-cal', enabled: true });
+    mcp.listMcpServerTools.mockResolvedValue({
+      connected: true,
+      error: null,
+      tools: [{ name: 'list_events', description: '', read_only: true }],
+    });
+
+    render(<ConnectionsList />);
+    expect(await screen.findByText('Off')).toBeInTheDocument();
+    expect(screen.queryByText('Connected')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Disable' })).not.toBeInTheDocument();
+
+    // Expand the row first so enabling a connected OAuth app refreshes its tools.
+    fireEvent.click(screen.getByRole('button', { name: 'Google Calendar details' }));
+    expect(mcp.listMcpServerTools).not.toHaveBeenCalled();
+
+    apps.listApps.mockResolvedValue(listing({
+      apps: [{ ...disabledCal, connection: { ...disabledCal.connection!, enabled: true } }],
+    }));
+    fireEvent.click(screen.getByRole('button', { name: 'Enable' }));
+    await waitFor(() => expect(mcp.updateMcpServer).toHaveBeenCalledWith('s-cal', { enabled: true }));
+    expect(await screen.findByText('list_events')).toBeInTheDocument();
+  });
+
+  it('highlights the row matching the ?server= query parameter', async () => {
+    render(
+      <MemoryRouter initialEntries={['/settings/apps?server=s-gh']}>
+        <ConnectionsList />
+      </MemoryRouter>,
+    );
+    const ghDetails = await screen.findByRole('button', { name: 'GitHub details' });
+    const calDetails = screen.getByRole('button', { name: 'Google Calendar details' });
+    expect(ghDetails.closest('[data-highlighted]')).toHaveAttribute('data-highlighted', 'true');
+    expect(calDetails.closest('[data-highlighted]')).toBeNull();
   });
 });
