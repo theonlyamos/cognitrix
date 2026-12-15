@@ -106,6 +106,10 @@ def _api_guess(provider: str, model: str) -> tuple[str, str]:
         if head in ('anthropic', 'openai', 'google'):
             return head, tail
         name = tail
+    from cognitrix.providers.harness import CODEX_ONLY_MODELS
+
+    if name in CODEX_ONLY_MODELS:
+        return 'openai', ''  # no API twin: let the caller pick a real OpenAI model
     for prefix, api in _FAMILIES:
         if name.startswith(prefix):
             # Antigravity adds an effort to its slugs ("gemini-4-carbon-high"); the API has no such model.

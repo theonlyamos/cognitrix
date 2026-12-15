@@ -161,6 +161,10 @@ class Harness:
     """True when we pick the session id up front (Copilot CLI)."""
 
 
+# Models only the Codex CLI (ChatGPT sign-in) serves; the OpenAI API and
+# OpenRouter have no such model, so no API fallback may name them.
+CODEX_ONLY_MODELS = frozenset({'gpt-6.3-astra'})
+
 HARNESSES: dict[str, Harness] = {
     'claude-code': Harness(
         'claude-code', 'Claude Code', 'claude',
@@ -632,6 +636,8 @@ def resend_tools_note(key: str, known: dict[str, Any] | None, digest: str) -> bo
 # --- remembered CLI sessions -----------------------------------------------------
 
 _store_lock = threading.Lock()
+_tools_dirs_in_use: dict[str, int] = {}
+"""``.agy-tools-*`` folders a running turn uses (refcount), never removed meanwhile."""
 
 
 def _store_file() -> Path:
@@ -656,19 +662,43 @@ def _valid_agy_tools_dir(value: Any) -> str | None:
     """Only accept a direct child of the store folder named ``.agy-tools-*``."""
     if not isinstance(value, str) or not value:
         return None
+    raw = Path(value)
+    if not raw.name.startswith(AGY_TOOLS_DIR_PREFIX):
+        return None
     try:
-        base = _store_file().parent.resolve()
-        candidate = Path(value).resolve()
+        # The parent is resolved, never the folder itself: a symlink named
+        # .agy-tools-* must not lead removal outside the store folder.
+        if raw.is_symlink() or raw.parent.resolve() != _store_file().parent.resolve():
+            return None
     except OSError:
         return None
-    if candidate.parent != base or not candidate.name.startswith(AGY_TOOLS_DIR_PREFIX):
-        return None
-    return str(candidate)
+    return str(raw.parent.resolve() / raw.name)
+
+
+def _hold_tools_dir(path: str, *, must_exist: bool = False) -> bool:
+    """Mark ``path`` in use by a running turn. False (not held) when it must exist and doesn't."""
+    path = _valid_agy_tools_dir(path) or path
+    with _store_lock:
+        if must_exist and not os.path.isdir(path):
+            return False
+        _tools_dirs_in_use[path] = _tools_dirs_in_use.get(path, 0) + 1
+        return True
+
+
+def _release_tools_dir(path: str) -> None:
+    path = _valid_agy_tools_dir(path) or path
+    with _store_lock:
+        left = _tools_dirs_in_use.get(path, 0) - 1
+        if left > 0:
+            _tools_dirs_in_use[path] = left
+        else:
+            _tools_dirs_in_use.pop(path, None)
 
 
 def _remove_agy_tools_dir(path: Any, active: set[str]) -> None:
+    """Call with ``_store_lock`` held, so no turn picks the folder up meanwhile."""
     valid = _valid_agy_tools_dir(path)
-    if not valid or valid in active:
+    if not valid or valid in active or valid in _tools_dirs_in_use:
         return
     try:
         if os.path.isdir(valid):
@@ -684,6 +714,9 @@ def remembered(chat_id: str | None, key: str, model: str, cwd: str, *, rpc: bool
     if not isinstance(entry, dict):
         return None
     if (entry.get('harness'), entry.get('model'), entry.get('cwd')) != (key, model, cwd):
+        return None
+    if not rpc and key in harness_rpc.RPC_KEYS and entry.get('transport') != 'oneshot':
+        # Saved before sessions said their transport: may be an ACP session id.
         return None
     return entry
 
@@ -713,7 +746,11 @@ def remember(chat_id: str | None, key: str, model: str, cwd: str, session: str, 
         data[store_key] = entry
         # Keep the file small: the most recent 500 chats.
         if len(data) > 500:
-            for old in sorted(data, key=lambda k: data[k].get('at', 0))[:len(data) - 500]:
+            def _at(k: str) -> float:
+                item = data[k]
+                return item.get('at', 0) if isinstance(item, dict) else 0
+
+            for old in sorted(data, key=_at)[:len(data) - 500]:
                 evicted = data.pop(old, None)
                 if isinstance(evicted, dict) and evicted.get('tools_dir'):
                     stale_dirs.append(evicted['tools_dir'])
@@ -727,8 +764,9 @@ def remember(chat_id: str | None, key: str, model: str, cwd: str, session: str, 
             v for item in data.values() if isinstance(item, dict)
             for v in (_valid_agy_tools_dir(item.get('tools_dir')),) if v
         }
-    for old_dir in stale_dirs:
-        _remove_agy_tools_dir(old_dir, active)
+        # ponytail: rmtree under the global lock; these folders hold one small config file.
+        for old_dir in stale_dirs:
+            _remove_agy_tools_dir(old_dir, active)
 
 
 # --- command lines ---------------------------------------------------------------
@@ -1612,6 +1650,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
     bridge: Any = None
     settings_file: str | None = None
     keep_settings_dir = False
+    held_tools_dir: str | None = None
     prompt_file: str | None = None
     in_reasoning = False
     steer: Any = None
@@ -1821,7 +1860,12 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             folder = _store_file().parent
             folder.mkdir(parents=True, exist_ok=True)
             reused = _valid_agy_tools_dir(known.get('tools_dir')) if resume and known else None
+            if reused and not _hold_tools_dir(reused, must_exist=True):
+                reused = None  # removed since the store was read: start a fresh one
             settings_file = reused or str(folder / f'{AGY_TOOLS_DIR_PREFIX}{uuid.uuid4().hex}')
+            if not reused:
+                _hold_tools_dir(settings_file)
+            held_tools_dir = settings_file
             keep_settings_dir = bool(reused)
         # The instructions go in the CLI's system prompt where it adds to its
         # own (the same file on every turn); otherwise in the first message.
@@ -2376,6 +2420,8 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         if bridge is not None and lent and key == 'antigravity-cli' and not bridge.listed:
             # The tools reach agy through a workspace folder; say so if it never looked.
             logger.warning('%s did not load the lent Cognitrix tools this turn.', harness.label)
+        if held_tools_dir:
+            _release_tools_dir(held_tools_dir)
         if settings_file and not keep_settings_dir:
             try:
                 if os.path.isdir(settings_file):

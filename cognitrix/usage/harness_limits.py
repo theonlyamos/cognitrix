@@ -1109,6 +1109,11 @@ def api_model_for(key: str, model: str) -> tuple[str, str]:
     provider = API_FOR.get(key, '')
     if not provider:
         return '', ''
+    if key == 'codex':
+        from cognitrix.providers.harness import CODEX_ONLY_MODELS
+
+        if model in CODEX_ONLY_MODELS:
+            return '', ''
     if key == 'claude-code':
         aliases = {'opus': 'claude-opus-5-5', 'sonnet': 'claude-sonnet-5-5', 'haiku': 'claude-haiku-5-5',
                    'fable': 'claude-fable-5-2'}

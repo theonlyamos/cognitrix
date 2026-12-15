@@ -254,6 +254,69 @@ def test_remembered_sessions_match_harness_model_and_folder(workdir):
     assert h.remembered('chat1', 'codex', 'm', '/w')['session'] == 'th'
 
 
+def test_remembered_rejects_legacy_oneshot_entries_without_transport(workdir):
+    h.remember('chat-legacy', 'antigravity-cli', 'm', '/w', 'acp-session', 1)
+    data = h._load_store()
+    data['chat-legacy'].pop('transport')  # saved before entries said their transport
+    data['chat-claude'] = {'harness': 'claude-code', 'model': 'm', 'cwd': '/w', 'session': 's', 'at': 1}
+    h._store_file().write_text(json.dumps(data), encoding='utf-8')
+    assert h.remembered('chat-legacy', 'antigravity-cli', 'm', '/w') is None
+    # CLIs that only ever run one-shot keep their legacy entries.
+    assert h.remembered('chat-claude', 'claude-code', 'm', '/w')['session'] == 's'
+    h.remember('chat-legacy', 'antigravity-cli', 'm', '/w', 'conv', 1)
+    assert h.remembered('chat-legacy', 'antigravity-cli', 'm', '/w')['session'] == 'conv'
+
+
+def test_valid_agy_tools_dir_rejects_symlinks_and_outsiders(workdir, tmp_path_factory, monkeypatch):
+    inside = workdir / f'{h.AGY_TOOLS_DIR_PREFIX}ok'
+    inside.mkdir()
+    assert h._valid_agy_tools_dir(str(inside)) == str(inside.resolve())
+    with monkeypatch.context() as m:  # what a link looks like, where real ones need privileges
+        m.setattr(Path, 'is_symlink', lambda self: self.name == inside.name)
+        assert h._valid_agy_tools_dir(str(inside)) is None
+    outside = tmp_path_factory.mktemp('elsewhere')
+    assert h._valid_agy_tools_dir(str(outside / f'{h.AGY_TOOLS_DIR_PREFIX}x')) is None
+    assert h._valid_agy_tools_dir(str(workdir / 'not-tools')) is None
+    link = workdir / f'{h.AGY_TOOLS_DIR_PREFIX}link'
+    try:
+        os.symlink(outside, link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip('symlinks not available here')
+    (outside / 'keep.txt').write_text('x')
+    assert h._valid_agy_tools_dir(str(link)) is None
+    h.remember('chat-l', 'antigravity-cli', '', '/w', 's', 1, tools_dir=str(link))
+    assert 'tools_dir' not in h._load_store()['chat-l']
+    h._remove_agy_tools_dir(str(link), set())
+    assert (outside / 'keep.txt').exists()
+
+
+def test_tools_dir_in_use_survives_eviction_and_replacement(workdir):
+    busy = workdir / f'{h.AGY_TOOLS_DIR_PREFIX}busy'
+    busy.mkdir()
+    h.remember('chat-busy', 'antigravity-cli', '', '/w', 's1', 1, tools_dir=str(busy))
+    assert h._hold_tools_dir(str(busy), must_exist=True)
+    try:
+        # A new session replaces the entry while the old turn still runs.
+        h.remember('chat-busy', 'antigravity-cli', '', '/w', 's2', 1)
+        assert busy.exists()
+    finally:
+        h._release_tools_dir(str(busy))
+    assert h._tools_dirs_in_use == {}
+    gone = workdir / f'{h.AGY_TOOLS_DIR_PREFIX}gone'
+    assert not h._hold_tools_dir(str(gone), must_exist=True)
+    assert h._tools_dirs_in_use == {}
+
+
+def test_remember_eviction_tolerates_non_dict_entries(workdir):
+    data = {f'junk-{i}': 'not-a-dict' for i in range(3)}
+    data.update({f'fill-{i}': {'harness': 'codex', 'at': 100.0 + i} for i in range(500)})
+    h._store_file().write_text(json.dumps(data), encoding='utf-8')
+    h.remember('newest', 'codex', '', '/w', 's', 1)
+    store = h._load_store()
+    assert len(store) == 500 and 'newest' in store
+    assert not any(k.startswith('junk-') for k in store)
+
+
 # --- running a turn ---------------------------------------------------------------
 
 FAKE_CLAUDE = textwrap.dedent('''\

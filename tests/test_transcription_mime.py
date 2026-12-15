@@ -161,3 +161,23 @@ async def test_transcribe_speakers_strips_codec_params(monkeypatch):
 
     assert text == 'Speaker 1: hi there'
     assert captured['headers']['Content-Type'] == 'audio/webm'
+
+
+def test_extension_covers_common_compressed_subtypes():
+    expected = {
+        'audio/mp3': 'mp3', 'audio/flac': 'flac', 'audio/x-flac': 'flac', 'audio/aac': 'aac',
+        'audio/opus': 'ogg', 'video/webm': 'webm', 'video/mp4': 'm4a', 'video/webm;codecs=opus': 'webm',
+    }
+    for mime, ext in expected.items():
+        assert transcription._extension(mime) == ext, mime
+
+
+def test_compressed_audio_has_a_tighter_byte_cap():
+    cap = transcription.MAX_COMPRESSED_AUDIO_BYTES
+    assert cap < transcription.MAX_AUDIO_BYTES
+    assert transcription.check_audio(b'\x1a\x45\xdf\xa3' + b'0' * (cap - 4)) is None  # at the cap: fine
+    with pytest.raises(transcription.TranscriptionError) as exc_info:
+        transcription.check_audio(b'\x1a\x45\xdf\xa3' + b'0' * cap)
+    assert exc_info.value.status_code == 413
+    # Meeting files (split by length elsewhere) may pass the full upload cap.
+    assert transcription.check_audio(b'0' * (cap + 1), compressed_cap=transcription.MAX_AUDIO_BYTES) is None

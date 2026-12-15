@@ -1307,7 +1307,9 @@ async def check(watch: PullRequestWatch, now: datetime) -> bool:
         raise WatchError('GitHub is no longer connected. Connect it in Settings › Connected apps.')
     try:
         token = await connection_token(row)
-    except oauth.ReconnectNeeded:
+    except oauth.ReconnectNeeded as exc:
+        if exc.reason == 'disabled':
+            raise WatchError('GitHub is turned off in Settings › Connected apps.')
         raise WatchError('GitHub needs reconnecting in Settings › Connected apps.')
     except httpx.HTTPError:
         raise WatchError("Couldn't reach GitHub to renew its sign-in.")

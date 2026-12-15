@@ -522,7 +522,10 @@ async def meetings(db, tmp_path, monkeypatch):
         await create()
     heard = []
 
-    async def fake_transcribe(audio, *, mime, provider, model, api_key, language=None):
+    async def fake_transcribe(audio, *, mime, provider, model, api_key, language=None, **kwargs):
+        from cognitrix.providers import transcription
+
+        transcription.check_audio(audio, **kwargs)  # the real size checks, with the caller's cap
         heard.append((len(audio), mime, provider))
         return f'Ama said we ship on Friday and Kofi will write the release notes, part {len(heard)}.'
 
@@ -561,6 +564,28 @@ async def test_a_recording_becomes_a_transcript_and_notes_and_is_then_deleted(me
     assert not source.exists()
     system, user = meetings.llm.calls[-1]
     assert 'Never invent' in system['content'] and 'Meeting title: Standup' in user['content']
+
+
+async def test_compressed_meeting_files_up_to_25_mb_pass_without_ffmpeg(meetings, monkeypatch):
+    from cognitrix.providers import transcription
+
+    notes = meetings.notes
+    monkeypatch.setattr(notes, 'ffmpeg_path', lambda: '')
+    size = 12 * 1024 * 1024
+    assert transcription.MAX_COMPRESSED_AUDIO_BYTES < size < transcription.MAX_AUDIO_BYTES
+    source = meetings.tmp / 'allhands.mp3'
+    source.write_bytes(b'ID3' + b'0' * (size - 3))
+    row = notes.MeetingNote(user_id='u1', title='All hands', filename='allhands.mp3')
+    await row.save()
+
+    await notes.process(str(row.id), source)
+    done = await notes.MeetingNote.get(row.id)
+    assert done.status == notes.DONE, done.error
+    assert meetings.heard == [(size, 'audio/mpeg', 'groq')]
+    # Voice input keeps the tighter cap for the same file.
+    with pytest.raises(transcription.TranscriptionError) as exc_info:
+        transcription.check_audio(source.read_bytes() if source.exists() else b'0' * size)
+    assert exc_info.value.status_code == 413
 
 
 async def test_long_transcripts_are_read_in_parts_and_failures_are_explained(meetings, monkeypatch):

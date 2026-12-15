@@ -477,8 +477,11 @@ async def process(meeting_id: str, source: Path | None) -> None:
                 await _set(meeting_id, progress=f'transcribing part {index} of {len(pieces)}')
                 info = parse_wav(audio) if mime == 'audio/wav' else None
                 seconds += info.seconds if info else 0.0
+                # Pieces are cut by length (WAV) or capped by prepare(): the
+                # voice-input cap for compressed audio doesn't apply here.
                 text = await transcribe(audio, mime=mime, provider=provider, model=model,
-                                        api_key=api_key, language=row.language or None)
+                                        api_key=api_key, language=row.language or None,
+                                        compressed_cap=MAX_AUDIO_BYTES)
                 if text:
                     texts.append(text)
             transcript = '\n\n'.join(texts)[:MAX_TRANSCRIPT_CHARS]
