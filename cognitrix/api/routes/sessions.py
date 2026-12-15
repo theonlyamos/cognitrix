@@ -219,8 +219,10 @@ async def _authorized_run(run_id: str, ctx: AuthContext) -> TaskRun:
 
 async def _visible_remote_sessions(sessions: list[Session], ctx: AuthContext) -> list[Session]:
     """Combine exact ordinary ownership with immutable TaskRun visibility."""
-    owned = await _owned_sessions(ctx)
     requested_ids = {str(session.id) for session in sessions}
+    # Only the asked-for chats are loaded: every chat row carries its whole
+    # history, and a person can own hundreds of them.
+    owned = await _owned_sessions(ctx, only=requested_ids)
     visible = [session for session in owned if str(session.id) in requested_ids]
     visible_ids = {str(session.id) for session in visible}
     user_id = principal_key(ctx.user)
@@ -327,7 +329,9 @@ async def _owned_sessions(
     ctx: AuthContext,
     *,
     agent_id: str | None = None,
+    only: set[str] | None = None,
 ) -> list[Session]:
+    """The caller's own chats, or just those of them named in ``only``."""
     if agent_id is not None and not ctx.agent_allowed(agent_id):
         raise HTTPException(
             status_code=403,
@@ -335,6 +339,8 @@ async def _owned_sessions(
         )
     user_id = principal_key(ctx.user)
     session_ids = await owned_session_ids(user_id, agent_id=agent_id)
+    if only is not None:
+        session_ids = [session_id for session_id in session_ids if session_id in only]
     sessions: list[Session] = []
     for session_id in session_ids:
         # Re-check the live binding before each Session row load.  This avoids

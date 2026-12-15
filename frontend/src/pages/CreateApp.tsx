@@ -5,6 +5,7 @@ import { api } from '@/lib/api';
 import { CHAT_AUTOSEND_KEY, CHAT_DRAFT_KEY } from '@/lib/chatDraft';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
+import { LIGHT } from '@/lib/sharedGet';
 
 interface Agent { id: string; name: string; automation?: { standing?: { primary?: boolean } } | null }
 
@@ -42,7 +43,7 @@ export default function CreateApp() {
   });
 
   useEffect(() => {
-    api.get<Agent[]>('/agents').then((r) => {
+    api.get<Agent[]>('/agents', { params: LIGHT }).then((r) => {
       const list = Array.isArray(r.data) ? r.data : [];
       setAgents(list);
       setAgentId((current) => (list.some((a) => a.id === current) ? current

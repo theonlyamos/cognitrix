@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { noteServerChange } from '@/lib/serverChanges';
-import { SHARE_MS, freshGet, keptAnswer, resetSharedGets, sharedGet } from './sharedGet';
+import { LIGHT, SHARE_MS, freshGet, keptAnswer, resetSharedGets, sharedGet } from './sharedGet';
 
 const apiGet = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/api', () => ({ api: { get: apiGet } }));
@@ -69,5 +69,19 @@ describe('sharedGet', () => {
     localStorage.setItem('token', 'someone else');
     expect(keptAnswer('/agents')).toBeUndefined();
     expect(await sharedGet('/agents')).toBe('/agents#3');
+  });
+
+  it('treats the same path with other query values as another read', async () => {
+    const [light, again, whole] = await Promise.all([
+      sharedGet('/agents', LIGHT), sharedGet('/agents', LIGHT), sharedGet('/agents'),
+    ]);
+    expect(light).toBe(again);
+    expect(whole).not.toBe(light);
+    expect(apiGet).toHaveBeenCalledTimes(2);
+    expect(apiGet).toHaveBeenCalledWith('/agents', { params: { light: true } });
+    expect(apiGet).toHaveBeenCalledWith('/agents');
+    // Each is kept for the page that asks for that one.
+    expect(keptAnswer('/agents', LIGHT)).toBe(light);
+    expect(keptAnswer('/agents')).toBe(whole);
   });
 });

@@ -12,6 +12,7 @@ import { useEventStream } from '@/hooks/useEventStream';
 import { fetchChatRuns, replayBoundary, useChatRuns } from '@/hooks/useChatRuns';
 import { parseSavedReply } from '@/lib/savedReply';
 import { useResource } from '@/hooks/useResource';
+import { LIGHT } from '@/lib/sharedGet';
 import { api, errorMessage } from '@/lib/api';
 import { desktop } from '@/lib/desktop';
 import { useOptionalNotifications } from '@/context/NotificationsContext';
@@ -382,7 +383,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
 
   // Agent selection — chat + SSE must share one agent_id (they rendezvous on a
   // per-(user, agent) manager on the backend).
-  const { data: agentsData, loading: agentsLoading, refetch: refetchAgents } = useResource<(PickerAgent & { folders?: WorkFolder[] | null; run_in_sandbox?: boolean; code_on_my_computer?: boolean })[]>('/agents');
+  const { data: agentsData, loading: agentsLoading, refetch: refetchAgents } = useResource<(PickerAgent & { folders?: WorkFolder[] | null; run_in_sandbox?: boolean; code_on_my_computer?: boolean })[]>('/agents', LIGHT);
   const agents = useMemo(() => (agentsData || []).filter((a) => a.id), [agentsData]);
   // The agents' sandboxed computer (one desktop per agent), when the server has it on.
   const [sandboxOn, setSandboxOn] = useState(false);

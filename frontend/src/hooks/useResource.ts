@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { errorMessage } from '@/lib/api';
-import { freshGet, keptAnswer, sharedGet } from '@/lib/sharedGet';
+import { freshGet, keptAnswer, sharedGet, type GetParams } from '@/lib/sharedGet';
 
 /**
  * Fetch a resource from the API with loading/error/refetch state.
@@ -10,8 +10,11 @@ import { freshGet, keptAnswer, sharedGet } from '@/lib/sharedGet';
  * again) while an older request is still out, the older answer is dropped.
  * Without this, switching quickly from A to B could let A's late answer land
  * last, leaving `data` and `loadedPath` on A while the caller waits for B.
+ *
+ * `params` are query values sent with the read (pass a constant such as
+ * `LIGHT`, not a new object each render).
  */
-export function useResource<T = unknown>(path: string | null) {
+export function useResource<T = unknown>(path: string | null, params?: GetParams) {
   // A list this session already read (agents, chats, ...) is on screen from
   // the first paint; the server is still asked, and its answer replaces it.
   const [kept] = useState<T | undefined>(() => (path === null ? undefined : keptAnswer<T>(path)));
@@ -44,7 +47,7 @@ export function useResource<T = unknown>(path: string | null) {
     if (!quiet) setLoading(true);
     setError(null);
     try {
-      const answer = await (first ? sharedGet<T>(path) : freshGet<T>(path));
+      const answer = await (first ? sharedGet<T>(path, params) : freshGet<T>(path, params));
       if (request !== latestRef.current) return;
       setData(answer);
       setLoadedPath(path);
@@ -54,7 +57,7 @@ export function useResource<T = unknown>(path: string | null) {
     } finally {
       if (request === latestRef.current) setLoading(false);
     }
-  }, [path]);
+  }, [path, params]);
 
   const refetch = useCallback((opts?: { silent?: boolean }) => load(false, opts), [load]);
 

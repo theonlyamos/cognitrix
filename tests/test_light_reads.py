@@ -136,3 +136,31 @@ async def test_usage_reads_only_the_days_asked_for(database):
     assert (await usage.summary('user-1', 60))['total']['calls'] == 7
     this_month = sum(c for back, c in ((0, 1), (3, 2)) if (today - timedelta(days=back)).month == today.month)
     assert (await caps.month_used('user-1'))['calls'] == this_month
+
+
+async def test_light_agents_list_leaves_out_tools_and_prompt_only(database):
+    from types import SimpleNamespace
+
+    from cognitrix.api.routes import agents as agent_routes
+    from cognitrix.common.security import AuthContext
+    from cognitrix.providers import LLM
+    from cognitrix.tools.base import ToolManager
+
+    agent = Agent(name='Reader', llm=LLM(provider='ollama'), system_prompt='Be brief. ' * 50,
+                  description='Reads things', owner_id='owner-1', tools=[ToolManager.get_by_name('Read')])
+    await agent.save()
+    await Agent(name='Someone else', llm=LLM(provider='ollama'), system_prompt='x', owner_id='owner-2').save()
+
+    ctx = AuthContext(user=SimpleNamespace(id='owner-1', role='member', email='owner-1@x.test'), api_key=None)
+    full = await agent_routes.list_agents(ctx)
+    light = await agent_routes.list_agents(ctx, light=True)
+
+    assert [row['name'] for row in full] == ['Reader'] == [row['name'] for row in light]
+    assert full[0]['tools'] and full[0]['system_prompt']
+    assert 'tools' not in light[0] and 'system_prompt' not in light[0]
+    # Everything else is the same answer.
+    rest = {key: value for key, value in full[0].items() if key not in ('tools', 'system_prompt')}
+    assert light[0] == rest
+    # The saved agent is untouched by the light read.
+    again = await Agent.get(agent.id)
+    assert len(again.tools) == 1 and again.system_prompt.startswith('Be brief.')

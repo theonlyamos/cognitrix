@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { API_BASE, browserTimezone } from '@/lib/api';
 import { useResource } from '@/hooks/useResource';
+import { LIGHT } from '@/lib/sharedGet';
 import MarkdownMessage from '@/components/MarkdownMessage';
 import { desktop, isDesktop, onDesktopEvent } from '@/lib/desktop';
 import { Waveform, useVoiceInput } from '@/components/VoiceInput';
@@ -101,7 +102,7 @@ function ThinkingDots() {
  * box, and the last mode is remembered. Ctrl Enter continues in the main window.
  */
 export default function QuickAsk() {
-  const { data: agents } = useResource<AgentLite[]>('/agents');
+  const { data: agents } = useResource<AgentLite[]>('/agents', LIGHT);
   const [agentId, setAgentId] = useState(() => localStorage.getItem('selectedAgentId') || '');
   const [mode, setModeState] = useState<QuickAskMode>(readQuickAskMode);
   const [question, setQuestion] = useState('');

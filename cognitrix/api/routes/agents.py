@@ -523,15 +523,25 @@ async def _agent_view(agent: Agent, ctx: AuthContext) -> dict:
     return data
 
 
-async def list_agents(ctx: AuthContext) -> list[dict]:
-    agents = await agent_access.visible_agents(agent_access.owner_key(ctx.user))
-
-    return [await _agent_view(agent, ctx) for agent in agents]
+async def list_agents(ctx: AuthContext, light: bool = False) -> list[dict]:
+    """Every agent the caller may see. ``light`` leaves out each agent's tool
+    definitions and prompt, for the many places that only show who is there."""
+    user_key = agent_access.owner_key(ctx.user)
+    if not light:
+        return [await _agent_view(agent, ctx) for agent in await agent_access.visible_agents(user_key)]
+    views = []
+    for agent in await agent_access.visible_agents_light(user_key):
+        view = await _agent_view(agent, ctx)
+        if isinstance(view, dict):
+            for name in agent_access.LIGHT_LEAVES_OUT:
+                view.pop(name, None)
+        views.append(view)
+    return views
 
 
 @agents_api.get('')
-async def list_agents_route(ctx: AuthContext = Depends(get_auth_context)):
-    return json_response(await list_agents(ctx))
+async def list_agents_route(light: bool = False, ctx: AuthContext = Depends(get_auth_context)):
+    return json_response(await list_agents(ctx, light))
 
 
 @agents_api.post('')

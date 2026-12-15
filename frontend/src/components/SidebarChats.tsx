@@ -3,6 +3,7 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { Pin as PinIcon } from 'lucide-react';
 import { api, errorMessage } from '@/lib/api';
 import { useResource } from '@/hooks/useResource';
+import { LIGHT } from '@/lib/sharedGet';
 import { usePolling } from '@/hooks/usePolling';
 import { useOptionalNotifications } from '@/context/NotificationsContext';
 import { AgentBadge } from '@/components/StartChat';
@@ -85,7 +86,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
   const notifications = useOptionalNotifications();
   const { activeChatId, runningIds } = useChatNav();
   const { data: chatsData, refetch, setData: setChatsData } = useResource<SidebarChat[]>('/sessions/chats');
-  const { data: agentsData, refetch: refetchAgents } = useResource<Named[]>('/agents');
+  const { data: agentsData, refetch: refetchAgents } = useResource<Named[]>('/agents', LIGHT);
   const { data: teamsData, refetch: refetchTeams } = useResource<Named[]>('/teams');
   // Only asked for when some chat is in a project, to name it on the row.
   const anyInProject = (chatsData ?? []).some((c) => c.project_id);

@@ -24,48 +24,63 @@ export const SHARE_MS = 2000;
  *  it on screen while the server is asked for the current one. */
 const KEPT_PATHS = new Set(['/agents', '/teams', '/sessions/chats', '/tasks', '/projects', '/apps', '/automations']);
 
+/** Query values sent with a read, e.g. `{ light: true }`. */
+export type GetParams = Record<string, string | number | boolean>;
+
+/** The agents list without each agent's tool definitions and prompt: what a
+ *  picker, a sidebar or a name look-up needs, at a fiftieth of the size. */
+export const LIGHT: GetParams = Object.freeze({ light: true });
+
+/** One name for a read: the same path with other query values is another read. */
+function keyOf(path: string, params?: GetParams): string {
+  if (!params) return path;
+  const query = Object.keys(params).sort().map((name) => `${name}=${String(params[name])}`).join('&');
+  return query ? `${path}?${query}` : path;
+}
+
 type Entry = { at: number; change: number; era: number; token: string | null; pending?: Promise<unknown>; data?: unknown; settled: boolean };
 
 const entries = new Map<string, Entry>();
 
 const token = () => { try { return localStorage.getItem('token'); } catch { return null; } };
 
-function ask<T>(path: string): Promise<T> {
+function ask<T>(path: string, params?: GetParams): Promise<T> {
+  const key = keyOf(path, params);
   const entry: Entry = { at: Date.now(), change: serverChanges(), era: forgetCount(), token: token(), settled: false };
-  const pending = api.get<T>(path).then((res) => {
+  const pending = (params ? api.get<T>(path, { params }) : api.get<T>(path)).then((res) => {
     entry.data = res.data;
     entry.settled = true;
     entry.at = Date.now();
     entry.pending = undefined;
     return res.data;
   }, (error) => {
-    if (entries.get(path) === entry) entries.delete(path);
+    if (entries.get(key) === entry) entries.delete(key);
     throw error;
   });
   entry.pending = pending;
-  entries.set(path, entry);
+  entries.set(key, entry);
   return pending;
 }
 
 /** The answer to GET `path`: one being read right now or read a moment ago, otherwise a new read. */
-export function sharedGet<T>(path: string): Promise<T> {
-  const entry = entries.get(path);
+export function sharedGet<T>(path: string, params?: GetParams): Promise<T> {
+  const entry = entries.get(keyOf(path, params));
   if (entry && entry.change === serverChanges() && entry.token === token()) {
     if (entry.pending) return entry.pending as Promise<T>;
     if (entry.settled && Date.now() - entry.at <= SHARE_MS) return Promise.resolve(entry.data as T);
   }
-  return ask<T>(path);
+  return ask<T>(path, params);
 }
 
 /** Always asks the server (a refresh), and lets parts that appear right after share the answer. */
-export function freshGet<T>(path: string): Promise<T> {
-  return ask<T>(path);
+export function freshGet<T>(path: string, params?: GetParams): Promise<T> {
+  return ask<T>(path, params);
 }
 
 /** A kept list read earlier with this sign-in, however old, or undefined. */
-export function keptAnswer<T>(path: string): T | undefined {
+export function keptAnswer<T>(path: string, params?: GetParams): T | undefined {
   if (!KEPT_PATHS.has(path)) return undefined;
-  const entry = entries.get(path);
+  const entry = entries.get(keyOf(path, params));
   return entry && entry.settled && entry.era === forgetCount() && entry.token === token() ? (entry.data as T) : undefined;
 }
 
