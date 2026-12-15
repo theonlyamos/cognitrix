@@ -1762,11 +1762,12 @@ async def _deliver_handoff_report(
     reply: str,
     caller_limit: str = '',
 ) -> None:
-    from cognitrix.sessions import agent_chats, resume as chat_resume  # noqa: WPS433
+    from cognitrix.sessions import agent_chats  # noqa: WPS433
+    from cognitrix.sessions import resume as chat_resume
     from cognitrix.teams.group_chat import _strip_think  # noqa: WPS433
 
-    if status == 'stopped' and chat_resume.is_shutting_down():
-        return
+    if status != 'complete' and chat_resume.is_shutting_down():
+        return  # interrupted by the engine stopping: its lease is picked up after restart
     text = _handoff_report(agent_name, sid, status, _strip_think(reply or '').strip())
     try:
         outcome = await agent_chats.deliver_report(
@@ -1793,6 +1794,8 @@ def _can_recover_handoff(child_context) -> bool:
         or getattr(child_context, 'scopes', None) is not None
         or getattr(child_context, 'allowed_agents', None) is not None
         or getattr(child_context, 'allowed_teams', None) is not None
+        # Folder limits the chat does not save (should a context carry any).
+        or any(getattr(child_context, name, None) for name in ('extra_dirs', 'workdirs'))
     ):
         return False
     return True

@@ -341,7 +341,8 @@ async def _turn(
         from cognitrix.sessions import resume as chat_resume
 
         # Read before finish(): finishing drops a non-deferred run from _TRACKED.
-        follow_kind = recovery_kind or chat_resume.tracked_kind(run)
+        tracked_kind = chat_resume.tracked_kind(run)
+        follow_kind = recovery_kind or tracked_kind
         run.finish(terminal)
     try:
         if run.forwarded_from and run.unsent and not run.follows_up:
@@ -350,6 +351,11 @@ async def _turn(
             from cognitrix.sessions.base import Session
 
             await Session.update_one({'id': sid}, {'pending_messages': list(run.unsent)})
+        if tracked_kind and run.status != 'complete' and chat_resume.is_shutting_down():
+            # The engine is stopping: the turn was interrupted, not stopped or
+            # failed. Its lease stays open (finish() keeps it) for the next
+            # engine, which reports the real outcome.
+            return
         unread = [*run.unsent, *remote_unsent]
         if run.follows_up and unread and run.status != 'stopped' and follow_up_session is not None:
             # Arrived too late for this turn: they start the next one, which

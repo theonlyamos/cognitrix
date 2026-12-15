@@ -492,8 +492,7 @@ async def test_report_limit_holds_while_the_parent_is_busy(db, world, monkeypatc
 async def test_follow_up_keeps_recovery_only_for_tracked_turns(db, world, monkeypatch, kind):
     # A restricted hand-off runs with recovery off; the turn its late
     # messages start must not switch recovery on (restart would drop the limits).
-    from cognitrix.sessions import agent_chats
-    from cognitrix.sessions import resume
+    from cognitrix.sessions import agent_chats, resume
     from cognitrix.sessions import runs as chat_runs
     from cognitrix.sessions.base import Session
 
@@ -527,8 +526,7 @@ async def test_follow_up_keeps_recovery_only_for_tracked_turns(db, world, monkey
 async def test_follow_up_of_a_resumed_turn_keeps_its_recovery_kind(db, world, monkeypatch):
     # Restart recovery tracks the run after starting it, without deferral, so
     # finishing the turn drops it from _TRACKED before the follow-up starts.
-    from cognitrix.sessions import agent_chats
-    from cognitrix.sessions import resume
+    from cognitrix.sessions import agent_chats, resume
     from cognitrix.sessions import runs as chat_runs
     from cognitrix.sessions.base import Session
 
@@ -602,3 +600,35 @@ async def test_deferred_lease_closes_when_post_turn_step_raises(db, world, monke
     leases = await resume.ChatTurnLease.find({'session_id': str(child.id)})
     assert len(leases) == 1
     assert leases[0].status == 'ended'
+
+
+async def test_shutdown_skips_the_report_of_an_interrupted_tracked_turn(db, world, monkeypatch):
+    from cognitrix.sessions import agent_chats, resume
+    from cognitrix.sessions.base import Session
+
+    monkeypatch.setattr(resume, '_SHUTTING_DOWN', False)
+    child = await agent_chats.create_chat('u1', HELPER, {'agent_id': BOSS.id, 'session_id': 'p1'})
+
+    async def interrupted(self, message, agent, **kwargs):
+        for _ in range(100):
+            if await resume.ChatTurnLease.find({'session_id': str(self.id)}):
+                break
+            await asyncio.sleep(0.01)
+        resume.shutting_down()
+        raise RuntimeError('connection closed while the engine stopped')
+
+    monkeypatch.setattr(Session, '__call__', interrupted)
+    reports = []
+
+    async def done(status, reply):
+        reports.append(status)
+
+    agent_chats.run_in_background('u1', HELPER, child, 'first', on_done=done, recovery_kind='agent')
+    await _settle()
+
+    # No bogus 'error' report: the lease stays open for the next engine to pick up.
+    assert reports == []
+    leases = await resume.ChatTurnLease.find({'session_id': str(child.id)})
+    assert len(leases) == 1
+    assert leases[0].status == 'running'
+    assert leases[0].history_len == 0  # baseline taken before the turn added anything
