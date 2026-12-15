@@ -75,6 +75,9 @@ def _tool_rounds():
 _ARG_NUM_PATTERN = re.compile(r'\$(\d+)(?!\d)')
 _ARGUMENTS_BRACKET_PATTERN = re.compile(r'\$ARGUMENTS\[(\d+)\]')
 _ARG_PATTERN = re.compile(r'\$\(arg\s+(\w+)\)')
+_ARG_PLACEHOLDER_PATTERN = re.compile(
+    r'\$\(arg\s+(\w+)\)|\$ARGUMENTS\[(\d+)\]|(\$ARGUMENTS)|\$(\d+)(?!\d)'
+)
 _DYNAMIC_CONTEXT_PATTERN = re.compile(r'!`([^`]+)`')
 
 # Tool alias map for AgentSkills compatibility
@@ -155,76 +158,28 @@ class SkillExecutor:
             # - str: legacy string format (e.g., "file.pdf medium")
             # - list: positional arguments (e.g., ["file.pdf", "medium"])
             # - dict: structured arguments (e.g., {"file_path": "file.pdf", "depth": "medium"})
-
-            # If arguments is already a dict, use it directly as skill_args
             if isinstance(arguments, dict):
                 skill_args = arguments
                 args_list = []
-            elif isinstance(arguments, list):
-                # List format: treat each item as positional arg
-                args_list = [str(arg) for arg in arguments]
             else:
-                # String format - parse with shlex (with Windows fix)
-                import sys
-                if sys.platform == 'win32':
-                    import re
-                    args_list = re.findall(r'(?:[^\s"]|"[^"]*")+', arguments) if arguments else []
-                    args_list = [arg.strip().strip('"') for arg in args_list]
-                else:
-                    import shlex
-                    args_list = shlex.split(arguments) if arguments else []
+                args_list = self.parse_arguments(arguments)
 
-            # If structured args provided via skill_args parameter, merge them into args_list
-            if skill_args and manifest.args:
-                # Map skill args by name to position
-                arg_mapping = {arg.name: idx for idx, arg in enumerate(manifest.args) if arg.name in skill_args}
-                for name, idx in arg_mapping.items():
-                    if idx < len(args_list):
-                        args_list[idx] = str(skill_args[name])
-                    else:
-                        args_list.append(str(skill_args[name]))
+            # 1. Template-only substitutions first. ${COGNITRIX_*} variables and
+            # !`cmd` dynamic context come from the skill author's SKILL.md, never
+            # from the person's arguments: arguments are substituted last, so a
+            # value such as "!`whoami`" or "${COGNITRIX_SKILL_DIR}" stays text.
+            template = self._resolve_env_substitutions(manifest.body, session, manifest)
+            template_dynamic = bool(self._dynamic_context_matches(template))
 
-            # Auto-build skill_args from positional arguments when not
-            # explicitly provided.  This covers CLI slash-command invocations
-            # (e.g. /research AI agents 2025) and load_skill calls that
-            # only pass an `arguments` string.
-            if not skill_args and manifest.args and args_list:
-                skill_args = {}
-                num_defs = len(manifest.args)
-                for idx, arg_def in enumerate(manifest.args):
-                    if idx < len(args_list):
-                        if idx == num_defs - 1 and len(args_list) > num_defs:
-                            # Last defined arg absorbs all remaining words
-                            # e.g. args=["AI","agents","2025"] → topic="AI agents 2025"
-                            skill_args[arg_def.name] = " ".join(args_list[idx:])
-                        else:
-                            skill_args[arg_def.name] = args_list[idx]
-                    elif arg_def.default is not None:
-                        skill_args[arg_def.name] = arg_def.default
-
-            # Resolve $(arg name) syntax whenever we have skill_args + definitions
-            if skill_args and manifest.args:
-                rendered = self._resolve_arg_syntax(manifest.body, skill_args, manifest.args)
-                # Arguments the body never mentions would otherwise never reach
-                # the model (it then guesses, e.g. write-file's content).
-                unused = self._unreferenced_args(manifest.body, skill_args)
-                if unused:
-                    rendered += '\n\n## Arguments\n' + '\n'.join(
-                        f'- {name}: {value}' for name, value in unused.items())
-            else:
-                rendered = manifest.body
-
-            # Resolve $ARGUMENTS, $N, $ARGUMENTS[N] substitutions
-            rendered = self._resolve_arguments(rendered, args_list)
-
-            # 2. Resolve environment substitutions (including ${COGNITRIX_SKILL_DIR})
-            rendered = self._resolve_env_substitutions(rendered, session, manifest)
-
-            # 3. Safety gate FIRST — a skill that runs shell commands (!`cmd`) or
+            # 2. Safety gate FIRST — a skill that runs shell commands (!`cmd`) or
             # installs packages is at least MEDIUM risk regardless of its declared
             # level. Approve BEFORE executing anything, so an untrusted skill can't
             # run commands / pip-install with no user interaction.
-            has_dynamic = bool(self._dynamic_context_matches(rendered))
+            # Argument text that looks like a dynamic command is never run (it is
+            # substituted after the commands execute), but it still trips the
+            # approval gate so a crafted argument can't slip past unnoticed.
+            has_dynamic = template_dynamic or bool(
+                self._dynamic_context_matches(self._raw_argument_text(arguments, skill_args)))
             has_deps = bool(manifest.dependencies.pip or manifest.dependencies.system)
             if has_dynamic or manifest.dependencies.pip:
                 require_host_process_authority(
@@ -246,8 +201,12 @@ class SkillExecutor:
                     )
                     return
 
-            # 4. Execute dynamic context commands (!`cmd`) — gated by the approval above
-            rendered = await self._resolve_dynamic_context(rendered)
+            # 3. Execute dynamic context commands (!`cmd`) — gated by the approval above
+            rendered = await self._resolve_dynamic_context(template)
+
+            # 4. Only now place the person's arguments.
+            rendered = self.render_arguments(
+                rendered, manifest.args, args_list, skill_args, unreferenced_from=manifest.body)
             yield SkillEvent(
                 type=SkillEventType.SKILL_CONTEXT_INJECTED,
                 skill_name=manifest.name,
@@ -299,6 +258,114 @@ class SkillExecutor:
     # ── Substitution ──
 
     @staticmethod
+    def parse_arguments(arguments: Any) -> list[str]:
+        """Split a positional arguments string (or list) into a list."""
+        if not arguments:
+            return []
+        if isinstance(arguments, list):
+            return [str(arg) for arg in arguments]
+        if isinstance(arguments, dict):
+            return []
+        import sys
+        if sys.platform == 'win32':
+            parts = re.findall(r'(?:[^\s"]|"[^"]*")+', arguments)
+            return [arg.strip().strip('"') for arg in parts]
+        import shlex
+        try:
+            return shlex.split(arguments)
+        except ValueError:
+            # Unbalanced quotes in free text ("don't ..."): keep the words.
+            return arguments.split()
+
+    @staticmethod
+    def _raw_argument_text(arguments: Any, skill_args: dict[str, Any] | None) -> str:
+        """Everything the caller supplied, as one string, for gate checks."""
+        parts = [str(arguments)] if arguments and not isinstance(arguments, dict) else []
+        values = arguments if isinstance(arguments, dict) else (skill_args or {})
+        parts.extend(str(v) for v in values.values())
+        return '\n'.join(parts)
+
+    @classmethod
+    def render_arguments(
+        cls,
+        body: str,
+        args_def: list | None,
+        args_list: list[str],
+        skill_args: dict[str, Any] | None = None,
+        unreferenced_from: str | None = None,
+    ) -> str:
+        """Place the caller's arguments into an already-rendered template.
+
+        Resolves $(arg name) (with defaults for omitted optional args, even when
+        no arguments were given), then $ARGUMENTS / $ARGUMENTS[N] / $N. Shared by
+        SkillExecutor.execute and the load_skill tool.
+        """
+        args_list = list(args_list or [])
+        skill_args = dict(skill_args or {})
+        args_def = args_def or []
+
+        # Structured args override the matching positional slot.
+        if skill_args and args_def:
+            for idx, arg_def in enumerate(args_def):
+                if arg_def.name not in skill_args:
+                    continue
+                if idx < len(args_list):
+                    args_list[idx] = str(skill_args[arg_def.name])
+                else:
+                    args_list.append(str(skill_args[arg_def.name]))
+
+        # Auto-build skill_args from positional arguments when not given
+        # explicitly (CLI slash commands, load_skill(arguments=...)).
+        if not skill_args and args_def and args_list:
+            num_defs = len(args_def)
+            for idx, arg_def in enumerate(args_def):
+                if idx < len(args_list):
+                    if idx == num_defs - 1 and len(args_list) > num_defs:
+                        # Last defined arg absorbs all remaining words
+                        # e.g. args=["AI","agents","2025"] → topic="AI agents 2025"
+                        skill_args[arg_def.name] = " ".join(args_list[idx:])
+                    else:
+                        skill_args[arg_def.name] = args_list[idx]
+                elif arg_def.default is not None:
+                    skill_args[arg_def.name] = arg_def.default
+
+        arg_values: dict[str, Any] = {}
+        for arg_def in args_def:
+            name = arg_def.name
+            if name in skill_args:
+                arg_values[name] = skill_args[name]
+            elif arg_def.default is not None:
+                arg_values[name] = arg_def.default
+            elif arg_def.required:
+                arg_values[name] = f'$(arg {name})'
+
+        joined_args = ' '.join(args_list)
+
+        # Single pass over the template so substituted values are never
+        # re-scanned for $ARGUMENTS, $N or $(arg ...) placeholders.
+        def replace_placeholder(m: re.Match) -> str:
+            if m.group(1) is not None:
+                return str(arg_values.get(m.group(1), m.group(0))) if args_def else m.group(0)
+            if m.group(2) is not None:
+                idx = int(m.group(2))
+                return args_list[idx - 1] if 0 < idx <= len(args_list) else m.group(0)
+            if m.group(3) is not None:
+                return joined_args
+            idx = int(m.group(4))
+            return args_list[idx - 1] if 0 < idx <= len(args_list) else m.group(0)
+
+        rendered = _ARG_PLACEHOLDER_PATTERN.sub(replace_placeholder, body)
+        if args_def and skill_args:
+            # Arguments the body never mentions would otherwise never reach
+            # the model (it then guesses, e.g. write-file's content).
+            unused = cls._unreferenced_args(
+                body if unreferenced_from is None else unreferenced_from, skill_args)
+            if unused:
+                rendered += '\n\n## Arguments\n' + '\n'.join(
+                    f'- {name}: {value}' for name, value in unused.items())
+        return rendered
+
+    @staticmethod
     def _unreferenced_args(body: str, skill_args: dict[str, Any]) -> dict[str, Any]:
         """The given arguments the body doesn't place with $(arg name) or $ARGUMENTS."""
         if '$ARGUMENTS' in body:
@@ -306,8 +373,9 @@ class SkillExecutor:
         used = set(_ARG_PATTERN.findall(body))
         return {k: v for k, v in skill_args.items() if k not in used and v not in (None, '')}
 
+    @staticmethod
     def _resolve_arg_syntax(
-        self, body: str, skill_args: dict[str, Any], args_def: list
+        body: str, skill_args: dict[str, Any], args_def: list
     ) -> str:
         """Replace $(arg name) with values from skill_args, using defaults if not provided."""
         # Build a lookup: arg name -> value (or default)
@@ -329,7 +397,8 @@ class SkillExecutor:
 
         return _ARG_PATTERN.sub(replace_arg, body)
 
-    def _resolve_arguments(self, body: str, args_list: list[str]) -> str:
+    @staticmethod
+    def _resolve_arguments(body: str, args_list: list[str]) -> str:
         """Replace $ARGUMENTS, $ARGUMENTS[N], and $N with actual values.
         
         $N and $ARGUMENTS[N] use 1-based indexing (like shell positional args).

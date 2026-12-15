@@ -21,7 +21,7 @@ TOOL_ALIASES = {
 
 
 @tool(name='load_skill', category='skills')
-async def load_skill(skill_name: str, context: str = "same") -> str:
+async def load_skill(skill_name: str, context: str = "same", arguments: str = "") -> str:
     """Load a skill's instructions into context.
 
     Use this tool to invoke a skill when you detect that the user's request
@@ -34,6 +34,8 @@ async def load_skill(skill_name: str, context: str = "same") -> str:
         skill_name: Name of the skill to execute (e.g. 'summarize-document')
         context: "same" (default) - follow instructions in current conversation
                  "fork" - create sub-agent with skill's allowed tools
+        arguments: Optional arguments for the skill, in order (e.g. 'security').
+                   Omitted optional arguments use the skill's defaults.
     
     Returns: 
         For "same": The rendered SKILL.md content with instructions to follow.
@@ -73,8 +75,8 @@ async def load_skill(skill_name: str, context: str = "same") -> str:
         available = own_names + [s.name for s in manager.list_skills_sync()]
         return f"Skill '{skill_name}' not found. Available skills: {available}"
 
-    # Render skill content - resolve environment variables
-    skill_content = _render_skill(manifest)
+    # Render skill content - environment variables, then the arguments
+    skill_content = _render_skill(manifest, arguments)
     if (note := _host_browser_note(manifest)):
         skill_content = note + '\n\n' + skill_content
 
@@ -113,16 +115,20 @@ def _host_browser_note(manifest) -> str:
             'computer instead: open_app with the web address, then the window tools.]')
 
 
-def _render_skill(manifest) -> str:
-    """Render skill content - resolve environment variables."""
-    replacements = {
-        '${COGNITRIX_SKILL_DIR}': manifest.source_path or '',
-    }
+def _render_skill(manifest, arguments: str = "") -> str:
+    """Render skill content: resolve the template's environment variables
+    first, then place the caller's arguments ($(arg name) with defaults,
+    $ARGUMENTS, $N). Arguments go in last so their text can't expand
+    ${COGNITRIX_SKILL_DIR}."""
+    from cognitrix.skills.executor import SkillExecutor
 
-    result = manifest.body
-    for placeholder, value in replacements.items():
-        result = result.replace(placeholder, value)
-    return result
+    result = manifest.body.replace('${COGNITRIX_SKILL_DIR}', manifest.source_path or '')
+    return SkillExecutor.render_arguments(
+        result,
+        getattr(manifest, 'args', None),
+        SkillExecutor.parse_arguments(arguments or ''),
+        unreferenced_from=manifest.body,
+    )
 
 
 async def _execute_forked(manifest, skill_content: str, parent) -> str:
