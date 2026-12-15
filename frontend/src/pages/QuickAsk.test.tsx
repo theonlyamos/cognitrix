@@ -15,6 +15,7 @@ const voice = vi.hoisted(() => ({
   onText: null as null | ((text: string) => void),
   start: vi.fn(async () => undefined),
   cancel: vi.fn(),
+  refreshSettings: vi.fn(async () => null),
   status: 'idle' as string,
   needsSetup: false,
 }));
@@ -32,6 +33,7 @@ vi.mock('@/components/VoiceInput', () => ({
       error: null,
       needsSetup: voice.needsSetup,
       dismiss: vi.fn(),
+      refreshSettings: voice.refreshSettings,
       start: voice.start,
       stop: vi.fn(async () => undefined),
       cancel: voice.cancel,
@@ -68,6 +70,7 @@ describe('QuickAsk', () => {
     voice.needsSetup = false;
     voice.start.mockClear();
     voice.cancel.mockClear();
+    voice.refreshSettings.mockClear();
   });
   afterEach(() => vi.unstubAllGlobals());
 
@@ -155,5 +158,17 @@ describe('QuickAsk', () => {
     expect(await screen.findByText('Answer 4.')).toBeInTheDocument();
     const sessions = fetchMock.mock.calls.map((c) => JSON.parse(((c as unknown as [string, RequestInit])[1]).body as string).session_id);
     expect(sessions).toEqual([null, 'first', null, 'second']);
+  });
+
+  it('refreshes voice settings when QuickAsk opens or gains focus', async () => {
+    render(<QuickAsk />);
+    await waitFor(() => expect(desktopEvents.has('quick-ask-open')).toBe(true));
+    voice.refreshSettings.mockClear();
+
+    await act(async () => desktopEvents.get('quick-ask-open')?.());
+    expect(voice.refreshSettings).toHaveBeenCalledTimes(1);
+
+    act(() => { window.dispatchEvent(new Event('focus')); });
+    expect(voice.refreshSettings).toHaveBeenCalledTimes(2);
   });
 });

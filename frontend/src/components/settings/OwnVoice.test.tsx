@@ -221,4 +221,41 @@ describe('OwnVoiceSettings', () => {
     await waitFor(() => expect(apiPut).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Try meetings again' })).not.toBeInTheDocument());
   });
+
+  it('records uncompressed audio (preferCompressed: false) for Fish voice cloning', async () => {
+    const mediaRecorderCtor = vi.fn();
+    class SpyMediaRecorder {
+      static isTypeSupported = vi.fn(() => true);
+      constructor(...args: unknown[]) { mediaRecorderCtor(...args); }
+    }
+    const stopTrack = vi.fn();
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop: stopTrack }] })) },
+    });
+    class FakeAudioContext {
+      sampleRate = 16000;
+      state = 'running';
+      destination = {};
+      audioWorklet = { addModule: vi.fn(async () => { throw new Error('no worklet'); }) };
+      resume = vi.fn(async () => undefined);
+      close = vi.fn(async () => undefined);
+      createMediaStreamSource = vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() }));
+      createAnalyser = vi.fn(() => ({ fftSize: 0 }));
+      createGain = vi.fn(() => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() }));
+      createScriptProcessor = vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null }));
+    }
+    vi.stubGlobal('MediaRecorder', SpyMediaRecorder);
+    vi.stubGlobal('AudioContext', FakeAudioContext);
+    try {
+      render(<OwnVoiceSettings />);
+      await screen.findByText('Kofi');
+      fireEvent.click(screen.getByRole('button', { name: 'Record' }));
+      await screen.findByRole('button', { name: 'Stop' });
+      expect(mediaRecorderCtor).not.toHaveBeenCalled();
+      expect(SpyMediaRecorder.isTypeSupported).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
