@@ -153,17 +153,31 @@ member's turn ends. A dropped plan leaves no folder.
 
 ## Limits
 Per person, in Settings > Swarms (`SwarmSettings`): on/off, workers at once
-(4), workers per swarm (25), how many may start without asking (5) and a token
-limit per swarm (2,000,000). Above the "without asking" number the lead asks
+(20), workers per swarm (100), how many may start without asking (5) and a token
+limit per swarm (60,000,000). Above the "without asking" number the lead asks
 the person with a question card, unless the message was sent with the Swarm
 switch on. An admin can cap a person's workers at once and per swarm in
-Settings > People. Server ceilings: `COGNITRIX_SWARM_MAX_CONCURRENCY` (8),
-`COGNITRIX_SWARM_MAX_WORKERS` (50), `COGNITRIX_SWARM_MAX_TOKENS` (20,000,000).
+Settings > People. Server ceilings: `COGNITRIX_SWARM_MAX_CONCURRENCY` (40),
+`COGNITRIX_SWARM_MAX_WORKERS` (200), `COGNITRIX_SWARM_MAX_TOKENS` (100,000,000).
 A worker's turn is limited by `COGNITRIX_SWARM_WORKER_TIMEOUT` (1,800 seconds,
 long enough for a full test run); inside a task run, by what is left of the
 step's wait less 4 minutes to hand back. Every worker (chat or task run) is told
 to wrap up at 80% of that time. Wrap-up notes only matter while the turn works:
 one that arrives as the model gives its answer never asks it for another.
+
+**Small hosts.** These defaults suit a well-sized server, not a small
+self-hosted one. 20 workers at once means up to 20 worker turns in one process
+(and, for editors, 20 git worktrees and possibly 20 coding agent CLI
+processes), which can exhaust memory on a 2 GB VPS. Each worker may use 1,000,000
+tokens before it is told to wrap up and 3,000,000 before it is stopped, and the
+60,000,000-token swarm budget only stops *new* workers from starting: workers
+already running finish their turns, so one swarm can spend past it. On a small
+host, lower `COGNITRIX_SWARM_MAX_CONCURRENCY` (e.g. 2-4),
+`COGNITRIX_SWARM_MAX_WORKERS` and `COGNITRIX_SWARM_MAX_TOKENS`; people's
+settings are held inside those. Admins can also cap a person in Settings >
+People, and each person can lower workers at once, the token limit per swarm
+and the reader/editor caps in Settings > Swarms. Saved settings accept numbers
+up to 100,000,000 or a ceiling set higher than that.
 
 A worker always hands back what it did:
 * **Cut off at its time limit or token cap**: an answer the turn already wrote
@@ -276,8 +290,9 @@ shows the menu.
 
 ## Keeping workers cheap
 
-- **Token caps**: 60k for readers, 200k for editors by default (Settings). At
-  80% the worker is told to wrap up; at 125% an API-model worker is stopped and
+- **Token caps**: 1,000,000 for readers and editors by default (Settings). At
+  the cap the worker is told to wrap up; at 3x it (3,000,000 by default) an
+  API-model worker is stopped and
   hands back what it did (see above); a coding agent CLI, which counts its tokens
   only after its answer, keeps that answer and gets no more turns.
 - **Lean context**: workers get no saved memories, cards or awareness block,
