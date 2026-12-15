@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api, errorMessage } from '@/lib/api';
 import { useEventStream } from '@/hooks/useEventStream';
+import { useGroupedText } from '@/hooks/useGroupedText';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
 import { QuestionCard, type QuestionAnswer, type QuestionRequest } from '@/components/QuestionCard';
 import { LoadingState, ErrorState } from '@/components/list-ui';
@@ -254,7 +255,21 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     if (chatIdRef.current) void loadChat(chatIdRef.current, { keepStatus: true });
   }, [loadChat, refresh]);
 
+  // Streamed words reach the page in small groups, a few times a second.
+  const words = useGroupedText((text) => {
+    setMessages((prev) => {
+      const last = prev[prev.length - 1];
+      if (last?.role === 'assistant' && !last.closed) {
+        return [...prev.slice(0, -1), { ...last, content: last.content + text }];
+      }
+      return [...prev, { id: newId(), role: 'assistant', content: text, speaker: speakerRef.current || undefined }];
+    });
+  });
+
+  const { add: addWords, flush: flushWords } = words;
   const onEvent = useCallback((event: RunEvent) => {
+    // Anything else comes after the words that arrived before it.
+    if (event.type !== 'generate') flushWords();
     switch (event.type) {
       case 'run_attached': {
         const base = [...baseRef.current];
@@ -283,14 +298,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
         break;
       }
       case 'generate':
-        if (!event.content) break;
-        setMessages((prev) => {
-          const last = prev[prev.length - 1];
-          if (last?.role === 'assistant' && !last.closed) {
-            return [...prev.slice(0, -1), { ...last, content: last.content + event.content }];
-          }
-          return [...prev, { id: newId(), role: 'assistant', content: event.content || '', speaker: speakerRef.current || undefined }];
-        });
+        if (event.content) addWords(event.content);
         break;
       case 'tool':
         if (!event.tool_name) break;
@@ -360,7 +368,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
       default:
         break;
     }
-  }, [finish]);
+  }, [finish, addWords, flushWords]);
 
   useEventStream<RunEvent>({
     path: follow ? `/agents/runs/${encodeURIComponent(follow.sid)}/events?run=${encodeURIComponent(follow.runId)}` : null,

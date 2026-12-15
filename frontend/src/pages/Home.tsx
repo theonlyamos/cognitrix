@@ -67,7 +67,7 @@ import { createDraftStore, useDraftHasText } from '@/lib/composerDraft';
 import { DraftTextarea } from '@/components/DraftTextarea';
 import { useLatestCallback } from '@/hooks/useLatestCallback';
 import { useStickToBottom } from '@/hooks/useStickToBottom';
-import { useProgressiveTail } from '@/hooks/useProgressiveTail';
+import { useTailWindow } from '@/hooks/useTailWindow';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { CHATS_EDITED, chatHref, chatsStale, newChatHref, setChatNav, type ChatsEditedDetail } from '@/lib/chatNav';
 import { getSpeechPrefs, speakText, stopSpeaking } from '@/lib/speech';
@@ -192,6 +192,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const [stopping, setStopping] = useState(false);
   const [stopError, setStopError] = useState<string | null>(null);
   const [planning, setPlanning] = useState<string | null>(null); // transient status (e.g. multi-step)
+  // The page already shows "a reply is being written". Every piece of a
+  // reply would otherwise set the three states above again, a hundred times
+  // a second, and React can run this whole page once more for a state set to
+  // what it already is.
+  const writingRef = useRef(false);
+  writingRef.current = !waiting && streaming && planning === null;
   const [rework, setRework] = useState<Rework | null>(null);
   // Sent while the agent works; read after its current step (steering).
   const [waitingMsgs, setWaitingMsgs] = useState<WaitingMessage[]>([]);
@@ -1343,14 +1349,20 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     stickRef(node);
   }, [stickRef]);
   const stickNow = stick.stickNow;
-  // How much of a long chat is on the page yet (it opens from its end).
-  // Someone reading further up keeps their place while older messages are
-  // added above them (browsers without scroll anchoring would jump).
+  // How much of a long chat is on the page (it opens from its end, and older
+  // messages are added above as the reader scrolls up to them). Someone
+  // reading further up keeps their place while they are added (browsers
+  // without scroll anchoring would jump).
   const fromEndRef = useRef<number | null>(null);
-  const shownFrom = useProgressiveTail(messages.length, activeSessionId, () => {
-    const el = transcriptRef.current;
-    fromEndRef.current = el ? el.scrollHeight - el.scrollTop : null;
+  const tail = useTailWindow(messages.length, activeSessionId, {
+    beforeStep: () => {
+      const el = transcriptRef.current;
+      fromEndRef.current = el ? el.scrollHeight - el.scrollTop : null;
+    },
+    root: () => transcriptRef.current,
   });
+  const shownFrom = tail.start;
+  const collapseTail = tail.collapse;
   const stickFollowing = stick.followingRef;
   useLayoutEffect(() => {
     const el = transcriptRef.current;
@@ -1369,9 +1381,13 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     for (let i = messages.length - 1; i >= 0; i--) {
       if (messages[i].role === 'user') { sent = messages[i].id; break; }
     }
-    if (sent && lastSentRef.current !== null && sent !== lastSentRef.current) stickFollow();
+    if (sent && lastSentRef.current !== null && sent !== lastSentRef.current) {
+      stickFollow();
+      // Back at the end: what was added further up while reading comes off the page again.
+      collapseTail();
+    }
     lastSentRef.current = sent;
-  }, [messages, stickFollow]);
+  }, [messages, stickFollow, collapseTail]);
 
   // The composer grows to fit multi-line input itself (DraftTextarea).
 
@@ -1717,13 +1733,18 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         // List the new conversation now, not only once its reply is saved.
         void refetchConvos({ silent: true });
       }
+      // Another event may change what the page shows before it is drawn again.
+      if (event.type !== 'generate') writingRef.current = false;
       switch (event.type) {
         case 'generate':
           if (event.content) {
             appendToLastMessage(event.content);
-            setWaiting(false);
-            setStreaming(true);
-            setPlanning(null);
+            if (!writingRef.current) {
+              writingRef.current = true;
+              setWaiting(false);
+              setStreaming(true);
+              setPlanning(null);
+            }
           }
           break;
         case 'thinking_time': {
@@ -3957,7 +3978,14 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             </NewChatGreeting>
           ) : (
             <div className="py-4">
-              {/* A long chat opens from its end; older messages are added above as the page has time. */}
+              {/* A long chat opens from its end; older messages are added above as the reader scrolls up to them. */}
+              {shownFrom > 0 && (
+                <div ref={tail.topRef} className="mx-auto flex w-full max-w-3xl justify-center px-4 pb-3 sm:px-6">
+                  <button type="button" onClick={tail.showEarlier} className="min-h-11 rounded-full border border-line bg-panel px-3.5 text-[12.5px] text-fg-dim transition-colors hover:text-fg sm:min-h-0 sm:py-1.5">
+                    {tr('ui.home.showEarlierMessages')}
+                  </button>
+                </div>
+              )}
               {(shownFrom > 0 ? messages.slice(shownFrom) : messages).map((message, offset) => { const index = shownFrom + offset; return (
                 <ChatMessageRow
                   key={message.id}

@@ -2889,6 +2889,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.home.scratchFolder": "Carpeta temporal",
   "ui.home.script": "Script",
   "ui.home.send": "Enviar",
+  "ui.home.showEarlierMessages": "Mostrar mensajes anteriores",
   "ui.home.skills": "HABILIDADES",
   "ui.home.stillWorking": "Sigue trabajando…",
   "ui.home.stopResponse": "Detener la respuesta",
