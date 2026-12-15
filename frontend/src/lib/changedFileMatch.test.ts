@@ -85,7 +85,7 @@ describe('matchChangedFile suffix tightening', () => {
 
   it('does not tie an unrelated absolute path to a changed file by basename alone', () => {
     expect(matchChangedFile(sources, '/home/other/README.md')).toBeNull();
-    expect(matchChangedFile(sources, 'C:\Users\me\README.md')).toBeNull();
+    expect(matchChangedFile(sources, 'C:\\Users\\me\\README.md')).toBeNull();
   });
 
   it('does not suffix-match two different absolute paths', () => {

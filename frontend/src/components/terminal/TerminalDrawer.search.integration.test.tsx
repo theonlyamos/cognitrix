@@ -14,6 +14,7 @@ interface FakeTerminalInstance {
 const xtermRuntime = vi.hoisted(() => ({
   instances: [] as FakeTerminalInstance[],
   searchResult: true,
+  findNextCalls: 0,
 }));
 
 vi.mock('@/lib/api', async (importOriginal) => ({
@@ -55,7 +56,7 @@ vi.mock('@xterm/xterm', () => ({
       hasSelection: vi.fn(() => Boolean(inst.selection)),
       clearSelection: inst.clearSelection,
       reset: vi.fn(),
-      write: vi.fn(),
+      write: vi.fn((_data: string, cb?: () => void) => { cb?.(); }),
       dispose: vi.fn(),
       options: {},
       cols: 80,
@@ -77,6 +78,7 @@ vi.mock('@xterm/addon-search', () => ({
     return {
       _attach(inst: FakeTerminalInstance) { attached = inst; },
       findNext: vi.fn((query: string) => {
+        xtermRuntime.findNextCalls += 1;
         if (xtermRuntime.searchResult) attached?.fireSelection(query);
         return xtermRuntime.searchResult;
       }),
@@ -98,9 +100,16 @@ class FakeResizeObserver {
 
 class FakeWebSocket {
   static OPEN = 1;
+  static instances: FakeWebSocket[] = [];
   readyState = 1;
   send = vi.fn();
   close = vi.fn();
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+  onclose: ((event: { code: number }) => void) | null = null;
+  constructor() {
+    FakeWebSocket.instances.push(this);
+  }
 }
 
 const place = () => ({
@@ -119,6 +128,8 @@ beforeEach(() => {
   Object.values(api).forEach((fn) => fn.mockReset());
   xtermRuntime.instances = [];
   xtermRuntime.searchResult = true;
+  xtermRuntime.findNextCalls = 0;
+  FakeWebSocket.instances = [];
   rafQueue = [];
   vi.stubGlobal('ResizeObserver', FakeResizeObserver);
   vi.stubGlobal('WebSocket', FakeWebSocket);
@@ -185,10 +196,19 @@ describe('TerminalDrawer + XtermView focus and selection integration', () => {
     const input = screen.getByRole('textbox', { name: 'Search terminal' });
     expect(document.activeElement).toBe(input);
 
+    // Deliver initial terminal output so XtermView marks itself ready for search.
+    await act(async () => { await Promise.resolve(); });
+    act(() => {
+      FakeWebSocket.instances.forEach((ws) => {
+        ws.onmessage?.({ data: JSON.stringify({ t: 'hello', d: 'needle output\r\n' }) });
+      });
+    });
+
     vi.useFakeTimers();
     fireEvent.change(input, { target: { value: 'needle' } });
     act(() => { vi.advanceTimersByTime(120); });
     vi.useRealTimers();
+    expect(xtermRuntime.findNextCalls).toBeGreaterThan(0);
     expect(screen.queryByRole('button', { name: 'Ask Ada' })).not.toBeInTheDocument();
 
     // Switch back to tab 2 while find bar is open: tab 2 must NOT steal focus!

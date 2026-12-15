@@ -248,7 +248,7 @@ export function TerminalDrawer({ sessionId, draft, agentId, agentName, onClose, 
       const matched = view.findNext(findQuery, { caseSensitive: findCase, incremental: true });
       showFindResult(matched);
     }
-  }, [activeKey, activeMounted, cancelFindDebounce, findQuery, findCase]);
+  }, [activeKey, activeMounted, cancelFindDebounce, findQuery, findCase, showFindResult]);
 
   const closeFind = useCallback(() => {
     cancelFindDebounce();
@@ -257,7 +257,7 @@ export function TerminalDrawer({ sessionId, draft, agentId, agentName, onClose, 
     setSelection('');
     views.current.get(activeKey)?.clearSearch();
     views.current.get(activeKey)?.focus();
-  }, [activeKey, cancelFindDebounce]);
+  }, [activeKey, cancelFindDebounce, showFindResult]);
 
   const toggleFind = useCallback(() => {
     if (findOpen) closeFind();
@@ -274,7 +274,7 @@ export function TerminalDrawer({ sessionId, draft, agentId, agentName, onClose, 
     }
     const matched = view.findNext(findQuery, { caseSensitive: findCase });
     showFindResult(matched);
-  }, [activeKey, activeMounted, cancelFindDebounce, findQuery, findCase]);
+  }, [activeKey, activeMounted, cancelFindDebounce, findQuery, findCase, showFindResult]);
 
   const runFindPrev = useCallback(() => {
     cancelFindDebounce();
@@ -286,7 +286,7 @@ export function TerminalDrawer({ sessionId, draft, agentId, agentName, onClose, 
     }
     const matched = view.findPrevious(findQuery, { caseSensitive: findCase });
     showFindResult(matched);
-  }, [activeKey, activeMounted, cancelFindDebounce, findQuery, findCase]);
+  }, [activeKey, activeMounted, cancelFindDebounce, findQuery, findCase, showFindResult]);
 
   const onFindChange = (value: string) => {
     setFindQuery(value);
@@ -367,7 +367,7 @@ export function TerminalDrawer({ sessionId, draft, agentId, agentName, onClose, 
     } else {
       showFindResult(null);
     }
-  }, [activeKey, activeMounted, findOpen, findQuery, findCase, cancelFindDebounce]);
+  }, [activeKey, activeMounted, findOpen, findQuery, findCase, cancelFindDebounce, showFindResult]);
 
   // A tab's first output arrived: run the open search on it now, instead of the
   // "no matches" an empty, still-connecting buffer would have given.

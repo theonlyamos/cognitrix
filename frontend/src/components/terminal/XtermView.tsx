@@ -220,6 +220,7 @@ export const XtermView = forwardRef<XtermHandle, Props>(function XtermView(props
           // Watch-only tabs have nowhere to type: no cursor.
           if (latest.current.readOnly) xterm.write('\x1b[?25l');
           if (frame.d) xterm.write(frame.d, markReady);
+          else markReady();
         } else if (frame.t === 'out') {
           xterm.write(frame.d, markReady);
         } else if (frame.t === 'reset') {
@@ -227,6 +228,7 @@ export const XtermView = forwardRef<XtermHandle, Props>(function XtermView(props
           xterm.reset();
           if (latest.current.readOnly) xterm.write('\x1b[?25l');
           if (frame.d) xterm.write(frame.d, markReady);
+          else markReady();
         } else if (frame.t === 'exit') {
           finished = true;
           latest.current.onExit?.(frame.code);

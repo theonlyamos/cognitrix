@@ -1761,12 +1761,14 @@ async def _deliver_handoff_report(
     status: str,
     reply: str,
     caller_limit: str = '',
+    *,
+    recoverable: bool = True,
 ) -> None:
     from cognitrix.sessions import agent_chats  # noqa: WPS433
     from cognitrix.sessions import resume as chat_resume
     from cognitrix.teams.group_chat import _strip_think  # noqa: WPS433
 
-    if status != 'complete' and chat_resume.is_shutting_down():
+    if recoverable and status != 'complete' and chat_resume.is_shutting_down():
         return  # interrupted by the engine stopping: its lease is picked up after restart
     text = _handoff_report(agent_name, sid, status, _strip_think(reply or '').strip())
     try:
@@ -1817,12 +1819,13 @@ def _start_handoff(authority, agent, saved, current, task: str, child_context, d
         _CALL_AGENT_DEPTH.set(depth + 1)
         return HANDOFF_TURN_SECONDS
 
+    recovery_kind = 'agent' if _can_recover_handoff(child_context) else ''
+
     async def done(status: str, reply: str) -> None:
         await _deliver_handoff_report(
             user_key, caller_agent_id, caller_id, agent.name, sid, status, reply,
-            caller_limit=saved.caller_limit or '')
+            caller_limit=saved.caller_limit or '', recoverable=bool(recovery_kind))
 
-    recovery_kind = 'agent' if _can_recover_handoff(child_context) else ''
     agent_chats.run_in_background(
         user_key, agent, saved, task, on_done=done, setup=setup, tool_context=child_context,
         recovery_kind=recovery_kind)
