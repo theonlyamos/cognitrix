@@ -1812,9 +1812,10 @@ async def test_session_failure_before_adoption_rolls_promoted_media_back(monkeyp
     })
 
     response = await manager.sse_endpoint(Request())
+    # The error is the turn's terminal event: nothing follows it.
     assert (await _next_json(response.body_iterator))['type'] == 'error'
     assert len(rolled_back) == 1
-    assert manager.turn_output_queue.empty()
+    assert manager.turn_output_queue is None or manager.turn_output_queue.empty()
     await response.body_iterator.aclose()
 
 
@@ -2226,12 +2227,14 @@ async def test_permanent_cleanup_failure_reaches_client_as_generic_error(monkeyp
         'staged_attachments': staged,
     })
     response = await manager.sse_endpoint(Request())
-    first = await _next_json(response.body_iterator)
+    # One error, as the turn's terminal event (the turn failed: it isn't
+    # followed by a normal end).
     terminal = await _next_json(response.body_iterator)
 
-    assert first['type'] == terminal['type'] == 'error'
-    assert first['content'] == terminal['content'] == sse._ATTACHMENT_UNAVAILABLE
-    assert 'private' not in json.dumps([first, terminal])
+    assert terminal['type'] == 'error'
+    assert terminal['content'] == sse._ATTACHMENT_UNAVAILABLE
+    assert 'private' not in json.dumps(terminal)
+    assert manager.turn_output_queue is None or manager.turn_output_queue.empty()
     await response.body_iterator.aclose()
 
 

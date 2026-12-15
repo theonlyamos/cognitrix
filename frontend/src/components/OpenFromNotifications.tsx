@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { safeAppPath } from '@/lib/desktop';
 
 /** A message from the service worker asking this window to show a page. */
 interface OpenMessage {
@@ -10,7 +11,20 @@ interface OpenMessage {
 const isOpenMessage = (data: unknown): data is OpenMessage =>
   Boolean(data) && (data as OpenMessage).type === 'cognitrix:open' && typeof (data as OpenMessage).url === 'string';
 
-const inApp = (url: string) => url.startsWith('/') && !url.startsWith('//');
+/** A page of this site to open, or null (other sites, "//host", "/\host"). */
+const inApp = (url: unknown): string | null => safeAppPath(url);
+
+/** Only our own worker (/sw.js on this origin) may ask. */
+function fromOurWorker(event: MessageEvent): boolean {
+  if (event.origin && event.origin !== window.location.origin) return false;
+  if (typeof ServiceWorker === 'undefined' || !(event.source instanceof ServiceWorker)) return false;
+  try {
+    const script = new URL(event.source.scriptURL);
+    return script.origin === window.location.origin && script.pathname === '/sw.js';
+  } catch {
+    return false;
+  }
+}
 
 /** Opens the page a pressed notification points at inside the running app
  *  (no reload, so an unsent message stays in its box). The service worker
@@ -20,17 +34,16 @@ const inApp = (url: string) => url.startsWith('/') && !url.startsWith('//');
 export default function OpenFromNotifications() {
   const navigate = useNavigate();
   useEffect(() => {
-    const open = (url: string) => {
-      if (inApp(url)) navigate(url);
-    };
     const onWorker = (event: MessageEvent) => {
-      if (!isOpenMessage(event.data)) return;
-      open(event.data.url);
+      if (!isOpenMessage(event.data) || !fromOurWorker(event)) return;
+      const path = inApp(event.data.url);
+      if (!path) return;  // no answer: the worker opens it some other way
+      navigate(path);
       event.ports?.[0]?.postMessage({ type: 'cognitrix:opened' });
     };
     const onWindow = (event: Event) => {
-      const url = (event as CustomEvent<unknown>).detail;
-      if (typeof url === 'string') open(url);
+      const path = inApp((event as CustomEvent<unknown>).detail);
+      if (path) navigate(path);
     };
     const worker = typeof navigator !== 'undefined' && 'serviceWorker' in navigator ? navigator.serviceWorker : null;
     worker?.addEventListener('message', onWorker);

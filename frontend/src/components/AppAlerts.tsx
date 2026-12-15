@@ -6,7 +6,7 @@ import { tr } from '@/lib/i18n';
 
 function Toast({ n, onDismiss }: { n: AppNotification; onDismiss: () => void }) {
   const navigate = useNavigate();
-  const urgent = n.event === 'approval' || n.event === 'question';
+  const urgent = Boolean(n.urgent) || n.event === 'approval' || n.event === 'question';
 
   const dismissRef = useRef(onDismiss);
   dismissRef.current = onDismiss;

@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
+import { unsubscribeOnLogout } from '@/lib/push';
 import { AUTH_EXPIRED_EVENT, clearToken, getToken, refreshTokenIfOld, restoreToken, setToken } from '@/lib/session';
 import { forgetLimits } from '@/lib/harnessLimits';
 import { clearSignedOut, markSignedOut, rememberPerson } from '@/lib/knownPeople';
@@ -68,7 +69,10 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
     // End this device's sign-in on the server too, so the token can't be reused.
     const token = getToken();
     if (token) {
-      void Promise.resolve()
+      // Stop this browser's pushes first (they would show this account's
+      // chats to whoever signs in next), while the token still works.
+      void unsubscribeOnLogout(token)
+        .catch(() => undefined)
         .then(() => fetch(`${API_BACKEND_URI}/auth/sign-ins/sign-out`, {
           method: 'POST', headers: { Authorization: `Bearer ${token}` },
         }))

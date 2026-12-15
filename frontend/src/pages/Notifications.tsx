@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   EVENT_LABELS,
@@ -32,8 +33,21 @@ export { Toggle };
 
 /** Where each kind of event reaches you: Settings › Notifications. */
 export function NotificationPrefsCard() {
-  const { prefs, setPref, acceptPushOffer } = useNotifications();
+  const { prefs, setPref, acceptPushOffer, browserPermission, notifyPushChanged } = useNotifications();
   const desktopApp = isDesktop();
+  const [asking, setAsking] = useState(false);
+  const [askError, setAskError] = useState<string | null>(null);
+  const allowNotifications = async () => {
+    if (asking) return;
+    setAsking(true);
+    setAskError(null);
+    try {
+      if (!(await acceptPushOffer())) setAskError(tr('ui.notifications.notificationsBlockedForThisSite'));
+    } finally {
+      notifyPushChanged();
+      setAsking(false);
+    }
+  };
   return (
     <div>
           <div className="overflow-hidden rounded-[14px] border border-line bg-panel">
@@ -70,14 +84,18 @@ export function NotificationPrefsCard() {
               </tbody>
             </table>
           </div>
-          {!desktopApp && typeof Notification !== 'undefined' && Notification.permission === 'default' && (
+          {!desktopApp && browserPermission === 'default' && (
             <button
               type="button"
-              onClick={() => void acceptPushOffer()}
-              className="mt-3 h-9 rounded-lg border border-line px-3 text-[13px] hover:bg-panel-2"
+              disabled={asking}
+              onClick={() => void allowNotifications()}
+              className="mt-3 h-9 rounded-lg border border-line px-3 text-[13px] hover:bg-panel-2 disabled:opacity-60"
             >
               {tr('ui.notifications.allowBrowserNotifications')}
             </button>
+          )}
+          {!desktopApp && askError && (
+            <p role="alert" className="mt-2 text-[12.5px] text-danger-ink">{askError}</p>
           )}
           {!desktopApp && <PushCard />}
     </div>

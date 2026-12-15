@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Callable
+import re
+from collections.abc import Callable
+from typing import Any
 
 logger = logging.getLogger('cognitrix.log')
 
@@ -31,24 +33,54 @@ def _preview(text: Any) -> str:
     return text if len(text) <= PREVIEW_CHARS else text[:PREVIEW_CHARS - 1] + '…'
 
 
+_THINK_BLOCK = re.compile(r'<think>.*?</think>', re.DOTALL | re.IGNORECASE)
+_THINK_TAIL = re.compile(r'<think>.*\Z', re.DOTALL | re.IGNORECASE)
+
+
+def strip_thinking(text: str) -> str:
+    """``text`` without ``<think>`` blocks, including one left unclosed."""
+    return _THINK_TAIL.sub('', _THINK_BLOCK.sub('', text or '')).strip()
+
+
 def last_reply_text(events: list[dict[str, Any]]) -> str:
-    """The text of the turn's last answer, from a chat run's event log."""
-    for event in reversed(events or []):
-        if event.get('type') == 'generate' and isinstance(event.get('content'), str) and event['content'].strip():
-            return event['content']
+    """The text of the turn's last answer, from a chat run's event log: the
+    last saved reply's words, else the last streamed text. Never the model's
+    thinking."""
+    events = [e for e in events or [] if isinstance(e, dict)]
+    for event in reversed(events):
+        if event.get('type') == 'reply_saved' and isinstance(event.get('words'), str):
+            words = strip_thinking(event['words'])
+            if words:
+                return words
+    for event in reversed(events):
+        if event.get('type') == 'generate' and isinstance(event.get('content'), str):
+            text = strip_thinking(event['content'])
+            if text:
+                return text
     return ''
+
+
+def _turn_answered(run: Any) -> bool:
+    """The turn ended on its own with an answer, not an error."""
+    if getattr(run, 'status', '') != 'complete' or getattr(run, 'failed', False):
+        return False
+    events = [e for e in (getattr(run, 'events', None) or []) if isinstance(e, dict)]
+    if not events or events[-1].get('type') != 'turn_complete':
+        return False
+    return not any(e.get('type') == 'error' for e in events)
 
 
 # ------------------------------------------------------------- chat replies
 
 def reply_hook(agent_name: str, href: str) -> Callable[[Any], None]:
     """A ``ChatRun.on_finish`` hook that pushes "<agent> replied" once the
-    turn has finished on its own. A turn the person stopped, one that ended
-    in an error, and chats agents run among themselves push nothing."""
+    turn has finished on its own with an answer. A turn the person stopped,
+    one that ended in or only reported an error, and chats agents run among
+    themselves push nothing."""
 
     def finished(run: Any) -> None:
         try:
-            if getattr(run, 'status', '') != 'complete':
+            if not _turn_answered(run):
                 return
             if getattr(run, 'started_by_agent', False) or getattr(run, 'swarm_id', ''):
                 return
@@ -61,7 +93,8 @@ def reply_hook(agent_name: str, href: str) -> Callable[[Any], None]:
             webpush.send_soon(
                 str(run.user_key), f'{agent_name or "Your agent"} replied',
                 text or 'Open the chat to read the reply.',
-                url=href, tag=f'reply-{run.session_id}', event='chat_reply')
+                url=href, tag=f'reply-{run.session_id}', event='chat_reply',
+                extra={'renotify': True}, session_id=str(run.session_id))
         except Exception:
             logger.exception('Could not push a finished chat reply')
 
@@ -79,6 +112,13 @@ def question_text(spec_event: dict[str, Any]) -> str:
     return ''
 
 
+def question_tag(request_id: str) -> str:
+    """The tag the app uses for a question's notice (ids may already carry
+    the ``question-`` prefix)."""
+    request_id = str(request_id)
+    return request_id if request_id.startswith('question-') else f'question-{request_id}'
+
+
 async def _question_later(request_id: str, user_key: str, agent_name: str, href: str) -> None:
     from cognitrix.questions import broker
     from cognitrix.safety.approval_alerts import alert_delay
@@ -92,7 +132,7 @@ async def _question_later(request_id: str, user_key: str, agent_name: str, href:
     await webpush.send_to_user(
         user_key, f'{agent_name or "An agent"} asked you a question',
         _preview(question_text(pending.event())) or 'Open the chat to answer.',
-        url=href, tag=f'question-{request_id}', event='question',
+        url=href, tag=question_tag(request_id), event='question',
         extra={'require_interaction': True})
 
 

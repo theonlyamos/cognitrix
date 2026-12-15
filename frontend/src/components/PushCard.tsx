@@ -14,7 +14,10 @@ export function PushCard() {
   const [here, setHere] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
-  const prefs = useOptionalNotifications()?.prefs;
+  const notifications = useOptionalNotifications();
+  const prefs = notifications?.prefs;
+  const pushVersion = notifications?.pushVersion ?? 0;
+  const notifyPushChanged = notifications?.notifyPushChanged;
 
   const load = useCallback(async () => {
     try {
@@ -26,7 +29,8 @@ export function PushCard() {
     }
   }, []);
 
-  useEffect(() => { void load(); }, [load]);
+  // Again when push was switched on or off elsewhere (the offer, another tab).
+  useEffect(() => { void load(); }, [load, pushVersion]);
 
   if (!state?.available) return null;
 
@@ -74,8 +78,12 @@ export function PushCard() {
           checked={onHere}
           disabled={busy || !supported}
           onChange={(on) => void run(async () => {
-            if (on) await enablePush(state.public_key, prefs ? mutedEvents(prefs) : []);
-            else await disablePush();
+            try {
+              if (on) await enablePush(state.public_key, prefs ? mutedEvents(prefs) : []);
+              else await disablePush();
+            } finally {
+              notifyPushChanged?.();
+            }
           })}
         />
       </div>

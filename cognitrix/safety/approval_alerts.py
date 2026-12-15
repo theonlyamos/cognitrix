@@ -85,6 +85,10 @@ def script_preview(params: Any, limit: int = 600) -> str | None:
 
 
 def params_preview(params: Any, limit: int = 600) -> str:
+    # Shown in notifications and on other screens: never a key or password.
+    from cognitrix.common.security import redact_secrets
+
+    params = redact_secrets(params)
     script = script_preview(params, limit)
     if script is not None:
         return script

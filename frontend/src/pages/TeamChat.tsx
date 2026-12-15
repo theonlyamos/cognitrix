@@ -21,6 +21,7 @@ import { SendKeyHint } from '@/components/SendKeyHint';
 import { scriptCode, useApprovalResponse, type ApprovalRequest } from '@/hooks/useApprovalResponse';
 import { useApprovalSeen } from '@/hooks/useApprovalSeen';
 import { setViewingChat } from '@/lib/chatPresence';
+import { replyPreview, useOptionalNotifications } from '@/context/NotificationsContext';
 import { CHATS_EDITED, chatsStale, setChatNav, type ChatsEditedDetail } from '@/lib/chatNav';
 import { tr } from '@/lib/i18n';
 import { ChatApprovalCard } from '@/components/ChatApprovalCard';
@@ -114,6 +115,8 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
   const [info, setInfo] = useState<ChatsResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  /** The reply's text since its last tool call, as it streams (see notifyReply). */
+  const replyTextRef = useRef('');
   const [input, setInput] = useState('');
   const [running, setRunning] = useState(false);
   const [speaker, setSpeaker] = useState<string | null>(null);
@@ -254,6 +257,34 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     if (chatIdRef.current) void loadChat(chatIdRef.current, { keepStatus: true });
   }, [loadChat, refresh]);
 
+  // A reply that finishes while you're in another window raises a system
+  // notification (and, the first time, the offer to turn them on), as in a
+  // chat with one agent (Home).
+  const notifications = useOptionalNotifications();
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  const notifyReplyRef = useRef<() => void>(() => undefined);
+  notifyReplyRef.current = () => {
+    if (!notifications || typeof document === 'undefined') return;
+    if (!document.hidden && document.hasFocus()) return;
+    const sid = follow?.sid ?? chatIdRef.current;
+    const name = speakerRef.current || info?.team.name || tr('ui.home.theAgent');
+    const all = messagesRef.current;
+    const last = all[all.length - 1];
+    const shown = last?.role === 'assistant' && typeof last.content === 'string' ? last.content : '';
+    const text = replyTextRef.current.trim() ? replyTextRef.current : shown;
+    const body = replyPreview(text);
+    const team = `/home?team=${encodeURIComponent(teamId)}`;
+    notifications.push({
+      event: 'chat_reply',
+      title: tr('ui.home.nameReplied', { name }),
+      body: body || tr('ui.home.openChatToReadReply'),
+      href: sid ? `${team}&chat=${encodeURIComponent(sid)}` : team,
+      // The same tag as the server's push for this reply: the browser shows one.
+      ...(sid ? { tag: `reply-${sid}`, renotify: true } : {}),
+    });
+  };
+
   const onEvent = useCallback((event: RunEvent) => {
     switch (event.type) {
       case 'run_attached': {
@@ -284,6 +315,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
       }
       case 'generate':
         if (!event.content) break;
+        replyTextRef.current += event.content;
         setMessages((prev) => {
           const last = prev[prev.length - 1];
           if (last?.role === 'assistant' && !last.closed) {
@@ -293,6 +325,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
         });
         break;
       case 'tool':
+        replyTextRef.current = '';
         if (!event.tool_name) break;
         setMessages((prev) => {
           if (event.status === 'started') {
@@ -354,7 +387,13 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
         finish();
         break;
       case 'turn_complete':
+        // Before finish(), which forgets who was speaking.
+        notifyReplyRef.current();
+        replyTextRef.current = '';
+        finish();
+        break;
       case 'turn_stopped':
+        replyTextRef.current = '';
         finish();
         break;
       default:

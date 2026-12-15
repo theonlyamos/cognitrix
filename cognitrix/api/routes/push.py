@@ -3,12 +3,14 @@
 ``GET /push`` says whether push is on for this server, the key a browser
 subscribes with, and which browsers this person already switched on.
 ``POST /push/subscriptions`` saves a browser, ``DELETE`` forgets one,
-``PUT /push/muted`` sets which kinds of event a browser doesn't want, and
-``POST /push/test`` sends a test. Browser sessions only.
+``PUT /push/muted`` sets which kinds of event a browser doesn't want,
+``PUT /push/presence`` says whether a Cognitrix window is in front of the
+person (and which chat), and ``POST /push/test`` sends a test. Browser
+sessions only.
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -26,11 +28,14 @@ class SubscriptionKeys(BaseModel):
     auth: str = Field(min_length=8, max_length=100)
 
 
+EventName = Annotated[str, Field(max_length=40)]
+
+
 class SubscriptionBody(BaseModel):
     endpoint: str = Field(min_length=10, max_length=2000)
     keys: SubscriptionKeys
     label: str = Field(default='', max_length=80)
-    muted: list[str] = Field(default_factory=list, max_length=20)
+    muted: list[EventName] = Field(default_factory=list, max_length=20)
 
 
 class EndpointBody(BaseModel):
@@ -38,7 +43,13 @@ class EndpointBody(BaseModel):
 
 
 class MutedBody(EndpointBody):
-    muted: list[str] = Field(default_factory=list, max_length=20)
+    muted: list[EventName] = Field(default_factory=list, max_length=20)
+
+
+class PresenceBody(BaseModel):
+    endpoint: str = Field(min_length=1, max_length=2048)
+    focused: bool
+    session_id: str | None = Field(default=None, max_length=128)
 
 
 def _muted(values: list[str]) -> list[str]:
@@ -71,12 +82,15 @@ async def subscribe(body: SubscriptionBody, ctx: AuthContext = Depends(jwt_only)
     except Exception:
         raise HTTPException(status_code=400, detail="The browser's push keys look wrong.") from None
     user_key = agent_access.owner_key(ctx.user)
+    # Checked before anything is deleted: a refused request changes nothing.
+    # This browser's own row is replaced, so it doesn't count.
+    rows = await PushSubscription.find({'user_id': user_key}) or []
+    others = [r for r in rows if r.endpoint != body.endpoint]
+    if len(others) >= webpush.MAX_SUBSCRIPTIONS_PER_USER:
+        raise HTTPException(status_code=400, detail='Too many browsers are switched on. Turn one off first.')
     # The same browser subscribing again (or after another person signed in
     # on it) replaces the old row.
     await PushSubscription.delete_many({'endpoint': body.endpoint})
-    rows = await PushSubscription.find({'user_id': user_key}) or []
-    if len(rows) >= webpush.MAX_SUBSCRIPTIONS_PER_USER:
-        raise HTTPException(status_code=400, detail='Too many browsers are switched on. Turn one off first.')
     row = PushSubscription(
         user_id=user_key, endpoint=body.endpoint, p256dh=body.keys.p256dh, auth=body.keys.auth,
         label=' '.join(body.label.split()), muted=_muted(body.muted))
@@ -94,14 +108,25 @@ async def set_muted(body: MutedBody, ctx: AuthContext = Depends(jwt_only)) -> di
         raise HTTPException(status_code=404, detail='Push is not on for this browser.')
     muted = _muted(body.muted)
     for row in rows:
-        row.muted = muted
-        await row.save()
+        await PushSubscription.update_one({'id': row.id}, {'muted': muted})
     return {'muted': muted}
+
+
+@push_api.put('/presence')
+async def set_presence(body: PresenceBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str, bool]:
+    """An open page says whether it is in front of the person, and which chat
+    it shows. Pushes skip a browser in front (it shows its own notice) and a
+    reply to a chat that is open in front. Reported again every few seconds;
+    a report counts for ``webpush.PRESENCE_TTL_SECONDS``."""
+    webpush.set_presence(agent_access.owner_key(ctx.user), body.endpoint, body.focused, body.session_id)
+    return {'focused': body.focused}
 
 
 @push_api.post('/unsubscribe')
 async def unsubscribe(body: EndpointBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str, str]:
-    await PushSubscription.delete_many({'user_id': agent_access.owner_key(ctx.user), 'endpoint': body.endpoint})
+    user_key = agent_access.owner_key(ctx.user)
+    await PushSubscription.delete_many({'user_id': user_key, 'endpoint': body.endpoint})
+    webpush.clear_presence(user_key, body.endpoint)
     return {'message': 'Turned off'}
 
 
@@ -111,6 +136,7 @@ async def remove(subscription_id: str, ctx: AuthContext = Depends(jwt_only)) -> 
     if row is None or row.user_id != agent_access.owner_key(ctx.user):
         raise HTTPException(status_code=404, detail='Not found')
     await PushSubscription.delete_many({'id': row.id})
+    webpush.clear_presence(row.user_id, row.endpoint)
     return {'message': 'Turned off'}
 
 

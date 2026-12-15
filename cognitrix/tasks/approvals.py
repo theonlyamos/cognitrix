@@ -87,6 +87,8 @@ def approval_payload(row: TaskApproval) -> dict[str, Any]:
         'status': row.status,
         'created_at': str(getattr(row, 'created_at', '') or ''),
         'decided_at': row.decided_at,
+        # Where the Inbox opens it: the task's page.
+        'href': f'/tasks/{row.task_id}' if row.task_id else '/inbox',
     }
 
 

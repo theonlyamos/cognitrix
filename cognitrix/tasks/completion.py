@@ -99,8 +99,9 @@ def _push_completion(task, run) -> None:
         webpush.send_soon(
             str(user_id),
             'Task finished' if status == 'completed' else 'Task failed',
-            title, url=f'/tasks/{run.task_id}', tag=f'task-{run.task_id}',
-            event='task_finished' if status == 'completed' else 'task_failed')
+            title, url=f'/tasks/{run.task_id}', tag=f'task-{run.task_id}-{status}',
+            event='task_finished' if status == 'completed' else 'task_failed',
+            extra={'renotify': True})
     except Exception:
         import logging
 
