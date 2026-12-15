@@ -206,6 +206,7 @@ async def runs_db(tmp_path):
         await model.create_table_async()
 
 
+@pytest.mark.relational  # task runs need a relational database
 @pytest.mark.asyncio
 async def test_a_run_counts_as_active_until_it_ends(runs_db):
     repository = RunRepository()
