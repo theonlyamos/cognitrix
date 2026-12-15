@@ -262,7 +262,7 @@ async def _show_code(api: Any, yes: bool) -> int:
     from cognitrix.devices.service import DeviceError
 
     try:
-        made = await api.make_code()
+        made = await _make_code(api)
     except DeviceError as exc:
         print(str(exc), file=sys.stderr)
         return 1
@@ -310,6 +310,23 @@ async def _show_code(api: Any, yes: bool) -> int:
         if open_code and api.remote:
             with _quietly():
                 await api.cancel_codes(invite)
+
+
+async def _make_code(api: Any) -> dict[str, Any]:
+    """A code for ``_show_code``. Stopped while the running app is still
+    answering, the code it made is let go all the same: the app has it
+    before this command does, and would otherwise keep showing it."""
+    making = asyncio.ensure_future(api.make_code())
+    try:
+        return await asyncio.shield(making)
+    except asyncio.CancelledError:
+        if not api.remote:
+            making.cancel()
+        else:
+            with _quietly():
+                made = await making
+                await api.cancel_codes(str(made.get('invite') or ''))
+        raise
 
 
 class _quietly:
