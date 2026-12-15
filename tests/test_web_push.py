@@ -511,7 +511,8 @@ def test_approval_previews_hide_secrets():
 
     text = params_preview({'url': 'https://api.example', 'headers': {'Authorization': 'Bearer sk-live-123'},
                            'api_key': 'sk-live-456', 'password': 'hunter2'})
-    assert 'sk-live' not in text and 'hunter2' not in text and 'https://api.example' in text
+    assert 'sk-live' not in text and 'hunter2' not in text
+    assert json.loads(text)['url'] == 'https://api.example'
 
 
 def test_inbox_items_link_to_where_they_wait():
