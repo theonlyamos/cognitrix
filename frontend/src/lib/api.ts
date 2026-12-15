@@ -29,7 +29,9 @@ api.interceptors.request.use((config) => {
   // A change is on its way: reads from before it are not handed out again (lib/sharedGet.ts).
   if ((config.method ?? 'get').toLowerCase() !== 'get') noteServerChange();
   return config;
-});
+  // synchronous: run while the request call itself runs, not a microtask later,
+  // so a part that mounts right after a save can't share a read from before it.
+}, undefined, { synchronous: true });
 
 // And once it has landed (or failed part-way), for reads that began while it was in flight.
 api.interceptors.response.use((response) => {

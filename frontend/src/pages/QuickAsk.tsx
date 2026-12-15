@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEve
 import { API_BASE, browserTimezone } from '@/lib/api';
 import { useResource } from '@/hooks/useResource';
 import { LIGHT } from '@/lib/sharedGet';
+import { noteServerChange } from '@/lib/serverChanges';
 import MarkdownMessage from '@/components/MarkdownMessage';
 import { desktop, isDesktop, onDesktopEvent } from '@/lib/desktop';
 import { Waveform, useVoiceInput } from '@/components/VoiceInput';
@@ -338,7 +339,9 @@ export default function QuickAsk() {
     setTurns((all) => [...all, { id, question: message, answer: '', error: null, busy: true }]);
     setQuestion('');
     try {
-      const send = (session: string | null) => fetch(`${API_BASE}/agents/${agentId}/generate`, {
+      // A raw fetch skips api.ts, so say a change is on its way here: the chat
+      // list read before it is not handed out again (lib/sharedGet.ts).
+      const send = (session: string | null) => { noteServerChange(); return fetch(`${API_BASE}/agents/${agentId}/generate`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -348,7 +351,7 @@ export default function QuickAsk() {
         },
         body: JSON.stringify({ message, stream: true, session_id: session }),
         signal: controller.signal,
-      });
+      }); };
       let response = await send(sessionId);
       // The quick ask chat was deleted (or belongs to another agent now):
       // start a new one instead of failing every question until a restart.
@@ -376,6 +379,7 @@ export default function QuickAsk() {
         updateTurn(id, () => ({ error: (err as Error).message || tr('ui.quickAsk.couldNotReachTheEngine') }));
       }
     } finally {
+      noteServerChange(); // and once the turn is over, for reads made while it ran
       updateTurn(id, () => ({ busy: false }));
     }
   };

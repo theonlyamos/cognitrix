@@ -17,7 +17,8 @@ import { freshGet, keptAnswer, sharedGet, type GetParams } from '@/lib/sharedGet
 export function useResource<T = unknown>(path: string | null, params?: GetParams) {
   // A list this session already read (agents, chats, ...) is on screen from
   // the first paint; the server is still asked, and its answer replaces it.
-  const [kept] = useState<T | undefined>(() => (path === null ? undefined : keptAnswer<T>(path)));
+  // Read with the same params: `/agents` with LIGHT is another list than `/agents`.
+  const [kept] = useState<T | undefined>(() => (path === null ? undefined : keptAnswer<T>(path, params)));
   const [data, setData] = useState<T | null>(kept ?? null);
   // Which path `data` came from, so callers can tell stale data apart
   // right after the path changes.
@@ -25,7 +26,10 @@ export function useResource<T = unknown>(path: string | null, params?: GetParams
   const [loading, setLoading] = useState<boolean>(path !== null && kept === undefined);
   const [error, setError] = useState<string | null>(null);
   const latestRef = useRef(0);
-  const showsKeptRef = useRef(kept !== undefined);
+  // The path and params whose kept list is on screen until their first read
+  // settles. Not cleared when that read starts: React's StrictMode runs the
+  // first effect twice, and the second run must stay as quiet as the first.
+  const showsKeptRef = useRef<{ path: string | null; params?: GetParams } | null>(kept === undefined ? null : { path, params });
 
   // first: the read made when this part appears (or its path changes). It
   // may share an answer another part is reading or read a moment ago; a
@@ -42,17 +46,21 @@ export function useResource<T = unknown>(path: string | null, params?: GetParams
     // silent: refresh data without flipping `loading` (for background polls).
     // Explicit === true guard: onClick={refetch} passes a MouseEvent as opts.
     // A kept list already on screen is refreshed the same quiet way.
-    const quiet = (opts && opts.silent === true) || (first && showsKeptRef.current);
-    showsKeptRef.current = false;
+    const shown = showsKeptRef.current;
+    const showsKept = shown !== null && shown.path === path && shown.params === params;
+    const quiet = (opts && opts.silent === true) || (first && showsKept);
+    if (!showsKept) showsKeptRef.current = null;
     if (!quiet) setLoading(true);
     setError(null);
     try {
       const answer = await (first ? sharedGet<T>(path, params) : freshGet<T>(path, params));
       if (request !== latestRef.current) return;
+      showsKeptRef.current = null;
       setData(answer);
       setLoadedPath(path);
     } catch (e) {
       if (request !== latestRef.current) return;
+      showsKeptRef.current = null;
       setError(errorMessage(e));
     } finally {
       if (request === latestRef.current) setLoading(false);
@@ -63,6 +71,8 @@ export function useResource<T = unknown>(path: string | null, params?: GetParams
 
   useEffect(() => {
     void load(true);
+    // Unmounted (or about to read again): an answer still out must not land.
+    return () => { latestRef.current += 1; };
   }, [load]);
 
   return { data, loading, error, refetch, setData, loadedPath };
