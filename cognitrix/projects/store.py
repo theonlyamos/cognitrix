@@ -289,20 +289,24 @@ def new_chat_settings(project: Project) -> dict[str, Any]:
 
 async def counts(user_id: str) -> dict[str, dict[str, Any]]:
     """Chats per project and when one last changed, for the cards."""
+    from cognitrix.db.model import stored_true
     from cognitrix.sessions.base import Session
 
     out: dict[str, dict[str, Any]] = {}
     try:
-        rows = await Session.find({'user_id': str(user_id)}) or []
+        # Four small columns per chat, not each chat's whole conversation.
+        rows = await Session.find_columns(
+            {'user_id': str(user_id)}, ('project_id', 'archived', 'incognito', 'datetime'),
+        )
     except Exception:
         return out
     for session in rows:
-        pid = str(getattr(session, 'project_id', '') or '')
-        if not pid or getattr(session, 'archived', False) or getattr(session, 'incognito', False):
+        pid = str(session.get('project_id') or '')
+        if not pid or stored_true(session.get('archived')) or stored_true(session.get('incognito')):
             continue
         entry = out.setdefault(pid, {'chats': 0, 'last': ''})
         entry['chats'] += 1
-        when = str(getattr(session, 'datetime', '') or '')
+        when = str(session.get('datetime') or '')
         entry['last'] = max(entry['last'], when)
     return out
 

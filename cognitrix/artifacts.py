@@ -10,11 +10,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
-from odbms import DBMS
 from pydantic import Field
 
 from cognitrix.config import settings
-from cognitrix.db import Model
+from cognitrix.db import DBMS, Model
 from cognitrix.tools.utils import ArtifactRef
 
 _session_id: contextvars.ContextVar[str | None] = contextvars.ContextVar('artifact_session_id', default=None)

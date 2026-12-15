@@ -35,6 +35,7 @@ from cognitrix.providers import catalog
 from cognitrix.safety.caller_limits import of_turn
 from cognitrix.swarms import fetch_cache, tool_sets, worktrees
 from cognitrix.swarms.models import (
+    DEFAULT_CONCURRENCY,
     ENDED,
     SwarmRun,
     SwarmSettings,
@@ -189,6 +190,17 @@ def _clean_worker_models(value: Any) -> dict[str, str]:
     return out
 
 
+def _setting_ceiling(key: str) -> int:
+    """Largest value save_settings takes for a number setting: 100,000,000, or the
+    server's ceiling for it (COGNITRIX_SWARM_MAX_*) when an admin set that higher."""
+    ceiling = {
+        'token_budget': ceiling_tokens, 'reader_cap': ceiling_tokens, 'editor_cap': ceiling_tokens,
+        'concurrency': ceiling_concurrency, 'admin_concurrency': ceiling_concurrency,
+        'max_workers': ceiling_workers, 'admin_max_workers': ceiling_workers,
+    }.get(key)
+    return max(100_000_000, ceiling() if ceiling else 0)
+
+
 async def save_settings(user_key: str, changes: dict[str, Any], *, admin: bool = False) -> SwarmSettings:
     allowed = {'enabled', 'concurrency', 'max_workers', 'token_budget', 'auto_start', 'reader_cap', 'editor_cap',
                'worker_models', 'worker_effort', 'blocked_providers'}
@@ -220,7 +232,7 @@ async def save_settings(user_key: str, changes: dict[str, Any], *, admin: bool =
         except (TypeError, ValueError):
             raise SwarmError('bad_setting', f'{key} must be a whole number') from None
         low = 0 if key in ('auto_start', 'admin_concurrency', 'admin_max_workers', 'reader_cap', 'editor_cap') else 1
-        if number < low or number > 100_000_000:
+        if number < low or number > _setting_ceiling(key):
             raise SwarmError('bad_setting', f'{key} is out of range')
         clean[key] = number
     row = await SwarmSettings.find_one({'user_id': str(user_key)})
@@ -733,6 +745,9 @@ async def start_swarm(
             'too_many_workers',
             f'A swarm holds at most {limits["max_workers"]} workers; you asked for {len(specs)}. '
             'Split the job into fewer, larger parts.')
+    from cognitrix.tools.chats import _browser_of
+    from cognitrix.tools.utils import current_execution_context
+
     swarm = SwarmRun(
         user_id=str(user_key), session_id=str(session_id or ''), caller_limit=of_turn(ctx),
         agent_id=str(getattr(lead, 'id', '') or ''), agent_name=str(getattr(lead, 'name', '') or 'Lead'),
@@ -741,8 +756,10 @@ async def start_swarm(
         limits={k: limits[k] for k in ('concurrency', 'per_person', 'max_workers', 'token_budget')},
         task_id=str(task_id or ''), run_id=str(run_id or ''), step_index=step_index, started_at=now_iso(),
         project_id=str(project_id or ''), status='drafting' if planned and not inline else 'running',
-        target=await _lead_target(str(user_key), str(session_id or ''), sandbox=bool(sandbox),
-                                  work_as=_lead_work_folder(lead) if sandbox else ''),
+        target={**await _lead_target(str(user_key), str(session_id or ''), sandbox=bool(sandbox),
+                                     work_as=_lead_work_folder(lead) if sandbox else ''),
+                # The person's browser the lead works in, for workers that browse (not in a task run).
+                **(_browser_of(ctx or current_execution_context()) if not run_id else {})},
     )
     await swarm.save()
     folder = swarms_root() / str(swarm.id)
@@ -1026,7 +1043,7 @@ def _lead_work_folder(lead: Any) -> str:
 
 async def _lead_target(user_key: str, session_id: str, *, sandbox: bool, work_as: str = '') -> dict[str, Any]:
     """Where the lead chat works now, kept for every worker turn: its project,
-    its paired PC (never a linked browser) and whether code runs in the
+    its paired PC (a linked browser is kept beside it, see start) and whether code runs in the
     sandbox (the lead turn's own choice, so an explicit "this machine" stays)."""
     out: dict[str, Any] = {'sandbox': bool(sandbox)}
     if sandbox and work_as:
@@ -1538,7 +1555,7 @@ def _blocked_by(worker: SwarmWorker, by_name: dict[str, SwarmWorker]) -> tuple[b
 
 async def _start_ready(live: _Live, swarm: SwarmRun, workers: list[SwarmWorker]) -> None:
     limits = swarm.limits or {}
-    per_swarm = int(limits.get('concurrency') or 4)
+    per_swarm = int(limits.get('concurrency') or DEFAULT_CONCURRENCY)
     per_person = int(limits.get('per_person') or ceiling_concurrency())
     budget = int(limits.get('token_budget') or 0)
     by_name = {w.name: w for w in workers}
@@ -1732,6 +1749,7 @@ async def _start_worker(live: _Live, swarm: SwarmRun, worker: SwarmWorker,
         # Personal tools the lead gave this worker by name (swarms/tool_sets.py).
         'keep_tools': tool_sets.named_personal(worker.tools),
         **({'work_as': str(target['work_as'])} if target.get('work_as') else {}),
+        **({'browser': str(target['browser'])} if target.get('browser') else {}),
     }
     session = await agent_chats.create_chat(swarm.user_id, agent, started_by, folders=folders,
                                             caller_limit=await _caller_limit(swarm))
@@ -1739,6 +1757,11 @@ async def _start_worker(live: _Live, swarm: SwarmRun, worker: SwarmWorker,
     # Code runs where the lead's turn ran: an explicit "this machine" stays
     # so, instead of falling back to a project's shared sandbox.
     changes['run_in_sandbox'] = bool(swarm.sandbox)
+    if swarm.sandbox and getattr(agent, 'code_on_my_computer', False) \
+            and getattr(lead_session, 'run_in_sandbox', None) is not True:
+        # A worker set to work on the person's own computer (the Operator) goes to the
+        # sandbox only when the lead's chat chose it, not when it is there by default.
+        changes['run_in_sandbox'] = False
     project_id = swarm.project_id or str(target.get('project_id') or '')
     if project_id:
         # Workers of a chat in a project work in that project (the one the
@@ -2038,9 +2061,9 @@ def budget_tokens(usage: dict, provider: str, model: str, lead_llm: Any = None) 
     return raw, int(round(weighted)), dollars
 
 
-WRAP_UP_AT = 0.8
-STOP_AT = 1.25
-WRAP_UP_NOTE = ('You have used most of the tokens set aside for your job ({used:,} of {cap:,}). Stop looking things '
+WRAP_UP_AT = 1.0
+STOP_AT = 3.0
+WRAP_UP_NOTE = ('You have used the tokens set aside for your job ({used:,} of {cap:,}). Stop looking things '
                 'up now: finish with your complete result from what you have (begin with "Summary:") and say what '
                 'is left undone.')
 TIME_WRAP_UP_AT = 0.8
@@ -2051,7 +2074,7 @@ TIME_NOTE = ('Your time for this job is nearly up (about {left} minute(s) left).
 
 def _counter(live: _Live, swarm: SwarmRun, worker: SwarmWorker):
     """The usage sink of a worker's turns: counts its tokens and cost, and
-    keeps it near its token cap (told to wrap up at 80%, stopped at 125%)."""
+    keeps it near its token cap (told to wrap up at it, stopped at 3x it)."""
     name = worker.name
     swarm_id = str(swarm.id)
     cap = int(worker.max_tokens or 0)

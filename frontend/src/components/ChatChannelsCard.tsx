@@ -18,6 +18,7 @@ import {
 } from '@/lib/channels';
 import { tr } from '@/lib/i18n';
 import { hooksOrigin, useAddresses } from '@/lib/tailscale';
+import { LIGHT } from '@/lib/sharedGet';
 
 interface AgentLite { id: string; name: string }
 
@@ -579,7 +580,7 @@ export function ChatChannelsCard() {
 
   useEffect(() => {
     void load();
-    api.get<AgentLite[]>('/agents').then((r) => setAgents(r.data ?? [])).catch(() => {});
+    api.get<AgentLite[]>('/agents', { params: LIGHT }).then((r) => setAgents(r.data ?? [])).catch(() => {});
   }, []);
 
   // While a code is waiting or a bot is connecting, refresh to show the change.

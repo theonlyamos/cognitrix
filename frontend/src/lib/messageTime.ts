@@ -1,23 +1,35 @@
 import { dateLocale } from '@/lib/i18n';
 
+// Building a date formatter costs far more than using one, and a chat asks
+// for the same few on every row it draws: each is made once per language.
+const formatters = new Map<string, Intl.DateTimeFormat>();
+const formatter = (name: string, options: Intl.DateTimeFormatOptions) => {
+  const locale = dateLocale();
+  const key = `${locale ?? ''}|${name}`;
+  let made = formatters.get(key);
+  if (!made) {
+    made = new Intl.DateTimeFormat(locale, options);
+    formatters.set(key, made);
+  }
+  return made;
+};
+
 /** "14:05" today, "12 Nov, 14:05" on another day. */
 export const fmtTime = (value?: string | number, now: Date = new Date()) => {
   if (!value) return '';
   const d = new Date(value);
   if (Number.isNaN(d.getTime())) return '';
-  const time = d.toLocaleTimeString(dateLocale(), { hour: '2-digit', minute: '2-digit', hour12: false });
+  const time = formatter('time', { hour: '2-digit', minute: '2-digit', hour12: false }).format(d);
   if (d.toDateString() === now.toDateString()) return time;
-  const date = d.toLocaleDateString(dateLocale(), {
-    day: 'numeric',
-    month: 'short',
-    ...(d.getFullYear() !== now.getFullYear() ? { year: 'numeric' } : {}),
-  });
+  const date = d.getFullYear() !== now.getFullYear()
+    ? formatter('date-year', { day: 'numeric', month: 'short', year: 'numeric' }).format(d)
+    : formatter('date', { day: 'numeric', month: 'short' }).format(d);
   return `${date}, ${time}`;
 };
 
 export const fmtFullTime = (value: string | number) => {
   const d = new Date(value);
-  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString(dateLocale(), { dateStyle: 'full', timeStyle: 'medium' });
+  return Number.isNaN(d.getTime()) ? '' : formatter('full', { dateStyle: 'full', timeStyle: 'medium' }).format(d);
 };
 
 /** "4.2s", "42s", "3m 05s", "1h 02m". */

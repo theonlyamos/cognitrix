@@ -10,10 +10,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TypeVar
 
-from PIL import Image, ImageOps, UnidentifiedImageError
-
 from cognitrix.app_settings import get as app_setting
+from cognitrix.common.lazy import lazy_module
 from cognitrix.media.types import MediaValidationError
+
+# Pillow is imported the first time an image is handled, not at start.
+_pil = lazy_module('PIL')
+Image = lazy_module('PIL.Image')
+ImageOps = lazy_module('PIL.ImageOps')
 
 __all__ = ['run_media_cpu']
 
@@ -159,7 +163,7 @@ def _process_image(data: bytes) -> _ProcessedImage:
                     oriented.close()
     except MediaValidationError:
         raise
-    except (Image.DecompressionBombError, UnidentifiedImageError, OSError, ValueError) as exc:
+    except (Image.DecompressionBombError, _pil.UnidentifiedImageError, OSError, ValueError) as exc:
         raise MediaValidationError('Attachment is not a valid image') from exc
 
     try:
@@ -222,7 +226,7 @@ def _make_thumbnail(data: bytes) -> bytes:
             pixels.close()
     except MediaValidationError:
         raise
-    except (Image.DecompressionBombError, UnidentifiedImageError, OSError, ValueError) as exc:
+    except (Image.DecompressionBombError, _pil.UnidentifiedImageError, OSError, ValueError) as exc:
         raise MediaValidationError('Artifact is not a valid image') from exc
 
 
@@ -247,5 +251,5 @@ def _is_valid_thumbnail(data: bytes) -> bool:
             if metadata_keys.intersection(image.info):
                 return False
             return True
-    except (Image.DecompressionBombError, UnidentifiedImageError, OSError, ValueError):
+    except (Image.DecompressionBombError, _pil.UnidentifiedImageError, OSError, ValueError):
         return False
