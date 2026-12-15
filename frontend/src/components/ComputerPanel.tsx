@@ -7,6 +7,7 @@ import {
   type SandboxDesktop, type SandboxStatus, type TaughtStep,
 } from '@/lib/sandbox';
 import { TeachLive, TeachReview } from '@/components/TeachTask';
+import { usePageVisible } from '@/hooks/usePageVisible';
 import { tr } from '@/lib/i18n';
 
 interface PanelAgent {
@@ -18,7 +19,7 @@ interface PanelAgent {
  *  Take over / Hand back. While a person has control the agent waits and
  *  sees nothing of what they do. */
 export function ComputerPanel({
-  agents, focusAgentId, focusDesktop, requestedDesktop, desktopLabels, desktopAgents, takeOverRequest, onTakeOverStarted, onClose, onBack,
+  agents, focusAgentId, focusDesktop, requestedDesktop, desktopLabels, desktopAgents, takeOverRequest, onTakeOverStarted, onClose, onBack, idleTimeoutMs,
 }: {
   agents: PanelAgent[];
   focusAgentId?: string | null;
@@ -37,10 +38,17 @@ export function ComputerPanel({
   onClose: () => void;
   /** Beside a chat with its side panel open: go back to that panel. */
   onBack?: () => void;
+  /** Optional view-only idle pause timeout in ms (defaults to 5 minutes). */
+  idleTimeoutMs?: number;
 }) {
   const [status, setStatus] = useState<SandboxStatus | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [error, setError] = useState('');
+  const [panelIdlePaused, setPanelIdlePaused] = useState(false);
+  const pageVisible = usePageVisible();
+  // Stays false on tab return or idle resume until sandboxStatus() refreshes, so openViewer
+  // never races a sleeping or stopped sandbox.
+  const [statusVerified, setStatusVerified] = useState(pageVisible);
 
   const load = useCallback(async () => {
     try {
@@ -51,10 +59,20 @@ export function ComputerPanel({
   }, []);
 
   useEffect(() => {
-    void load();
+    if (!pageVisible || panelIdlePaused) {
+      setStatusVerified(false);
+      return;
+    }
+    let live = true;
+    void load().finally(() => {
+      if (live) setStatusVerified(true);
+    });
     const timer = window.setInterval(() => void load(), 4000);
-    return () => window.clearInterval(timer);
-  }, [load]);
+    return () => {
+      live = false;
+      window.clearInterval(timer);
+    };
+  }, [load, pageVisible, panelIdlePaused]);
 
   const desktops = useMemo(() => status?.desktops ?? [], [status]);
   const focusName = focusDesktop || (focusAgentId ? desktopName(focusAgentId) : null);
@@ -86,6 +104,10 @@ export function ComputerPanel({
     ?? agents.find((a) => desktopName(a.id) === d.name)?.name ?? (d.name === 'main' ? 'Shared' : d.name);
   const agentIdOf = (d: SandboxDesktop) => desktopAgents?.[d.name] ?? agents.find((a) => desktopName(a.id) === d.name)?.id ?? null;
   const current = desktops.find((d) => d.name === selected) ?? null;
+  const currentName = current?.name ?? null;
+  useEffect(() => {
+    setPanelIdlePaused(false);
+  }, [currentName]);
   // The chosen desktop has stopped (or never started): say so, and offer the others.
   const gone = chosen && !!selected && !!status && !current;
 
@@ -224,8 +246,12 @@ export function ComputerPanel({
             agentId={agentIdOf(current)}
             onChange={load}
             onControl={onControl}
+            onIdlePauseChange={setPanelIdlePaused}
+            pageVisible={pageVisible && statusVerified}
             takeOverNow={takeOverName === current.name ? takeOverRequest?.at ?? null : null}
             onTakeOverStarted={onTakeOverStarted}
+            panelRef={rootRef}
+            idleTimeoutMs={idleTimeoutMs}
             view={fullscreen && !isPhone() ? 'fullscreen' : expanded ? 'expanded' : 'docked'}
             leading={oneBar && (
               <>
@@ -327,7 +353,9 @@ function DesktopSelect({ desktops, selected, label, onSelect, className }: {
 
 type View = 'docked' | 'expanded' | 'fullscreen';
 
-function DesktopScreen({ desktop, agentName, agentId, onChange, onControl, takeOverNow, onTakeOverStarted, view, leading, trailing }: {
+const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
+
+function DesktopScreen({ desktop, agentName, agentId, onChange, onControl, onIdlePauseChange, pageVisible, takeOverNow, onTakeOverStarted, panelRef, idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS, view, leading, trailing }: {
   desktop: SandboxDesktop;
   agentName: string;
   agentId?: string | null;
@@ -337,26 +365,85 @@ function DesktopScreen({ desktop, agentName, agentId, onChange, onControl, takeO
   onTakeOverStarted?: () => void;
   /** Told whether you have control, so the panel leaves Esc to the desktop. */
   onControl?: (held: boolean) => void;
+  /** Told whether view-only idle pause is active, so the panel stops polling status while idle. */
+  onIdlePauseChange?: (paused: boolean) => void;
+  /** Whether the tab is visible and status has refreshed after tab return. */
+  pageVisible: boolean;
+  /** Outer panel element used to observe user activity for view-only idle pause. */
+  panelRef?: React.RefObject<HTMLElement>;
+  /** View-only idle pause timeout in ms (defaults to 5 minutes; non-finite or <= 0 disables it). */
+  idleTimeoutMs?: number;
   view: View;
   /** Expanded: the panel's own controls, put in this desktop's one bar. */
   leading?: ReactNode;
   trailing?: ReactNode;
 }) {
+  const containerRef = useRef<HTMLDivElement>(null);
   const screenRef = useRef<HTMLDivElement>(null);
   const [control, setControl] = useState<string | null>(null); // full password while you have control
   useEffect(() => {
     onControl?.(control !== null);
     return () => onControl?.(false);
   }, [control, onControl]);
-  const [state, setState] = useState<'connecting' | 'live' | 'closed'>('connecting');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
   // Teach a task: recording while you have control, then the review.
   const [teaching, setTeaching] = useState(false);
   const [taught, setTaught] = useState<TaughtStep[] | null>(null);
+  const [idlePaused, setIdlePaused] = useState(false);
+
+  const heldByYou = control !== null;
+  const interactive = heldByYou || teaching;
+  const effectiveIdlePaused = !interactive && idlePaused;
+  useEffect(() => {
+    onIdlePauseChange?.(effectiveIdlePaused);
+    return () => onIdlePauseChange?.(false);
+  }, [effectiveIdlePaused, onIdlePauseChange]);
+  const shouldPause = !interactive && (idlePaused || !pageVisible);
+  const [state, setState] = useState<'connecting' | 'live' | 'closed' | 'paused'>(() => (shouldPause ? 'paused' : 'connecting'));
+
+  // Pause view-only connections after a period of inactivity on the panel so
+  // hosted sandboxes can sleep cleanly when nobody is watching.
+  useEffect(() => {
+    if (interactive || idlePaused || !pageVisible || !Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) return;
+    const container = panelRef?.current ?? containerRef.current;
+    if (!container) return;
+    let lastActivity = Date.now();
+    let timer = 0;
+    const schedule = (delay: number) => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        const remaining = idleTimeoutMs - (Date.now() - lastActivity);
+        if (remaining > 0) {
+          schedule(remaining);
+        } else {
+          setIdlePaused(true);
+        }
+      }, delay);
+    };
+    const markActive = () => {
+      lastActivity = Date.now();
+    };
+    schedule(idleTimeoutMs);
+    container.addEventListener('pointerdown', markActive);
+    container.addEventListener('pointermove', markActive);
+    container.addEventListener('keydown', markActive);
+    container.addEventListener('wheel', markActive, { passive: true });
+    return () => {
+      window.clearTimeout(timer);
+      container.removeEventListener('pointerdown', markActive);
+      container.removeEventListener('pointermove', markActive);
+      container.removeEventListener('keydown', markActive);
+      container.removeEventListener('wheel', markActive);
+    };
+  }, [interactive, idlePaused, pageVisible, idleTimeoutMs, panelRef]);
 
   useEffect(() => {
+    if (shouldPause) {
+      setState('paused');
+      return;
+    }
     let rfb: import('@novnc/novnc/lib/rfb').default | null = null;
     let cancelled = false;
     setState('connecting');
@@ -368,8 +455,13 @@ function DesktopScreen({ desktop, agentName, agentId, onChange, onControl, takeO
         rfb.viewOnly = !control;
         rfb.scaleViewport = true;
         rfb.background = 'transparent';
-        rfb.addEventListener('connect', () => setState('live'));
-        rfb.addEventListener('disconnect', () => setState('closed'));
+        rfb.addEventListener('connect', () => {
+          if (!cancelled) {
+            setError('');
+            setState('live');
+          }
+        });
+        rfb.addEventListener('disconnect', () => { if (!cancelled) setState('closed'); });
       } catch (err) {
         if (!cancelled) {
           setState('closed');
@@ -381,7 +473,7 @@ function DesktopScreen({ desktop, agentName, agentId, onChange, onControl, takeO
       cancelled = true;
       rfb?.disconnect();
     };
-  }, [desktop.name, control, attempt]);
+  }, [desktop.name, control, attempt, shouldPause]);
 
   // Closing the panel while in control hands the desktop back, so the agent
   // isn't left waiting.
@@ -394,7 +486,6 @@ function DesktopScreen({ desktop, agentName, agentId, onChange, onControl, takeO
     else if (controlRef.current) void handBack(desktop.name).catch(() => {});
   }, [desktop.name]);
 
-  const heldByYou = control !== null;
   const heldElsewhere = !heldByYou && !!desktop.held_by;
 
   // Take over on the agent's request, once.
@@ -410,7 +501,9 @@ function DesktopScreen({ desktop, agentName, agentId, onChange, onControl, takeO
     setBusy(true);
     setError('');
     try {
-      setControl(await takeOver(desktop.name));
+      const password = await takeOver(desktop.name);
+      setIdlePaused(false);
+      setControl(password);
       onChange();
     } catch (err) {
       setError(errorMessage(err, tr('ui.computerPanel.couldnTTakeOver')));
@@ -425,7 +518,9 @@ function DesktopScreen({ desktop, agentName, agentId, onChange, onControl, takeO
     setBusy(true);
     setError('');
     try {
-      setControl(await startTeaching(desktop.name));
+      const password = await startTeaching(desktop.name);
+      setIdlePaused(false);
+      setControl(password);
       setTeaching(true);
       onChange();
     } catch (err) {
@@ -476,11 +571,20 @@ function DesktopScreen({ desktop, agentName, agentId, onChange, onControl, takeO
     ? `You're in control. ${agentName} is paused and sees nothing until you hand back.`
     : heldElsewhere
       ? `${desktop.held_by} has control; ${agentName} is paused.`
-      : `${agentName}'s desktop${state === 'live' ? '' : state === 'connecting' ? ' (connecting…)' : ' (disconnected)'}`;
+      : `${agentName}'s desktop${state === 'live' ? '' : state === 'connecting' ? ' (connecting…)' : state === 'paused' ? ' (paused)' : ' (disconnected)'}`;
   const actions = (
     <>
       {state === 'closed' && (
-        <button type="button" className={quietButtonClass} onClick={() => setAttempt((n) => n + 1)}>{tr('ui.computerPanel.reconnect')}</button>
+        <button
+          type="button"
+          className={quietButtonClass}
+          onClick={() => {
+            setError('');
+            setAttempt((n) => n + 1);
+          }}
+        >
+          {tr('ui.computerPanel.reconnect')}
+        </button>
       )}
       {teaching ? (
         <>
@@ -509,7 +613,7 @@ function DesktopScreen({ desktop, agentName, agentId, onChange, onControl, takeO
   const full = view === 'fullscreen';
 
   return (
-    <div className={cn('relative flex h-full min-h-0 flex-col', !docked && 'side:flex-row')}>
+    <div ref={containerRef} className={cn('relative flex h-full min-h-0 flex-col', !docked && 'side:flex-row')}>
       <div
         className={cn(
           'flex flex-none flex-wrap items-center gap-2 text-[12.5px]',
@@ -536,13 +640,31 @@ function DesktopScreen({ desktop, agentName, agentId, onChange, onControl, takeO
       {taught && (
         <TeachReview desktop={desktop.name} agentId={agentId} agentName={agentName} steps={taught} onClose={() => setTaught(null)} />
       )}
-      <div className={cn('flex min-h-0 min-w-0 flex-1', docked ? 'bg-panel-2 p-3' : full ? 'bg-black' : 'bg-bg p-4 md:p-6', 'max-md:p-0 side:p-0')}>
+      <div className={cn('relative flex min-h-0 min-w-0 flex-1', docked ? 'bg-panel-2 p-3' : full ? 'bg-black' : 'bg-bg p-4 md:p-6', 'max-md:p-0 side:p-0')}>
         <div
           ref={screenRef}
           data-computer-screen
           aria-label={tr('ui.computerPanel.agentnameSScreen', { agentName })}
           className={cn('h-full w-full', heldByYou ? 'cursor-default ring-2 ring-inset ring-accent' : 'cursor-not-allowed')}
         />
+        {idlePaused && !interactive && (
+          <div
+            role="status"
+            className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-panel/85 p-4 text-center backdrop-blur-sm"
+          >
+            <p className="text-[12.5px] font-medium text-fg">{tr('ui.computerPanel.previewPausedWhileIdle')}</p>
+            <button
+              type="button"
+              className={primaryButtonClass}
+              onClick={() => {
+                setError('');
+                setIdlePaused(false);
+              }}
+            >
+              {tr('ui.computerPanel.resume')}
+            </button>
+          </div>
+        )}
       </div>
       {full && (
         <p className={cn('pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 rounded-lg bg-black/70 px-3 py-1.5 text-[12px] text-white transition-opacity duration-300', !barVisible && 'opacity-0')}>
