@@ -1,7 +1,11 @@
 """The base class of every stored Cognitrix record."""
 from __future__ import annotations
 
-from odbms import Model as _OdbmsModel
+from cognitrix.db import _plural
+
+_plural.load()  # before odbms: see _plural.py
+
+from odbms import Model as _OdbmsModel  # noqa: E402
 
 
 class Model(_OdbmsModel):

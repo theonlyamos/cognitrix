@@ -56,15 +56,33 @@ def _redis_reachable(timeout: float = 2.0) -> bool:
         return False
 
 
-# Broker mode is decided once, at import: Redis when it is reachable (or was
-# set in Settings), otherwise the filesystem
+# How long the start-up look for a Redis nobody set up may take. A Redis on
+# this machine answers in a few thousandths of a second. On Windows a closed
+# local port is not refused at once: the connection is retried for about two
+# seconds, for "localhost" once per address family, so the old two-second
+# limit cost every start of the engine up to four seconds of waiting.
+_UNSET_BROKER_PROBE_SECONDS = 0.25
+
+
+def _use_filesystem_broker() -> bool:
+    if os.environ.get('CELERY_FORCE_FILESYSTEM'):
+        return True
+    if _CONFIGURED_BROKER:
+        return False
+    if os.environ.get('COGNITRIX_DESKTOP'):
+        # The desktop app runs its own task worker on the file queue. A Redis
+        # that happens to be on this computer has no Cognitrix worker reading
+        # it, so runs sent there would wait forever; don't look for one.
+        return True
+    return not _redis_reachable(_UNSET_BROKER_PROBE_SECONDS)
+
+
+# Broker mode is decided once, at import: Redis when it was set in Settings or
+# is found on this machine, otherwise the filesystem
 # fallback. The auto-spawned fallback worker inherits CELERY_FORCE_FILESYSTEM=1
 # so the enqueuing process and the worker always agree on the broker, even if
 # Redis comes up in between.
-USE_FILESYSTEM_BROKER = (
-    bool(os.environ.get('CELERY_FORCE_FILESYSTEM'))
-    or (not _CONFIGURED_BROKER and not _redis_reachable())
-)
+USE_FILESYSTEM_BROKER = _use_filesystem_broker()
 
 if USE_FILESYSTEM_BROKER:
     try:

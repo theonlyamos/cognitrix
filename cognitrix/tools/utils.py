@@ -1,17 +1,21 @@
 import contextvars
 import json
 import os
+import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from PIL import Image
 from pydantic import BaseModel, Field, model_serializer
 
+from cognitrix.common.lazy import lazy_module
 from cognitrix.common.process_security import HostProcessMode
 from cognitrix.db import Model
+
+# Pillow is imported the first time an image is handled, not at start.
+Image = lazy_module('PIL.Image')
 
 
 @dataclass(frozen=True)
@@ -290,7 +294,8 @@ class ToolCallResult(Model):
     def determine_content_type(self):
         """Automatically detect type and create appropriate result"""
 
-        if isinstance(self.content, Image.Image):
+        # Without Pillow loaded nothing can be one of its images.
+        if 'PIL.Image' in sys.modules and isinstance(self.content, Image.Image):
             self.type = ToolResultType.IMAGE
         elif isinstance(self.content, Path):
             self.type = ToolResultType.FILE
