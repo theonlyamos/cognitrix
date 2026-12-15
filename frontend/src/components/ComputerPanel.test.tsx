@@ -410,6 +410,30 @@ describe('ComputerPanel', () => {
     expect(lib.openViewer).toHaveBeenCalledTimes(1);
   });
 
+  it('only treats the status as verified once sandboxStatus succeeds after a tab return', async () => {
+    lib.sandboxStatus.mockResolvedValueOnce({
+      enabled: true, running: true, desktops: [{ name: 'a1', display: ':1', held_by: null, running: true }],
+    });
+    render(<ComputerPanel agents={agents} focusAgentId="A1" onClose={() => {}} />);
+    await waitFor(() => expect(rfb.made.length).toBe(1));
+    act(() => { setDocumentHidden(true); });
+
+    vi.useFakeTimers();
+    lib.sandboxStatus.mockRejectedValueOnce(new Error('offline'));
+    await act(async () => { setDocumentHidden(false); });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(lib.sandboxStatus).toHaveBeenCalledTimes(2);
+    // The failed read must not unlock openViewer.
+    expect(lib.openViewer).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Researcher's desktop (paused)")).toBeInTheDocument();
+
+    lib.sandboxStatus.mockResolvedValue({
+      enabled: true, running: true, desktops: [{ name: 'a1', display: ':1', held_by: null, running: true }],
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+    expect(lib.openViewer).toHaveBeenCalledTimes(2);
+  });
+
   it('resumes idle pause after hand-back', async () => {
     vi.useFakeTimers();
     lib.sandboxStatus.mockResolvedValue({

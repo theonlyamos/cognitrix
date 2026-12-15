@@ -188,4 +188,39 @@ describe('MarkdownMessage file links', () => {
     expect(writeText).toHaveBeenCalledWith('/repo/README.md');
     expect(await screen.findByText('copied')).toBeTruthy();
   });
+  it('opens relative and POSIX path links that match a changed file', () => {
+    const onOpenFile = vi.fn();
+    render(
+      <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <MarkdownMessage
+          content={'[app](src/app.ts#L3) and [abs](/repo/src/app.ts) and [task](/tasks/1)'}
+          canOpenFile={(p) => p.includes('app.ts')}
+          onOpenFile={onOpenFile}
+        />
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'app' }));
+    expect(onOpenFile).toHaveBeenCalledWith('src/app.ts#L3');
+    fireEvent.click(screen.getByRole('button', { name: 'abs' }));
+    expect(onOpenFile).toHaveBeenCalledWith('/repo/src/app.ts');
+    expect(screen.getByRole('link', { name: 'task' })).toHaveAttribute('href', '/tasks/1');
+  });
+
+  it('clears the copied-feedback timer on unmount', async () => {
+    vi.useFakeTimers();
+    try {
+      setClipboard({ writeText: vi.fn().mockResolvedValue(undefined) });
+      const { unmount } = render(
+        <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+          <MarkdownMessage content="[README.md](file:///repo/README.md)" />
+        </MemoryRouter>,
+      );
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'README.md' })); });
+      expect(vi.getTimerCount()).toBe(1);
+      unmount();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

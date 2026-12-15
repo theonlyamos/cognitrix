@@ -14,6 +14,8 @@ export interface XtermHandle {
   findNext: (term: string, opts?: { caseSensitive?: boolean; regex?: boolean; incremental?: boolean }) => boolean;
   findPrevious: (term: string, opts?: { caseSensitive?: boolean; regex?: boolean }) => boolean;
   clearSearch: () => void;
+  /** True once the first output has been written, so a search can trust "no match". */
+  ready: () => boolean;
 }
 
 interface Props {
@@ -32,6 +34,8 @@ interface Props {
   onSelection?: (text: string) => void;
   onExit?: (code: number | null) => void;
   onClosed?: () => void;
+  /** Called once, after the first output is in the buffer (searchable). */
+  onReady?: () => void;
   /** With the Ctrl key of the phone key row held, the next key is sent as Ctrl+key. */
   ctrlArmed?: boolean;
   onCtrlUsed?: () => void;
@@ -46,6 +50,10 @@ export const XtermView = forwardRef<XtermHandle, Props>(function XtermView(props
   const fit = useRef<FitAddon | null>(null);
   const search = useRef<SearchAddon | null>(null);
   const suppressSelection = useRef(false);
+  // The current selection is a search match (not the person's own), so
+  // clearSearch may drop it.
+  const searchSelected = useRef(false);
+  const hasOutput = useRef(false);
   const socket = useRef<WebSocket | null>(null);
   const latest = useRef(props);
   latest.current = props;
@@ -70,12 +78,23 @@ export const XtermView = forwardRef<XtermHandle, Props>(function XtermView(props
     focus: () => term.current?.focus(),
     selection: () => term.current?.getSelection() ?? '',
     clearSelection: () => term.current?.clearSelection(),
-    findNext: (query, opts) => runSearchAction(() => search.current?.findNext(query, opts) ?? false),
-    findPrevious: (query, opts) => runSearchAction(() => search.current?.findPrevious(query, opts) ?? false),
+    findNext: (query, opts) => runSearchAction(() => {
+      const found = search.current?.findNext(query, opts) ?? false;
+      if (found) searchSelected.current = true;
+      return found;
+    }),
+    findPrevious: (query, opts) => runSearchAction(() => {
+      const found = search.current?.findPrevious(query, opts) ?? false;
+      if (found) searchSelected.current = true;
+      return found;
+    }),
     clearSearch: () => runSearchAction(() => {
       search.current?.clearDecorations();
-      term.current?.clearSelection();
+      // Leave a selection the person made by hand alone.
+      if (searchSelected.current) term.current?.clearSelection();
+      searchSelected.current = false;
     }),
+    ready: () => hasOutput.current,
   }));
 
   useEffect(() => {
@@ -142,6 +161,7 @@ export const XtermView = forwardRef<XtermHandle, Props>(function XtermView(props
     });
     const selection = xterm.onSelectionChange(() => {
       if (suppressSelection.current) return;
+      searchSelected.current = false;
       latest.current.onSelection?.(xterm.getSelection());
     });
     const resize = xterm.onResize(({ cols, rows }) => {
@@ -149,6 +169,13 @@ export const XtermView = forwardRef<XtermHandle, Props>(function XtermView(props
       if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: 'resize', c: cols, r: rows }));
     });
 
+    // Output is parsed asynchronously: mark ready from write's callback so a
+    // search run on onReady sees the text.
+    const markReady = () => {
+      if (!alive || hasOutput.current) return;
+      hasOutput.current = true;
+      latest.current.onReady?.();
+    };
     let alive = true;
     let attempt = 0;
     let finished = false;
@@ -192,14 +219,14 @@ export const XtermView = forwardRef<XtermHandle, Props>(function XtermView(props
           xterm.reset();
           // Watch-only tabs have nowhere to type: no cursor.
           if (latest.current.readOnly) xterm.write('\x1b[?25l');
-          if (frame.d) xterm.write(frame.d);
+          if (frame.d) xterm.write(frame.d, markReady);
         } else if (frame.t === 'out') {
-          xterm.write(frame.d);
+          xterm.write(frame.d, markReady);
         } else if (frame.t === 'reset') {
           // This view fell behind: everything shown so far, from the top.
           xterm.reset();
           if (latest.current.readOnly) xterm.write('\x1b[?25l');
-          if (frame.d) xterm.write(frame.d);
+          if (frame.d) xterm.write(frame.d, markReady);
         } else if (frame.t === 'exit') {
           finished = true;
           latest.current.onExit?.(frame.code);
@@ -240,7 +267,7 @@ export const XtermView = forwardRef<XtermHandle, Props>(function XtermView(props
       resize.dispose();
       socket.current?.close();
       socket.current = null;
-      search.current?.clearDecorations();
+      // xterm.dispose() disposes the search addon (and its decorations) too.
       search.current = null;
       fit.current = null;
       xterm.dispose();

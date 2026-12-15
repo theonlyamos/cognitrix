@@ -13,12 +13,14 @@ interface MockHandle {
   findNext: ReturnType<typeof vi.fn>;
   findPrevious: ReturnType<typeof vi.fn>;
   clearSearch: ReturnType<typeof vi.fn>;
+  ready: ReturnType<typeof vi.fn>;
 }
 
 const xterm = vi.hoisted(() => ({
   props: [] as Array<Record<string, unknown>>,
   handles: [] as MockHandle[],
   nextResult: true,
+  ready: true,
 }));
 
 vi.mock('@/lib/api', async (importOriginal) => ({
@@ -39,6 +41,7 @@ vi.mock('./XtermView', () => ({
         findNext: vi.fn(() => xterm.nextResult),
         findPrevious: vi.fn(() => xterm.nextResult),
         clearSearch: vi.fn(),
+        ready: vi.fn(() => xterm.ready),
       };
       xterm.handles.push(handleRef.current);
     }
@@ -97,6 +100,7 @@ beforeEach(() => {
   xterm.props = [];
   xterm.handles = [];
   xterm.nextResult = true;
+  xterm.ready = true;
 });
 
 afterEach(() => {
@@ -177,7 +181,7 @@ describe('TerminalDrawer search', () => {
     act(() => { vi.advanceTimersByTime(120); });
     expect(xterm.handles[0].findNext).toHaveBeenCalledTimes(1);
     expect(xterm.handles[0].findNext).toHaveBeenCalledWith('err', { caseSensitive: false, incremental: true });
-    expect(screen.getByRole('status')).toHaveTextContent('');
+    expect(screen.getByRole('status')).toHaveTextContent('Match found');
 
     xterm.nextResult = false;
     fireEvent.change(input, { target: { value: 'error404' } });
@@ -187,7 +191,7 @@ describe('TerminalDrawer search', () => {
 
     fireEvent.change(input, { target: { value: '' } });
     expect(xterm.handles[0].clearSearch).toHaveBeenCalled();
-    expect(screen.getByRole('status')).toHaveTextContent('');
+    expect(screen.getByRole('status')).toHaveTextContent(/^$/);
   });
 
   it('calls findNext on Enter / Next button and findPrevious on Shift+Enter / Prev button, cancelling pending debounce', async () => {
@@ -306,6 +310,48 @@ describe('TerminalDrawer search', () => {
     // Handles[0] is t1, handles[1] is the newly mounted job view.
     expect(xterm.handles).toHaveLength(2);
     expect(xterm.handles[1].findNext).toHaveBeenCalledWith('server ready', { caseSensitive: false, incremental: true });
-    expect(screen.getByRole('status')).toHaveTextContent('');
+    expect(screen.getByRole('status')).not.toHaveTextContent('No matches');
+  });
+
+  it('waits for a lazy job tab first output before searching it, then announces the match', async () => {
+    routes([term({ id: 't1', title: 'bash-1' })], [job()]);
+    show();
+    await screen.findByRole('tab', { selected: true });
+    fireEvent.click(screen.getByRole('button', { name: 'Find in terminal' }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'Search terminal' }), { target: { value: 'ready' } });
+    fireEvent.keyDown(screen.getByRole('textbox', { name: 'Search terminal' }), { key: 'Enter' });
+    expect(screen.getByRole('status')).toHaveTextContent('Match found');
+
+    // The job's socket hasn't written anything yet: no verdict, no search.
+    xterm.ready = false;
+    xterm.nextResult = false;
+    fireEvent.click(screen.getByRole('tab', { name: /Ada · npm run dev/ }));
+    await screen.findByTestId('job-view');
+    expect(xterm.handles[1].findNext).not.toHaveBeenCalled();
+    expect(screen.getByRole('status')).not.toHaveTextContent('No matches');
+
+    // Output arrives: the search runs then.
+    xterm.ready = true;
+    xterm.nextResult = true;
+    const jobProps = xterm.props.filter((p) => p.readOnly).slice(-1)[0];
+    act(() => { (jobProps.onReady as () => void)(); });
+    expect(xterm.handles[1].findNext).toHaveBeenCalledWith('ready', { caseSensitive: false, incremental: true });
+    expect(screen.getByRole('status')).toHaveTextContent('Match found');
+  });
+
+  it('clears the find bar and active tab when the last terminal tab closes', async () => {
+    routes([term({ id: 't1', title: 'bash-1' })], []);
+    show();
+    await screen.findByRole('tab', { selected: true });
+    fireEvent.click(screen.getByRole('button', { name: 'Find in terminal' }));
+    xterm.nextResult = false;
+    fireEvent.change(screen.getByRole('textbox', { name: 'Search terminal' }), { target: { value: 'zzz' } });
+    fireEvent.keyDown(screen.getByRole('textbox', { name: 'Search terminal' }), { key: 'Enter' });
+    expect(screen.getByRole('status')).toHaveTextContent('No matches');
+
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Close bash-1' })); });
+    expect(screen.queryByRole('tab')).toBeNull();
+    expect(screen.queryByRole('search')).toBeNull();
+    expect(screen.queryByText('No matches')).toBeNull();
   });
 });

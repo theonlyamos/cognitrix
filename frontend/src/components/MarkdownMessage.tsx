@@ -1,4 +1,4 @@
-import { createContext, useContext, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
@@ -8,16 +8,27 @@ import rehypeHighlight from 'rehype-highlight';
 import { tr } from '@/lib/i18n';
 import { localFilePath } from '@/lib/localFilePath';
 
+/** A setTimeout that is cancelled on unmount and when re-armed. */
+function useResetTimer() {
+  const timer = useRef<ReturnType<typeof setTimeout>>();
+  useEffect(() => () => clearTimeout(timer.current), []);
+  return (fn: () => void, ms: number) => {
+    clearTimeout(timer.current);
+    timer.current = setTimeout(fn, ms);
+  };
+}
+
 // Fenced code block with a hover copy button. Reads the rendered text from the
 // DOM so it works regardless of the syntax-highlight token spans inside.
 function CodeBlock({ children }: { children?: ReactNode }) {
   const ref = useRef<HTMLPreElement>(null);
   const [copied, setCopied] = useState(false);
+  const later = useResetTimer();
   const copy = () => {
     const text = ref.current?.innerText ?? '';
     void navigator.clipboard?.writeText(text);
     setCopied(true);
-    setTimeout(() => setCopied(false), 1200);
+    later(() => setCopied(false), 1200);
   };
   return (
     <div className="md-code">
@@ -47,12 +58,13 @@ function FilePathLink({ path, children }: { path: string; children?: ReactNode }
   const { canOpenFile, onOpenFile } = useContext(FileLinkContext);
   const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const openable = Boolean(onOpenFile && canOpenFile?.(path));
+  const later = useResetTimer();
   const copy = async () => {
     try {
       if (!navigator.clipboard?.writeText) throw new Error('no clipboard');
       await navigator.clipboard.writeText(path);
       setState('copied');
-      setTimeout(() => setState('idle'), 1200);
+      later(() => setState('idle'), 1200);
     } catch {
       setState('failed');
     }
@@ -102,20 +114,35 @@ function FilePathLink({ path, children }: { path: string; children?: ReactNode }
   );
 }
 
+/** A relative or POSIX path link (`src/app.ts`, `/repo/src/app.ts#L3`), decoded,
+ * or null for URLs with a scheme and bare #/? links. */
+function plainPathLink(href: string | undefined): string | null {
+  if (!href || /^[a-z][a-z0-9+.-]*:/i.test(href) || /^[#?]/.test(href) || href.startsWith('//')) return null;
+  try { return decodeURIComponent(href); } catch { return href; }
+}
+
 // Route internal links (/tasks/… — multi-step replies carry a run link) through
-// the SPA router; open external links in a new tab safely.
+// the SPA router; open external links in a new tab safely. A relative or POSIX
+// path that matches a file changed in this chat opens its diff instead.
+function MarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
+  const { canOpenFile, onOpenFile } = useContext(FileLinkContext);
+  const path = localFilePath(href);
+  if (path) return <FilePathLink path={path}>{children}</FilePathLink>;
+  const plain = onOpenFile && canOpenFile ? plainPathLink(href) : null;
+  if (plain && canOpenFile?.(plain)) return <FilePathLink path={plain}>{children}</FilePathLink>;
+  if (href && href.startsWith('/')) {
+    return <Link to={href} className="text-accent-ink underline underline-offset-2 hover:brightness-110">{children}</Link>;
+  }
+  return (
+    <a href={href} target="_blank" rel="noreferrer nofollow" className="text-accent-ink underline underline-offset-2 hover:brightness-110">
+      {children}
+    </a>
+  );
+}
+
 const mdComponents: Components = {
   a({ href, children }) {
-    const path = localFilePath(href);
-    if (path) return <FilePathLink path={path}>{children}</FilePathLink>;
-    if (href && href.startsWith('/')) {
-      return <Link to={href} className="text-accent-ink underline underline-offset-2 hover:brightness-110">{children}</Link>;
-    }
-    return (
-      <a href={href} target="_blank" rel="noreferrer nofollow" className="text-accent-ink underline underline-offset-2 hover:brightness-110">
-        {children}
-      </a>
-    );
+    return <MarkdownLink href={href}>{children}</MarkdownLink>;
   },
   pre({ children }) {
     return <CodeBlock>{children}</CodeBlock>;

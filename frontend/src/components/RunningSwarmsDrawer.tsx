@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { Link } from 'react-router-dom';
 import { ExternalLink, Square, X } from 'lucide-react';
-import { progressLabel, stopAllSwarms, stopSwarm, tokensLabel, type Swarm, type WorkerStatus } from '@/lib/swarms';
-import { tr } from '@/lib/i18n';
+import { stopAllSwarms, stopSwarm, tokensLabel, type Swarm, type WorkerStatus } from '@/lib/swarms';
+import { tr, trn } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 
 export interface RunningSwarmsDrawerProps {
@@ -29,6 +29,15 @@ function workerStatusLabel(status: WorkerStatus): string {
     case 'stopped': return tr('ui.runningSwarmsDrawer.statusStopped');
     default: return status;
   }
+}
+
+/** "1 of 2 done, 1 failed", localized with plural forms. */
+function progressLabel(swarm: Swarm): string {
+  const l = swarm.ledger;
+  const parts = [tr('ui.runningSwarmsDrawer.progressDone', { done: l.done, total: l.total })];
+  if (l.failed) parts.push(trn(l.failed, 'ui.runningSwarmsDrawer.progressFailed_one', 'ui.runningSwarmsDrawer.progressFailed_other'));
+  if (l.stopped) parts.push(trn(l.stopped, 'ui.runningSwarmsDrawer.progressStopped_one', 'ui.runningSwarmsDrawer.progressStopped_other'));
+  return parts.join(', ');
 }
 
 const WORKER_DOT_CLASS: Record<WorkerStatus, string> = {
@@ -57,6 +66,7 @@ export default function RunningSwarmsDrawer({
   const [stoppingIds, setStoppingIds] = useState<Set<string>>(() => new Set());
   const [error, setError] = useState('');
   const dialogRef = useRef<HTMLElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -64,17 +74,16 @@ export default function RunningSwarmsDrawer({
     if (!open) return;
     setError('');
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const focusDialog = () => {
-      const dialog = dialogRef.current;
-      if (!dialog) return;
-      const first = dialog.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
-      (first ?? dialog).focus();
-    };
-    focusDialog();
+    // Start on Close (or the dialog), never on the destructive Stop all.
+    (closeRef.current ?? dialogRef.current)?.focus();
 
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        // Caught first (capture on window) and stopped: Escape closes only the
+        // drawer, not panels underneath it too.
         event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
         onCloseRef.current();
         return;
       }
@@ -101,9 +110,9 @@ export default function RunningSwarmsDrawer({
         }
       }
     };
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
     return () => {
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKey, true);
       if (previousFocus && previousFocus.isConnected) {
         previousFocus.focus();
       }
@@ -112,7 +121,9 @@ export default function RunningSwarmsDrawer({
 
   if (!open) return null;
 
-  const handleNavigate = () => {
+  const handleNavigate = (event: MouseEvent) => {
+    // Ctrl/Cmd/Shift/Alt or middle click opens elsewhere: keep the drawer open.
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
     onClose();
     onNavigate?.();
   };
@@ -194,6 +205,7 @@ export default function RunningSwarmsDrawer({
             <span>{stoppingAll ? tr('ui.runningSwarmsDrawer.stopping') : tr('ui.runningSwarmsDrawer.stopAll')}</span>
           </button>
           <button
+            ref={closeRef}
             type="button"
             onClick={onClose}
             aria-label={tr('ui.runningSwarmsDrawer.close')}

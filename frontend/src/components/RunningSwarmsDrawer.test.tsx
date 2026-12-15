@@ -206,6 +206,45 @@ describe('RunningSwarmsDrawer', () => {
     expect(onClose).toHaveBeenCalledTimes(2);
   });
 
+  it('focuses Close, not the destructive Stop all, when it opens', () => {
+    renderDrawer();
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Close' }));
+  });
+
+  it('keeps Escape from also reaching handlers underneath', () => {
+    const onClose = vi.fn();
+    const below = vi.fn();
+    window.addEventListener('keydown', below);
+    document.addEventListener('keydown', below);
+    try {
+      renderDrawer({ onClose });
+      fireEvent.keyDown(document.body, { key: 'Escape' });
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(below).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('keydown', below);
+      document.removeEventListener('keydown', below);
+    }
+  });
+
+  it('stays open on modifier or middle clicks on parent links', () => {
+    const onClose = vi.fn();
+    renderDrawer({ onClose });
+    const link = screen.getByRole('link', { name: /open parent chat/i });
+    fireEvent.click(link, { ctrlKey: true });
+    fireEvent.click(link, { metaKey: true });
+    fireEvent.click(link, { shiftKey: true });
+    fireEvent.click(link, { button: 1 });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.click(link);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('pluralizes the progress line', () => {
+    renderDrawer({ swarms: [makeSwarm({ ledger: { total: 1, done: 0, failed: 1, stopped: 2, running: 0, queued: 0, tokens: 0, token_budget: 0 } })] });
+    expect(screen.getByText('0 of 1 done, 1 failed, 2 stopped')).toBeInTheDocument();
+  });
+
   it('renders an empty state and disables Stop all when no swarms are running', () => {
     renderDrawer({ swarms: [] });
     expect(screen.getByText('No active swarms')).toBeInTheDocument();
