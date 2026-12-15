@@ -89,7 +89,7 @@ import { ComputerPreview } from '@/components/ComputerPreview';
 import { InfoCard } from '@/components/cards/InfoCard';
 import { FilesShelf } from '@/components/files/FilesShelf';
 import { CHILL_PATH, isModeSwitchKey, setUiMode } from '@/lib/uiMode';
-import { matchChangedFile } from '@/lib/changedFileMatch';
+import { indexChangedFiles, matchChangedFile } from '@/lib/changedFileMatch';
 
 
 interface ConvoSummary {
@@ -398,7 +398,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const [appViewExpanded, setAppViewExpanded] = useState(false);
   // The chat's file changes open beside the chat (same place again), at a
   // source and file when opened from one.
-  const [changesOpen, setChangesOpen] = useState<{ source?: string; path?: string } | null>(null);
+  const [changesOpen, setChangesOpen] = useState<{ source?: string; path?: string; seq?: number } | null>(null);
+  // Bumped on every open so re-clicking the same changed-file link re-applies its selection.
+  const changesOpenSeq = useRef(0);
   const [changesExpanded, setChangesExpanded] = useState(false);
   // A file an agent made, open beside the chat (same place again).
   const [fileOpen, setFileOpen] = useState<string | null>(null);
@@ -771,8 +773,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setArtifactOpen(null);
     setArtifactExpanded(false);
     setAppViewOpen(null);
-    setChangesOpen({ source, path });
+    setChangesOpen({ source, path, seq: ++changesOpenSeq.current });
   }, []);
+  // Normalized once per distinct changed-file list (keyed by content so a poll
+  // returning the same files keeps the callbacks, and the markdown, stable).
   const changedFilesKey = useMemo(() => {
     const sources = chatChanges.changes?.sources;
     if (!sources?.length) return '';
@@ -782,10 +786,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   }, [chatChanges.changes]);
   const changedSourcesRef = useRef(chatChanges.changes?.sources);
   changedSourcesRef.current = chatChanges.changes?.sources;
-  const findChangedFile = useCallback((rawPath: string): { source: string; path: string } | null => {
-    if (!changedFilesKey) return null;
-    return matchChangedFile(changedSourcesRef.current, rawPath);
-  }, [changedFilesKey]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed by content on purpose
+  const changedFileIndex = useMemo(() => indexChangedFiles(changedSourcesRef.current), [changedFilesKey]);
+  const findChangedFile = useCallback(
+    (rawPath: string): { source: string; path: string } | null => matchChangedFile(changedFileIndex, rawPath),
+    [changedFileIndex],
+  );
   const canOpenChangedFile = useCallback((path: string) => Boolean(findChangedFile(path)), [findChangedFile]);
   const openChangedFile = useCallback((path: string) => {
     const hit = findChangedFile(path);
@@ -1087,11 +1093,19 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const [groupDevices, setGroupDevices] = useState<SyncDevice[]>([]);
   // Whether the device group has been read once (an open chat's folders wait for it).
   const [groupKnown, setGroupKnown] = useState(false);
+  // False once Home unmounts, so late answers never set state on a torn-down page.
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const refreshGroup = useCallback(() => {
     devicesApi.status()
-      .then((s) => setGroupDevices(s.grouped && s.mine ? s.devices.filter((d) => !d.removed_at) : []))
+      .then((s) => {
+        if (mountedRef.current) setGroupDevices(s.grouped && s.mine ? s.devices.filter((d) => !d.removed_at) : []);
+      })
       .catch(() => {})
-      .finally(() => setGroupKnown(true));
+      .finally(() => { if (mountedRef.current) setGroupKnown(true); });
   }, []);
   useEffect(() => { refreshGroup(); }, [refreshGroup]);
   const inDeviceGroup = groupDevices.length > 0;
@@ -2510,6 +2524,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // or the back button opens that chat; opening a chat here updates the address.
   const [searchParams, setSearchParams] = useSearchParams();
   const linkedChat = searchParams.get('chat');
+  // The chat the address asks for now: a late fallback answer for an older link is dropped.
+  const linkedChatRef = useRef(linkedChat);
+  linkedChatRef.current = linkedChat;
   // The chat id this page last wrote to (or read from) the address.
   const addressChatRef = useRef<string | null>(null);
   // A chat id in the address that has not been opened yet (first load, back button).
@@ -2551,28 +2568,36 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         linkRetryingRef.current = requestedId;
         // Its own request, not refetchAllChats: that one's answer is dropped
         // when another refresh of the list overtakes it.
+        // Still wanted: Home is mounted and the address still asks for this chat
+        // (rapid navigation must not let an older answer replace the new chat).
+        const current = () => mountedRef.current && linkedChatRef.current === requestedId;
         api.get<ChatSummary[]>('/sessions/chats')
           .then(async (res) => {
+            if (!mountedRef.current) return;
             const rows = Array.isArray(res.data) ? res.data : [];
             if (Array.isArray(res.data)) setAllChatsData?.(res.data);
-            if (rows.some((c) => c.id === requestedId)) return;
+            if (rows.some((c) => c.id === requestedId) || !current()) return;
             // Swarm worker chats are omitted from /sessions/chats; fall back to
             // reading the session directly so ?chat=<worker_chat_id> opens it.
             try {
               const single = await api.get<{
                 id?: string;
                 title?: string;
+                auto_title?: string | null;
+                name?: string | null;
                 agent_id?: string | null;
                 team_id?: string | null;
                 project_id?: string | null;
                 started_by?: ConvoSummary['started_by'];
               }>(`/sessions/${encodeURIComponent(requestedId)}`);
               const row = single.data;
+              if (!current()) return;
               if (row && typeof row === 'object' && !Array.isArray(row) && (row.id || row.agent_id || row.team_id || row.started_by)) {
                 const resolvedId = row.id || requestedId;
                 const summary: ChatSummary = {
                   id: resolvedId,
-                  title: row.title || '',
+                  // Same order as the chat list: the person's title, then the automatic one.
+                  title: (row.title || '').trim() || (row.auto_title || '').trim() || (row.name || '').trim(),
                   message_count: 0,
                   kind: row.team_id ? 'team' : 'agent',
                   agent_id: row.agent_id ?? null,
@@ -2598,6 +2623,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           .catch(() => { /* settled below: the link is dropped */ })
           .finally(() => {
             if (linkRetryingRef.current === requestedId) linkRetryingRef.current = null;
+            if (!mountedRef.current) return;
             linkRetriedRef.current = requestedId;
             setLinkRetryDone((n) => n + 1);
           });
@@ -3676,7 +3702,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     : artifactOpen ? <ArtifactViewer pageId={artifactOpen} variant="panel" onClose={closeStage} onGone={closeArtifact} />
       : fileOpen ? <FileViewer fileId={fileOpen} onClose={closeStage} />
         : changesOpen ? (
-          <ChangesPanel state={chatChanges} initialSource={changesOpen.source} initialPath={changesOpen.path} onClose={closeStage} onCopyBack={copyBack} />
+          <ChangesPanel key={changesOpen.seq} state={chatChanges} initialSource={changesOpen.source} initialPath={changesOpen.path} onClose={closeStage} onCopyBack={copyBack} />
         ) : appViewOpen ? (
           <AppViewPanel viewId={appViewOpen} onClose={closeStage} onGone={closeAppView} onSendMessage={(text) => { void send(text); }} />
         ) : computerOpen ? (chatPcDevice
@@ -4174,6 +4200,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         <aside className={cn('fixed inset-0 z-40 flex flex-col border-line bg-panel pb-safe pt-safe px-safe',
           !changesExpanded && 'md:static md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l md:p-0')}>
           <ChangesPanel
+            key={changesOpen.seq}
             state={chatChanges}
             initialSource={changesOpen.source}
             initialPath={changesOpen.path}

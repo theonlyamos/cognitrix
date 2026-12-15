@@ -50,11 +50,14 @@ export function ComputerPanel({
   // never races a sleeping or stopped sandbox.
   const [statusVerified, setStatusVerified] = useState(pageVisible);
 
-  const load = useCallback(async () => {
+  /** Refreshes the status; true only when sandboxStatus() answered. */
+  const load = useCallback(async (): Promise<boolean> => {
     try {
       setStatus(await sandboxStatus());
+      return true;
     } catch (err) {
       setError(errorMessage(err, tr('ui.computerPanel.couldnTReachTheAgents')));
+      return false;
     }
   }, []);
 
@@ -64,10 +67,13 @@ export function ComputerPanel({
       return;
     }
     let live = true;
-    void load().finally(() => {
-      if (live) setStatusVerified(true);
+    // Verified only by a status that actually arrived: after a failed read the
+    // screen stays paused until a later poll succeeds.
+    const refresh = () => void load().then((ok) => {
+      if (live && ok) setStatusVerified(true);
     });
-    const timer = window.setInterval(() => void load(), 4000);
+    refresh();
+    const timer = window.setInterval(refresh, 4000);
     return () => {
       live = false;
       window.clearInterval(timer);
@@ -450,7 +456,12 @@ function DesktopScreen({ desktop, agentName, agentId, onChange, onControl, onIdl
     (async () => {
       try {
         const [{ default: RFB }, viewer] = await Promise.all([import('@novnc/novnc/lib/rfb'), openViewer(desktop.name)]);
-        if (cancelled || !screenRef.current) return;
+        if (cancelled) return;
+        if (!screenRef.current) {
+          // Nowhere to draw: settle instead of showing "connecting" forever.
+          setState('closed');
+          return;
+        }
         rfb = new RFB(screenRef.current, viewer.url, { credentials: { password: control ?? viewer.password }, wsProtocols: ['binary'] });
         rfb.viewOnly = !control;
         rfb.scaleViewport = true;
@@ -566,12 +577,18 @@ function DesktopScreen({ desktop, agentName, agentId, onChange, onControl, onIdl
 
   const barVisible = useAutoHide(view === 'fullscreen');
   const statusText = teaching
-    ? `Recording. Do the task on the screen, then press Done. ${agentName} is paused.`
+    ? tr('ui.computerPanel.statusRecording', { agentName })
     : heldByYou
-    ? `You're in control. ${agentName} is paused and sees nothing until you hand back.`
+    ? tr('ui.computerPanel.statusInControl', { agentName })
     : heldElsewhere
-      ? `${desktop.held_by} has control; ${agentName} is paused.`
-      : `${agentName}'s desktop${state === 'live' ? '' : state === 'connecting' ? ' (connecting…)' : state === 'paused' ? ' (paused)' : ' (disconnected)'}`;
+      ? tr('ui.computerPanel.statusHeldBy', { holder: desktop.held_by ?? '', agentName })
+      : tr(
+        state === 'live' ? 'ui.computerPanel.statusDesktop'
+          : state === 'connecting' ? 'ui.computerPanel.statusDesktopConnecting'
+            : state === 'paused' ? 'ui.computerPanel.statusDesktopPaused'
+              : 'ui.computerPanel.statusDesktopDisconnected',
+        { agentName },
+      );
   const actions = (
     <>
       {state === 'closed' && (

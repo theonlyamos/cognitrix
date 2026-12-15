@@ -15,7 +15,7 @@ import SidebarChats from '@/components/SidebarChats';
 import { BellIcon } from '@/components/TitleBar';
 import { newChatHref } from '@/lib/chatNav';
 import { useRunningSwarms } from '@/lib/swarms';
-import { useT, type MessageKey, tr } from '@/lib/i18n';
+import { useT, type MessageKey, tr, trn } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 
 type NavItem = { path: string; label: MessageKey; icon: LucideIcon; badge?: MessageKey };
@@ -254,8 +254,8 @@ export default function Sidebar({ mobileOpen = false, onNavigate, onOpenSearch }
             onClick={() => setSwarmsOpen((open) => !open)}
             aria-haspopup="dialog"
             aria-expanded={swarmsOpen}
-            aria-label={tr('ui.sidebar.activeSwarmsCount', { count: swarms.length })}
-            title={collapsed ? tr('ui.sidebar.activeSwarmsTitle', { count: swarms.length }) : undefined}
+            aria-label={trn(swarms.length, 'ui.sidebar.activeSwarmsCount_one', 'ui.sidebar.activeSwarmsCount_other')}
+            title={collapsed ? trn(swarms.length, 'ui.sidebar.activeSwarmsTitle_one', 'ui.sidebar.activeSwarmsTitle_other') : undefined}
             className={cn(
               'relative flex min-h-11 w-full items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 text-[12.5px] font-medium text-fg transition-colors hover:bg-accent/15 md:min-h-8',
               slim('md:h-9 md:w-9 md:justify-center md:px-0'),
@@ -266,7 +266,7 @@ export default function Sidebar({ mobileOpen = false, onNavigate, onOpenSearch }
             </span>
             <span className={cn('flex-1 truncate text-left', slim('md:sr-only'))}>{tr('ui.sidebar.activeSwarms')}</span>
             <span className={cn('flex-none rounded-full bg-accent px-1.5 py-px font-mono text-[10.5px] font-semibold text-accent-foreground', slim('md:hidden'))}>
-              {tr('ui.sidebar.countActive', { count: swarms.length })}
+              {trn(swarms.length, 'ui.sidebar.countActive_one', 'ui.sidebar.countActive_other')}
             </span>
             <span aria-hidden="true" className={cn('hidden', slim('md:grid md:absolute md:-right-1 md:-top-1 md:h-4 md:min-w-4 md:place-items-center md:rounded-full md:bg-accent md:px-0.5 md:font-mono md:text-[9px] md:font-semibold md:text-accent-foreground'))}>
               {swarms.length > 9 ? '9+' : swarms.length}

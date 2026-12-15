@@ -131,24 +131,36 @@ export function ComputerPreview({ desktop, label, onOpen, className, idleTimeout
   }, [active, state, attempt]);
 
   // Someone pointing at or focusing a preview that paused while idle (or gave up
-  // retrying) is watching again: bring the picture back.
+  // retrying) is watching again: bring the picture back. A touch is a tap on the
+  // open button, which unmounts the preview right after: waking on it (or on the
+  // focus the tap moves) would only start a viewer request the panel then drops,
+  // so touch users resume by opening the panel instead.
   const retriesExhausted = state === 'closed' && retryCountRef.current >= RETRY_DELAYS_MS.length;
   useEffect(() => {
     if (!pageVisible || !inView || (!idlePaused && !retriesExhausted)) return;
     const container = containerRef.current;
     if (!container) return;
+    let touched = false;
     const wake = () => {
       retryCountRef.current = 0;
       if (idlePaused) setIdlePaused(false);
       else setAttempt((n) => n + 1);
     };
-    container.addEventListener('pointermove', wake);
-    container.addEventListener('pointerdown', wake);
-    container.addEventListener('focusin', wake);
+    const onPointer = (e: PointerEvent) => {
+      touched = e.pointerType === 'touch';
+      if (!touched) wake();
+    };
+    const onFocus = () => {
+      if (touched) touched = false;
+      else wake();
+    };
+    container.addEventListener('pointermove', onPointer);
+    container.addEventListener('pointerdown', onPointer);
+    container.addEventListener('focusin', onFocus);
     return () => {
-      container.removeEventListener('pointermove', wake);
-      container.removeEventListener('pointerdown', wake);
-      container.removeEventListener('focusin', wake);
+      container.removeEventListener('pointermove', onPointer);
+      container.removeEventListener('pointerdown', onPointer);
+      container.removeEventListener('focusin', onFocus);
     };
   }, [pageVisible, inView, idlePaused, retriesExhausted]);
 
@@ -175,7 +187,9 @@ export function ComputerPreview({ desktop, label, onOpen, className, idleTimeout
             ? tr('ui.computerPreview.connecting')
             : state === 'paused'
               ? tr('ui.computerPreview.paused')
-              : tr('ui.computerPreview.reconnecting')}
+              : retriesExhausted
+                ? tr('ui.computerPreview.offline')
+                : tr('ui.computerPreview.reconnecting')}
       </span>
     </div>
   );

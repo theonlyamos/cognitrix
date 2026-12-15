@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { matchChangedFile, normalizeFileLinkPath, type ChangedFileSource } from './changedFileMatch';
+import { indexChangedFiles, matchChangedFile, normalizeFileLinkPath, type ChangedFileSource } from './changedFileMatch';
 
 describe('normalizeFileLinkPath', () => {
   it('normalizes slashes, strips line suffixes, leading ./, and leading /', () => {
@@ -69,5 +69,37 @@ describe('matchChangedFile', () => {
 
   it('returns null when suffix match is ambiguous', () => {
     expect(matchChangedFile(sources, 'index.ts')).toBeNull();
+  });
+});
+
+describe('matchChangedFile suffix tightening', () => {
+  const sources: ChangedFileSource[] = [
+    {
+      key: 'repo',
+      files: [
+        { path: 'README.md', full_path: '/repo/README.md' },
+        { path: 'src/app.ts', full_path: '/repo/src/app.ts' },
+      ],
+    },
+  ];
+
+  it('does not tie an unrelated absolute path to a changed file by basename alone', () => {
+    expect(matchChangedFile(sources, '/home/other/README.md')).toBeNull();
+    expect(matchChangedFile(sources, 'C:\Users\me\README.md')).toBeNull();
+  });
+
+  it('does not suffix-match two different absolute paths', () => {
+    expect(matchChangedFile([{ key: 'k', files: [{ path: '', full_path: '/a/b/c.ts' }] }], '/x/a/b/c.ts')).toBeNull();
+  });
+
+  it('still matches a multi-segment relative tail of an absolute link', () => {
+    expect(matchChangedFile(sources, '/sandbox/work/src/app.ts')).toEqual({ source: 'repo', path: '/repo/src/app.ts' });
+  });
+
+  it('matches relative and ./ links, and accepts a pre-built index', () => {
+    const index = indexChangedFiles(sources);
+    expect(matchChangedFile(index, './src/./app.ts:12')).toEqual({ source: 'repo', path: '/repo/src/app.ts' });
+    expect(matchChangedFile(index, 'app.ts')).toEqual({ source: 'repo', path: '/repo/src/app.ts' });
+    expect(matchChangedFile(indexChangedFiles([]), 'app.ts')).toBeNull();
   });
 });
