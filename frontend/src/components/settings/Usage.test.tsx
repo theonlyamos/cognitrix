@@ -108,4 +108,62 @@ describe('UsageSettings', () => {
     render(<UsageSettings />);
     expect(await screen.findByText(/Nothing yet for this period/)).toBeInTheDocument();
   });
+
+  it('renders provider totals and splits the day chart by provider', async () => {
+    const withProviders = summary({
+      by_day: [
+        { ...totals, day: '2026-11-08', calls: 0, cost: 0, api_cost: 0, prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, providers: {}, models: {}, agents: {} },
+        {
+          ...totals,
+          day: '2026-11-09',
+          providers: {
+            'claude-code': part,
+            anthropic: { ...part, prompt_tokens: 500_000, completion_tokens: 5_000, cached_tokens: 50_000, cost: 4.2, api_cost: 4.2 },
+          },
+          models: {
+            'claude-code/opus': part,
+            'anthropic/claude-opus-5-5': { ...part, prompt_tokens: 500_000, completion_tokens: 5_000, cached_tokens: 50_000, cost: 4.2, api_cost: 4.2 },
+          },
+          agents: { a1: { ...part, prompt_tokens: 1_500_000, completion_tokens: 20_000, cached_tokens: 750_000, cost: 4.2, api_cost: 9.5 } },
+        },
+      ],
+      by_provider: [
+        { ...totals, provider: 'claude-code', calls: 2, prompt_tokens: 1_000_000, completion_tokens: 15_000, cached_tokens: 700_000, cost: 0, unpriced_tokens: 1_015_000, api_cost: 5.3 },
+        { ...totals, provider: 'anthropic', calls: 1, prompt_tokens: 500_000, completion_tokens: 5_000, cached_tokens: 50_000, cost: 4.2, api_cost: 4.2 },
+      ],
+    });
+    get.mockResolvedValue({ data: withProviders });
+    render(<UsageSettings />);
+
+    const byProvider = await screen.findByRole('region', { name: 'By provider' });
+    expect(byProvider).toHaveTextContent('BY PROVIDER');
+    expect(byProvider).toHaveTextContent('Claude Code');
+    expect(byProvider).toHaveTextContent('2 model calls · $0.00 / $5.30');
+    expect(byProvider).toHaveTextContent('Anthropic');
+    expect(byProvider).toHaveTextContent('1 model call · $4.20');
+
+    fireEvent.click(screen.getByRole('radio', { name: 'Provider' }));
+    expect(localStorage.getItem('usage.split')).toBe('provider');
+    const legend = (name: string) => screen.getByText((_, el) => el?.tagName === 'SPAN' && !!el.textContent?.startsWith(`${name} `) && !!el.querySelector('i'));
+    expect(legend('Claude Code')).toHaveTextContent('1.0M');
+    expect(legend('Anthropic')).toHaveTextContent('500k');
+
+    fireEvent.click(screen.getByRole('radio', { name: 'Cost' }));
+    expect(byProvider).toHaveTextContent('2 model calls · 1.0M · $0.00 paid');
+    expect(byProvider).toHaveTextContent('$5.30');
+    expect(legend('Claude Code')).toHaveTextContent('$5.30');
+    expect(legend('Anthropic')).toHaveTextContent('$4.20');
+  });
+
+  it('handles legacy responses without by_provider by hiding Provider split and falling back to type', async () => {
+    localStorage.setItem('usage.split', 'provider');
+    get.mockResolvedValue({ data: summary() });
+    render(<UsageSettings />);
+    expect(await screen.findByText('Tokens per day')).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'By provider' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('radio', { name: 'Provider' })).not.toBeInTheDocument();
+    // Saved 'provider' preference falls back to 'type' so the chart never renders blank.
+    expect(screen.getByRole('radio', { name: 'Type' })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByText(/^New input/)).toBeInTheDocument();
+  });
 });

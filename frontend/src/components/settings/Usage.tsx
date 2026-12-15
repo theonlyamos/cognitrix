@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { api, errorMessage } from '@/lib/api';
 import { Group, Segmented } from '@/components/settings/ui';
 import { CHATGPT_USAGE_URL } from '@/lib/chatgptPlan';
-import { tr, dateLocale } from '@/lib/i18n';
+import { tr, trn, dateLocale } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 import { isHarness, providerLabel } from '@/lib/providers';
 import { CliLimitsCard } from '@/components/HarnessLimits';
@@ -24,7 +24,7 @@ interface Totals {
   side_saved?: number;
   side_calls?: number;
 }
-/** One model's or agent's share of a day. */
+/** One provider's, model's or agent's share of a day. */
 interface Part {
   prompt_tokens: number;
   completion_tokens: number;
@@ -32,7 +32,7 @@ interface Part {
   cost: number;
   api_cost?: number;
 }
-type Day = Totals & { day: string; models?: Record<string, Part>; agents?: Record<string, Part> };
+type Day = Totals & { day: string; providers?: Record<string, Part>; models?: Record<string, Part>; agents?: Record<string, Part> };
 export interface CapStatus {
   cap: { source: 'own' | 'default' | 'none'; mode: string; monthly_cost: number; monthly_tokens: number };
   used: { cost: number; tokens: number; unpriced_tokens: number; calls: number };
@@ -47,13 +47,14 @@ interface UsageSummary {
   prices_available: boolean;
   total: Totals;
   by_day: Day[];
+  by_provider?: (Totals & { provider: string })[];
   by_model: (Totals & { provider: string; model: string })[];
   by_agent: (Totals & { agent_id: string; agent_name: string })[];
 }
 
 type Range = '7' | '30' | '90';
 type Metric = 'tokens' | 'cost';
-type Split = 'type' | 'model' | 'agent';
+type Split = 'type' | 'provider' | 'model' | 'agent';
 
 export const formatTokens = (n: number) => {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`;
@@ -74,6 +75,7 @@ const modelName = (m: { provider: string; model: string }) => {
   if (model) return model;
   return isHarness(m.provider) ? tr('ui.settings.usage.cliDefaultModel', { cli: providerLabel(m.provider) }) : tr('ui.settings.usage.unknownModel');
 };
+const providerName = (provider: string) => providerLabel(provider) || tr('ui.settings.usage.other');
 const tokensOf = (t: { prompt_tokens: number; completion_tokens: number }) => t.prompt_tokens + t.completion_tokens;
 const apiCost = (t: { cost: number; api_cost?: number }) => t.api_cost ?? t.cost;
 const sum = (values: number[]) => values.reduce((a, b) => a + b, 0);
@@ -224,7 +226,7 @@ function Bars({ series, days, down, peak, onHover }: { series: Series[]; days: n
   );
 }
 
-function DayChart({ data, metric, split, names }: { data: UsageSummary; metric: Metric; split: Split; names: { models: Series[]; agents: Series[] } }) {
+function DayChart({ data, metric, split, names }: { data: UsageSummary; metric: Metric; split: Split; names: { providers: Series[]; models: Series[]; agents: Series[] } }) {
   const [hover, setHover] = useState<number | null>(null);
   const days = data.by_day;
   const n = days.length;
@@ -242,6 +244,8 @@ function DayChart({ data, metric, split, names }: { data: UsageSummary; metric: 
           { key: 'paid', name: tr('ui.settings.usage.paid'), color: COLORS[3], values: days.map((d) => d.cost) },
           { key: 'covered', name: tr('ui.settings.usage.coveredByPlans'), color: COLORS[0], values: days.map((d) => Math.max(0, apiCost(d) - d.cost)) },
         ];
+  } else if (split === 'provider') {
+    series = names.providers;
   } else {
     series = split === 'model' ? names.models : names.agents;
   }
@@ -406,7 +410,7 @@ function topWithOther<T>(items: T[], size: (t: T) => number): { shown: T[]; rest
 export function UsageSettings() {
   const [range, setRange] = useState<Range>('30');
   const [metric, setMetricState] = useState<Metric>(() => readChoice('usage.metric', ['tokens', 'cost'] as const, 'tokens'));
-  const [split, setSplitState] = useState<Split>(() => readChoice('usage.split', ['type', 'model', 'agent'] as const, 'model'));
+  const [split, setSplitState] = useState<Split>(() => readChoice('usage.split', ['type', 'provider', 'model', 'agent'] as const, 'model'));
   const [data, setData] = useState<UsageSummary | null>(null);
   const [error, setError] = useState('');
 
@@ -426,9 +430,18 @@ export function UsageSettings() {
   const shown: Metric = pricesOn ? metric : 'tokens';
   const tokens = shown === 'tokens';
 
-  // Model and agent series for the day chart, in the order of the panels below.
+  // Provider, model and agent series for the day chart, in the order of the panels below.
   const names = useMemo(() => {
-    if (!data) return { models: [] as Series[], agents: [] as Series[], modelColours: new Map<string, string>(), agentColours: new Map<string, string>() };
+    if (!data) {
+      return {
+        providers: [] as Series[],
+        models: [] as Series[],
+        agents: [] as Series[],
+        providerColours: new Map<string, string>(),
+        modelColours: new Map<string, string>(),
+        agentColours: new Map<string, string>(),
+      };
+    }
     const size = (t: Totals) => (tokens ? tokensOf(t) : apiCost(t));
     const build = <T,>(items: T[], key: (t: T) => string, name: (t: T) => string, totals: (t: T) => Totals, pick: (d: Day) => Record<string, Part> | undefined) => {
       const { shown: top, rest } = topWithOther(items, (t) => size(totals(t)));
@@ -455,13 +468,43 @@ export function UsageSettings() {
       for (const k of rest.map(key)) colours.set(k, COLORS[MAX_SERIES - 1]);
       return { series, colours };
     };
+    const providers = build(data.by_provider ?? [], (p) => p.provider, (p) => providerName(p.provider), (p) => p, (d) => d.providers);
     const models = build(data.by_model, (m) => `${m.provider}/${m.model}`, modelName, (m) => m, (d) => d.models);
     const agents = build(data.by_agent, (a) => a.agent_id, (a) => a.agent_name, (a) => a, (d) => d.agents);
-    return { models: models.series, agents: agents.series, modelColours: models.colours, agentColours: agents.colours };
+    return {
+      providers: providers.series,
+      models: models.series,
+      agents: agents.series,
+      providerColours: providers.colours,
+      modelColours: models.colours,
+      agentColours: agents.colours,
+    };
   }, [data, tokens]);
 
   const total = data?.total;
   const days = data?.by_day ?? [];
+  const byProvider = data?.by_provider ?? [];
+  const hasProviders = byProvider.length > 0;
+  const effectiveSplit: Split = split === 'provider' && !hasProviders ? 'type' : split;
+
+  const providerSub = (p: Totals & { provider: string }) => {
+    const calls = trn(p.calls, 'ui.chatTokens.modelCalls_one', 'ui.chatTokens.modelCalls_other', {
+      n: p.calls.toLocaleString(dateLocale()),
+    });
+    const list = apiCost(p);
+    const unpriced = list === 0 && (p.api_unpriced_tokens ?? p.unpriced_tokens) > 0;
+    const paidText = formatCost(p.cost);
+    const listText = formatCost(list);
+    if (tokens) {
+      if (!pricesOn || unpriced) return calls;
+      return paidText !== listText ? `${calls} · ${paidText} / ${listText}` : `${calls} · ${paidText}`;
+    }
+    const parts = [calls, formatTokens(tokensOf(p))];
+    if (!unpriced && paidText !== listText) {
+      parts.push(tr('ui.settings.usage.amountPaid', { amount: paidText }));
+    }
+    return parts.join(' · ');
+  };
 
   const panelRows = <T extends Totals>(items: T[], colours: Map<string, string>, key: (t: T) => string, name: (t: T) => string, sub?: (t: T) => string | undefined) => {
     const size = (t: T) => (tokens ? tokensOf(t) : apiCost(t));
@@ -545,13 +588,28 @@ export function UsageSettings() {
                   <span className="text-[12px] text-fg-dim">{tr('ui.settings.usage.splitBy')}</span>
                   <Segmented<Split>
                     label={tr('ui.settings.usage.splitBy')}
-                    value={split}
+                    value={effectiveSplit}
                     onChange={setSplit}
-                    options={[{ value: 'type', label: tr('ui.settings.usage.type') }, { value: 'model', label: tr('ui.settings.usage.model') }, { value: 'agent', label: tr('ui.settings.usage.agent') }]}
+                    options={[
+                      { value: 'type', label: tr('ui.settings.usage.type') },
+                      ...(hasProviders ? [{ value: 'provider' as const, label: tr('ui.chatModelPicker.provider') }] : []),
+                      { value: 'model', label: tr('ui.settings.usage.model') },
+                      { value: 'agent', label: tr('ui.settings.usage.agent') },
+                    ]}
                   />
                 </div>
-                <DayChart data={data} metric={shown} split={split} names={names} />
+                <DayChart data={data} metric={shown} split={effectiveSplit} names={names} />
               </div>
+
+              {hasProviders && (
+                <section className="mt-3 min-w-0 rounded-[12px] border border-line bg-panel p-3.5" aria-label={tr('ui.settings.usage.byProvider')}>
+                  <div className="mb-1 font-mono text-[10.5px] tracking-[0.12em] text-fg-dim">{tr('ui.settings.usage.byProvider_upper')}</div>
+                  <ShareBars
+                    metric={shown}
+                    rows={panelRows(byProvider, names.providerColours, (p) => p.provider, (p) => providerName(p.provider), providerSub)}
+                  />
+                </section>
+              )}
 
               <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-[1fr_1fr_0.8fr]">
                 <section className="min-w-0 rounded-[12px] border border-line bg-panel p-3.5" aria-label={tr('ui.settings.usage.byModel')}>
