@@ -12,6 +12,7 @@ import WatchedPullRequests, { type PullRequestWatch } from '@/components/Watched
 import { friendlyTime, relativeTime, scheduleInWords } from '@/lib/plain';
 import type { AgentAvatar } from '@/lib/agentAvatar';
 import { tr } from '@/lib/i18n';
+import { LIGHT } from '@/lib/sharedGet';
 
 interface Task {
   id: string;
@@ -56,7 +57,7 @@ function taskStatus(t: Task, needsYou: boolean): string {
 /** Every piece of work agents do on their own: one-off, scheduled, or woken by an event. */
 export default function Tasks() {
   const { data, loading, error, refetch } = useResource<Task[]>('/tasks');
-  const agents = useResource<AgentRow[]>('/agents');
+  const agents = useResource<AgentRow[]>('/agents', LIGHT);
   const watched = useResource<PullRequestWatch[]>('/github/watches');
   const notifications = useOptionalNotifications();
   const [params, setParams] = useSearchParams();

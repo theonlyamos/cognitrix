@@ -40,7 +40,7 @@ async def reconcile_chats(owner: str, session_ids: Iterable[str] | None = None, 
     from cognitrix.sessions.base import Session
 
     if session_ids is None:
-        ids = {str(s.id) for s in await Session.find({'user_id': str(owner)})}
+        ids = {str(s['id']) for s in await Session.find_columns({'user_id': str(owner)})}
         ids |= {b.session_id for b in await SessionOwnership.find({'user_id': str(owner)})}
     else:
         ids = {str(i) for i in session_ids}

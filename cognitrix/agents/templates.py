@@ -559,11 +559,14 @@ async def upgrade_default_assistants() -> int:
     for agent in await Agent.all() or []:
         current = getattr(agent, 'system_prompt', None)
         new_prompt = upgraded_default_prompt(current) or upgraded_specialist_prompt(current)
-        if not new_prompt or new_prompt == agent.system_prompt:
+        if not new_prompt or new_prompt == current or getattr(agent, 'id', None) is None:
             continue
-        agent.system_prompt = new_prompt
-        await agent.save()
-        changed += 1
+        # This runs while the app is already answering, so the person may be
+        # editing this agent: only the prompt is written, and only while it is
+        # still the one read above. Anything else they changed is kept, and a
+        # prompt they changed meanwhile is theirs.
+        if await Agent.update_one({'id': agent.id, 'system_prompt': current}, {'system_prompt': new_prompt}):
+            changed += 1
     if changed:
         logging.getLogger('cognitrix.log').info('Updated %s default assistant prompt(s)', changed)
     return changed

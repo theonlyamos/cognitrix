@@ -17,6 +17,7 @@ import {
 import { PageHeader, LoadingState, ErrorState } from '@/components/list-ui';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
+import { LIGHT } from '@/lib/sharedGet';
 
 export type { MeetingSummary } from '@/components/meetings/types';
 
@@ -89,7 +90,7 @@ export default function Meetings() {
   }, []);
 
   useEffect(() => {
-    api.get<AgentLite[]>('/agents').then((r) => setAgents((r.data ?? []).filter((a) => a.id))).catch(() => {});
+    api.get<AgentLite[]>('/agents', { params: LIGHT }).then((r) => setAgents((r.data ?? []).filter((a) => a.id))).catch(() => {});
   }, []);
 
   // Rows that are still being worked on refresh themselves.

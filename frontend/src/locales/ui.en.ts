@@ -2888,6 +2888,7 @@ const uiEn = {
   "ui.home.scratchFolder": "Scratch folder",
   "ui.home.script": "Script",
   "ui.home.send": "Send",
+  "ui.home.showEarlierMessages": "Show earlier messages",
   "ui.home.skills": "SKILLS",
   "ui.home.stillWorking": "Still working…",
   "ui.home.stopResponse": "Stop response",

@@ -10,6 +10,7 @@ import { Field, PageForm, CheckList } from '@/components/form';
 import { listBrowsers, listDevices, type PairedDevice } from '@/lib/devices';
 import { modelName } from '@/lib/plain';
 import { tr, dateLocale } from '@/lib/i18n';
+import { LIGHT } from '@/lib/sharedGet';
 
 interface Step { step: string; done: boolean }
 interface Agent { id: string; name: string; description?: string; llm?: { provider?: string; model?: string }; automation?: { standing?: { primary?: boolean } } }
@@ -89,7 +90,7 @@ export default function TaskPage() {
   const backTo = editing ? `/tasks/${taskId}` : '/tasks';
 
   const { data: existing, loading: loadingTask } = useResource<TaskData>(taskId ? `/tasks/${taskId}` : null);
-  const { data: agentList, error: agentLoadError } = useResource<Agent[]>('/agents');
+  const { data: agentList, error: agentLoadError } = useResource<Agent[]>('/agents', LIGHT);
   const { data: teamList, error: teamLoadError } = useResource<Team[]>('/teams');
 
   // A playbook's "Run on a schedule" link opens this page already filled in.

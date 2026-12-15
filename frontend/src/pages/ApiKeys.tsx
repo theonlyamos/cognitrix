@@ -7,6 +7,7 @@ import { PageHeader, LoadingState, ErrorState, EmptyState } from '@/components/l
 import { Field, CheckList } from '@/components/form';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
+import { LIGHT } from '@/lib/sharedGet';
 
 interface ApiKey {
   id: string;
@@ -85,7 +86,7 @@ function CopyRow({ id, label, value }: { id: string; label: string; value: strin
 
 export default function ApiKeys() {
   const { data, loading, error, refetch } = useResource<ApiKey[]>('/api-keys');
-  const { data: agentList } = useResource<Agent[]>('/agents');
+  const { data: agentList } = useResource<Agent[]>('/agents', LIGHT);
   const { data: teamList } = useResource<Team[]>('/teams');
   const keys = data ?? [];
 

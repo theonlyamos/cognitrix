@@ -1,13 +1,13 @@
 import contextvars
 import json
 import os
+import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from PIL import Image
 from pydantic import BaseModel, Field, model_serializer
 
 from cognitrix.common.process_security import HostProcessMode
@@ -292,7 +292,12 @@ class ToolCallResult(Model):
     def determine_content_type(self):
         """Automatically detect type and create appropriate result"""
 
-        if isinstance(self.content, Image.Image):
+        # Without Pillow loaded nothing can be one of its images, so it isn't
+        # imported for this. Looked up in sys.modules, not through a lazy
+        # stand-in: a check is not a use (cognitrix.common.warmup), and a
+        # module blocked with sys.modules[name] = None counts as not loaded.
+        pil_image = sys.modules.get('PIL.Image')
+        if pil_image is not None and isinstance(self.content, pil_image.Image):
             self.type = ToolResultType.IMAGE
         elif isinstance(self.content, Path):
             self.type = ToolResultType.FILE

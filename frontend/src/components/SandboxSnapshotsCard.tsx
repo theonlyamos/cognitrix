@@ -12,6 +12,7 @@ import {
 } from '@/lib/sandbox';
 import { buttonClass, primaryButtonClass, quietButtonClass } from '@/components/settings/ui';
 import { tr, dateLocale } from '@/lib/i18n';
+import { LIGHT } from '@/lib/sharedGet';
 
 interface AgentLite {
   id: string;
@@ -59,7 +60,7 @@ export function SandboxSnapshotsCard() {
   }, []);
   useEffect(() => {
     void load();
-    api.get<AgentLite[]>('/agents').then((r) => setAgents((r.data ?? []).map((a) => ({ id: a.id, name: a.name })))).catch(() => {});
+    api.get<AgentLite[]>('/agents', { params: LIGHT }).then((r) => setAgents((r.data ?? []).map((a) => ({ id: a.id, name: a.name })))).catch(() => {});
   }, [load]);
 
   const agentNames = useMemo(() => {

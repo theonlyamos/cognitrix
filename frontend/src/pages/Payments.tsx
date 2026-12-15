@@ -8,6 +8,7 @@ import { Select } from '@/lib/components/ui/select';
 import { PageHeader, LoadingState, ErrorState } from '@/components/list-ui';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
+import { LIGHT } from '@/lib/sharedGet';
 
 type Status = 'pending' | 'approved' | 'paying' | 'denied' | 'expired' | 'paid' | 'failed' | 'cancelled' | 'unconfirmed';
 
@@ -254,7 +255,7 @@ export default function Payments() {
   const focus = params.get('request');
 
   useEffect(() => {
-    api.get<AgentLite[]>('/agents').then((r) => setAgents((r.data ?? []).filter((a) => a.id))).catch(() => {});
+    api.get<AgentLite[]>('/agents', { params: LIGHT }).then((r) => setAgents((r.data ?? []).filter((a) => a.id))).catch(() => {});
   }, []);
 
   // Waiting requests come in from agents while the page is open.

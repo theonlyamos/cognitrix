@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { noteServerChange } from '@/lib/serverChanges';
 
 /**
  * What the chat page tells the app sidebar (and back), without one owning the
@@ -49,11 +50,15 @@ export function useChatNav(): ChatNavState {
   return useSyncExternalStore(subscribe, () => state, () => state);
 }
 
+// Both also end any shared read of the chat list (lib/sharedGet.ts) first,
+// so a part that re-reads on the event gets the current list.
 export function chatsEdited(detail: ChatsEditedDetail = {}) {
+  noteServerChange();
   window.dispatchEvent(new CustomEvent<ChatsEditedDetail>(CHATS_EDITED, { detail }));
 }
 
 export function chatsStale() {
+  noteServerChange();
   window.dispatchEvent(new Event(CHATS_STALE));
 }
 

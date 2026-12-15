@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from cognitrix.api.fast_json import json_response
 from cognitrix.common.security import (
     AuthContext,
     crud_scope,
@@ -218,8 +219,10 @@ async def _authorized_run(run_id: str, ctx: AuthContext) -> TaskRun:
 
 async def _visible_remote_sessions(sessions: list[Session], ctx: AuthContext) -> list[Session]:
     """Combine exact ordinary ownership with immutable TaskRun visibility."""
-    owned = await _owned_sessions(ctx)
     requested_ids = {str(session.id) for session in sessions}
+    # Only the asked-for chats are loaded: every chat row carries its whole
+    # history, and a person can own hundreds of them.
+    owned = await _owned_sessions(ctx, only=requested_ids)
     visible = [session for session in owned if str(session.id) in requested_ids]
     visible_ids = {str(session.id) for session in visible}
     user_id = principal_key(ctx.user)
@@ -326,7 +329,9 @@ async def _owned_sessions(
     ctx: AuthContext,
     *,
     agent_id: str | None = None,
+    only: set[str] | None = None,
 ) -> list[Session]:
+    """The caller's own chats, or just those of them named in ``only``."""
     if agent_id is not None and not ctx.agent_allowed(agent_id):
         raise HTTPException(
             status_code=403,
@@ -334,6 +339,8 @@ async def _owned_sessions(
         )
     user_id = principal_key(ctx.user)
     session_ids = await owned_session_ids(user_id, agent_id=agent_id)
+    if only is not None:
+        session_ids = [session_id for session_id in session_ids if session_id in only]
     sessions: list[Session] = []
     for session_id in session_ids:
         # Re-check the live binding before each Session row load.  This avoids
@@ -414,9 +421,7 @@ async def new_session(
     return session.json()
 
 
-# Declared before '/{session_id}' so 'chats' is not read as a session id.
-@sessions_api.get('/chats')
-async def all_chats(ctx: AuthContext = Depends(get_auth_context)):
+async def all_chats(ctx: AuthContext):
     """Every chat the caller owns, newest first: one-to-one chats with any
     agent plus team group chats. Task-run sessions are left out."""
     from cognitrix.agents.access import can_view
@@ -505,6 +510,12 @@ async def all_chats(ctx: AuthContext = Depends(get_auth_context)):
 
     chats.sort(key=lambda c: str(c.get('updated_at') or ''), reverse=True)
     return chats
+
+
+# Declared before '/{session_id}' so 'chats' is not read as a session id.
+@sessions_api.get('/chats', name='all_chats')
+async def all_chats_route(ctx: AuthContext = Depends(get_auth_context)):
+    return json_response(await all_chats(ctx))
 
 
 @sessions_api.get('/chats/version')
@@ -1323,12 +1334,18 @@ async def _agent_chat_rows(agent_id: str, ctx: AuthContext) -> list[dict[str, An
     return chats
 
 
-@sessions_api.get('/agents/{agent_id}')
-async def sessions_by_agent(
+@sessions_api.get('/agents/{agent_id}', name='sessions_by_agent')
+async def sessions_by_agent_route(
     agent_id: str,
     exclude_tasks: bool = False,
     ctx: AuthContext = Depends(get_auth_context),
 ):
+    return json_response(await sessions_by_agent(agent_id, exclude_tasks, ctx))
+
+
+async def sessions_by_agent(agent_id: str, exclude_tasks: bool = False, ctx: AuthContext | None = None):
+    if ctx is None:
+        raise TypeError('sessions_by_agent needs the caller (ctx)')
     if not ctx.agent_allowed(agent_id):
         raise HTTPException(
             status_code=403,

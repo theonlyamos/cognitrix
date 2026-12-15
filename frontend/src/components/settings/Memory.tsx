@@ -15,6 +15,7 @@ import { MemoryCards } from '@/components/settings/MemoryCards';
 import { AboutYouCard, DreamSection, MemoryHistory, NotionBackupSection } from '@/components/settings/MemoryDream';
 import { ReviewSection } from '@/components/settings/MemoryReview';
 import { CodingAgentReview, type CodingAgentPick } from '@/components/settings/CodingAgentReview';
+import { LIGHT } from '@/lib/sharedGet';
 
 interface AgentLite { id: string; name: string }
 
@@ -48,7 +49,7 @@ export function MemorySettings() {
 
   useEffect(() => {
     void load();
-    api.get<AgentLite[]>('/agents').then((r) => setAgents((r.data || []).map((a) => ({ id: a.id, name: a.name })))).catch(() => {});
+    api.get<AgentLite[]>('/agents', { params: LIGHT }).then((r) => setAgents((r.data || []).map((a) => ({ id: a.id, name: a.name })))).catch(() => {});
     legacyMemoryCount().then(setLegacy).catch(() => {});
     codingAgentSources().then(setAgentSources).catch(() => {});
   }, []);

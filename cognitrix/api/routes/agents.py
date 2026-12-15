@@ -15,6 +15,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 
 from cognitrix.agents import Agent
 from cognitrix.agents import access as agent_access
+from cognitrix.api.fast_json import json_response
 from cognitrix.app_settings import get as app_setting
 from cognitrix.common.security import (
     AuthContext,
@@ -522,11 +523,26 @@ async def _agent_view(agent: Agent, ctx: AuthContext) -> dict:
     return data
 
 
-@agents_api.get('')
-async def list_agents(ctx: AuthContext = Depends(get_auth_context)):
-    agents = await agent_access.visible_agents(agent_access.owner_key(ctx.user))
+async def list_agents(ctx: AuthContext, light: bool = False) -> list[dict]:
+    """Every agent the caller may see. ``light`` leaves out each agent's tool
+    definitions and prompt, for the many places that only show who is there."""
+    user_key = agent_access.owner_key(ctx.user)
+    if not light:
+        return [await _agent_view(agent, ctx) for agent in await agent_access.visible_agents(user_key)]
+    views = []
+    for agent in await agent_access.visible_agents_light(user_key):
+        view = await _agent_view(agent, ctx)
+        if isinstance(view, dict):
+            for name in agent_access.LIGHT_LEAVES_OUT:
+                view.pop(name, None)
+        views.append(view)
+    return views
 
-    return [await _agent_view(agent, ctx) for agent in agents]
+
+@agents_api.get('', name='list_agents')
+async def list_agents_route(light: bool = False, ctx: AuthContext = Depends(get_auth_context)):
+    return json_response(await list_agents(ctx, light))
+
 
 @agents_api.post('')
 async def save_agent(request: Request, agent: Agent,

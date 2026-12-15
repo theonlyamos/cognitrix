@@ -1,7 +1,8 @@
 import { act, renderHook } from '@testing-library/react';
 import type { ReactNode } from 'react';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { STREAM_FLUSH_MS } from '@/hooks/useGroupedText';
 import { SessionProvider, useSession } from './SessionContext';
 
 function wrapper({ children }: { children: ReactNode }) {
@@ -146,5 +147,60 @@ describe('SessionContext thinking time', () => {
       result.current.markThinkingTime(23_000);
     });
     expect(result.current.messages[1].thinkingMs).toBe(23_000);
+  });
+});
+
+describe('SessionContext streamed words', () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('shows the first words at once and the ones right behind them together', () => {
+    let renders = 0;
+    const { result } = renderHook(() => { renders += 1; return useSession(); }, { wrapper });
+    act(() => { result.current.addMessage('user', 'Tell me.'); });
+
+    act(() => { result.current.appendToLastMessage('Once'); });
+    expect(result.current.messages[1]).toMatchObject({ role: 'assistant', content: 'Once' });
+
+    const before = renders;
+    for (const word of [' upon', ' a', ' time', ' there', ' was']) act(() => { result.current.appendToLastMessage(word); });
+    expect(result.current.messages[1].content).toBe('Once');
+    expect(renders).toBe(before);
+
+    act(() => { vi.advanceTimersByTime(STREAM_FLUSH_MS); });
+    expect(result.current.messages[1].content).toBe('Once upon a time there was');
+    expect(renders).toBe(before + 1);
+  });
+
+  it('keeps words and what follows them in the order they came', () => {
+    const { result } = renderHook(() => useSession(), { wrapper });
+    act(() => { result.current.addMessage('user', 'Look it up.'); });
+    act(() => { result.current.appendToLastMessage('Let me'); });
+    act(() => {
+      result.current.appendToLastMessage(' check.');
+      result.current.addToolCall('Search', { id: 'search-1' });
+      result.current.appendToLastMessage('Found');
+      result.current.appendToLastMessage(' it.');
+      result.current.markTurnDuration();
+    });
+    expect(result.current.messages.map((m) => [m.role, m.content])).toEqual([
+      ['user', 'Look it up.'],
+      ['assistant', 'Let me check.'],
+      ['tool', ''],
+      ['assistant', 'Found it.'],
+    ]);
+    expect(result.current.messages[3].durationMs).toBeDefined();
+  });
+
+  it('does not carry words over into another chat', () => {
+    const { result } = renderHook(() => useSession(), { wrapper });
+    act(() => { result.current.addMessage('user', 'One.'); });
+    act(() => { result.current.appendToLastMessage('First'); });
+    act(() => {
+      result.current.appendToLastMessage(' reply');
+      result.current.setMessages([{ id: 'a', role: 'assistant', content: 'Another chat' }]);
+    });
+    act(() => { vi.advanceTimersByTime(STREAM_FLUSH_MS * 2); });
+    expect(result.current.messages).toEqual([{ id: 'a', role: 'assistant', content: 'Another chat' }]);
   });
 });

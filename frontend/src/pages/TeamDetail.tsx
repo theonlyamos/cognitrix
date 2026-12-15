@@ -8,6 +8,7 @@ import { DesktopMoreMenu, MobileHeaderActions, type MobileHeaderAction } from '@
 import { TaskAssignmentPanel, type TaskRecord } from '@/components/TaskAssignmentPanel';
 import { modelName } from '@/lib/plain';
 import { tr } from '@/lib/i18n';
+import { LIGHT } from '@/lib/sharedGet';
 
 interface Agent { id: string; name: string; llm?: { provider?: string; model?: string } }
 interface Team {
@@ -22,7 +23,7 @@ export default function TeamDetail() {
   const { teamId } = useParams();
   const navigate = useNavigate();
   const { data: team, loading, error, refetch } = useResource<Team>(teamId ? `/teams/${teamId}` : null);
-  const { data: agentList } = useResource<Agent[]>('/agents');
+  const { data: agentList } = useResource<Agent[]>('/agents', LIGHT);
   const {
     data: taskList,
     loading: loadingTasks,

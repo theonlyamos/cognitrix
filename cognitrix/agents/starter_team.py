@@ -356,9 +356,10 @@ def _llm_for(specialist: Specialist, llm: Any) -> Any:
 async def missing_specialists(user_key: str) -> list[Specialist]:
     """The specialists this person doesn't have yet (matched by name)."""
     from cognitrix.agents import Agent
+    from cognitrix.db.model import stored_true
 
-    owned = await Agent.find({'owner_id': user_key}) or []
-    names = {str(a.name).strip().lower() for a in owned if not getattr(a, 'is_sub_agent', False)}
+    owned = await Agent.find_columns({'owner_id': user_key}, ('name', 'is_sub_agent'))
+    names = {str(a.get('name') or '').strip().lower() for a in owned if not stored_true(a.get('is_sub_agent'))}
     return [s for s in SPECIALISTS if s.name.lower() not in names]
 
 
