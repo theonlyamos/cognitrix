@@ -387,7 +387,9 @@ async def check(user_id: str, now: datetime | None = None) -> list[CalendarCall]
     label = calendar_label(row)
     try:
         token = await oauth.access_token(row)
-    except oauth.ReconnectNeeded:
+    except oauth.ReconnectNeeded as exc:
+        if exc.reason == 'disabled':
+            raise CalendarError(f'{label} is turned off in Settings › Connected apps.')
         raise CalendarError(f'{label} needs reconnecting in Settings › Connected apps.')
     except httpx.HTTPError:
         raise CalendarError(f"Couldn't reach {label} to renew its sign-in.")
@@ -417,7 +419,9 @@ async def poll(now: datetime | None = None) -> int:
         if 'no such table' in str(exc).lower():
             return 0
         raise
-    owners = sorted({str(r.owner_id) for r in connections if r.owner_id and (r.auth_type or '') == 'oauth'})
+    # A turned-off calendar isn't checked (check() would only record an error).
+    owners = sorted({str(r.owner_id) for r in connections
+                     if r.owner_id and (r.auth_type or '') == 'oauth' and getattr(r, 'enabled', True)})
     for owner in owners:
         try:
             settings = await settings_for(owner)

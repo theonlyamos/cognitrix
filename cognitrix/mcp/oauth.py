@@ -686,13 +686,23 @@ async def mark_needs_reauth(row: Any, reason: str = 'expired') -> None:
     """Record that the sign-in stopped working and tell the owner, once."""
     from cognitrix.models.mcp_server import MCPServer
 
-    fresh = await MCPServer.get(row.id) if getattr(row, 'id', None) else None
-    current = fresh or row
+    if not getattr(row, 'id', None):
+        return
+    current = await MCPServer.get(row.id)
+    if current is None:
+        return  # Removed meanwhile: nothing to mark, nobody to tell.
     if not getattr(current, 'enabled', True):
         return
-    if (getattr(current, 'status', None) or '') == 'needs_reauth':
+    status = getattr(current, 'status', None)
+    if (status or '') == 'needs_reauth':
         return
-    await MCPServer.update_one({'id': current.id}, {'status': 'needs_reauth'})
+    # Compare-and-set: only the call that flips a still-enabled row alerts, so
+    # concurrent refresh failures (or a disable racing this) can't double-alert.
+    cond: dict[str, Any] = {'id': current.id, 'enabled': True}
+    if status is not None:
+        cond['status'] = status
+    if await MCPServer.update_one(cond, {'status': 'needs_reauth'}) != 1:
+        return
     row.status = 'needs_reauth'
     await _disconnect(str(current.id))
     if not current.owner_id:
@@ -777,8 +787,12 @@ async def access_token(row: Any) -> str:
     """
     from cognitrix.models.mcp_server import MCPServer
 
-    fresh = await MCPServer.get(row.id) if getattr(row, 'id', None) else None
-    current = fresh or row
+    current = row
+    if getattr(row, 'id', None):
+        current = await MCPServer.get(row.id)
+        if current is None:
+            # Removed meanwhile: never fall back to the stale copy.
+            raise ReconnectNeeded(app_name(row), 'disabled')
     if not getattr(current, 'enabled', True):
         raise ReconnectNeeded(app_name(current), 'disabled')
     if (getattr(current, 'status', None) or '') == 'needs_reauth':
@@ -793,7 +807,9 @@ async def access_token(row: Any) -> str:
     lock = _refresh_locks.setdefault(str(current.id), asyncio.Lock())
     async with lock:
         # Another call (or process) may have refreshed or disabled it meanwhile.
-        fresh = await MCPServer.get(current.id) or current
+        fresh = await MCPServer.get(current.id)
+        if fresh is None:
+            raise ReconnectNeeded(app_name(current), 'disabled')
         if not getattr(fresh, 'enabled', True):
             raise ReconnectNeeded(app_name(fresh), 'disabled')
         if (getattr(fresh, 'status', None) or '') == 'needs_reauth':
@@ -808,13 +824,13 @@ async def access_token(row: Any) -> str:
             # A worker in another process may have used a rotating refresh
             # token first; its new token is in the database.
             latest = await MCPServer.get(current.id)
-            if latest is not None and not getattr(latest, 'enabled', True):
-                raise ReconnectNeeded(app_name(latest), 'disabled') from exc
-            latest_tokens = load(latest).get('tokens') or {} if latest else {}
+            if latest is None or not getattr(latest, 'enabled', True):
+                raise ReconnectNeeded(app_name(latest or fresh), 'disabled') from exc
+            latest_tokens = load(latest).get('tokens') or {}
             if latest_tokens.get('access_token') and not _stale(latest_tokens):
                 return str(latest_tokens['access_token'])
             if exc.reason != 'setup':
-                await mark_needs_reauth(latest or fresh)
+                await mark_needs_reauth(latest)
             raise
         return str(data['tokens']['access_token'])
 

@@ -140,6 +140,22 @@ def test_api_model_for_each_cli():
     assert hl.api_model_for('opencode', 'github-copilot/gpt-5.5') == ('', '')
 
 
+def test_codex_only_models_get_no_api_or_openrouter_fallback(monkeypatch):
+    from cognitrix.api.routes import onboarding
+    from cognitrix.providers import side
+
+    assert hl.api_model_for('codex', 'gpt-6.3-astra') == ('', '')
+    monkeypatch.setattr(onboarding, '_provider_options', lambda: [
+        {'id': 'openai', 'has_key': True}, {'id': 'openrouter', 'has_key': True},
+    ])
+    assert hl.fallbacks('codex', 'gpt-6.3-astra')['api'] == []
+    assert hl.fallbacks('codex', '')['api'] == []  # the default Codex model is Codex-only too
+    assert hl.fallbacks('codex', 'gpt-6.2-sol')['api'] == [{'provider': 'openai', 'model': 'gpt-6.2-sol'}]
+    # The background model picks a real OpenAI API model, not the Codex-only name.
+    assert side._api_guess('codex', 'gpt-6.3-astra') == ('openai', '')
+    assert side._api_guess('codex', 'gpt-6.2-sol') == ('openai', 'gpt-6.2-sol')
+
+
 def test_fallbacks_offer_other_plans_and_the_api(monkeypatch):
     from cognitrix.api.routes import onboarding
 

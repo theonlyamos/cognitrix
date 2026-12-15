@@ -252,7 +252,9 @@ async def _check(trigger: TaskTrigger, now: datetime) -> bool:
     app = label(row)
     try:
         token = await oauth.access_token(row)
-    except oauth.ReconnectNeeded:
+    except oauth.ReconnectNeeded as exc:
+        if exc.reason == 'disabled':
+            raise MailCheckError(f'{app} is turned off in Settings › Connected apps.')
         raise MailCheckError(f'{app} needs reconnecting in Settings › Connected apps.')
     except httpx.HTTPError:
         raise MailCheckError(f"Couldn't reach {'Microsoft' if app == 'Outlook' else 'Google'} to renew the {app} sign-in.")

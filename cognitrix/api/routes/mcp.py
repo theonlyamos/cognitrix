@@ -473,7 +473,28 @@ async def update_server(server_id: str, body: ServerUpdate, ctx: AuthContext = D
             await MCPServer.update_one({'id': config.id}, changes)
         await _disconnect(config.key)
         row = await MCPServer.get(config.id)
+    if changes.get('enabled') is False:
+        await _clear_reconnect_alerts(row)
     return _project(registry.config_from_row(row), can_edit=True, connected=False)
+
+
+async def _clear_reconnect_alerts(row: Any) -> None:
+    """A turned-off app needs no reconnecting: mark its unread Reconnect alerts read."""
+    if row is None or not getattr(row, 'owner_id', None):
+        return
+    from urllib.parse import quote
+
+    from cognitrix.mcp.oauth import APPS_PAGE
+    from cognitrix.tasks.automation import AgentNotification, unread_notifications, utcnow_str
+
+    link = f'{APPS_PAGE}?server={quote(str(row.id), safe="")}'
+    try:
+        now = utcnow_str()
+        for note in await unread_notifications(str(row.owner_id)):
+            if note.link == link and (note.title or '').startswith('Reconnect '):
+                await AgentNotification.update_one({'id': note.id}, {'read_at': now})
+    except Exception:
+        logger.exception('Could not clear the reconnect alerts for %s', row.id)
 
 
 async def _changes(config: MCPServerConfig, body: ServerUpdate, admin: bool) -> dict[str, Any]:
