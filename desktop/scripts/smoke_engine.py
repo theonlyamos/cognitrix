@@ -26,7 +26,15 @@ def main() -> int:
     exe = ENGINE_DIR / ('cognitrix-engine.exe' if sys.platform == 'win32' else 'cognitrix-engine')
     # The engine loads some libraries by name on first use (openai, Pillow, the
     # MCP SDK); serving the UI doesn't touch them, so ask for each one here.
-    libraries = subprocess.run([str(exe), 'libraries'], capture_output=True, text=True, errors='replace')
+    try:
+        libraries = subprocess.run([str(exe), 'libraries'], capture_output=True, text=True, errors='replace',
+                                   timeout=args.timeout)
+    except subprocess.TimeoutExpired as exc:
+        output = ''.join(part.decode(errors='replace') if isinstance(part, bytes) else part
+                         for part in (exc.stdout or '', exc.stderr or ''))
+        print(output.strip()[-4000:])
+        print(f'The engine did not list its libraries within {args.timeout} seconds', file=sys.stderr)
+        return 1
     print((libraries.stdout + libraries.stderr).strip()[-4000:])
     if libraries.returncode != 0:
         print('The engine is missing libraries it loads on first use', file=sys.stderr)

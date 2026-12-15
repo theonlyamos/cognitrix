@@ -12,6 +12,17 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
+# Names of the stand-ins that have been used in this process: something read
+# or set an attribute through them. The warm-up imports these modules ahead of
+# time, so being in ``sys.modules`` doesn't say anything was used; this does,
+# and ``cognitrix.common.warmup`` keeps only those for the next start.
+_used: set[str] = set()
+
+
+def used_names() -> frozenset[str]:
+    """The modules used through a ``lazy_module`` stand-in so far."""
+    return frozenset(_used)
+
 
 class LazyModule:
     """Stands in for a module until something reads or sets an attribute on it."""
@@ -25,8 +36,10 @@ class LazyModule:
     def _load(self):
         module = object.__getattribute__(self, '_lazy_module')
         if module is None:
-            module = importlib.import_module(object.__getattribute__(self, '_lazy_name'))
+            name = object.__getattribute__(self, '_lazy_name')
+            module = importlib.import_module(name)
             object.__setattr__(self, '_lazy_module', module)
+            _used.add(name)
         return module
 
     def __getattr__(self, item: str) -> Any:

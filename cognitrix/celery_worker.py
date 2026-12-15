@@ -193,8 +193,15 @@ def worker_command() -> list[str]:
 
 def local_worker_running() -> bool:
     """True when a fallback worker started by this or an earlier engine is up."""
-    if _worker_proc is not None and _worker_proc.poll() is None:
-        return True
+    global _worker_proc
+    # Under the lock: stop_idle_local_worker clears _worker_proc from another thread.
+    with _worker_lock:
+        proc = _worker_proc
+        if proc is not None:
+            if proc.poll() is None:
+                return True
+            # It ended on its own (and poll() reaped it): forget it.
+            _worker_proc = None
     try:
         return _pid_alive(int(WORKER_PIDFILE.read_text(encoding='utf-8').strip()))
     except (OSError, ValueError):
@@ -215,6 +222,12 @@ def stop_local_worker(timeout: float = 5.0) -> None:
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             proc.kill()
+            # Reap it, so it doesn't stay behind as a zombie and its pidfile
+            # isn't removed (and a new worker started) while it still exits.
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                logger.warning('The local task worker (pid %s) did not exit after being killed', proc.pid)
         WORKER_PIDFILE.unlink(missing_ok=True)
 
 
@@ -230,14 +243,16 @@ def _runs_waiting_in_queue() -> bool:
     try:
         with os.scandir(QUEUE_DIR / 'out') as entries:
             return any(entry.name.endswith('.msg') for entry in entries)
-    except OSError:
+    except FileNotFoundError:
+        # Nothing has been queued yet. Any other error leaves the worker running.
         return False
 
 
 def own_worker_idle_for(seconds: float) -> bool:
     """True when this process started a worker that is up and hasn't been needed for ``seconds``."""
-    proc = _worker_proc
-    return proc is not None and proc.poll() is None and time.monotonic() - _worker_wanted_at >= seconds
+    with _worker_lock:
+        proc = _worker_proc
+        return proc is not None and proc.poll() is None and time.monotonic() - _worker_wanted_at >= seconds
 
 
 def stop_idle_local_worker(idle_seconds: float = IDLE_STOP_SECONDS) -> bool:

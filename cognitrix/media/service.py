@@ -9,11 +9,11 @@ import logging
 import os
 import re
 import struct
+import threading
 import time
 import uuid
 import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -70,14 +70,27 @@ _pil = lazy_module('PIL')
 Image = lazy_module('PIL.Image')
 
 
-@lru_cache(maxsize=1)
+# Worked out once. Images are read in worker threads (run_media_cpu), and
+# Pillow's plugin registry must not be read while another thread is filling it,
+# so the first reader holds a lock (lru_cache doesn't while it computes).
+_acceptors: tuple[tuple[str, Any], ...] | None = None
+_acceptors_lock = threading.Lock()
+
+
 def _pillow_acceptors() -> tuple[tuple[str, Any], ...]:
-    Image.init()
-    return tuple(
-        (image_format.upper(), plugin[1])
-        for image_format, plugin in Image.OPEN.items()
-        if plugin[1] is not None
-    )
+    global _acceptors
+    acceptors = _acceptors
+    if acceptors is not None:
+        return acceptors
+    with _acceptors_lock:
+        if _acceptors is None:
+            Image.init()
+            _acceptors = tuple(
+                (image_format.upper(), plugin[1])
+                for image_format, plugin in list(Image.OPEN.items())
+                if plugin[1] is not None
+            )
+        return _acceptors
 
 
 def _shared_lock(cache: weakref.WeakValueDictionary, key: str) -> asyncio.Lock:

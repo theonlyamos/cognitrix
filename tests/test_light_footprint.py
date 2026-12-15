@@ -122,6 +122,8 @@ def test_settling_waits_for_the_libraries_loaded_after_start(monkeypatch):
 # --- the local task worker ---------------------------------------------------
 
 class FakeWorker:
+    pid = 4242
+
     def __init__(self):
         self.stopped = False
 
@@ -204,6 +206,8 @@ async def runs_db(tmp_path):
     await DBMS.initialize_async('sqlite', database=str(tmp_path / 'runs.db'))
     for model in (TaskRun, TaskRunHead, TaskRunEvent):
         await model.create_table_async()
+    yield
+    await DBMS.disconnect_async()
 
 
 @pytest.mark.relational  # task runs need a relational database
@@ -251,3 +255,176 @@ async def test_the_engine_stops_the_worker_only_once_no_run_is_active(worker, mo
         loop.cancel()
         with pytest.raises(asyncio.CancelledError):
             await loop
+
+
+# --- garbage, and the threads ending with the app ------------------------------
+
+class Cyclic:
+    pass
+
+
+def _cyclic_garbage():
+    import weakref
+
+    a, b = Cyclic(), Cyclic()
+    a.other, b.other = b, a
+    ref = weakref.ref(a)
+    del a, b
+    return ref
+
+
+def test_settling_collects_cyclic_garbage_before_setting_objects_aside():
+    gc.disable()
+    try:
+        ref = _cyclic_garbage()
+        assert ref() is not None
+        quiet.settle()
+        assert ref() is None, 'frozen garbage would never be freed'
+    finally:
+        gc.unfreeze()
+        gc.enable()
+
+
+def test_handing_back_collects_cyclic_garbage_first():
+    gc.disable()
+    try:
+        ref = _cyclic_garbage()
+        quiet.hand_back()
+        assert ref() is None
+    finally:
+        gc.enable()
+
+
+@pytest.fixture
+def fresh_quiet(monkeypatch):
+    monkeypatch.setattr(quiet, '_started', False)
+    monkeypatch.setattr(quiet, '_thread', None)
+    monkeypatch.setattr(quiet, '_stop', threading.Event())
+    monkeypatch.setattr(quiet, 'settle', lambda: 0)
+    monkeypatch.setattr(quiet, 'hand_back', lambda: True)
+    yield
+    quiet.stop()
+
+
+def test_stopping_ends_the_quiet_thread_while_it_waits_for_the_warm_up(fresh_quiet):
+    import time
+
+    never = threading.Event()
+    thread = quiet.start(wait_for=never)
+    assert thread.is_alive()
+    began = time.monotonic()
+    quiet.stop()
+    assert not thread.is_alive() and time.monotonic() - began < 3
+
+
+def test_stopping_ends_the_quiet_thread_between_looks_and_it_can_start_again(fresh_quiet):
+    thread = quiet.start(check_seconds=3600)
+    assert quiet.start() is None, 'a second start does nothing'
+    quiet.stop()
+    assert not thread.is_alive()
+    again = quiet.start(check_seconds=3600)
+    assert again is not None and again is not thread and again.is_alive()
+    quiet.stop()
+    assert not again.is_alive()
+
+
+# --- the local task worker, from more than one thread --------------------------
+
+def test_checking_the_worker_waits_for_one_being_stopped(worker):
+    """local_worker_running reads the worker under the lock stop_idle_local_worker holds."""
+    seen = []
+    with celery_worker._worker_lock:  # noqa: SLF001 - as stop_idle_local_worker does in its thread
+        checker = threading.Thread(target=lambda: seen.append(celery_worker.local_worker_running()))
+        checker.start()
+        checker.join(0.2)
+        assert checker.is_alive(), 'it waits for the stop to finish'
+        celery_worker.stop_local_worker()
+    checker.join(5)
+    assert seen == [False]
+
+
+def test_a_worker_that_ended_by_itself_is_forgotten(worker):
+    worker.stopped = True
+    assert celery_worker.local_worker_running() is False
+    assert celery_worker._worker_proc is None  # noqa: SLF001
+
+
+def test_a_worker_that_ignores_terminate_is_killed_and_reaped(worker):
+    waits, order = [], []
+
+    def wait(timeout=None):
+        waits.append(timeout)
+        if len(waits) == 1:
+            raise celery_worker.subprocess.TimeoutExpired('worker', timeout)
+        # Its pidfile goes only once it has really exited.
+        order.append(('reaped', celery_worker.WORKER_PIDFILE.exists()))
+        return -9
+
+    worker.wait = wait
+    worker.kill = lambda: order.append('killed')
+    celery_worker.WORKER_PIDFILE.write_text('4242', encoding='utf-8')
+    celery_worker.stop_local_worker(timeout=0.01)
+    assert waits == [0.01, 2.0]
+    assert order == ['killed', ('reaped', True)]
+    assert not celery_worker.WORKER_PIDFILE.exists()
+
+
+def test_a_worker_that_will_not_die_is_still_let_go(worker):
+    def wait(timeout=None):
+        raise celery_worker.subprocess.TimeoutExpired('worker', timeout)
+
+    worker.wait = wait
+    celery_worker.stop_local_worker(timeout=0.01)
+    assert celery_worker._worker_proc is None  # noqa: SLF001
+
+
+def test_a_queue_folder_not_made_yet_means_nothing_waits(worker, monkeypatch):
+    monkeypatch.setattr(celery_worker, 'QUEUE_DIR', celery_worker.QUEUE_DIR / 'not-made-yet')
+    assert celery_worker._runs_waiting_in_queue() is False  # noqa: SLF001
+    assert celery_worker.stop_idle_local_worker(600) is True
+
+
+def test_a_queue_folder_that_cannot_be_read_leaves_the_worker_running(worker, monkeypatch):
+    def unreadable(path):
+        raise PermissionError(13, 'Permission denied', str(path))
+
+    monkeypatch.setattr(celery_worker.os, 'scandir', unreadable)
+    with pytest.raises(PermissionError):
+        celery_worker.stop_idle_local_worker(600)
+    assert not worker.stopped
+
+
+# --- reading images from more than one thread ---------------------------------
+
+def test_pillow_formats_are_worked_out_once_across_threads(monkeypatch):
+    import time
+
+    from cognitrix.media import service as media_service
+
+    calls = []
+
+    class FakePillow:
+        OPEN = {}
+
+        @classmethod
+        def init(cls):
+            calls.append(threading.get_ident())
+            time.sleep(0.05)  # long enough for every other thread to arrive meanwhile
+            cls.OPEN = {'png': (object, lambda prefix: True), 'skip': (object, None)}
+
+    monkeypatch.setattr(media_service, 'Image', FakePillow)
+    monkeypatch.setattr(media_service, '_acceptors', None)
+    results, start = [], threading.Barrier(8)
+
+    def read():
+        start.wait()
+        results.append(media_service._pillow_acceptors())  # noqa: SLF001
+
+    threads = [threading.Thread(target=read) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(5)
+    assert len(calls) == 1
+    assert len(results) == 8 and all(result is results[0] for result in results)
+    assert [name for name, _ in results[0]] == ['PNG']

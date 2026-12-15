@@ -43,9 +43,45 @@ BUSY_CPU_SECONDS = 1.0
 # How long to wait for the libraries loaded in the background after start
 # before settling anyway.
 SETTLE_WAIT_SECONDS = 60.0
+# How often that wait looks whether the engine is stopping.
+STOP_CHECK_SECONDS = 0.1
 
 _started = False
 _stop = threading.Event()
+_thread: threading.Thread | None = None
+_lock = threading.Lock()
+# Windows: kernel32 with the functions used here set up, loaded once.
+_kernel32: tuple | None = None
+
+
+def _windows_kernel32():
+    """kernel32 and the memory counters structure, set up the first time they are needed."""
+    global _kernel32
+    if _kernel32 is None:
+        from ctypes import wintypes
+
+        class Counters(ctypes.Structure):
+            _fields_ = [
+                ('cb', wintypes.DWORD),
+                ('PageFaultCount', wintypes.DWORD),
+                ('PeakWorkingSetSize', ctypes.c_size_t),
+                ('WorkingSetSize', ctypes.c_size_t),
+                ('QuotaPeakPagedPoolUsage', ctypes.c_size_t),
+                ('QuotaPagedPoolUsage', ctypes.c_size_t),
+                ('QuotaPeakNonPagedPoolUsage', ctypes.c_size_t),
+                ('QuotaNonPagedPoolUsage', ctypes.c_size_t),
+                ('PagefileUsage', ctypes.c_size_t),
+                ('PeakPagefileUsage', ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+        kernel32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+        kernel32.K32EmptyWorkingSet.argtypes = [wintypes.HANDLE]
+        kernel32.K32EmptyWorkingSet.restype = wintypes.BOOL
+        _kernel32 = (kernel32, Counters)
+    return _kernel32
 
 
 def resident_bytes() -> int | None:
@@ -57,26 +93,7 @@ def resident_bytes() -> int | None:
             with open('/proc/self/statm', encoding='ascii') as statm:
                 return int(statm.read().split()[1]) * os.sysconf('SC_PAGE_SIZE')
         if sys.platform == 'win32':
-            from ctypes import wintypes
-
-            class Counters(ctypes.Structure):
-                _fields_ = [
-                    ('cb', wintypes.DWORD),
-                    ('PageFaultCount', wintypes.DWORD),
-                    ('PeakWorkingSetSize', ctypes.c_size_t),
-                    ('WorkingSetSize', ctypes.c_size_t),
-                    ('QuotaPeakPagedPoolUsage', ctypes.c_size_t),
-                    ('QuotaPagedPoolUsage', ctypes.c_size_t),
-                    ('QuotaPeakNonPagedPoolUsage', ctypes.c_size_t),
-                    ('QuotaNonPagedPoolUsage', ctypes.c_size_t),
-                    ('PagefileUsage', ctypes.c_size_t),
-                    ('PeakPagefileUsage', ctypes.c_size_t),
-                ]
-
-            kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-            kernel32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
-            kernel32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+            kernel32, Counters = _windows_kernel32()
             counters = Counters()
             counters.cb = ctypes.sizeof(Counters)
             if kernel32.K32GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
@@ -91,6 +108,9 @@ def hand_back() -> bool:
     # Source lines kept from reading route functions and from tracebacks; they
     # are read again if they are ever needed.
     linecache.clearcache()
+    # Garbage in reference cycles is only freed by a collection: free it first,
+    # so its memory is among what goes back.
+    gc.collect()
     try:
         if sys.platform.startswith('linux'):
             trim = getattr(ctypes.CDLL(None), 'malloc_trim', None)  # glibc only
@@ -101,12 +121,7 @@ def hand_back() -> bool:
             trim(0)
             return True
         if sys.platform == 'win32':
-            from ctypes import wintypes
-
-            kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-            kernel32.K32EmptyWorkingSet.argtypes = [wintypes.HANDLE]
-            kernel32.K32EmptyWorkingSet.restype = wintypes.BOOL
+            kernel32, _ = _windows_kernel32()
             return bool(kernel32.K32EmptyWorkingSet(kernel32.GetCurrentProcess()))
     except Exception:  # noqa: BLE001 - the memory simply stays where it is
         logger.debug('Could not hand memory back', exc_info=True)
@@ -115,14 +130,21 @@ def hand_back() -> bool:
 
 def settle() -> int:
     """Tell the garbage collector that what exists now is here to stay. Returns how many objects that is."""
+    # Collect first: garbage in reference cycles that is frozen is never freed.
+    gc.collect()
     gc.freeze()
     return gc.get_freeze_count()
 
 
-def _run(wait_for: threading.Event | None, check_seconds: float) -> None:
+def _run(wait_for: threading.Event | None, check_seconds: float, stop: threading.Event | None = None) -> None:
+    stop = _stop if stop is None else stop
     if wait_for is not None:
-        wait_for.wait(SETTLE_WAIT_SECONDS)
-    if _stop.is_set():
+        # In short waits, so stop() doesn't wait out the warm-up.
+        deadline = time.monotonic() + SETTLE_WAIT_SECONDS
+        while not stop.is_set() and not wait_for.wait(min(STOP_CHECK_SECONDS, max(0.0, deadline - time.monotonic()))):
+            if time.monotonic() >= deadline:
+                break
+    if stop.is_set():
         return
     try:
         settle()
@@ -130,7 +152,7 @@ def _run(wait_for: threading.Event | None, check_seconds: float) -> None:
         logger.debug('Could not set start-up objects aside', exc_info=True)
     busy = True  # starting was work: hand back what it left on the first quiet look
     last = time.process_time()
-    while not _stop.wait(check_seconds):
+    while not stop.wait(check_seconds):
         now = time.process_time()
         used, last = now - last, now
         if used >= BUSY_CPU_SECONDS * (check_seconds / CHECK_SECONDS):
@@ -148,11 +170,26 @@ def start(wait_for: threading.Event | None = None, check_seconds: float = CHECK_
     ``wait_for`` is set when start-up work in the background is over (the
     warm-up's libraries are loaded); settling waits for it.
     """
-    global _started
-    if _started:
-        return None
-    _started = True
-    _stop.clear()
-    thread = threading.Thread(target=_run, args=(wait_for, check_seconds), name='quiet', daemon=True)
+    global _started, _stop, _thread
+    with _lock:
+        if _started:
+            return None
+        _started = True
+        # A new event for each start: a thread from an earlier start that is
+        # still winding down can't be woken back up by this one.
+        _stop = threading.Event()
+        thread = threading.Thread(target=_run, args=(wait_for, check_seconds, _stop), name='quiet', daemon=True)
+        _thread = thread
     thread.start()
     return thread
+
+
+def stop(timeout: float = 5.0) -> None:
+    """Stop the background thread (when the app shuts down), so a later start() begins afresh."""
+    global _started, _thread
+    with _lock:
+        thread, _thread = _thread, None
+        _stop.set()
+        _started = False
+    if thread is not None and thread is not threading.current_thread():
+        thread.join(timeout)

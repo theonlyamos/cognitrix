@@ -39,6 +39,16 @@ async def lifespan(app: FastAPI):
     housekeeping = None
     maintenance_started = False
     try:
+        try:
+            # Settings > Devices: a device in a group holds its automatic runs
+            # until sync has caught up with the others. Only the saved group
+            # file is read here, before the scheduler's first look; the sync
+            # itself starts in the background (after_start below).
+            from ..devices.service import service as device_sync
+            device_sync().hold_scheduling()
+        except Exception:
+            import logging
+            logging.getLogger('cognitrix.log').exception('Could not read the device group')
         scheduler = asyncio.create_task(scheduler_loop())
         recovery = asyncio.create_task(
             recovery_loop(
@@ -103,47 +113,49 @@ async def lifespan(app: FastAPI):
             import logging
             logging.getLogger('cognitrix.log').exception('Could not start sending held messages')
 
-        async def after_start() -> None:
-            # Nothing a request needs waits for these, so they run once the
-            # engine is already answering: syncing with other devices, moving
-            # old apps, bringing assistants up to date, chat app bots, agent
-            # email and Tailscale. Each step stands alone.
+        def _log(message: str) -> None:
+            import logging
+            logging.getLogger('cognitrix.log').exception(message)
+
+        async def start_device_sync() -> None:
             try:
                 # Settings > Devices: this device syncs with the person's other
                 # devices directly, when it is in a device group.
                 from ..devices.service import service as device_sync
                 await device_sync().start()
             except Exception:
-                import logging
-                logging.getLogger('cognitrix.log').exception('Device sync did not start')
+                _log('Device sync did not start')
+
+        async def tidy_apps() -> None:
             try:
                 # Apps published from other folders before the apps folder existed.
                 from ..hosted_apps.store import backfill_icons, move_into_apps_folder
                 await move_into_apps_folder()
                 await backfill_icons()  # apps made before every app had an icon
             except Exception:
-                import logging
-                logging.getLogger('cognitrix.log').exception('Could not move apps into the apps folder')
+                _log('Could not move apps into the apps folder')
+
+        async def update_assistants() -> None:
+            # One after another: each of these saves agents.
             try:
                 from ..agents.templates import upgrade_default_assistants
                 await upgrade_default_assistants()
             except Exception:
-                import logging
-                logging.getLogger('cognitrix.log').exception('Could not update default assistant prompts')
+                _log('Could not update default assistant prompts')
             try:
                 # Tools that came out after a person's main assistant was made (Projects tools).
                 from ..agents.templates import grant_default_tools
                 await grant_default_tools()
             except Exception:
-                import logging
-                logging.getLogger('cognitrix.log').exception('Could not give main assistants their new tools')
+                _log('Could not give main assistants their new tools')
             try:
                 # Main assistants get every tool (and home on the desktop app) once.
                 from ..agents.all_tools import upgrade_main_assistants
                 await upgrade_main_assistants()
             except Exception:
-                import logging
-                logging.getLogger('cognitrix.log').exception('Could not give main assistants every tool')
+                _log('Could not give main assistants every tool')
+
+        async def forget_old_pc_links() -> None:
             try:
                 # PCs paired before device groups (`cognitrix connect`) can't be used any more:
                 # their records, tokens and sign-ins go, here and on a PC that was one.
@@ -152,28 +164,41 @@ async def lifespan(app: FastAPI):
                 await forget_old_pcs()
                 await asyncio.to_thread(forget_old_link)
             except Exception:
-                import logging
-                logging.getLogger('cognitrix.log').exception('Could not remove old PC links')
+                _log('Could not remove old PC links')
+
+        async def start_chat_apps() -> None:
             try:
                 from ..channels.service import start_channels
                 await start_channels()
             except Exception:
-                import logging
-                logging.getLogger('cognitrix.log').exception('Chat app bots did not start')
+                _log('Chat app bots did not start')
+
+        async def start_agent_email() -> None:
             try:
                 from ..agent_email.service import start_email
                 await start_email()
             except Exception:
-                import logging
-                logging.getLogger('cognitrix.log').exception('Agent email did not start')
+                _log('Agent email did not start')
+
+        async def start_tailscale() -> None:
             try:
                 # Settings > Tailscale: the two extra ways in, and the private
                 # and public addresses pointed at them.
                 from ..tailscale import service as tailscale_service
                 await tailscale_service.start(app)
             except Exception:
-                import logging
-                logging.getLogger('cognitrix.log').exception('Tailscale did not start')
+                _log('Tailscale did not start')
+
+        async def after_start() -> None:
+            # Nothing a request needs waits for these, so they run once the
+            # engine is already answering. They stand alone and run side by
+            # side, so a slow sync or folder move doesn't hold up chat app
+            # bots, agent email or Tailscale.
+            await asyncio.gather(
+                start_device_sync(), tidy_apps(), update_assistants(), forget_old_pc_links(),
+                start_chat_apps(), start_agent_email(), start_tailscale(),
+                return_exceptions=True,
+            )
 
         housekeeping = asyncio.create_task(after_start())
         try:
@@ -247,6 +272,14 @@ async def lifespan(app: FastAPI):
         try:
             if maintenance_started:
                 await stop_attachment_maintenance()
+        except BaseException as exc:
+            cleanup_errors.append(exc)
+        try:
+            # The warm-up and memory threads end with the app (a test or an
+            # embedding app may start it again in the same process).
+            from ..common import quiet, warmup
+            quiet.stop()
+            warmup.stop()
         except BaseException as exc:
             cleanup_errors.append(exc)
         if cleanup_errors:
