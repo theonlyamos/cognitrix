@@ -8,6 +8,7 @@ import { Select } from '@/lib/components/ui/select';
 import { LoadingState } from '@/components/list-ui';
 import { Field, PageForm, CheckList } from '@/components/form';
 import { tr } from '@/lib/i18n';
+import { LIGHT } from '@/lib/sharedGet';
 
 interface Agent { id: string; name: string; llm?: { provider?: string; model?: string } }
 interface TeamData {
@@ -26,7 +27,7 @@ export default function TeamPage() {
   const backTo = editing ? `/teams/${teamId}` : '/agents?tab=teams';
 
   const { data: existing, loading: loadingTeam } = useResource<TeamData>(teamId ? `/teams/${teamId}` : null);
-  const { data: agentList } = useResource<Agent[]>('/agents');
+  const { data: agentList } = useResource<Agent[]>('/agents', LIGHT);
 
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');

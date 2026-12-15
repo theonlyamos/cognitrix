@@ -23,6 +23,11 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// First start unpacks ONNX models and creates the database, so be generous.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How often a starting engine is asked whether it is up. Asking costs one
+/// refused local connection, so a short wait adds no load, and the window
+/// opens that much sooner after the engine is ready (on average half of this).
+const STARTUP_POLL: Duration = Duration::from_millis(50);
+
 /// A crashed or stuck engine is restarted on its own this many times within
 /// RESTART_WINDOW. Past that something is wrong (a bad install, the port
 /// taken), so it stays stopped and the person is told.
@@ -284,7 +289,7 @@ fn start_blocking(app: &AppHandle) {
             stop(app);
             return fail("The engine took too long to start. See the engine log.".into());
         }
-        thread::sleep(Duration::from_millis(300));
+        thread::sleep(STARTUP_POLL);
     }
 
     let url = format!("http://127.0.0.1:{port}");

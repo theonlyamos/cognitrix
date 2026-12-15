@@ -229,6 +229,19 @@ async def test_only_so_many_run_at_once(db, world):
     assert all(w.status == 'done' for w in await service.workers_of(sid))
 
 
+async def test_saved_token_budget_follows_a_raised_server_ceiling(db, monkeypatch):
+    from cognitrix.swarms import service
+    with pytest.raises(service.SwarmError, match='token_budget is out of range'):
+        await service.save_settings('u1', {'token_budget': 100_000_001})
+    monkeypatch.setenv('COGNITRIX_SWARM_MAX_TOKENS', '300000000')
+    row = await service.save_settings('u1', {'token_budget': 250_000_000, 'editor_cap': 150_000_000})
+    assert row.token_budget == 250_000_000 and row.editor_cap == 150_000_000
+    assert service.effective_limits(row)['token_budget'] == 250_000_000
+    with pytest.raises(service.SwarmError, match='token_budget is out of range'):
+        await service.save_settings('u1', {'token_budget': 300_000_001})
+    assert (await service.get_settings('u1')).token_budget == 250_000_000
+
+
 async def test_dependencies_wait_and_get_summaries(db, world):
     from cognitrix.swarms import service
     from cognitrix.tools.swarm import spawn_workers
@@ -270,7 +283,9 @@ async def test_limits_and_asking_first(db, world):
     await _settle()
     assert len(await service.workers_of(sid)) == 6
 
-    out = await _call(spawn_workers, items=[str(i) for i in range(26)], brief='do {item}')
+    from cognitrix.swarms.models import DEFAULT_MAX_WORKERS
+
+    out = await _call(spawn_workers, items=[str(i) for i in range(DEFAULT_MAX_WORKERS + 1)], brief='do {item}')
     assert out.error.code == 'too_many_workers'
     out = await _call(spawn_workers, workers=[{'name': 'x'}])
     assert out.error.code == 'brief_required'

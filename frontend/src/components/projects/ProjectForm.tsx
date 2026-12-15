@@ -14,6 +14,7 @@ import {
   type Project, type ProjectInput,
 } from '@/lib/projects';
 import { cn } from '@/lib/utils';
+import { LIGHT } from '@/lib/sharedGet';
 
 interface Named { id: string; name: string }
 interface NamedAgent extends Named { avatar?: AgentAvatar | null }
@@ -23,7 +24,7 @@ export function useProjectOptions() {
   const [collections, setCollections] = useState<Named[]>([]);
   const [devices, setDevices] = useState<PairedDevice[]>([]);
   useEffect(() => {
-    api.get<Named[]>('/agents').then((r) => setAgents(((r.data ?? []) as NamedAgent[]).map((a) => ({ id: a.id, name: a.name, avatar: a.avatar ?? null })))).catch(() => {});
+    api.get<Named[]>('/agents', { params: LIGHT }).then((r) => setAgents(((r.data ?? []) as NamedAgent[]).map((a) => ({ id: a.id, name: a.name, avatar: a.avatar ?? null })))).catch(() => {});
     api.get<Named[] | { collections: Named[] }>('/knowledge').then((r) => {
       const data = r.data as Named[] | { collections: Named[] } | undefined;
       setCollections(Array.isArray(data) ? data : data?.collections ?? []);

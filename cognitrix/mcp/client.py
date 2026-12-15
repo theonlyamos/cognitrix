@@ -10,17 +10,21 @@ import shutil
 from contextlib import AsyncExitStack
 from typing import Any
 
-# Import MCP SDK
-import httpx2
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.sse import sse_client
-from mcp.client.stdio import stdio_client
-from mcp.client.streamable_http import streamable_http_client
-from mcp.shared._httpx_utils import create_mcp_http_client
+from cognitrix.common.lazy import lazy_module
 
 # Import the server manager and status tracking
 from cognitrix.mcp.server_manager import MCPServerConfig, MCPTransportType
 from cognitrix.mcp.status import update_connection_status
+
+# The MCP SDK loads several hundred modules. It is imported on the first
+# connection to a server (or by the warm-up right after start), not when the
+# app starts: most chats never connect to one.
+httpx2 = lazy_module('httpx2')
+_mcp = lazy_module('mcp')
+_mcp_sse = lazy_module('mcp.client.sse')
+_mcp_stdio = lazy_module('mcp.client.stdio')
+_mcp_http = lazy_module('mcp.client.streamable_http')
+_mcp_httpx = lazy_module('mcp.shared._httpx_utils')
 
 logger = logging.getLogger('cognitrix.log')
 
@@ -107,7 +111,7 @@ class DynamicMCPClient:
     """Dynamic MCP client that can connect to multiple server types"""
 
     def __init__(self):
-        self.sessions: dict[str, ClientSession] = {}
+        self.sessions: dict[str, Any] = {}  # server name -> mcp.ClientSession
         self.exit_stacks: dict[str, AsyncExitStack] = {}
         self.connections: dict[str, Any] = {}
         # connection key -> tool name -> MCP tool annotations (readOnlyHint,
@@ -295,7 +299,7 @@ class DynamicMCPClient:
                             logger.warning(f"Command '{command}' not found in PATH, trying as-is")
 
             # Prepare server parameters
-            server_params = StdioServerParameters(
+            server_params = _mcp.StdioServerParameters(
                 command=command,
                 args=args,
                 env=server_config.env,
@@ -312,11 +316,11 @@ class DynamicMCPClient:
             # cancels the current task, keeping enter and exit on the same task.
             async with asyncio.timeout(connect_timeout(server_config)):
                 stdio_transport = await exit_stack.enter_async_context(
-                    stdio_client(server_params)
+                    _mcp_stdio.stdio_client(server_params)
                 )
                 read_stream, write_stream = stdio_transport
                 session = await exit_stack.enter_async_context(
-                    ClientSession(read_stream, write_stream, extensions=CLIENT_EXTENSIONS)
+                    _mcp.ClientSession(read_stream, write_stream, extensions=CLIENT_EXTENSIONS)
                 )
                 await session.initialize()
 
@@ -368,7 +372,7 @@ class DynamicMCPClient:
                 # The SDK's own limits (5 seconds to connect, 5 minutes between
                 # messages) would otherwise undercut the server's settings.
                 sse_transport = await exit_stack.enter_async_context(
-                    sse_client(
+                    _mcp_sse.sse_client(
                         url=server_config.url, headers=server_config.headers or None,
                         timeout=connect_timeout(server_config),
                         sse_read_timeout=read_timeout(server_config) or 86400.0,
@@ -376,7 +380,7 @@ class DynamicMCPClient:
                 )
                 read_stream, write_stream = sse_transport
                 session = await exit_stack.enter_async_context(
-                    ClientSession(read_stream, write_stream, extensions=CLIENT_EXTENSIONS)
+                    _mcp.ClientSession(read_stream, write_stream, extensions=CLIENT_EXTENSIONS)
                 )
                 await session.initialize()
 
@@ -405,15 +409,15 @@ class DynamicMCPClient:
                 # mcp 2.x takes headers via a pre-built client; the transport
                 # owns its lifecycle only when it creates the client itself.
                 http_client = await exit_stack.enter_async_context(
-                    create_mcp_http_client(headers=headers, timeout=httpx2.Timeout(
+                    _mcp_httpx.create_mcp_http_client(headers=headers, timeout=httpx2.Timeout(
                         connect_timeout(server_config), read=read_timeout(server_config),
                     ))
                 )
                 read_stream, write_stream = await exit_stack.enter_async_context(
-                    streamable_http_client(server_config.url, http_client=http_client)
+                    _mcp_http.streamable_http_client(server_config.url, http_client=http_client)
                 )
                 session = await exit_stack.enter_async_context(
-                    ClientSession(read_stream, write_stream, extensions=CLIENT_EXTENSIONS)
+                    _mcp.ClientSession(read_stream, write_stream, extensions=CLIENT_EXTENSIONS)
                 )
                 await session.initialize()
 

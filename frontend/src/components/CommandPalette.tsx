@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '@/lib/api';
+import { LIGHT } from '@/lib/sharedGet';
 import { cn } from '@/lib/utils';
 import { chatHref, newChatHref } from '@/lib/chatNav';
 import { modelName, statusLabel } from '@/lib/plain';
@@ -81,7 +82,7 @@ export default function CommandPalette({ open, onClose }: { open: boolean; onClo
     setActive(0);
     requestAnimationFrame(() => inputRef.current?.focus());
     // Fresh lists each time it opens; failures just leave a group empty.
-    api.get<AgentLite[]>('/agents').then((r) => setAgents(r.data ?? [])).catch(() => {});
+    api.get<AgentLite[]>('/agents', { params: LIGHT }).then((r) => setAgents(r.data ?? [])).catch(() => {});
     api.get<TaskLite[]>('/tasks').then((r) => setTasks(r.data ?? [])).catch(() => {});
     api.get<TeamLite[]>('/teams').then((r) => setTeams(r.data ?? [])).catch(() => {});
     api.get<ChatLite[]>('/sessions/chats').then((r) => setChats(r.data ?? [])).catch(() => {});

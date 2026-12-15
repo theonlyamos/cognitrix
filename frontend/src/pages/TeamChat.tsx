@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api, errorMessage } from '@/lib/api';
 import { useEventStream } from '@/hooks/useEventStream';
+import { useGroupedText } from '@/hooks/useGroupedText';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
 import { QuestionCard, type QuestionAnswer, type QuestionRequest } from '@/components/QuestionCard';
 import { LoadingState, ErrorState } from '@/components/list-ui';
@@ -207,7 +208,23 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     chatsStale();
   }, [loadInfo]);
 
+  // Streamed words reach the page in small groups, a few times a second.
+  const words = useGroupedText((text) => {
+    setMessages((prev) => {
+      const last = prev[prev.length - 1];
+      if (last?.role === 'assistant' && !last.closed) {
+        return [...prev.slice(0, -1), { ...last, content: last.content + text }];
+      }
+      return [...prev, { id: newId(), role: 'assistant', content: text, speaker: speakerRef.current || undefined }];
+    });
+  });
+
+  const { add: addWords, flush: flushWords, clear: clearWords } = words;
+
   const loadChat = useCallback(async (id: string | null, opts: { keepStatus?: boolean } = {}) => {
+    // Words still waiting belong to the chat being left or reloaded: the
+    // reload brings back what was saved, and another chat must not get them.
+    clearWords();
     setApprovals([]);
     setQuestion(null);
     // A refresh after a turn keeps its last notice (e.g. "Paused after 6 replies").
@@ -238,7 +255,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     } catch (err) {
       setSendError(errorMessage(err, tr('ui.teamChat.couldNotOpenThisChat')));
     }
-  }, [teamId]);
+  }, [teamId, clearWords]);
 
   useEffect(() => { void loadChat(chatId); }, [chatId, loadChat]);
 
@@ -254,8 +271,10 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     setApprovals([]);
     setQuestion(null);
     refresh();
+    // The reload below shows the saved reply; nothing streamed may land after it.
+    clearWords();
     if (chatIdRef.current) void loadChat(chatIdRef.current, { keepStatus: true });
-  }, [loadChat, refresh]);
+  }, [loadChat, refresh, clearWords]);
 
   // A reply that finishes while you're in another window raises a system
   // notification (and, the first time, the offer to turn them on), as in a
@@ -286,6 +305,8 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
   };
 
   const onEvent = useCallback((event: RunEvent) => {
+    // Anything else comes after the words that arrived before it.
+    if (event.type !== 'generate') flushWords();
     switch (event.type) {
       case 'run_attached': {
         const base = [...baseRef.current];
@@ -314,15 +335,10 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
         break;
       }
       case 'generate':
-        if (!event.content) break;
-        replyTextRef.current += event.content;
-        setMessages((prev) => {
-          const last = prev[prev.length - 1];
-          if (last?.role === 'assistant' && !last.closed) {
-            return [...prev.slice(0, -1), { ...last, content: last.content + event.content }];
-          }
-          return [...prev, { id: newId(), role: 'assistant', content: event.content || '', speaker: speakerRef.current || undefined }];
-        });
+        if (event.content) {
+          replyTextRef.current += event.content;
+          addWords(event.content);
+        }
         break;
       case 'tool':
         replyTextRef.current = '';
@@ -399,7 +415,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
       default:
         break;
     }
-  }, [finish]);
+  }, [finish, addWords, flushWords]);
 
   useEventStream<RunEvent>({
     path: follow ? `/agents/runs/${encodeURIComponent(follow.sid)}/events?run=${encodeURIComponent(follow.runId)}` : null,
@@ -413,6 +429,8 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     const text = input.trim();
     const files = attachments;
     if ((!text && files.length === 0) || running) return;
+    // A new turn starts clean: nothing left over from the last one is added to it.
+    clearWords();
     setSendError(null);
     setUploadError(null);
     setStatus(null);
@@ -450,7 +468,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
       setAttachments(files);
       setSendError(errorMessage(err, tr('ui.teamChat.couldNotSendTheMessage')));
     }
-  }, [attachments, chatId, input, refresh, messages, running, setParams, teamId]);
+  }, [attachments, chatId, input, refresh, messages, running, setParams, teamId, clearWords]);
 
   const stop = useCallback(async () => {
     if (!chatId) return;

@@ -12,6 +12,7 @@ import { useEventStream } from '@/hooks/useEventStream';
 import { fetchChatRuns, replayBoundary, useChatRuns } from '@/hooks/useChatRuns';
 import { parseSavedReply } from '@/lib/savedReply';
 import { useResource } from '@/hooks/useResource';
+import { LIGHT } from '@/lib/sharedGet';
 import { api, errorMessage } from '@/lib/api';
 import { desktop } from '@/lib/desktop';
 import { replyPreview, useOptionalNotifications } from '@/context/NotificationsContext';
@@ -66,6 +67,7 @@ import { createDraftStore, useDraftHasText } from '@/lib/composerDraft';
 import { DraftTextarea } from '@/components/DraftTextarea';
 import { useLatestCallback } from '@/hooks/useLatestCallback';
 import { useStickToBottom } from '@/hooks/useStickToBottom';
+import { useTailWindow } from '@/hooks/useTailWindow';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { CHATS_EDITED, chatHref, chatsStale, newChatHref, setChatNav, type ChatsEditedDetail } from '@/lib/chatNav';
 import { getSpeechPrefs, speakText, stopSpeaking } from '@/lib/speech';
@@ -193,6 +195,14 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const [stopping, setStopping] = useState(false);
   const [stopError, setStopError] = useState<string | null>(null);
   const [planning, setPlanning] = useState<string | null>(null); // transient status (e.g. multi-step)
+  // The page already shows "a reply is being written". Every piece of a
+  // reply would otherwise set the three states above again, a hundred times
+  // a second, and React can run this whole page once more for a state set to
+  // what it already is.
+  const writingRef = useRef(false);
+  writingRef.current = !waiting && streaming && planning === null;
+  // Counts turns that ended with a reply, for the notice raised after it is drawn.
+  const [repliedTick, setRepliedTick] = useState(0);
   const [rework, setRework] = useState<Rework | null>(null);
   // Sent while the agent works; read after its current step (steering).
   const [waitingMsgs, setWaitingMsgs] = useState<WaitingMessage[]>([]);
@@ -384,7 +394,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
 
   // Agent selection — chat + SSE must share one agent_id (they rendezvous on a
   // per-(user, agent) manager on the backend).
-  const { data: agentsData, loading: agentsLoading, refetch: refetchAgents } = useResource<(PickerAgent & { folders?: WorkFolder[] | null; run_in_sandbox?: boolean; code_on_my_computer?: boolean })[]>('/agents');
+  const { data: agentsData, loading: agentsLoading, refetch: refetchAgents } = useResource<(PickerAgent & { folders?: WorkFolder[] | null; run_in_sandbox?: boolean; code_on_my_computer?: boolean })[]>('/agents', LIGHT);
   const agents = useMemo(() => (agentsData || []).filter((a) => a.id), [agentsData]);
   // The agents' sandboxed computer (one desktop per agent), when the server has it on.
   const [sandboxOn, setSandboxOn] = useState(false);
@@ -526,11 +536,17 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const { data: allChatsData, refetch: refetchAllChats, setData: setAllChatsData } = useResource<ChatSummary[]>('/sessions/chats');
   // This agent's list moved on (a turn ended, a chat was made): re-read the
   // combined list here and in the app sidebar.
+  // Not when the list first arrives (opening the page, switching agents):
+  // nothing moved on then, and the combined list was read a moment ago.
+  const convosSeenRef = useRef<string | null>(null);
   useEffect(() => {
     if (!convos) return;
+    const first = convosSeenRef.current !== convosLoadedPath;
+    convosSeenRef.current = convosLoadedPath;
+    if (first) return;
     void refetchAllChats({ silent: true });
     chatsStale();
-  }, [convos, refetchAllChats]);
+  }, [convos, convosLoadedPath, refetchAllChats]);
   const agentById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
   const teamById = useMemo(() => new Map(teams.map((t) => [t.id, t])), [teams]);
   const allChats = useMemo(() => {
@@ -1338,18 +1354,56 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     stickRef(node);
   }, [stickRef]);
   const stickNow = stick.stickNow;
-  useLayoutEffect(() => { stickNow(); }, [messages, waiting, planning, stickNow]);
-  // Sending something always brings the chat back to the bottom.
-  const lastSentRef = useRef<string | null>(null);
+  // How much of a long chat is on the page (it opens from its end, and older
+  // messages are added above as the reader scrolls up to them). Someone
+  // reading further up keeps their place while they are added (browsers
+  // without scroll anchoring would jump).
+  // The place is kept by the first message shown before the step: where it
+  // sat in the scroller, so it can be put back there once older messages are
+  // above it. (Measuring from the bottom instead would move the reader down
+  // by whatever a streaming reply added meanwhile.)
+  const tailTopRef = useRef<HTMLElement | null>(null);
+  const anchorRef = useRef<{ node: Element; top: number } | null>(null);
+  const tail = useTailWindow(messages.length, activeSessionId, {
+    beforeStep: () => {
+      const el = transcriptRef.current;
+      const node = tailTopRef.current?.nextElementSibling ?? null;
+      anchorRef.current = el && node
+        ? { node, top: node.getBoundingClientRect().top - el.getBoundingClientRect().top }
+        : null;
+    },
+    root: () => transcriptRef.current,
+  });
+  const shownFrom = tail.start;
+  const collapseTail = tail.collapse;
+  const tailTopWatch = tail.topRef;
+  const setTailTop = useCallback((node: HTMLDivElement | null) => {
+    tailTopRef.current = node;
+    tailTopWatch(node);
+  }, [tailTopWatch]);
+  const stickFollowing = stick.followingRef;
+  useLayoutEffect(() => {
+    const el = transcriptRef.current;
+    const anchor = anchorRef.current;
+    anchorRef.current = null;
+    if (!el || !anchor || !anchor.node.isConnected || stickFollowing.current) return;
+    const moved = anchor.node.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.top;
+    if (Math.abs(moved) > 1) el.scrollTop += moved;
+  }, [shownFrom, stickFollowing]);
+  useLayoutEffect(() => { stickNow(); }, [messages, waiting, planning, stickNow, shownFrom]);
+  // Sending something always brings the chat back to the bottom. `send` and
+  // `steer` ask for it when they put the message on the page; it happens once
+  // that is drawn. (Reloading the same chat gives its messages new ids, which
+  // must not count as something sent.)
+  const sentRef = useRef(false);
   const stickFollow = stick.follow;
   useLayoutEffect(() => {
-    let sent: string | null = null;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === 'user') { sent = messages[i].id; break; }
-    }
-    if (sent && lastSentRef.current !== null && sent !== lastSentRef.current) stickFollow();
-    lastSentRef.current = sent;
-  }, [messages, stickFollow]);
+    if (!sentRef.current) return;
+    sentRef.current = false;
+    stickFollow();
+    // Back at the end: what was added further up while reading comes off the page again.
+    collapseTail();
+  }, [messages, stickFollow, collapseTail]);
 
   // The composer grows to fit multi-line input itself (DraftTextarea).
 
@@ -1432,6 +1486,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setQuotes([]);
     turnGenerationRef.current += 1;
     clearMessages();
+    writingRef.current = false;
     setWaiting(false);
     setStreaming(false);
     setStopping(false);
@@ -1502,6 +1557,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         const run = runs.find((item) => item.session_id === id);
         const history = toChatMessages(parseChatEntries(res.data));
         setMessages(history);
+        writingRef.current = false;
         setWaitingMsgs(run?.inbox ?? []);
         resendRef.current = null;
         setStopping(false);
@@ -1559,6 +1615,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   ) => {
     clearStopFallback();
     turnGenerationRef.current += 1;
+    writingRef.current = false;
     setStreaming(false);
     setWaiting(false);
     setStopping(false);
@@ -1586,6 +1643,23 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     if ([...previous].some((id) => !current.has(id))) void refetchConvos({ silent: true });
   }, [runningKey, refetchConvos]);
 
+  // Opening a chat that is already on its way (a link and this page's own
+  // restore both ask for it): one read, not two.
+  // A load is shared only while it is still the latest one asked for: once
+  // another load starts (or New chat / another agent leaves it) its answer
+  // will be thrown away, so it must not stand in for a fresh one.
+  const openingLoadRef = useRef<{ id: string; seq: number; done: Promise<boolean | undefined> } | null>(null);
+  const openConversation = useCallback((id: string) => {
+    const current = openingLoadRef.current;
+    if (current && current.id === id && current.seq === loadSeqRef.current) return current.done;
+    const done: Promise<boolean | undefined> = loadConversation(id).finally(() => {
+      if (openingLoadRef.current?.done === done) openingLoadRef.current = null;
+    });
+    // loadConversation takes its number before its first wait.
+    openingLoadRef.current = { id, seq: loadSeqRef.current, done };
+    return done;
+  }, [loadConversation]);
+
   // Restore the last-active conversation when the agent resolves or changes.
   // Waits for the conversation list so the stored id can be validated against
   // it — a stale key could point at a deleted session or a task-run session
@@ -1608,7 +1682,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       // this agent's last chat in its place.
       if (opening === stored || convosSorted.some((c) => c.id === opening)) {
         restoredForAgent.current = agentId;
-        void loadConversation(opening);
+        void openConversation(opening);
       } else {
         // Another agent's chat (it opens after the switch to that agent) or
         // one this list doesn't have. Come back here once it is opened or
@@ -1632,18 +1706,18 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       return;
     }
     if (stored && convosSorted.some((c) => c.id === stored)) {
-      void loadConversation(stored);
+      void openConversation(stored);
       return;
     }
     if (stored) localStorage.removeItem(sessionKey(agentId));
     const recent = convosSorted[0];
-    if (recent) void loadConversation(recent.id);
+    if (recent) void openConversation(recent.id);
     else {
       setActiveSessionId(null);
       resetThreadState();
     }
     // openingChat: run again when the chat asked for opens or is dropped.
-  }, [agentId, convosReady, convosSorted, loadConversation, resetThreadState, openingChat]);
+  }, [agentId, convosReady, convosSorted, openConversation, resetThreadState, openingChat]);
 
   // A turn ended with messages it never read: queue them to be sent next.
   const takeUnsent = useCallback((event: object) => {
@@ -1682,14 +1756,19 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         // List the new conversation now, not only once its reply is saved.
         void refetchConvos({ silent: true });
       }
+      // Another event may change what the page shows before it is drawn again.
+      if (event.type !== 'generate') writingRef.current = false;
       switch (event.type) {
         case 'generate':
           if (event.content) {
             replyTextRef.current += event.content;
             appendToLastMessage(event.content);
-            setWaiting(false);
-            setStreaming(true);
-            setPlanning(null);
+            if (!writingRef.current) {
+              writingRef.current = true;
+              setWaiting(false);
+              setStreaming(true);
+              setPlanning(null);
+            }
           }
           break;
         case 'thinking_time': {
@@ -1714,8 +1793,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         case 'turn_complete':
           takeUnsent(event);
           finishTurn();
-          notifyReplyRef.current(typeof event.session_id === 'string' ? event.session_id : activeRef.current);
-          replyTextRef.current = '';
+          // Raised once the reply's last words are drawn (see notifyReplyRef).
+          repliedSidRef.current = typeof event.session_id === 'string' ? event.session_id : activeRef.current;
+          setRepliedTick((n) => n + 1);
           break;
         case 'turn_stopped':
           replyTextRef.current = '';
@@ -1863,6 +1943,15 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // notification (the notification code skips it when you're looking).
   const notifications = useOptionalNotifications();
   const notifyReplyRef = useRef<(sessionId: string | null) => void>(() => undefined);
+  const repliedSidRef = useRef<string | null>(null);
+  // Ending a turn puts its last streamed words on the page in the same
+  // update, so the notice is raised after that is drawn, from the reply as
+  // it finally reads.
+  useEffect(() => {
+    if (!repliedTick) return;
+    notifyReplyRef.current(repliedSidRef.current);
+    replyTextRef.current = '';
+  }, [repliedTick]);
   notifyReplyRef.current = (sessionId) => {
     if (!notifications || typeof document === 'undefined' || incognitoRef.current) return;
     if (!document.hidden && document.hasFocus()) return;
@@ -1915,6 +2004,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         });
       }
       setMessages(base);
+      // Shown as waiting again: the next words must switch it to writing.
+      writingRef.current = false;
       setWaiting(true);
       setStreaming(false);
       setIsStreaming(true);
@@ -2058,6 +2149,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       } else {
         // The turn had already ended: this started a new one.
         addMessage('user', msg);
+        sentRef.current = true;
+        writingRef.current = false;
         setWaiting(true);
         setStreaming(false);
         setIsStreaming(true);
@@ -2166,6 +2259,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         ? `${msg}${msg ? '\n' : ''}📎 ${pending.map((a) => a.name).join(', ')}`
         : msg;
       if (!replace?.keep) addMessage('user', shown);
+      sentRef.current = true;
       dropQuotes();
       if (!opts.keepComposer) {
         setInput('');
@@ -2173,6 +2267,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         setEditSource(null);
         setUploadError(null);
       }
+      writingRef.current = false;
       setWaiting(true);
       setStreaming(false);
       setStopping(false);
@@ -2408,12 +2503,13 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     leaveRunningTurn();
     resetThreadState();
     setOpeningChat(id);
-    void loadConversation(id);
+    void openConversation(id);
   };
 
   const newConversation = () => {
     setOpeningChat(null);
     loadSeqRef.current += 1;
+    openingLoadRef.current = null;
     if (!incognitoSidRef.current) setIncognito(false);
     leaveRunningTurn();
     adoptSession(null);
@@ -2427,6 +2523,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setOpeningChat(null);
     // A chat of the agent being left that is still loading stays off screen.
     loadSeqRef.current += 1;
+    openingLoadRef.current = null;
     if (!incognitoSidRef.current) setIncognito(false);
     leaveRunningTurn();
     setAgentId(id);
@@ -3938,7 +4035,15 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             </NewChatGreeting>
           ) : (
             <div className="py-4">
-              {messages.map((message, index) => (
+              {/* A long chat opens from its end; older messages are added above as the reader scrolls up to them. */}
+              {shownFrom > 0 && (
+                <div ref={setTailTop} className="mx-auto flex w-full max-w-3xl justify-center px-4 pb-3 sm:px-6">
+                  <button type="button" onClick={tail.showEarlier} className="min-h-11 rounded-full border border-line bg-panel px-3.5 text-[12.5px] text-fg-dim transition-colors hover:text-fg sm:min-h-0 sm:py-1.5">
+                    {tr('ui.home.showEarlierMessages')}
+                  </button>
+                </div>
+              )}
+              {(shownFrom > 0 ? messages.slice(shownFrom) : messages).map((message, offset) => { const index = shownFrom + offset; return (
                 <ChatMessageRow
                   key={message.id}
                   message={message}
@@ -3953,7 +4058,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                   onNextStep={index === messages.length - 1 && index === lastReplyIndex && !busy ? acceptNextStep : undefined}
                   supersededCards={supersededCards.get(message.id)}
                 />
-              ))}
+              ); })}
 
               {(waiting || (quiet && canGoQuiet)) && (
                 <div role="status" className="mx-auto w-full max-w-3xl px-4 py-3 sm:px-6">

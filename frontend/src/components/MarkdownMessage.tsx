@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { memo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
 import { defaultUrlTransform, type Components, type UrlTransform } from 'react-markdown';
@@ -89,15 +89,26 @@ const mdComponents: Components = {
   },
 };
 
-export default function MarkdownMessage({ content }: { content: string }) {
+const remarkPlugins = [remarkGfm];
+const rehypePlugins: ComponentProps<typeof ReactMarkdown>['rehypePlugins'] = [
+  [rehypeHighlight, { detect: true, ignoreMissing: true }],
+];
+
+// Remembered by its text: formatting is the costly part of a chat row, and a
+// row is drawn again for reasons that leave its words alone (the chat turning
+// busy, a new message below it). A 600-message chat used to format every
+// reply again, about a second, each time a message was sent.
+const MarkdownMessage = memo(function MarkdownMessage({ content }: { content: string }) {
   return (
     <ReactMarkdown
-      remarkPlugins={[remarkGfm]}
-      rehypePlugins={[[rehypeHighlight, { detect: true, ignoreMissing: true }]]}
+      remarkPlugins={remarkPlugins}
+      rehypePlugins={rehypePlugins}
       components={mdComponents}
       urlTransform={urlTransform}
     >
       {content}
     </ReactMarkdown>
   );
-}
+});
+
+export default MarkdownMessage;

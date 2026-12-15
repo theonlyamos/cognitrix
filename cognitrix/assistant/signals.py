@@ -253,10 +253,13 @@ async def _activity(user_id: str) -> str:
     try:
         from cognitrix.sessions.base import Session
 
-        rows = await Session.find({'user_id': str(user_id)}) or []
+        # Only when each chat last changed: reading the chats themselves here
+        # meant parsing every conversation the person ever had, on each
+        # dashboard load and each turn with their assistant.
+        rows = await Session.find_columns({'user_id': str(user_id)}, ('updated_at',))
     except Exception:
         return ''
-    latest = max((str(getattr(r, 'updated_at', '') or '') for r in rows), default='')
+    latest = max((str(r.get('updated_at') or '') for r in rows), default='')
     return f'{len(rows)}:{latest}'
 
 

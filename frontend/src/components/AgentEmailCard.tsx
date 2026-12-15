@@ -19,6 +19,7 @@ import {
   type Security,
 } from '@/lib/agentEmail';
 import { tr } from '@/lib/i18n';
+import { LIGHT } from '@/lib/sharedGet';
 
 interface AgentLite { id: string; name: string }
 
@@ -239,7 +240,7 @@ export function AgentEmailCard() {
   useEffect(() => {
     getAgentEmail().then((s) => { setState(s); setSenders(s.account?.allowed_senders ?? ''); })
       .catch((e) => setLoadError(errorMessage(e, tr('ui.agentEmailCard.couldNotLoadAgentEmail'))));
-    api.get<AgentLite[]>('/agents').then((r) => setAgents(r.data ?? [])).catch(() => {});
+    api.get<AgentLite[]>('/agents', { params: LIGHT }).then((r) => setAgents(r.data ?? [])).catch(() => {});
   }, []);
 
   // Show the first check's result once the mailbox is connected.

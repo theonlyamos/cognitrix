@@ -38,6 +38,8 @@ def _actor(parent: Any) -> Actor:
 
 COMPUTER_NOTE = (
     '## Your computer\n'
+    "If your instructions above say to work on the person's own computer or browser, do that: this section is then "
+    'only for work they leave to your own computer.\n'
     'You have your own computer: a Linux desktop with Chromium and Firefox that the person can watch. Do '
     'everything that needs a computer or a browser there, including visiting websites: open_app with the web '
     'address (for example open_app("https://x.com")), then look_at_window, click_element, type_in_window and '

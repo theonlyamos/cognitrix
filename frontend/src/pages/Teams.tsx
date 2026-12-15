@@ -5,6 +5,7 @@ import { LoadingState, ErrorState, EmptyState, Chevron } from '@/components/list
 import { AgentBadge } from '@/components/StartChat';
 import type { AgentAvatar } from '@/lib/agentAvatar';
 import { tr, trn } from '@/lib/i18n';
+import { LIGHT } from '@/lib/sharedGet';
 
 interface Team {
   id: string;
@@ -16,7 +17,7 @@ interface Team {
 /** The list of teams: a tab of the Agents page. */
 export default function Teams() {
   const { data, loading, error, refetch } = useResource<Team[]>('/teams');
-  const agents = useResource<{ id: string; name: string; avatar?: AgentAvatar | null }[]>('/agents');
+  const agents = useResource<{ id: string; name: string; avatar?: AgentAvatar | null }[]>('/agents', LIGHT);
   const teams = data ?? [];
   const byId = new Map((agents.data ?? []).map((a) => [a.id, a]));
 

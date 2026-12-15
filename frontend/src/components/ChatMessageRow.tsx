@@ -28,7 +28,11 @@ import { fmtFullTime, fmtTime, fmtTook } from '@/lib/messageTime';
 import { ThinkingBlock, thinkingText } from '@/components/ThinkingBlock';
 import { thinkBlocks, thinkingLive } from '@/lib/savedReply';
 
-const MarkdownMessage = lazy(() => import('@/components/MarkdownMessage'));
+// Fetched as soon as the chat page loads, alongside the chat itself, so the
+// first reply doesn't wait for it (it is not part of the app's first bundle).
+const loadMarkdown = () => import('@/components/MarkdownMessage');
+const MarkdownMessage = lazy(loadMarkdown);
+void loadMarkdown().catch(() => {});
 
 const humanizeTool = (name: string) => name.replace(/_/g, ' ');
 const isShowCard = (name: string) => name.toLowerCase().replace(/_/g, ' ').trim() === 'show card';
