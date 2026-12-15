@@ -97,6 +97,23 @@ describe('useTailWindow', () => {
     expect(result.current.start).toBe(20);
   });
 
+  it('does not ask the caller to keep its place when there is nothing older', () => {
+    const before = vi.fn();
+    const { result } = open(FIRST_ITEMS, { beforeStep: before });
+    act(() => result.current.showEarlier());
+    expect(before).not.toHaveBeenCalled();
+    expect(result.current.start).toBe(0);
+  });
+
+  it('treats a NaN key as the same list on every render', () => {
+    const { result, rerender } = renderHook(({ length, key }) => useTailWindow(length, key), { initialProps: { length: 100, key: Number.NaN } });
+    act(() => result.current.topRef(document.createElement('div')));
+    act(() => result.current.showEarlier());
+    expect(result.current.start).toBe(100 - FIRST_ITEMS - STEP_ITEMS);
+    rerender({ length: 101, key: Number.NaN });
+    expect(result.current.start).toBe(100 - FIRST_ITEMS - STEP_ITEMS);
+  });
+
   describe('where the page cannot watch scrolling', () => {
     beforeEach(() => { vi.unstubAllGlobals(); vi.stubGlobal('IntersectionObserver', undefined); vi.useFakeTimers(); });
     afterEach(() => { vi.useRealTimers(); });
@@ -104,6 +121,10 @@ describe('useTailWindow', () => {
     it('adds the rest a step at a time in free moments', () => {
       const { result } = renderHook(() => useTailWindow(100, 'chat'));
       expect(result.current.start).toBe(100 - FIRST_ITEMS);
+      // Nothing is added before the list's top is on the page.
+      act(() => { vi.advanceTimersByTime(1000); });
+      expect(result.current.start).toBe(100 - FIRST_ITEMS);
+      act(() => result.current.topRef(document.createElement('div')));
       for (let i = 0; i < 10; i++) act(() => { vi.advanceTimersByTime(200); });
       expect(result.current.start).toBe(0);
     });

@@ -66,7 +66,7 @@ export function useTailWindow(
 ): TailWindow {
   const [state, setState] = useState(() => ({ key: resetKey, length, start: begin(length) }));
   let current = state;
-  if (state.key !== resetKey || (state.length === 0 && length > 0)) {
+  if (!Object.is(state.key, resetKey) || (state.length === 0 && length > 0)) {
     current = { key: resetKey, length, start: begin(length) };
   } else if (state.length !== length) {
     current = { key: resetKey, length, start: Math.min(state.start, begin(length)) };
@@ -80,8 +80,12 @@ export function useTailWindow(
   beforeStepRef.current = beforeStep;
   const rootRef = useRef(root);
   rootRef.current = root;
+  const startRef = useRef(start);
+  startRef.current = start;
 
   const showEarlier = useCallback(() => {
+    // Nothing older to add: the caller has no place to keep.
+    if (startRef.current === 0) return;
     beforeStepRef.current?.();
     setState((s) => (s.start > 0 ? { ...s, start: Math.max(0, s.start - STEP_ITEMS) } : s));
   }, []);
@@ -95,8 +99,9 @@ export function useTailWindow(
 
   useEffect(() => {
     if (start === 0) return;
-    if (!canWatch()) return whenFree(showEarlier);
+    // Nothing is shown above the list (yet): there is no top to come near.
     if (!top) return;
+    if (!canWatch()) return whenFree(showEarlier);
     // A new watcher each time the list grows: it reports straight away
     // whether the (new) top is still near, so short items keep being added
     // until there is enough above the reader.

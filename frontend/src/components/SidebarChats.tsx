@@ -76,6 +76,9 @@ interface SidebarChatsProps {
   onNavigate?: () => void;
 }
 
+/** How long after a failed read of the agents or teams their unknown chats are looked up again. */
+const STRANGER_RETRY_MS = 15_000;
+
 /**
  * Every chat, with any agent or team, in the app sidebar. Recent lists them
  * newest first; By agent puts them under their agent or team. Collapsed, it
@@ -86,8 +89,8 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
   const notifications = useOptionalNotifications();
   const { activeChatId, runningIds } = useChatNav();
   const { data: chatsData, refetch, setData: setChatsData } = useResource<SidebarChat[]>('/sessions/chats');
-  const { data: agentsData, refetch: refetchAgents } = useResource<Named[]>('/agents', LIGHT);
-  const { data: teamsData, refetch: refetchTeams } = useResource<Named[]>('/teams');
+  const { data: agentsData, error: agentsError, refetch: refetchAgents } = useResource<Named[]>('/agents', LIGHT);
+  const { data: teamsData, error: teamsError, refetch: refetchTeams } = useResource<Named[]>('/teams');
   // Only asked for when some chat is in a project, to name it on the row.
   const anyInProject = (chatsData ?? []).some((c) => c.project_id);
   const { data: projectsData } = useResource<{ projects?: Named[] }>(anyInProject ? '/projects' : null);
@@ -142,21 +145,40 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
   }, [anyRunning, refetch]);
 
   // A chat with an agent or team this sidebar hasn't heard of (made since it
-  // last read them): read them again, once per stranger.
+  // last read them): read them again, once per stranger. Strangers are kept
+  // as "agent:<id>" / "team:<id>", so an agent and a team that share an id
+  // are not mistaken for each other.
   const strangersRef = useRef<Set<string>>(new Set());
+  const [strangerRetry, setStrangerRetry] = useState(0);
   useEffect(() => {
     if (!chatsData || !agentsData || !teamsData) return;
     let agentsMissing = false;
     let teamsMissing = false;
     for (const chat of chatsData) {
-      const owner = chat.kind === 'team' ? chat.team_id : chat.agent_id;
-      if (!owner || (chat.kind === 'team' ? teamById : agentById).has(owner) || strangersRef.current.has(owner)) continue;
-      strangersRef.current.add(owner);
-      if (chat.kind === 'team') teamsMissing = true; else agentsMissing = true;
+      const kind = chat.kind === 'team' ? 'team' : 'agent';
+      const owner = kind === 'team' ? chat.team_id : chat.agent_id;
+      const key = `${kind}:${owner}`;
+      if (!owner || (kind === 'team' ? teamById : agentById).has(owner) || strangersRef.current.has(key)) continue;
+      strangersRef.current.add(key);
+      if (kind === 'team') teamsMissing = true; else agentsMissing = true;
     }
     if (agentsMissing) void refetchAgents({ silent: true });
     if (teamsMissing) void refetchTeams({ silent: true });
-  }, [chatsData, agentsData, teamsData, agentById, teamById, refetchAgents, refetchTeams]);
+  }, [chatsData, agentsData, teamsData, agentById, teamById, refetchAgents, refetchTeams, strangerRetry]);
+  // A re-read that failed (the server restarting, a dropped connection) must
+  // not hide those chats for good: a while later the strangers of that kind
+  // are forgotten and read again, for as long as reading keeps failing.
+  useEffect(() => {
+    const failed = [agentsError ? 'agent:' : null, teamsError ? 'team:' : null].filter((x): x is string => !!x);
+    if (!failed.length) return;
+    const timer = window.setTimeout(() => {
+      for (const key of [...strangersRef.current]) {
+        if (failed.some((prefix) => key.startsWith(prefix))) strangersRef.current.delete(key);
+      }
+      setStrangerRetry((n) => n + 1);
+    }, STRANGER_RETRY_MS);
+    return () => window.clearTimeout(timer);
+  }, [agentsError, teamsError]);
 
   // Chats made somewhere else (an agent starting a chat with another agent,
   // a chat app, another tab) show up without a reload: a cheap token changes

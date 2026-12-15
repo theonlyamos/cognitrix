@@ -15,6 +15,9 @@ const CHATS = vi.hoisted(() => [
 ]);
 const apiPatch = vi.hoisted(() => vi.fn());
 const refetch = vi.hoisted(() => vi.fn());
+// Which list each re-read was for, and what a test wants the lists to say.
+const refetchOf = vi.hoisted(() => vi.fn());
+const lists = vi.hoisted(() => ({ extraChats: [] as Record<string, unknown>[], errors: {} as Record<string, string | null> }));
 const apiDelete = vi.hoisted(() => vi.fn());
 
 vi.mock('@/lib/api', () => ({
@@ -25,10 +28,11 @@ vi.mock('@/hooks/useResource', () => ({
   useResource: (path: string | null) => ({
     data: path === '/agents' ? [{ id: 'agent-1', name: 'Agent One' }, { id: 'agent-2', name: 'Writer' }]
       : path === '/teams' ? [{ id: 'team-1', name: 'Launch crew' }]
-        : path === '/sessions/chats' ? CHATS : [],
+        : path === '/sessions/chats' ? (lists.extraChats.length ? [...CHATS, ...lists.extraChats] : CHATS) : [],
     loading: false,
+    error: (path && lists.errors[path]) || null,
     loadedPath: path,
-    refetch,
+    refetch: (opts?: unknown) => { refetchOf(path, opts); return refetch(opts); },
     setData: vi.fn(),
   }),
 }));
@@ -53,6 +57,9 @@ const recentTitles = () =>
 describe('SidebarChats', () => {
   beforeEach(() => {
     apiPatch.mockReset().mockResolvedValue({ data: {} });
+    refetchOf.mockReset();
+    lists.extraChats = [];
+    lists.errors = {};
     apiDelete.mockReset().mockResolvedValue({ data: {} });
     localStorage.clear();
     setChatNav({ activeChatId: null, runningIds: [] });
@@ -131,6 +138,36 @@ describe('SidebarChats', () => {
       vi.useRealTimers();
       CHATS[4].running = true;
       get.mockReset().mockResolvedValue({ data: [] });
+    }
+  });
+
+  it('re-reads agents and teams for unknown owners even when an agent and a team share an id', () => {
+    lists.extraChats = [
+      { id: 'n1', title: 'New agent chat', message_count: 1, kind: 'agent', agent_id: 'same-id', team_id: null, updated_at: '2026-11-04T10:00:00Z' },
+      { id: 'n2', title: 'New team chat', message_count: 1, kind: 'team', agent_id: null, team_id: 'same-id', updated_at: '2026-11-04T11:00:00Z' },
+    ];
+    renderList();
+    const reads = (path: string) => refetchOf.mock.calls.filter(([p]) => p === path).length;
+    expect(reads('/agents')).toBe(1);
+    expect(reads('/teams')).toBe(1);
+  });
+
+  it('tries an unknown agent again later when reading the agents failed', async () => {
+    lists.extraChats = [
+      { id: 'n1', title: 'New agent chat', message_count: 1, kind: 'agent', agent_id: 'agent-new', team_id: null, updated_at: '2026-11-04T10:00:00Z' },
+    ];
+    lists.errors = { '/agents': 'offline' };
+    const reads = () => refetchOf.mock.calls.filter(([p]) => p === '/agents').length;
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      renderList();
+      expect(reads()).toBe(1);
+      await act(async () => { vi.advanceTimersByTime(5_000); });
+      expect(reads()).toBe(1);
+      await act(async () => { vi.advanceTimersByTime(11_000); });
+      expect(reads()).toBe(2);
+    } finally {
+      vi.useRealTimers();
     }
   });
 

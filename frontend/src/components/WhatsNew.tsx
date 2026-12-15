@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useId, useState } from 'react';
+import { Component, lazy, Suspense, useCallback, useEffect, useId, useState, type ReactNode } from 'react';
 import { api, errorMessage } from '@/lib/api';
 import { Button } from '@/lib/components/ui/button';
 import { AGENTS_CHANGED_EVENT } from '@/lib/providers';
@@ -8,6 +8,24 @@ import { tr } from '@/lib/i18n';
 // Loaded when release notes are shown: the markdown and code-colouring
 // libraries are most of a megabyte, and this window is part of every page.
 const MarkdownMessage = lazy(() => import('@/components/MarkdownMessage'));
+
+/**
+ * Shows `fallback` instead of its children when they fail. The formatting
+ * code can fail to load (offline, or the app was updated and the old file is
+ * gone): the notes are then shown as plain text rather than taking the whole
+ * page down with them.
+ */
+class PlainOnError extends Component<{ fallback: ReactNode; children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    return this.state.failed ? this.props.fallback : this.props.children;
+  }
+}
 
 /** Fire this to open the What's new window from anywhere (the account menu). */
 export const OPEN_WHATS_NEW_EVENT = 'cognitrix:open-whats-new';
@@ -194,9 +212,11 @@ export function WhatsNewDialog({
                   </div>
                 )}
                 <div className="md text-[13.5px] [&_ol]:list-decimal [&_ul]:list-disc">
-                  <Suspense fallback={<div className="whitespace-pre-wrap">{r.notes}</div>}>
-                    <MarkdownMessage content={r.notes} />
-                  </Suspense>
+                  <PlainOnError fallback={<div className="whitespace-pre-wrap">{r.notes}</div>}>
+                    <Suspense fallback={<div className="whitespace-pre-wrap">{r.notes}</div>}>
+                      <MarkdownMessage content={r.notes} />
+                    </Suspense>
+                  </PlainOnError>
                 </div>
               </section>
             ))}

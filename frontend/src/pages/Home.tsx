@@ -198,6 +198,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // what it already is.
   const writingRef = useRef(false);
   writingRef.current = !waiting && streaming && planning === null;
+  // Counts turns that ended with a reply, for the notice raised after it is drawn.
+  const [repliedTick, setRepliedTick] = useState(0);
   const [rework, setRework] = useState<Rework | null>(null);
   // Sent while the agent works; read after its current step (steering).
   const [waitingMsgs, setWaitingMsgs] = useState<WaitingMessage[]>([]);
@@ -1353,40 +1355,51 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // messages are added above as the reader scrolls up to them). Someone
   // reading further up keeps their place while they are added (browsers
   // without scroll anchoring would jump).
-  const fromEndRef = useRef<number | null>(null);
+  // The place is kept by the first message shown before the step: where it
+  // sat in the scroller, so it can be put back there once older messages are
+  // above it. (Measuring from the bottom instead would move the reader down
+  // by whatever a streaming reply added meanwhile.)
+  const tailTopRef = useRef<HTMLElement | null>(null);
+  const anchorRef = useRef<{ node: Element; top: number } | null>(null);
   const tail = useTailWindow(messages.length, activeSessionId, {
     beforeStep: () => {
       const el = transcriptRef.current;
-      fromEndRef.current = el ? el.scrollHeight - el.scrollTop : null;
+      const node = tailTopRef.current?.nextElementSibling ?? null;
+      anchorRef.current = el && node
+        ? { node, top: node.getBoundingClientRect().top - el.getBoundingClientRect().top }
+        : null;
     },
     root: () => transcriptRef.current,
   });
   const shownFrom = tail.start;
   const collapseTail = tail.collapse;
+  const tailTopWatch = tail.topRef;
+  const setTailTop = useCallback((node: HTMLDivElement | null) => {
+    tailTopRef.current = node;
+    tailTopWatch(node);
+  }, [tailTopWatch]);
   const stickFollowing = stick.followingRef;
   useLayoutEffect(() => {
     const el = transcriptRef.current;
-    const fromEnd = fromEndRef.current;
-    fromEndRef.current = null;
-    if (!el || fromEnd === null || stickFollowing.current) return;
-    const top = el.scrollHeight - fromEnd;
-    if (Math.abs(el.scrollTop - top) > 1) el.scrollTop = top;
+    const anchor = anchorRef.current;
+    anchorRef.current = null;
+    if (!el || !anchor || !anchor.node.isConnected || stickFollowing.current) return;
+    const moved = anchor.node.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.top;
+    if (Math.abs(moved) > 1) el.scrollTop += moved;
   }, [shownFrom, stickFollowing]);
   useLayoutEffect(() => { stickNow(); }, [messages, waiting, planning, stickNow, shownFrom]);
-  // Sending something always brings the chat back to the bottom.
-  const lastSentRef = useRef<string | null>(null);
+  // Sending something always brings the chat back to the bottom. `send` and
+  // `steer` ask for it when they put the message on the page; it happens once
+  // that is drawn. (Reloading the same chat gives its messages new ids, which
+  // must not count as something sent.)
+  const sentRef = useRef(false);
   const stickFollow = stick.follow;
   useLayoutEffect(() => {
-    let sent: string | null = null;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === 'user') { sent = messages[i].id; break; }
-    }
-    if (sent && lastSentRef.current !== null && sent !== lastSentRef.current) {
-      stickFollow();
-      // Back at the end: what was added further up while reading comes off the page again.
-      collapseTail();
-    }
-    lastSentRef.current = sent;
+    if (!sentRef.current) return;
+    sentRef.current = false;
+    stickFollow();
+    // Back at the end: what was added further up while reading comes off the page again.
+    collapseTail();
   }, [messages, stickFollow, collapseTail]);
 
   // The composer grows to fit multi-line input itself (DraftTextarea).
@@ -1470,6 +1483,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setQuotes([]);
     turnGenerationRef.current += 1;
     clearMessages();
+    writingRef.current = false;
     setWaiting(false);
     setStreaming(false);
     setStopping(false);
@@ -1540,6 +1554,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         const run = runs.find((item) => item.session_id === id);
         const history = toChatMessages(parseChatEntries(res.data));
         setMessages(history);
+        writingRef.current = false;
         setWaitingMsgs(run?.inbox ?? []);
         resendRef.current = null;
         setStopping(false);
@@ -1597,6 +1612,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   ) => {
     clearStopFallback();
     turnGenerationRef.current += 1;
+    writingRef.current = false;
     setStreaming(false);
     setWaiting(false);
     setStopping(false);
@@ -1626,14 +1642,18 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
 
   // Opening a chat that is already on its way (a link and this page's own
   // restore both ask for it): one read, not two.
-  const openingLoadRef = useRef<{ id: string; done: Promise<boolean | undefined> } | null>(null);
+  // A load is shared only while it is still the latest one asked for: once
+  // another load starts (or New chat / another agent leaves it) its answer
+  // will be thrown away, so it must not stand in for a fresh one.
+  const openingLoadRef = useRef<{ id: string; seq: number; done: Promise<boolean | undefined> } | null>(null);
   const openConversation = useCallback((id: string) => {
     const current = openingLoadRef.current;
-    if (current && current.id === id) return current.done;
+    if (current && current.id === id && current.seq === loadSeqRef.current) return current.done;
     const done: Promise<boolean | undefined> = loadConversation(id).finally(() => {
       if (openingLoadRef.current?.done === done) openingLoadRef.current = null;
     });
-    openingLoadRef.current = { id, done };
+    // loadConversation takes its number before its first wait.
+    openingLoadRef.current = { id, seq: loadSeqRef.current, done };
     return done;
   }, [loadConversation]);
 
@@ -1766,7 +1786,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         case 'turn_complete':
           takeUnsent(event);
           finishTurn();
-          notifyReplyRef.current();
+          // Raised once the reply's last words are drawn (see notifyReplyRef).
+          setRepliedTick((n) => n + 1);
           break;
         case 'turn_stopped':
           // Stop keeps what was waiting and sends it next ("send now").
@@ -1910,6 +1931,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // notification (the notification code skips it when you're looking).
   const notifications = useOptionalNotifications();
   const notifyReplyRef = useRef<() => void>(() => undefined);
+  // Ending a turn puts its last streamed words on the page in the same
+  // update, so the notice is raised after that is drawn, from the reply as
+  // it finally reads.
+  useEffect(() => {
+    if (repliedTick) notifyReplyRef.current();
+  }, [repliedTick]);
   notifyReplyRef.current = () => {
     if (!notifications || typeof document === 'undefined') return;
     if (!document.hidden && document.hasFocus()) return;
@@ -1955,6 +1982,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         });
       }
       setMessages(base);
+      // Shown as waiting again: the next words must switch it to writing.
+      writingRef.current = false;
       setWaiting(true);
       setStreaming(false);
       setIsStreaming(true);
@@ -2098,6 +2127,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       } else {
         // The turn had already ended: this started a new one.
         addMessage('user', msg);
+        sentRef.current = true;
+        writingRef.current = false;
         setWaiting(true);
         setStreaming(false);
         setIsStreaming(true);
@@ -2206,6 +2237,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         ? `${msg}${msg ? '\n' : ''}📎 ${pending.map((a) => a.name).join(', ')}`
         : msg;
       if (!replace?.keep) addMessage('user', shown);
+      sentRef.current = true;
       dropQuotes();
       if (!opts.keepComposer) {
         setInput('');
@@ -2213,6 +2245,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         setEditSource(null);
         setUploadError(null);
       }
+      writingRef.current = false;
       setWaiting(true);
       setStreaming(false);
       setStopping(false);
@@ -2454,6 +2487,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const newConversation = () => {
     setOpeningChat(null);
     loadSeqRef.current += 1;
+    openingLoadRef.current = null;
     if (!incognitoSidRef.current) setIncognito(false);
     leaveRunningTurn();
     adoptSession(null);
@@ -2467,6 +2501,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setOpeningChat(null);
     // A chat of the agent being left that is still loading stays off screen.
     loadSeqRef.current += 1;
+    openingLoadRef.current = null;
     if (!incognitoSidRef.current) setIncognito(false);
     leaveRunningTurn();
     setAgentId(id);
@@ -3980,7 +4015,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             <div className="py-4">
               {/* A long chat opens from its end; older messages are added above as the reader scrolls up to them. */}
               {shownFrom > 0 && (
-                <div ref={tail.topRef} className="mx-auto flex w-full max-w-3xl justify-center px-4 pb-3 sm:px-6">
+                <div ref={setTailTop} className="mx-auto flex w-full max-w-3xl justify-center px-4 pb-3 sm:px-6">
                   <button type="button" onClick={tail.showEarlier} className="min-h-11 rounded-full border border-line bg-panel px-3.5 text-[12.5px] text-fg-dim transition-colors hover:text-fg sm:min-h-0 sm:py-1.5">
                     {tr('ui.home.showEarlierMessages')}
                   </button>
