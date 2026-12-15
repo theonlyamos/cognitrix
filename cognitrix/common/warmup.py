@@ -41,6 +41,9 @@ OPTIONAL = (
     'yaml',
 )
 
+# Loaded by name on first use as well, but too small to be worth doing ahead.
+ALSO_BY_NAME = ('PIL.ImageOps', 'mcp.shared._httpx_utils')
+
 _USED_FILE = 'warmup.json'
 # How often the list of libraries in use is checked for something new.
 REMEMBER_EVERY_SECONDS = 120.0
@@ -48,6 +51,12 @@ REMEMBER_EVERY_SECONDS = 120.0
 # A short rest between steps, so requests arriving meanwhile are answered
 # promptly: imports hold Python's interpreter lock while they run.
 PAUSE_SECONDS = 0.02
+
+# The libraries wait this long after the routes are worked out. The app's
+# window opens its first page the moment the engine answers, and that page's
+# requests shouldn't share the processor with imports nothing needs until
+# someone sends a message.
+LIBRARIES_AFTER_SECONDS = 2.5
 
 _started = False
 _done = threading.Event()
@@ -98,6 +107,8 @@ def _run(app: Any, libraries: tuple[str, ...], remember: bool) -> None:
                 _resolve_routes(app)
             except Exception:  # noqa: BLE001 - FastAPI does it on the first request instead
                 logger.debug('Could not work out the routes ahead of time', exc_info=True)
+        if libraries:
+            time.sleep(LIBRARIES_AFTER_SECONDS)
         for name in libraries:
             time.sleep(PAUSE_SECONDS)
             try:
@@ -127,6 +138,23 @@ def start(app: Any = None, libraries: tuple[str, ...] | None = None, remember: b
     thread = threading.Thread(target=_run, args=(app, libraries, remember), name='warm-up', daemon=True)
     thread.start()
     return thread
+
+
+def missing_libraries() -> list[str]:
+    """The libraries loaded by name that this build of the engine lacks.
+
+    A packaged engine (PyInstaller) holds only the modules its build found, and
+    it cannot find one that is named in text. The desktop build runs this
+    (``cognitrix-engine libraries``), so a library left out fails the build
+    and not somebody's first message.
+    """
+    missing = []
+    for name in (*ALWAYS, *OPTIONAL, *ALSO_BY_NAME):
+        try:
+            importlib.import_module(name)
+        except Exception as error:  # noqa: BLE001 - any failure means it can't be used
+            missing.append(f'{name}: {type(error).__name__}: {error}')
+    return missing
 
 
 def finished() -> bool:

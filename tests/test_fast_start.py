@@ -88,6 +88,7 @@ def fresh_warmup(tmp_path, monkeypatch):
     monkeypatch.setattr(warmup, '_done', warmup.threading.Event())
     monkeypatch.setattr(warmup, '_used_path', lambda: tmp_path / 'warmup.json')
     monkeypatch.setattr(warmup, 'PAUSE_SECONDS', 0)
+    monkeypatch.setattr(warmup, 'LIBRARIES_AFTER_SECONDS', 0)
     return tmp_path / 'warmup.json'
 
 
@@ -202,3 +203,45 @@ async def test_tools_made_from_functions_share_one_class_and_still_run():
     assert (await shout.run(text='hi')).content == 'HI'
     for duplicate in (copy.deepcopy(shout), shout.model_copy(), shout.model_copy(deep=True)):
         assert (await duplicate.run(text='again')).content == 'AGAIN', 'a copied tool runs the same function'
+
+
+def test_the_desktop_build_bundles_every_library_loaded_by_name():
+    """PyInstaller only follows ``import`` lines; these are named in strings."""
+    import ast
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    spec = (root / 'desktop' / 'cognitrix-engine.spec').read_text(encoding='utf-8')
+    listed = re.search(r'^LOADED_BY_NAME = (\[.*?\])$', spec, re.MULTILINE | re.DOTALL)
+    collected = re.search(r'^for package in (\(.*?\)):$', spec, re.MULTILINE | re.DOTALL)
+    assert listed and collected
+    by_name = set(ast.literal_eval(listed.group(1)))
+    whole_packages = set(ast.literal_eval(collected.group(1)))
+
+    checked = set(warmup.ALWAYS) | set(warmup.OPTIONAL) | set(warmup.ALSO_BY_NAME)
+    wanted = set(checked)
+    for path in (root / 'cognitrix').rglob('*.py'):
+        wanted.update(re.findall(r"\blazy_module\('([\w.]+)'\)", path.read_text(encoding='utf-8')))
+    assert {'openai', 'PIL.Image', 'bs4', 'httpx2'} <= wanted
+    # The packaged engine's own check (`cognitrix-engine libraries`) imports each one.
+    unchecked = sorted(
+        name for name in wanted if not any(known == name or known.startswith(name + '.') for known in checked)
+    )
+    assert not unchecked, f'add to ALSO_BY_NAME in cognitrix/common/warmup.py: {unchecked}'
+
+    missing = sorted(
+        name for name in wanted if name not in by_name and name.split('.')[0] not in whole_packages
+    )
+    assert not missing, f'add to LOADED_BY_NAME in desktop/cognitrix-engine.spec: {missing}'
+
+
+def test_engine_reports_a_library_its_build_left_out(monkeypatch, capsys):
+    from cognitrix import desktop
+
+    assert warmup.missing_libraries() == []
+    assert desktop.main(['libraries']) == 0
+
+    monkeypatch.setattr(warmup, 'ALSO_BY_NAME', ('no_such_library_anywhere',))
+    assert desktop.main(['libraries']) == 1
+    assert 'no_such_library_anywhere' in capsys.readouterr().err
