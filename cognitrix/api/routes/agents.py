@@ -523,11 +523,16 @@ async def _agent_view(agent: Agent, ctx: AuthContext) -> dict:
     return data
 
 
-@agents_api.get('')
-async def list_agents(ctx: AuthContext = Depends(get_auth_context)):
+async def list_agents(ctx: AuthContext) -> list[dict]:
     agents = await agent_access.visible_agents(agent_access.owner_key(ctx.user))
 
-    return json_response([await _agent_view(agent, ctx) for agent in agents])
+    return [await _agent_view(agent, ctx) for agent in agents]
+
+
+@agents_api.get('')
+async def list_agents_route(ctx: AuthContext = Depends(get_auth_context)):
+    return json_response(await list_agents(ctx))
+
 
 @agents_api.post('')
 async def save_agent(request: Request, agent: Agent,
