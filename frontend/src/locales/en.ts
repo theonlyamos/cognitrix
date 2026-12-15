@@ -18,6 +18,7 @@ const en = {
   'nav.board': 'Message board',
   'nav.arena': 'Arena',
   'nav.new': 'New',
+  'nav.swarms': 'Helpers',
   'nav.meetings': 'Meetings',
   'nav.payments': 'Payments',
   'nav.settings': 'Settings',

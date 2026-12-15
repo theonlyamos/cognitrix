@@ -54,6 +54,10 @@ export interface SwarmWorker {
   cap_warned?: boolean;
   /** Stopped at its token cap: its result is what it had so far. */
   cut_short?: boolean;
+  /** What its last turn had written when it was stopped. */
+  stopped_partial?: string;
+  started_at?: string;
+  finished_at?: string;
 }
 
 export interface Swarm {

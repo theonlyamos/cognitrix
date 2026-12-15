@@ -17,6 +17,7 @@ const fr: Messages = {
   'nav.board': 'Tableau des messages',
   'nav.arena': 'Arène',
   'nav.new': 'Nouveau',
+  'nav.swarms': 'Assistants',
   'nav.meetings': 'Réunions',
   'nav.payments': 'Paiements',
   'nav.settings': 'Paramètres',

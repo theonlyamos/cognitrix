@@ -3995,6 +3995,64 @@ async def public_swarm(swarm: SwarmRun) -> dict[str, Any]:
     }
 
 
+OVERVIEW_ROWS = 200
+"""Most swarms the Helpers page lists at once (newest first)."""
+
+
+def _swarm_row(swarm: SwarmRun, workers: list[SwarmWorker]) -> dict[str, Any]:
+    """One swarm as the Helpers page lists it: where it stands, without each
+    worker's job and result (the page reads those when it is opened)."""
+    live = _LIVE.get(str(swarm.id))
+    return {
+        'id': str(swarm.id), 'title': swarm.title, 'status': swarm.status, 'mode': swarm.mode,
+        'agent_id': swarm.agent_id, 'agent_name': swarm.agent_name, 'stop_reason': swarm.stop_reason,
+        'session_id': swarm.session_id, 'task_id': swarm.task_id, 'run_id': swarm.run_id,
+        'project_id': swarm.project_id, 'review': swarm.review,
+        'limits': dict(swarm.limits or {}), 'ledger': ledger(swarm, workers),
+        'started_at': swarm.started_at, 'finished_at': swarm.finished_at,
+        # A dot per worker, in order, for the row's strip.
+        'workers': [{'name': w.name, 'status': w.status,
+                     'stalled': bool(w.stalled) and w.status == 'running',
+                     'last_step': _last_step(live.runs.get(w.name)) if live and w.status == 'running' else ''}
+                    for w in workers],
+    }
+
+
+async def overview(user_key: str) -> dict[str, Any]:
+    """Every swarm of one person, for the Helpers page: the newest
+    ``OVERVIEW_ROWS`` (all running and planned ones always), with what is
+    working right now against the person's limits. Two reads, however many swarms."""
+    me = str(user_key)
+    runs = [s for s in await SwarmRun.find({'user_id': me}) or [] if s.status != 'drafting']
+    runs.sort(key=lambda s: str(s.started_at or ''), reverse=True)
+    active = [s for s in runs if s.status in ('running', 'planned', 'starting')]
+    rest = [s for s in runs if s not in active]
+    shown = active + rest[:max(0, OVERVIEW_ROWS - len(active))]
+    ids = {str(s.id) for s in shown}
+    by_swarm: dict[str, list[SwarmWorker]] = {}
+    for w in await SwarmWorker.find({'user_id': me}) or []:
+        if str(w.swarm_id) in ids:
+            by_swarm.setdefault(str(w.swarm_id), []).append(w)
+    rows = [_swarm_row(s, sorted(by_swarm.get(str(s.id), []), key=lambda w: w.position)) for s in shown]
+    rows.sort(key=lambda r: str(r['started_at'] or ''), reverse=True)
+    limits = effective_limits(await get_settings(me))
+    working = sum(r['ledger']['running'] + r['ledger']['reviewing'] for r in rows if r['status'] == 'running')
+    waiting = sum(r['ledger']['queued'] for r in rows if r['status'] == 'running')
+    return {
+        'swarms': rows,
+        'total': len(runs),
+        'now': {
+            'running_swarms': sum(1 for r in rows if r['status'] == 'running'),
+            'planned_swarms': sum(1 for r in rows if r['status'] == 'planned'),
+            'working': working, 'waiting': waiting,
+            'tokens': sum(r['ledger']['tokens'] for r in rows if r['status'] == 'running'),
+            'cost': round(sum(r['ledger']['cost'] for r in rows if r['status'] == 'running'), 4),
+        },
+        'limits': {'per_person': limits['per_person'], 'concurrency': limits['concurrency'],
+                   'max_workers': limits['max_workers'], 'token_budget': limits['token_budget']},
+    }
+
+
 async def _plan_note(swarm: SwarmRun, worker: SwarmWorker) -> str:
     """A planned part whose agent's coding CLI can't run here says so on the card."""
     try:
