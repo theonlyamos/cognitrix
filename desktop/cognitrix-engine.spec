@@ -48,7 +48,10 @@ for package in ('celery', 'kombu', 'billiard', 'uvicorn', 'chromadb', 'onnxrunti
 # cognitrix.common.warmup), so that starting doesn't wait for them. PyInstaller
 # follows `import` lines only and would leave these out of the bundle.
 # tests/test_fast_start.py checks this list against the code.
-LOADED_BY_NAME = ['openai', 'PIL', 'PIL.Image', 'PIL.ImageOps', 'bs4', 'httpx2', 'yaml']
+LOADED_BY_NAME = [
+    'openai', 'PIL', 'PIL.Image', 'PIL.ImageOps', 'bs4', 'httpx2', 'yaml',
+    'regex', 'spake2', 'spake2.spake2',
+]
 hiddenimports += LOADED_BY_NAME
 
 for dist in ('cognitrix', 'celery', 'kombu', 'fastapi', 'uvicorn', 'chromadb', 'openai', 'mcp', 'anthropic'):

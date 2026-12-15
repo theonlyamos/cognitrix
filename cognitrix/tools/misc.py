@@ -14,11 +14,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import regex as regex_engine
-
 from cognitrix.app_settings import get as app_setting
 from cognitrix.common import folders as folder_paths
 from cognitrix.common.encoding import status_print
+from cognitrix.common.lazy import lazy_module
 from cognitrix.common.process_security import (
     HostProcessAccessError,
     require_host_process_authority,
@@ -38,6 +37,9 @@ from cognitrix.tools.utils import (
     current_execution_context,
     delegated_execution_context,
 )
+
+# The pattern library behind the search tool, loaded when a search first runs.
+regex_engine = lazy_module('regex')
 
 logging.basicConfig(
     format='%(asctime)s - %(levelname)s - [%(filename)s:%(lineno)d] - %(message)s',

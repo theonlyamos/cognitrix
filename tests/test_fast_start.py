@@ -34,7 +34,7 @@ def test_starting_the_app_leaves_the_slow_libraries_for_later():
     code = textwrap.dedent('''
         import json, sys
         import cognitrix.api.main  # noqa: F401
-        slow = ['openai', 'anthropic', 'chromadb', 'mcp', 'PIL.Image', 'bs4', 'pymupdf']
+        slow = ['openai', 'anthropic', 'chromadb', 'mcp', 'PIL.Image', 'bs4', 'pymupdf', 'regex', 'spake2']
         print(json.dumps([name for name in slow if name in sys.modules]))
     ''')
     out = subprocess.run(

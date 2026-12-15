@@ -4,6 +4,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -166,6 +167,17 @@ def _pid_alive(pid: int) -> bool:
 
 _worker_proc: subprocess.Popen | None = None
 
+# The local worker is a second copy of the engine's libraries in memory (about
+# 100 MB). It is started when a run is queued; once nothing has been queued or
+# running for this long it is stopped again, and the next run starts a new one
+# (about a second). See stop_worker_when_idle_loop.
+IDLE_STOP_SECONDS = 600.0
+# Starting, stopping and "is it still wanted" are decided one at a time, so a
+# run queued at the moment the worker is being stopped gets a fresh worker.
+_worker_lock = threading.RLock()
+# When the worker was last needed: a run was queued, or one was seen in progress.
+_worker_wanted_at = 0.0
+
 
 def worker_command() -> list[str]:
     """Command line for the local fallback worker.
@@ -194,15 +206,79 @@ def stop_local_worker(timeout: float = 5.0) -> None:
     engine calls this on exit so quitting the app doesn't leave a worker
     behind. Workers started by someone else are left alone."""
     global _worker_proc
-    proc, _worker_proc = _worker_proc, None
-    if proc is None or proc.poll() is not None:
-        return
-    proc.terminate()
+    with _worker_lock:
+        proc, _worker_proc = _worker_proc, None
+        if proc is None or proc.poll() is not None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        WORKER_PIDFILE.unlink(missing_ok=True)
+
+
+def worker_still_wanted() -> None:
+    """Note that the worker has work (a run is queued or in progress)."""
+    global _worker_wanted_at
+    with _worker_lock:
+        _worker_wanted_at = time.monotonic()
+
+
+def _runs_waiting_in_queue() -> bool:
+    """True when a queued run's message is still in the file queue."""
     try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-    WORKER_PIDFILE.unlink(missing_ok=True)
+        with os.scandir(QUEUE_DIR / 'out') as entries:
+            return any(entry.name.endswith('.msg') for entry in entries)
+    except OSError:
+        return False
+
+
+def own_worker_idle_for(seconds: float) -> bool:
+    """True when this process started a worker that is up and hasn't been needed for ``seconds``."""
+    proc = _worker_proc
+    return proc is not None and proc.poll() is None and time.monotonic() - _worker_wanted_at >= seconds
+
+
+def stop_idle_local_worker(idle_seconds: float = IDLE_STOP_SECONDS) -> bool:
+    """Stop the worker this process started if it hasn't been needed for
+    ``idle_seconds`` and nothing waits in its queue. True when it was stopped.
+
+    The caller has already seen that no run is queued or in progress. A run
+    queued since then went through ensure_local_worker, which noted the worker
+    as wanted, so it is not stopped under that run; one queued after the stop
+    finds no worker and starts a new one.
+    """
+    with _worker_lock:
+        if not own_worker_idle_for(idle_seconds) or _runs_waiting_in_queue():
+            return False
+        stop_local_worker()
+        logger.info('Stopped the local task worker: nothing to run for %d minutes', idle_seconds // 60)
+        return True
+
+
+async def stop_worker_when_idle_loop(
+    check_seconds: float = 60.0, idle_seconds: float = IDLE_STOP_SECONDS,
+) -> None:
+    """While the engine runs: stop the local worker once it has had nothing to
+    do for a while, so it doesn't hold its memory between runs."""
+    if not USE_FILESYSTEM_BROKER:
+        return
+    from cognitrix.tasks.repository import RunRepository
+
+    repository = RunRepository()
+    while True:
+        await asyncio.sleep(check_seconds)
+        try:
+            if _worker_proc is None:
+                continue
+            if await repository.any_active():
+                worker_still_wanted()
+                continue
+            if own_worker_idle_for(idle_seconds):
+                await asyncio.to_thread(stop_idle_local_worker, idle_seconds)
+        except Exception:
+            logger.exception('Could not check whether the task worker is idle')
 
 
 def ensure_local_worker() -> bool:
@@ -215,9 +291,16 @@ def ensure_local_worker() -> bool:
     rapid Run clicks can spawn two workers; the queue still delivers each
     message once. Add a lockfile if that ever matters.
     """
-    global _worker_proc
     if not USE_FILESYSTEM_BROKER:
         return True
+    with _worker_lock:
+        # A run is about to be queued: whatever happens, the worker is wanted from now.
+        worker_still_wanted()
+        return _ensure_local_worker()
+
+
+def _ensure_local_worker() -> bool:
+    global _worker_proc
     try:
         # Our own child first: poll() is ground truth, and reaps the zombie a
         # crashed worker leaves on POSIX (which would fool the pidfile check).

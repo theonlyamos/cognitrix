@@ -39,10 +39,13 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from spake2 import SPAKE2_A, SPAKE2_B
-from spake2.spake2 import SPAKEError
 
+from cognitrix.common.lazy import lazy_module
 from cognitrix.devices.identity import Identity, b64, device_id_for, unb64, verify
+
+# Loaded on first use: only pairing a device needs it.
+_spake2 = lazy_module('spake2')
+_spake2_core = lazy_module('spake2.spake2')
 
 # 2: tables renamed and values stored differently (odbms 0.6), so a device on
 # 1 can't apply these changes and is told to update.
@@ -280,7 +283,7 @@ def _pake(side, code: str) -> tuple[Any, str]:
 def _pake_key(pake: Any, message: Any) -> bytes:
     try:
         return pake.finish(bytes.fromhex(str(message or '')))
-    except (SPAKEError, ValueError, TypeError) as exc:
+    except (_spake2_core.SPAKEError, ValueError, TypeError) as exc:
         raise WireError('protocol', 'The other device sent a broken pairing message.') from exc
 
 
@@ -303,7 +306,7 @@ async def accept_pair(ws, me: Identity, codes: list[str]) -> tuple[Pairing, str]
     was used. Raises WireError('code') when the joiner doesn't know one.
     ``codes`` holds the one open code (a list so a caller can't mix them up)."""
     used = codes[0] if codes else secrets.token_hex(16)
-    pake, pake_msg = _pake(SPAKE2_B, used)
+    pake, pake_msg = _pake(_spake2.SPAKE2_B, used)
     hello, key = _hello(me, {'mode': 'pair', 'pake': pake_msg})
     await ws.send_str(json.dumps(hello))
     theirs = await _recv_json(ws)
@@ -334,7 +337,7 @@ async def dial_pair(ws, me: Identity, code: str, extra: dict[str, Any]) -> Pairi
     _check_peer(theirs)
     if theirs.get('mode') != 'pair':
         raise WireError('protocol', "That address isn't waiting for a device to pair.")
-    pake, pake_msg = _pake(SPAKE2_A, code)
+    pake, pake_msg = _pake(_spake2.SPAKE2_A, code)
     code_key = _pake_key(pake, theirs.get('pake'))
     hello, key = _hello(me, {'mode': 'pair', 'pake': pake_msg, **extra})
     hello['t'] = 'join'

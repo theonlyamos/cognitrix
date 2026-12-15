@@ -1228,6 +1228,10 @@ class RunRepository:
             },
         )
 
+    async def any_active(self) -> bool:
+        """True while some run is queued or in progress (a task still names it as its active run)."""
+        return bool(await self._active_head_candidates())
+
     async def run_finished_since(self, cutoff: str) -> bool:
         """True when a run that had started reached an end at or after ``cutoff``."""
         from odbms import DBMS

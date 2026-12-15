@@ -42,7 +42,7 @@ OPTIONAL = (
 )
 
 # Loaded by name on first use as well, but too small to be worth doing ahead.
-ALSO_BY_NAME = ('PIL.ImageOps', 'mcp.shared._httpx_utils')
+ALSO_BY_NAME = ('PIL.ImageOps', 'mcp.shared._httpx_utils', 'regex', 'spake2', 'spake2.spake2')
 
 _USED_FILE = 'warmup.json'
 # How often the list of libraries in use is checked for something new.
@@ -138,6 +138,11 @@ def start(app: Any = None, libraries: tuple[str, ...] | None = None, remember: b
     thread = threading.Thread(target=_run, args=(app, libraries, remember), name='warm-up', daemon=True)
     thread.start()
     return thread
+
+
+def done_event() -> threading.Event:
+    """Set once the routes are worked out and the libraries are loaded (or that was given up on)."""
+    return _done
 
 
 def missing_libraries() -> list[str]:

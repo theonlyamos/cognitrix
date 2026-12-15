@@ -35,6 +35,7 @@ async def lifespan(app: FastAPI):
     knowledge_refresher = None
     chat_resumer = None
     held_sender = None
+    worker_rest = None
     housekeeping = None
     maintenance_started = False
     try:
@@ -183,6 +184,18 @@ async def lifespan(app: FastAPI):
         except Exception:
             import logging
             logging.getLogger('cognitrix.log').exception('Could not start the warm-up')
+        try:
+            # Memory the engine frees is handed back when it goes quiet, and the
+            # local task worker is stopped when it has had nothing to do for a
+            # while (cognitrix/common/quiet.py, cognitrix/celery_worker.py).
+            from ..celery_worker import stop_worker_when_idle_loop
+            from ..common import quiet
+            from ..common import warmup as _warmup
+            quiet.start(wait_for=_warmup.done_event())
+            worker_rest = asyncio.create_task(stop_worker_when_idle_loop())
+        except Exception:
+            import logging
+            logging.getLogger('cognitrix.log').exception('Could not start looking after memory')
         async with relay_listener(app):
             yield
     finally:
@@ -220,7 +233,7 @@ async def lifespan(app: FastAPI):
             await stop_email()
         except BaseException as exc:
             cleanup_errors.append(exc)
-        tasks = tuple(task for task in (scheduler, recovery, app_sleeper, knowledge_refresher, chat_resumer, held_sender)
+        tasks = tuple(task for task in (scheduler, recovery, app_sleeper, knowledge_refresher, chat_resumer, held_sender, worker_rest)
                       if task is not None)
         for task in tasks:
             task.cancel()
