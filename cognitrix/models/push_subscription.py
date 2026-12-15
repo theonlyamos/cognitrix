@@ -13,3 +13,6 @@ class PushSubscription(Model):
     auth: str
     label: str = ''
     """What the person sees in the list, for example 'Chrome on Android'."""
+    muted: list[str] = []
+    """Kinds of event this browser doesn't want (``webpush.EVENTS``), as set
+    in Settings › Notifications on that browser."""

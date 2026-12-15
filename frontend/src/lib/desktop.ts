@@ -165,15 +165,37 @@ export async function systemNotify({ title, body, href, urgent, tag, approval }:
       return false;
     }
   }
-  if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+  if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return false;
+  // Through the service worker where there is one: phones only show
+  // notifications that way, it uses the same tag as a push for the same
+  // event (so the browser shows one), and a click opens the page in the app
+  // without reloading it (sw.js).
+  try {
+    const registration = 'serviceWorker' in navigator ? await navigator.serviceWorker.getRegistration('/') : undefined;
+    if (registration?.active) {
+      await registration.showNotification(title, {
+        body,
+        ...(tag ? { tag } : {}),
+        icon: '/icons/icon-192.png',
+        badge: '/icons/icon-192.png',
+        requireInteraction: Boolean(urgent),
+        data: { url: href && href.startsWith('/') && !href.startsWith('//') ? href : '/inbox', token: '' },
+      });
+      return true;
+    }
+  } catch {
+    /* fall back to a page notification */
+  }
+  try {
     const n = new Notification(title, { body, ...(tag ? { tag } : {}) });
     if (href) {
       n.onclick = () => {
         window.focus();
-        window.location.assign(href);
+        window.dispatchEvent(new CustomEvent('cognitrix:open', { detail: href }));
       };
     }
     return true;
+  } catch {
+    return false;  // Android Chrome refuses page notifications
   }
-  return false;
 }

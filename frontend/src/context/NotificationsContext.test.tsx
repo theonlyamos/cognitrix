@@ -23,6 +23,23 @@ vi.mock('@/lib/desktop', () => ({
   desktop: { engineStatus: vi.fn().mockResolvedValue(null), showMain },
 }));
 
+const pushLib = vi.hoisted(() => ({
+  offer: false,
+  keepPushOn: vi.fn().mockResolvedValue(undefined),
+  syncMutedEvents: vi.fn().mockResolvedValue(undefined),
+  answerPushOffer: vi.fn(),
+  enablePush: vi.fn().mockResolvedValue({}),
+  getPushState: vi.fn().mockResolvedValue({ available: true, public_key: 'k', subscriptions: [] }),
+}));
+vi.mock('@/lib/push', () => ({
+  canOfferPush: () => pushLib.offer,
+  keepPushOn: pushLib.keepPushOn,
+  syncMutedEvents: pushLib.syncMutedEvents,
+  answerPushOffer: pushLib.answerPushOffer,
+  enablePush: pushLib.enablePush,
+  getPushState: pushLib.getPushState,
+}));
+
 let ctx: ReturnType<typeof useNotifications>;
 beforeEach(() => {
   vi.clearAllMocks();
@@ -171,5 +188,46 @@ describe('a slow poll after an alert is opened', () => {
       await slow;
     });
     expect(ctx.inbox).toHaveLength(0);
+  });
+});
+
+describe('push on the web', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    shell.desktop = false;
+    shell.shown = false;
+    pushLib.offer = false;
+    systemNotify.mockImplementation(() => Promise.resolve(false));
+  });
+
+  it('keeps push on and tells the server which events this browser muted', async () => {
+    render(<NotificationsProvider><Probe /></NotificationsProvider>);
+    await waitFor(() => expect(pushLib.keepPushOn).toHaveBeenCalledWith([]));
+    act(() => ctx.setPref('chat_reply', 'desktop', false));
+    await waitFor(() => expect(pushLib.syncMutedEvents).toHaveBeenCalledWith(['chat_reply']));
+    // In-app only events aren't pushed, so they aren't sent.
+    act(() => ctx.setPref('refused', 'desktop', true));
+    await act(async () => {});
+    expect(pushLib.syncMutedEvents).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers notifications the first time there is something to tell, once', async () => {
+    render(<NotificationsProvider><Probe /></NotificationsProvider>);
+    act(() => ctx.push({ event: 'chat_reply', title: 'Ada replied', body: 'Done', href: '/home?chat=s1', tag: 'reply-s1' }));
+    expect(ctx.pushOffer).toBe(false);  // the browser was already asked
+    pushLib.offer = true;
+    act(() => ctx.push({ event: 'chat_reply', title: 'Ada replied', body: 'Done', href: '/home?chat=s1', tag: 'reply-s1' }));
+    expect(ctx.pushOffer).toBe(true);
+    act(() => ctx.declinePushOffer());
+    expect(ctx.pushOffer).toBe(false);
+    expect(pushLib.answerPushOffer).toHaveBeenCalled();
+  });
+
+  it("doesn't subscribe in the desktop app", () => {
+    shell.desktop = true;
+    pushLib.offer = true;
+    render(<NotificationsProvider><Probe /></NotificationsProvider>);
+    act(() => ctx.push({ event: 'chat_reply', title: 'Ada replied', body: 'Done' }));
+    expect(pushLib.keepPushOn).not.toHaveBeenCalled();
   });
 });

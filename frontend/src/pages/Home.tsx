@@ -1707,7 +1707,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         case 'turn_complete':
           takeUnsent(event);
           finishTurn();
-          notifyReplyRef.current();
+          notifyReplyRef.current(typeof event.session_id === 'string' ? event.session_id : activeRef.current);
           break;
         case 'turn_stopped':
           // Stop keeps what was waiting and sends it next ("send now").
@@ -1850,8 +1850,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // A reply that finishes while you're in another window raises a system
   // notification (the notification code skips it when you're looking).
   const notifications = useOptionalNotifications();
-  const notifyReplyRef = useRef<() => void>(() => undefined);
-  notifyReplyRef.current = () => {
+  const notifyReplyRef = useRef<(sessionId: string | null) => void>(() => undefined);
+  notifyReplyRef.current = (sessionId) => {
     if (!notifications || typeof document === 'undefined') return;
     if (!document.hidden && document.hasFocus()) return;
     const name = agentById.get(agentId)?.name ?? tr('ui.home.theAgent');
@@ -1861,7 +1861,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       event: 'chat_reply',
       title: tr('ui.home.nameReplied', { name }),
       body: text ? (text.length > 140 ? `${text.slice(0, 139)}…` : text) : tr('ui.home.openChatToReadReply'),
-      href: '/home',
+      href: sessionId ? `/home?chat=${encodeURIComponent(sessionId)}` : '/home',
+      // The same tag as the server's push for this reply: the browser shows one.
+      ...(sessionId ? { tag: `reply-${sessionId}` } : {}),
     });
   };
 

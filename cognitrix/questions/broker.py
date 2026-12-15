@@ -34,6 +34,11 @@ class QuestionTurnContext:
     session_id: str
     stream_id: str
     user_key: str
+    # A web chat the person started: the question is pushed to their
+    # browsers if it waits unanswered (common/push_alerts.py).
+    push: bool = False
+    agent_name: str = ''
+    href: str = ''
 
 
 @dataclass
@@ -127,6 +132,12 @@ async def ask_question(spec: QuestionSpec) -> QuestionAnswer:
 
     try:
         await context.emit(pending.event())
+        try:
+            from cognitrix.common import push_alerts
+
+            push_alerts.schedule_question(request_id, context)
+        except Exception:
+            pass
         while True:
             deadline = pending.auto_submit_at
             if deadline is None:

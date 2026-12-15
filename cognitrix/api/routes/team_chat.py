@@ -313,6 +313,10 @@ async def _start_turn(
         history_len=history_len,
         stop=stop,
     )
+    from cognitrix.common import push_alerts
+
+    run.on_finish.append(push_alerts.reply_hook(
+        getattr(team, 'name', '') or '', push_alerts.chat_href(str(session.id), str(team.id))))
     task = asyncio.create_task(_run_turn(
         session, team, members, message,
         run=run,
@@ -396,6 +400,9 @@ async def _run_turn(
         session_id=session_id,
         stream_id='group',
         user_key=run_key,
+        push=True,
+        agent_name=getattr(team, 'name', '') or '',
+        href=f'/home?team={team.id}&chat={session_id}',
     ))
     effort_token = turn_reasoning_effort.set(effort)
     media_token = None

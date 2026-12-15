@@ -861,6 +861,10 @@ class SSEManager:
                 history_len=len(getattr(session, 'chat', None) or []),
                 stop=self.stop_current_turn,
             )
+            # Tells the person's browsers when the reply is ready.
+            from cognitrix.common import push_alerts
+            run.on_finish.append(push_alerts.reply_hook(
+                getattr(self.agent, 'name', '') or '', push_alerts.chat_href(str(session.id))))
             # Picked up again if the engine stops mid-turn (sessions/resume.py).
             from cognitrix.sessions import resume as chat_resume
             if not run_on:  # The executor registers its own recovery lease.
@@ -1054,6 +1058,8 @@ class SSEManager:
                     session_id=str(session.id),
                     stream_id=str(self.stream_id or 'default'),
                     user_key=str(self.user_key or ''),
+                    push=True,
+                    agent_name=getattr(self.agent, 'name', '') or '',
                 ))
                 from cognitrix.providers.base import (
                     normalize_reasoning_effort,

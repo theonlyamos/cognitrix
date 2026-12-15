@@ -6,6 +6,9 @@
 //
 // An approval arrives with Approve and Deny buttons (where the platform shows
 // them) and a signed token: pressing one answers it without opening the app.
+// The open app shows its own notices through this worker too (desktop.ts
+// systemNotify), with the same tag as the push for that event, so one event
+// is one notification.
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (event) => event.waitUntil((async () => {
@@ -65,6 +68,12 @@ self.addEventListener('push', (event) => {
     const offline = await offlineClientIds();
     // The open, focused app already shows its own notice (an offline page doesn't).
     if (data.tag !== 'test' && windows.some((client) => client.focused && !offline.has(client.id))) return;
+    // The open app may have shown this already (same tag and text): leave it
+    // as it is rather than show it again. A newer one with that tag replaces it.
+    if (data.tag && data.tag !== 'test') {
+      const shown = await self.registration.getNotifications({ tag: data.tag });
+      if (shown.some((n) => n.title === (data.title || 'Cognitrix') && n.body === (data.body || ''))) return;
+    }
     const token = typeof data.action_token === 'string' ? data.action_token : '';
     const actions = token && Array.isArray(data.actions)
       ? data.actions
@@ -83,14 +92,42 @@ self.addEventListener('push', (event) => {
   })());
 });
 
-async function openApp(url) {
-  const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-  for (const client of windows) {
-    if ('focus' in client) {
-      await client.focus();
-      if ('navigate' in client) await client.navigate(url).catch(() => {});
+// Ask an open window to show a page itself (OpenFromNotifications.tsx):
+// no reload, so a message being typed there isn't lost. True when it said so.
+function askToOpen(client, url) {
+  return new Promise((resolve) => {
+    let channel;
+    try {
+      channel = new MessageChannel();
+    } catch (err) {
+      resolve(false);
       return;
     }
+    const timer = setTimeout(() => resolve(false), 1500);
+    channel.port1.onmessage = () => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    try {
+      client.postMessage({ type: 'cognitrix:open', url }, [channel.port2]);
+    } catch (err) {
+      clearTimeout(timer);
+      resolve(false);
+    }
+  });
+}
+
+async function openApp(url) {
+  const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+  const offline = await offlineClientIds();
+  // The window in front first, then any other.
+  const ordered = [...windows].sort((a, b) => Number(b.focused) - Number(a.focused));
+  for (const client of ordered) {
+    if (!('focus' in client)) continue;
+    await client.focus().catch(() => {});
+    if (!offline.has(client.id) && await askToOpen(client, url)) return;
+    if ('navigate' in client) await client.navigate(url).catch(() => {});
+    return;
   }
   await self.clients.openWindow(url);
 }

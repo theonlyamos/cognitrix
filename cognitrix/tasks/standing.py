@@ -427,7 +427,7 @@ async def create_offer(task: Any, run: Any, agent: Any, title: str, details: str
         from cognitrix.common import webpush
 
         webpush.send_soon(owner, f'{row.agent_name or "Your assistant"} offers: {title}',
-                          details, url='/inbox', tag=f'offer-{row.id}')
+                          details, url='/inbox', tag=f'offer-{row.id}', event='agent_alert')
     except Exception:
         logger.debug('Could not push an offer', exc_info=True)
     return row

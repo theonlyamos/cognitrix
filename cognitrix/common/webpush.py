@@ -43,6 +43,11 @@ ALLOWED_HOST_SUFFIXES = (
     '.notify.windows.com',
 )
 
+# Kinds of event a push can be about. The same names as the rows of
+# Settings › Notifications (NotificationsContext.tsx), so a browser that
+# switched one off there doesn't get it pushed either.
+EVENTS = frozenset({'approval', 'question', 'agent_alert', 'chat_reply', 'task_finished', 'task_failed'})
+
 _background: set[asyncio.Task] = set()
 
 
@@ -193,9 +198,10 @@ async def _post(subscription, payload: bytes, client: httpx.AsyncClient) -> int:
 
 
 async def send_to_user(user_id: str, title: str, body: str = '', *, url: str = '/inbox', tag: str = '',
-                       extra: dict | None = None) -> int:
+                       extra: dict | None = None, event: str = '') -> int:
     """Push to every browser this person switched on. Returns how many accepted it.
-    Browsers that unsubscribed are forgotten. Never raises.
+    Browsers that unsubscribed are forgotten, and browsers that muted
+    ``event`` (one of ``EVENTS``) are skipped. Never raises.
 
     ``extra`` adds fields the service worker understands: ``actions`` (buttons),
     ``action_token`` (what the buttons send back) and ``require_interaction``."""
@@ -216,6 +222,8 @@ async def send_to_user(user_id: str, title: str, body: str = '', *, url: str = '
         'url': url if url.startswith('/') and not url.startswith('//') else '/inbox',
         'tag': tag[:60],
     }
+    if event:
+        message['event'] = event
     for key in ('actions', 'action_token', 'require_interaction'):
         if extra and extra.get(key):
             message[key] = extra[key]
@@ -227,6 +235,8 @@ async def send_to_user(user_id: str, title: str, body: str = '', *, url: str = '
     async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
         for row in rows:
             if not endpoint_allowed(row.endpoint):
+                continue
+            if event and event in (getattr(row, 'muted', None) or []):
                 continue
             try:
                 status = await _post(row, payload, client)
@@ -243,7 +253,7 @@ async def send_to_user(user_id: str, title: str, body: str = '', *, url: str = '
 
 
 def send_soon(user_id: str, title: str, body: str = '', *, url: str = '/inbox', tag: str = '',
-              extra: dict | None = None) -> None:
+              extra: dict | None = None, event: str = '') -> None:
     """Fire-and-forget ``send_to_user`` from code that must not wait on it."""
     if not enabled() or not user_id:
         return
@@ -251,6 +261,6 @@ def send_soon(user_id: str, title: str, body: str = '', *, url: str = '/inbox', 
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
-    task = loop.create_task(send_to_user(user_id, title, body, url=url, tag=tag, extra=extra))
+    task = loop.create_task(send_to_user(user_id, title, body, url=url, tag=tag, extra=extra, event=event))
     _background.add(task)
     task.add_done_callback(_background.discard)

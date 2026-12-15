@@ -143,3 +143,115 @@ async def test_an_agent_alert_is_pushed(db, monkeypatch):
     monkeypatch.setattr(webpush, 'send_soon', lambda user, title, body='', **kw: seen.append((user, title, body, kw['url'])))
     await create_notification('u1', 'Stock is low', 'Only 3 left')
     assert seen == [('u1', 'Stock is low', 'Only 3 left', '/inbox')]
+
+
+class _FakeClient:
+    posted: list = []
+
+    def __init__(self, **_kw):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        return False
+
+    async def post(self, url, content, headers):
+        _FakeClient.posted.append((url, content, headers))
+
+        class Response:
+            status_code = 201
+        return Response()
+
+
+async def test_a_browser_can_mute_kinds_of_event(db, monkeypatch):
+    from cognitrix.api.routes import push
+    from cognitrix.common import webpush
+
+    ctx = _ctx('u1')
+    key, p256dh, auth = _browser()
+    saved = await push.subscribe(push.SubscriptionBody(
+        endpoint=ENDPOINT, keys={'p256dh': p256dh, 'auth': auth}, muted=['chat_reply', 'nonsense']), ctx)
+    assert saved['muted'] == ['chat_reply']
+    _FakeClient.posted = []
+    monkeypatch.setattr(webpush.httpx, 'AsyncClient', _FakeClient)
+    user = str(ctx.user.id)
+    assert await webpush.send_to_user(user, 'Agent replied', event='chat_reply') == 0
+    assert await webpush.send_to_user(user, 'Task finished', event='task_finished', tag='task-1') == 1
+    assert json.loads(webpush.decrypt(_FakeClient.posted[0][1], key, auth))['event'] == 'task_finished'
+
+    assert (await push.set_muted(push.MutedBody(endpoint=ENDPOINT, muted=['task_finished']), ctx)) == {
+        'muted': ['task_finished']}
+    assert await webpush.send_to_user(user, 'Agent replied', event='chat_reply') == 1
+    assert await webpush.send_to_user(user, 'Task finished', event='task_finished') == 0
+    # Someone else can't change this browser's choices.
+    with pytest.raises(HTTPException):
+        await push.set_muted(push.MutedBody(endpoint=ENDPOINT, muted=[]), _ctx('u2'))
+
+
+def test_a_finished_reply_is_pushed_only_when_it_finished_by_itself(monkeypatch):
+    from types import SimpleNamespace
+
+    from cognitrix.common import push_alerts, webpush
+
+    seen = []
+    monkeypatch.setattr(webpush, 'send_soon', lambda user, title, body='', **kw: seen.append((user, title, body, kw)))
+    hook = push_alerts.reply_hook('Ada', '/home?chat=s1')
+
+    def run(**kw):
+        base = dict(status='complete', started_by_agent=False, swarm_id='', forwarded_from=None,
+                    user_key='u1', session_id='s1',
+                    events=[{'type': 'generate', 'content': 'Looking.'}, {'type': 'tool_call'},
+                            {'type': 'generate', 'content': 'All  done,\nthe tests pass.'},
+                            {'type': 'turn_complete'}])
+        return SimpleNamespace(**{**base, **kw})
+
+    hook(run())
+    assert seen == [('u1', 'Ada replied', 'All done, the tests pass.',
+                     {'url': '/home?chat=s1', 'tag': 'reply-s1', 'event': 'chat_reply'})]
+    for other in (run(status='stopped'), run(status='error'), run(started_by_agent=True),
+                  run(swarm_id='w'), run(forwarded_from=('dev', 'r'))):
+        hook(other)
+    assert len(seen) == 1
+
+
+async def test_an_unanswered_question_is_pushed(monkeypatch):
+    import asyncio
+
+    from cognitrix.common import push_alerts, webpush
+    from cognitrix.questions import broker
+    from cognitrix.questions.models import QuestionSpec
+    from cognitrix.safety import approval_alerts
+
+    monkeypatch.setattr(approval_alerts, 'alert_delay', lambda: 0.0)
+    monkeypatch.setattr(webpush, 'enabled', lambda: True)
+    sent = []
+
+    async def send(user, title, body='', **kw):
+        sent.append((user, title, body, kw['url'], kw['tag'], kw['event']))
+        return 1
+
+    monkeypatch.setattr(webpush, 'send_to_user', send)
+
+    async def emit(_event):
+        pass
+
+    spec = QuestionSpec.from_tool_args(prompt='Which branch?', options=[{'id': 'main', 'label': 'main'}, {'id': 'dev', 'label': 'dev'}])
+    context = broker.QuestionTurnContext(emit=emit, session_id='s1', stream_id='x', user_key='u1',
+                                         push=True, agent_name='Ada')
+    token = broker.question_turn_ctx.set(context)
+    try:
+        asking = asyncio.create_task(broker.ask_question(spec))
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if sent:
+                break
+        request_id = next(iter(broker._PENDING))
+        assert sent == [('u1', 'Ada asked you a question', 'Which branch?', '/home?chat=s1',
+                         f'question-{request_id}', 'question')]
+        await broker.resolve_question(request_id, 'u1', 'cancel')
+        with pytest.raises(asyncio.CancelledError):
+            await asking
+    finally:
+        broker.question_turn_ctx.reset(token)

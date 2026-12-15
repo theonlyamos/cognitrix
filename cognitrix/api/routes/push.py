@@ -2,7 +2,8 @@
 
 ``GET /push`` says whether push is on for this server, the key a browser
 subscribes with, and which browsers this person already switched on.
-``POST /push/subscriptions`` saves a browser, ``DELETE`` forgets one, and
+``POST /push/subscriptions`` saves a browser, ``DELETE`` forgets one,
+``PUT /push/muted`` sets which kinds of event a browser doesn't want, and
 ``POST /push/test`` sends a test. Browser sessions only.
 """
 from __future__ import annotations
@@ -29,14 +30,25 @@ class SubscriptionBody(BaseModel):
     endpoint: str = Field(min_length=10, max_length=2000)
     keys: SubscriptionKeys
     label: str = Field(default='', max_length=80)
+    muted: list[str] = Field(default_factory=list, max_length=20)
 
 
 class EndpointBody(BaseModel):
     endpoint: str = Field(min_length=10, max_length=2000)
 
 
+class MutedBody(EndpointBody):
+    muted: list[str] = Field(default_factory=list, max_length=20)
+
+
+def _muted(values: list[str]) -> list[str]:
+    """Known event names only, each once, in a steady order."""
+    return sorted({v for v in values if v in webpush.EVENTS})
+
+
 def _row(row: PushSubscription) -> dict[str, Any]:
-    return {'id': str(row.id), 'label': row.label or 'Browser', 'endpoint': row.endpoint}
+    return {'id': str(row.id), 'label': row.label or 'Browser', 'endpoint': row.endpoint,
+            'muted': list(getattr(row, 'muted', None) or [])}
 
 
 @push_api.get('')
@@ -67,9 +79,24 @@ async def subscribe(body: SubscriptionBody, ctx: AuthContext = Depends(jwt_only)
         raise HTTPException(status_code=400, detail='Too many browsers are switched on. Turn one off first.')
     row = PushSubscription(
         user_id=user_key, endpoint=body.endpoint, p256dh=body.keys.p256dh, auth=body.keys.auth,
-        label=' '.join(body.label.split()))
+        label=' '.join(body.label.split()), muted=_muted(body.muted))
     await row.save()
     return _row(row)
+
+
+@push_api.put('/muted')
+async def set_muted(body: MutedBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
+    """The events this browser doesn't want pushed (Settings › Notifications
+    on that browser). Unknown names are dropped."""
+    user_key = agent_access.owner_key(ctx.user)
+    rows = await PushSubscription.find({'user_id': user_key, 'endpoint': body.endpoint}) or []
+    if not rows:
+        raise HTTPException(status_code=404, detail='Push is not on for this browser.')
+    muted = _muted(body.muted)
+    for row in rows:
+        row.muted = muted
+        await row.save()
+    return {'muted': muted}
 
 
 @push_api.post('/unsubscribe')

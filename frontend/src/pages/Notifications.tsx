@@ -32,7 +32,7 @@ export { Toggle };
 
 /** Where each kind of event reaches you: Settings › Notifications. */
 export function NotificationPrefsCard() {
-  const { prefs, setPref } = useNotifications();
+  const { prefs, setPref, acceptPushOffer } = useNotifications();
   const desktopApp = isDesktop();
   return (
     <div>
@@ -73,7 +73,7 @@ export function NotificationPrefsCard() {
           {!desktopApp && typeof Notification !== 'undefined' && Notification.permission === 'default' && (
             <button
               type="button"
-              onClick={() => void Notification.requestPermission()}
+              onClick={() => void acceptPushOffer()}
               className="mt-3 h-9 rounded-lg border border-line px-3 text-[13px] hover:bg-panel-2"
             >
               {tr('ui.notifications.allowBrowserNotifications')}

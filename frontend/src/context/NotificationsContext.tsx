@@ -6,6 +6,7 @@ import { useUser } from '@/context/AppContext';
 import { isLookingAtChat } from '@/lib/chatPresence';
 import { answerApproval, approvalPreview, approvalTitle } from '@/lib/approvals';
 import { tr } from '@/lib/i18n';
+import { answerPushOffer, canOfferPush, enablePush, getPushState, keepPushOn, syncMutedEvents } from '@/lib/push';
 
 /** Events the app can notify about. Matches the rows on the Notifications screen. */
 export type NotificationEvent =
@@ -28,6 +29,15 @@ export const EVENT_LABELS: Record<NotificationEvent, { title: string; detail: st
   refused: { get title() { return tr('ui.notificationsContext.commandRefusedOrAddressBlocked'); }, get detail() { return tr('ui.notificationsContext.outsideTheWorkingFolderOr'); } },
   engine: { get title() { return tr('ui.notificationsContext.engineStopped'); }, get detail() { return tr('ui.notificationsContext.theLocalEngineQuitOr'); }, alwaysInApp: true },
 };
+
+/** Events the server also pushes to a browser with push on (common/webpush.py
+ *  EVENTS). Switching one off on this browser stops its pushes too. */
+const PUSHED_EVENTS: NotificationEvent[] = ['approval', 'question', 'agent_alert', 'chat_reply', 'task_finished', 'task_failed'];
+
+/** The pushed events this browser switched off. */
+export function mutedEvents(prefs: NotificationPrefs): string[] {
+  return PUSHED_EVENTS.filter((event) => !(prefs[event] ?? DEFAULT_PREFS[event]).desktop);
+}
 
 export interface ChannelPrefs {
   inApp: boolean;
@@ -62,6 +72,8 @@ export interface AppNotification {
   approvalId?: string;
   /** This approval can only be granted on its card in the app. */
   needsDevice?: boolean;
+  /** Stays on screen until the person acts. */
+  urgent?: boolean;
 }
 
 export interface InboxApproval {
@@ -179,6 +191,12 @@ interface NotificationsContextValue {
   /** Report something that happened in the UI (e.g. a refused command). */
   push: (n: Omit<AppNotification, 'id' | 'createdAt' | 'read'>) => void;
   toasts: AppNotification[];
+  /** Offer to turn on notifications (the browser hasn't been asked yet, and
+   *  something just happened the person would have been told about). */
+  pushOffer: boolean;
+  /** Ask the browser for permission and turn push on here. Resolves false when not allowed. */
+  acceptPushOffer: () => Promise<boolean>;
+  declinePushOffer: () => void;
   dismissToast: (id: string) => void;
   engine: EngineStatus | null;
 }
@@ -219,6 +237,7 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
   const [inboxLoaded, setInboxLoaded] = useState(false);
   const [toasts, setToasts] = useState<AppNotification[]>([]);
   const [engine, setEngine] = useState<EngineStatus | null>(null);
+  const [pushOffer, setPushOffer] = useState(false);
 
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
@@ -257,6 +276,9 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
     };
     const channel = prefsRef.current[n.event] ?? DEFAULT_PREFS[n.event];
     const inApp = channel.inApp || EVENT_LABELS[n.event].alwaysInApp;
+    // The first time there's something to be told about on a browser that
+    // was never asked, offer notifications (browsers only ask after a click).
+    if (channel.desktop && PUSHED_EVENTS.includes(n.event) && canOfferPush()) setPushOffer(true);
     if (inApp) setNotifications((list) => [item, ...list].slice(0, MAX_KEPT));
     const popToast = () => {
       if (inApp) setToasts((list) => [item, ...list].slice(0, 3));
@@ -272,7 +294,7 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
       popToast();
       return;
     }
-    const urgent = n.event === 'approval' || n.event === 'question';
+    const urgent = n.urgent || n.event === 'approval' || n.event === 'question';
     // Without an action ID, Windows offers Review and opens the card.
     const approval = n.needsDevice ? undefined : n.approvalId;
     void systemNotify({ title: n.title, body: n.body, href: n.href, urgent, tag: n.tag, approval }).then((shown) => {
@@ -321,6 +343,7 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
               title: item.title,
               body: item.message || (item.task_title ? tr('ui.notificationsContext.fromTask', { task: item.task_title }) : tr('ui.notificationsContext.openInboxToSee')),
               href: '/inbox',
+              tag: `note-${item.id}`,
             });
           } else if (item.kind === 'offer') {
             push({
@@ -347,6 +370,8 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
               title: tr('ui.notificationsContext.anAgentAskedAQuestion'),
               body: String(item.question.prompt ?? item.question.header ?? tr('ui.notificationsContext.openInboxToAnswer')),
               href: '/inbox',
+              tag: `question-${item.id}`,
+              urgent: true,
             });
           }
         }
@@ -377,9 +402,9 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
           // The agent that made this task gets its result and alerts you itself if needed.
           if (task.report_to_effective === 'creator') continue;
           if (now === 'completed') {
-            push({ event: 'task_finished', title: tr('ui.notificationsContext.taskFinishedTitle', { title: task.title }), body: 'The report is ready to review.', href: `/tasks/${task.id}` });
+            push({ event: 'task_finished', title: tr('ui.notificationsContext.taskFinishedTitle', { title: task.title }), body: 'The report is ready to review.', href: `/tasks/${task.id}`, tag: `task-${task.id}` });
           } else if (now === 'failed') {
-            push({ event: 'task_failed', title: tr('ui.notificationsContext.taskFailedTitle', { title: task.title }), body: 'Open the task to see why and run it again.', href: `/tasks/${task.id}` });
+            push({ event: 'task_failed', title: tr('ui.notificationsContext.taskFailedTitle', { title: task.title }), body: 'Open the task to see why and run it again.', href: `/tasks/${task.id}`, tag: `task-${task.id}` });
           }
         }
       }
@@ -455,6 +480,42 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
     setPrefs((p) => ({ ...p, [event]: { ...p[event], [channel]: value } }));
   }, []);
 
+  // Push on the web: keep this browser subscribed once notifications are
+  // allowed, and tell the server which events it switched off.
+  const muted = mutedEvents(prefs).join(',');
+  const signedIn = Boolean(user);
+  const mutedSynced = useRef<string | null>(null);
+  useEffect(() => {
+    if (!signedIn || isDesktop()) return;
+    const list = muted ? muted.split(',') : [];
+    if (mutedSynced.current === null) {
+      mutedSynced.current = muted;
+      void keepPushOn(list);
+    } else if (mutedSynced.current !== muted) {
+      mutedSynced.current = muted;
+      void syncMutedEvents(list);
+    }
+  }, [muted, signedIn]);
+
+  const acceptPushOffer = useCallback(async () => {
+    answerPushOffer();
+    setPushOffer(false);
+    try {
+      // Asked first, straight from the click: Safari only asks from one.
+      if ((await Notification.requestPermission()) !== 'granted') return false;
+      const state = await getPushState();
+      // Without push on the server, notifications still show while a tab is open.
+      if (state.available && state.public_key) await enablePush(state.public_key, mutedEvents(prefsRef.current));
+      return true;
+    } catch {
+      return typeof Notification !== 'undefined' && Notification.permission === 'granted';
+    }
+  }, []);
+  const declinePushOffer = useCallback(() => {
+    answerPushOffer();
+    setPushOffer(false);
+  }, []);
+
   const value = useMemo<NotificationsContextValue>(
     () => ({
       notifications,
@@ -470,10 +531,13 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
       setPref,
       push,
       toasts,
+      pushOffer,
+      acceptPushOffer,
+      declinePushOffer,
       dismissToast,
       engine,
     }),
-    [notifications, inbox, inboxLoaded, refreshInbox, openInboxItem, markAllRead, markRead, dismiss, prefs, setPref, push, toasts, dismissToast, engine],
+    [notifications, inbox, inboxLoaded, refreshInbox, openInboxItem, markAllRead, markRead, dismiss, prefs, setPref, push, toasts, pushOffer, acceptPushOffer, declinePushOffer, dismissToast, engine],
   );
 
   return <NotificationsContext.Provider value={value}>{children}</NotificationsContext.Provider>;

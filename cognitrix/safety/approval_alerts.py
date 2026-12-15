@@ -281,6 +281,7 @@ async def _push_later(request_id: str) -> None:
         params_preview(entry.get('params'), 300),
         url=url, tag=f'approval-{request_id}',
         extra=push_actions('chat', request_id, user_key, deny_only=device_required),
+        event='approval',
     )
 
 

@@ -5,6 +5,7 @@ import {
   type PushState,
 } from '@/lib/push';
 import { Toggle } from '@/pages/Notifications';
+import { mutedEvents, useOptionalNotifications } from '@/context/NotificationsContext';
 import { tr } from '@/lib/i18n';
 
 /** Notifications › Push: reach this device when Cognitrix isn't open. */
@@ -13,6 +14,7 @@ export function PushCard() {
   const [here, setHere] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const prefs = useOptionalNotifications()?.prefs;
 
   const load = useCallback(async () => {
     try {
@@ -72,7 +74,7 @@ export function PushCard() {
           checked={onHere}
           disabled={busy || !supported}
           onChange={(on) => void run(async () => {
-            if (on) await enablePush(state.public_key);
+            if (on) await enablePush(state.public_key, prefs ? mutedEvents(prefs) : []);
             else await disablePush();
           })}
         />
