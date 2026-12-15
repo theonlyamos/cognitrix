@@ -177,6 +177,11 @@ def sign_in_message(name: str, reason: str = 'expired') -> str:
         'never': f"{name} isn't signed in yet",
         'setup': f"{name} isn't set up on this server any more",
     }.get(reason, f'the sign-in for {name} expired or was revoked')
+    if reason == 'disabled':
+        return (
+            f'{SIGN_IN_NEEDED} {name}. Right now {name} is turned off. Tell the person they can '
+            f'turn it back on in Settings › Connected apps, then try again.'
+        )
     return (
         f'{SIGN_IN_NEEDED} {name}. Right now {why}. Tell the person to open Settings › '
         f'Connected apps and press Connect next to {name}, then try again.'

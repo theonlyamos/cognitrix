@@ -158,6 +158,17 @@ export function folderName(path: string): string {
   return parts[parts.length - 1] || path;
 }
 
+/** Cmd+F or Ctrl+Shift+F opens terminal scrollback search (leaving plain Ctrl+F for shell readline). */
+export function isTerminalFindShortcut(
+  event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'shiftKey' | 'altKey'>,
+): boolean {
+  return (
+    !event.altKey &&
+    event.key.toLowerCase() === 'f' &&
+    ((event.metaKey && !event.ctrlKey) || (event.ctrlKey && event.shiftKey))
+  );
+}
+
 const OPEN_KEY = 'cognitrix.terminal.open';
 const HEIGHT_KEY = 'cognitrix.terminal.height';
 

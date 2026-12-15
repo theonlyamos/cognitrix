@@ -120,6 +120,10 @@ class ChatTurnLease(Model):
     """The request being answered, for the action reviewer on resume."""
     caller_limit: str | None = None
     """Effective permissions for this turn. Older leases use the chat's saved limit."""
+    history_len: int | None = None
+    """Chat history length when the turn started, so a turn that stopped
+    before its first checkpoint is not taken for a finished one. None on
+    older leases."""
 
 
 MODELS = (ChatTurnLease,)
@@ -140,11 +144,16 @@ class _Tracked:
     resumes: int = 0
     started_at: str = ''
     lease_id: str = ''
+    defer_end: bool = False
+    history_len: int | None = None
     writes: list[asyncio.Task] = field(default_factory=list)
 
 
 _TRACKED: dict[str, _Tracked] = {}
 _TASKS: set[asyncio.Task] = set()
+# Claimed leases whose handoff report is being delivered in the background:
+# heartbeat() keeps them fresh so another engine does not deliver it again.
+_DELIVERING: set[str] = set()
 _SHUTTING_DOWN = False
 
 
@@ -153,6 +162,11 @@ def shutting_down() -> None:
     not stopped by the person, so their leases stay open to be picked up."""
     global _SHUTTING_DOWN
     _SHUTTING_DOWN = True
+
+
+def is_shutting_down() -> bool:
+    """True once ``shutting_down()`` has been called for this engine process."""
+    return _SHUTTING_DOWN
 
 
 def _spawn(coro) -> asyncio.Task | None:
@@ -185,15 +199,32 @@ def _chain(state: _Tracked, coro) -> None:
 
 
 def track(run: chat_runs.ChatRun, kind: str, *, prompt: str = '', resumes: int = 0,
-          started_at: str = '') -> None:
-    """Mark ``run`` as a turn to pick up if the engine stops mid-way."""
+          started_at: str = '', defer_end: bool = False) -> None:
+    """Mark ``run`` as a turn to pick up if the engine stops mid-way.
+
+    When ``defer_end`` is true, the caller ends the lease via ``finish(run)``
+    once any post-turn delivery (such as a handoff report) has completed.
+    """
     if kind not in KINDS or run.swarm_id or not enabled():
         return
     state = _Tracked(run=run, kind=kind, prompt=(prompt or '')[:PROMPT_CHARS], resumes=resumes,
-                     started_at=started_at or run.started_at)
+                     started_at=started_at or run.started_at, defer_end=defer_end,
+                     history_len=getattr(run, 'history_len', None))
     _TRACKED[run.run_id] = state
     _chain(state, _create(state))
-    run.on_finish.append(_finished)
+    if not defer_end:
+        run.on_finish.append(_finished)
+
+
+def tracked_kind(run: chat_runs.ChatRun) -> str:
+    """The recovery kind ``run`` is tracked under, or '' when it is not tracked."""
+    state = _TRACKED.get(run.run_id)
+    return state.kind if state else ''
+
+
+def finish(run: chat_runs.ChatRun) -> None:
+    """Mark a tracked run's lease ended once post-turn follow-up is done."""
+    _finished(run)
 
 
 async def _create(state: _Tracked) -> None:
@@ -204,7 +235,7 @@ async def _create(state: _Tracked) -> None:
             user_id=run.user_key, agent_id=run.agent_id, session_id=run.session_id,
             run_id=run.run_id, kind=state.kind, owner=OWNER, heartbeat_at=now,
             started_at=state.started_at or now, resumes=state.resumes, prompt=state.prompt,
-            caller_limit=run.caller_limit,
+            caller_limit=run.caller_limit, history_len=state.history_len,
         )
         await lease.save()
         state.lease_id = str(lease.id)
@@ -232,13 +263,19 @@ async def heartbeat() -> None:
     """Refresh the leases of the turns this engine is running."""
     now = _iso(_now())
     for state in list(_TRACKED.values()):
-        if not state.lease_id or not state.run.running:
+        if not state.lease_id or (not state.run.running and not state.defer_end):
             continue
         try:
             await ChatTurnLease.update_one({'id': state.lease_id, 'status': 'running'},
                                            {'heartbeat_at': now, 'owner': OWNER})
         except Exception:
             logger.debug('Could not refresh chat turn lease %s', state.lease_id, exc_info=True)
+    for lease_id in list(_DELIVERING):
+        try:
+            await ChatTurnLease.update_one({'id': lease_id, 'status': 'resuming'},
+                                           {'heartbeat_at': now, 'owner': OWNER})
+        except Exception:
+            logger.debug('Could not refresh chat turn lease %s', lease_id, exc_info=True)
 
 
 # --- picking turns up --------------------------------------------------------
@@ -320,8 +357,79 @@ async def _claim(lease: ChatTurnLease) -> bool:
     return changed == 1
 
 
+def _is_handoff_session(session: Any) -> bool:
+    started_by = getattr(session, 'started_by', None) or {}
+    return (
+        started_by.get('via') == 'call_agent'
+        and bool(started_by.get('handoff'))
+        and bool(started_by.get('session_id'))
+    )
+
+
+def _last_turn_failed(chat: list[dict[str, Any]]) -> bool:
+    for entry in reversed(chat or []):
+        if isinstance(entry, dict) and _role(entry) == 'assistant':
+            return bool(entry.get('turn_error'))
+    return False
+
+
+def _answered(chat: list[dict[str, Any]], baseline: int | None) -> bool:
+    """True when the turn that started at ``baseline`` saved a final reply.
+    A turn that stopped before its first checkpoint saved nothing, and an
+    older reply in the chat is not its answer."""
+    # ponytail: older leases (no baseline) and compacted chats look at the whole
+    # history, so an earlier turn's reply still counts there.
+    if baseline is not None and len(chat) >= baseline:
+        chat = chat[baseline:]
+    return any(isinstance(e, dict) and _role(e) == 'assistant' and not e.get('tool_calls') for e in chat)
+
+
+def _handoff_reporter(lease: ChatTurnLease, session: Any, agent_name: str):
+    """For a Call Agent hand-off chat, ``report(status, reply)`` that sends its
+    result to the chat that handed it off; None for any other chat."""
+    if lease.kind != 'agent' or not _is_handoff_session(session):
+        return None
+    from cognitrix.tools.misc import _deliver_handoff_report
+
+    started_by = getattr(session, 'started_by', None) or {}
+    caller_agent_id = str(started_by.get('caller_agent_id') or '')
+    caller_id = str(started_by['session_id'])
+    caller_limit = lease.caller_limit or getattr(session, 'caller_limit', '') or ''
+
+    async def report(status: str, reply: str) -> None:
+        await _deliver_handoff_report(str(lease.user_id), caller_agent_id, caller_id, agent_name,
+                                      str(session.id), status, reply, caller_limit=caller_limit)
+
+    return report
+
+
+def _deliver_later(lease: ChatTurnLease, status: str, deliver) -> None:
+    """Deliver a hand-off report in the background (it can wait minutes for a
+    busy caller chat), keeping the claimed lease fresh until it is done, then
+    close it with ``status``. A lease whose delivery the engine's shutdown cut
+    short stays open, so the next engine delivers it."""
+    lease_id = str(lease.id)
+    _DELIVERING.add(lease_id)
+
+    async def run() -> None:
+        try:
+            await deliver()
+        except Exception:
+            logger.exception('Could not deliver the report of chat %s', lease.session_id)
+        finally:
+            _DELIVERING.discard(lease_id)
+        if _SHUTTING_DOWN:
+            return
+        try:
+            await ChatTurnLease.update_one({'id': lease_id}, {'status': status})
+        except Exception:
+            logger.exception('Could not close chat turn lease %s', lease_id)
+
+    if _spawn(run()) is None:
+        _DELIVERING.discard(lease_id)
+
+
 async def _drop(lease: ChatTurnLease, why: str) -> None:
-    await ChatTurnLease.update_one({'id': lease.id}, {'status': 'dropped'})
     try:
         from cognitrix.tasks.automation import create_notification
 
@@ -332,6 +440,22 @@ async def _drop(lease: ChatTurnLease, why: str) -> None:
         )
     except Exception:
         logger.exception('Could not tell %s about interrupted chat %s', lease.user_id, lease.session_id)
+    report = None
+    if lease.kind == 'agent':
+        try:
+            from cognitrix.agents.access import find_visible_agent
+            from cognitrix.sessions.base import Session
+
+            session = await Session.get(str(lease.session_id))
+            if session is not None and _is_handoff_session(session):
+                agent = await find_visible_agent(str(lease.user_id), agent_id=str(lease.agent_id))
+                report = _handoff_reporter(lease, session, getattr(agent, 'name', None) or 'An agent')
+        except Exception:
+            logger.exception('Could not notify caller chat about dropped handoff %s', lease.session_id)
+    if report is None:
+        await ChatTurnLease.update_one({'id': lease.id}, {'status': 'dropped'})
+    else:
+        _deliver_later(lease, 'dropped', lambda: report('error', ''))
 
 
 async def _on_done_for(lease: ChatTurnLease, agent: Any, session: Any):
@@ -340,6 +464,9 @@ async def _on_done_for(lease: ChatTurnLease, agent: Any, session: Any):
         return None
     from cognitrix.sessions import agent_chats
 
+    report = _handoff_reporter(lease, session, agent.name)
+    if report is not None:
+        return report
     started_by = getattr(session, 'started_by', None) or {}
 
     async def done(status: str, reply: str) -> None:
@@ -371,29 +498,84 @@ async def resume(lease: ChatTurnLease) -> bool:
         await ChatTurnLease.update_one({'id': lease.id}, {'status': 'ended'})
         return False
     session = await Session.get(sid)
-    if session is None or not mid_turn(list(session.chat or [])):
+    if session is None:
         await ChatTurnLease.update_one({'id': lease.id}, {'status': 'ended'})
         return False
+    history = list(session.chat or [])
+    rerun = ''
+    if not mid_turn(history):
+        if not _answered(history, lease.history_len):
+            # Stopped before its first checkpoint: the request itself was never
+            # saved, so run it again from the start. Never report it finished.
+            if not lease.prompt or len(lease.prompt) >= PROMPT_CHARS:  # missing or cut short
+                await _drop(lease, 'it stopped before saving any progress')
+                return False
+            rerun = lease.prompt
+        else:
+            # A handoff turn whose reply was saved before a crash during report
+            # delivery still needs its report delivered before the lease is closed.
+            report = None
+            if lease.kind == 'agent' and _is_handoff_session(session):
+                agent = await find_visible_agent(user, agent_id=str(lease.agent_id))
+                report = _handoff_reporter(lease, session, getattr(agent, 'name', None) or 'An agent')
+            if report is None:
+                await ChatTurnLease.update_one({'id': lease.id}, {'status': 'ended'})
+            else:
+                failed = _last_turn_failed(history)
+                status, reply = ('error', '') if failed else ('complete', agent_chats.last_reply(session))
+                _deliver_later(lease, 'ended', lambda: report(status, reply))
+            return False
     agent = await find_visible_agent(user, agent_id=str(lease.agent_id))
     if agent is None:
         await _drop(lease, 'its agent is no longer available')
         return False
 
-    session.update_history(close_open_tool_calls(list(session.chat or [])))
-    session.update_history({
-        'role': 'User', 'type': 'steer', 'content': RESUME_NOTE, 'resumed': True,
-        'at': _iso(_now()),
-    })
-    await session.save()
+    if not rerun:
+        session.update_history(close_open_tool_calls(history))
+        session.update_history({
+            'role': 'User', 'type': 'steer', 'content': RESUME_NOTE, 'resumed': True,
+            'at': _iso(_now()),
+        })
+        await session.save()
 
     on_done = await _on_done_for(lease, agent, session)
+    started_by = getattr(session, 'started_by', None) or {}
+    setup = None
+    tool_context = None
+    if lease.kind == 'agent' and started_by.get('via') == 'call_agent' and started_by.get('handoff'):
+        from cognitrix.common.process_security import HostProcessMode
+        from cognitrix.tools.misc import _CALL_AGENT_DEPTH, HANDOFF_TURN_SECONDS
+        from cognitrix.tools.utils import ToolExecutionContext, signed_in_host_process_mode
+
+        try:
+            depth = int(started_by.get('call_depth') or 1)
+        except (TypeError, ValueError):
+            depth = 1
+
+        def setup():
+            _CALL_AGENT_DEPTH.set(depth)
+            return HANDOFF_TURN_SECONDS
+
+        # Fail closed: shell access only when the hand-off recorded it and this
+        # engine would grant it anyway; a missing or unknown value is no access.
+        trusted = HostProcessMode.TRUSTED_LOCAL
+        allowed = (started_by.get('host_process_mode') == trusted.value
+                   and signed_in_host_process_mode() is trusted)
+        tool_context = ToolExecutionContext(
+            session_id=sid, user_id=user, agent_id=str(agent.id),
+            host_process_mode=trusted if allowed else HostProcessMode.DENY,
+        )
+
     # A lease is recorded on the executing device. A changed device pick
     # applies to the next message, not to this interrupted turn.
     # Recovery is unattended even if a person originally sent the message.
-    run = agent_chats.run_in_background(user, agent, session, ContinueTurn(goal=lease.prompt), on_done=on_done,
-                                        force_local=True, caller_limit=lease.caller_limit)
+    message = rerun or ContinueTurn(goal=lease.prompt)
+    run = agent_chats.run_in_background(user, agent, session, message, on_done=on_done,
+                                        setup=setup, tool_context=tool_context, force_local=True,
+                                        caller_limit=lease.caller_limit)
     run.started_by_agent = lease.kind == 'agent'
-    track(run, lease.kind, prompt=lease.prompt, resumes=lease.resumes + 1, started_at=lease.started_at)
+    track(run, lease.kind, prompt=lease.prompt, resumes=lease.resumes + 1, started_at=lease.started_at,
+          defer_end=on_done is not None)
     await ChatTurnLease.update_one({'id': lease.id}, {'status': 'resumed'})
     logger.info('Picked up chat %s after a restart (resume %s)', sid, lease.resumes + 1)
     return True

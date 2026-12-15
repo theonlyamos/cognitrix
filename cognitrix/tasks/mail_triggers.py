@@ -73,6 +73,8 @@ async def mail_connection(owner: str | None, source_id: str | None = None, prefe
         return None
     found = []
     for row in await MCPServer.find({'owner_id': str(owner)}) or []:
+        if not getattr(row, 'enabled', True):
+            continue
         if (row.catalog_id or '') not in MAIL_APPS or (row.auth_type or '') != 'oauth':
             continue
         if source_id and str(row.id) != str(source_id):
@@ -250,7 +252,9 @@ async def _check(trigger: TaskTrigger, now: datetime) -> bool:
     app = label(row)
     try:
         token = await oauth.access_token(row)
-    except oauth.ReconnectNeeded:
+    except oauth.ReconnectNeeded as exc:
+        if exc.reason == 'disabled':
+            raise MailCheckError(f'{app} is turned off in Settings › Connected apps.')
         raise MailCheckError(f'{app} needs reconnecting in Settings › Connected apps.')
     except httpx.HTTPError:
         raise MailCheckError(f"Couldn't reach {'Microsoft' if app == 'Outlook' else 'Google'} to renew the {app} sign-in.")

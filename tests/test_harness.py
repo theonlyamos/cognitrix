@@ -254,6 +254,69 @@ def test_remembered_sessions_match_harness_model_and_folder(workdir):
     assert h.remembered('chat1', 'codex', 'm', '/w')['session'] == 'th'
 
 
+def test_remembered_rejects_legacy_oneshot_entries_without_transport(workdir):
+    h.remember('chat-legacy', 'antigravity-cli', 'm', '/w', 'acp-session', 1)
+    data = h._load_store()
+    data['chat-legacy'].pop('transport')  # saved before entries said their transport
+    data['chat-claude'] = {'harness': 'claude-code', 'model': 'm', 'cwd': '/w', 'session': 's', 'at': 1}
+    h._store_file().write_text(json.dumps(data), encoding='utf-8')
+    assert h.remembered('chat-legacy', 'antigravity-cli', 'm', '/w') is None
+    # CLIs that only ever run one-shot keep their legacy entries.
+    assert h.remembered('chat-claude', 'claude-code', 'm', '/w')['session'] == 's'
+    h.remember('chat-legacy', 'antigravity-cli', 'm', '/w', 'conv', 1)
+    assert h.remembered('chat-legacy', 'antigravity-cli', 'm', '/w')['session'] == 'conv'
+
+
+def test_valid_agy_tools_dir_rejects_symlinks_and_outsiders(workdir, tmp_path_factory, monkeypatch):
+    inside = workdir / f'{h.AGY_TOOLS_DIR_PREFIX}ok'
+    inside.mkdir()
+    assert h._valid_agy_tools_dir(str(inside)) == str(inside.resolve())
+    with monkeypatch.context() as m:  # what a link looks like, where real ones need privileges
+        m.setattr(Path, 'is_symlink', lambda self: self.name == inside.name)
+        assert h._valid_agy_tools_dir(str(inside)) is None
+    outside = tmp_path_factory.mktemp('elsewhere')
+    assert h._valid_agy_tools_dir(str(outside / f'{h.AGY_TOOLS_DIR_PREFIX}x')) is None
+    assert h._valid_agy_tools_dir(str(workdir / 'not-tools')) is None
+    link = workdir / f'{h.AGY_TOOLS_DIR_PREFIX}link'
+    try:
+        os.symlink(outside, link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip('symlinks not available here')
+    (outside / 'keep.txt').write_text('x')
+    assert h._valid_agy_tools_dir(str(link)) is None
+    h.remember('chat-l', 'antigravity-cli', '', '/w', 's', 1, tools_dir=str(link))
+    assert 'tools_dir' not in h._load_store()['chat-l']
+    h._remove_agy_tools_dir(str(link), set())
+    assert (outside / 'keep.txt').exists()
+
+
+def test_tools_dir_in_use_survives_eviction_and_replacement(workdir):
+    busy = workdir / f'{h.AGY_TOOLS_DIR_PREFIX}busy'
+    busy.mkdir()
+    h.remember('chat-busy', 'antigravity-cli', '', '/w', 's1', 1, tools_dir=str(busy))
+    assert h._hold_tools_dir(str(busy), must_exist=True)
+    try:
+        # A new session replaces the entry while the old turn still runs.
+        h.remember('chat-busy', 'antigravity-cli', '', '/w', 's2', 1)
+        assert busy.exists()
+    finally:
+        h._release_tools_dir(str(busy))
+    assert h._tools_dirs_in_use == {}
+    gone = workdir / f'{h.AGY_TOOLS_DIR_PREFIX}gone'
+    assert not h._hold_tools_dir(str(gone), must_exist=True)
+    assert h._tools_dirs_in_use == {}
+
+
+def test_remember_eviction_tolerates_non_dict_entries(workdir):
+    data = {f'junk-{i}': 'not-a-dict' for i in range(3)}
+    data.update({f'fill-{i}': {'harness': 'codex', 'at': 100.0 + i} for i in range(500)})
+    h._store_file().write_text(json.dumps(data), encoding='utf-8')
+    h.remember('newest', 'codex', '', '/w', 's', 1)
+    store = h._load_store()
+    assert len(store) == 500 and 'newest' in store
+    assert not any(k.startswith('junk-') for k in store)
+
+
 # --- running a turn ---------------------------------------------------------------
 
 FAKE_CLAUDE = textwrap.dedent('''\
@@ -429,7 +492,7 @@ def test_system_prompt_options_per_cli():
     _, env = _cmd('opencode', prompt_file='/d/p.md')
     assert json.loads(env['OPENCODE_CONFIG_CONTENT'])['instructions'] == ['/d/p.md']
     _, env, _ = h.rpc_command('opencode', 'prog', model='', effort='', cwd='/w', tools_url=None,
-                              settings_file=None, extra_dirs=(), prompt_file='/d/p.md')
+                              extra_dirs=(), prompt_file='/d/p.md')
     assert json.loads(env['OPENCODE_CONFIG_CONTENT'])['instructions'] == ['/d/p.md']
     # Without them, nothing is added.
     assert '--append-system-prompt-file' not in _cmd('claude-code')[0]
@@ -1415,3 +1478,29 @@ def test_shown_text_done_blocks_and_zero_ms(monkeypatch):
     shown.add('\n</think>\n')  # same tick
     assert shown.closed_ms() == 1
     assert shown.take_reasoning() == {'reasoning': 'note', 'reasoning_ms': 1}
+
+
+def test_codex_defaults_to_gpt_6_3_astra_and_catalog_excludes_it(monkeypatch):
+    from cognitrix.config import settings
+    from cognitrix.providers import catalog
+
+    assert h.HARNESSES['codex'].models == (
+        'gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-5.5',
+    )
+    assert h.HARNESSES['codex'].models[0] == 'gpt-6.3-astra'
+
+    # gpt-6.3-astra is Codex-only: not projected onto OpenAI or OpenRouter and never auto-picked.
+    assert catalog.note_for('openai', 'gpt-6.3-astra') is None
+    assert catalog.note_for('openrouter', 'openai/gpt-6.3-astra') is None
+    assert all(n.model != 'gpt-6.3-astra' and not n.model.endswith('/gpt-6.3-astra') for n in catalog.all_notes())
+
+    monkeypatch.setattr(catalog, '_usable', lambda provider, model='': provider in ('openai', 'openrouter'))
+    monkeypatch.setattr(catalog, '_prices', lambda: {})
+    choices = catalog.menu()
+    assert all('gpt-6.3-astra' not in c.model for c in choices)
+    picked = catalog.pick(choices, size='large', tags=('reasoning', 'coding'))
+    assert picked is not None and picked.model != 'gpt-6.3-astra'
+
+    # OpenAI and ChatGPT API defaults remain unchanged.
+    assert settings.get_default_model('openai') == 'gpt-6.2-sol'
+    assert settings.get_default_model('chatgpt') == 'gpt-6.2-sol'

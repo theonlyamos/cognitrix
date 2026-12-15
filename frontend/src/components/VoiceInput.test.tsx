@@ -1,11 +1,11 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useState } from 'react';
 import { MicButton, VoiceBar, VoiceNotice, useVoiceInput } from './VoiceInput';
 import { VoiceSettingsCard } from './VoiceSettingsCard';
 import { encodeWav, resample } from '@/lib/wav';
-import { formatDuration, insertTranscript } from '@/lib/voice';
+import { formatDuration, insertTranscript, notifyVoiceSettingsChanged } from '@/lib/voice';
 
 const apiGet = vi.hoisted(() => vi.fn());
 const apiPost = vi.hoisted(() => vi.fn());
@@ -23,19 +23,32 @@ const recorder = vi.hoisted(() => ({
   stop: vi.fn(),
   cancel: vi.fn(),
   state: 'idle' as 'idle' | 'starting' | 'recording',
+  lastOpts: null as { preferCompressed?: boolean; onError?: (err: unknown) => void } | null,
 }));
 
 vi.mock('@/hooks/useVoiceRecorder', async () => {
   const { useState: useReactState } = await import('react');
+  const micErrorMessage = (err?: unknown) =>
+    (err as { name?: string })?.name === 'NotReadableError'
+      ? 'The microphone is in use by another app.'
+      : 'Microphone access is blocked.';
   return {
-    micErrorMessage: () => 'Microphone access is blocked.',
-    useVoiceRecorder: () => {
+    micErrorMessage,
+    recordingErrorMessage: (err?: unknown) =>
+      (err as { name?: string })?.name === 'RecordingTimeoutError'
+        ? 'The recording did not finish saving. Try again.'
+        : micErrorMessage(err),
+    useVoiceRecorder: (opts?: { preferCompressed?: boolean; onError?: (err: unknown) => void }) => {
+      recorder.lastOpts = opts ?? null;
       const [state, setState] = useReactState<'idle' | 'starting' | 'recording'>('idle');
       return {
         state,
         elapsed: 3,
         analyser: null,
-        start: async () => { await recorder.start(); setState('recording'); },
+        start: async (startOpts?: { preferCompressed?: boolean }) => {
+          await recorder.start(startOpts);
+          setState('recording');
+        },
         stop: async () => { setState('idle'); return recorder.stop(); },
         cancel: () => { recorder.cancel(); setState('idle'); },
       };
@@ -134,6 +147,90 @@ describe('voice input', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Voice input' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Stop recording' }));
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('OpenAI rejected the API key.'));
+  });
+
+  it('uses preferCompressed: false when settings are unavailable or provider is google, and refreshes when settings change', async () => {
+    apiGet.mockRejectedValueOnce(new Error('offline')).mockRejectedValueOnce(new Error('offline'));
+    render(<Composer />);
+    await waitFor(() => expect(apiGet).toHaveBeenCalledTimes(1));
+    expect(recorder.lastOpts?.preferCompressed).toBe(false);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input' }));
+    await waitFor(() => expect(recorder.start).toHaveBeenCalledWith({ preferCompressed: false }));
+    act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); });
+
+    // Switching to Google Gemini keeps preferCompressed: false.
+    apiGet.mockResolvedValueOnce({ data: settings({ effective: { provider: 'google', model: 'gemini-2.5-flash', ready: true } }) });
+    act(() => notifyVoiceSettingsChanged());
+    await waitFor(() => expect(apiGet).toHaveBeenCalledTimes(3));
+    expect(recorder.lastOpts?.preferCompressed).toBe(false);
+
+    // Switching to Groq enables compressed uploads.
+    apiGet.mockResolvedValueOnce({ data: settings({ effective: { provider: 'groq', model: 'whisper-large-v3-turbo', ready: true } }) });
+    act(() => notifyVoiceSettingsChanged());
+    await waitFor(() => expect(recorder.lastOpts?.preferCompressed).toBe(true));
+
+    recorder.start.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: 'Voice input' }));
+    await waitFor(() => expect(recorder.start).toHaveBeenCalledWith({ preferCompressed: true }));
+  });
+
+  it('surfaces mid-recording MediaRecorder errors via onError', async () => {
+    apiGet.mockResolvedValue({ data: settings() });
+    render(<Composer />);
+    await waitFor(() => expect(apiGet).toHaveBeenCalled());
+    act(() => {
+      recorder.lastOpts?.onError?.(Object.assign(new Error('busy'), { name: 'NotReadableError' }));
+    });
+    expect(await screen.findByRole('alert')).toHaveTextContent('The microphone is in use by another app.');
+  });
+
+  it('cancel while voice settings are still loading never opens the mic', async () => {
+    let resolve: (v: unknown) => void = () => undefined;
+    apiGet.mockReturnValue(new Promise((r) => { resolve = r; }));
+    const { result } = renderHook(() => useVoiceInput({ onText: vi.fn() }));
+    let started: Promise<void> = Promise.resolve();
+    act(() => { started = result.current.start(); });
+    expect(result.current.status).toBe('starting');
+    act(() => result.current.cancel());
+    expect(result.current.status).toBe('idle');
+    await act(async () => { resolve({ data: settings() }); await started; });
+    expect(recorder.start).not.toHaveBeenCalled();
+    expect(result.current.error).toBeNull();
+  });
+
+  it('unmounting while voice settings are still loading never opens the mic', async () => {
+    let resolve: (v: unknown) => void = () => undefined;
+    apiGet.mockReturnValue(new Promise((r) => { resolve = r; }));
+    const { result, unmount } = renderHook(() => useVoiceInput({ onText: vi.fn() }));
+    let started: Promise<void> = Promise.resolve();
+    act(() => { started = result.current.start(); });
+    unmount();
+    await act(async () => { resolve({ data: settings() }); await started; });
+    expect(recorder.start).not.toHaveBeenCalled();
+  });
+
+  it('a second start() while settings load supersedes the first: the mic opens once', async () => {
+    let resolve: (v: unknown) => void = () => undefined;
+    apiGet.mockReturnValue(new Promise((r) => { resolve = r; }));
+    const { result } = renderHook(() => useVoiceInput({ onText: vi.fn() }));
+    let first: Promise<void> = Promise.resolve();
+    let second: Promise<void> = Promise.resolve();
+    act(() => { first = result.current.start(); });
+    act(() => { second = result.current.start(); });
+    await act(async () => { resolve({ data: settings() }); await Promise.all([first, second]); });
+    expect(recorder.start).toHaveBeenCalledTimes(1);
+    expect(result.current.status).toBe('recording');
+  });
+
+  it('reports a stop timeout with a recording-specific message', async () => {
+    apiGet.mockResolvedValue({ data: settings() });
+    render(<Composer />);
+    await waitFor(() => expect(apiGet).toHaveBeenCalled());
+    act(() => {
+      recorder.lastOpts?.onError?.(Object.assign(new Error('slow'), { name: 'RecordingTimeoutError' }));
+    });
+    expect(await screen.findByRole('alert')).toHaveTextContent('The recording did not finish saving.');
   });
 });
 

@@ -651,13 +651,13 @@ async def test_acp_full_runs_use_protocol_mode_and_ask_nobody(workdir, tmp_path,
 
 def test_opencode_full_runs_keep_the_chats_folders_as_limits():
     _argv, env, _servers = h.rpc_command('opencode', 'opencode', model='', effort='', cwd='/w', tools_url=None,
-                                         settings_file=None, extra_dirs=['/other'], mode='full')
+                                         extra_dirs=['/other'], mode='full')
     permission = json.loads(env['OPENCODE_CONFIG_CONTENT'])['permission']
     assert permission['edit'] == permission['bash'] == 'allow'
     # Only the chat's other folders are open; anything else is asked (and answered by full_approver).
     assert permission['external_directory'] == {'*': 'ask', '/other/**': 'allow'}
     _argv, env, _servers = h.rpc_command('opencode', 'opencode', model='', effort='', cwd='/w', tools_url=None,
-                                         settings_file=None, extra_dirs=[])
+                                         extra_dirs=[])
     assert json.loads(env['OPENCODE_CONFIG_CONTENT'])['permission']['bash'] == 'ask'
 
 

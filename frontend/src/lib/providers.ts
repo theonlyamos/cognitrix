@@ -114,7 +114,7 @@ export const MODELS: Record<string, string[]> = {
   // Full names, so the picker matches HARNESSES in harness.py. Fast mode
   // works on Opus and Fable only.
   'claude-code': ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2'],
-  codex: ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-5.5'],
+  codex: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-5.5'],
   'copilot-cli': ['auto', 'claude-sonnet-5-5', 'gpt-6.2-sol'],
   opencode: ['openai/gpt-6.2-sol', 'anthropic/claude-sonnet-5-5', 'github-copilot/gpt-5.5'],
   // `agy models` lists what a signed-in account can use; the slug carries the effort.

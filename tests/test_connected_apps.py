@@ -251,7 +251,7 @@ async def test_expired_token_refreshes_then_reconnect_alert(db, monkeypatch):
     assert row.status == 'needs_reauth'
     alerts = await AgentNotification.find({'user_id': str(member.id)})
     assert len(alerts) == 1
-    assert alerts[0].title == 'Reconnect Google Calendar' and alerts[0].link == '/settings/apps'
+    assert alerts[0].title == 'Reconnect Google Calendar' and alerts[0].link == f'/settings/apps?server={server_id}'
 
     # Agents get a message that asks the person to reconnect, and no second alert.
     from cognitrix.mcp.client import get_dynamic_client

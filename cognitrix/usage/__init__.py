@@ -137,7 +137,7 @@ async def flush() -> None:
 
 
 async def summary(user_id: str, days: int = 30) -> dict[str, Any]:
-    """Totals for the last ``days`` days, by day, by model and by agent."""
+    """Totals for the last ``days`` days, by day, by provider, by model and by agent."""
     from cognitrix.models.usage import UsageDay
     from cognitrix.usage import pricing
 
@@ -156,9 +156,11 @@ async def summary(user_id: str, days: int = 30) -> dict[str, Any]:
 
     total = blank()
     by_day = {(today - timedelta(days=i)).strftime('%Y-%m-%d'): blank() for i in range(days)}
-    # Each day split by model and by agent, for the stacked day chart.
+    # Each day split by provider, by model and by agent, for the stacked day chart.
+    day_providers: dict[str, dict[str, dict[str, Any]]] = {d: {} for d in by_day}
     day_models: dict[str, dict[str, dict[str, Any]]] = {d: {} for d in by_day}
     day_agents: dict[str, dict[str, dict[str, Any]]] = {d: {} for d in by_day}
+    by_provider: dict[str, dict[str, Any]] = {}
     by_model: dict[tuple[str, str], dict[str, Any]] = {}
     by_agent: dict[str, dict[str, Any]] = {}
 
@@ -186,6 +188,7 @@ async def summary(user_id: str, days: int = 30) -> dict[str, Any]:
         buckets = [
             total,
             by_day.setdefault(day, blank()),
+            by_provider.setdefault(row.provider or '', blank()),
             by_model.setdefault((row.provider, row.model), blank()),
             by_agent.setdefault(row.agent_id or '', blank()),
         ]
@@ -204,7 +207,11 @@ async def summary(user_id: str, days: int = 30) -> dict[str, Any]:
             bucket['cache_saved'] += saved
             bucket['side_saved'] += side_saved
             bucket['side_calls'] += int(row.calls or 0) if side_for else 0
-        for split, key in ((day_models, f'{row.provider}/{row.model}'), (day_agents, row.agent_id or '')):
+        for split, key in (
+            (day_providers, row.provider or ''),
+            (day_models, f'{row.provider}/{row.model}'),
+            (day_agents, row.agent_id or ''),
+        ):
             piece = split.setdefault(day, {}).setdefault(key, part())
             for field in ('prompt_tokens', 'completion_tokens', 'cached_tokens'):
                 piece[field] += counts[field]
@@ -227,10 +234,12 @@ async def summary(user_id: str, days: int = 30) -> dict[str, Any]:
         'total': done(total),
         'by_day': [
             done(by_day[d], day=d,
+                 providers={k: money(v) for k, v in day_providers.get(d, {}).items()},
                  models={k: money(v) for k, v in day_models.get(d, {}).items()},
                  agents={k: money(v) for k, v in day_agents.get(d, {}).items()})
             for d in sorted(by_day)
         ],
+        'by_provider': sorted((done(b, provider=p) for p, b in by_provider.items()), key=order),
         'by_model': sorted((done(b, provider=p, model=m) for (p, m), b in by_model.items()), key=order),
         'by_agent': sorted((done(b, agent_id=a) for a, b in by_agent.items()), key=order),
     }

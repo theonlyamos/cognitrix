@@ -32,6 +32,10 @@ logger = logging.getLogger('cognitrix.log')
 
 MAX_AUDIO_BYTES = 25 * 1024 * 1024
 MAX_AUDIO_SECONDS = 10 * 60
+MAX_COMPRESSED_AUDIO_BYTES = 10 * 1024 * 1024
+"""Compressed (non-WAV) voice recordings: their length can't be read here, so
+size stands in for it. 10 minutes of browser Opus/AAC is well under this;
+hours of low-bitrate audio aren't."""
 # Gemini caps an inline request at about 20 MB and base64 adds a third, so
 # longer clips go up in pieces.
 GEMINI_CHUNK_SECONDS = 4 * 60
@@ -210,12 +214,15 @@ def split_wav(audio: bytes, info: WavInfo, seconds: int) -> list[bytes]:
     return [_wav_bytes(pcm[i:i + step], info) for i in range(0, len(pcm), step)] or [audio]
 
 
-def check_audio(audio: bytes) -> WavInfo | None:
+def check_audio(audio: bytes, *, compressed_cap: int = MAX_COMPRESSED_AUDIO_BYTES) -> WavInfo | None:
+    """``compressed_cap``: byte limit for non-WAV audio (meeting files pass ``MAX_AUDIO_BYTES``)."""
     if not audio:
         raise TranscriptionError('The recording was empty.', 400)
     if len(audio) > MAX_AUDIO_BYTES:
         raise TranscriptionError('The recording is too large (25 MB at most).', 413)
     info = parse_wav(audio)
+    if info is None and len(audio) > compressed_cap:
+        raise TranscriptionError(f'The recording is too large ({compressed_cap // (1024 * 1024)} MB at most).', 413)
     # A little slack over the cap for the recorder's own stop latency.
     if info and info.seconds > MAX_AUDIO_SECONDS + 5:
         raise TranscriptionError('Recordings can be 10 minutes at most.', 413)
@@ -224,12 +231,18 @@ def check_audio(audio: bytes) -> WavInfo | None:
 
 # ------------------------------------------------------------------ providers
 
+def _normalize_mime(mime: str | None) -> str:
+    return (mime or '').split(';', 1)[0].strip().lower() or 'audio/wav'
+
+
 def _extension(mime: str) -> str:
-    mime = (mime or '').split(';')[0].strip().lower()
+    mime = (mime or '').split(';', 1)[0].strip().lower()
     return {
         'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/wave': 'wav',
         'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/mpeg': 'mp3',
         'audio/mp4': 'm4a', 'audio/m4a': 'm4a', 'audio/x-m4a': 'm4a',
+        'audio/mp3': 'mp3', 'audio/flac': 'flac', 'audio/x-flac': 'flac', 'audio/aac': 'aac',
+        'audio/opus': 'ogg', 'video/webm': 'webm', 'video/mp4': 'm4a',
     }.get(mime, 'wav')
 
 
@@ -419,10 +432,12 @@ async def transcribe(
     api_key: str,
     language: str | None = None,
     hints: list[str] | None = None,
+    compressed_cap: int = MAX_COMPRESSED_AUDIO_BYTES,
 ) -> str:
     """Turn a recording into text with ``provider``. Raises TranscriptionError."""
+    mime = _normalize_mime(mime)
     return ' '.join((await _run(audio, mime=mime, provider=provider, model=model, api_key=api_key,
-                                language=language, hints=hints)).split())
+                                language=language, hints=hints, compressed_cap=compressed_cap)).split())
 
 
 SPEAKER_PROVIDERS = ('google', 'deepgram', 'fish')
@@ -433,6 +448,7 @@ async def transcribe_speakers(audio: bytes, *, mime: str, provider: str, model: 
                               language: str | None = None, hints: list[str] | None = None) -> str:
     """Text with a 'Speaker N:' line per turn. Raises TranscriptionError,
     also for a provider that can't tell speakers apart."""
+    mime = _normalize_mime(mime)
     if provider not in SPEAKER_PROVIDERS:
         label = VOICE_PROVIDERS[provider].label if provider in VOICE_PROVIDERS else provider
         raise TranscriptionError(f"{label} can't tell speakers apart.", 400)
@@ -442,13 +458,15 @@ async def transcribe_speakers(audio: bytes, *, mime: str, provider: str, model: 
 
 
 async def _run(audio: bytes, *, mime: str, provider: str, model: str, api_key: str, language: str | None,
-               hints: list[str] | None, speakers: bool = False) -> str:
+               hints: list[str] | None, speakers: bool = False,
+               compressed_cap: int = MAX_COMPRESSED_AUDIO_BYTES) -> str:
+    mime = _normalize_mime(mime)
     if provider not in VOICE_PROVIDERS:
         raise TranscriptionError(f"Unknown voice provider '{provider}'.", 400)
     if not api_key:
         label = VOICE_PROVIDERS[provider].label
         raise TranscriptionError(f'No {label} API key. Add one under Settings, Voice input.', 400)
-    info = check_audio(audio)
+    info = check_audio(audio, compressed_cap=compressed_cap)
     model = model or VOICE_PROVIDERS[provider].default_model
     language = (language or '').strip().lower()[:12] or None
     words = hint_text(hints)
@@ -473,7 +491,7 @@ async def _run(audio: bytes, *, mime: str, provider: str, model: str, api_key: s
 
 
 __all__ = [
-    'MAX_AUDIO_BYTES', 'MAX_AUDIO_SECONDS', 'VOICE_PROVIDERS', 'TranscriptionError',
+    'MAX_AUDIO_BYTES', 'MAX_AUDIO_SECONDS', 'MAX_COMPRESSED_AUDIO_BYTES', 'VOICE_PROVIDERS', 'TranscriptionError',
     'SPEAKER_PROVIDERS', 'VoiceProvider', 'check_audio', 'hint_text', 'parse_wav', 'server_key', 'split_wav',
     'transcribe', 'transcribe_speakers',
 ]

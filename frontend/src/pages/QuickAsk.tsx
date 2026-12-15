@@ -185,8 +185,10 @@ export default function QuickAsk() {
     vad.current = null;
     heard.current = false;
     idleMs.current = 0;
-    void voice.start();
-  }, [effectiveMode, shown, paused, busy, stopping, voice]);
+    // Keyed on state, not the voice object (new every render), so one idle
+    // spell starts the mic once; status turns 'starting' right away.
+    void voiceRef.current.start();
+  }, [effectiveMode, shown, paused, busy, stopping, voice.status, voice.error, voice.needsSetup]);
 
   // A voice error (mic blocked, nothing heard, transcription failed) stops listening until a tap.
   useEffect(() => {
@@ -255,6 +257,7 @@ export default function QuickAsk() {
       setShown(true);
       setPaused(false);
       voiceRef.current.dismiss();
+      void voiceRef.current.refreshSettings?.();
       if (readQuickAskMode() === 'keyboard') {
         inputRef.current?.focus();
         inputRef.current?.select();
@@ -265,7 +268,10 @@ export default function QuickAsk() {
       voiceRef.current.cancel();
     }).then((fn) => stops.push(fn));
     // The open event can be missed while the page is (re)loading; focus means it's up.
-    const onFocus = () => setShown(true);
+    const onFocus = () => {
+      setShown(true);
+      void voiceRef.current.refreshSettings?.();
+    };
     // The desktop hides quick ask when it loses focus; never keep listening then.
     const onBlur = () => {
       if (!isDesktop()) return;

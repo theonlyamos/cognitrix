@@ -65,6 +65,10 @@ interface ChatMessageRowProps {
   /** Tool call ids (comma separated) whose card a later one in the same turn replaces: a page
    *  published again, or a page in the person's browser looked at again. */
   supersededCards?: string;
+  /** Whether a local file link in a reply can be opened directly in the Changes panel. */
+  canOpenFile?: (path: string) => boolean;
+  /** Opens a changed file's diff in the Changes panel. */
+  onOpenFile?: (path: string) => void;
 }
 
 /** The person's words, with any quoted reply text shown as a quote above them. */
@@ -147,6 +151,8 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   onPlaybook,
   onNextStep,
   supersededCards,
+  canOpenFile,
+  onOpenFile,
 }: ChatMessageRowProps) {
   if (message.role === 'tool') {
     if (!message.tools?.length) return null;
@@ -316,7 +322,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
             {reasoning && <ThinkingBlock text={reasoning} live={false} ms={message.thinkingMs} />}
             <div className="md break-words" data-reply-source="">
               <Suspense fallback={<div className="whitespace-pre-wrap break-words leading-relaxed">{reply}</div>}>
-                <MarkdownMessage content={step ? step.rest : reply} />
+                <MarkdownMessage content={step ? step.rest : reply} canOpenFile={canOpenFile} onOpenFile={onOpenFile} />
               </Suspense>
             </div>
           </>

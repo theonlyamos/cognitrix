@@ -17,6 +17,7 @@ vi.mock('./XtermView', () => ({
     xterm.props.push(props);
     useImperativeHandle(ref, () => ({
       send: (d: string) => xterm.sent.push(d), focus: () => undefined, selection: () => '', clearSelection: () => undefined,
+      findNext: () => false, findPrevious: () => false, clearSearch: () => undefined,
     }));
     return <div data-testid={props.readOnly ? 'job-view' : 'term-view'} data-visible={String(props.visible)} />;
   }),

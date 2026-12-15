@@ -42,7 +42,7 @@ import secrets
 import time
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlencode, urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 import httpx
 
@@ -686,23 +686,38 @@ async def mark_needs_reauth(row: Any, reason: str = 'expired') -> None:
     """Record that the sign-in stopped working and tell the owner, once."""
     from cognitrix.models.mcp_server import MCPServer
 
-    if (getattr(row, 'status', None) or '') == 'needs_reauth':
+    if not getattr(row, 'id', None):
         return
-    await MCPServer.update_one({'id': row.id}, {'status': 'needs_reauth'})
+    current = await MCPServer.get(row.id)
+    if current is None:
+        return  # Removed meanwhile: nothing to mark, nobody to tell.
+    if not getattr(current, 'enabled', True):
+        return
+    status = getattr(current, 'status', None)
+    if (status or '') == 'needs_reauth':
+        return
+    # Compare-and-set: only the call that flips a still-enabled row alerts, so
+    # concurrent refresh failures (or a disable racing this) can't double-alert.
+    cond: dict[str, Any] = {'id': current.id, 'enabled': True}
+    if status is not None:
+        cond['status'] = status
+    if await MCPServer.update_one(cond, {'status': 'needs_reauth'}) != 1:
+        return
     row.status = 'needs_reauth'
-    await _disconnect(str(row.id))
-    if not row.owner_id:
+    await _disconnect(str(current.id))
+    if not current.owner_id:
         return
-    name = app_name(row)
+    name = app_name(current)
     try:
         from cognitrix.tasks.automation import create_notification
 
+        link = f'{APPS_PAGE}?server={quote(str(current.id), safe="")}' if getattr(current, 'id', None) else APPS_PAGE
         await create_notification(
-            str(row.owner_id),
+            str(current.owner_id),
             f'Reconnect {name}',
             f'The sign-in for {name} {"was revoked" if reason == "revoked" else "expired"}. '
             f'Agents can’t use {name} until you reconnect it.',
-            link=APPS_PAGE,
+            link=link,
         )
     except Exception:
         logger.exception('Could not add the reconnect alert for %s', name)
@@ -772,19 +787,33 @@ async def access_token(row: Any) -> str:
     """
     from cognitrix.models.mcp_server import MCPServer
 
-    if (getattr(row, 'status', None) or '') == 'needs_reauth':
-        raise ReconnectNeeded(app_name(row))
-    data = load(row)
+    current = row
+    if getattr(row, 'id', None):
+        current = await MCPServer.get(row.id)
+        if current is None:
+            # Removed meanwhile: never fall back to the stale copy.
+            raise ReconnectNeeded(app_name(row), 'disabled')
+    if not getattr(current, 'enabled', True):
+        raise ReconnectNeeded(app_name(current), 'disabled')
+    if (getattr(current, 'status', None) or '') == 'needs_reauth':
+        raise ReconnectNeeded(app_name(current))
+    data = load(current)
     tokens = data.get('tokens') or {}
     if not tokens.get('access_token'):
-        raise ReconnectNeeded(app_name(row), 'never')
+        raise ReconnectNeeded(app_name(current), 'never')
     if not _stale(tokens):
         return str(tokens['access_token'])
 
-    lock = _refresh_locks.setdefault(str(row.id), asyncio.Lock())
+    lock = _refresh_locks.setdefault(str(current.id), asyncio.Lock())
     async with lock:
-        # Another call (or process) may have refreshed it meanwhile.
-        fresh = await MCPServer.get(row.id) or row
+        # Another call (or process) may have refreshed or disabled it meanwhile.
+        fresh = await MCPServer.get(current.id)
+        if fresh is None:
+            raise ReconnectNeeded(app_name(current), 'disabled')
+        if not getattr(fresh, 'enabled', True):
+            raise ReconnectNeeded(app_name(fresh), 'disabled')
+        if (getattr(fresh, 'status', None) or '') == 'needs_reauth':
+            raise ReconnectNeeded(app_name(fresh))
         data = load(fresh)
         tokens = data.get('tokens') or {}
         if tokens.get('access_token') and not _stale(tokens):
@@ -794,12 +823,14 @@ async def access_token(row: Any) -> str:
         except ReconnectNeeded as exc:
             # A worker in another process may have used a rotating refresh
             # token first; its new token is in the database.
-            latest = await MCPServer.get(row.id)
-            latest_tokens = load(latest).get('tokens') or {} if latest else {}
+            latest = await MCPServer.get(current.id)
+            if latest is None or not getattr(latest, 'enabled', True):
+                raise ReconnectNeeded(app_name(latest or fresh), 'disabled') from exc
+            latest_tokens = load(latest).get('tokens') or {}
             if latest_tokens.get('access_token') and not _stale(latest_tokens):
                 return str(latest_tokens['access_token'])
             if exc.reason != 'setup':
-                await mark_needs_reauth(fresh)
+                await mark_needs_reauth(latest)
             raise
         return str(data['tokens']['access_token'])
 

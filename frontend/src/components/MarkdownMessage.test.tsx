@@ -139,4 +139,88 @@ describe('MarkdownMessage file links', () => {
     renderMd('[x](javascript:alert(1))');
     expect(screen.getByText('x').closest('a')?.getAttribute('href') ?? '').toBe('');
   });
+
+  it('opens changed files on click and exposes a secondary copy button', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    setClipboard({ writeText });
+    const onOpenFile = vi.fn();
+    render(
+      <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <MarkdownMessage
+          content="[Home.tsx](file:///repo/src/pages/Home.tsx#L10)"
+          canOpenFile={(p) => p.endsWith('Home.tsx')}
+          onOpenFile={onOpenFile}
+        />
+      </MemoryRouter>,
+    );
+
+    const openBtn = screen.getByRole('button', { name: 'Home.tsx' });
+    expect(openBtn).toHaveAttribute('title', 'Open diff: /repo/src/pages/Home.tsx');
+    fireEvent.click(openBtn);
+    expect(onOpenFile).toHaveBeenCalledWith('/repo/src/pages/Home.tsx');
+    expect(writeText).not.toHaveBeenCalled();
+
+    const copyBtn = screen.getByRole('button', { name: 'Copy path /repo/src/pages/Home.tsx' });
+    fireEvent.click(copyBtn);
+    expect(writeText).toHaveBeenCalledWith('/repo/src/pages/Home.tsx');
+    expect(await screen.findByText('copied')).toBeTruthy();
+  });
+
+  it('falls back to copy-on-click when canOpenFile returns false', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    setClipboard({ writeText });
+    const onOpenFile = vi.fn();
+    render(
+      <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <MarkdownMessage
+          content="[README.md](file:///repo/README.md)"
+          canOpenFile={() => false}
+          onOpenFile={onOpenFile}
+        />
+      </MemoryRouter>,
+    );
+
+    const btn = screen.getByRole('button', { name: 'README.md' });
+    expect(btn).toHaveAttribute('title', '/repo/README.md');
+    expect(screen.queryByRole('button', { name: /copy path/i })).toBeNull();
+    fireEvent.click(btn);
+    expect(onOpenFile).not.toHaveBeenCalled();
+    expect(writeText).toHaveBeenCalledWith('/repo/README.md');
+    expect(await screen.findByText('copied')).toBeTruthy();
+  });
+  it('opens relative and POSIX path links that match a changed file', () => {
+    const onOpenFile = vi.fn();
+    render(
+      <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <MarkdownMessage
+          content={'[app](src/app.ts#L3) and [abs](/repo/src/app.ts) and [task](/tasks/1)'}
+          canOpenFile={(p) => p.includes('app.ts')}
+          onOpenFile={onOpenFile}
+        />
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'app' }));
+    expect(onOpenFile).toHaveBeenCalledWith('src/app.ts#L3');
+    fireEvent.click(screen.getByRole('button', { name: 'abs' }));
+    expect(onOpenFile).toHaveBeenCalledWith('/repo/src/app.ts');
+    expect(screen.getByRole('link', { name: 'task' })).toHaveAttribute('href', '/tasks/1');
+  });
+
+  it('clears the copied-feedback timer on unmount', async () => {
+    vi.useFakeTimers();
+    try {
+      setClipboard({ writeText: vi.fn().mockResolvedValue(undefined) });
+      const { unmount } = render(
+        <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+          <MarkdownMessage content="[README.md](file:///repo/README.md)" />
+        </MemoryRouter>,
+      );
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'README.md' })); });
+      expect(vi.getTimerCount()).toBe(1);
+      unmount();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
