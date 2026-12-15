@@ -54,11 +54,13 @@ def _clean_state(monkeypatch):
     _prune_stale_resume_tasks()
     chat_runs._RUNS.clear()
     resume._TRACKED.clear()
+    resume._DELIVERING.clear()
     monkeypatch.setattr(resume, '_SHUTTING_DOWN', False)
     yield
     _prune_stale_resume_tasks()
     chat_runs._RUNS.clear()
     resume._TRACKED.clear()
+    resume._DELIVERING.clear()
 
 
 async def test_handoff_persists_recovery_metadata_and_tracks_agent_lease(tmp_path, monkeypatch):
@@ -163,7 +165,7 @@ async def test_handoff_persists_recovery_metadata_and_tracks_agent_lease(tmp_pat
 async def test_resume_call_agent_handoff_restores_depth_timeout_and_delivers_report(tmp_path, monkeypatch):
     from cognitrix.sessions import agent_chats
     from cognitrix.sessions.base import Session
-    from cognitrix.tools.misc import HANDOFF_TURN_SECONDS, _CALL_AGENT_DEPTH
+    from cognitrix.tools.misc import _CALL_AGENT_DEPTH, HANDOFF_TURN_SECONDS
 
     await _init_db(tmp_path)
     helper_agent = SimpleNamespace(id='agent-2', name='Researcher', tools=[])
@@ -611,6 +613,7 @@ async def test_resume_medium_guards_kind_caller_limit_drop_and_deferred_lease_en
     )
     await drop_lease.save()
     assert await resume.resume(drop_lease) is False
+    await _settle()  # the report is delivered in the background
     assert len(delivered) == 1
     assert delivered[0]['parent_id'] == str(parent_chat.id)
     assert delivered[0]['caller_limit'] == 'channel:from-lease'
@@ -673,7 +676,7 @@ async def test_resume_medium_guards_kind_caller_limit_drop_and_deferred_lease_en
 
     # While report delivery is waiting, the new lease must still be 'running'.
     leases = await resume.ChatTurnLease.find({'session_id': str(deferred_chat.id)})
-    new_leases = [l for l in leases if l.id != agent_lease.id]
+    new_leases = [row for row in leases if row.id != agent_lease.id]
     assert len(new_leases) == 1
     assert new_leases[0].status == 'running'
     assert delivered[0]['caller_limit'] == 'channel:override'
@@ -701,7 +704,219 @@ async def test_resume_medium_guards_kind_caller_limit_drop_and_deferred_lease_en
     )
     await post_save_lease.save()
     assert await resume.resume(post_save_lease) is False
+    await _settle()
     assert len(delivered) == 1
     assert 'Finished payload.' in delivered[0]['text']
     assert delivered[0]['caller_limit'] == 'channel:post-save'
     assert (await resume.ChatTurnLease.get(post_save_lease.id)).status == 'ended'
+
+
+async def _handoff_lease(parent_chat, chat, *, prompt='Compare vendors', history_len=None, **started_by):
+    from cognitrix.sessions.base import Session
+
+    helper_chat = Session(
+        agent_id='agent-2',
+        user_id='user-1',
+        started_by={
+            'via': 'call_agent', 'report_back': True, 'handoff': True,
+            'caller_agent_id': 'agent-1', 'session_id': str(parent_chat.id), 'call_depth': 1,
+            **started_by,
+        },
+        chat=chat,
+    )
+    await helper_chat.save()
+    now = datetime.now(UTC)
+    lease = resume.ChatTurnLease(
+        user_id='user-1', agent_id='agent-2', session_id=str(helper_chat.id), run_id=f'old-{helper_chat.id}',
+        kind='agent', owner='old-engine', status='resuming',
+        heartbeat_at=resume._iso(now - timedelta(seconds=600)),
+        started_at=resume._iso(now - timedelta(seconds=60)), resumes=0, prompt=prompt,
+        history_len=history_len,
+    )
+    await lease.save()
+    return helper_chat, lease
+
+
+def _helper_world(monkeypatch):
+    from cognitrix.sessions import agent_chats
+    from cognitrix.sessions.base import Session
+
+    helper_agent = SimpleNamespace(id='agent-2', name='Researcher', tools=[])
+
+    async def find(_user, *, agent_id=None, name=None):
+        return helper_agent if agent_id == 'agent-2' else None
+
+    monkeypatch.setattr('cognitrix.agents.access.find_visible_agent', find)
+    turns, delivered = [], []
+
+    async def fake_turn(self, message, agent, *args, **kwargs):
+        turns.append(message)
+        self.chat = [
+            *self.chat,
+            *([{'role': 'user', 'type': 'text', 'content': message}] if isinstance(message, str) else []),
+            {'role': 'assistant', 'type': 'text', 'content': 'Fresh answer.'},
+            {'role': 'system', 'type': 'turn_timing', 'content': 'Took 1s'},
+        ]
+        await Session.update_one({'id': str(self.id)}, {'chat': self.chat})
+
+    async def fake_deliver(user_key, parent_agent_id, parent_id, text, **kwargs):
+        delivered.append(text)
+        return 'started'
+
+    monkeypatch.setattr(Session, '__call__', fake_turn)
+    monkeypatch.setattr(agent_chats, 'deliver_report', fake_deliver)
+    return turns, delivered
+
+
+@pytest.mark.parametrize('history, baseline', [
+    ([], 0),  # crashed before the first checkpoint of a new chat
+    ([  # a follow-up turn: only the previous turn is saved
+        {'role': 'User', 'type': 'text', 'content': 'First job'},
+        {'role': 'assistant', 'type': 'text', 'content': 'Old answer.'},
+        {'role': 'system', 'type': 'turn_timing', 'content': 'Took 1s'},
+    ], 3),
+])
+async def test_pre_checkpoint_crash_reruns_the_request_instead_of_a_false_completion(
+        tmp_path, monkeypatch, history, baseline):
+    await _init_db(tmp_path)
+    turns, delivered = _helper_world(monkeypatch)
+    parent_chat = await _owned_session('user-1', 'agent-1')
+    _, lease = await _handoff_lease(parent_chat, history, prompt='Compare vendors', history_len=baseline)
+
+    assert await resume.resume(lease) is True
+    await _settle()
+
+    # Re-run with the request itself (it was never saved), not ContinueTurn.
+    assert turns == ['Compare vendors']
+    assert len(delivered) == 1
+    assert 'Fresh answer.' in delivered[0]
+    assert 'Old answer.' not in delivered[0] and '(no answer)' not in delivered[0]
+    assert (await resume.ChatTurnLease.get(lease.id)).status == 'resumed'
+
+
+async def test_pre_checkpoint_crash_without_a_prompt_reports_an_error(tmp_path, monkeypatch):
+    await _init_db(tmp_path)
+    turns, delivered = _helper_world(monkeypatch)
+    parent_chat = await _owned_session('user-1', 'agent-1')
+    _, lease = await _handoff_lease(parent_chat, [], prompt='', history_len=0)
+
+    assert await resume.resume(lease) is False
+    await _settle()
+
+    assert turns == []
+    assert len(delivered) == 1
+    assert 'failed' in delivered[0]
+    assert (await resume.ChatTurnLease.get(lease.id)).status == 'dropped'
+
+
+async def test_report_delivery_runs_in_background_and_keeps_the_lease_fresh(tmp_path, monkeypatch):
+    from cognitrix.sessions import agent_chats
+
+    await _init_db(tmp_path)
+    _helper_world(monkeypatch)
+    release = asyncio.Event()
+    delivered = []
+
+    async def busy_caller(user_key, parent_agent_id, parent_id, text, **kwargs):
+        delivered.append(text)
+        await release.wait()  # the caller chat stays busy
+        return 'started'
+
+    monkeypatch.setattr(agent_chats, 'deliver_report', busy_caller)
+    parent_chat = await _owned_session('user-1', 'agent-1')
+    chat = [
+        {'role': 'User', 'type': 'text', 'content': 'Compare vendors'},
+        {'role': 'assistant', 'type': 'text', 'content': 'Saved answer.'},
+        {'role': 'system', 'type': 'turn_timing', 'content': 'Took 1s'},
+    ]
+    _, lease = await _handoff_lease(parent_chat, chat, history_len=0)
+
+    # recover_pass (and so heartbeat) is not held up by a busy caller chat.
+    assert await asyncio.wait_for(resume.resume(lease), timeout=1.0) is False
+    for _ in range(100):
+        if delivered:
+            break
+        await asyncio.sleep(0.01)
+    assert len(delivered) == 1 and 'Saved answer.' in delivered[0]
+
+    # While delivery waits, heartbeat keeps the claimed lease fresh and ours.
+    await resume.heartbeat()
+    row = await resume.ChatTurnLease.get(lease.id)
+    assert row.status == 'resuming'
+    assert row.owner == resume.OWNER
+    assert not resume._abandoned(row, datetime.now(UTC))
+    assert resume._parse(row.heartbeat_at) > datetime.now(UTC) - timedelta(seconds=10)
+
+    release.set()
+    await _settle()
+    assert (await resume.ChatTurnLease.get(lease.id)).status == 'ended'
+    assert not resume._DELIVERING
+
+
+async def test_shutdown_during_background_delivery_leaves_the_lease_open(tmp_path, monkeypatch):
+    from cognitrix.sessions import agent_chats
+
+    await _init_db(tmp_path)
+    _helper_world(monkeypatch)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def busy_caller(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return 'dropped'
+
+    monkeypatch.setattr(agent_chats, 'deliver_report', busy_caller)
+    parent_chat = await _owned_session('user-1', 'agent-1')
+    chat = [
+        {'role': 'User', 'type': 'text', 'content': 'Compare vendors'},
+        {'role': 'assistant', 'type': 'text', 'content': 'Saved answer.'},
+    ]
+    _, lease = await _handoff_lease(parent_chat, chat, history_len=0)
+
+    assert await resume.resume(lease) is False
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    resume.shutting_down()
+    release.set()
+    await _settle()
+
+    # Not closed: the next engine claims it and delivers the report again.
+    assert (await resume.ChatTurnLease.get(lease.id)).status == 'resuming'
+
+
+@pytest.mark.parametrize('recorded, desktop, expected', [
+    (None, '1', 'deny'),  # nothing recorded: no shell access, even on desktop
+    ('bogus', '1', 'deny'),
+    ('trusted_local', '0', 'deny'),  # this engine would not grant it
+    ('trusted_local', '1', 'trusted_local'),
+])
+async def test_resumed_handoff_host_process_mode_fails_closed(tmp_path, monkeypatch, recorded, desktop, expected):
+    from cognitrix.sessions import agent_chats
+
+    await _init_db(tmp_path)
+    _helper_world(monkeypatch)
+    monkeypatch.setenv('COGNITRIX_DESKTOP', desktop)
+    seen = []
+
+    def capture_bg(*args, **kwargs):
+        seen.append(kwargs.get('tool_context'))
+        return SimpleNamespace(run_id='r-mode', user_key='user-1', agent_id='agent-2', session_id=str(args[2].id),
+                               started_at='', caller_limit='', swarm_id='', running=False, on_finish=[],
+                               started_by_agent=False, history_len=0)
+
+    monkeypatch.setattr(agent_chats, 'run_in_background', capture_bg)
+    parent_chat = await _owned_session('user-1', 'agent-1')
+    extra = {} if recorded is None else {'host_process_mode': recorded}
+    _, lease = await _handoff_lease(parent_chat, [{'role': 'User', 'type': 'text', 'content': 'Go'}], **extra)
+
+    assert await resume.resume(lease) is True
+    assert seen[0] is not None
+    assert seen[0].host_process_mode.value == expected
+
+
+def test_can_recover_handoff_rejects_unsaved_folder_limits():
+    from cognitrix.tools.misc import _can_recover_handoff
+
+    assert _can_recover_handoff(ToolExecutionContext(user_id='u')) is True
+    assert _can_recover_handoff(SimpleNamespace(extra_dirs=('/tmp/x',))) is False
+    assert _can_recover_handoff(SimpleNamespace(workdirs=['/w'])) is False
+    assert _can_recover_handoff(SimpleNamespace(extra_dirs=())) is True
