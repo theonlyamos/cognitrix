@@ -1662,6 +1662,7 @@ async def _helper_chat(authority, agent, parent, folders: tuple[Any, ...] = ()):
     from cognitrix.sessions import agent_chats  # noqa: WPS433
     from cognitrix.sessions.base import Session  # noqa: WPS433
     from cognitrix.tools.chats import (  # noqa: WPS433
+        _browser_of,
         _computer_of,
         _project_of,
         _sandbox_switch,
@@ -1679,13 +1680,14 @@ async def _helper_chat(authority, agent, parent, folders: tuple[Any, ...] = ()):
         'depth': agent_chats.depth_of(current) + 1 if current is not None else 1,
         'report_back': False,
         'via': 'call_agent',
-        **_work_as(authority),
+        **_work_as(authority, current, agent),
+        **_browser_of(authority),
     }
     return await agent_chats.create_chat(
         str(authority.user_id), agent, started_by,
         folders=_shared_folders(current, authority) if folders else None,
         computer=_computer_of(current, authority), project_id=_project_of(current),
-        extra=_sandbox_switch(current, authority, parent))
+        extra=_sandbox_switch(current, authority, parent, agent))
 
 
 # How long Call Agent waits by default, and at most, before it gives up on
@@ -1790,7 +1792,7 @@ def _start_handoff(authority, agent, saved, current, task: str, child_context, d
 @tool(category='system', occupies_execution_slot=False)
 async def call_agent(name: str, task: str, mode: str = 'wait', wait_minutes: int = CALL_AGENT_WAIT_MINUTES,
                      share_folders: list[str] | None = None, *, interface: str = 'task', parent=None):
-    """Give a job to another agent. It works where you work, with the same access you have: the same working folders (it can change files and run commands there like you), the same project, and the same sandbox or computer. Its risky actions still ask the person. Pick the mode by how long the job takes. mode 'wait' (default): the answer is this tool's result; use it for quick asks you need before you can go on, like a lookup, a short question, a second opinion or a quick review. mode 'handoff': returns at once while the agent works in the background, and its answer arrives in this chat as a new message when it is done; use it for anything that takes more than a few minutes (research, a long document, a big review) or to run several jobs at the same time. After a hand-off, carry on with other work, or tell the person what is running and end your turn; don't wait or poll for it.
+    """Give a job to another agent. It works where you work, with the same access you have: the same working folders (it can change files and run commands there like you), the same project, and the same sandbox, computer or linked browser. Its risky actions still ask the person. Pick the mode by how long the job takes. mode 'wait' (default): the answer is this tool's result; use it for quick asks you need before you can go on, like a lookup, a short question, a second opinion or a quick review. mode 'handoff': returns at once while the agent works in the background, and its answer arrives in this chat as a new message when it is done; use it for anything that takes more than a few minutes (research, a long document, a big review) or to run several jobs at the same time. After a hand-off, carry on with other work, or tell the person what is running and end your turn; don't wait or poll for it.
 
     Args:
         name (str): Name of the agent to call
@@ -1908,11 +1910,18 @@ async def call_agent(name: str, task: str, mode: str = 'wait', wait_minutes: int
 
         async def run_helper():
             if saved is None:
-                from cognitrix.tools.chats import _work_as  # noqa: WPS433
+                from cognitrix.tools.chats import _browser_of, _sandbox_chosen, _work_as  # noqa: WPS433
 
-                shared_work = _work_as(authority)
+                try:
+                    calling = await Session.get(authority.session_id) if authority.session_id else None
+                except Exception:
+                    calling = None
+                shared_work = {**_work_as(authority, calling, agent), **_browser_of(authority)}
+                # An "on my computer" agent goes to the sandbox only when the caller chose it.
+                switch = ({'run_in_sandbox': True} if getattr(agent, 'code_on_my_computer', False)
+                          and authority.sandbox and _sandbox_chosen(calling, authority) else {})
                 session = Session(agent_id=str(agent.id), user_id=authority.user_id,
-                                  **({'started_by': shared_work} if shared_work else {}))
+                                  **switch, **({'started_by': shared_work} if shared_work else {}))
                 await session(
                     task,
                     agent,

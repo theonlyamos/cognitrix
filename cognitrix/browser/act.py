@@ -23,6 +23,7 @@ the person is asked.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -40,6 +41,22 @@ TAB_CATEGORY = 'browser_tab'
 CALL_TIMEOUT_S = 90.0
 MAX_SITES = 200
 _PENDING_TTL_S = 600.0
+# How many agents' calls one linked browser runs at the same time. More wait their
+# turn: a swarm of workers that all browse there would otherwise flood the
+# person's browser (and the extension's one connection) with tabs and clicks at once.
+BROWSER_CALLS_AT_ONCE = 3
+# device id -> (event loop, its semaphore). A semaphore belongs to one event loop.
+_browser_slots: dict[str, tuple[Any, asyncio.Semaphore]] = {}
+
+
+def browser_slot(device_id: Any) -> asyncio.Semaphore:
+    """The calls-at-once limit of one linked browser (``BROWSER_CALLS_AT_ONCE``)."""
+    loop = asyncio.get_running_loop()
+    held = _browser_slots.get(str(device_id))
+    if held is None or held[0] is not loop:
+        held = (loop, asyncio.Semaphore(BROWSER_CALLS_AT_ONCE))
+        _browser_slots[str(device_id)] = held
+    return held[1]
 
 # turn key -> what that running turn works with: {'owner', 'device', 'agent', 'sites', 'turn'}.
 # A chat has one turn at a time, keyed by the chat. A task run can have several steps at
@@ -511,14 +528,17 @@ async def run_in_browser(tool_name: str, params: dict[str, Any]) -> str | None:
         return _refused('stopped', '', name, tool_name)
     from cognitrix.tasks import evidence
     try:
-        text, images, effect = await hub.call_effect(
-            device_id, tool_name, args, power=ACT,
-            ctx={'session_id': session_id, 'agent_id': ctx.agent_id, 'agent': turn.get('agent') or 'Agent',
-                 'sites': _own_sites(turn), 'commit_ok': approved,
-                 'commit_step': step if approved else '', 'turn': turn.get('turn') or '',
-                 'script_ok': script_ok,
-                 'coords_normalized': _coords_normalized()},
-            timeout=CALL_TIMEOUT_S)
+        async with browser_slot(device_id):
+            if turn.get('stopped'):  # stopped while it waited for its turn
+                return _refused('stopped', '', name, tool_name)
+            text, images, effect = await hub.call_effect(
+                device_id, tool_name, args, power=ACT,
+                ctx={'session_id': session_id, 'agent_id': ctx.agent_id, 'agent': turn.get('agent') or 'Agent',
+                     'sites': _own_sites(turn), 'commit_ok': approved,
+                     'commit_step': step if approved else '', 'turn': turn.get('turn') or '',
+                     'script_ok': script_ok,
+                     'coords_normalized': _coords_normalized()},
+                timeout=CALL_TIMEOUT_S)
         if images:
             from cognitrix.tools.misc import queue_image
             for image in images:
@@ -698,12 +718,14 @@ async def usable_browsers(user_id: Any) -> list[dict[str, Any]]:
 
 
 def make_offer(owner: Any, agent_name: Any, sites: list[str], browsers: list[dict[str, Any]], *,
-               prefer: bool) -> dict[str, Any]:
+               prefer: bool, with_caller: bool = False) -> dict[str, Any]:
     """The person's browser a turn's window tools may go to. ``prefer``: it is the one
-    to browse in (no sandboxed computer, or the chat works on the person's own computer)."""
+    to browse in (no sandboxed computer, or the chat works on the person's own computer).
+    ``with_caller``: the agent that gave this one the job works in the first of them."""
     return {'owner': str(owner), 'agent': str(agent_name or 'Agent'), 'sites': list(sites or []),
             'browsers': [str(b['id']) for b in browsers if b.get('id')],
-            'names': [str(b.get('name') or 'a browser') for b in browsers], 'prefer': bool(prefer), 'key': ''}
+            'names': [str(b.get('name') or 'a browser') for b in browsers], 'prefer': bool(prefer),
+            'with_caller': bool(with_caller), 'key': ''}
 
 
 def enter_offer(offer: dict[str, Any] | None) -> Any:
@@ -818,6 +840,12 @@ async def switch_back(offer: dict[str, Any] | None) -> bool:
     return True
 
 
+CALLERS_BROWSER_GONE = (
+    "The agent that gave you this job was working in the person's own browser, but agents can't use that browser "
+    "right now (it is closed, paused or unlinked). If the job needs the person's own sign-ins or tabs, don't try it "
+    'elsewhere: say in your answer that the browser has to be open and not paused.')
+
+
 def offer_prompt(offer: dict[str, Any] | None) -> str:
     """What the agent is told about the person's browser."""
     if not offer or not offer.get('browsers'):
@@ -828,7 +856,13 @@ def offer_prompt(offer: dict[str, Any] | None) -> str:
             "computer='browser' to list_windows, open_app, look_at_window and the rest, and the tools stay in "
             'that browser for your next calls. Opening an app instead (open_app with an app name), or passing '
             "computer='agent' or computer='person', moves them out again, and so does the end of your reply.")
-    if offer.get('prefer'):
+    if offer.get('with_caller'):
+        when = (f"The agent that gave you this job works in {offer['names'][0]}, so that is the browser to use for it, "
+                'not the one on your own computer: open_app with a web address opens it there by itself. You get tabs '
+                "of your own: you can't see the tabs shared with the other agent, so open the address from the job. "
+                "If the job needs something that is only in the other agent's tab (a half-filled form, say), stop and "
+                'say so. Saved sign-ins are not typed there: if a site asks to sign in, report that the person has to.')
+    elif offer.get('prefer'):
         when = ("This chat works on the person's own computer, so their browser is the one to use: open_app with "
                 'a web address opens it there by itself, and you need no browser of your own. Use it whenever you '
                 'need a web page.')

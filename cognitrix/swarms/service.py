@@ -745,6 +745,9 @@ async def start_swarm(
             'too_many_workers',
             f'A swarm holds at most {limits["max_workers"]} workers; you asked for {len(specs)}. '
             'Split the job into fewer, larger parts.')
+    from cognitrix.tools.chats import _browser_of
+    from cognitrix.tools.utils import current_execution_context
+
     swarm = SwarmRun(
         user_id=str(user_key), session_id=str(session_id or ''), caller_limit=of_turn(ctx),
         agent_id=str(getattr(lead, 'id', '') or ''), agent_name=str(getattr(lead, 'name', '') or 'Lead'),
@@ -753,8 +756,10 @@ async def start_swarm(
         limits={k: limits[k] for k in ('concurrency', 'per_person', 'max_workers', 'token_budget')},
         task_id=str(task_id or ''), run_id=str(run_id or ''), step_index=step_index, started_at=now_iso(),
         project_id=str(project_id or ''), status='drafting' if planned and not inline else 'running',
-        target=await _lead_target(str(user_key), str(session_id or ''), sandbox=bool(sandbox),
-                                  work_as=_lead_work_folder(lead) if sandbox else ''),
+        target={**await _lead_target(str(user_key), str(session_id or ''), sandbox=bool(sandbox),
+                                     work_as=_lead_work_folder(lead) if sandbox else ''),
+                # The person's browser the lead works in, for workers that browse (not in a task run).
+                **(_browser_of(ctx or current_execution_context()) if not run_id else {})},
     )
     await swarm.save()
     folder = swarms_root() / str(swarm.id)
@@ -1038,7 +1043,7 @@ def _lead_work_folder(lead: Any) -> str:
 
 async def _lead_target(user_key: str, session_id: str, *, sandbox: bool, work_as: str = '') -> dict[str, Any]:
     """Where the lead chat works now, kept for every worker turn: its project,
-    its paired PC (never a linked browser) and whether code runs in the
+    its paired PC (a linked browser is kept beside it, see start) and whether code runs in the
     sandbox (the lead turn's own choice, so an explicit "this machine" stays)."""
     out: dict[str, Any] = {'sandbox': bool(sandbox)}
     if sandbox and work_as:
@@ -1744,6 +1749,7 @@ async def _start_worker(live: _Live, swarm: SwarmRun, worker: SwarmWorker,
         # Personal tools the lead gave this worker by name (swarms/tool_sets.py).
         'keep_tools': tool_sets.named_personal(worker.tools),
         **({'work_as': str(target['work_as'])} if target.get('work_as') else {}),
+        **({'browser': str(target['browser'])} if target.get('browser') else {}),
     }
     session = await agent_chats.create_chat(swarm.user_id, agent, started_by, folders=folders,
                                             caller_limit=await _caller_limit(swarm))
@@ -1751,6 +1757,11 @@ async def _start_worker(live: _Live, swarm: SwarmRun, worker: SwarmWorker,
     # Code runs where the lead's turn ran: an explicit "this machine" stays
     # so, instead of falling back to a project's shared sandbox.
     changes['run_in_sandbox'] = bool(swarm.sandbox)
+    if swarm.sandbox and getattr(agent, 'code_on_my_computer', False) \
+            and getattr(lead_session, 'run_in_sandbox', None) is not True:
+        # A worker set to work on the person's own computer (the Operator) goes to the
+        # sandbox only when the lead's chat chose it, not when it is there by default.
+        changes['run_in_sandbox'] = False
     project_id = swarm.project_id or str(target.get('project_id') or '')
     if project_id:
         # Workers of a chat in a project work in that project (the one the

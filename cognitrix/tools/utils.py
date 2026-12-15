@@ -66,7 +66,9 @@ class ToolExecutionContext:
     # the sandbox included.
     read_only: bool = False
     # A linked browser (cognitrix/browser/act.py): the id of the person's
-    # browser this turn's window tools work in. Not handed on to helper agents.
+    # browser this turn's window tools work in. Not handed on to helper agents:
+    # a helper's own turn is offered the same browser (tools/chats._browser_of)
+    # and starts a browser turn, with tabs, questions and Stop of its own.
     browser: str | None = None
 
     @property

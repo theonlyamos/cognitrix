@@ -1432,6 +1432,7 @@ class Session(Model):
             persist_history = save_history
         if compact_history is None:
             compact_history = persist_history
+        tool_context = self._own_computer_context(agent, tool_context)
         # The chat's model, before anything sized to it (compaction, budgets).
         try:
             from cognitrix.providers import chat_model as _chat_model
@@ -1804,6 +1805,7 @@ class Session(Model):
         # given the browser works there too, on the sites the browser always allows.
         turn_browser = None
         browser_turn = ''
+        browser_work_id = ''
         if self.computer and turn_device is None and interface in ('web', 'ws', 'task') \
                 and not getattr(tool_context, 'restricted', False) and not getattr(tool_context, 'sandbox', False):
             try:
@@ -1811,18 +1813,23 @@ class Session(Model):
                 turn_browser = await _browser_act.chat_browser(
                     self, getattr(tool_context, 'user_id', None) or self.user_id)
                 if turn_browser:
+                    import uuid as _uuid
                     from cognitrix.tools.base import ToolManager
                     have = {str(getattr(t, 'name', '')).lower() for t in agent.tools}
                     extra = [t for t in (ToolManager.get_by_name(n) for n in _browser_act.tool_keys())
                              if t is not None and t.name.lower() not in have]
                     if extra:
                         agent = agent.model_copy(update={'tools': [*agent.tools, *extra]})
+                    browser_work_id = (
+                        _browser_act.work_id(self) or _browser_act.work_id(tool_context) or _uuid.uuid4().hex
+                    )
                     browser_turn = _browser_act.begin_turn(
-                        _browser_act.work_id(self), turn_browser['id'], getattr(agent, 'name', ''),
+                        browser_work_id, turn_browser['id'], getattr(agent, 'name', ''),
                         _browser_act.chat_sites(getattr(self, 'granted_access', None)))
             except Exception:
                 logger.debug('Could not load the linked browser', exc_info=True)
                 turn_browser = None
+                browser_work_id = ''
         turn_sandbox = False if turn_device else self._turn_sandbox(agent, interface, tool_context)
         sandbox_for_prompt: Any = (
             (agent.id, getattr(tool_context, 'user_id', None) or self.user_id) if turn_sandbox else None)
@@ -1855,12 +1862,19 @@ class Session(Model):
                 # A helper of a chat that works in the sandbox works there
                 # with its caller's access, so it gets them too.
                 chosen = self._sandbox_chosen(agent) or bool(getattr(tool_context, 'sandbox', False))
-                wanted = ('bash', 'read', 'write', 'edit', 'glob', 'grep') if chosen else ()
+                # An agent set to work on the person's own computer keeps the
+                # tools it was given: no shell or file editing is added, and
+                # one that can't change files or run commands (the Operator,
+                # which only reads) gets none of the sandbox's code tools either.
+                own_computer = bool(getattr(agent, 'code_on_my_computer', False))
+                wanted = ('bash', 'read', 'write', 'edit', 'glob', 'grep') if chosen and not own_computer else ()
                 gives_shell = any(ToolManager.get_by_name(n) is not None and ToolManager.get_by_name(n).name.lower()
                                   not in have for n in wanted)
                 switch = () if gives_shell or getattr(tool_context, 'sandbox', False) else ('switch_computer_for_code',)
+                changes_files = bool(_code_tool_names(agent) - {'read', 'glob', 'grep'})
+                offered = () if own_computer and not changes_files else (*wanted, *SANDBOX_TOOL_NAMES, *switch)
                 extra = [
-                    t for t in (ToolManager.get_by_name(n) for n in (*wanted, *SANDBOX_TOOL_NAMES, *switch))
+                    t for t in (ToolManager.get_by_name(n) for n in offered)
                     if t is not None and t.name.lower() not in have
                 ]
                 if extra:
@@ -1906,14 +1920,32 @@ class Session(Model):
                     from cognitrix.browser import act as _browser_act
                     offer_user = getattr(tool_context, 'user_id', None) or self.user_id
                     browsers = await _browser_act.usable_browsers(offer_user)
+                    # A helper of a chat that worked in the person's browser carries on in that one.
+                    callers = str((getattr(self, 'started_by', None) or {}).get('browser') or '')
+                    browsers.sort(key=lambda b: str(b['id']) != callers)
+                    with_caller = bool(callers and browsers and str(browsers[0]['id']) == callers)
+                    if callers and not with_caller:
+                        # Another browser of theirs may be online, but the job was
+                        # meant for the caller's: none is offered in its place.
+                        browser_offer_note = _browser_act.CALLERS_BROWSER_GONE
+                        browsers = []
+                    # This chat's own Run in sandbox switch wins over the caller's browser.
+                    if self.run_in_sandbox is True:
+                        with_caller = False
                     if browsers:
+                        import uuid as _uuid
                         from cognitrix.common.sandbox_work import sandbox_choice
                         from cognitrix.tools.base import ToolManager
+                        browser_work_id = (
+                            _browser_act.work_id(self) or _browser_act.work_id(tool_context) or _uuid.uuid4().hex
+                        )
                         browser_offer = _browser_act.make_offer(
-                            _browser_act.work_id(self), getattr(agent, 'name', ''),
+                            browser_work_id, getattr(agent, 'name', ''),
                             _browser_act.chat_sites(getattr(self, 'granted_access', None)), browsers,
-                            prefer=not sandbox_choice(self.run_in_sandbox, agent)[0])
-                        browser_offer_note = _browser_act.offer_prompt(browser_offer)
+                            prefer=with_caller or not sandbox_choice(self.run_in_sandbox, agent)[0],
+                            with_caller=with_caller)
+                        browser_offer_note = '\n\n'.join(filter(None, (
+                            _browser_act.offer_prompt(browser_offer), browser_offer_note)))
                         # The rest of what a chat in the browser gets (Run Page Script, Show Screenshot).
                         # Not Request Access: sites need no asking, and it would let the agent ask for more.
                         extra = [t for t in (ToolManager.get_by_name(n) for n in _browser_act.tool_keys()
@@ -1924,6 +1956,7 @@ class Session(Model):
             except Exception:
                 logger.debug('Could not offer the linked browser', exc_info=True)
                 browser_offer, browser_offer_note = None, ''
+                browser_work_id = ''
 
         # Bash's background mode and the Coding Agent tool need the two
         # background helpers, and agents saved before Show Screenshot existed
@@ -2463,6 +2496,13 @@ class Session(Model):
                             if turn_browser and not bound_context.browser:
                                 import dataclasses as _dc
                                 bound_context = _dc.replace(bound_context, browser=turn_browser['id'])
+                            if (turn_browser or browser_offer) and browser_work_id and not bound_context.session_id \
+                                    and not bound_context.run_id and not browser_work_id.startswith('run:'):
+                                # An unsaved chat's browser turn gets an id of its own (browser_work_id):
+                                # the window tools must name the same one, or its tabs, Stop and
+                                # waiting steps are nobody's.
+                                import dataclasses as _dc
+                                bound_context = _dc.replace(bound_context, session_id=browser_work_id)
                             from cognitrix.common.folders import reset_grant_sink, set_grant_sink
                             grant_token = set_grant_sink(
                                 self._folder_grant_sink(turn_folders)
@@ -3129,6 +3169,12 @@ class Session(Model):
             if _browser_id and not getattr(bound, 'browser', None):
                 import dataclasses as _dc
                 bound = _dc.replace(bound, browser=_browser_id)
+            _browser_owner = str((browser_offer or {}).get('owner')
+                                 or (_browser_turn.split('#', 1)[0] if _browser_turn else ''))
+            if (_browser_id or browser_offer) and _browser_owner and not getattr(bound, 'session_id', None) \
+                    and not getattr(bound, 'run_id', None) and not _browser_owner.startswith('run:'):
+                import dataclasses as _dc
+                bound = _dc.replace(bound, session_id=_browser_owner)
             grant_token = set_grant_sink(
                 self._folder_grant_sink(turn_folders) if turn_folders and not inherited_folders else None
             )
@@ -3330,6 +3376,20 @@ class Session(Model):
             self.mark_saved('run_in_sandbox')
         except Exception:  # noqa: BLE001 - the turn's own result stands
             logger.debug('Could not keep the sandbox switch', exc_info=True)
+
+    def _own_computer_context(self, agent: 'Agent', tool_context: Any) -> Any:
+        """A helper's context without its caller's default sandbox, for an agent
+        set to work on the person's own computer (Agent.code_on_my_computer, the
+        Operator): a caller that is in the sandbox only by default doesn't move
+        it there. Only this chat's own switch does (Run in sandbox, saved by
+        tools/chats._sandbox_switch when the caller's chat chose the sandbox)."""
+        if not getattr(tool_context, 'sandbox', False) or not getattr(agent, 'code_on_my_computer', False) \
+                or self.run_in_sandbox is True:
+            return tool_context
+        import dataclasses
+        if not dataclasses.is_dataclass(tool_context):
+            return tool_context
+        return dataclasses.replace(tool_context, sandbox=False)
 
     def _sandbox_chosen(self, agent: 'Agent') -> bool:
         from cognitrix.common.sandbox_work import sandbox_choice
