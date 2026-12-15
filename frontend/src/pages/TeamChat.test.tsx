@@ -86,6 +86,22 @@ describe('TeamChat and the app sidebar', () => {
     expect(screen.getByText('Draft ready.')).toBeVisible();
   });
 
+  it('drops streamed words still waiting when the chat is left, so they never land in the next one', async () => {
+    renderTeamChat();
+    await screen.findByText('Draft the launch post');
+    act(() => {
+      stream.emit({ data: { type: 'group_speaker', name: 'Writer' } });
+      stream.emit({ data: { type: 'generate', content: 'First words. ' } });
+      // Arrives inside the grouping wait, so it is still waiting when the chat is left.
+      stream.emit({ data: { type: 'generate', content: 'Leftover words' } });
+    });
+    expect(screen.getByText(/First words\./)).toBeInTheDocument();
+    act(() => chatsEdited({ deletedId: 'tc1' }));
+    await waitFor(() => expect(screen.queryByText('Draft the launch post')).not.toBeInTheDocument());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 150)); });
+    expect(screen.queryByText(/Leftover words/)).not.toBeInTheDocument();
+  });
+
   it('leaves the chat on screen when the sidebar deletes it', async () => {
     renderTeamChat();
     expect(await screen.findByText('Draft the launch post')).toBeInTheDocument();

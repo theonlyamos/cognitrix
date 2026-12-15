@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { createElement } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import WhatsNew, { OPEN_WHATS_NEW_EVENT } from './WhatsNew';
@@ -12,6 +13,19 @@ vi.mock('@/lib/api', () => ({
   API_BASE: '/api/v1',
   errorMessage: (_e: unknown, fallback: string) => fallback,
 }));
+
+// The formatting code can be made to fail, as when its file cannot be loaded.
+const markdown = vi.hoisted(() => ({ broken: false }));
+vi.mock('@/components/MarkdownMessage', async (importOriginal) => {
+  const real = await importOriginal<typeof import('@/components/MarkdownMessage')>();
+  return {
+    ...real,
+    default: (props: Parameters<typeof real.default>[0]) => {
+      if (markdown.broken) throw new Error('Failed to fetch dynamically imported module');
+      return createElement(real.default, props);
+    },
+  };
+});
 
 const status = (over: Record<string, unknown> = {}) => ({
   version: '0.5.6',
@@ -38,6 +52,7 @@ describe("What's new window", () => {
     apiGet.mockReset();
     apiPost.mockReset();
     apiPost.mockResolvedValue({ data: {} });
+    markdown.broken = false;
   });
 
   it('stays hidden when there is nothing new', async () => {
@@ -47,13 +62,33 @@ describe("What's new window", () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
+  it('shows the notes as plain text when the formatting code cannot load', async () => {
+    markdown.broken = true;
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      apiGet.mockResolvedValue({ data: status() });
+      renderIt();
+      expect(await screen.findByRole('dialog', { name: 'Cognitrix was updated' })).toBeInTheDocument();
+      // Once the formatting code has failed (React reports it), the window is
+      // still there with the notes as typed.
+      await waitFor(() => expect(quiet).toHaveBeenCalled(), { timeout: 5000 });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
+      expect(screen.getByRole('dialog', { name: 'Cognitrix was updated' })).toBeInTheDocument();
+      expect(screen.getByText(/## Highlights\s+- Shiny new thing/)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Got it' })).toBeInTheDocument();
+    } finally {
+      quiet.mockRestore();
+    }
+  });
+
   it('shows every release since the last one seen and marks it seen on close', async () => {
     apiGet.mockResolvedValue({ data: status() });
     renderIt();
     expect(await screen.findByRole('dialog', { name: 'Cognitrix was updated' })).toBeInTheDocument();
     expect(screen.getByText(/everything new since 0\.5\.5/)).toBeInTheDocument();
-    expect(screen.getByText('Shiny new thing')).toBeInTheDocument();
-    expect(screen.getByText('Older thing')).toBeInTheDocument();
+    // The notes are formatted by a part that loads when they are first shown.
+    expect(await screen.findByText('Shiny new thing')).toBeInTheDocument();
+    expect(await screen.findByText('Older thing')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'All release notes' })).toHaveAttribute('href', status().releases_url);
 
     fireEvent.click(screen.getByRole('button', { name: 'Got it' }));

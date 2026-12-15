@@ -197,12 +197,12 @@ async def test_a_temporary_worker_runs_with_its_own_prompt_model_effort_and_tool
     worker = (await service.workers_of(sid))[0]
     assert worker.temporary and worker.agent_id == BOSS.id and worker.kind == 'extract'
     assert worker.model['model'] == 'gemini-3.5-flash-lite' and worker.model['picked'] == 'auto' and worker.effort == 'low'
-    assert worker.max_tokens == 60_000 and worker.status == 'done'
+    assert worker.max_tokens == 1_000_000 and worker.status == 'done'
     # Its own short prompt, not the lead's; only web tools; the picked model and effort.
     assert 'You compare vendor pricing pages' in seen['prompt'] and 'long lead prompt' not in seen['prompt']
     assert seen['tools'] == {'Webfetch', 'Search', 'Find Tools', 'Run Code'}
     assert seen['model'] == 'gemini-3.5-flash-lite' and seen['effort'] == 'low'
-    assert 'Key facts:' in seen['text'] and 'about 60,000 tokens' in seen['text']
+    assert 'Key facts:' in seen['text'] and 'about 1,000,000 tokens' in seen['text']
     chat = await Session.get(worker.chat_id)
     assert chat.started_by['keep_tools'] == []
 
@@ -317,11 +317,16 @@ async def test_a_worker_is_told_to_wrap_up_and_stopped_past_its_cap(monkeypatch)
     live.runs['w'] = run
     worker = SwarmWorker(swarm_id='s1', user_id='u1', name='w', max_tokens=1_000)
     count = service._counter(live, SimpleNamespace(id='s1'), worker)
-    count({'prompt_tokens': 500, 'completion_tokens': 0})
+    count({'prompt_tokens': 600, 'completion_tokens': 0})
     assert not told
-    count({'prompt_tokens': 400, 'completion_tokens': 0})
+    count({'prompt_tokens': 300, 'completion_tokens': 0})
+    assert not told  # 900: past the old 80% wrap-up, short of the cap
+    count({'prompt_tokens': 200, 'completion_tokens': 0})
     assert len(told) == 1 and 'finish with your complete result' in told[0]
-    count({'prompt_tokens': 400, 'completion_tokens': 0})
+    count({'prompt_tokens': 1_400, 'completion_tokens': 0})
+    await asyncio.sleep(0)
+    assert stopped == [] and len(told) == 1  # 2,500: past the old 125% stop, short of 3x
+    count({'prompt_tokens': 500, 'completion_tokens': 0})
     await asyncio.sleep(0)
     assert stopped == [True] and live.capped['w'] == 2
     count({'prompt_tokens': 400, 'completion_tokens': 0})

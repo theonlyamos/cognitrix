@@ -14,20 +14,29 @@ import uuid
 from contextvars import ContextVar
 from typing import Any, TypeAlias
 
-import openai
-from openai import AsyncOpenAI, OpenAI
 from pydantic import Field
 
 from cognitrix.app_settings import get as app_setting
+from cognitrix.common.lazy import lazy_module
 from cognitrix.db import Model
 from cognitrix.errors import ExecutionControlError
 from cognitrix.utils import file_to_image_data_uri, image_to_base64
 from cognitrix.utils.llm_response import LLMResponse
 
+# The OpenAI SDK loads about a thousand modules; it is imported on the first
+# model call (or by the warm-up right after start), not when the app starts.
+openai = lazy_module('openai')
+
+
+def AsyncOpenAI(**kwargs: Any):  # noqa: N802 - reads like the class it makes
+    """A new ``openai.AsyncOpenAI`` client."""
+    return openai.AsyncOpenAI(**kwargs)
+
+
 # Cache async OpenAI clients by effective config to avoid per-request overhead.
 # Async clients keep the server event loop free during the (long) provider call
 # instead of blocking it for every socket read.
-_client_cache: dict[tuple[str, str, tuple[tuple[str, str], ...]], tuple[asyncio.AbstractEventLoop | None, AsyncOpenAI]] = {}
+_client_cache: dict[tuple[str, str, tuple[tuple[str, str], ...]], tuple[asyncio.AbstractEventLoop | None, Any]] = {}
 
 logging.basicConfig(
     format='%(asctime)s - %(levelname)s - [%(filename)s:%(lineno)d] - %(message)s',
@@ -493,7 +502,7 @@ def _client_cache_key(
 
 def _get_or_create_client(
     base_url: str, api_key: str, default_headers: dict[str, str] | None = None
-) -> AsyncOpenAI:
+) -> Any:
     """Reuse an async OpenAI client per effective config and event loop.
 
     An async client's connection pool is bound to the loop that first used it;
@@ -718,7 +727,7 @@ def _reasoning_effort_pinned(params: dict[str, Any]) -> bool:
     return isinstance(extra, dict) and 'reasoning_effort' in extra
 
 
-async def _create_with_retry(client: AsyncOpenAI, params: dict[str, Any]):
+async def _create_with_retry(client: Any, params: dict[str, Any]):
     """chat.completions.create with retries on 429/5xx/timeouts.
 
     Used by both paths. For streaming this covers failures before the first
@@ -1197,7 +1206,7 @@ class LLMManager:
         if llm.provider == 'openrouter':
             return _openrouter_list_models(llm.api_key)
         assert_key_destination_allowed(llm.base_url, llm.api_key)
-        client = OpenAI(api_key=llm.api_key, base_url=llm.base_url)
+        client = openai.OpenAI(api_key=llm.api_key, base_url=llm.base_url)
         return client.models.list()
 
     @staticmethod
@@ -1420,7 +1429,7 @@ class LLMManager:
         return result
 
     @staticmethod
-    async def _handle_streaming_response(client: AsyncOpenAI, params: dict[str, Any]):
+    async def _handle_streaming_response(client: Any, params: dict[str, Any]):
         # Read by the error path too: a failure inside a thinking block closes it first.
         in_reasoning = False
         try:
@@ -1549,7 +1558,7 @@ class LLMManager:
         return None
 
     @staticmethod
-    async def _handle_non_streaming_response(client: AsyncOpenAI, params: dict[str, Any]):
+    async def _handle_non_streaming_response(client: Any, params: dict[str, Any]):
         try:
             # Retry transient errors (rate limit / timeout / connection / 5xx) with
             # backoff; other errors (e.g. 400 invalid request) fail fast.

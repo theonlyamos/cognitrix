@@ -2,7 +2,8 @@
 
     python desktop/scripts/smoke_engine.py [--port 48299] [--timeout 180]
 
-Exits non-zero (and prints the engine's output) if /home doesn't answer 200.
+Exits non-zero (and prints the engine's output) if /home doesn't answer 200,
+or if the build lacks a library the engine loads by name on first use.
 """
 from __future__ import annotations
 
@@ -23,6 +24,22 @@ def main() -> int:
     args = parser.parse_args()
 
     exe = ENGINE_DIR / ('cognitrix-engine.exe' if sys.platform == 'win32' else 'cognitrix-engine')
+    # The engine loads some libraries by name on first use (openai, Pillow, the
+    # MCP SDK); serving the UI doesn't touch them, so ask for each one here.
+    try:
+        libraries = subprocess.run([str(exe), 'libraries'], capture_output=True, text=True, errors='replace',
+                                   timeout=args.timeout)
+    except subprocess.TimeoutExpired as exc:
+        output = ''.join(part.decode(errors='replace') if isinstance(part, bytes) else part
+                         for part in (exc.stdout or '', exc.stderr or ''))
+        print(output.strip()[-4000:])
+        print(f'The engine did not list its libraries within {args.timeout} seconds', file=sys.stderr)
+        return 1
+    print((libraries.stdout + libraries.stderr).strip()[-4000:])
+    if libraries.returncode != 0:
+        print('The engine is missing libraries it loads on first use', file=sys.stderr)
+        return 1
+
     log = ENGINE_DIR.parent / 'smoke-engine.log'
     with log.open('wb') as out:
         proc = subprocess.Popen([str(exe), 'engine', '--port', str(args.port)], stdout=out, stderr=subprocess.STDOUT)

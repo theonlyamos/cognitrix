@@ -8,6 +8,7 @@ import { PageHeader, LoadingState, ErrorState, EmptyState } from '@/components/l
 import { cn } from '@/lib/utils';
 import { timeAgo } from '@/lib/agentDraft';
 import { tr, trn } from '@/lib/i18n';
+import { LIGHT } from '@/lib/sharedGet';
 
 interface KnowledgeDocument {
   id: string;
@@ -286,7 +287,7 @@ export default function Knowledge({ embedded = false }: { embedded?: boolean }) 
   const [createError, setCreateError] = useState('');
   const collections = data ?? [];
   // Who reads each collection: agents that have it switched on, and projects that include it.
-  const agents = useResource<{ id: string; name: string; knowledge?: string[] | null }[]>('/agents');
+  const agents = useResource<{ id: string; name: string; knowledge?: string[] | null }[]>('/agents', LIGHT);
   const projects = useResource<{ projects?: { id: string; name: string; knowledge?: string[] | null }[] }>('/projects');
   const readersOf = useMemo(() => {
     if (!Array.isArray(agents.data)) return null;

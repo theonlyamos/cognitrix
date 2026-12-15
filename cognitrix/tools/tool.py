@@ -5,7 +5,7 @@ from collections.abc import Callable
 from functools import wraps
 from typing import Any, get_args, get_origin, get_type_hints
 
-from pydantic import TypeAdapter
+from pydantic import PrivateAttr, TypeAdapter
 
 from cognitrix.models.tool import Tool
 from cognitrix.tools.utils import ToolCallResult, ToolOutcome
@@ -23,6 +23,71 @@ def run_on_calling_loop(coro: Any, timeout: float = 30) -> Any:
     if loop is None:
         return asyncio.run(coro)
     return asyncio.run_coroutine_threadsafe(coro, loop).result(timeout)
+
+
+class _ToolCall:
+    """What one ``@tool`` function needs to check its arguments and run."""
+
+    __slots__ = ('func', 'wrapper', 'signature', 'type_hints', 'internal')
+
+    def __init__(self, func: Callable, wrapper: Callable, signature: inspect.Signature,
+                 type_hints: dict[str, Any], internal: list[str]):
+        self.func = func
+        self.wrapper = wrapper
+        self.signature = signature
+        self.type_hints = type_hints
+        self.internal = internal
+
+    def __deepcopy__(self, memo: dict) -> '_ToolCall':
+        return self  # nothing in it changes; a copied tool runs the same function
+
+
+class GenericTool(Tool):
+    """A tool made from a function by ``@tool``.
+
+    One class for all of them: building a pydantic class takes a few
+    milliseconds, and a class per tool added about a third of a second to
+    every start for no gain, since they differ only in the function they run.
+    """
+
+    _call: _ToolCall | None = PrivateAttr(default=None)
+
+    def validate_parameters(self, params: dict[str, Any]) -> dict[str, Any]:
+        call = self._call
+        if call is None:
+            return dict(params)
+        parameters = call.signature.parameters
+        takes_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+        unknown = set(params) - set(parameters)
+        if unknown and not takes_any:
+            raise ValueError(f"Unknown parameter(s): {', '.join(sorted(unknown))}")
+        validated = dict(params)
+        for name, parameter in parameters.items():
+            if name in call.internal or parameter.kind in (
+                inspect.Parameter.VAR_KEYWORD, inspect.Parameter.VAR_POSITIONAL
+            ):
+                continue
+            if name not in validated:
+                if parameter.default is inspect.Parameter.empty:
+                    raise ValueError(f"Missing required parameter: {name}")
+                continue
+            annotation = call.type_hints.get(name, parameter.annotation)
+            if annotation is not inspect.Parameter.empty:
+                validated[name] = TypeAdapter(annotation).validate_python(validated[name])
+        return validated
+
+    async def run(self, *args, **kwargs):
+        call = self._call
+        if call is None:
+            return await super().run(*args, **kwargs)
+        value = await call.wrapper(*args, **kwargs)
+        if isinstance(value, ToolCallResult):
+            return value
+        if isinstance(value, ToolOutcome):
+            return ToolCallResult(
+                content=value.text, tool_name=call.func.__name__, outcome=value
+            )
+        return ToolCallResult(content=value, tool_name=call.func.__name__)
 
 
 def tool(*args: Any, **kwargs: Any):
@@ -61,41 +126,6 @@ def tool(*args: Any, **kwargs: Any):
             if p.kind is inspect.Parameter.KEYWORD_ONLY
         ]
 
-        class GenericTool(Tool):
-            def validate_parameters(self, params: dict[str, Any]) -> dict[str, Any]:
-                takes_any = any(
-                    p.kind is inspect.Parameter.VAR_KEYWORD
-                    for p in func_signatures.parameters.values()
-                )
-                unknown = set(params) - set(func_signatures.parameters)
-                if unknown and not takes_any:
-                    raise ValueError(f"Unknown parameter(s): {', '.join(sorted(unknown))}")
-                validated = dict(params)
-                for name, parameter in func_signatures.parameters.items():
-                    if name in internal or parameter.kind in (
-                        inspect.Parameter.VAR_KEYWORD, inspect.Parameter.VAR_POSITIONAL
-                    ):
-                        continue
-                    if name not in validated:
-                        if parameter.default is inspect.Parameter.empty:
-                            raise ValueError(f"Missing required parameter: {name}")
-                        continue
-                    annotation = type_hints.get(name, parameter.annotation)
-                    if annotation is not inspect.Parameter.empty:
-                        validated[name] = TypeAdapter(annotation).validate_python(validated[name])
-                return validated
-
-            async def run(self, *args, **kwargs):
-                value = await wrapper(*args, **kwargs)
-                if isinstance(value, ToolCallResult):
-                    return value
-                if isinstance(value, ToolOutcome):
-                    return ToolCallResult(
-                        content=value.text, tool_name=func.__name__, outcome=value
-                    )
-                return ToolCallResult(content=value, tool_name=func.__name__)
-
-
         new_tool = GenericTool(
             name=' '.join(func.__name__.split('_')).title(),
             description=str(func.__doc__),
@@ -109,6 +139,7 @@ def tool(*args: Any, **kwargs: Any):
             internal_params=internal,
             param_schemas=kwargs.get('param_schemas') or {},
         )
+        new_tool._call = _ToolCall(func, wrapper, func_signatures, type_hints, internal)
 
         func_parameters = func_signatures.parameters
 
@@ -145,6 +176,5 @@ def tool(*args: Any, **kwargs: Any):
         ]
 
         return new_tool
-
 
     return decorator

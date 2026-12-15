@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import struct
+import threading
 import time
 import uuid
 import weakref
@@ -16,10 +17,9 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, UnidentifiedImageError
-
 from cognitrix import artifacts as artifact_store
 from cognitrix.artifacts import Artifact, ref, variant_path
+from cognitrix.common.lazy import lazy_module
 from cognitrix.media.processing import (
     _ACCEPTED_FORMATS,
     _ProcessedImage,
@@ -65,12 +65,32 @@ class CommittedArtifactCleanupError(asyncio.CancelledError):
         self.cleanup_error = cleanup_error
 
 
-Image.init()
-_PILLOW_ACCEPTORS = tuple(
-    (image_format.upper(), plugin[1])
-    for image_format, plugin in Image.OPEN.items()
-    if plugin[1] is not None
-)
+# Pillow is imported the first time an image is handled, not at start.
+_pil = lazy_module('PIL')
+Image = lazy_module('PIL.Image')
+
+
+# Worked out once. Images are read in worker threads (run_media_cpu), and
+# Pillow's plugin registry must not be read while another thread is filling it,
+# so the first reader holds a lock (lru_cache doesn't while it computes).
+_acceptors: tuple[tuple[str, Any], ...] | None = None
+_acceptors_lock = threading.Lock()
+
+
+def _pillow_acceptors() -> tuple[tuple[str, Any], ...]:
+    global _acceptors
+    acceptors = _acceptors
+    if acceptors is not None:
+        return acceptors
+    with _acceptors_lock:
+        if _acceptors is None:
+            Image.init()
+            _acceptors = tuple(
+                (image_format.upper(), plugin[1])
+                for image_format, plugin in list(Image.OPEN.items())
+                if plugin[1] is not None
+            )
+        return _acceptors
 
 
 def _shared_lock(cache: weakref.WeakValueDictionary, key: str) -> asyncio.Lock:
@@ -173,7 +193,7 @@ def _raster_signature_kind(data: bytes) -> str | None:
         return 'unsupported'
 
     prefix = data[:16]
-    for image_format, accept in _PILLOW_ACCEPTORS:
+    for image_format, accept in _pillow_acceptors():
         try:
             accepted = accept(prefix)
         except (IndexError, OSError, SyntaxError, TypeError, ValueError, struct.error):
@@ -188,7 +208,7 @@ def _raster_signature_kind(data: bytes) -> str | None:
             image_format = (image.format or '').upper()
     except (
         Image.DecompressionBombError,
-        UnidentifiedImageError,
+        _pil.UnidentifiedImageError,
         OSError,
         SyntaxError,
         ValueError,

@@ -1,5 +1,6 @@
 import { lazy, Suspense } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation, useParams } from 'react-router-dom';
+import OpenFromNotifications from '@/components/OpenFromNotifications';
 import { UserProvider, useUser } from '@/context/AppContext';
 import { SessionProvider } from '@/context/SessionContext';
 import { AccountThemeSync, ThemeProvider } from '@/context/ThemeContext';
@@ -41,6 +42,7 @@ const PasskeyHandoff = lazy(() => import('@/pages/PasskeyHandoff'));
 const Projects = lazy(() => import('@/pages/Projects'));
 const ProjectDetail = lazy(() => import('@/pages/ProjectDetail'));
 const Meetings = lazy(() => import('@/pages/Meetings'));
+const Swarms = lazy(() => import('@/pages/Swarms'));
 const Board = lazy(() => import('@/pages/Board'));
 const Payments = lazy(() => import('@/pages/Payments'));
 const Arena = lazy(() => import('@/pages/Arena'));
@@ -152,6 +154,7 @@ function AppRoutes() {
           <Route path="/projects/:projectId" element={<ProjectDetail />} />
           <Route path="/projects/:projectId/:tab" element={<ProjectDetail />} />
           <Route path="/meetings" element={<Meetings />} />
+          <Route path="/swarms" element={<Swarms />} />
           <Route path="/board" element={<Board />} />
           <Route path="/payments" element={<Payments />} />
           <Route path="/arena" element={<Arena />} />
@@ -179,6 +182,7 @@ export default function App() {
       <ThemeProvider>
         <UserProvider>
           <ThemeAccount />
+          <OpenFromNotifications />
           <SessionProvider>
             <AppRoutes />
           </SessionProvider>

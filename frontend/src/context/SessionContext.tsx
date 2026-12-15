@@ -1,4 +1,5 @@
-import React, { createContext, useContext, useState, useCallback } from 'react';
+import React, { createContext, useCallback, useContext, useState, type SetStateAction } from 'react';
+import { useGroupedText } from '@/hooks/useGroupedText';
 import type { Card } from '@/lib/cards';
 import type { SentPage } from '@/lib/pageContent';
 import { withSavedReply, withThinkingTime, type SavedReply } from '@/lib/savedReply';
@@ -97,6 +98,24 @@ interface SessionContextType {
   setIsStreaming: (isStreaming: boolean) => void;
 }
 
+/** The chat with `content` added to the reply being written (or a new reply started). */
+function withAppendedText(prev: ChatMessage[], content: string): ChatMessage[] {
+  if (prev.length === 0) return prev;
+  const last = prev[prev.length - 1];
+  if (last.role !== 'assistant' || last.closed) {
+    // A new assistant message after the person's, or after a saved step
+    return [...prev, {
+      id: Date.now().toString(),
+      role: 'assistant',
+      content,
+      timestamp: new Date().toISOString(),
+    }];
+  }
+  const updated = [...prev];
+  updated[updated.length - 1] = { ...last, content: last.content + content };
+  return updated;
+}
+
 const SessionContext = createContext<SessionContextType | undefined>(undefined);
 
 // Messages are NOT persisted locally: conversations live server-side (Session
@@ -107,6 +126,16 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   const [currentAgentId, setCurrentAgentId] = useState<string | null>(null);
   const [isStreaming, setIsStreaming] = useState(false);
 
+  // Streamed words reach the page in small groups, a few times a second.
+  const words = useGroupedText((text) => setMessagesState(prev => withAppendedText(prev, text)));
+  const flushText = words.flush;
+
+  // Every other change to the chat comes after the words that arrived before it.
+  const change = useCallback((update: SetStateAction<ChatMessage[]>) => {
+    flushText();
+    setMessagesState(update);
+  }, [flushText]);
+
   const addMessage = useCallback((role: ChatMessage['role'], content: string, extra?: Partial<ChatMessage>) => {
     const newMessage: ChatMessage = {
       id: Date.now().toString(),
@@ -115,35 +144,14 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       timestamp: new Date().toISOString(),
       ...extra,
     };
-    setMessagesState(prev => [...prev, newMessage]);
-  }, []);
+    change(prev => [...prev, newMessage]);
+  }, [change]);
 
-  const appendToLastMessage = useCallback((content: string) => {
-    setMessagesState(prev => {
-      if (prev.length === 0) return prev;
-      const last = prev[prev.length - 1];
-      if (last.role !== 'assistant' || last.closed) {
-        // A new assistant message after the person's, or after a saved step
-        return [...prev, {
-          id: Date.now().toString(),
-          role: 'assistant',
-          content,
-          timestamp: new Date().toISOString(),
-        }];
-      }
-      // Append to existing assistant message
-      const updated = [...prev];
-      updated[updated.length - 1] = {
-        ...last,
-        content: last.content + content,
-      };
-      return updated;
-    });
-  }, []);
+  const appendToLastMessage = words.add;
 
   const attachArtifactsToLatestUser = useCallback((artifacts: ToolArtifact[]) => {
     if (!artifacts.length) return;
-    setMessagesState((previous) => {
+    change((previous) => {
       for (let index = previous.length - 1; index >= 0; index -= 1) {
         const message = previous[index];
         if (message.role !== 'user') continue;
@@ -155,13 +163,13 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       }
       return previous;
     });
-  }, []);
+  }, [change]);
 
   // A tool started: append a running chip. Merge into the last row if it's
   // already a tool row (consecutive tool rounds with no text between), else
   // open a new row — a text reply in between naturally splits the rows.
   const addToolCall = useCallback((name: string, opts?: { id?: string; params?: string }) => {
-    setMessagesState(prev => {
+    change(prev => {
       const chip: ToolUse = { id: opts?.id, name, status: 'running', params: opts?.params };
       const last = prev[prev.length - 1];
       if (last && last.role === 'tool') {
@@ -175,12 +183,12 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         timestamp: new Date().toISOString(),
       }];
     });
-  }, []);
+  }, [change]);
 
   // A tool finished: flip the matching running chip to done/error and attach its
   // result. Pair by tool_call_id when present, else by name (most recent running).
   const resolveToolCall = useCallback((name: string, status: 'done' | 'error', opts?: { id?: string; result?: string; artifacts?: ToolArtifact[]; card?: Card; files?: ProducedFileRef[]; page?: SentPage }) => {
-    setMessagesState(prev => {
+    change(prev => {
       for (let i = prev.length - 1; i >= 0; i--) {
         const m = prev[i];
         if (m.role !== 'tool' || !m.tools) continue;
@@ -221,10 +229,10 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         timestamp: new Date().toISOString(),
       }];
     });
-  }, []);
+  }, [change]);
 
   const stopRunningTools = useCallback(() => {
-    setMessagesState(prev => prev.map(message => {
+    change(prev => prev.map(message => {
       if (!message.tools?.some(tool => tool.status === 'running')) return message;
       return {
         ...message,
@@ -235,10 +243,10 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         )),
       };
     }));
-  }, []);
+  }, [change]);
 
   const failRunningTools = useCallback((result = 'The turn ended before this tool completed.') => {
-    setMessagesState(prev => prev.map(message => {
+    change(prev => prev.map(message => {
       if (!message.tools?.some(tool => tool.status === 'running')) return message;
       return {
         ...message,
@@ -249,17 +257,17 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         )),
       };
     }));
-  }, []);
+  }, [change]);
 
   const clearMessages = useCallback(() => {
-    setMessagesState([]);
-  }, []);
+    change([]);
+  }, [change]);
 
   // Duration runs from the person's message to the end of the turn, and goes
   // on the turn's last reply (not on a preamble before a tool round).
   const markTurnDuration = useCallback(() => {
     const now = Date.now();
-    setMessagesState(prev => {
+    change(prev => {
       let reply = -1;
       for (let i = prev.length - 1; i >= 0; i--) {
         const m = prev[i];
@@ -275,19 +283,19 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       }
       return prev;
     });
-  }, []);
+  }, [change]);
 
   const markThinkingTime = useCallback((ms: number) => {
-    setMessagesState(prev => withThinkingTime(prev, ms));
-  }, []);
+    change(prev => withThinkingTime(prev, ms));
+  }, [change]);
 
   const markReplySaved = useCallback((saved: SavedReply) => {
-    setMessagesState(prev => withSavedReply(prev, saved));
-  }, []);
+    change(prev => withSavedReply(prev, saved));
+  }, [change]);
 
   const attachFilesMade = useCallback((files: ProducedFileRef[]) => {
     if (!files.length) return;
-    setMessagesState(prev => {
+    change(prev => {
       // The current turn's last reply; a turn that ended on a tool step gets an empty reply to hold them.
       for (let i = prev.length - 1; i >= 0; i--) {
         const m = prev[i];
@@ -300,7 +308,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       }
       return [...prev, { id: `files-${Date.now()}`, role: 'assistant', content: '', filesMade: files }];
     });
-  }, []);
+  }, [change]);
 
   const setAgentId = useCallback((agentId: string | null) => {
     setCurrentAgentId(agentId);
@@ -324,7 +332,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       markTurnDuration,
       markThinkingTime,
       markReplySaved,
-      setMessages: setMessagesState,
+      setMessages: change,
       setAgentId,
       setIsStreaming,
     }}>

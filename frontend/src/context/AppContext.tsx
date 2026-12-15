@@ -1,7 +1,9 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
+import { unsubscribeOnLogout } from '@/lib/push';
 import { AUTH_EXPIRED_EVENT, clearToken, getToken, refreshTokenIfOld, restoreToken, setToken } from '@/lib/session';
 import { forgetLimits } from '@/lib/harnessLimits';
 import { clearSignedOut, markSignedOut, rememberPerson } from '@/lib/knownPeople';
+import { resetSharedGets } from '@/lib/sharedGet';
 
 const API_BACKEND_URI = `${import.meta.env.VITE_BACKEND_URL ?? ''}/api/v1`;
 
@@ -55,6 +57,8 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
   const checkRun = useRef(0);
 
   const login = useCallback((user: User, token: string) => {
+    // Nothing read before this sign-in (signed out, or as someone else) is shown after it.
+    resetSharedGets();
     setToken(token);
     rememberPerson(user);
     clearSignedOut();
@@ -68,13 +72,17 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
     // End this device's sign-in on the server too, so the token can't be reused.
     const token = getToken();
     if (token) {
-      void Promise.resolve()
+      // Stop this browser's pushes first (they would show this account's
+      // chats to whoever signs in next), while the token still works.
+      void unsubscribeOnLogout(token)
+        .catch(() => undefined)
         .then(() => fetch(`${API_BACKEND_URI}/auth/sign-ins/sign-out`, {
           method: 'POST', headers: { Authorization: `Bearer ${token}` },
         }))
         .catch(() => undefined);
     }
     clearToken();
+    resetSharedGets();
     forgetLimits();
     setUser(null);
   }, []);
@@ -105,6 +113,7 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
       }
       if (verdict.kind === 'rejected') {
         if (getToken() === token) clearToken();
+        resetSharedGets();
         setUser(null);
         setWaitingForServer(false);
         setIsLoading(false);
@@ -123,7 +132,10 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
   // in or out: follow it.
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
-      if (event.key === 'token' || event.key === null) void checkAuth();
+      if (event.key === 'token' || event.key === null) {
+        resetSharedGets(); // signed in or out elsewhere: what was read here may be someone else's
+        void checkAuth();
+      }
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
@@ -138,6 +150,7 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
       void verify(token).then((verdict) => {
         if (verdict.kind === 'rejected' && getToken() === token) {
           clearToken();
+          resetSharedGets();
           setUser(null);
         }
       });

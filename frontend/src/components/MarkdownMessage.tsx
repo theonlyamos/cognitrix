@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
@@ -155,13 +155,22 @@ export interface MarkdownMessageProps {
   onOpenFile?: (path: string) => void;
 }
 
-export default function MarkdownMessage({ content, canOpenFile, onOpenFile }: MarkdownMessageProps) {
+const remarkPlugins = [remarkGfm];
+const rehypePlugins: ComponentProps<typeof ReactMarkdown>['rehypePlugins'] = [
+  [rehypeHighlight, { detect: true, ignoreMissing: true }],
+];
+
+// Remembered by its text and file-link handlers: formatting is the costly part
+// of a chat row, and a row is drawn again for reasons that leave its words
+// alone (the chat turning busy, a new message below it). A 600-message chat
+// used to format every reply again, about a second, each time a message was sent.
+const MarkdownMessage = memo(function MarkdownMessage({ content, canOpenFile, onOpenFile }: MarkdownMessageProps) {
   const fileLinks = useMemo(() => ({ canOpenFile, onOpenFile }), [canOpenFile, onOpenFile]);
   return (
     <FileLinkContext.Provider value={fileLinks}>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        rehypePlugins={[[rehypeHighlight, { detect: true, ignoreMissing: true }]]}
+        remarkPlugins={remarkPlugins}
+        rehypePlugins={rehypePlugins}
         components={mdComponents}
         urlTransform={urlTransform}
       >
@@ -169,4 +178,6 @@ export default function MarkdownMessage({ content, canOpenFile, onOpenFile }: Ma
       </ReactMarkdown>
     </FileLinkContext.Provider>
   );
-}
+});
+
+export default MarkdownMessage;

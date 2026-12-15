@@ -56,7 +56,6 @@ export function useSSE(options: UseSSEOptions = {}) {
     agentId,
     enabled = true,
   } = options;
-  const [lastEvent, setLastEvent] = useState<SSEEvent | null>(null);
   const [streamId, setStreamId] = useState(() => crypto.randomUUID());
   // A fresh browser stream lets a new turn start while the previous one
   // keeps running on the server under the old stream.
@@ -75,11 +74,13 @@ export function useSSE(options: UseSSEOptions = {}) {
     onConnect,
     onDisconnect,
     onError,
+    // Events go straight to the caller and are not kept as state here: a
+    // reply arrives as a hundred of them a second, and a state set for each
+    // one redrew the whole chat page for each one.
     onEvent: ({ data: event }) => {
-      setLastEvent(event);
       if (CHAT_EVENT_TYPES.has(event.type)) onMessageRef.current?.(event);
     },
   });
 
-  return { ...stream, lastEvent, streamId, rotateStream };
+  return { ...stream, streamId, rotateStream };
 }

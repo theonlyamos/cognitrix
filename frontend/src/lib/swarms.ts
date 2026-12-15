@@ -54,6 +54,10 @@ export interface SwarmWorker {
   cap_warned?: boolean;
   /** Stopped at its token cap: its result is what it had so far. */
   cut_short?: boolean;
+  /** What its last turn had written when it was stopped. */
+  stopped_partial?: string;
+  started_at?: string;
+  finished_at?: string;
 }
 
 export interface Swarm {
@@ -63,7 +67,7 @@ export interface Swarm {
   title: string;
   mode: 'fanout' | 'best_of';
   /** planned: written down by a Project team lead, waiting for the person's Start. */
-  status: 'planned' | 'running' | 'done' | 'stopped';
+  status: 'planned' | 'starting' | 'running' | 'done' | 'stopped';
   stop_reason: string;
   /** Who a planned part can be given to (the project's agents; the lead first). */
   /** cli_note / cli_note_look: what a part given to this agent will run on when its coding CLI can't run here. */

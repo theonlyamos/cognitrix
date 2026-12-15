@@ -20,6 +20,7 @@ import {
   type Project, type ProjectWaiting,
 } from '@/lib/projects';
 import { cn } from '@/lib/utils';
+import { LIGHT } from '@/lib/sharedGet';
 
 interface Named { id: string; name: string; avatar?: AgentAvatar | null }
 type Filter = 'active' | 'pinned' | 'archived';
@@ -57,7 +58,7 @@ export default function Projects() {
   // Chats start, finish and stop to ask while the list is open.
   useLiveRefresh(() => { void load(true); });
   useEffect(() => {
-    api.get<Named[]>('/agents').then((r) => setAgents(r.data ?? [])).catch(() => {});
+    api.get<Named[]>('/agents', { params: LIGHT }).then((r) => setAgents(r.data ?? [])).catch(() => {});
     listDevices().then(setDevices).catch(() => {});
   }, []);
 

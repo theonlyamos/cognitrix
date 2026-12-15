@@ -144,7 +144,7 @@ async def summary(user_id: str, days: int = 30) -> dict[str, Any]:
     days = max(1, min(int(days or 30), 365))
     today = datetime.now(UTC).date()
     first = (today - timedelta(days=days - 1)).strftime('%Y-%m-%d')
-    rows = [r for r in await UsageDay.find({'user_id': str(user_id)}) if str(r.day) >= first]
+    rows = await UsageDay.find({'user_id': str(user_id), 'day': {'$gte': first}})
     prices = await pricing.load()
 
     def blank() -> dict[str, Any]:

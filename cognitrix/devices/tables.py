@@ -92,11 +92,16 @@ def _starter_patterns() -> tuple[tuple[str, re.Pattern], ...]:
     """Each starter agent's prompt as a pattern: the person's name, which
     differs per install, may be anything."""
     from cognitrix.agents.starter_team import SPECIALISTS
-    from cognitrix.agents.templates import default_assistant_prompt
+    from cognitrix.agents.templates import _EARLIER_DEFAULT_PROMPTS, default_assistant_prompt
 
     mark = '\x00NAME\x00'
     out = [('assistant', default_assistant_prompt(mark))]
+    # Earlier wordings too, made the way default_assistant_prompt and
+    # Specialist.render made them then: a device that hasn't upgraded an
+    # untouched starter yet still merges it with the same starter elsewhere.
+    out += [('assistant', tmpl.replace('{user_name}', mark)) for tmpl in _EARLIER_DEFAULT_PROMPTS]
     out += [(s.key, s.render(mark)) for s in SPECIALISTS]
+    out += [(s.key, tmpl.replace('{user_name}', mark).strip() + '\n') for s in SPECIALISTS for tmpl in s.earlier]
     return tuple((key, re.compile(re.escape(text).replace(re.escape(mark), '.{1,80}?'), re.S))
                  for key, text in out)
 

@@ -118,6 +118,14 @@ async def create_draft(
         name=name, description=description, body=body,
     )
     await row.save()
+    try:
+        from cognitrix.common import webpush
+
+        webpush.send_soon(
+            str(user_id), f'Skill to review: {row.name}', row.description or 'Open Inbox to review.',
+            url='/inbox', tag=f'skill-{row.id}', event='agent_alert')
+    except Exception:
+        logger.debug('Could not push a skill draft', exc_info=True)
     return row
 
 

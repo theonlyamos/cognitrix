@@ -363,6 +363,32 @@ async def _connect_database() -> None:
         database=config['name'],
         **options,
     )
+    if config['type'] == 'sqlite':
+        await _tune_sqlite(DBMS.Database)
+
+
+# With the write-ahead log on (above), "normal" keeps the database file safe
+# through a crash or power cut and stops making every single save wait for
+# the disk to confirm it (that wait is a few thousandths of a second on a fast
+# disk and far more on a slow or busy one, and a chat turn saves many times).
+# What it gives up: if the computer itself loses power, the last moments of
+# saves may be missing afterwards. The app closing or crashing loses nothing.
+# The larger cache keeps recently read chats in memory between requests.
+_SQLITE_TUNING = (
+    'PRAGMA synchronous=NORMAL',
+    'PRAGMA cache_size=-16000',
+    'PRAGMA temp_store=MEMORY',
+)
+
+
+async def _tune_sqlite(database: Any) -> None:
+    if getattr(database, 'dbms', '') != 'sqlite':
+        return
+    for statement in _SQLITE_TUNING:
+        try:
+            await database.query(statement)
+        except Exception:  # noqa: BLE001 - a setting SQLite refuses only costs speed
+            logger.debug('SQLite refused %s', statement, exc_info=True)
 
 
 OLD_DATABASE_SUFFIX = '.pre-odbms-0.6'
@@ -431,6 +457,25 @@ _INDEXES = (
     ('ix_task_run_metrics_run_phase', 'cognitrix.tasks.metrics:TaskRunPhaseMetric', ('run_id', 'phase'), False),
     ('ix_board_posts_user_board', 'cognitrix.board.models:BoardPost', ('user_id', 'board'), False),
     ('ix_board_posts_status', 'cognitrix.board.models:BoardPost', ('status',), False),
+    # The Helpers page (swarms.service.overview): a person's active swarms,
+    # their newest others, and the workers of the swarms it shows.
+    ('ix_swarm_runs_user_started', 'cognitrix.swarms.models:SwarmRun', ('user_id', 'started_at'), False),
+    ('ix_swarm_runs_user_status', 'cognitrix.swarms.models:SwarmRun', ('user_id', 'status'), False),
+    ('ix_swarm_workers_user_swarm', 'cognitrix.swarms.models:SwarmWorker', ('user_id', 'swarm_id'), False),
+    # A chat row carries its whole conversation, so finding chats by anything
+    # but their id meant reading every conversation in the table. These let
+    # the usual look-ups (a person's chats, an agent's, a team's, a task's, a
+    # project's) go straight to the rows.
+    ('ix_sessions_user_updated', 'cognitrix.sessions.base:Session', ('user_id', 'updated_at'), False),
+    ('ix_sessions_agent', 'cognitrix.sessions.base:Session', ('agent_id',), False),
+    ('ix_sessions_team', 'cognitrix.sessions.base:Session', ('team_id',), False),
+    ('ix_sessions_task', 'cognitrix.sessions.base:Session', ('task_id',), False),
+    ('ix_sessions_run', 'cognitrix.sessions.base:Session', ('run_id',), False),
+    ('ix_sessions_project', 'cognitrix.sessions.base:Session', ('project_id',), False),
+    ('ix_sessions_public_link', 'cognitrix.sessions.base:Session', ('public_link_id',), False),
+    ('ix_chat_indexes_user', 'cognitrix.sessions.index:ChatIndex', ('user_id',), False),
+    ('ix_chat_indexes_session', 'cognitrix.sessions.index:ChatIndex', ('session_id',), False),
+    ('ix_usage_days_user_day', 'cognitrix.models.usage:UsageDay', ('user_id', 'day'), False),
 )
 
 

@@ -3,9 +3,13 @@ import { api } from '@/lib/api';
 import { desktop, isDesktop, onDesktopEvent, systemNotify, type EngineStatus } from '@/lib/desktop';
 import { usePolling } from '@/hooks/usePolling';
 import { useUser } from '@/context/AppContext';
-import { isLookingAtChat } from '@/lib/chatPresence';
+import { getViewingChat, isLookingAtChat, subscribeViewingChat } from '@/lib/chatPresence';
 import { answerApproval, approvalPreview, approvalTitle } from '@/lib/approvals';
 import { tr } from '@/lib/i18n';
+import {
+  ASKED_KEY, OFF_KEY, answerPushOffer, canOfferPush, enablePush, getPushState, keepPushOn, reportPresence, syncMutedEvents,
+} from '@/lib/push';
+import { useInRouterContext, useLocation } from 'react-router-dom';
 
 /** Events the app can notify about. Matches the rows on the Notifications screen. */
 export type NotificationEvent =
@@ -28,6 +32,23 @@ export const EVENT_LABELS: Record<NotificationEvent, { title: string; detail: st
   refused: { get title() { return tr('ui.notificationsContext.commandRefusedOrAddressBlocked'); }, get detail() { return tr('ui.notificationsContext.outsideTheWorkingFolderOr'); } },
   engine: { get title() { return tr('ui.notificationsContext.engineStopped'); }, get detail() { return tr('ui.notificationsContext.theLocalEngineQuitOr'); }, alwaysInApp: true },
 };
+
+/** Events the server also pushes to a browser with push on (common/webpush.py
+ *  EVENTS). Switching one off on this browser stops its pushes too. */
+const PUSHED_EVENTS: NotificationEvent[] = ['approval', 'question', 'agent_alert', 'chat_reply', 'task_finished', 'task_failed'];
+
+/** A reply's first words for a notification (160 characters at most), never
+ *  including the model's `<think>` reasoning (closed or not). */
+export function replyPreview(text: string, max = 160): string {
+  const clean = text.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/<think>[\s\S]*$/i, '');
+  const flat = clean.replace(/\s+/g, ' ').trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+/** The pushed events this browser switched off. */
+export function mutedEvents(prefs: NotificationPrefs): string[] {
+  return PUSHED_EVENTS.filter((event) => !(prefs[event] ?? DEFAULT_PREFS[event]).desktop);
+}
 
 export interface ChannelPrefs {
   inApp: boolean;
@@ -62,6 +83,11 @@ export interface AppNotification {
   approvalId?: string;
   /** This approval can only be granted on its card in the app. */
   needsDevice?: boolean;
+  /** Stays on screen until the person acts. */
+  urgent?: boolean;
+  /** Sound again even though a notification with this tag is up (a new
+   *  reply in the same chat, a task that finished again). */
+  renotify?: boolean;
 }
 
 export interface InboxApproval {
@@ -92,6 +118,9 @@ export interface InboxQuestion {
   id: string;
   session_id: string;
   stream_id: string;
+  /** Where it is answered (its chat), and which agent asks. */
+  href?: string;
+  agent_name?: string;
   question: {
     request_id: string;
     prompt?: string;
@@ -179,6 +208,20 @@ interface NotificationsContextValue {
   /** Report something that happened in the UI (e.g. a refused command). */
   push: (n: Omit<AppNotification, 'id' | 'createdAt' | 'read'>) => void;
   toasts: AppNotification[];
+  /** Offer to turn on notifications (the browser hasn't been asked yet, and
+   *  something just happened the person would have been told about). */
+  pushOffer: boolean;
+  /** Ask the browser for permission and turn push on here. Resolves false when not allowed. */
+  acceptPushOffer: () => Promise<boolean>;
+  declinePushOffer: () => void;
+  /** The browser's notification permission, kept current ('unsupported' without the API). */
+  browserPermission: NotificationPermission | 'unsupported';
+  /** The server sends push (GET /push): null until known, false in the desktop app. */
+  pushAvailable: boolean | null;
+  /** Bumped whenever push was switched on or off here or in another tab. */
+  pushVersion: number;
+  /** Push was switched on or off (Settings): refresh what shows it. */
+  notifyPushChanged: () => void;
   dismissToast: (id: string) => void;
   engine: EngineStatus | null;
 }
@@ -198,12 +241,39 @@ function readJson<T>(key: string, fallback: T): T {
   }
 }
 
+function safeParse(raw: string): Record<string, unknown> {
+  try {
+    const value = JSON.parse(raw) as unknown;
+    return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
 function writeJson(key: string, value: unknown) {
   try {
     localStorage.setItem(key, JSON.stringify(value));
   } catch {
     /* storage full or blocked: notifications just won't persist */
   }
+}
+
+function readPermission(): NotificationPermission | 'unsupported' {
+  return typeof Notification === 'undefined' ? 'unsupported' : Notification.permission;
+}
+
+/** The chat on screen, from the address: /home?chat=… (and team chats, /home?team=…&chat=…). */
+function chatFromAddress(pathname: string, search: string): string | null {
+  if (pathname !== '/home') return null;
+  return new URLSearchParams(search).get('chat') || null;
+}
+
+/** Reports the chat on screen as the address changes (only inside the router). */
+function ChatAddress({ onChange }: { onChange: (chat: string | null) => void }) {
+  const { pathname, search } = useLocation();
+  const chat = chatFromAddress(pathname, search);
+  useEffect(() => onChange(chat), [chat, onChange]);
+  return null;
 }
 
 export function NotificationsProvider({ children }: { children: React.ReactNode }) {
@@ -219,6 +289,19 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
   const [inboxLoaded, setInboxLoaded] = useState(false);
   const [toasts, setToasts] = useState<AppNotification[]>([]);
   const [engine, setEngine] = useState<EngineStatus | null>(null);
+  const [pushOffer, setPushOffer] = useState(false);
+  const [browserPermission, setBrowserPermission] = useState(readPermission);
+  const [pushVersion, setPushVersion] = useState(0);
+  const [pushAvailable, setPushAvailable] = useState<boolean | null>(null);
+  const pushAvailableRef = useRef(pushAvailable);
+  pushAvailableRef.current = pushAvailable;
+  const userId = user?.id || (user?.email ?? null);
+  const inRouter = useInRouterContext();
+  const [routeChat, setRouteChat] = useState<string | null>(() =>
+    typeof window === 'undefined' ? null : chatFromAddress(window.location.pathname, window.location.search));
+  const [viewingChat, setViewingChatState] = useState<string | null>(getViewingChat);
+  useEffect(() => subscribeViewingChat(setViewingChatState), []);
+  const activeChat = viewingChat ?? routeChat;
 
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
@@ -257,6 +340,9 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
     };
     const channel = prefsRef.current[n.event] ?? DEFAULT_PREFS[n.event];
     const inApp = channel.inApp || EVENT_LABELS[n.event].alwaysInApp;
+    // The first time there's something to be told about on a browser that
+    // was never asked, offer notifications (browsers only ask after a click).
+    if (channel.desktop && PUSHED_EVENTS.includes(n.event) && !isDesktop() && pushAvailableRef.current === true && canOfferPush()) setPushOffer(true);
     if (inApp) setNotifications((list) => [item, ...list].slice(0, MAX_KEPT));
     const popToast = () => {
       if (inApp) setToasts((list) => [item, ...list].slice(0, 3));
@@ -272,10 +358,10 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
       popToast();
       return;
     }
-    const urgent = n.event === 'approval' || n.event === 'question';
+    const urgent = n.urgent || n.event === 'approval' || n.event === 'question';
     // Without an action ID, Windows offers Review and opens the card.
     const approval = n.needsDevice ? undefined : n.approvalId;
-    void systemNotify({ title: n.title, body: n.body, href: n.href, urgent, tag: n.tag, approval }).then((shown) => {
+    void systemNotify({ title: n.title, body: n.body, href: n.href, urgent, tag: n.tag, renotify: n.renotify, approval }).then((shown) => {
       // In the desktop app a Windows notification replaces the in-app toast
       // (it's still listed under the bell). On the web, or when Windows
       // notifications are off, the in-app toast shows as before.
@@ -310,7 +396,9 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
               event: 'approval',
               title: tr('ui.notificationsContext.approvalNeededApprovaltitle', { approvalTitle: approvalTitle(item) }),
               body: approvalPreview(item) || (item.task_title ? tr('ui.notificationsContext.taskPaused', { task: item.task_title }) : tr('ui.notificationsContext.paused')),
-              href: item.needs_device ? `/inbox?item=${encodeURIComponent(item.id)}` : item.href || '/inbox',
+              href: item.needs_device
+                ? `/inbox?item=${encodeURIComponent(item.id)}`
+                : item.href || (item.task_id ? `/tasks/${encodeURIComponent(item.task_id)}` : '/inbox'),
               tag: `approval-${item.id}`,
               approvalId: item.id,
               needsDevice: item.needs_device,
@@ -320,7 +408,8 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
               event: 'agent_alert',
               title: item.title,
               body: item.message || (item.task_title ? tr('ui.notificationsContext.fromTask', { task: item.task_title }) : tr('ui.notificationsContext.openInboxToSee')),
-              href: '/inbox',
+              href: item.link || '/inbox',
+              tag: `note-${item.id}`,
             });
           } else if (item.kind === 'offer') {
             push({
@@ -336,6 +425,7 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
               title: tr('ui.notificationsContext.skillToReviewName', { name: item.name }),
               body: item.description || tr('ui.notificationsContext.openInboxToReview'),
               href: '/inbox',
+              tag: `skill-${item.id}`,
             });
           } else {
             if (isLookingAtChat(item.session_id)) {
@@ -344,9 +434,14 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
             }
             push({
               event: 'question',
-              title: tr('ui.notificationsContext.anAgentAskedAQuestion'),
+              title: item.agent_name
+                ? tr('ui.notificationsContext.nameAskedAQuestion', { name: item.agent_name })
+                : tr('ui.notificationsContext.anAgentAskedAQuestion'),
               body: String(item.question.prompt ?? item.question.header ?? tr('ui.notificationsContext.openInboxToAnswer')),
-              href: '/inbox',
+              href: item.href || (item.session_id ? `/home?chat=${encodeURIComponent(item.session_id)}` : '/inbox'),
+              // The server's push for this question uses the same tag.
+              tag: item.id.startsWith('question-') ? item.id : `question-${item.id}`,
+              urgent: true,
             });
           }
         }
@@ -377,9 +472,9 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
           // The agent that made this task gets its result and alerts you itself if needed.
           if (task.report_to_effective === 'creator') continue;
           if (now === 'completed') {
-            push({ event: 'task_finished', title: tr('ui.notificationsContext.taskFinishedTitle', { title: task.title }), body: 'The report is ready to review.', href: `/tasks/${task.id}` });
+            push({ event: 'task_finished', title: tr('ui.notificationsContext.taskFinishedTitle', { title: task.title }), body: 'The report is ready to review.', href: `/tasks/${task.id}`, tag: `task-${task.id}-${now}`, renotify: true });
           } else if (now === 'failed') {
-            push({ event: 'task_failed', title: tr('ui.notificationsContext.taskFailedTitle', { title: task.title }), body: 'Open the task to see why and run it again.', href: `/tasks/${task.id}` });
+            push({ event: 'task_failed', title: tr('ui.notificationsContext.taskFailedTitle', { title: task.title }), body: 'Open the task to see why and run it again.', href: `/tasks/${task.id}`, tag: `task-${task.id}-${now}`, renotify: true });
           }
         }
       }
@@ -455,6 +550,145 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
     setPrefs((p) => ({ ...p, [event]: { ...p[event], [channel]: value } }));
   }, []);
 
+  // Push on the web: keep this browser subscribed once notifications are
+  // allowed, and tell the server which events it switched off. What was
+  // synced is kept per account: a new sign-in starts over.
+  const muted = mutedEvents(prefs).join(',');
+  const web = Boolean(userId) && !isDesktop();
+  const mutedSynced = useRef<{ user: string; muted: string } | null>(null);
+  /** Send the newest list again if prefs changed while a request was out. */
+  const resyncMuted = useCallback((sent: string[], forUser: string) => {
+    const now = mutedEvents(prefsRef.current);
+    if (now.join(',') === sent.join(',')) return;
+    void syncMutedEvents(now).then((ok) => {
+      if (ok && mutedSynced.current?.user === forUser) mutedSynced.current = { user: forUser, muted: now.join(',') };
+    });
+  }, []);
+  useEffect(() => {
+    if (!userId || isDesktop()) return;
+    const list = muted ? muted.split(',') : [];
+    const synced = mutedSynced.current;
+    if (!synced || synced.user !== userId) {
+      mutedSynced.current = { user: userId, muted };
+      void keepPushOn(list, userId).then(() => resyncMuted(list, userId));
+    } else if (synced.muted !== muted) {
+      void syncMutedEvents(list).then((ok) => {
+        // Only a list the server took counts as synced; a failed one is sent again on the next change.
+        if (ok && mutedSynced.current?.user === userId) mutedSynced.current = { user: userId, muted: mutedEvents(prefsRef.current).join(',') };
+      });
+    }
+  }, [muted, userId, resyncMuted]);
+
+  // Whether the server sends push at all (it doesn't in every setup).
+  useEffect(() => {
+    setPushAvailable(null);
+    if (!userId || isDesktop()) {
+      if (isDesktop()) setPushAvailable(false);
+      return;
+    }
+    let live = true;
+    getPushState()
+      .then((state) => { if (live) setPushAvailable(Boolean(state.available && state.public_key)); })
+      .catch(() => { if (live) setPushAvailable(false); });
+    return () => { live = false; };
+  }, [userId]);
+
+  const notifyPushChanged = useCallback(() => {
+    setPushOffer(false);
+    setBrowserPermission(readPermission());
+    setPushVersion((v) => v + 1);
+  }, []);
+
+  // The permission can change in the browser's own settings: check again
+  // when the person comes back, and listen where the browser says.
+  useEffect(() => {
+    const check = () => setBrowserPermission(readPermission());
+    window.addEventListener('focus', check);
+    document.addEventListener('visibilitychange', check);
+    let status: PermissionStatus | null = null;
+    let live = true;
+    navigator.permissions?.query?.({ name: 'notifications' as PermissionName })
+      .then((s) => {
+        if (!live) return;
+        status = s;
+        s.addEventListener?.('change', check);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+      window.removeEventListener('focus', check);
+      document.removeEventListener('visibilitychange', check);
+      status?.removeEventListener?.('change', check);
+    };
+  }, []);
+
+  // Other tabs: the offer answered, push turned off or on, prefs changed.
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null) return;
+      if (event.key === prefsKey) {
+        const next = { ...DEFAULT_PREFS, ...(event.newValue ? safeParse(event.newValue) : {}) } as NotificationPrefs;
+        setPrefs((current) => (JSON.stringify(current) === JSON.stringify(next) ? current : next));
+      } else if (event.key === ASKED_KEY || event.key === OFF_KEY) {
+        if (event.newValue) setPushOffer(false);
+        setBrowserPermission(readPermission());
+        setPushVersion((v) => v + 1);
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [prefsKey]);
+
+  // Presence: tell the server when this browser is in front of the person
+  // and which chat is open, so it doesn't push what is already on screen.
+  useEffect(() => {
+    if (!web) return;
+    const focused = () => !document.hidden && document.hasFocus();
+    const onFocus = () => void reportPresence(true, activeChat);
+    const onBlur = () => void reportPresence(false, activeChat, true);
+    const onVisibility = () => void reportPresence(focused(), activeChat, document.hidden);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibility);
+    const timer = window.setInterval(() => {
+      if (focused()) void reportPresence(true, activeChat);
+    }, 10_000);
+    void reportPresence(focused(), activeChat);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(timer);
+    };
+  }, [web, activeChat, pushVersion]);
+
+  const acceptPushOffer = useCallback(async () => {
+    answerPushOffer();
+    setPushOffer(false);
+    try {
+      // Asked first, straight from the click: Safari only asks from one.
+      if ((await Notification.requestPermission()) !== 'granted') return false;
+      const state = await getPushState();
+      // Without push on the server, notifications still show while a tab is open.
+      if (state.available && state.public_key) {
+        const sent = mutedEvents(prefsRef.current);
+        await enablePush(state.public_key, sent);
+        if (userId) resyncMuted(sent, userId);
+      }
+      return true;
+    } catch {
+      return typeof Notification !== 'undefined' && Notification.permission === 'granted';
+    } finally {
+      setBrowserPermission(readPermission());
+      setPushVersion((v) => v + 1);
+    }
+  }, [userId, resyncMuted]);
+  const declinePushOffer = useCallback(() => {
+    answerPushOffer();
+    setPushOffer(false);
+  }, []);
+
+  const offerShown = pushOffer && pushAvailable === true && !isDesktop();
   const value = useMemo<NotificationsContextValue>(
     () => ({
       notifications,
@@ -470,13 +704,25 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
       setPref,
       push,
       toasts,
+      pushOffer: offerShown,
+      acceptPushOffer,
+      declinePushOffer,
+      browserPermission,
+      pushAvailable,
+      pushVersion,
+      notifyPushChanged,
       dismissToast,
       engine,
     }),
-    [notifications, inbox, inboxLoaded, refreshInbox, openInboxItem, markAllRead, markRead, dismiss, prefs, setPref, push, toasts, dismissToast, engine],
+    [notifications, inbox, inboxLoaded, refreshInbox, openInboxItem, markAllRead, markRead, dismiss, prefs, setPref, push, toasts, offerShown, acceptPushOffer, declinePushOffer, browserPermission, pushAvailable, pushVersion, notifyPushChanged, dismissToast, engine],
   );
 
-  return <NotificationsContext.Provider value={value}>{children}</NotificationsContext.Provider>;
+  return (
+    <NotificationsContext.Provider value={value}>
+      {inRouter && <ChatAddress onChange={setRouteChat} />}
+      {children}
+    </NotificationsContext.Provider>
+  );
 }
 
 export function useNotifications(): NotificationsContextValue {

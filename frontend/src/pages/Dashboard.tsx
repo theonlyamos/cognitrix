@@ -42,6 +42,7 @@ import { LiveBadge } from '@/components/artifacts/ArtifactViewer';
 import type { PagePower, PageSummary } from '@/lib/artifactPages';
 import { modelName, scheduleInWords, statusLabel } from '@/lib/plain';
 import { tr, dateLocale, trn } from '@/lib/i18n';
+import { LIGHT } from '@/lib/sharedGet';
 
 interface Agent {
   id: string;
@@ -377,7 +378,7 @@ export default function Dashboard() {
       .catch(() => undefined);
     return () => { alive = false; };
   }, []);
-  const agents = useResource<Agent[]>('/agents');
+  const agents = useResource<Agent[]>('/agents', LIGHT);
   const chats = useResource<ChatRow[]>('/sessions/chats');
   const tasks = useResource<TaskRow[]>('/tasks');
   const automations = useResource<AutomationRow[]>('/automations');

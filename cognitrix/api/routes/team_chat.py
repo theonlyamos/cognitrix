@@ -313,6 +313,10 @@ async def _start_turn(
         history_len=history_len,
         stop=stop,
     )
+    from cognitrix.common import push_alerts
+
+    run.on_finish.append(push_alerts.reply_hook(
+        getattr(team, 'name', '') or '', push_alerts.chat_href(str(session.id), str(team.id))))
     task = asyncio.create_task(_run_turn(
         session, team, members, message,
         run=run,
@@ -396,6 +400,9 @@ async def _run_turn(
         session_id=session_id,
         stream_id='group',
         user_key=run_key,
+        push=True,
+        agent_name=getattr(team, 'name', '') or '',
+        href=f'/home?team={team.id}&chat={session_id}',
     ))
     effort_token = turn_reasoning_effort.set(effort)
     media_token = None
@@ -408,19 +415,22 @@ async def _run_turn(
             selected_image=None,
             vision_data_uri_cache={},
         ))
+        before = len(session.chat or [])
         await group_chat.run_group_turn(
             session, team, members, message, emit=emit, run_agent=run_agent,
         )
+        if not _anyone_replied((session.chat or [])[before:]):
+            # Every member failed (or nobody spoke): no "replied" push.
+            run.failed = True
     except asyncio.CancelledError:
         terminal = {'type': 'turn_stopped', 'content': '', 'session_id': session_id}
     except Exception as exc:
         logger.exception('Group chat turn failed')
-        run.record({
+        terminal = {
             'type': 'error',
             'content': _UPLOAD_FAILED if isinstance(exc, _UploadFailed) else str(exc),
             'session_id': session_id,
-        })
-        # The error event above already told the page; end the run normally.
+        }
     finally:
         if media_token is not None:
             reset_media_turn_context(media_token)
@@ -438,6 +448,14 @@ async def _run_turn(
         except BaseException:
             logger.exception('Failed to clean staged team chat attachments')
         run.finish(terminal)
+
+
+def _anyone_replied(entries: list[dict[str, Any]]) -> bool:
+    """Whether a member answered with text in these new transcript entries."""
+    return any(
+        str(e.get('role', '')).lower() == 'assistant' and group_chat.visible_text(e)
+        for e in entries if isinstance(e, dict)
+    )
 
 
 _UPLOAD_FAILED = 'The attached files could not be read. Send them again.'

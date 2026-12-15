@@ -110,7 +110,11 @@ async def _worker() -> Result:
     if celery_worker.USE_FILESYSTEM_BROKER:
         if celery_worker.local_worker_running():
             return ok('The built-in job runner is up')
-        return failed('The job runner is not running, so tasks will not start.',
+        # It is started when a task is, and stopped again when it has had
+        # nothing to do for a while: check that it starts.
+        if await asyncio.to_thread(celery_worker.ensure_local_worker):
+            return ok('The built-in job runner starts when a task does')
+        return failed('The job runner did not start, so tasks will not start.',
                       f'Restart Cognitrix. Its log is at {celery_worker.WORKER_LOGFILE}.')
 
     def ping() -> dict | None:

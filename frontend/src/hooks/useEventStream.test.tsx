@@ -1,6 +1,6 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { useEventStream } from '@/hooks/useEventStream';
+import { CONNECT_TIMEOUT_MS, IDLE_TIMEOUT_MS, useEventStream } from '@/hooks/useEventStream';
 
 describe('useEventStream', () => {
   afterEach(() => {
@@ -255,6 +255,56 @@ describe('useEventStream wake-ups', () => {
     const { unmount } = renderHook(() => useEventStream({ path: '/events', autoReconnect: false }));
     await waitFor(() => expect(listener).toHaveBeenCalled());
     window.removeEventListener('cognitrix:auth-expired', listener);
+    unmount();
+  });
+
+  it('drops an attempt the server never answers and tries again', async () => {
+    vi.useFakeTimers();
+    const signals: AbortSignal[] = [];
+    const fetchMock = vi.fn((_url: string, init: { signal: AbortSignal }) => {
+      signals.push(init.signal);
+      return new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    localStorage.setItem('token', 'test-token');
+
+    const { result, unmount } = renderHook(() => useEventStream({ path: '/events', maxRetries: 2 }));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.current.isConnecting).toBe(true);
+
+    await act(async () => { vi.advanceTimersByTime(CONNECT_TIMEOUT_MS); });
+    expect(signals[0].aborted).toBe(true);
+    await act(async () => { vi.advanceTimersByTime(1000); });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    unmount();
+  });
+
+  it('reconnects when an open stream goes quiet', async () => {
+    vi.useFakeTimers();
+    const quietReader = {
+      read: vi.fn(() => new Promise(() => undefined)),
+      cancel: vi.fn().mockResolvedValue(undefined),
+    };
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, body: { getReader: () => quietReader } });
+    vi.stubGlobal('fetch', fetchMock);
+    localStorage.setItem('token', 'test-token');
+    const onDisconnect = vi.fn();
+
+    const { result, unmount } = renderHook(() => useEventStream({ path: '/events', onDisconnect }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(result.current.isConnected).toBe(true);
+
+    await act(async () => { vi.advanceTimersByTime(IDLE_TIMEOUT_MS); });
+    expect(quietReader.cancel).toHaveBeenCalled();
+    expect(onDisconnect).toHaveBeenCalled();
+    expect(result.current.isConnected).toBe(false);
+    await act(async () => { vi.advanceTimersByTime(1000); });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     unmount();
   });
 });

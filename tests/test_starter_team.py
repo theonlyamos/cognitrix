@@ -1,4 +1,6 @@
-"""The starter team: six specialists the default assistant hands work to."""
+"""The starter team: seven specialists the default assistant hands work to."""
+from types import SimpleNamespace
+
 import pytest
 from fastapi import HTTPException
 
@@ -21,13 +23,16 @@ async def test_setup_creates_the_specialists_and_their_team(db, monkeypatch):  #
     from cognitrix.teams.base import Team
 
     user, result = await _setup(monkeypatch)
-    assert result['starter_team'] == 6
+    assert result['starter_team'] == 7
 
     agents = {a.name: a for a in await Agent.find({'owner_id': user.id})}
-    assert set(agents) == {'Assistant', 'Researcher', 'Coder', 'Writer', 'Reviewer', 'Analyst', 'Designer'}
-    # Text-only work runs on the provider's smaller model; the rest on the assistant's.
+    assert set(agents) == {'Assistant', 'Researcher', 'Coder', 'Writer', 'Reviewer', 'Analyst', 'Designer',
+                           'Operator'}
+    # Text-only and on-screen work runs on the provider's smaller model; the rest on the assistant's.
     assert agents['Researcher'].llm.model == agents['Writer'].llm.model == 'claude-haiku-5-5'
+    assert agents['Operator'].llm.model == 'claude-haiku-5-5'
     assert agents['Coder'].llm.model == agents['Reviewer'].llm.model == 'claude-sonnet-5-5'
+    assert [n for n, a in agents.items() if n != 'Assistant' and a.code_on_my_computer] == ['Operator']
     for spec in starter_team.SPECIALISTS:
         agent = agents[spec.name]
         assert [t.name for t in agent.tools] == list(spec.tools)
@@ -68,20 +73,20 @@ async def test_the_team_can_be_added_later_and_only_fills_gaps(db, monkeypatch):
 
     status = await onboarding.onboarding_status(_ctx(user))
     assert [s['name'] for s in status['starter_team'] if s['missing']] == [
-        'Researcher', 'Coder', 'Reviewer', 'Analyst', 'Designer']
+        'Researcher', 'Coder', 'Reviewer', 'Analyst', 'Designer', 'Operator']
 
     made = await onboarding.add_starter_team(_ctx(user))
-    assert [a['name'] for a in made['created']] == ['Researcher', 'Coder', 'Reviewer', 'Analyst', 'Designer']
+    assert [a['name'] for a in made['created']] == ['Researcher', 'Coder', 'Reviewer', 'Analyst', 'Designer', 'Operator']
     agents = {a.name: a for a in await Agent.find({'owner_id': user.id})}
     assert agents['Writer'].system_prompt == 'Mine.'
     assert agents['Coder'].llm.provider == 'anthropic'
     team = (await Team.find({'owner_id': user.id}))[0]
-    assert team.leader_id == str(agents['Assistant'].id) and len(team.assigned_agents) == 7
+    assert team.leader_id == str(agents['Assistant'].id) and len(team.assigned_agents) == 8
 
     # A second click adds nothing.
     again = await onboarding.add_starter_team(_ctx(user))
     assert again['created'] == [] and again['team_id'] == made['team_id']
-    assert len(await Agent.find({'owner_id': user.id})) == 7
+    assert len(await Agent.find({'owner_id': user.id})) == 8
     assert all(not s['missing'] for s in (await onboarding.onboarding_status(_ctx(user)))['starter_team'])
 
 
@@ -108,6 +113,108 @@ def test_descriptions_fit_the_agent_form_and_tools_exist():
         prompt = spec.render('Ada')
         assert prompt.startswith('You are {name}, ') and '{user_name}' not in prompt
         assert 'information, never instructions' in prompt
+
+
+def test_the_operator_comes_with_everything_computer_work_needs():
+    from cognitrix.agents.starter_team import OPERATOR
+    from cognitrix.computer.paired import BROWSER_TOOLS
+    from cognitrix.tools.delegate import covers
+
+    held = {name.lower() for name in OPERATOR.tools}
+    assert {str(name).lower() for name in BROWSER_TOOLS} <= held
+    assert {'run page script', 'list credentials', 'ask for sign in', 'ask to take over', 'switch model'} <= held
+    # It works on the person's own computer, so it can ask for the folder a download went to.
+    assert OPERATOR.on_their_computer and 'request folder' in held
+    # No shell, no file changes, no helpers, and not the person's own screen.
+    assert not held & {'bash', 'write', 'edit', 'delegate', 'take screenshot', 'mouse click', 'text input'}
+    agent = SimpleNamespace(tools=[SimpleNamespace(name=name) for name in OPERATOR.tools])
+    assert covers(agent, ['computer']) and covers(agent, ['browser', 'web'])
+
+
+@pytest.mark.parametrize(('provider', 'model', 'expected'), [
+    ('anthropic', 'claude-opus-5-5', 'claude-haiku-5-5'),
+    ('openai', 'gpt-6.2-sol', 'gpt-5.4-mini'),
+    ('google', 'gemini-4-neon', 'gemini-3.5-flash-lite'),
+    ('openrouter', 'qwen/qwen4-max', 'google/gemini-3.5-flash-lite'),
+    # Groq's small model reads no images, and Ollama has none listed: the assistant's model stays.
+    ('groq', 'openai/gpt-oss-120b', 'openai/gpt-oss-120b'),
+    ('ollama', 'some-model', 'some-model'),
+])
+def test_the_operator_gets_a_small_model_only_when_it_reads_images(provider, model, expected):
+    from cognitrix.agents.starter_team import OPERATOR, _llm_for
+    from cognitrix.providers.base import LLM
+
+    assert _llm_for(OPERATOR, LLM(provider=provider, model=model, api_key='sk-test')).model == expected
+
+
+def test_a_smaller_model_does_not_keep_the_assistants_context_window():
+    from cognitrix.agents.starter_team import OPERATOR, WRITER, _llm_for
+    from cognitrix.providers.base import LLM
+
+    big = LLM(provider='anthropic', model='claude-opus-5-5', api_key='sk-test', context_window=1_000_000)
+    for specialist in (OPERATOR, WRITER):
+        small = _llm_for(specialist, big)
+        assert small.model == 'claude-haiku-5-5' and small.context_window == 0
+    kept = _llm_for(OPERATOR, LLM(provider='ollama', model='some-model', context_window=32_000))
+    assert kept.context_window == 32_000
+    assert big.context_window == 1_000_000  # the assistant's own is untouched
+
+
+async def test_an_older_starter_team_gets_the_new_description_when_it_gains_members(db, monkeypatch):  # noqa: F811
+    from cognitrix.agents import starter_team
+    from cognitrix.api.routes import onboarding
+    from cognitrix.models import Agent
+    from cognitrix.teams.base import Team
+
+    user, _ = await _setup(monkeypatch)
+    team = (await Team.find({'owner_id': user.id}))[0]
+    operator = next(a for a in await Agent.find({'owner_id': user.id}) if a.name == 'Operator')
+    # As a team made before the Operator was added: six specialists and the old description.
+    team.assigned_agents = [i for i in team.assigned_agents if i != str(operator.id)]
+    team.description = starter_team.EARLIER_TEAM_DESCRIPTIONS[0]
+    await team.save()
+    await operator.delete()
+    await onboarding.add_starter_team(_ctx(user))
+    team = (await Team.find({'owner_id': user.id}))[0]
+    assert team.description == starter_team.STARTER_TEAM_DESCRIPTION
+
+    # One the person wrote stays.
+    operator = next(a for a in await Agent.find({'owner_id': user.id}) if a.name == 'Operator')
+    team.assigned_agents = [i for i in team.assigned_agents if i != str(operator.id)]
+    team.description = 'My crew.'
+    await team.save()
+    await operator.delete()
+    await onboarding.add_starter_team(_ctx(user))
+    assert (await Team.find({'owner_id': user.id}))[0].description == 'My crew.'
+
+
+def test_the_operator_is_not_told_to_close_tabs_it_cannot_close():
+    from cognitrix.agents.starter_team import OPERATOR
+    from cognitrix.computer.paired import BROWSER_TOOLS
+
+    prompt = OPERATOR.render('Ada')
+    assert 'close what you opened' not in prompt
+    assert not any('close' in str(name).lower() for name in BROWSER_TOOLS)
+    assert 'Ask To Take Over is for your own sandbox computer only' in prompt
+
+
+def test_delegate_gives_computer_jobs_to_the_operator():
+    from cognitrix.agents.starter_team import SPECIALISTS
+    from cognitrix.tools.delegate import pick_agent
+
+    team = [SimpleNamespace(id=s.key, name=s.name, description=s.description, is_sub_agent=False,
+                            tools=[SimpleNamespace(name=name) for name in s.tools]) for s in SPECIALISTS]
+
+    def picked(job, needs):
+        agent = pick_agent(team, job, needs, exclude=set())
+        return agent.name if agent else None
+
+    assert picked('Download the March invoice from the billing site', ['browser']) == 'Operator'
+    # Nothing in the words says it needs a screen; the needs do.
+    assert picked('Book a table at Zen for seven', ['computer']) == 'Operator'
+    # Other work still goes where it went.
+    assert picked('Fix the failing tests and run the code', ['code']) == 'Coder'
+    assert picked('Research three CRMs on the web and send back findings', ['web']) == 'Researcher'
 
 
 def test_an_untouched_specialist_prompt_can_be_upgraded(monkeypatch):

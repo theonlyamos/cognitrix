@@ -319,3 +319,415 @@ async def test_an_agent_without_window_tools_or_a_chat_in_the_browser_is_not_off
     await in_browser('hi', windows, 'web', False, out,
                      tool_context=ToolExecutionContext(user_id='u1', session_id=str(in_browser.id)))
     assert "The person's own browser" not in prompts[-1] and "## The person's browser" in prompts[-1]
+
+
+def test_a_started_chat_is_told_which_browser_its_caller_works_in():
+    from cognitrix.browser import act
+    from cognitrix.tools.chats import _browser_of
+    from cognitrix.tools.utils import ToolExecutionContext
+
+    # A chat set to the browser.
+    assert _browser_of(ToolExecutionContext(user_id='u1', browser='d1')) == {'browser': 'd1'}
+    # A chat that isn't in one, though one is offered.
+    token = act.enter_offer(_offer('d1'))
+    try:
+        assert _browser_of(ToolExecutionContext(user_id='u1')) == {}
+    finally:
+        act.leave_offer(token)
+    # An API key's turn, and one that may only look, pass nothing on.
+    assert _browser_of(ToolExecutionContext(user_id='u1', browser='d1', api_key_id='k')) == {}
+    assert _browser_of(ToolExecutionContext(user_id='u1', browser='d1', read_only=True)) == {}
+
+
+async def test_the_browser_a_caller_moved_into_counts_too(linked):
+    from cognitrix.browser import act
+    from cognitrix.tools.chats import _browser_of
+    from cognitrix.tools.utils import ToolExecutionContext
+
+    offer = _offer(linked.device_id)
+    token = act.enter_offer(offer)
+    try:
+        await act.switch_to(offer, linked.device_id)
+        assert _browser_of(ToolExecutionContext(user_id='u1', session_id='chat-9')) == {'browser': linked.device_id}
+        await act.switch_back(offer)
+        assert _browser_of(ToolExecutionContext(user_id='u1', session_id='chat-9')) == {}
+    finally:
+        act.leave_offer(token)
+
+
+@pytest.mark.parametrize('online', [True, False])
+async def test_an_agent_called_from_a_browser_chat_works_in_that_browser(linked, monkeypatch, online):
+    """The caller's chat is set to the linked browser and the agents' sandboxed computer is on (so an agent would
+    browse there). The Operator it calls opens the page in the person's browser, under its own chat."""
+    from cognitrix.agents.starter_team import OPERATOR, _tools
+    from cognitrix.browser import act
+    from cognitrix.models import Agent
+    from cognitrix.providers.base import LLM
+    from cognitrix.sessions.base import Session
+    from cognitrix.tools.misc import call_agent
+    from cognitrix.tools.utils import ToolExecutionContext, reset_execution_context, set_execution_context
+    from cognitrix.utils.llm_response import LLMResponse
+
+    monkeypatch.setattr('cognitrix.common.sandbox_work.sandbox_available', lambda: True)
+    operator = Agent(name='Operator', llm=LLM(provider='openai', base_url='http://x', api_key='k', model='m'),
+                     system_prompt=OPERATOR.render('Ada'), tools=_tools(OPERATOR.tools), owner_id='u1',
+                     permission_level='allow')
+    await operator.save()
+    caller = Session(agent_id='a1', user_id='u1', computer=linked.device_id)
+    await caller.save()
+    prompts = []
+
+    def reply(prompt):
+        response = LLMResponse()
+        if 'Write a short title' in str(prompt):
+            response.add_chunk('Order')
+            return response
+        prompts.append(str(prompt[0].get('content')))
+        if len(prompts) == 1 and online:
+            response.tool_calls = [{'name': 'Open App', 'arguments': {'target': 'https://shop.example/orders'},
+                                    'tool_call_id': 'c1'}]
+        else:
+            response.add_chunk('Done')
+        return response
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kw):
+        response = reply(prompt)
+
+        async def chunks():
+            yield response
+
+        return chunks() if stream else response
+
+    monkeypatch.setattr('cognitrix.providers.base.LLMManager.generate_response', staticmethod(fake_generate))
+    key = act.begin_turn(str(caller.id), linked.device_id, 'Ada', [])
+    token = set_execution_context(ToolExecutionContext(user_id='u1', session_id=str(caller.id), agent_id='a1',
+                                                       browser=linked.device_id))
+    linked.conn.paused = not online
+    try:
+        answer = (await call_agent.run(name='Operator', task='Read the order number at shop.example/orders',
+                                       parent=SimpleNamespace(id='a1', name='Ada'))).content
+        assert 'Done' in answer, answer
+        helper = next(s for s in await Session.find({'user_id': 'u1'}) if str(s.id) != str(caller.id))
+        assert helper.started_by['browser'] == linked.device_id
+        assert not helper.computer  # it is offered the browser; it doesn't take over the chat's own
+        if online:
+            assert [c['tool'] for c in linked.calls] == ['Open App']
+            # Its tabs are its own chat's, never the caller's.
+            assert linked.calls[0]['ctx']['session_id'] == str(helper.id)
+            assert 'The agent that gave you this job works in' in prompts[0]
+            # The helper's turn ended; the caller's is still in the browser.
+            assert [m['session_id'] for m in _turn_ends(linked)] == [str(helper.id)]
+        else:
+            assert linked.calls == [] and act.CALLERS_BROWSER_GONE in prompts[0]
+        assert act.turn_browser_id(key) == linked.device_id
+    finally:
+        reset_execution_context(token)
+        await act.end_turn(key)
+
+
+@pytest.mark.parametrize('switch', [None, True])
+async def test_the_operator_browses_in_the_persons_browser_unless_the_chat_is_in_the_sandbox(linked, monkeypatch, switch):
+    """The sandboxed computer is on, and nobody mentioned a browser."""
+    from cognitrix.agents.starter_team import OPERATOR, _tools
+    from cognitrix.models import Agent
+    from cognitrix.providers.base import LLM
+    from cognitrix.sessions.base import Session
+    from cognitrix.tools.utils import ToolExecutionContext
+    from cognitrix.utils.llm_response import LLMResponse
+
+    monkeypatch.setattr('cognitrix.common.sandbox_work.sandbox_available', lambda: True)
+    prompts = []
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kw):
+        if 'Write a short title' not in str(prompt):
+            prompts.append(str(prompt[0].get('content')))
+        response = LLMResponse()
+        response.add_chunk('ok')
+        return response
+
+    monkeypatch.setattr('cognitrix.providers.base.LLMManager.generate_response', staticmethod(fake_generate))
+
+    async def out(*args, **kwargs):
+        return None
+
+    operator = Agent(name='Operator', llm=LLM(provider='openai', base_url='http://x', api_key='k', model='m'),
+                     system_prompt=OPERATOR.render('Ada'), tools=_tools(OPERATOR.tools), owner_id='u1',
+                     code_on_my_computer=OPERATOR.on_their_computer)
+    chat = Session(agent_id='a1', user_id='u1', run_in_sandbox=switch)
+    await chat.save()
+    await chat('Find my last order', operator, 'web', False, out,
+               tool_context=ToolExecutionContext(user_id='u1', session_id=str(chat.id)))
+    assert ('opens it there by itself' in prompts[0]) is (switch is None)
+
+
+async def test_workers_started_together_are_told_the_browser_too(linked, monkeypatch):
+    from cognitrix.swarms import service
+    from cognitrix.tools.utils import ToolExecutionContext, reset_execution_context, set_execution_context
+
+    async def stop_here(self):
+        raise RuntimeError(self.target.get('browser'))
+
+    monkeypatch.setattr(service.SwarmRun, 'save', stop_here)
+    specs = service.parse_specs([{'name': 'one', 'brief': 'Look at shop.example'}])
+    token = set_execution_context(ToolExecutionContext(user_id='u1', browser=linked.device_id))
+    try:
+        with pytest.raises(RuntimeError, match=str(linked.device_id)):
+            await service.start_swarm('u1', SimpleNamespace(id='a1', name='Ada'), specs)
+        with pytest.raises(RuntimeError, match='None'):
+            await service.start_swarm('u1', SimpleNamespace(id='a1', name='Ada'), specs, run_id='r1', task_id='t1')
+    finally:
+        reset_execution_context(token)
+
+
+# ------------------------------------------------- the Operator called from a chat in the sandbox
+
+async def _saved_operator():
+    from cognitrix.agents.starter_team import OPERATOR, _tools
+    from cognitrix.models import Agent
+    from cognitrix.providers.base import LLM
+
+    operator = Agent(name='Operator', llm=LLM(provider='openai', base_url='http://x', api_key='k', model='m'),
+                     system_prompt=OPERATOR.render('Ada'), tools=_tools(OPERATOR.tools), owner_id='u1',
+                     permission_level='allow', code_on_my_computer=OPERATOR.on_their_computer,
+                     # Every tool is sent on every step, so the test sees what the turn has.
+                     tool_mode={'code': False, 'on_demand': False})
+    await operator.save()
+    return operator
+
+
+def _tool_names(tools) -> set[str]:
+    names = set()
+    for tool in tools or []:
+        if isinstance(tool, dict):
+            tool = tool.get('function', tool)
+            names.add(str(tool.get('name', '')).lower().replace('_', ' '))
+        else:
+            names.add(str(getattr(tool, 'name', '')).lower().replace('_', ' '))
+    return names
+
+
+def _fake_model(monkeypatch, opens: str | None):
+    """The model: opens ``opens`` (if any) on its first round, then answers Done.
+    Returns the system prompts and tool names of the rounds."""
+    from cognitrix.utils.llm_response import LLMResponse
+
+    seen = {'prompts': [], 'tools': []}
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kw):
+        response = LLMResponse()
+        if 'Write a short title' in str(prompt):
+            response.add_chunk('Order')
+        else:
+            seen['prompts'].append(str(prompt[0].get('content')))
+            seen['tools'].append(_tool_names(tools))
+            if len(seen['prompts']) == 1 and opens:
+                response.tool_calls = [{'name': 'Open App', 'arguments': {'target': opens}, 'tool_call_id': 'c1'}]
+            else:
+                response.add_chunk('Done')
+
+        async def chunks():
+            yield response
+
+        return chunks() if stream else response
+
+    monkeypatch.setattr('cognitrix.providers.base.LLMManager.generate_response', staticmethod(fake_generate))
+    return seen
+
+
+_SHELL = {'bash', 'write', 'edit', 'grep', 'copy back from sandbox', 'run tests', 'switch computer for code'}
+
+
+@pytest.mark.parametrize('browser_chat', [False, True])
+async def test_the_operator_called_from_a_chat_in_the_sandbox_by_default_stays_in_the_persons_browser(
+        linked, monkeypatch, browser_chat):
+    """The assistant's turn is in the sandbox only because the sandboxed computer is on. The Operator it
+    calls keeps to the person's linked browser and never gets a shell or file editing."""
+    from cognitrix.browser import act
+    from cognitrix.sessions.base import Session
+    from cognitrix.tools.misc import call_agent
+    from cognitrix.tools.utils import ToolExecutionContext, reset_execution_context, set_execution_context
+
+    monkeypatch.setattr('cognitrix.common.sandbox_work.sandbox_available', lambda: True)
+    await _saved_operator()
+    caller = Session(agent_id='a1', user_id='u1', computer=linked.device_id if browser_chat else None)
+    await caller.save()
+    seen = _fake_model(monkeypatch, 'https://shop.example/orders')
+    key = act.begin_turn(str(caller.id), linked.device_id, 'Ada', []) if browser_chat else ''
+    token = set_execution_context(ToolExecutionContext(
+        user_id='u1', session_id=str(caller.id), agent_id='a1', sandbox=True,
+        browser=linked.device_id if browser_chat else None))
+    try:
+        answer = (await call_agent.run(name='Operator', task='Read the order number at shop.example/orders',
+                                       parent=SimpleNamespace(id='a1', name='Ada'))).content
+        assert 'Done' in answer, answer
+        helper = next(s for s in await Session.find({'user_id': 'u1'}) if str(s.id) != str(caller.id))
+        assert helper.run_in_sandbox is not True and 'work_as' not in (helper.started_by or {})
+        assert 'open app' in seen['tools'][0] and not (seen['tools'][0] & _SHELL), sorted(seen['tools'][0] & _SHELL)
+        assert 'opens it there by itself' in seen['prompts'][0]
+        assert [c['tool'] for c in linked.calls] == ['Open App']
+        assert linked.calls[0]['ctx']['session_id'] == str(helper.id)
+    finally:
+        reset_execution_context(token)
+        if key:
+            await act.end_turn(key)
+
+
+@pytest.mark.parametrize('browser_chat', [False, True])
+async def test_a_caller_that_chose_the_sandbox_sends_the_operator_there(linked, monkeypatch, browser_chat):
+    from cognitrix.sessions.base import Session
+    from cognitrix.tools.misc import call_agent
+    from cognitrix.tools.utils import ToolExecutionContext, reset_execution_context, set_execution_context
+
+    monkeypatch.setattr('cognitrix.common.sandbox_work.sandbox_available', lambda: True)
+    await _saved_operator()
+    caller = Session(agent_id='a1', user_id='u1', run_in_sandbox=True,
+                     computer=linked.device_id if browser_chat else None)
+    await caller.save()
+    seen = _fake_model(monkeypatch, None)
+    token = set_execution_context(ToolExecutionContext(
+        user_id='u1', session_id=str(caller.id), agent_id='a1', sandbox=True,
+        browser=linked.device_id if browser_chat else None))
+    try:
+        await call_agent.run(name='Operator', task='Read the order number at shop.example/orders',
+                             parent=SimpleNamespace(id='a1', name='Ada'))
+        helper = next(s for s in await Session.find({'user_id': 'u1'}) if str(s.id) != str(caller.id))
+        assert helper.run_in_sandbox is True
+        assert 'opens it there by itself' not in seen['prompts'][0]
+        assert 'The agent that gave you this job works in' not in seen['prompts'][0]
+        # Still no shell or file editing for an agent that wasn't given them.
+        assert 'open app' in seen['tools'][0] and not (seen['tools'][0] & _SHELL), sorted(seen['tools'][0] & _SHELL)
+        assert linked.calls == []
+    finally:
+        reset_execution_context(token)
+
+
+async def test_a_helper_chat_switched_to_the_sandbox_keeps_to_it_though_its_caller_is_in_the_browser(
+        linked, monkeypatch):
+    from cognitrix.agents.starter_team import OPERATOR, _tools
+    from cognitrix.models import Agent
+    from cognitrix.providers.base import LLM
+    from cognitrix.sessions.base import Session
+    from cognitrix.tools.utils import ToolExecutionContext
+
+    monkeypatch.setattr('cognitrix.common.sandbox_work.sandbox_available', lambda: True)
+    seen = _fake_model(monkeypatch, None)
+    operator = Agent(name='Operator', llm=LLM(provider='openai', base_url='http://x', api_key='k', model='m'),
+                     system_prompt=OPERATOR.render('Ada'), tools=_tools(OPERATOR.tools), owner_id='u1',
+                     code_on_my_computer=True, tool_mode={'code': False, 'on_demand': False})
+    chat = Session(agent_id='a1', user_id='u1', run_in_sandbox=True, started_by={'browser': linked.device_id})
+    await chat.save()
+
+    async def out(*args, **kwargs):
+        return None
+
+    await chat('Find my last order', operator, 'web', False, out,
+               tool_context=ToolExecutionContext(user_id='u1', session_id=str(chat.id)))
+    assert 'open app' in seen['tools'][0] and not (seen['tools'][0] & _SHELL), sorted(seen['tools'][0] & _SHELL)
+    assert 'The agent that gave you this job works in' not in seen['prompts'][0]
+    assert 'opens it there by itself' not in seen['prompts'][0]
+
+
+async def test_an_unsaved_helper_names_its_own_chat_to_the_browser(linked, monkeypatch):
+    """Call Agent from an incognito chat (or when the helper's chat can't be saved): the helper's tabs,
+    Stop and waiting steps still belong to its own chat."""
+    from cognitrix.browser import act
+    from cognitrix.sessions.base import Session
+    from cognitrix.tools import misc
+    from cognitrix.tools.utils import ToolExecutionContext, reset_execution_context, set_execution_context
+
+    async def unsaved(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(misc, '_helper_chat', unsaved)
+    await _saved_operator()
+    caller = Session(agent_id='a1', user_id='u1', computer=linked.device_id)
+    await caller.save()
+    _fake_model(monkeypatch, 'https://shop.example/orders')
+    key = act.begin_turn(str(caller.id), linked.device_id, 'Ada', [])
+    token = set_execution_context(ToolExecutionContext(user_id='u1', session_id=str(caller.id), agent_id='a1',
+                                                       browser=linked.device_id))
+    try:
+        answer = (await misc.call_agent.run(name='Operator', task='Read the order number at shop.example/orders',
+                                            parent=SimpleNamespace(id='a1', name='Ada'))).content
+        assert 'Done' in answer, answer
+        assert [c['tool'] for c in linked.calls] == ['Open App']
+        owner = linked.calls[0]['ctx']['session_id']
+        assert owner and owner != str(caller.id)
+        # The helper's turn ended under that same id; the caller's is untouched.
+        assert [m['session_id'] for m in _turn_ends(linked)] == [owner]
+        assert act.turn_browser_id(key) == linked.device_id
+    finally:
+        reset_execution_context(token)
+        await act.end_turn(key)
+
+
+async def test_another_browser_is_not_used_when_the_callers_is_gone(linked, monkeypatch):
+    """The caller worked in one browser, which is now paused; another of the person's browsers is online.
+    The helper is told the caller's browser is gone, and the other one is not offered in its place."""
+    from cognitrix.browser import act
+    from cognitrix.sessions.base import Session
+    from cognitrix.tools.utils import ToolExecutionContext
+
+    other = _Tab((await _link(powers=['page', 'act']))['device_id'])
+    try:
+        linked.conn.paused = True
+        assert [b['id'] for b in await act.usable_browsers('u1')] == [str(other.conn.device_id)]
+        seen = _fake_model(monkeypatch, None)
+        operator = await _saved_operator()
+        chat = Session(agent_id=str(operator.id), user_id='u1', started_by={'browser': linked.device_id})
+        await chat.save()
+
+        async def out(*args, **kwargs):
+            return None
+
+        await chat('Find my last order', operator, 'web', False, out,
+                   tool_context=ToolExecutionContext(user_id='u1', session_id=str(chat.id)))
+        assert act.CALLERS_BROWSER_GONE in seen['prompts'][0]
+        assert "The person's own browser" not in seen['prompts'][0]
+        assert other.calls == [] and linked.calls == []
+    finally:
+        other.close()
+
+
+def test_a_task_run_hands_no_browser_on():
+    from cognitrix.tools.chats import _browser_of
+    from cognitrix.tools.utils import ToolExecutionContext
+
+    assert _browser_of(ToolExecutionContext(user_id='u1', browser='d1', run_id='r1', task_id='t1')) == {}
+
+
+async def test_one_browser_runs_only_a_few_calls_at_once(linked, monkeypatch):
+    import asyncio
+
+    from cognitrix.browser import act
+    from cognitrix.computer.paired.hub import hub
+    from cognitrix.tools.utils import ToolExecutionContext, reset_execution_context, set_execution_context
+
+    running, most = 0, 0
+    release = asyncio.Event()
+
+    async def slow_call(*args, **kwargs):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        await release.wait()
+        running -= 1
+        return 'done', [], None
+
+    monkeypatch.setattr(hub, 'call_effect', slow_call)
+
+    async def worker(i):
+        token = set_execution_context(ToolExecutionContext(user_id='u1', session_id=f'chat-{i}', agent_id='a1',
+                                                           browser=linked.device_id))
+        try:
+            return await act.run_in_browser('List Windows', {})
+        finally:
+            reset_execution_context(token)
+
+    calls = [asyncio.create_task(worker(i)) for i in range(act.BROWSER_CALLS_AT_ONCE + 4)]
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert running == act.BROWSER_CALLS_AT_ONCE
+    release.set()
+    assert await asyncio.gather(*calls) == ['done'] * len(calls)
+    assert most == act.BROWSER_CALLS_AT_ONCE

@@ -42,7 +42,7 @@ BUNDLES['files'] = BUNDLES['read']
 
 # Tools on demand and the tool-loading helpers: kept whenever the lead has them,
 # so a small set still works the way the agent is used to.
-ALWAYS = frozenset({'find tools', 'run code', 'request access', 'list mcp tools', 'run mcp tool'})
+ALWAYS = frozenset({'find tools', 'run code', 'request access', 'list mcp tools', 'run mcp tool', 'load skill'})
 
 # Act in the person's name: never a worker's unless the lead names one.
 PERSONAL = frozenset({'memory', 'follow up later', 'search chats', 'read chat', 'set theme', 'send email',
