@@ -878,14 +878,15 @@ class SSEManager:
                 logger.warning(
                     'Rejected chat session with wrong agent session=%s', session.id
                 )
-                terminal = {
+                # Nothing was answered: no "replied" push for this turn.
+                run.failed = True
+                await emit({
                     'type': 'error',
                     'content': (
                         _ATTACHMENT_UNAVAILABLE if has_media else
                         'Could not load the conversation. Please try again.'
                     ),
-                    'session_id': session.id,
-                }
+                })
                 return
 
             if 'chat_model' in action and isinstance(action.get('chat_model'), dict):
@@ -1144,11 +1145,12 @@ class SSEManager:
             }
         except Exception as exc:
             logger.exception('SSE chat action failed')
-            terminal = {
+            if run is not None:
+                run.failed = True  # no "replied" push for a turn that failed
+            await emit({
                 'type': 'error',
                 'content': _ATTACHMENT_UNAVAILABLE if has_media else str(exc),
-                'session_id': session.id if session is not None else requested_sid,
-            }
+            })
         finally:
             if model_token is not None:
                 from cognitrix.providers.base import turn_llm_override

@@ -666,19 +666,20 @@ async def test_a_turn_that_reported_an_error_is_not_pushed(monkeypatch):
     assert pushed == []
 
 
-async def test_a_turn_that_raised_ends_in_an_error_and_is_not_pushed(monkeypatch):
+async def test_a_turn_that_raised_is_not_pushed(monkeypatch):
     async def boom(_session, output):
         await output({'type': 'generate', 'content': 'partial'})
         raise RuntimeError('boom')
 
     pushed, _captured, terminal = await _chat_turn(monkeypatch, call=boom)
-    assert terminal['type'] == 'error' and terminal['content'] == 'boom'
+    # The error goes out as its own event and the turn ends as before.
+    assert terminal['type'] == 'turn_complete'
     assert pushed == []
 
 
-async def test_a_chat_of_another_agent_ends_in_an_error(monkeypatch):
+async def test_a_chat_of_another_agent_is_not_pushed(monkeypatch):
     pushed, _captured, terminal = await _chat_turn(monkeypatch, session_kw={'agent_id': 'agent-2'})
-    assert terminal['type'] == 'error' and pushed == []
+    assert terminal['type'] == 'turn_complete' and pushed == []
 
 
 async def test_a_task_mode_turn_pushes_no_reply(monkeypatch):
