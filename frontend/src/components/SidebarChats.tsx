@@ -130,13 +130,32 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
       || String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
   }, [chatsData, agentById, teamById]);
 
-  // Keep the list fresh while anything is running somewhere.
+  // Keep the list fresh while anything is running somewhere. Only the chats:
+  // the agents list can be most of a megabyte, and reading it again every
+  // four seconds of a long run was most of what the app asked the server for.
   const anyRunning = chats.some(isRunning);
   useEffect(() => {
     if (!anyRunning) return;
-    const timer = window.setInterval(reread, 4_000);
+    const timer = window.setInterval(() => { void refetch({ silent: true }); }, 4_000);
     return () => window.clearInterval(timer);
-  }, [anyRunning, reread]);
+  }, [anyRunning, refetch]);
+
+  // A chat with an agent or team this sidebar hasn't heard of (made since it
+  // last read them): read them again, once per stranger.
+  const strangersRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!chatsData || !agentsData || !teamsData) return;
+    let agentsMissing = false;
+    let teamsMissing = false;
+    for (const chat of chatsData) {
+      const owner = chat.kind === 'team' ? chat.team_id : chat.agent_id;
+      if (!owner || (chat.kind === 'team' ? teamById : agentById).has(owner) || strangersRef.current.has(owner)) continue;
+      strangersRef.current.add(owner);
+      if (chat.kind === 'team') teamsMissing = true; else agentsMissing = true;
+    }
+    if (agentsMissing) void refetchAgents({ silent: true });
+    if (teamsMissing) void refetchTeams({ silent: true });
+  }, [chatsData, agentsData, teamsData, agentById, teamById, refetchAgents, refetchTeams]);
 
   // Chats made somewhere else (an agent starting a chat with another agent,
   // a chat app, another tab) show up without a reload: a cheap token changes

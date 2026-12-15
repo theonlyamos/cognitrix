@@ -52,8 +52,9 @@ describe("What's new window", () => {
     renderIt();
     expect(await screen.findByRole('dialog', { name: 'Cognitrix was updated' })).toBeInTheDocument();
     expect(screen.getByText(/everything new since 0\.5\.5/)).toBeInTheDocument();
-    expect(screen.getByText('Shiny new thing')).toBeInTheDocument();
-    expect(screen.getByText('Older thing')).toBeInTheDocument();
+    // The notes are formatted by a part that loads when they are first shown.
+    expect(await screen.findByText('Shiny new thing')).toBeInTheDocument();
+    expect(await screen.findByText('Older thing')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'All release notes' })).toHaveAttribute('href', status().releases_url);
 
     fireEvent.click(screen.getByRole('button', { name: 'Got it' }));

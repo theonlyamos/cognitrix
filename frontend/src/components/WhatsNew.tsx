@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useId, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useId, useState } from 'react';
 import { api, errorMessage } from '@/lib/api';
 import { Button } from '@/lib/components/ui/button';
-import MarkdownMessage from '@/components/MarkdownMessage';
 import { AGENTS_CHANGED_EVENT } from '@/lib/providers';
 import type { StarterAgent } from '@/components/AssistantSetup';
 import { tr } from '@/lib/i18n';
+
+// Loaded when release notes are shown: the markdown and code-colouring
+// libraries are most of a megabyte, and this window is part of every page.
+const MarkdownMessage = lazy(() => import('@/components/MarkdownMessage'));
 
 /** Fire this to open the What's new window from anywhere (the account menu). */
 export const OPEN_WHATS_NEW_EVENT = 'cognitrix:open-whats-new';
@@ -191,7 +194,9 @@ export function WhatsNewDialog({
                   </div>
                 )}
                 <div className="md text-[13.5px] [&_ol]:list-decimal [&_ul]:list-disc">
-                  <MarkdownMessage content={r.notes} />
+                  <Suspense fallback={<div className="whitespace-pre-wrap">{r.notes}</div>}>
+                    <MarkdownMessage content={r.notes} />
+                  </Suspense>
                 </div>
               </section>
             ))}

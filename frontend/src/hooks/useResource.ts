@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, errorMessage } from '@/lib/api';
+import { errorMessage } from '@/lib/api';
+import { freshGet, keptAnswer, sharedGet } from '@/lib/sharedGet';
 
 /**
  * Fetch a resource from the API with loading/error/refetch state.
@@ -11,15 +12,22 @@ import { api, errorMessage } from '@/lib/api';
  * last, leaving `data` and `loadedPath` on A while the caller waits for B.
  */
 export function useResource<T = unknown>(path: string | null) {
-  const [data, setData] = useState<T | null>(null);
+  // A list this session already read (agents, chats, ...) is on screen from
+  // the first paint; the server is still asked, and its answer replaces it.
+  const [kept] = useState<T | undefined>(() => (path === null ? undefined : keptAnswer<T>(path)));
+  const [data, setData] = useState<T | null>(kept ?? null);
   // Which path `data` came from, so callers can tell stale data apart
   // right after the path changes.
-  const [loadedPath, setLoadedPath] = useState<string | null>(null);
-  const [loading, setLoading] = useState<boolean>(path !== null);
+  const [loadedPath, setLoadedPath] = useState<string | null>(kept === undefined ? null : path);
+  const [loading, setLoading] = useState<boolean>(path !== null && kept === undefined);
   const [error, setError] = useState<string | null>(null);
   const latestRef = useRef(0);
+  const showsKeptRef = useRef(kept !== undefined);
 
-  const refetch = useCallback(async (opts?: { silent?: boolean }) => {
+  // first: the read made when this part appears (or its path changes). It
+  // may share an answer another part is reading or read a moment ago; a
+  // refetch someone asks for always goes to the server.
+  const load = useCallback(async (first: boolean, opts?: { silent?: boolean }) => {
     if (path === null) {
       // Nothing to fetch any more: drop whatever is still out, and stop
       // showing it as loading (its own answer no longer will).
@@ -30,12 +38,15 @@ export function useResource<T = unknown>(path: string | null) {
     const request = ++latestRef.current;
     // silent: refresh data without flipping `loading` (for background polls).
     // Explicit === true guard: onClick={refetch} passes a MouseEvent as opts.
-    if (!(opts && opts.silent === true)) setLoading(true);
+    // A kept list already on screen is refreshed the same quiet way.
+    const quiet = (opts && opts.silent === true) || (first && showsKeptRef.current);
+    showsKeptRef.current = false;
+    if (!quiet) setLoading(true);
     setError(null);
     try {
-      const res = await api.get<T>(path);
+      const answer = await (first ? sharedGet<T>(path) : freshGet<T>(path));
       if (request !== latestRef.current) return;
-      setData(res.data);
+      setData(answer);
       setLoadedPath(path);
     } catch (e) {
       if (request !== latestRef.current) return;
@@ -45,9 +56,11 @@ export function useResource<T = unknown>(path: string | null) {
     }
   }, [path]);
 
+  const refetch = useCallback((opts?: { silent?: boolean }) => load(false, opts), [load]);
+
   useEffect(() => {
-    refetch();
-  }, [refetch]);
+    void load(true);
+  }, [load]);
 
   return { data, loading, error, refetch, setData, loadedPath };
 }

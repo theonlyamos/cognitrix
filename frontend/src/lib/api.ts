@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { AUTH_EXPIRED_EVENT } from '@/lib/session';
+import { noteServerChange } from '@/lib/serverChanges';
 
 /** Base URL for the versioned API. Defaults to the current origin — in
  *  production the SPA is served by the API itself, so requests are same-origin
@@ -25,7 +26,18 @@ api.interceptors.request.use((config) => {
   // Agents are told today's date in the person's timezone, not the server's.
   const timezone = browserTimezone();
   if (timezone) config.headers['X-Timezone'] = timezone;
+  // A change is on its way: reads from before it are not handed out again (lib/sharedGet.ts).
+  if ((config.method ?? 'get').toLowerCase() !== 'get') noteServerChange();
   return config;
+});
+
+// And once it has landed (or failed part-way), for reads that began while it was in flight.
+api.interceptors.response.use((response) => {
+  if ((response.config.method ?? 'get').toLowerCase() !== 'get') noteServerChange();
+  return response;
+}, (error) => {
+  if (axios.isAxiosError(error) && (error.config?.method ?? 'get').toLowerCase() !== 'get') noteServerChange();
+  return Promise.reject(error);
 });
 
 // A signed-in request refused with 401 may mean the sign-in ended (signed

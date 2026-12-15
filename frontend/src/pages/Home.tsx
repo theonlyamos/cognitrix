@@ -66,6 +66,7 @@ import { createDraftStore, useDraftHasText } from '@/lib/composerDraft';
 import { DraftTextarea } from '@/components/DraftTextarea';
 import { useLatestCallback } from '@/hooks/useLatestCallback';
 import { useStickToBottom } from '@/hooks/useStickToBottom';
+import { useProgressiveTail } from '@/hooks/useProgressiveTail';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { CHATS_EDITED, chatHref, chatsStale, newChatHref, setChatNav, type ChatsEditedDetail } from '@/lib/chatNav';
 import { getSpeechPrefs, speakText, stopSpeaking } from '@/lib/speech';
@@ -523,11 +524,17 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const { data: allChatsData, refetch: refetchAllChats, setData: setAllChatsData } = useResource<ChatSummary[]>('/sessions/chats');
   // This agent's list moved on (a turn ended, a chat was made): re-read the
   // combined list here and in the app sidebar.
+  // Not when the list first arrives (opening the page, switching agents):
+  // nothing moved on then, and the combined list was read a moment ago.
+  const convosSeenRef = useRef<string | null>(null);
   useEffect(() => {
     if (!convos) return;
+    const first = convosSeenRef.current !== convosLoadedPath;
+    convosSeenRef.current = convosLoadedPath;
+    if (first) return;
     void refetchAllChats({ silent: true });
     chatsStale();
-  }, [convos, refetchAllChats]);
+  }, [convos, convosLoadedPath, refetchAllChats]);
   const agentById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
   const teamById = useMemo(() => new Map(teams.map((t) => [t.id, t])), [teams]);
   const allChats = useMemo(() => {
@@ -1335,7 +1342,24 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     stickRef(node);
   }, [stickRef]);
   const stickNow = stick.stickNow;
-  useLayoutEffect(() => { stickNow(); }, [messages, waiting, planning, stickNow]);
+  // How much of a long chat is on the page yet (it opens from its end).
+  // Someone reading further up keeps their place while older messages are
+  // added above them (browsers without scroll anchoring would jump).
+  const fromEndRef = useRef<number | null>(null);
+  const shownFrom = useProgressiveTail(messages.length, activeSessionId, () => {
+    const el = transcriptRef.current;
+    fromEndRef.current = el ? el.scrollHeight - el.scrollTop : null;
+  });
+  const stickFollowing = stick.followingRef;
+  useLayoutEffect(() => {
+    const el = transcriptRef.current;
+    const fromEnd = fromEndRef.current;
+    fromEndRef.current = null;
+    if (!el || fromEnd === null || stickFollowing.current) return;
+    const top = el.scrollHeight - fromEnd;
+    if (Math.abs(el.scrollTop - top) > 1) el.scrollTop = top;
+  }, [shownFrom, stickFollowing]);
+  useLayoutEffect(() => { stickNow(); }, [messages, waiting, planning, stickNow, shownFrom]);
   // Sending something always brings the chat back to the bottom.
   const lastSentRef = useRef<string | null>(null);
   const stickFollow = stick.follow;
@@ -1583,6 +1607,19 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     if ([...previous].some((id) => !current.has(id))) void refetchConvos({ silent: true });
   }, [runningKey, refetchConvos]);
 
+  // Opening a chat that is already on its way (a link and this page's own
+  // restore both ask for it): one read, not two.
+  const openingLoadRef = useRef<{ id: string; done: Promise<boolean | undefined> } | null>(null);
+  const openConversation = useCallback((id: string) => {
+    const current = openingLoadRef.current;
+    if (current && current.id === id) return current.done;
+    const done: Promise<boolean | undefined> = loadConversation(id).finally(() => {
+      if (openingLoadRef.current?.done === done) openingLoadRef.current = null;
+    });
+    openingLoadRef.current = { id, done };
+    return done;
+  }, [loadConversation]);
+
   // Restore the last-active conversation when the agent resolves or changes.
   // Waits for the conversation list so the stored id can be validated against
   // it — a stale key could point at a deleted session or a task-run session
@@ -1605,7 +1642,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       // this agent's last chat in its place.
       if (opening === stored || convosSorted.some((c) => c.id === opening)) {
         restoredForAgent.current = agentId;
-        void loadConversation(opening);
+        void openConversation(opening);
       } else {
         // Another agent's chat (it opens after the switch to that agent) or
         // one this list doesn't have. Come back here once it is opened or
@@ -1629,18 +1666,18 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       return;
     }
     if (stored && convosSorted.some((c) => c.id === stored)) {
-      void loadConversation(stored);
+      void openConversation(stored);
       return;
     }
     if (stored) localStorage.removeItem(sessionKey(agentId));
     const recent = convosSorted[0];
-    if (recent) void loadConversation(recent.id);
+    if (recent) void openConversation(recent.id);
     else {
       setActiveSessionId(null);
       resetThreadState();
     }
     // openingChat: run again when the chat asked for opens or is dropped.
-  }, [agentId, convosReady, convosSorted, loadConversation, resetThreadState, openingChat]);
+  }, [agentId, convosReady, convosSorted, openConversation, resetThreadState, openingChat]);
 
   // A turn ended with messages it never read: queue them to be sent next.
   const takeUnsent = useCallback((event: object) => {
@@ -2389,7 +2426,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     leaveRunningTurn();
     resetThreadState();
     setOpeningChat(id);
-    void loadConversation(id);
+    void openConversation(id);
   };
 
   const newConversation = () => {
@@ -3919,7 +3956,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             </NewChatGreeting>
           ) : (
             <div className="py-4">
-              {messages.map((message, index) => (
+              {/* A long chat opens from its end; older messages are added above as the page has time. */}
+              {(shownFrom > 0 ? messages.slice(shownFrom) : messages).map((message, offset) => { const index = shownFrom + offset; return (
                 <ChatMessageRow
                   key={message.id}
                   message={message}
@@ -3934,7 +3972,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                   onNextStep={index === messages.length - 1 && index === lastReplyIndex && !busy ? acceptNextStep : undefined}
                   supersededCards={supersededCards.get(message.id)}
                 />
-              ))}
+              ); })}
 
               {(waiting || (quiet && canGoQuiet)) && (
                 <div role="status" className="mx-auto w-full max-w-3xl px-4 py-3 sm:px-6">
