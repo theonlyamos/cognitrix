@@ -12,11 +12,21 @@ async def db(tmp_path):
     from odbms import DBMS
 
     from cognitrix.config import _ensure_schema
+    from cognitrix.sessions import agent_chats, resume
 
     db_file = str(tmp_path / 'agent_chats.db')
     await DBMS.initialize_async('sqlite', database=db_file)
     await _ensure_schema()
     yield
+    loop = asyncio.get_running_loop()
+    pending_resume = [t for t in list(resume._TASKS) if t.get_loop() is loop]
+    if pending_resume:
+        await asyncio.gather(*pending_resume, return_exceptions=True)
+    for tasks in (agent_chats._TASKS, resume._TASKS):
+        for t in list(tasks):
+            if t.get_loop() is not loop or t.done():
+                tasks.discard(t)
+    resume._TRACKED.clear()
     set_execution_context(ToolExecutionContext())
 
 
@@ -67,10 +77,13 @@ async def _call(tool, **params):
 
 
 async def _settle():
-    from cognitrix.sessions import agent_chats
+    from cognitrix.sessions import agent_chats, resume
 
+    loop = asyncio.get_running_loop()
     for _ in range(200):
-        if not agent_chats._TASKS:
+        pending_agent = [t for t in list(agent_chats._TASKS) if t.get_loop() is loop]
+        pending_resume = [t for t in list(resume._TASKS) if t.get_loop() is loop]
+        if not pending_agent and not pending_resume:
             return
         await asyncio.sleep(0.01)
     raise AssertionError('background chats did not finish')
@@ -541,4 +554,51 @@ async def test_follow_up_of_a_resumed_turn_keeps_its_recovery_kind(db, world, mo
     await _settle()
     assert len(calls) == 2
     assert kinds == ['', 'agent']
-    await asyncio.gather(*list(resume._TASKS), return_exceptions=True)
+
+
+@pytest.mark.parametrize('failure', ['follow_up_launch', 'pending_messages_update'])
+async def test_deferred_lease_closes_when_post_turn_step_raises(db, world, monkeypatch, failure):
+    from cognitrix.sessions import agent_chats, resume
+    from cognitrix.sessions import runs as chat_runs
+    from cognitrix.sessions.base import Session
+
+    child = await agent_chats.create_chat('u1', HELPER, {'agent_id': BOSS.id, 'session_id': 'p1'})
+
+    async def record(self, message, agent, **kwargs):
+        run = chat_runs.current_run.get()
+        if failure == 'pending_messages_update':
+            run.forwarded_from = 'remote-device'
+        run.steer('late note')
+
+    async def done(_status, _reply):
+        return None
+
+    monkeypatch.setattr(Session, '__call__', record)
+    if failure == 'pending_messages_update':
+        async def boom_update(*args, **kwargs):
+            raise RuntimeError('boom saving pending_messages')
+
+        monkeypatch.setattr(Session, 'update_one', classmethod(boom_update))
+
+    before = set(agent_chats._TASKS)
+    agent_chats.run_in_background(
+        'u1', HELPER, child, 'first', on_done=done,
+        attended=(failure == 'pending_messages_update'),
+        recovery_kind='agent',
+    )
+    turn_task = next(iter(agent_chats._TASKS - before))
+
+    if failure == 'follow_up_launch':
+        def boom_launch(*args, **kwargs):
+            raise RuntimeError('boom launching follow-up')
+
+        monkeypatch.setattr(agent_chats, 'run_in_background', boom_launch)
+
+    with pytest.raises(RuntimeError, match='boom'):
+        await turn_task
+    await _settle()
+
+    assert not resume._TRACKED
+    leases = await resume.ChatTurnLease.find({'session_id': str(child.id)})
+    assert len(leases) == 1
+    assert leases[0].status == 'ended'

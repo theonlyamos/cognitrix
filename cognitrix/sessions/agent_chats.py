@@ -343,34 +343,32 @@ async def _turn(
         # Read before finish(): finishing drops a non-deferred run from _TRACKED.
         follow_kind = recovery_kind or chat_resume.tracked_kind(run)
         run.finish(terminal)
-    if run.forwarded_from and run.unsent and not run.follows_up:
-        # A disconnected browser can recover its unread steering on reopen.
-        # Only update this field; the executor has saved the actual history.
-        from cognitrix.sessions.base import Session
+    try:
+        if run.forwarded_from and run.unsent and not run.follows_up:
+            # A disconnected browser can recover its unread steering on reopen.
+            # Only update this field; the executor has saved the actual history.
+            from cognitrix.sessions.base import Session
 
-        await Session.update_one({'id': sid}, {'pending_messages': list(run.unsent)})
-    unread = [*run.unsent, *remote_unsent]
-    if run.follows_up and unread and run.status != 'stopped' and follow_up_session is not None:
-        # Arrived too late for this turn: they start the next one, which
-        # then reports back in this one's place.
-        follow_up = '\n\n'.join(str(m.get('content') or '') for m in unread)
-        run_in_background(user_key, agent, follow_up_session, follow_up, on_done=on_done, setup=setup,
-                          tool_context=tool_context, swarm_id=run.swarm_id, caller_limit=run.caller_limit,
-                          attended=attended, force_local=force_local, bypass_permissions=bypass_permissions,
-                          recovery_kind=follow_kind)
+            await Session.update_one({'id': sid}, {'pending_messages': list(run.unsent)})
+        unread = [*run.unsent, *remote_unsent]
+        if run.follows_up and unread and run.status != 'stopped' and follow_up_session is not None:
+            # Arrived too late for this turn: they start the next one, which
+            # then reports back in this one's place.
+            follow_up = '\n\n'.join(str(m.get('content') or '') for m in unread)
+            run_in_background(user_key, agent, follow_up_session, follow_up, on_done=on_done, setup=setup,
+                              tool_context=tool_context, swarm_id=run.swarm_id, caller_limit=run.caller_limit,
+                              attended=attended, force_local=force_local, bypass_permissions=bypass_permissions,
+                              recovery_kind=follow_kind)
+            return
+        if on_done is not None:
+            try:
+                reply = (remote_reply if remote_reply is not None else last_reply(session)) \
+                    if run.status == 'complete' else ''
+                await on_done(run.status, reply)
+            except Exception:
+                logger.exception('Follow-up for chat %s failed', sid)
+    finally:
         chat_resume.finish(run)
-        return
-    if on_done is not None:
-        try:
-            reply = (remote_reply if remote_reply is not None else last_reply(session)) \
-                if run.status == 'complete' else ''
-            await on_done(run.status, reply)
-        except Exception:
-            logger.exception('Follow-up for chat %s failed', sid)
-        finally:
-            from cognitrix.sessions import resume as chat_resume
-
-            chat_resume.finish(run)
 
 
 _REPORT_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}

@@ -21,22 +21,42 @@ async def _init_db(tmp_path):
 async def _settle():
     from cognitrix.sessions import agent_chats
 
+    loop = asyncio.get_running_loop()
+
+    def _own(tasks):
+        return [t for t in list(tasks) if t.get_loop() is loop]
+
     for _ in range(80):
         await asyncio.sleep(0.01)
-        if not resume._TASKS and not agent_chats._TASKS and not any(r.running for r in chat_runs._RUNS.values()):
+        if not _own(resume._TASKS) and not _own(agent_chats._TASKS) and not any(r.running for r in chat_runs._RUNS.values()):
             break
-    if agent_chats._TASKS:
-        await asyncio.gather(*list(agent_chats._TASKS), return_exceptions=True)
-    if resume._TASKS:
-        await asyncio.gather(*list(resume._TASKS), return_exceptions=True)
+    pending_agent = _own(agent_chats._TASKS)
+    if pending_agent:
+        await asyncio.gather(*pending_agent, return_exceptions=True)
+    pending_resume = _own(resume._TASKS)
+    if pending_resume:
+        await asyncio.gather(*pending_resume, return_exceptions=True)
+
+
+def _prune_stale_resume_tasks():
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    for t in list(resume._TASKS):
+        task_loop = t.get_loop()
+        if task_loop.is_closed() or (loop is not None and task_loop is not loop) or t.done():
+            resume._TASKS.discard(t)
 
 
 @pytest.fixture(autouse=True)
 def _clean_state(monkeypatch):
+    _prune_stale_resume_tasks()
     chat_runs._RUNS.clear()
     resume._TRACKED.clear()
     monkeypatch.setattr(resume, '_SHUTTING_DOWN', False)
     yield
+    _prune_stale_resume_tasks()
     chat_runs._RUNS.clear()
     resume._TRACKED.clear()
 
