@@ -128,7 +128,7 @@ describe('ConnectionsList', () => {
     const rows = screen.getAllByRole('button', { name: / details$/ }).map((b) => b.getAttribute('aria-label'));
     expect(rows).toEqual(['Google Calendar details', 'GitHub details']);
     expect(screen.getByText('Needs reconnect')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Reconnect' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Reconnect Google Calendar' })).toBeInTheDocument();
     expect(screen.getByText('Signed in as bob')).toBeInTheDocument();
     // Apps still to connect sit under "More apps".
     expect(screen.getByRole('button', { name: 'Connect Gmail' })).toBeInTheDocument();
@@ -148,7 +148,7 @@ describe('ConnectionsList', () => {
   it('shows a sign-in failure next to the app', async () => {
     apps.signInWithBrowser.mockResolvedValue({ status: 'error', error: 'Sign-in was cancelled.' });
     render(<ConnectionsList />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Reconnect' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Reconnect Google Calendar' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Sign-in was cancelled.');
   });
 
@@ -376,8 +376,8 @@ describe('signInNeeded', () => {
   it('offers an inline Disable action on a stale OAuth row and disables it', async () => {
     mcp.updateMcpServer.mockResolvedValue({ ...own, id: 's-cal', enabled: false });
     render(<ConnectionsList />);
-    expect(await screen.findByRole('button', { name: 'Reconnect' })).toBeInTheDocument();
-    const disableBtn = screen.getByRole('button', { name: 'Disable' });
+    expect(await screen.findByRole('button', { name: 'Reconnect Google Calendar' })).toBeInTheDocument();
+    const disableBtn = screen.getByRole('button', { name: 'Disable Google Calendar' });
     fireEvent.click(disableBtn);
     await waitFor(() => expect(mcp.updateMcpServer).toHaveBeenCalledWith('s-cal', { enabled: false }));
     await waitFor(() => expect(apps.listApps).toHaveBeenCalledTimes(2));
@@ -409,7 +409,7 @@ describe('signInNeeded', () => {
     render(<ConnectionsList />);
     expect(await screen.findByText('Off')).toBeInTheDocument();
     expect(screen.queryByText('Connected')).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Disable' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Disable/ })).not.toBeInTheDocument();
 
     // Expand the row first so enabling a connected OAuth app refreshes its tools.
     fireEvent.click(screen.getByRole('button', { name: 'Google Calendar details' }));
@@ -418,7 +418,7 @@ describe('signInNeeded', () => {
     apps.listApps.mockResolvedValue(listing({
       apps: [{ ...disabledCal, connection: { ...disabledCal.connection!, enabled: true } }],
     }));
-    fireEvent.click(screen.getByRole('button', { name: 'Enable' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Enable Google Calendar' }));
     await waitFor(() => expect(mcp.updateMcpServer).toHaveBeenCalledWith('s-cal', { enabled: true }));
     expect(await screen.findByText('list_events')).toBeInTheDocument();
   });
@@ -433,5 +433,112 @@ describe('signInNeeded', () => {
     const calDetails = screen.getByRole('button', { name: 'Google Calendar details' });
     expect(ghDetails.closest('[data-highlighted]')).toHaveAttribute('data-highlighted', 'true');
     expect(calDetails.closest('[data-highlighted]')).toBeNull();
+  });
+});
+
+
+describe('ConnectionsList row actions', () => {
+  const staleGithub: CatalogApp = {
+    ...base, id: 'github', name: 'GitHub', provider: 'github',
+    connection: { server_id: 's-gh', name: 'github', url: null, auth_type: 'oauth', status: 'needs_reauth', account: 'bob', enabled: true },
+  };
+  const serverError = (detail: string) => ({ isAxiosError: true, response: { status: 500, data: { detail } } });
+
+  it('keeps each row busy on its own: one row in flight does not lock or unlock another', async () => {
+    apps.listApps.mockResolvedValue(listing({ apps: [listing().apps[1], staleGithub] }));
+    const pending: Record<string, (v: unknown) => void> = {};
+    mcp.updateMcpServer.mockImplementation((id: string) => new Promise((r) => { pending[id] = r; }));
+    render(<ConnectionsList />);
+
+    const cal = await screen.findByRole('button', { name: 'Disable Google Calendar' });
+    const gh = screen.getByRole('button', { name: 'Disable GitHub' });
+    fireEvent.click(cal);
+    await waitFor(() => expect(cal).toBeDisabled());
+    expect(gh).toBeEnabled();
+    fireEvent.click(gh);
+    await waitFor(() => expect(gh).toBeDisabled());
+    expect(mcp.updateMcpServer).toHaveBeenCalledWith('s-cal', { enabled: false });
+    expect(mcp.updateMcpServer).toHaveBeenCalledWith('s-gh', { enabled: false });
+
+    // The calendar finishing must not unlock GitHub, which is still waiting.
+    pending['s-cal']({});
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Disable Google Calendar' })).toBeEnabled());
+    expect(screen.getByRole('button', { name: 'Disable GitHub' })).toBeDisabled();
+    pending['s-gh']({});
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Disable GitHub' })).toBeEnabled());
+  });
+
+  it('stays busy until the list has reloaded', async () => {
+    mcp.updateMcpServer.mockResolvedValue({});
+    render(<ConnectionsList />);
+    const cal = await screen.findByRole('button', { name: 'Disable Google Calendar' });
+    let reloaded: (v: unknown) => void = () => undefined;
+    apps.listApps.mockReturnValueOnce(new Promise((r) => { reloaded = r; }));
+    fireEvent.click(cal);
+    await waitFor(() => expect(mcp.updateMcpServer).toHaveBeenCalled());
+    await waitFor(() => expect(apps.listApps).toHaveBeenCalledTimes(2));
+    expect(cal).toBeDisabled();
+    reloaded(listing());
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Disable Google Calendar' })).toBeEnabled());
+  });
+
+  it('sends one request for a double click on Disable', async () => {
+    mcp.updateMcpServer.mockResolvedValue({});
+    render(<ConnectionsList />);
+    const cal = await screen.findByRole('button', { name: 'Disable Google Calendar' });
+    fireEvent.click(cal);
+    fireEvent.click(cal);
+    await waitFor(() => expect(apps.listApps).toHaveBeenCalledTimes(2));
+    expect(mcp.updateMcpServer).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows the error when Disable fails and frees the row again', async () => {
+    mcp.updateMcpServer.mockRejectedValue(serverError('Server unreachable'));
+    render(<ConnectionsList />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Disable Google Calendar' }));
+    expect(await screen.findByText('Server unreachable')).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Disable Google Calendar' })).toBeEnabled());
+  });
+
+  it('shows the error when Enable fails', async () => {
+    const off: CatalogApp = { ...listing().apps[1], connection: { ...listing().apps[1].connection!, status: 'connected', enabled: false } };
+    apps.listApps.mockResolvedValue(listing({ apps: [off] }));
+    mcp.updateMcpServer.mockRejectedValue(serverError('Could not turn it on'));
+    render(<ConnectionsList />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Enable Google Calendar' }));
+    expect(await screen.findByText('Could not turn it on')).toBeInTheDocument();
+    expect(mcp.listMcpServerTools).not.toHaveBeenCalled();
+  });
+
+  it('disables a stale custom OAuth server by its server id', async () => {
+    const tracker: McpServer = { ...own, id: 's-custom', ref: 's-custom', name: 'tracker', auth_type: 'oauth', header_names: [] };
+    mcp.listMcpServers.mockResolvedValue({ ...noServers, servers: [tracker] });
+    apps.listApps.mockResolvedValue(listing({
+      apps: [],
+      custom: [{ server_id: 's-custom', name: 'tracker', url: 'https://mcp.example.com/mcp', auth_type: 'oauth', status: 'needs_reauth', account: 'bob', enabled: true }],
+    }));
+    mcp.updateMcpServer.mockResolvedValue({});
+    render(<ConnectionsList />);
+    expect(await screen.findByRole('button', { name: 'Reconnect tracker' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Disable tracker' }));
+    await waitFor(() => expect(mcp.updateMcpServer).toHaveBeenCalledWith('s-custom', { enabled: false }));
+  });
+
+  it('scrolls the ?server= row into view once', async () => {
+    const scrollIntoView = vi.fn();
+    const orig = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollIntoView;
+    try {
+      render(
+        <MemoryRouter initialEntries={['/settings/apps?server=s-gh']}>
+          <ConnectionsList />
+        </MemoryRouter>,
+      );
+      const gh = await screen.findByRole('button', { name: 'GitHub details' });
+      await waitFor(() => expect(scrollIntoView).toHaveBeenCalledTimes(1));
+      expect((scrollIntoView.mock.contexts[0] as Element).contains(gh)).toBe(true);
+    } finally {
+      Element.prototype.scrollIntoView = orig;
+    }
   });
 });

@@ -20,9 +20,47 @@ const voice = vi.hoisted(() => ({
   needsSetup: false,
 }));
 
-vi.mock('@/components/VoiceInput', () => ({
+// For the tests that run the real useVoiceInput: the settings fetch and the
+// recorder underneath it.
+const real = vi.hoisted(() => ({
+  on: false,
+  getVoiceSettings: vi.fn(),
+  recorderStart: vi.fn<(opts?: unknown) => Promise<void>>(async () => undefined),
+  recorderCancel: vi.fn(),
+}));
+
+vi.mock('@/lib/voice', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/voice')>()),
+  getVoiceSettings: real.getVoiceSettings,
+}));
+
+vi.mock('@/hooks/useVoiceRecorder', async () => {
+  const { useState } = await import('react');
+  return {
+    micErrorMessage: () => 'mic error',
+    recordingErrorMessage: () => 'recording error',
+    useVoiceRecorder: () => {
+      const [state, setState] = useState<'idle' | 'recording'>('idle');
+      return {
+        state,
+        elapsed: 0,
+        analyser: null,
+        start: async (opts?: unknown) => { await real.recorderStart(opts); setState('recording'); },
+        stop: vi.fn(async () => null),
+        cancel: () => { real.recorderCancel(); setState('idle'); },
+      };
+    },
+  };
+});
+
+vi.mock('@/components/VoiceInput', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/VoiceInput')>();
+  return {
   Waveform: () => <div data-testid="wave" />,
-  useVoiceInput: ({ onText }: { onText: (text: string) => void }) => {
+  useVoiceInput: (opts: Parameters<typeof actual.useVoiceInput>[0]) => {
+    // Fixed per test, so the hook order never changes within a render tree.
+    if (real.on) return actual.useVoiceInput(opts);
+    const { onText } = opts;
     voice.onText = onText;
     return {
       status: voice.status,
@@ -39,7 +77,8 @@ vi.mock('@/components/VoiceInput', () => ({
       cancel: voice.cancel,
     };
   },
-}));
+  };
+});
 
 const desktopEvents = vi.hoisted(() => new Map<string, () => void>());
 
@@ -71,6 +110,10 @@ describe('QuickAsk', () => {
     voice.start.mockClear();
     voice.cancel.mockClear();
     voice.refreshSettings.mockClear();
+    real.on = false;
+    real.getVoiceSettings.mockReset();
+    real.recorderStart.mockClear();
+    real.recorderCancel.mockClear();
   });
   afterEach(() => vi.unstubAllGlobals());
 
@@ -170,5 +213,39 @@ describe('QuickAsk', () => {
 
     act(() => { window.dispatchEvent(new Event('focus')); });
     expect(voice.refreshSettings).toHaveBeenCalledTimes(2);
+  });
+
+  describe('with the real voice input', () => {
+    const ready = { provider: '', model: '', effective: { provider: 'groq', model: 'w', ready: true }, max_seconds: 600, providers: [] };
+    let resolveSettings: (v: unknown) => void = () => undefined;
+    beforeEach(() => {
+      real.on = true;
+      real.getVoiceSettings.mockReturnValue(new Promise((r) => { resolveSettings = r; }));
+    });
+
+    it('hiding while voice settings load never opens the mic', async () => {
+      render(<QuickAsk />);
+      await waitFor(() => expect(desktopEvents.has('quick-ask-hide')).toBe(true));
+      await act(async () => desktopEvents.get('quick-ask-hide')?.());
+      await act(async () => { resolveSettings(ready); });
+      expect(real.recorderStart).not.toHaveBeenCalled();
+    });
+
+    it('closing the window while voice settings load never opens the mic', async () => {
+      const { unmount } = render(<QuickAsk />);
+      await waitFor(() => expect(real.getVoiceSettings).toHaveBeenCalled());
+      unmount();
+      await act(async () => { resolveSettings(ready); });
+      expect(real.recorderStart).not.toHaveBeenCalled();
+    });
+
+    it('re-renders while voice settings load start the mic only once', async () => {
+      render(<QuickAsk />);
+      await waitFor(() => expect(desktopEvents.has('quick-ask-open')).toBe(true));
+      act(() => { window.dispatchEvent(new Event('focus')); });
+      await act(async () => { resolveSettings(ready); });
+      await waitFor(() => expect(real.recorderStart).toHaveBeenCalled());
+      expect(real.recorderStart).toHaveBeenCalledTimes(1);
+    });
   });
 });

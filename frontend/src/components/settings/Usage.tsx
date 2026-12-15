@@ -63,7 +63,8 @@ export const formatTokens = (n: number) => {
 };
 
 export const formatCost = (n: number) => {
-  if (n === 0) return '$0.00';
+  // Refunds/rounding can send tiny negatives (and NaN): never show '-$0.00'.
+  if (!(n > 0)) return '$0.00';
   if (n < 0.01) return 'under $0.01';
   return `$${n.toFixed(2)}`;
 };

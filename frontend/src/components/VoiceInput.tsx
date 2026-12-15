@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { errorMessage } from '@/lib/api';
 import { formatDuration, getVoiceSettings, onVoiceSettingsChanged, transcribeAudio, type VoiceSettings } from '@/lib/voice';
-import { micErrorMessage, useVoiceRecorder } from '@/hooks/useVoiceRecorder';
+import { micErrorMessage, recordingErrorMessage, useVoiceRecorder } from '@/hooks/useVoiceRecorder';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 
@@ -31,6 +31,10 @@ export function useVoiceInput({
   const refreshPromiseRef = useRef<Promise<VoiceSettings | null> | null>(null);
   const refreshSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  // Bumped by every start(), cancel() and unmount: a start() still waiting on
+  // settings drops out once its token is stale, before opening the mic.
+  const startTokenRef = useRef(0);
+  const [pendingStart, setPendingStart] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [needsSetup, setNeedsSetup] = useState(false);
@@ -43,7 +47,7 @@ export function useVoiceInput({
     maxSeconds: settings?.max_seconds ?? 600,
     onLimit: () => stopRef.current(),
     onBlock,
-    onError: (err) => setError(micErrorMessage(err)),
+    onError: (err) => { if (mountedRef.current) setError(recordingErrorMessage(err)); },
     preferCompressed: prefersCompressed(settings),
   });
 
@@ -75,27 +79,38 @@ export function useVoiceInput({
     const stopListening = onVoiceSettingsChanged(() => { void refreshSettings(); });
     return () => {
       mountedRef.current = false;
+      startTokenRef.current += 1;
       stopListening();
       abortRef.current?.abort();
     };
   }, [refreshSettings]);
 
   const start = useCallback(async () => {
+    const token = ++startTokenRef.current;
+    // False once cancelled, unmounted or superseded by a newer start().
+    const live = () => mountedRef.current && token === startTokenRef.current;
     setError(null);
     setNeedsSetup(false);
-    // Wait for any in-flight refresh, and check again if not ready yet.
-    let current = refreshPromiseRef.current ? await refreshPromiseRef.current : settingsRef.current;
-    if (!current?.effective?.ready) {
-      current = await refreshSettings();
-    }
-    if (current && !current.effective?.ready) {
-      setNeedsSetup(true);
-      return;
-    }
+    setPendingStart(true);
     try {
-      await recorder.start({ preferCompressed: prefersCompressed(current) });
-    } catch (err) {
-      setError(micErrorMessage(err));
+      // Wait for any in-flight refresh, and check again if not ready yet.
+      let current = refreshPromiseRef.current ? await refreshPromiseRef.current : settingsRef.current;
+      if (!live()) return;
+      if (!current?.effective?.ready) {
+        current = await refreshSettings();
+        if (!live()) return;
+      }
+      if (current && !current.effective?.ready) {
+        setNeedsSetup(true);
+        return;
+      }
+      try {
+        await recorder.start({ preferCompressed: prefersCompressed(current) });
+      } catch (err) {
+        if (live()) setError(micErrorMessage(err));
+      }
+    } finally {
+      if (live()) setPendingStart(false);
     }
   }, [recorder, refreshSettings]);
 
@@ -119,13 +134,18 @@ export function useVoiceInput({
   stopRef.current = () => void stop();
 
   const cancel = useCallback(() => {
+    startTokenRef.current += 1;
+    setPendingStart(false);
     abortRef.current?.abort();
     abortRef.current = null;
     setTranscribing(false);
     recorder.cancel();
   }, [recorder]);
 
-  const status: VoiceStatus = transcribing ? 'transcribing' : recorder.state;
+  // 'starting' covers the settings wait too, so callers don't start twice.
+  const status: VoiceStatus = transcribing
+    ? 'transcribing'
+    : pendingStart && recorder.state === 'idle' ? 'starting' : recorder.state;
 
   // Enter stops, Escape cancels while the bar is showing.
   useEffect(() => {

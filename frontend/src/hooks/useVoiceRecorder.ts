@@ -60,6 +60,24 @@ export function micErrorMessage(err: unknown): string {
   return 'Could not start the microphone.';
 }
 
+/** Reported via `onError` when MediaRecorder never finishes stopping and nothing was captured. */
+export class RecordingTimeoutError extends Error {
+  constructor() {
+    super('The recording did not finish saving in time.');
+    this.name = 'RecordingTimeoutError';
+  }
+}
+
+/** Message for a failure after recording began (`micErrorMessage` covers start-up). */
+export function recordingErrorMessage(err: unknown): string {
+  const name = (err as { name?: string })?.name;
+  if (name === 'RecordingTimeoutError') return 'The recording did not finish saving. Try again.';
+  if (name === 'NotAllowedError' || name === 'SecurityError' || name === 'NotReadableError' || name === 'NotFoundError') {
+    return micErrorMessage(err);
+  }
+  return 'The recording stopped unexpectedly and could not be saved. Try again.';
+}
+
 interface Session {
   stream: MediaStream;
   context: AudioContext;
@@ -77,13 +95,32 @@ interface Session {
   finishStop?: () => void;
 }
 
-function stopRecorderQuietly(recorder: MediaRecorder | null) {
+function detachRecorder(recorder: MediaRecorder | null) {
   if (!recorder) return;
   recorder.ondataavailable = null;
   recorder.onstop = null;
   recorder.onerror = null;
+}
+
+function stopRecorderQuietly(recorder: MediaRecorder | null) {
+  if (!recorder) return;
+  detachRecorder(recorder);
   if (recorder.state !== 'inactive') {
     try { recorder.stop(); } catch { /* already stopped */ }
+  }
+}
+
+/** Null the sample handlers and disconnect each node on its own, so one failure can't skip the rest. */
+function releaseNodes(...nodes: Array<AudioNode | null | undefined>) {
+  for (const n of nodes) {
+    if (!n) continue;
+    const worklet = n as Partial<AudioWorkletNode>;
+    if (worklet.port) {
+      worklet.port.onmessage = null;
+      try { worklet.port.close(); } catch { /* ignore */ }
+    }
+    if ('onaudioprocess' in n) (n as ScriptProcessorNode).onaudioprocess = null;
+    try { n.disconnect(); } catch { /* already gone */ }
   }
 }
 
@@ -92,6 +129,8 @@ function stopRecorderQuietly(recorder: MediaRecorder | null) {
  * (Opus/WebM or MP4 when supported and `preferCompressed` is true) or a 16 kHz
  * mono WAV on stop. `analyser` feeds the live waveform while recording.
  * Recording stops by itself after `maxSeconds`, calling `onLimit`.
+ * `start()` throws when the mic can't be opened; failures after that
+ * (MediaRecorder errors, a stop that never finishes) go to `onError`.
  */
 export function useVoiceRecorder({
   maxSeconds = 600,
@@ -104,7 +143,7 @@ export function useVoiceRecorder({
   onLimit?: () => void;
   /** Every block of raw samples as it arrives (for pause detection). */
   onBlock?: (block: Float32Array, sampleRate: number) => void;
-  /** Called if the underlying MediaRecorder errors mid-recording. */
+  /** Called when recording fails after it started (mid-recording or while stopping). */
   onError?: (err: unknown) => void;
   /** Use compressed MediaRecorder output when the browser supports it (default true). */
   preferCompressed?: boolean;
@@ -116,6 +155,8 @@ export function useVoiceRecorder({
   // Bumped by cancel and unmount so a start still waiting on the permission
   // prompt (or worklet load) knows to drop what it acquired.
   const generation = useRef(0);
+  // True while a start() is in flight, so a second call can't open a second mic.
+  const starting = useRef(false);
   const onLimitRef = useRef(onLimit);
   onLimitRef.current = onLimit;
   const onBlockRef = useRef(onBlock);
@@ -129,14 +170,9 @@ export function useVoiceRecorder({
     if (s.cleanedUp) return;
     s.cleanedUp = true;
     window.clearInterval(s.timer);
-    if (stopRecorder) {
-      stopRecorderQuietly(s.mediaRecorder);
-    } else if (s.mediaRecorder) {
-      s.mediaRecorder.ondataavailable = null;
-      s.mediaRecorder.onstop = null;
-      s.mediaRecorder.onerror = null;
-    }
-    try { s.source.disconnect(); s.node?.disconnect(); s.mute?.disconnect(); } catch { /* already gone */ }
+    if (stopRecorder) stopRecorderQuietly(s.mediaRecorder);
+    else detachRecorder(s.mediaRecorder);
+    releaseNodes(s.source, s.node, s.mute);
     s.stream.getTracks().forEach((t) => t.stop());
     void s.context.close().catch(() => undefined);
     if (clearUi) setAnalyser(null);
@@ -144,6 +180,7 @@ export function useVoiceRecorder({
 
   const teardown = useCallback(() => {
     generation.current += 1;
+    starting.current = false;
     const s = session.current;
     session.current = null;
     if (!s) return;
@@ -156,80 +193,59 @@ export function useVoiceRecorder({
   useEffect(() => teardown, [teardown]);
 
   const start = useCallback(async (opts?: { preferCompressed?: boolean }) => {
-    if (session.current || state !== 'idle') return;
-    setState('starting');
-    setElapsed(0);
+    if (session.current || starting.current) return;
+    starting.current = true;
     const gen = ++generation.current;
     const stale = () => gen !== generation.current;
+    setState('starting');
+    setElapsed(0);
     let stream: MediaStream | null = null;
     let context: AudioContext | null = null;
+    let source: MediaStreamAudioSourceNode | null = null;
+    let node: AudioNode | null = null;
+    let mute: GainNode | null = null;
     let mediaRecorder: MediaRecorder | null = null;
+    let timer: number | undefined;
+    // Drop everything acquired so far (cancelled, unmounted, or failed).
+    const release = () => {
+      window.clearInterval(timer);
+      stopRecorderQuietly(mediaRecorder);
+      releaseNodes(source, node, mute);
+      stream?.getTracks().forEach((t) => t.stop());
+      void context?.close().catch(() => undefined);
+    };
     try {
       if (!navigator.mediaDevices?.getUserMedia) throw new Error('unsupported');
       stream = await navigator.mediaDevices.getUserMedia({
         audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
-      if (stale()) {
-        stream.getTracks().forEach((t) => t.stop());
-        return;
-      }
+      if (stale()) return release();
       const Ctx: typeof AudioContext = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       context = new Ctx();
       if (context.state === 'suspended') await context.resume();
-      if (stale()) {
-        stream.getTracks().forEach((t) => t.stop());
-        void context.close().catch(() => undefined);
-        return;
-      }
-      const source = context.createMediaStreamSource(stream);
+      if (stale()) return release();
+      source = context.createMediaStreamSource(stream);
       const meter = context.createAnalyser();
       meter.fftSize = 1024;
       source.connect(meter);
 
+      // Build the MediaRecorder now but start it only once the session is
+      // fully wired and tracked, so nothing records into a half-built session.
       const wantCompressed = opts?.preferCompressed ?? preferCompressedRef.current;
       const candidateMime = wantCompressed ? pickCompressedMimeType() : null;
-      const encodedChunks: Blob[] = [];
-      let encodedMime: string | null = null;
-
       if (candidateMime) {
         try {
-          let recorder: MediaRecorder;
-          try {
-            recorder = new MediaRecorder(stream, {
-              mimeType: candidateMime,
-              audioBitsPerSecond: COMPRESSED_AUDIO_BPS,
-            });
-          } catch {
-            recorder = new MediaRecorder(stream, { mimeType: candidateMime });
-          }
-          mediaRecorder = recorder;
-          recorder.ondataavailable = (e: BlobEvent) => {
-            if (e.data && e.data.size > 0) encodedChunks.push(e.data);
-          };
-          recorder.onerror = (event: Event) => {
-            if (stale()) return;
-            const err = (event as Event & { error?: unknown }).error ?? new Error('Audio recording failed.');
-            const active = session.current;
-            if (active && active.mediaRecorder === recorder) {
-              if (active.stopping) return;
-              teardown();
-              setState('idle');
-              onErrorRef.current?.(err);
-            }
-          };
-          recorder.start();
-          encodedMime = normalizeAudioMimeType(recorder.mimeType || candidateMime, candidateMime);
+          mediaRecorder = new MediaRecorder(stream, { mimeType: candidateMime, audioBitsPerSecond: COMPRESSED_AUDIO_BPS });
         } catch {
-          stopRecorderQuietly(mediaRecorder);
-          mediaRecorder = null;
-          encodedMime = null;
-          encodedChunks.length = 0;
+          try {
+            mediaRecorder = new MediaRecorder(stream, { mimeType: candidateMime });
+          } catch {
+            mediaRecorder = null; // fall back to WAV
+          }
         }
       }
 
       const chunks: Float32Array[] = [];
-      let node: AudioNode | null = null;
-      let mute: GainNode | null = null;
       const collectPcm = !mediaRecorder;
 
       if (collectPcm || onBlockRef.current) {
@@ -246,10 +262,12 @@ export function useVoiceRecorder({
           } finally {
             URL.revokeObjectURL(url);
           }
+          if (stale()) return release();
           const worklet = new AudioWorkletNode(context, 'cognitrix-collector');
           worklet.port.onmessage = (e: MessageEvent<Float32Array>) => collect(e.data);
           node = worklet;
         } catch {
+          if (stale()) return release();
           // Older engines without AudioWorklet.
           const processor = context.createScriptProcessor(4096, 1, 1);
           processor.onaudioprocess = (e) => collect(new Float32Array(e.inputBuffer.getChannelData(0)));
@@ -264,45 +282,60 @@ export function useVoiceRecorder({
         mute.connect(context.destination);
       }
 
-      if (stale()) {
-        stopRecorderQuietly(mediaRecorder);
-        stream.getTracks().forEach((t) => t.stop());
-        void context.close().catch(() => undefined);
-        return;
-      }
+      if (stale()) return release();
       const startedAt = performance.now();
-      const timer = window.setInterval(() => {
-        const secs = (performance.now() - startedAt) / 1000;
-        setElapsed(secs);
-        if (secs >= maxSeconds) onLimitRef.current?.();
-      }, 250);
-      const ctx = context;
-      session.current = {
+      const s: Session = {
         stream,
-        context: ctx,
+        context,
         source,
         node,
         mute,
         chunks,
         mediaRecorder,
-        encodedChunks,
-        encodedMime,
+        encodedChunks: [],
+        encodedMime: null,
         startedAt,
-        timer,
+        timer: 0,
         stopping: false,
         cleanedUp: false,
       };
+      session.current = s;
+
+      const recorder = mediaRecorder;
+      if (recorder && candidateMime) {
+        recorder.ondataavailable = (e: BlobEvent) => {
+          if (e.data && e.data.size > 0) s.encodedChunks.push(e.data);
+        };
+        recorder.onerror = (event: Event) => {
+          if (session.current !== s || s.stopping) return;
+          const err = (event as Event & { error?: unknown }).error ?? new Error('Audio recording failed.');
+          teardown();
+          setState('idle');
+          onErrorRef.current?.(err);
+        };
+        recorder.start();
+        // Safari can report '' here: keep the type we asked for.
+        s.encodedMime = normalizeAudioMimeType(recorder.mimeType || candidateMime, candidateMime);
+      }
+
+      timer = window.setInterval(() => {
+        const secs = (performance.now() - startedAt) / 1000;
+        setElapsed(secs);
+        if (secs >= maxSeconds) onLimitRef.current?.();
+      }, 250);
+      s.timer = timer;
+      starting.current = false;
       setAnalyser(meter);
       setState('recording');
     } catch (err) {
-      stopRecorderQuietly(mediaRecorder);
-      stream?.getTracks().forEach((t) => t.stop());
-      void context?.close().catch(() => undefined);
+      if (session.current && session.current.stream === stream) session.current = null;
+      release();
       if (stale()) return;
+      starting.current = false;
       setState('idle');
       throw err;
     }
-  }, [maxSeconds, state, teardown]);
+  }, [maxSeconds, teardown]);
 
   /** Stop and return the recorded audio (null when nothing was captured). */
   const stop = useCallback(async (): Promise<Blob | null> => {
@@ -317,33 +350,35 @@ export function useVoiceRecorder({
 
       const recorder = s.mediaRecorder;
       let timedOut = false;
+      let stopError: unknown = null;
       if (recorder.state !== 'inactive') {
         await new Promise<void>((resolve) => {
           let settled = false;
-          let timeoutId: number | undefined;
+          const timeoutId = window.setTimeout(() => {
+            timedOut = true;
+            finish();
+          }, STOP_TIMEOUT_MS);
           const finish = () => {
             if (settled) return;
             settled = true;
-            if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+            window.clearTimeout(timeoutId);
             s.finishStop = undefined;
             resolve();
           };
           s.finishStop = finish;
-          timeoutId = window.setTimeout(() => {
-            timedOut = true;
-            finish();
-          }, STOP_TIMEOUT_MS);
           const prevOnStop = recorder.onstop;
           recorder.onstop = (ev) => {
             prevOnStop?.call(recorder, ev);
             finish();
           };
-          recorder.onerror = () => {
+          recorder.onerror = (event: Event) => {
+            stopError = (event as Event & { error?: unknown }).error ?? new Error('Audio recording failed.');
             finish();
           };
           try {
             recorder.stop();
-          } catch {
+          } catch (err) {
+            stopError = err;
             finish();
           }
         });
@@ -356,9 +391,13 @@ export function useVoiceRecorder({
       cleanupSession(s, timedOut, stillCurrent);
       if (!stillCurrent) return null;
       setState('idle');
-      if (timedOut) return null;
 
       const totalSize = s.encodedChunks.reduce((sum, chunk) => sum + chunk.size, 0);
+      if (stopError || (timedOut && totalSize === 0)) {
+        // Don't drop the recording silently: tell the caller why it's gone.
+        onErrorRef.current?.(stopError ?? new RecordingTimeoutError());
+        return null;
+      }
       if (elapsedSeconds < 0.3 || totalSize === 0) return null;
 
       const baseMime = normalizeAudioMimeType(recorder.mimeType || s.encodedMime, s.encodedMime || 'audio/webm');

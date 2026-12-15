@@ -1,5 +1,5 @@
 import { PanelButton, PanelCard } from '@/components/cards/PanelCard';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { api, errorMessage } from '@/lib/api';
 import { useNotifications, type InboxApproval, type InboxItem, type InboxNotification, type InboxOffer, type InboxQuestion, type InboxSkillDraft } from '@/context/NotificationsContext';
@@ -203,7 +203,10 @@ function QuestionDetail({ item, onDone }: { item: InboxQuestion; onDone: () => v
 }
 
 function isSafeInternalLink(link: string | null | undefined): link is string {
-  if (!link || !link.startsWith('/') || link.startsWith('//') || link.startsWith('/\\')) {
+  // URL parsing strips tabs/newlines, so '/\t/evil.example' would become
+  // '//evil.example': refuse any ASCII control character outright.
+  // eslint-disable-next-line no-control-regex
+  if (!link || !link.startsWith('/') || link.startsWith('//') || link.startsWith('/\\') || /[\x00-\x1f\x7f]/.test(link)) {
     return false;
   }
   try {
@@ -232,10 +235,14 @@ function reauthServerId(item: InboxNotification): string | null {
 
 function NotificationDetail({ item, onDone }: { item: InboxNotification; onDone: () => void }) {
   const [busy, setBusy] = useState<'dismiss' | 'disable' | null>(null);
+  // Set synchronously, so a double click can't send twice before React re-renders.
+  const busyRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const serverId = reauthServerId(item);
 
   const dismiss = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy('dismiss');
     setError(null);
     try {
@@ -244,18 +251,21 @@ function NotificationDetail({ item, onDone }: { item: InboxNotification; onDone:
     } catch (err) {
       setError(errorMessage(err, tr('ui.inbox.couldNotDismissThisAlert')));
     } finally {
+      busyRef.current = false;
       setBusy(null);
     }
   };
 
   const disable = async () => {
-    if (!serverId) return;
+    if (!serverId || busyRef.current) return;
+    busyRef.current = true;
     setBusy('disable');
     setError(null);
     try {
       await updateMcpServer(serverId, { enabled: false });
     } catch (err) {
       setError(errorMessage(err, tr('ui.inbox.couldNotDisableThisConnection')));
+      busyRef.current = false;
       setBusy(null);
       return;
     }
@@ -265,6 +275,7 @@ function NotificationDetail({ item, onDone }: { item: InboxNotification; onDone:
     } catch (err) {
       setError(errorMessage(err, tr('ui.inbox.couldNotDismissThisAlert')));
     } finally {
+      busyRef.current = false;
       setBusy(null);
     }
   };
