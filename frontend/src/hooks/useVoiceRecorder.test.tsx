@@ -1,6 +1,6 @@
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { normalizeAudioMimeType, pickCompressedMimeType, useVoiceRecorder } from './useVoiceRecorder';
+import { RecordingTimeoutError, normalizeAudioMimeType, pickCompressedMimeType, recordingErrorMessage, useVoiceRecorder } from './useVoiceRecorder';
 
 interface MockAudioEnv {
   stopTracks: Array<ReturnType<typeof vi.fn>>;
@@ -10,7 +10,7 @@ interface MockAudioEnv {
   closeContext: ReturnType<typeof vi.fn>;
 }
 
-function setupAudioMocks(): MockAudioEnv {
+function setupAudioMocks(addModule?: () => Promise<void>): MockAudioEnv {
   const stopTracks: Array<ReturnType<typeof vi.fn>> = [];
   const firstStop = vi.fn();
   const getUserMedia = vi.fn(async () => {
@@ -45,9 +45,9 @@ function setupAudioMocks(): MockAudioEnv {
     destination = {};
     // Force fallback to ScriptProcessorNode in jsdom where AudioWorklet isn't implemented.
     audioWorklet = {
-      addModule: vi.fn(async () => {
+      addModule: vi.fn(addModule ?? (async () => {
         throw new Error('no worklet in jsdom');
-      }),
+      })),
     };
     resume = vi.fn(async () => undefined);
     close = closeContext;
@@ -447,8 +447,9 @@ describe('useVoiceRecorder', () => {
     FakeMediaRecorder.deferStop = true;
     vi.stubGlobal('MediaRecorder', FakeMediaRecorder);
     vi.useFakeTimers();
+    const onError = vi.fn();
 
-    const { result } = renderHook(() => useVoiceRecorder());
+    const { result } = renderHook(() => useVoiceRecorder({ onError }));
     await act(async () => {
       await result.current.start();
     });
@@ -468,6 +469,8 @@ describe('useVoiceRecorder', () => {
     expect(result.current.state).toBe('idle');
     expect(result.current.analyser).toBeNull();
     expect(env.stopTracks[0]).toHaveBeenCalled();
+    // The lost recording is reported, not dropped silently.
+    expect(onError).toHaveBeenCalledWith(expect.any(RecordingTimeoutError));
   });
 
   it('attaches MediaRecorder.onerror in start() and surfaces mid-recording errors', async () => {
@@ -572,5 +575,155 @@ describe('useVoiceRecorder', () => {
       secondBlob = await result.current.stop();
     });
     expect((secondBlob as Blob | null)?.type).toBe('audio/wav');
+  });
+
+  describe('AudioWorklet path', () => {
+    let urls: { create: ReturnType<typeof vi.fn>; revoke: ReturnType<typeof vi.fn> };
+    let workletNodes: Array<{ port: { onmessage: ((e: MessageEvent) => void) | null; close: ReturnType<typeof vi.fn> }; connect: ReturnType<typeof vi.fn>; disconnect: ReturnType<typeof vi.fn> }>;
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+
+    beforeEach(() => {
+      urls = { create: vi.fn(() => 'blob:worklet'), revoke: vi.fn() };
+      URL.createObjectURL = urls.create as unknown as typeof URL.createObjectURL;
+      URL.revokeObjectURL = urls.revoke as unknown as typeof URL.revokeObjectURL;
+      workletNodes = [];
+      vi.stubGlobal('AudioWorkletNode', vi.fn(function FakeWorkletNode() {
+        const n = { port: { onmessage: null, close: vi.fn() }, connect: vi.fn(), disconnect: vi.fn() };
+        workletNodes.push(n);
+        return n;
+      }));
+    });
+    afterEach(() => {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    });
+
+    it('collects samples through an AudioWorkletNode and fully detaches it on cancel', async () => {
+      const env = setupAudioMocks(async () => undefined);
+      vi.stubGlobal('MediaRecorder', FakeMediaRecorder);
+      const onBlock = vi.fn();
+      const { result } = renderHook(() => useVoiceRecorder({ onBlock }));
+      await act(async () => { await result.current.start(); });
+
+      expect(result.current.state).toBe('recording');
+      expect(env.createScriptProcessor).not.toHaveBeenCalled();
+      expect(workletNodes).toHaveLength(1);
+      expect(urls.revoke).toHaveBeenCalledWith('blob:worklet');
+      workletNodes[0].port.onmessage?.({ data: new Float32Array([0.5]) } as MessageEvent);
+      expect(onBlock).toHaveBeenCalledWith(expect.any(Float32Array), 16000);
+
+      act(() => result.current.cancel());
+      expect(workletNodes[0].port.onmessage).toBeNull();
+      expect(workletNodes[0].port.close).toHaveBeenCalled();
+      expect(workletNodes[0].disconnect).toHaveBeenCalled();
+      expect(env.stopTrack).toHaveBeenCalled();
+      expect(env.closeContext).toHaveBeenCalled();
+    });
+
+    it('does not start MediaRecorder until the worklet module has loaded', async () => {
+      let loaded: () => void = () => undefined;
+      setupAudioMocks(() => new Promise<void>((r) => { loaded = r; }));
+      vi.stubGlobal('MediaRecorder', FakeMediaRecorder);
+      const { result } = renderHook(() => useVoiceRecorder({ onBlock: vi.fn() }));
+      let started: Promise<void> = Promise.resolve();
+      act(() => { started = result.current.start(); });
+      await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+      expect(FakeMediaRecorder.instances).toHaveLength(1);
+      const rec = FakeMediaRecorder.instances[0].instance;
+      expect(rec.start).not.toHaveBeenCalled();
+
+      await act(async () => { loaded(); await started; });
+      expect(rec.start).toHaveBeenCalledTimes(1);
+      expect(result.current.state).toBe('recording');
+    });
+
+    for (const how of ['cancel', 'unmount'] as const) {
+      it(`${how} during addModule() releases the mic and never starts MediaRecorder`, async () => {
+        let loaded: () => void = () => undefined;
+        const env = setupAudioMocks(() => new Promise<void>((r) => { loaded = r; }));
+        vi.stubGlobal('MediaRecorder', FakeMediaRecorder);
+        const { result, unmount } = renderHook(() => useVoiceRecorder({ onBlock: vi.fn() }));
+        let started: Promise<void> = Promise.resolve();
+        act(() => { started = result.current.start(); });
+        await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+        expect(FakeMediaRecorder.instances).toHaveLength(1);
+
+        if (how === 'cancel') act(() => result.current.cancel());
+        else unmount();
+        await act(async () => { loaded(); await started; });
+
+        const rec = FakeMediaRecorder.instances[0].instance;
+        expect(rec.start).not.toHaveBeenCalled();
+        expect(rec.ondataavailable).toBeNull();
+        expect(rec.onerror).toBeNull();
+        expect(workletNodes).toHaveLength(0);
+        expect(env.stopTrack).toHaveBeenCalled();
+        expect(env.closeContext).toHaveBeenCalled();
+        expect(urls.revoke).toHaveBeenCalledWith('blob:worklet');
+        if (how === 'cancel') expect(result.current.state).toBe('idle');
+      });
+    }
+  });
+
+  it('ignores a second start() while the first is still opening the mic', async () => {
+    setupAudioMocks();
+    vi.stubGlobal('MediaRecorder', FakeMediaRecorder);
+    const { result } = renderHook(() => useVoiceRecorder());
+    await act(async () => {
+      await Promise.all([result.current.start(), result.current.start()]);
+    });
+    expect((navigator.mediaDevices.getUserMedia as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+    expect(FakeMediaRecorder.instances).toHaveLength(1);
+    expect(result.current.state).toBe('recording');
+  });
+
+  it('reports MediaRecorder.onerror during stop() via onError instead of discarding silently', async () => {
+    const env = setupAudioMocks();
+    FakeMediaRecorder.deferStop = true;
+    vi.stubGlobal('MediaRecorder', FakeMediaRecorder);
+    const onError = vi.fn();
+    const { result } = renderHook(() => useVoiceRecorder({ onError }));
+    await act(async () => { await result.current.start(); });
+    const rec = FakeMediaRecorder.instances[0].instance;
+
+    let stopPromise: Promise<Blob | null> = Promise.resolve(null);
+    act(() => { stopPromise = result.current.stop(); });
+    const boom = new Error('encoder died');
+    let blob: Blob | null = new Blob(['sentinel']);
+    await act(async () => {
+      rec.onerror?.(Object.assign(new Event('error'), { error: boom }));
+      blob = await stopPromise;
+    });
+
+    expect(blob).toBeNull();
+    expect(onError).toHaveBeenCalledWith(boom);
+    expect(result.current.state).toBe('idle');
+    expect(env.stopTrack).toHaveBeenCalled();
+  });
+
+  it('keeps the requested type when Safari reports an empty MediaRecorder.mimeType (audio/mp4)', async () => {
+    setupAudioMocks();
+    FakeMediaRecorder.supported = new Set(['audio/mp4']);
+    FakeMediaRecorder.reportedMime = '';
+    vi.stubGlobal('MediaRecorder', FakeMediaRecorder);
+    let now = 1000;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+
+    const { result } = renderHook(() => useVoiceRecorder());
+    await act(async () => { await result.current.start(); });
+    expect(FakeMediaRecorder.instances[0].options?.mimeType).toBe('audio/mp4');
+
+    now = 2000;
+    let blob: Blob | null = null;
+    await act(async () => { blob = await result.current.stop(); });
+    expect((blob as Blob | null)?.type).toBe('audio/mp4');
+  });
+
+  it('words mid-recording failures differently from start-up failures', () => {
+    expect(recordingErrorMessage(new RecordingTimeoutError())).toMatch(/did not finish saving/);
+    expect(recordingErrorMessage(new Error('x'))).toMatch(/stopped unexpectedly/);
+    expect(recordingErrorMessage(Object.assign(new Error('x'), { name: 'NotReadableError' }))).toMatch(/in use by another app/);
   });
 });

@@ -128,4 +128,45 @@ describe('Inbox OAuth reauth Disable action', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not dismiss this alert.');
     expect(ctx.refreshInbox).not.toHaveBeenCalled();
   });
+
+  it('rejects links with ASCII control characters (URL parsing would strip them)', () => {
+    for (const link of ['/\t/evil.example/settings/apps?server=srv-cal', '/\n/evil.example', '/settings/apps?server=srv-cal\x00', '/\x7f/evil.example']) {
+      ctx.inbox = [{ ...reauthAlert, id: `n-ctrl-${link.length}`, link }];
+      const view = renderInbox();
+      expect(screen.queryByRole('button', { name: 'Disable' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: 'Reconnect Google Calendar' })).not.toBeInTheDocument();
+      view.unmount();
+    }
+  });
+
+  it('ignores a double click on Disable while the first one is in flight', async () => {
+    let finish: (v: unknown) => void = () => undefined;
+    mcp.updateMcpServer.mockReturnValue(new Promise((r) => { finish = r; }));
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ data: {} } as never);
+
+    renderInbox();
+    const disableBtn = screen.getByRole('button', { name: 'Disable' });
+    fireEvent.click(disableBtn);
+    fireEvent.click(disableBtn);
+    // Dismiss is locked out too while Disable runs.
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    finish({ id: 'srv-cal', enabled: false });
+
+    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(1));
+    expect(mcp.updateMcpServer).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores a double click on Dismiss', async () => {
+    let finish: (v: unknown) => void = () => undefined;
+    const postSpy = vi.spyOn(api, 'post').mockReturnValue(new Promise((r) => { finish = r; }) as never);
+
+    renderInbox();
+    const dismissBtn = screen.getByRole('button', { name: 'Dismiss' });
+    fireEvent.click(dismissBtn);
+    fireEvent.click(dismissBtn);
+    finish({ data: {} });
+
+    await waitFor(() => expect(ctx.refreshInbox).toHaveBeenCalled());
+    expect(postSpy).toHaveBeenCalledTimes(1);
+  });
 });

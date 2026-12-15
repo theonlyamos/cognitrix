@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useState } from 'react';
@@ -28,11 +28,16 @@ const recorder = vi.hoisted(() => ({
 
 vi.mock('@/hooks/useVoiceRecorder', async () => {
   const { useState: useReactState } = await import('react');
+  const micErrorMessage = (err?: unknown) =>
+    (err as { name?: string })?.name === 'NotReadableError'
+      ? 'The microphone is in use by another app.'
+      : 'Microphone access is blocked.';
   return {
-    micErrorMessage: (err?: unknown) =>
-      (err as { name?: string })?.name === 'NotReadableError'
-        ? 'The microphone is in use by another app.'
-        : 'Microphone access is blocked.',
+    micErrorMessage,
+    recordingErrorMessage: (err?: unknown) =>
+      (err as { name?: string })?.name === 'RecordingTimeoutError'
+        ? 'The recording did not finish saving. Try again.'
+        : micErrorMessage(err),
     useVoiceRecorder: (opts?: { preferCompressed?: boolean; onError?: (err: unknown) => void }) => {
       recorder.lastOpts = opts ?? null;
       const [state, setState] = useReactState<'idle' | 'starting' | 'recording'>('idle');
@@ -178,6 +183,54 @@ describe('voice input', () => {
       recorder.lastOpts?.onError?.(Object.assign(new Error('busy'), { name: 'NotReadableError' }));
     });
     expect(await screen.findByRole('alert')).toHaveTextContent('The microphone is in use by another app.');
+  });
+
+  it('cancel while voice settings are still loading never opens the mic', async () => {
+    let resolve: (v: unknown) => void = () => undefined;
+    apiGet.mockReturnValue(new Promise((r) => { resolve = r; }));
+    const { result } = renderHook(() => useVoiceInput({ onText: vi.fn() }));
+    let started: Promise<void> = Promise.resolve();
+    act(() => { started = result.current.start(); });
+    expect(result.current.status).toBe('starting');
+    act(() => result.current.cancel());
+    expect(result.current.status).toBe('idle');
+    await act(async () => { resolve({ data: settings() }); await started; });
+    expect(recorder.start).not.toHaveBeenCalled();
+    expect(result.current.error).toBeNull();
+  });
+
+  it('unmounting while voice settings are still loading never opens the mic', async () => {
+    let resolve: (v: unknown) => void = () => undefined;
+    apiGet.mockReturnValue(new Promise((r) => { resolve = r; }));
+    const { result, unmount } = renderHook(() => useVoiceInput({ onText: vi.fn() }));
+    let started: Promise<void> = Promise.resolve();
+    act(() => { started = result.current.start(); });
+    unmount();
+    await act(async () => { resolve({ data: settings() }); await started; });
+    expect(recorder.start).not.toHaveBeenCalled();
+  });
+
+  it('a second start() while settings load supersedes the first: the mic opens once', async () => {
+    let resolve: (v: unknown) => void = () => undefined;
+    apiGet.mockReturnValue(new Promise((r) => { resolve = r; }));
+    const { result } = renderHook(() => useVoiceInput({ onText: vi.fn() }));
+    let first: Promise<void> = Promise.resolve();
+    let second: Promise<void> = Promise.resolve();
+    act(() => { first = result.current.start(); });
+    act(() => { second = result.current.start(); });
+    await act(async () => { resolve({ data: settings() }); await Promise.all([first, second]); });
+    expect(recorder.start).toHaveBeenCalledTimes(1);
+    expect(result.current.status).toBe('recording');
+  });
+
+  it('reports a stop timeout with a recording-specific message', async () => {
+    apiGet.mockResolvedValue({ data: settings() });
+    render(<Composer />);
+    await waitFor(() => expect(apiGet).toHaveBeenCalled());
+    act(() => {
+      recorder.lastOpts?.onError?.(Object.assign(new Error('slow'), { name: 'RecordingTimeoutError' }));
+    });
+    expect(await screen.findByRole('alert')).toHaveTextContent('The recording did not finish saving.');
   });
 });
 

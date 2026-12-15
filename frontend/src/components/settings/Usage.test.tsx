@@ -38,6 +38,9 @@ describe('usage formatting', () => {
     expect(formatCost(0)).toBe('$0.00');
     expect(formatCost(0.004)).toBe('under $0.01');
     expect(formatCost(4.2)).toBe('$4.20');
+    expect(formatCost(-0.001)).toBe('$0.00');
+    expect(formatCost(-3)).toBe('$0.00');
+    expect(formatCost(Number.NaN)).toBe('$0.00');
   });
 });
 

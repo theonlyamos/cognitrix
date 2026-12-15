@@ -4,6 +4,7 @@ import { Input } from '@/lib/components/ui/input';
 import { KEY_URLS, PROVIDER_LABELS } from '@/lib/providers';
 import ProviderIcon, { hasProviderIcon } from '@/components/ProviderIcon';
 import { clearModelCache } from '@/lib/liveModels';
+import { notifyVoiceSettingsChanged } from '@/lib/voice';
 import {
   keepProviderKeyHere, listProviderKeys, removeProviderKey, saveProviderKey, testProviderKey,
   type ProviderKey, type ProviderKeyList,
@@ -52,6 +53,7 @@ function ProviderRow({ row, canEdit, shared, onChange }: {
     try {
       onChange(await saveProviderKey(row.id, key.trim()));
       clearModelCache(); // the new key may see other models
+      notifyVoiceSettingsChanged(); // ...and may change the speech-to-text provider
       setKey('');
       setAdding(false);
       setBusy('test');
@@ -68,6 +70,7 @@ function ProviderRow({ row, canEdit, shared, onChange }: {
     setResult(null);
     try {
       onChange(await removeProviderKey(row.id));
+      notifyVoiceSettingsChanged();
       clearModelCache();
     } catch (e) {
       setResult({ ok: false, message: errorMessage(e, tr('ui.settings.providerKeys.couldNotRemoveTheKey')) });
@@ -81,6 +84,7 @@ function ProviderRow({ row, canEdit, shared, onChange }: {
     setResult(null);
     try {
       onChange(await keepProviderKeyHere(row.id, on));
+      notifyVoiceSettingsChanged();
     } catch (e) {
       setResult({ ok: false, message: errorMessage(e, tr('ui.settings.providerKeys.couldNotSaveTheKey')) });
     } finally {
