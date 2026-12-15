@@ -1,0 +1,138 @@
+"""Lists and counts read a few columns, not every row whole.
+
+A chat row holds its whole conversation and an agent row every tool it has, so
+pages that only need names, counts or times must not build those rows. Opens a
+database the way the app does (initialize_database), so it runs on each of them.
+"""
+import pytest
+
+from cognitrix import config
+from cognitrix.agents import Agent
+from cognitrix.agents import access as agent_access
+from cognitrix.sessions.base import Session
+
+
+@pytest.fixture
+async def database(tmp_path, monkeypatch):
+    from odbms import DBMS
+
+    monkeypatch.setattr(config.settings, 'get_database_config', lambda: {
+        'type': 'sqlite', 'host': '', 'port': 0, 'user': '', 'password': '', 'name': str(tmp_path / 'light.db'),
+    })
+    await config.initialize_database()
+    yield DBMS.Database
+    await DBMS.disconnect_async()
+
+
+def _no_whole_rows(monkeypatch, model):
+    async def boom(*args, **kwargs):
+        raise AssertionError(f'{model.__name__} rows were read whole')
+
+    for name in ('find', 'find_many', 'all', 'get', 'find_one'):
+        monkeypatch.setattr(model, name, boom)
+
+
+async def _chat(user_id, **fields):
+    session = Session(agent_id='agent-1', user_id=user_id, chat=[{'role': 'user', 'content': 'x' * 2000}], **fields)
+    await session.save()
+    return session
+
+
+async def test_find_columns_gives_the_named_columns_of_matching_rows(database):
+    mine = await _chat('user-1', project_id='p1')
+    await _chat('user-2', project_id='p2')
+
+    rows = await Session.find_columns({'user_id': 'user-1'}, ('project_id', 'archived'))
+    assert [(r['id'], r['project_id']) for r in rows] == [(str(mine.id), 'p1')]
+    assert set(rows[0]) == {'id', 'project_id', 'archived'}, 'no conversation comes along'
+    assert await Session.find_columns({'user_id': 'nobody'}) == []
+    assert [r['id'] for r in await Session.find_columns(limit=1, sort=[('created_at', -1)])] != []
+
+
+async def test_the_dashboard_status_and_project_counts_do_not_read_conversations(database, monkeypatch):
+    from cognitrix.assistant import signals
+    from cognitrix.projects import store
+
+    await _chat('user-1', project_id='p1')
+    await _chat('user-1', project_id='p1')
+    await _chat('user-1', project_id='p1', archived=True)
+    await _chat('user-1', project_id='p2', incognito=True)
+    await _chat('user-1')
+    await _chat('user-2', project_id='p1')
+    _no_whole_rows(monkeypatch, Session)
+
+    before = await signals._activity('user-1')
+    assert before.startswith('5:') and len(before) > 10, 'how many chats, and when one last changed'
+    assert await signals._activity('nobody') == '0:'
+
+    counts = await store.counts('user-1')
+    assert set(counts) == {'p1'} and counts['p1']['chats'] == 2 and counts['p1']['last']
+
+
+async def test_activity_changes_when_a_chat_does(database):
+    from cognitrix.assistant import signals
+
+    chat = await _chat('user-1')
+    before = await signals._activity('user-1')
+    chat.chat.append({'role': 'assistant', 'content': 'hello'})
+    await chat.save()
+    assert await signals._activity('user-1') != before
+
+
+async def test_agent_names_follow_who_may_see_the_agent(database, monkeypatch):
+    from cognitrix.agents.starter_team import SPECIALISTS, missing_specialists
+    from cognitrix.providers import LLM
+
+    def agent(name, owner, shared=None, **fields):
+        return Agent(name=name, owner_id=owner, shared_with=shared or {}, system_prompt='x',
+                     llm=LLM(provider='ollama'), **fields)
+
+    mine = agent(SPECIALISTS[0].name, 'user-1')
+    theirs = agent('Theirs', 'user-2')
+    lent = agent('Lent to me', 'user-2', {'user-1': 'use'})
+    for_all = agent('For everyone', 'user-2', {'*': 'edit'})
+    unowned = agent('Built in', None)
+    helper = agent(SPECIALISTS[1].name, 'user-1', is_sub_agent=True)
+    for row in (mine, theirs, lent, for_all, unowned, helper):
+        await row.save()
+
+    whole = {str(a.id): a.name for a in await agent_access.visible_agents('user-1')}
+    _no_whole_rows(monkeypatch, Agent)
+    names = await agent_access.visible_agent_names('user-1')
+    assert names == whole and str(theirs.id) not in names and len(names) == 5
+
+    missing = {s.name for s in await missing_specialists('user-1')}
+    assert SPECIALISTS[0].name not in missing, 'an agent of theirs with that name counts'
+    assert SPECIALISTS[1].name in missing, 'a helper made during a chat does not'
+
+
+@pytest.mark.sqlite_only
+async def test_chat_look_ups_have_indexes_and_saves_do_not_wait_for_the_disk(database):
+    names = {row['name'] for row in await database.query("SELECT name FROM sqlite_master WHERE type = 'index'")}
+    wanted = {name for name, *_ in config._INDEXES if name.startswith(('ix_sessions_', 'ix_chat_indexes_', 'ix_usage_'))}
+    assert len(wanted) >= 9 and wanted <= names
+
+    plan = await database.query(
+        'EXPLAIN QUERY PLAN SELECT "id", "updated_at" FROM "sessions" WHERE "user_id" = ?', ('user-1',))
+    assert any('ix_sessions_user_updated' in str(row) for row in plan), plan
+    assert (await database.query('PRAGMA synchronous'))[0]['synchronous'] == 1, 'NORMAL'
+    assert (await database.query('PRAGMA journal_mode'))[0]['journal_mode'] == 'wal'
+
+
+async def test_usage_reads_only_the_days_asked_for(database):
+    from datetime import UTC, datetime, timedelta
+
+    from cognitrix import usage
+    from cognitrix.models.usage import UsageDay
+    from cognitrix.usage import caps
+
+    today = datetime.now(UTC).date()
+    for back, calls in ((0, 1), (3, 2), (40, 4), (400, 8)):
+        await UsageDay(user_id='user-1', day=(today - timedelta(days=back)).strftime('%Y-%m-%d'), agent_id='a',
+                       provider='openai', model='gpt-x', calls=calls, prompt_tokens=10 * calls).save()
+    await UsageDay(user_id='user-2', day=today.strftime('%Y-%m-%d'), provider='openai', model='gpt-x', calls=16).save()
+
+    assert (await usage.summary('user-1', 7))['total']['calls'] == 3
+    assert (await usage.summary('user-1', 60))['total']['calls'] == 7
+    this_month = sum(c for back, c in ((0, 1), (3, 2)) if (today - timedelta(days=back)).month == today.month)
+    assert (await caps.month_used('user-1'))['calls'] == this_month

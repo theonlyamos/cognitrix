@@ -314,6 +314,12 @@ class SecurityHeaders:
 
 app.add_middleware(SecurityHeaders)
 
+# Outside the headers above, inside the door check below (it tells apart a
+# browser on this computer from one reaching the app from elsewhere).
+from .delivery import FastDelivery  # noqa: E402
+
+app.add_middleware(FastDelivery)
+
 
 class ClientTimezone:
     """Remember the browser's timezone (X-Timezone) for this request, so the

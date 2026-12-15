@@ -15,6 +15,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 
 from cognitrix.agents import Agent
 from cognitrix.agents import access as agent_access
+from cognitrix.api.fast_json import json_response
 from cognitrix.app_settings import get as app_setting
 from cognitrix.common.security import (
     AuthContext,
@@ -526,7 +527,7 @@ async def _agent_view(agent: Agent, ctx: AuthContext) -> dict:
 async def list_agents(ctx: AuthContext = Depends(get_auth_context)):
     agents = await agent_access.visible_agents(agent_access.owner_key(ctx.user))
 
-    return [await _agent_view(agent, ctx) for agent in agents]
+    return json_response([await _agent_view(agent, ctx) for agent in agents])
 
 @agents_api.post('')
 async def save_agent(request: Request, agent: Agent,

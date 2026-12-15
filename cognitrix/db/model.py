@@ -8,6 +8,13 @@ _plural.load()  # before odbms: see _plural.py
 from odbms import Model as _OdbmsModel  # noqa: E402
 
 
+def stored_true(value) -> bool:
+    """A yes/no column as a database holds it (1, true, 'true', ...), for ``find_columns`` rows."""
+    if isinstance(value, str):
+        return value.strip().lower() in ('1', 'true', 't', 'yes')
+    return bool(value)
+
+
 class Model(_OdbmsModel):
     """An odbms model whose id is text made on this device (a uuid).
 
@@ -29,3 +36,32 @@ class Model(_OdbmsModel):
         if sort is None and getattr(cls._db(), 'dbms', '') in ('postgresql', 'mysql'):
             sort = 'created_at'
         return await super().find_many(conditions, eager_load=eager_load, skip=skip, limit=limit, sort=sort)
+
+    @classmethod
+    async def find_columns(cls, conditions=None, columns=('id',), skip=0, limit=None, sort=None) -> list[dict]:
+        """Only the named columns of the matching rows, as plain dicts.
+
+        For lists and counts over rows that carry something big (a chat row
+        holds its whole conversation): ``find`` reads and parses every column
+        of every row, which for a few hundred chats is megabytes of text to
+        answer "how many, and when did one last change". Values come back as
+        stored (times as text, JSON columns undecoded), with ``id`` always
+        present under that name.
+        """
+        database = cls._db()
+        mongo = getattr(database, 'dbms', '') == 'mongodb'
+        wanted = list(dict.fromkeys(['id', *columns]))
+        if sort is None and getattr(database, 'dbms', '') in ('postgresql', 'mysql'):
+            sort = 'created_at'
+        rows = await database.find(
+            cls.table_name(), cls.normalise(conditions or {}, 'params'), skip=skip, limit=limit,
+            sort=cls._sort(sort), projection=[c for c in wanted if not (mongo and c == 'id')] if mongo else wanted,
+        )
+        out = []
+        for row in rows:
+            row = dict(row)
+            if '_id' in row:
+                row['id'] = str(row.pop('_id'))
+            out.append({name: row.get(name) for name in wanted})
+        return out
+

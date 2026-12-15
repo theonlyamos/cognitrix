@@ -126,6 +126,31 @@ async def visible_agents(user_key: str | None) -> list:
     return [a for a in await Agent.all() if can_view(a, user_key)]
 
 
+async def visible_agent_names(user_key: str | None) -> dict[str, str]:
+    """Id to name of every agent this person may see.
+
+    Reads three small columns per agent. ``visible_agents`` builds each agent
+    whole, with every tool it has, which is a lot of work for a page that
+    only shows names.
+    """
+    import json
+    from types import SimpleNamespace
+
+    from cognitrix.agents import Agent
+
+    names: dict[str, str] = {}
+    for row in await Agent.find_columns(None, ('name', 'owner_id', 'shared_with')):
+        shared = row.get('shared_with')
+        if isinstance(shared, str):
+            try:
+                shared = json.loads(shared) if shared else None
+            except ValueError:
+                shared = None
+        if can_view(SimpleNamespace(owner_id=row.get('owner_id'), shared_with=shared), user_key):
+            names[str(row['id'])] = str(row.get('name') or '')
+    return names
+
+
 async def find_visible_agent(
     user_key: str | None, *, agent_id: str | None = None, name: str | None = None
 ):

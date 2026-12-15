@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from cognitrix.api.fast_json import json_response
 from cognitrix.common.security import (
     AuthContext,
     crud_scope,
@@ -414,9 +415,7 @@ async def new_session(
     return session.json()
 
 
-# Declared before '/{session_id}' so 'chats' is not read as a session id.
-@sessions_api.get('/chats')
-async def all_chats(ctx: AuthContext = Depends(get_auth_context)):
+async def all_chats(ctx: AuthContext):
     """Every chat the caller owns, newest first: one-to-one chats with any
     agent plus team group chats. Task-run sessions are left out."""
     from cognitrix.agents.access import can_view
@@ -505,6 +504,12 @@ async def all_chats(ctx: AuthContext = Depends(get_auth_context)):
 
     chats.sort(key=lambda c: str(c.get('updated_at') or ''), reverse=True)
     return chats
+
+
+# Declared before '/{session_id}' so 'chats' is not read as a session id.
+@sessions_api.get('/chats')
+async def all_chats_route(ctx: AuthContext = Depends(get_auth_context)):
+    return json_response(await all_chats(ctx))
 
 
 @sessions_api.get('/chats/version')
@@ -1324,11 +1329,15 @@ async def _agent_chat_rows(agent_id: str, ctx: AuthContext) -> list[dict[str, An
 
 
 @sessions_api.get('/agents/{agent_id}')
-async def sessions_by_agent(
+async def sessions_by_agent_route(
     agent_id: str,
     exclude_tasks: bool = False,
     ctx: AuthContext = Depends(get_auth_context),
 ):
+    return json_response(await sessions_by_agent(agent_id, exclude_tasks, ctx))
+
+
+async def sessions_by_agent(agent_id: str, exclude_tasks: bool, ctx: AuthContext):
     if not ctx.agent_allowed(agent_id):
         raise HTTPException(
             status_code=403,

@@ -156,7 +156,7 @@ async def month_used(user_id: str) -> dict[str, Any]:
     from cognitrix.usage import TOKEN_FIELDS, pricing
 
     first = month() + '-01'
-    rows = [r for r in await UsageDay.find({'user_id': str(user_id)}) if str(r.day) >= first]
+    rows = await UsageDay.find({'user_id': str(user_id), 'day': {'$gte': first}})
     prices = await pricing.load()
     used = {'cost': 0.0, 'tokens': 0, 'unpriced_tokens': 0, 'calls': 0}
     for row in rows:
