@@ -140,14 +140,37 @@ async def visible_agents_light(user_key: str | None) -> list:
     quarter of the time and a fiftieth of the size.
     """
     from cognitrix.agents import Agent
+    from cognitrix.db.model import stored_true
 
     columns = tuple(name for name in Agent.model_fields if name not in LIGHT_LEAVES_OUT)
     agents = []
     for row in await Agent.find_columns(None, columns):
-        agent = Agent._from_db({**row, 'tools': [], 'system_prompt': ''})
-        if agent is not None and can_view(agent, user_key):
-            agents.append(agent)
+        # Only rows this person may see are built at all.
+        if not _row_visible(row, user_key):
+            continue
+        every_tool = row.get('all_tools')
+        # Built as if without every tool: an agent with all_tools would
+        # otherwise look up the hundred-odd tools it has, only to leave them out.
+        agent = Agent._from_db({**row, 'tools': [], 'system_prompt': '', 'all_tools': False})
+        if agent is None:
+            continue
+        agent.all_tools = None if every_tool is None else stored_true(every_tool)
+        agents.append(agent)
     return agents
+
+
+def _row_visible(row: dict, user_key: str | None) -> bool:
+    """``can_view`` for a row read with ``find_columns`` (JSON columns may still be text)."""
+    import json
+    from types import SimpleNamespace
+
+    shared = row.get('shared_with')
+    if isinstance(shared, str):
+        try:
+            shared = json.loads(shared) if shared else None
+        except ValueError:
+            shared = None
+    return can_view(SimpleNamespace(owner_id=row.get('owner_id'), shared_with=shared), user_key)
 
 
 async def visible_agent_names(user_key: str | None) -> dict[str, str]:
@@ -157,20 +180,11 @@ async def visible_agent_names(user_key: str | None) -> dict[str, str]:
     whole, with every tool it has, which is a lot of work for a page that
     only shows names.
     """
-    import json
-    from types import SimpleNamespace
-
     from cognitrix.agents import Agent
 
     names: dict[str, str] = {}
     for row in await Agent.find_columns(None, ('name', 'owner_id', 'shared_with')):
-        shared = row.get('shared_with')
-        if isinstance(shared, str):
-            try:
-                shared = json.loads(shared) if shared else None
-            except ValueError:
-                shared = None
-        if can_view(SimpleNamespace(owner_id=row.get('owner_id'), shared_with=shared), user_key):
+        if _row_visible(row, user_key):
             names[str(row['id'])] = str(row.get('name') or '')
     return names
 

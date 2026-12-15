@@ -164,3 +164,112 @@ async def test_light_agents_list_leaves_out_tools_and_prompt_only(database):
     # The saved agent is untouched by the light read.
     again = await Agent.get(agent.id)
     assert len(again.tools) == 1 and again.system_prompt.startswith('Be brief.')
+
+
+async def test_light_agents_never_look_up_every_tool_nor_build_others_agents(database, monkeypatch):
+    from cognitrix.agents import all_tools
+    from cognitrix.providers import LLM
+
+    everything = Agent(name='Main', llm=LLM(provider='ollama'), system_prompt='x', owner_id='user-1', all_tools=True)
+    await everything.save()
+    assert everything.tools, 'saved whole, it has every tool'
+    await Agent(name='Lent', llm=LLM(provider='ollama'), system_prompt='x', owner_id='user-2',
+                shared_with={'user-1': 'use'}).save()
+    await Agent(name='Private', llm=LLM(provider='ollama'), system_prompt='x', owner_id='user-2').save()
+
+    def boom(*args, **kwargs):
+        raise AssertionError('every tool was looked up for a light read')
+
+    monkeypatch.setattr(all_tools, 'resolve_tools', boom)
+    built = []
+    original = Agent._from_db.__func__
+
+    def counting(cls, row):
+        built.append(row.get('name'))
+        return original(cls, row)
+
+    monkeypatch.setattr(Agent, '_from_db', classmethod(counting))
+
+    agents = {a.name: a for a in await agent_access.visible_agents_light('user-1')}
+    assert set(agents) == {'Main', 'Lent'} and sorted(built) == ['Lent', 'Main'], 'Private never built'
+    assert agents['Main'].tools == [] and agents['Main'].all_tools is True
+    assert agents['Lent'].all_tools is None
+
+
+async def test_light_agents_list_route_has_no_tools_for_an_agent_with_every_tool(database, monkeypatch):
+    from types import SimpleNamespace
+
+    from cognitrix.agents import all_tools
+    from cognitrix.api.routes import agents as agent_routes
+    from cognitrix.common.security import AuthContext
+    from cognitrix.providers import LLM
+
+    await Agent(name='Main', llm=LLM(provider='ollama'), system_prompt='x', owner_id='owner-1', all_tools=True).save()
+    monkeypatch.setattr(all_tools, 'resolve_tools', lambda *a, **k: (_ for _ in ()).throw(AssertionError('looked up')))
+    ctx = AuthContext(user=SimpleNamespace(id='owner-1', role='member', email='owner-1@x.test'), api_key=None)
+    light = await agent_routes.list_agents(ctx, light=True)
+    assert [row['name'] for row in light] == ['Main'] and 'tools' not in light[0] and light[0]['all_tools'] is True
+
+
+async def test_find_columns_on_mongodb_names_the_id_and_can_skip_sorting(monkeypatch):
+    calls = []
+
+    class FakeMongo:
+        dbms = 'mongodb'
+
+        async def find(self, table, conditions, **kwargs):
+            calls.append(kwargs)
+            return [{'_id': 'abc', 'title': 't'}]
+
+    monkeypatch.setattr(Session, '_db', classmethod(lambda cls: FakeMongo()))
+    assert await Session.find_columns({'user_id': 'u'}) == [{'id': 'abc'}]
+    assert calls[-1]['projection'] == ['_id'], 'never an empty projection, which reads whole documents'
+    assert await Session.find_columns(None, ('title',), sort=()) == [{'id': 'abc', 'title': 't'}]
+    assert calls[-1]['projection'] == ['_id', 'title'] and calls[-1]['sort'] is None
+
+
+async def test_find_columns_unsorted_on_sqlite(database):
+    await _chat('user-1')
+    assert len(await Session.find_columns({'user_id': 'user-1'}, sort=())) == 1
+
+
+async def test_sqlite_tuning_is_only_for_sqlite():
+    ran = []
+
+    class Other:
+        dbms = 'postgresql'
+
+        async def query(self, statement):
+            ran.append(statement)
+
+    await config._tune_sqlite(Other())
+    assert ran == []
+
+
+async def test_sessions_by_agent_still_defaults_to_every_chat(database):
+    import inspect
+    from types import SimpleNamespace
+
+    from cognitrix.api.routes import sessions as routes
+
+    assert inspect.signature(routes.sessions_by_agent).parameters['exclude_tasks'].default is False
+    ctx = SimpleNamespace(agent_allowed=lambda agent_id: False)
+    with pytest.raises(Exception) as refused:
+        await routes.sessions_by_agent('agent-1', ctx=ctx)
+    assert getattr(refused.value, 'status_code', None) == 403
+
+
+def test_route_names_and_operation_ids_are_unchanged():
+    from fastapi import FastAPI
+
+    from cognitrix.api.routes.agents import agents_api
+    from cognitrix.api.routes.sessions import sessions_api
+
+    app = FastAPI()
+    app.include_router(agents_api)
+    app.include_router(sessions_api)
+    operations = {op['operationId'] for path in app.openapi()['paths'].values() for op in path.values()}
+    # As on main, where the handlers themselves had these names.
+    assert {'list_agents_agents_get', 'all_chats_sessions_chats_get',
+            'sessions_by_agent_sessions_agents__agent_id__get'} <= operations
+    assert app.url_path_for('sessions_by_agent', agent_id='a') == '/sessions/agents/a'

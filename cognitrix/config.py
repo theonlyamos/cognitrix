@@ -382,6 +382,8 @@ _SQLITE_TUNING = (
 
 
 async def _tune_sqlite(database: Any) -> None:
+    if getattr(database, 'dbms', '') != 'sqlite':
+        return
     for statement in _SQLITE_TUNING:
         try:
             await database.query(statement)

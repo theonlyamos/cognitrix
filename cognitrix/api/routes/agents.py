@@ -539,7 +539,7 @@ async def list_agents(ctx: AuthContext, light: bool = False) -> list[dict]:
     return views
 
 
-@agents_api.get('')
+@agents_api.get('', name='list_agents')
 async def list_agents_route(light: bool = False, ctx: AuthContext = Depends(get_auth_context)):
     return json_response(await list_agents(ctx, light))
 

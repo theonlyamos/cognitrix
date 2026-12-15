@@ -46,16 +46,20 @@ class Model(_OdbmsModel):
         of every row, which for a few hundred chats is megabytes of text to
         answer "how many, and when did one last change". Values come back as
         stored (times as text, JSON columns undecoded), with ``id`` always
-        present under that name.
+        present under that name. ``sort=()`` asks for no order at all, for
+        counts and checks where the database need not sort.
         """
         database = cls._db()
         mongo = getattr(database, 'dbms', '') == 'mongodb'
         wanted = list(dict.fromkeys(['id', *columns]))
         if sort is None and getattr(database, 'dbms', '') in ('postgresql', 'mysql'):
             sort = 'created_at'
+        # MongoDB keeps the id as _id. An empty projection would read whole
+        # documents (a chat's entire conversation), so _id is always named.
+        projection = ['_id' if c == 'id' else c for c in wanted] if mongo else wanted
         rows = await database.find(
             cls.table_name(), cls.normalise(conditions or {}, 'params'), skip=skip, limit=limit,
-            sort=cls._sort(sort), projection=[c for c in wanted if not (mongo and c == 'id')] if mongo else wanted,
+            sort=cls._sort(sort) if sort != () else None, projection=projection,
         )
         out = []
         for row in rows:

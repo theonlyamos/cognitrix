@@ -1229,7 +1229,25 @@ class RunRepository:
         )
 
     async def any_active(self) -> bool:
-        """True while some run is queued or in progress (a task still names it as its active run)."""
+        """True while some run is queued or in progress (a task still names it as its active run).
+
+        Stops at the first such task instead of reading every one."""
+        from odbms import DBMS
+
+        database = DBMS.Database
+        dbms = getattr(database, "dbms", "")
+        table = TaskRunHead.table_name()
+        if dbms == "mongodb":
+            return bool(await database.find(
+                table, {"active_run_id": {"$exists": True, "$nin": [None, ""]}}, limit=1,
+                projection=["_id"],
+            ))
+        if dbms in ("sqlite", "postgresql", "mysql"):
+            return bool(await _relational_records(
+                database,
+                f"SELECT id FROM {table} "
+                "WHERE active_run_id IS NOT NULL AND active_run_id <> '' LIMIT 1",
+            ))
         return bool(await self._active_head_candidates())
 
     async def run_finished_since(self, cutoff: str) -> bool:

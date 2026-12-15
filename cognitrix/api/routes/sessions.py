@@ -513,7 +513,7 @@ async def all_chats(ctx: AuthContext):
 
 
 # Declared before '/{session_id}' so 'chats' is not read as a session id.
-@sessions_api.get('/chats')
+@sessions_api.get('/chats', name='all_chats')
 async def all_chats_route(ctx: AuthContext = Depends(get_auth_context)):
     return json_response(await all_chats(ctx))
 
@@ -1334,7 +1334,7 @@ async def _agent_chat_rows(agent_id: str, ctx: AuthContext) -> list[dict[str, An
     return chats
 
 
-@sessions_api.get('/agents/{agent_id}')
+@sessions_api.get('/agents/{agent_id}', name='sessions_by_agent')
 async def sessions_by_agent_route(
     agent_id: str,
     exclude_tasks: bool = False,
@@ -1343,7 +1343,9 @@ async def sessions_by_agent_route(
     return json_response(await sessions_by_agent(agent_id, exclude_tasks, ctx))
 
 
-async def sessions_by_agent(agent_id: str, exclude_tasks: bool, ctx: AuthContext):
+async def sessions_by_agent(agent_id: str, exclude_tasks: bool = False, ctx: AuthContext | None = None):
+    if ctx is None:
+        raise TypeError('sessions_by_agent needs the caller (ctx)')
     if not ctx.agent_allowed(agent_id):
         raise HTTPException(
             status_code=403,
