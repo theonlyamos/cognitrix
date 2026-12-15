@@ -457,6 +457,11 @@ _INDEXES = (
     ('ix_task_run_metrics_run_phase', 'cognitrix.tasks.metrics:TaskRunPhaseMetric', ('run_id', 'phase'), False),
     ('ix_board_posts_user_board', 'cognitrix.board.models:BoardPost', ('user_id', 'board'), False),
     ('ix_board_posts_status', 'cognitrix.board.models:BoardPost', ('status',), False),
+    # The Helpers page (swarms.service.overview): a person's active swarms,
+    # their newest others, and the workers of the swarms it shows.
+    ('ix_swarm_runs_user_started', 'cognitrix.swarms.models:SwarmRun', ('user_id', 'started_at'), False),
+    ('ix_swarm_runs_user_status', 'cognitrix.swarms.models:SwarmRun', ('user_id', 'status'), False),
+    ('ix_swarm_workers_user_swarm', 'cognitrix.swarms.models:SwarmWorker', ('user_id', 'swarm_id'), False),
     # A chat row carries its whole conversation, so finding chats by anything
     # but their id meant reading every conversation in the table. These let
     # the usual look-ups (a person's chats, an agent's, a team's, a task's, a

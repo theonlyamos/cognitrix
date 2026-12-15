@@ -1597,7 +1597,7 @@ async def _start_ready(live: _Live, swarm: SwarmRun, workers: list[SwarmWorker])
 
 
 async def _end_worker(worker: SwarmWorker, status: str, *, error: str = '', **more: Any) -> None:
-    changes = {'status': status, 'error': error[:1000], 'finished_at': now_iso(), **more}
+    changes = {'status': status, 'error': error[:1000], 'finished_at': now_iso(), 'stalled': False, **more}
     await SwarmWorker.update_one({'id': worker.id}, changes)
     for key, value in changes.items():
         setattr(worker, key, value)
@@ -2489,7 +2489,8 @@ async def _turn_ended(live: _Live, swarm_id: str, name: str, status: str, reply:
 
     if status == 'complete' and swarm.review and await _may_go_on(live, swarm, name):
         rounds = int((worker.review or {}).get('rounds') or 0)
-        await SwarmWorker.update_one({'id': worker.id}, {'status': 'reviewing', **spent})
+        await SwarmWorker.update_one({'id': worker.id}, {'status': 'reviewing', 'stalled': False, **spent})
+        worker.stalled = False
         verdict, notes = await _review(swarm, worker, reply)
         review = {'verdict': verdict, 'notes': notes[:2000], 'rounds': rounds + 1}
         await SwarmWorker.update_one({'id': worker.id}, {'review': review})
@@ -3493,6 +3494,9 @@ async def stop_swarm(user_key: str, swarm_id: str, *, reason: str = 'Stopped.') 
         raise SwarmError('swarm_not_found', 'No such swarm.')
     if swarm.status == 'planned':
         return await drop_plan(user_key, swarm_id)
+    if swarm.status == 'starting':
+        # Start is saving the plan's edits now; it runs (or is a plan again) in a moment.
+        raise SwarmError('swarm_starting', 'This swarm is still starting; try again in a moment.')
     if swarm.status == 'running':
         workers = await workers_of(str(swarm_id))
         # Told now, so the lead is not woken by a report of its own stop.
@@ -3928,7 +3932,8 @@ def public_worker(worker: SwarmWorker, live: _Live | None = None, *, full_brief:
         'stopped_partial': worker.stopped_partial,
         # A plan's card edits the job, so it gets all of it, not a preview.
         'brief': worker.brief if full_brief else worker.brief[:600], 'depends_on': list(worker.depends_on or []),
-        'may_edit': worker.may_edit, 'status': worker.status, 'stalled': bool(worker.stalled),
+        'may_edit': worker.may_edit, 'status': worker.status,
+        'stalled': bool(worker.stalled) and worker.status == 'running',
         'chat_id': worker.chat_id, 'summary': worker.summary, 'error': worker.error,
         'tokens': live.raw.get(worker.name, worker.tokens) if live else worker.tokens,
         'review': (worker.review or {}).get('verdict') or '',
@@ -4015,6 +4020,98 @@ async def public_swarm(swarm: SwarmRun) -> dict[str, Any]:
                     for w in workers],
         'project_id': swarm.project_id,
         'team': await _team_choices(swarm) if swarm.status == 'planned' else [],
+    }
+
+
+OVERVIEW_ROWS = 200
+"""Most swarms the Helpers page lists at once (newest first)."""
+
+
+def _swarm_row(swarm: SwarmRun, workers: list[SwarmWorker]) -> dict[str, Any]:
+    """One swarm as the Helpers page lists it: where it stands, without each
+    worker's job and result (the page reads those when it is opened)."""
+    live = _LIVE.get(str(swarm.id))
+    return {
+        'id': str(swarm.id), 'title': swarm.title, 'status': swarm.status, 'mode': swarm.mode,
+        'agent_id': swarm.agent_id, 'agent_name': swarm.agent_name, 'stop_reason': swarm.stop_reason,
+        'session_id': swarm.session_id, 'task_id': swarm.task_id, 'run_id': swarm.run_id,
+        'project_id': swarm.project_id, 'review': swarm.review,
+        'limits': dict(swarm.limits or {}), 'ledger': ledger(swarm, workers),
+        'started_at': swarm.started_at, 'finished_at': swarm.finished_at,
+        # A dot per worker, in order, for the row's strip.
+        'workers': [{'name': w.name, 'status': w.status,
+                     'stalled': bool(w.stalled) and w.status == 'running',
+                     'last_step': _last_step(live.runs.get(w.name)) if live and w.status == 'running' else ''}
+                    for w in workers],
+    }
+
+
+_ACTIVE = ('running', 'planned', 'starting')
+_IN_BATCH = 200
+"""Swarm ids per ``$in`` read of their workers (well under SQLite's bound-variable limit)."""
+
+
+def _when(swarm: SwarmRun) -> str:
+    """When a swarm is ordered by: its start, else when it was written (a plan not started yet)."""
+    if swarm.started_at:
+        return str(swarm.started_at)
+    created = getattr(swarm, 'created_at', None)
+    return created.isoformat() if isinstance(created, datetime) else str(created or '')
+
+
+async def overview(user_key: str) -> dict[str, Any]:
+    """Every swarm of one person, for the Helpers page: the newest
+    ``OVERVIEW_ROWS`` (all running, planned and starting ones always), with
+    what is working right now against the person's limits.
+
+    Reads: the active swarms, the newest others up to the row limit, a count
+    of all (drafts left out), and the workers of the shown swarms only (one
+    ``$in`` read per ``_IN_BATCH`` swarms). Nothing reads all of a person's
+    swarms or workers."""
+    me = str(user_key)
+    active = await SwarmRun.find({'user_id': me, 'status': {'$in': list(_ACTIVE)}}) or []
+    room = max(0, OVERVIEW_ROWS - len(active))
+    rest: list[SwarmRun] = []
+    if room:
+        rest = await SwarmRun.find({'user_id': me, 'status': {'$nin': [*_ACTIVE, 'drafting']}},
+                                   sort=[('started_at', -1), ('created_at', -1)], limit=room) or []
+    total = await SwarmRun.count({'user_id': me, 'status': {'$ne': 'drafting'}})
+    shown = sorted([*active, *rest], key=_when, reverse=True)
+    ids = [str(s.id) for s in shown]
+    by_swarm: dict[str, list[SwarmWorker]] = {}
+    for i in range(0, len(ids), _IN_BATCH):
+        for w in await SwarmWorker.find({'user_id': me, 'swarm_id': {'$in': ids[i:i + _IN_BATCH]}}) or []:
+            by_swarm.setdefault(str(w.swarm_id), []).append(w)
+    rows, working, waiting = [], running_workers(me), 0
+    for swarm in shown:
+        workers = sorted(by_swarm.get(str(swarm.id), []), key=lambda w: w.position)
+        row = _swarm_row(swarm, workers)
+        rows.append(row)
+        if swarm.status != 'running':
+            continue
+        live = _LIVE.get(str(swarm.id))
+        if live is None:
+            # Run by another process (or not picked up again yet): the saved states.
+            working += row['ledger']['running']
+            waiting += row['ledger']['queued']
+        else:
+            # As per_person counts them (running_workers): a worker whose turn is
+            # being started still reads 'queued' in the database.
+            waiting += sum(1 for w in workers if w.status == 'queued'
+                           and w.name not in live.tasks and w.name not in live.runs)
+    limits = effective_limits(await get_settings(me))
+    return {
+        'swarms': rows,
+        'total': total,
+        'now': {
+            'running_swarms': sum(1 for r in rows if r['status'] == 'running'),
+            'planned_swarms': sum(1 for r in rows if r['status'] == 'planned'),
+            'working': working, 'waiting': waiting,
+            'tokens': sum(r['ledger']['tokens'] for r in rows if r['status'] == 'running'),
+            'cost': round(sum(r['ledger']['cost'] for r in rows if r['status'] == 'running'), 4),
+        },
+        'limits': {'per_person': limits['per_person'], 'concurrency': limits['concurrency'],
+                   'max_workers': limits['max_workers'], 'token_budget': limits['token_budget']},
     }
 
 

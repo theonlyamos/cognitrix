@@ -1,6 +1,7 @@
 """Swarms: an agent's group of parallel workers, as the chat page shows them.
 
 GET  /api/swarms?session_id=…        the swarms of one chat, newest first
+GET  /api/swarms/overview            every swarm of mine, for the Helpers page
 GET  /api/swarms/settings            my limits
 GET  /api/swarms/models              models my workers can use (all my providers)
 PUT  /api/swarms/settings            change my limits
@@ -83,6 +84,11 @@ async def list_swarms(session_id: str = '', ctx: AuthContext = Depends(jwt_only)
         rows = await SwarmRun.find({'user_id': me, 'status': 'running'}) or []
     rows = sorted(rows, key=lambda row: str(row.started_at or ''), reverse=True)[:20]
     return [await service.public_swarm(row) for row in rows]
+
+
+@swarms_api.get('/overview')
+async def swarms_overview(ctx: AuthContext = Depends(jwt_only)):
+    return await service.overview(_owner(ctx))
 
 
 @swarms_api.get('/settings')
