@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -21,6 +21,8 @@ from cognitrix.tasks.automation import TaskTrigger, TriggerEvent
 from cognitrix.tasks.base import Task
 from cognitrix.tasks.run import TaskRun, TaskRunHead
 from cognitrix.tasks.scheduler import (
+    ONE_SHOT_PRE_CHECK_BACKOFF_BASE_SECONDS,
+    ONE_SHOT_PRE_CHECK_MAX_RETRIES,
     PRE_CHECK_DEFAULT_TIMEOUT,
     PRE_CHECK_MAX_CHARS,
     PRE_CHECK_MAX_CONCURRENCY,
@@ -81,8 +83,17 @@ async def db(tmp_path, monkeypatch):
 
     # Keep pre-check cwd isolated inside tmp_path.
     from cognitrix.config import settings
+    from cognitrix.tasks import scheduler as scheduler_mod
+
+    scheduler_mod._ONE_SHOT_PRE_CHECK_RETRIES.clear()
     monkeypatch.setattr(settings, 'tools_root', str(tmp_path))
-    return tmp_path
+    yield tmp_path
+    scheduler_mod._ONE_SHOT_PRE_CHECK_RETRIES.clear()
+    for bg in list(scheduler_mod._PRE_CHECK_TASKS):
+        if not bg.done():
+            bg.cancel()
+    if scheduler_mod._PRE_CHECK_TASKS:
+        await asyncio.gather(*list(scheduler_mod._PRE_CHECK_TASKS), return_exceptions=True)
 
 
 @pytest.fixture
@@ -449,11 +460,12 @@ async def test_tick_oneshot_pre_check_error_and_timeout_reverts_claim_while_deni
     assert fresh.pre_check_last_status == 'error'
     assert fresh.pre_check_last_skipped_at == NOW_STR
     assert fresh.schedule_enabled is True
-    assert fresh.next_run_at == '2030-06-01 11:00:00'
+    assert fresh.next_run_at == '2030-06-01 12:00:30'
 
-    # Once the transient error clears, the next tick runs and consumes the one-shot claim.
+    # Not yet due before backoff elapses; once due and error clears, it runs and consumes the claim.
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', real_spawn)
-    assert await tick(NOW) == 1
+    assert await tick(NOW) == 0
+    assert await tick(NOW + timedelta(seconds=30)) == 1
     assert [c.id for c in enqueue.calls] == [err_task.id]
     fresh = await Task.get(err_task.id)
     assert fresh.pre_check_last_status == 'passed'
@@ -461,7 +473,7 @@ async def test_tick_oneshot_pre_check_error_and_timeout_reverts_claim_while_deni
     assert fresh.next_run_at is None
     enqueue.calls.clear()
 
-    # 2. Timeout on a one-shot task reverts the claim so it retries instead of being silently dropped.
+    # 2. Timeout on a one-shot task reverts the claim with backoff so it retries instead of being silently dropped.
     timeout_task = await _mk_scheduled(
         schedule_interval=None,
         schedule_at='2030-06-01 11:00:00',
@@ -475,7 +487,7 @@ async def test_tick_oneshot_pre_check_error_and_timeout_reverts_claim_while_deni
     assert fresh_timeout.pre_check_last_status == 'timeout'
     assert fresh_timeout.pre_check_last_skipped_at == NOW_STR
     assert fresh_timeout.schedule_enabled is True
-    assert fresh_timeout.next_run_at == '2030-06-01 11:00:00'
+    assert fresh_timeout.next_run_at == '2030-06-01 12:00:30'
 
     # Disable timeout_task before checking denied one-shot task.
     await Task.update_one({'id': timeout_task.id}, {'schedule_enabled': False, 'next_run_at': None})
@@ -560,6 +572,96 @@ async def test_tick_runs_real_pre_check_subprocesses_concurrently(db, desktop_sh
     fired = await tick(NOW)
     assert fired == 2
     assert {c.id for c in enqueue.calls} == {t_a.id, t_b.id}
+
+
+async def test_tick_background_pre_checks_do_not_block_tick(db, desktop_shell, enqueue, monkeypatch):
+    """Low finding: tick(wait_for_pre_checks=False) returns promptly while slow
+    pre-checks execute and enqueue in the background on the shared semaphore."""
+    import cognitrix.tasks.scheduler as scheduler_mod
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_pre_check(task, *, command=None):
+        started.set()
+        await release.wait()
+        return PreCheckResult(should_run=True, status='passed', exit_code=0)
+
+    monkeypatch.setattr(scheduler_mod, 'run_pre_check', slow_pre_check)
+
+    slow_task = await _mk_scheduled(pre_check_command='echo slow')
+    immediate_task = await _mk_scheduled(pre_check_command=None)
+
+    t0 = time.monotonic()
+    fired = await tick(NOW, wait_for_pre_checks=False)
+    elapsed = time.monotonic() - t0
+
+    # Immediate (no pre-check) task enqueued synchronously; tick did not wait on slow_pre_check.
+    assert fired == 1
+    assert elapsed < 0.5
+    assert [c.id for c in enqueue.calls] == [immediate_task.id]
+    assert len(scheduler_mod._PRE_CHECK_TASKS) == 1
+
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    release.set()
+    await asyncio.gather(*list(scheduler_mod._PRE_CHECK_TASKS))
+
+    assert len(scheduler_mod._PRE_CHECK_TASKS) == 0
+    assert [c.id for c in enqueue.calls] == [immediate_task.id, slow_task.id]
+    fresh_slow = await Task.get(slow_task.id)
+    assert fresh_slow.pre_check_last_status == 'passed'
+
+
+async def test_oneshot_pre_check_retries_backoff_and_cap_after_max_retries(
+    db, desktop_shell, enqueue, monkeypatch
+):
+    """Low finding: Transient one-shot pre-check failures back off (30s, 60s,
+    120s) for 3 retries and leave the claim consumed on attempt 4."""
+    import cognitrix.tasks.scheduler as scheduler_mod
+
+    assert ONE_SHOT_PRE_CHECK_MAX_RETRIES == 3
+    assert ONE_SHOT_PRE_CHECK_BACKOFF_BASE_SECONDS == 30
+
+    async def fail_pre_check(task, *, command=None):
+        return PreCheckResult(should_run=False, status='error', reason='transient error')
+
+    monkeypatch.setattr(scheduler_mod, 'run_pre_check', fail_pre_check)
+
+    t = await _mk_scheduled(
+        schedule_interval=None,
+        schedule_at='2030-06-01 11:00:00',
+        next_run_at='2030-06-01 11:00:00',
+        pre_check_command='echo flaky',
+    )
+
+    cur = NOW
+    expected_delays = [30, 60, 120]
+    for idx, delay in enumerate(expected_delays, start=1):
+        assert await tick(cur) == 0
+        assert enqueue.calls == []
+        fresh = await Task.get(t.id)
+        assert fresh.schedule_enabled is True
+        expected_next = (cur + timedelta(seconds=delay)).strftime('%Y-%m-%d %H:%M:%S')
+        assert fresh.next_run_at == expected_next
+        assert scheduler_mod._ONE_SHOT_PRE_CHECK_RETRIES[str(t.id)] == ('2030-06-01 11:00:00', idx)
+
+        # Still deferred 1 second before retry window opens.
+        assert await tick(cur + timedelta(seconds=delay - 1)) == 0
+        still_waiting = await Task.get(t.id)
+        assert still_waiting.next_run_at == expected_next
+        cur = cur + timedelta(seconds=delay)
+
+    # Attempt 4 (after 3 retries exhausted): claim remains consumed and counter is cleared.
+    assert await tick(cur) == 0
+    assert enqueue.calls == []
+    exhausted = await Task.get(t.id)
+    assert exhausted.schedule_enabled is False
+    assert exhausted.next_run_at is None
+    assert str(t.id) not in scheduler_mod._ONE_SHOT_PRE_CHECK_RETRIES
+
+    # Subsequent ticks never retry the exhausted one-shot task.
+    assert await tick(cur + timedelta(seconds=600)) == 0
+    assert enqueue.calls == []
 
 
 # --- API routes round-trip ---------------------------------------------------

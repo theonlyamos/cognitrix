@@ -3197,7 +3197,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       );
       if (isPlainKey(event, 'Escape')) {
         if (!busy || stopping || stoppingRef.current || overlayOpen) return;
-        if ((event.target as Element | null)?.closest?.('[data-terminal-drawer]')) return;
+        if (isInteractiveElement(event.target)) return;
         event.preventDefault();
         void stop();
         return;

@@ -356,6 +356,60 @@ describe('Home Tier 2 Item 7 UX power-ups', () => {
     expect(apiPost.mock.calls.filter(([p]) => p === '/agents/stop')).toHaveLength(1);
   });
 
+  it('does not stop on global Esc from non-composer inputs or while SelectionReply is mounted, while composer and body still stop', async () => {
+    apiGet.mockImplementation((path: string) => Promise.resolve(
+      path === '/sessions/c1/chat'
+        ? savedChat([{ role: 'user', content: 'hi' }, { role: 'assistant', content: 'ready' }])
+        : { data: [] },
+    ));
+    renderHome();
+    expect(await screen.findByText('ready')).toBeInTheDocument();
+
+    const composer = screen.getByRole('combobox', { name: 'Message the agent' });
+    fireEvent.change(composer, { target: { value: 'run task' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/agents/chat', expect.anything()));
+    apiPost.mockClear();
+
+    // Esc inside a non-composer <input> (e.g. sidebar rename input) must not stop the running turn.
+    const externalInput = document.createElement('input');
+    document.body.appendChild(externalInput);
+    externalInput.focus();
+    fireEvent.keyDown(externalInput, { key: 'Escape' });
+    expect(apiPost).not.toHaveBeenCalled();
+    externalInput.remove();
+
+    // Esc while [data-selection-reply] is mounted must not stop the running turn (from body or composer).
+    const selectionReply = document.createElement('button');
+    selectionReply.setAttribute('data-selection-reply', '');
+    document.body.appendChild(selectionReply);
+    document.body.focus();
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    composer.focus();
+    fireEvent.keyDown(composer, { key: 'Escape' });
+    expect(apiPost).not.toHaveBeenCalled();
+    selectionReply.remove();
+
+    // Esc in composer still stops the running turn once.
+    composer.focus();
+    fireEvent.keyDown(composer, { key: 'Escape' });
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/agents/stop', expect.anything()));
+    expect(apiPost.mock.calls.filter(([p]) => p === '/agents/stop')).toHaveLength(1);
+
+    // Start another turn and verify Esc in a non-interactive area still stops once.
+    act(() => { harness.onMessage!({ type: 'turn_stopped', session_id: 'c1' }); });
+    apiPost.mockClear();
+    fireEvent.change(composer, { target: { value: 'run again' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/agents/chat', expect.anything()));
+    apiPost.mockClear();
+
+    const transcript = screen.getByRole('log');
+    fireEvent.keyDown(transcript, { key: 'Escape' });
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/agents/stop', expect.anything()));
+    expect(apiPost.mock.calls.filter(([p]) => p === '/agents/stop')).toHaveLength(1);
+  });
+
   it('accepts Next step on plain Space when idle at bottom, and blocks when focused, scrolled up, busy, or overlay open', async () => {
     apiGet.mockImplementation((path: string) => Promise.resolve(
       path === '/sessions/c1/chat'

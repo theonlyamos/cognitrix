@@ -83,6 +83,7 @@ export function ChatRail({ groups, pinned, archivedCount, onExpand, onNew, onNew
     };
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
+      event.preventDefault();
       const key = open.key;
       close();
       railRef.current?.querySelector<HTMLElement>(`[data-rail-key="${CSS.escape(key)}"]`)?.focus();
@@ -190,6 +191,7 @@ export function ChatRail({ groups, pinned, archivedCount, onExpand, onNew, onNew
         <div
           ref={flyoutRef}
           role="dialog"
+          data-popover=""
           aria-label={shownGroup ? tr('ui.chatRail.nameChats', { name: shownGroup.name }) : tr('ui.chatRail.pinnedChats')}
           onMouseEnter={clearTimers}
           onMouseLeave={hoverOut}

@@ -40,11 +40,35 @@ EMPTY_HISTORY_VERSION = 'empty'
 # reuse collisions across tests.
 _ENSURED_DBS: weakref.WeakSet[Any] = weakref.WeakSet()
 
+class _ReentrantSessionLock:
+    """Per-task re-entrant asyncio lock for serializing session message writes."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._owner: asyncio.Task[Any] | None = None
+        self._depth = 0
+
+    async def acquire(self) -> None:
+        task = asyncio.current_task()
+        if self._owner is task and task is not None:
+            self._depth += 1
+            return
+        await self._lock.acquire()
+        self._owner = task
+        self._depth = 1
+
+    def release(self) -> None:
+        self._depth -= 1
+        if self._depth == 0:
+            self._owner = None
+            self._lock.release()
+
+
 # Per-(event-loop, session_id) ref-counted locks to serialize concurrent
-# sync_messages / backfill_messages_if_empty calls without leaking entries.
+# sync_messages / backfill_messages_if_empty / clear calls without leaking entries.
 _SESSION_LOCKS: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop,
-    dict[str, tuple[asyncio.Lock, int]],
+    dict[str, tuple[_ReentrantSessionLock, int]],
 ] = weakref.WeakKeyDictionary()
 
 
@@ -54,12 +78,16 @@ async def _session_lock(session_id: str):
     locks = _SESSION_LOCKS.setdefault(loop, {})
     lock, waiters = locks.get(session_id, (None, 0))
     if lock is None:
-        lock = asyncio.Lock()
+        lock = _ReentrantSessionLock()
     locks[session_id] = (lock, waiters + 1)
+    acquired = False
     try:
-        async with lock:
-            yield
+        await lock.acquire()
+        acquired = True
+        yield
     finally:
+        if acquired:
+            lock.release()
         cur_lock, cur_waiters = locks.get(session_id, (None, 0))
         if cur_lock is lock:
             if cur_waiters <= 1:
@@ -258,16 +286,17 @@ async def sync_messages(
         for attempt in range(2):
             try:
                 async with db.transaction():
+                    if not entries:
+                        # Write-first delete avoids SQLite SHARED->RESERVED upgrade
+                        # errors when clearing inside a combined Session transaction.
+                        await SessionMessage.delete_many({'session_id': sid})
+                        return []
+
                     existing = await SessionMessage.find_columns(
                         {'session_id': sid},
                         columns=('id', 'seq', 'digest'),
                         sort='seq',
                     )
-
-                    if not entries:
-                        if existing:
-                            await SessionMessage.delete_many({'session_id': sid})
-                        return []
 
                     common = _common_prefix_len(existing, new_digests)
 
@@ -337,9 +366,26 @@ async def backfill_messages_if_empty(
             async with db.transaction():
                 if await SessionMessage.count({'session_id': sid}) > 0:
                     return False
+                from cognitrix.sessions.base import Session
+
+                row = await db.find_one(
+                    Session.table_name(),
+                    Session.normalise({'id': sid}, 'params'),
+                    projection=['chat'],
+                )
+                if not row:
+                    return False
+                current_inline = row.get('chat')
+                if isinstance(current_inline, str):
+                    try:
+                        current_inline = json.loads(current_inline)
+                    except ValueError:
+                        current_inline = []
+                if not isinstance(current_inline, list) or not current_inline:
+                    return False
                 rows = [
                     _build_row(sid, seq, entry, entry_digest(entry))
-                    for seq, entry in enumerate(entries)
+                    for seq, entry in enumerate(current_inline)
                 ]
                 await SessionMessage.insert_many(rows)
                 return True

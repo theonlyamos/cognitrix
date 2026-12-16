@@ -16,6 +16,7 @@ import asyncio
 import logging
 import os
 import signal
+import weakref
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -36,6 +37,33 @@ PRE_CHECK_MAX_TIMEOUT = 120
 PRE_CHECK_MAX_CHARS = 2000
 PRE_CHECK_MAX_OUTPUT_BYTES = 4096
 PRE_CHECK_MAX_CONCURRENCY = 4
+ONE_SHOT_PRE_CHECK_MAX_RETRIES = 3
+ONE_SHOT_PRE_CHECK_BACKOFF_BASE_SECONDS = 30
+
+# Shared per-loop bounded semaphore and live background tasks for pre-checks
+# so slow pre-checks never delay scheduler_loop() / automation_tick().
+_PRE_CHECK_SEMAPHORES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
+_PRE_CHECK_TASKS: set[asyncio.Task] = set()
+# Transient one-shot pre-check retry tracker: task_id -> (schedule_at, attempts).
+_ONE_SHOT_PRE_CHECK_RETRIES: dict[str, tuple[str, int]] = {}
+
+
+def _pre_check_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _PRE_CHECK_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(PRE_CHECK_MAX_CONCURRENCY)
+        _PRE_CHECK_SEMAPHORES[loop] = sem
+    return sem
+
+
+def _task_has_pre_check(task: Task) -> bool:
+    raw_pre_check = getattr(task, 'pre_check_command', None)
+    return raw_pre_check is not None and (
+        not isinstance(raw_pre_check, str) or bool(raw_pre_check.strip())
+    )
 
 SCHEDULE_FIELDS = ('schedule_at', 'schedule_interval', 'schedule_cron', 'schedule_tz',
                    'next_run_at', 'schedule_enabled', 'schedule_requested_by',
@@ -481,11 +509,9 @@ async def _dispatch_claimed_task(
                 logger.debug('Skipped check-in %s: %s', task.id, reason)
                 return 0
 
-        raw_pre_check = getattr(task, 'pre_check_command', None)
-        has_pre_check = raw_pre_check is not None and (
-            not isinstance(raw_pre_check, str) or bool(raw_pre_check.strip())
-        )
-        if has_pre_check:
+        task_key = str(task.id)
+        if _task_has_pre_check(task):
+            raw_pre_check = getattr(task, 'pre_check_command', None)
             try:
                 async with pre_check_sem:
                     pre_result = await run_pre_check(task, command=raw_pre_check)
@@ -499,27 +525,54 @@ async def _dispatch_claimed_task(
             await _record_pre_check_result(task, pre_result, now)
             if not pre_result.should_run:
                 if task.schedule_at and pre_result.status in ('error', 'timeout'):
-                    # Transient pre-check failure on a one-shot task: undo the CAS
-                    # claim so it retries next tick instead of silently dropping it.
-                    reverted = await Task.update_one(dict(claim_cond), dict(prev))
-                    if reverted == 1:
-                        for key, value in prev.items():
-                            setattr(task, key, value)
-                    logger.warning(
-                        'Scheduler pre-check %s for one-shot task %s (%s); reverted claim to retry',
-                        pre_result.status, task.id, pre_result.reason,
-                    )
+                    # Transient pre-check failure on a one-shot task: back off
+                    # exponentially up to ONE_SHOT_PRE_CHECK_MAX_RETRIES, then
+                    # leave the claim consumed.
+                    schedule_key = str(task.schedule_at)
+                    prev_schedule, prev_attempts = _ONE_SHOT_PRE_CHECK_RETRIES.get(task_key, ('', 0))
+                    attempts = (prev_attempts + 1) if prev_schedule == schedule_key else 1
+                    if attempts <= ONE_SHOT_PRE_CHECK_MAX_RETRIES:
+                        delay_s = ONE_SHOT_PRE_CHECK_BACKOFF_BASE_SECONDS * (2 ** (attempts - 1))
+                        retry_at = (now + timedelta(seconds=delay_s)).strftime(FMT)
+                        retry_update: dict[str, object] = {
+                            'next_run_at': retry_at,
+                            'schedule_enabled': True,
+                        }
+                        reverted = await Task.update_one(dict(claim_cond), dict(retry_update))
+                        if reverted == 1:
+                            _ONE_SHOT_PRE_CHECK_RETRIES[task_key] = (schedule_key, attempts)
+                            for key, value in retry_update.items():
+                                setattr(task, key, value)
+                        else:
+                            _ONE_SHOT_PRE_CHECK_RETRIES.pop(task_key, None)
+                        logger.warning(
+                            'Scheduler pre-check %s for one-shot task %s (%s); '
+                            'reverted claim for retry %d/%d at %s',
+                            pre_result.status, task.id, pre_result.reason,
+                            attempts, ONE_SHOT_PRE_CHECK_MAX_RETRIES, retry_at,
+                        )
+                    else:
+                        _ONE_SHOT_PRE_CHECK_RETRIES.pop(task_key, None)
+                        logger.warning(
+                            'Scheduler pre-check %s for one-shot task %s (%s); '
+                            'exhausted %d retries, leaving claim consumed',
+                            pre_result.status, task.id, pre_result.reason,
+                            ONE_SHOT_PRE_CHECK_MAX_RETRIES,
+                        )
                 elif pre_result.status == 'skipped':
+                    _ONE_SHOT_PRE_CHECK_RETRIES.pop(task_key, None)
                     logger.info(
                         'Scheduler skipped task %s: pre_check_command exited %s (0 tokens spent)',
                         task.id, pre_result.exit_code,
                     )
                 else:
+                    _ONE_SHOT_PRE_CHECK_RETRIES.pop(task_key, None)
                     logger.warning(
                         'Scheduler skipped task %s (%s): %s',
                         task.id, pre_result.status, pre_result.reason,
                     )
                 return 0
+            _ONE_SHOT_PRE_CHECK_RETRIES.pop(task_key, None)
             logger.debug('Scheduler pre-check passed for task %s (exit 0)', task.id)
 
         from cognitrix.api.routes.tasks import _enqueue_task_start
@@ -558,8 +611,8 @@ async def _dispatch_claimed_task(
         return 0
 
 
-async def tick(now: datetime | None = None) -> int:
-    """One scheduler pass. Returns the number of runs enqueued."""
+async def tick(now: datetime | None = None, *, wait_for_pre_checks: bool = True) -> int:
+    """One scheduler pass. Returns the number of runs enqueued synchronously."""
     now = now or _utcnow()
     tasks = await Task.find({'schedule_enabled': True})
     claimed_items: list[tuple[Task, dict[str, object], dict[str, object]]] = []
@@ -603,14 +656,31 @@ async def tick(now: datetime | None = None) -> int:
     if not claimed_items:
         return 0
 
-    pre_check_sem = asyncio.Semaphore(PRE_CHECK_MAX_CONCURRENCY)
+    pre_check_sem = _pre_check_semaphore()
+    if wait_for_pre_checks:
+        immediate_items = claimed_items
+        background_items: list[tuple[Task, dict[str, object], dict[str, object]]] = []
+    else:
+        immediate_items = [item for item in claimed_items if not _task_has_pre_check(item[0])]
+        background_items = [item for item in claimed_items if _task_has_pre_check(item[0])]
+
+    if background_items:
+        loop = asyncio.get_running_loop()
+        for task, prev, claim_cond in background_items:
+            bg = loop.create_task(_dispatch_claimed_task(task, prev, claim_cond, now, pre_check_sem))
+            _PRE_CHECK_TASKS.add(bg)
+            bg.add_done_callback(_PRE_CHECK_TASKS.discard)
+
+    if not immediate_items:
+        return 0
+
     results = await asyncio.gather(
         *(_dispatch_claimed_task(task, prev, claim_cond, now, pre_check_sem)
-          for task, prev, claim_cond in claimed_items),
+          for task, prev, claim_cond in immediate_items),
         return_exceptions=True,
     )
     fired = 0
-    for (task, _prev, _claim_cond), outcome in zip(claimed_items, results):
+    for (task, _prev, _claim_cond), outcome in zip(immediate_items, results, strict=True):
         if isinstance(outcome, BaseException):
             if isinstance(outcome, asyncio.CancelledError):
                 raise outcome
@@ -626,7 +696,7 @@ async def scheduler_loop() -> None:
     logger.info('Task scheduler started (tick every %ss)', TICK_SECONDS)
     while True:
         try:
-            await tick()
+            await tick(wait_for_pre_checks=False)
         except Exception:
             logger.exception('Scheduler tick failed')
         try:

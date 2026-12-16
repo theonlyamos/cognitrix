@@ -8,6 +8,7 @@ const OVERLAY_SELECTOR = [
   '[role="listbox"]',
   '[data-popover]',
   '[data-drawer]',
+  '[data-selection-reply]',
   '[aria-controls="primary-navigation"][aria-expanded="true"]',
 ].join(',');
 

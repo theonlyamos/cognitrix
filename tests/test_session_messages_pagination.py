@@ -741,3 +741,150 @@ async def test_save_keeping_handles_mysql_zero_rowcount_on_identical_update(tmp_
     await session._save_keeping(set(), include_chat=False)
     assert insert_attempts == 1
     assert await Session.get_metadata(sid) is not None
+
+
+async def test_stale_reader_backfill_does_not_resurrect_cleared_or_deleted_chat(tmp_path):
+    """Medium finding: A stale reader calling backfill_messages_if_empty after
+    clear or delete must re-check sessions.chat inside the session lock +
+    transaction and insert 0 rows."""
+    from cognitrix.devices import chat_merge
+    from cognitrix.sessions.base import Session
+    from cognitrix.sessions.messages import SessionMessage, backfill_messages_if_empty
+
+    await _initialize_routes_db(tmp_path)
+    original_chat = _pairs(3)
+
+    # Sync-mode session keeps inline sessions.chat populated alongside session_messages.
+    chat_merge.set_active(True)
+    try:
+        session = Session(agent_id='agent-1', user_id='user-1', chat=list(original_chat))
+        await session.save()
+        sid = str(session.id)
+        assert (await Session.get_metadata(sid)).chat == original_chat
+        assert await SessionMessage.count({'session_id': sid}) == 6
+
+        # A concurrent reader grabbed the pre-clear inline snapshot before clear ran.
+        stale_snapshot = list((await Session.get_metadata(sid)).chat)
+
+        # Explicit clear in sync mode atomically clears both session_messages and sessions.chat.
+        session.chat = []
+        await session.save()
+        assert (await Session.get_metadata(sid)).chat == []
+        assert await SessionMessage.count({'session_id': sid}) == 0
+
+        # Stale backfill after clear must return False and insert 0 rows.
+        assert await backfill_messages_if_empty(sid, stale_snapshot) is False
+        assert await SessionMessage.count({'session_id': sid}) == 0
+        reloaded = await Session.get(sid)
+        assert reloaded is not None and reloaded.chat == []
+
+        # Stale backfill after Session.delete must also insert 0 rows.
+        assert await Session.delete(sid) is True
+        assert await backfill_messages_if_empty(sid, stale_snapshot) is False
+        assert await SessionMessage.count({'session_id': sid}) == 0
+    finally:
+        chat_merge.set_active(False)
+
+
+async def test_atomic_clear_in_sync_non_sync_and_update_one(tmp_path, monkeypatch):
+    """Medium finding: Clearing via Session.save() (sync & non-sync) and
+    Session.update_one() clears session_messages and sessions.chat inside one
+    transaction and holds the per-session lock."""
+    import asyncio
+
+    from cognitrix.devices import chat_merge
+    from cognitrix.sessions import messages as session_messages
+    from cognitrix.sessions.base import Session
+    from cognitrix.sessions.messages import SessionMessage
+
+    await _initialize_routes_db(tmp_path)
+    db_file = tmp_path / 'session-routes.db'
+
+    # 1. Sync-mode Session.save() clear: concurrent backfill racing with clear
+    #    waits for the lock + transaction commit and never resurrects rows.
+    chat_merge.set_active(True)
+    try:
+        s_sync = Session(agent_id='agent-1', user_id='user-1', chat=_pairs(2))
+        await s_sync.save()
+        sid_sync = str(s_sync.id)
+        stale_sync = list((await Session.get_metadata(sid_sync)).chat)
+        assert len(stale_sync) == 4
+
+        cleared_msgs_event = asyncio.Event()
+        resume_update_event = asyncio.Event()
+        orig_save_ckpt = Session._save_synced_checkpoint
+
+        async def paused_checkpoint(self, *args, **kwargs):
+            if str(self.id) == sid_sync and not self.chat:
+                cleared_msgs_event.set()
+                await resume_update_event.wait()
+            return await orig_save_ckpt(self, *args, **kwargs)
+
+        monkeypatch.setattr(Session, '_save_synced_checkpoint', paused_checkpoint)
+
+        s_sync.chat = []
+        clear_task = asyncio.create_task(s_sync.save())
+        await asyncio.wait_for(cleared_msgs_event.wait(), timeout=2.0)
+
+        # While the clear transaction is mid-flight, an outside SQLite reader still
+        # sees the pre-commit state (not half-cleared), and an in-process backfill
+        # blocks on _session_lock until commit.
+        backfill_task = asyncio.create_task(
+            session_messages.backfill_messages_if_empty(sid_sync, stale_sync)
+        )
+        await asyncio.sleep(0.02)
+        assert not backfill_task.done()
+
+        con = sqlite3.connect(str(db_file))
+        try:
+            row_count = con.execute(
+                'SELECT COUNT(*) FROM session_messages WHERE session_id=?', (sid_sync,)
+            ).fetchone()[0]
+            inline_raw = con.execute(
+                'SELECT chat FROM sessions WHERE id=?', (sid_sync,)
+            ).fetchone()[0]
+            assert row_count == 4
+            assert len(json.loads(inline_raw)) == 4
+        finally:
+            con.close()
+
+        resume_update_event.set()
+        await clear_task
+        assert await backfill_task is False
+        assert (await Session.get_metadata(sid_sync)).chat == []
+        assert await SessionMessage.count({'session_id': sid_sync}) == 0
+    finally:
+        chat_merge.set_active(False)
+
+    # 2. Non-sync Session.save() explicit clear leaves both sessions.chat == []
+    #    and 0 session_messages rows (even if legacy inline chat existed).
+    s_nonsync = Session(agent_id='agent-1', user_id='user-1', chat=_pairs(2))
+    await s_nonsync.save()
+    sid_ns = str(s_nonsync.id)
+    con = sqlite3.connect(str(db_file))
+    try:
+        con.execute('UPDATE sessions SET chat=? WHERE id=?', (json.dumps(_pairs(2)), sid_ns))
+        con.commit()
+    finally:
+        con.close()
+    reloaded_ns = await Session.get(sid_ns)
+    assert reloaded_ns is not None
+    reloaded_ns.chat = []
+    await reloaded_ns.save()
+    assert (await Session.get_metadata(sid_ns)).chat == []
+    assert await SessionMessage.count({'session_id': sid_ns}) == 0
+
+    # 3. Session.update_one clear in both sync and non-sync modes leaves both
+    #    sessions.chat == [] and 0 session_messages rows.
+    for sync_flag in (True, False):
+        chat_merge.set_active(sync_flag)
+        try:
+            s_upd = Session(agent_id='agent-1', user_id='user-1', chat=_pairs(2))
+            await s_upd.save()
+            sid_upd = str(s_upd.id)
+            assert await SessionMessage.count({'session_id': sid_upd}) == 4
+            await Session.update_one({'id': sid_upd}, {'chat': []})
+            assert (await Session.get_metadata(sid_upd)).chat == []
+            assert await SessionMessage.count({'session_id': sid_upd}) == 0
+        finally:
+            chat_merge.set_active(False)

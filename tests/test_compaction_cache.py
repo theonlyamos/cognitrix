@@ -189,7 +189,9 @@ async def test_crash_before_first_checkpoint_preserves_ready_compaction(
     session.token_usage = {'models': {}}
     assert await session._take_compaction() is True
     assert session.chat[0]['type'] == 'summary'
-    assert await ReadyCompaction.find_one({'session_id': 'crash-before-save'}) is not None
+    assert sum(r['prompt_tokens'] for r in session.token_usage['models'].values()) == 3100
+    persisted = await ReadyCompaction.find_one({'session_id': 'crash-before-save'})
+    assert persisted is not None and persisted.side_usage is None
 
     # Restart: wipe in-memory state and reload the unfolded session from DB.
     base._READY_COMPACTIONS.clear()
@@ -203,11 +205,80 @@ async def test_crash_before_first_checkpoint_preserves_ready_compaction(
     assert await reloaded._take_compaction() is True
     assert reloaded.chat[0]['type'] == 'summary'
     assert 'paid summary survives crash' in reloaded.chat[0]['content']
-    assert sum(r['prompt_tokens'] for r in reloaded.token_usage['models'].values()) == 3100
+    # Persisted side_usage was cleared on first fold so recovery never double-counts it.
+    assert sum(r['prompt_tokens'] for r in reloaded.token_usage['models'].values()) == 0
 
     # After saving the folded chat, the persisted ReadyCompaction row is removed.
     await reloaded.save()
     assert await ReadyCompaction.find_one({'session_id': 'crash-before-save'}) is None
+    assert await reloaded._take_compaction() is False
+
+
+@pytest.mark.asyncio
+async def test_in_process_crash_before_checkpoint_recovers_persisted_compaction(
+    tmp_path, monkeypatch, _clean_compaction_state
+):
+    """Low finding: Fold in memory -> in-process crash before save (same process,
+    _APPLIED_COMPACTIONS still populated) -> reload unfolded session -> second
+    take_compaction() recovers and folds without double-counting side_usage."""
+    from cognitrix import usage
+
+    await _init_db(tmp_path)
+    agent = Agent(name='A', llm=_llm(context_window=3000), system_prompt='sys')
+    session = _long_session('in-process-crash')
+    await session.save()
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kw):
+        usage.note_model('openai', 'gpt-5.4')
+        usage.current_sink()({'prompt_tokens': 2750, 'completion_tokens': 95})
+        r = LLMResponse()
+        r.add_chunk('in-process crash recovery summary')
+        return r
+
+    monkeypatch.setattr('cognitrix.providers.base.LLMManager.generate_response', staticmethod(fake_generate))
+
+    session._compact_later(agent)
+    await base._COMPACTING['in-process-crash']
+
+    # First fold in memory drains side_usage and clears persisted side_usage.
+    session.token_usage = {'models': {}}
+    assert await session._take_compaction() is True
+    assert session.chat[0]['type'] == 'summary'
+    assert 'in-process-crash' in compaction._APPLIED_COMPACTIONS
+    assert sum(r['prompt_tokens'] for r in session.token_usage['models'].values()) == 2750
+    persisted = await ReadyCompaction.find_one({'session_id': 'in-process-crash'})
+    assert persisted is not None and persisted.side_usage is None
+
+    # A repeat take on the already-folded in-memory session is a no-op and preserves the DB row.
+    assert await session._take_compaction() is False
+    assert await ReadyCompaction.find_one({'session_id': 'in-process-crash'}) is not None
+
+    # Simulate an in-process crash before Session.save(): _APPLIED_COMPACTIONS is
+    # NOT cleared, and a new turn reloads the unfolded session from DB.
+    reloaded = await Session.get('in-process-crash')
+    assert reloaded is not None
+    assert reloaded.chat[0].get('type') != 'summary'
+    assert 'in-process-crash' in compaction._APPLIED_COMPACTIONS
+
+    reloaded.token_usage = {'models': {}}
+    assert await reloaded._take_compaction() is True
+    assert reloaded.chat[0]['type'] == 'summary'
+    assert 'in-process crash recovery summary' in reloaded.chat[0]['content']
+    # side_usage was cleared on first fold -> never double-counted on recovery.
+    assert sum(r['prompt_tokens'] for r in reloaded.token_usage['models'].values()) == 0
+
+    # If an unfolded copy saves metadata before the fold checkpoints, reconcile clears
+    # the stale _APPLIED_COMPACTIONS entry while preserving the persisted row.
+    unfolded_meta = await Session.get('in-process-crash')
+    assert unfolded_meta is not None
+    unfolded_meta.title = 'Renamed before checkpoint'
+    await unfolded_meta.save()
+    assert 'in-process-crash' not in compaction._APPLIED_COMPACTIONS
+    assert await ReadyCompaction.find_one({'session_id': 'in-process-crash'}) is not None
+
+    # Saving the folded session deletes the persisted ReadyCompaction row cleanly.
+    await reloaded.save()
+    assert await ReadyCompaction.find_one({'session_id': 'in-process-crash'}) is None
     assert await reloaded._take_compaction() is False
 
 

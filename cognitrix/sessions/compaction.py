@@ -391,6 +391,8 @@ async def reconcile_saved_compaction(session: Any) -> None:
     if not _fingerprint_matches(chat, persisted.fold_count, persisted.fingerprint):
         _APPLIED_COMPACTIONS.pop(key, None)
         await delete_ready_compaction(key)
+    elif key not in _READY_COMPACTIONS:
+        _APPLIED_COMPACTIONS.pop(key, None)
 
 
 # --- Prompt-cache awareness --------------------------------------------------
@@ -902,16 +904,21 @@ async def take_compaction(
     if not key:
         return False
 
+    chat = list(getattr(session, 'chat', None) or [])
     ready = _READY_COMPACTIONS.get(key)
     loaded_from_db = False
     if ready is None:
         persisted = await load_ready_compaction(key)
         if persisted is not None and persisted.summary:
-            # Already folded in memory in this process and waiting for the
-            # first Session.save() checkpoint to persist the fold and prune
-            # the DB row: avoid double-applying or double-counting usage.
             if _APPLIED_COMPACTIONS.get(key) == persisted.fingerprint:
-                return False
+                if not _fingerprint_matches(chat, persisted.fold_count, persisted.fingerprint):
+                    # Already folded in memory in this process and waiting for the
+                    # first Session.save() checkpoint to persist the fold and prune
+                    # the DB row: avoid double-applying or deleting the DB row.
+                    return False
+                # Reloaded unfolded chat after an in-process crash before the
+                # first checkpoint: clear the stale applied marker and recover.
+                _APPLIED_COMPACTIONS.pop(key, None)
             ready = (persisted.fold_count, persisted.fingerprint, persisted.summary)
             _store_memory(key, *ready)
             if persisted.side_usage and key not in _SIDE_USAGE:
@@ -930,7 +937,6 @@ async def take_compaction(
         return False
 
     fold_count, fingerprint, summary = ready
-    chat = list(getattr(session, 'chat', None) or [])
     if not _fingerprint_matches(chat, fold_count, fingerprint):
         _READY_COMPACTIONS.pop(key, None)
         _APPLIED_COMPACTIONS.pop(key, None)
@@ -954,9 +960,12 @@ async def take_compaction(
     # Clear the in-memory entry and record the applied fingerprint, but keep
     # the persisted ReadyCompaction row until Session.save() -> index.record()
     # writes the folded chat (so a crash before first checkpoint doesn't lose
-    # the paid-for summary).
+    # the paid-for summary). Clear persisted side_usage so a post-crash retry
+    # never double-counts usage.
     _READY_COMPACTIONS.pop(key, None)
     _mark_applied(key, fingerprint)
+    if drained or loaded_from_db:
+        await clear_ready_side_usage(key)
 
     # The running turn's run marks where saved history ends and this turn
     # begins (a page reopening the chat replays the turn on top of it).

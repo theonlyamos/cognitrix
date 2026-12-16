@@ -776,21 +776,47 @@ class Session(Model):
         chat_snapshot = list(self.chat or [])
         if sync_inline:
             if self.id is not None:
-                # Sync/truncate session_messages BEFORE updating sessions so an
-                # explicit clear leaves 0 rows before sync triggers fire.
-                await session_messages.sync_messages(str(self.id), chat_snapshot)
-                await self._save_synced_checkpoint(keep)
+                if not chat_snapshot:
+                    sid = str(self.id)
+                    granted = await self._granted_for_save(keep)
+                    await session_messages.ensure_table()
+                    db = self._db()
+                    async with session_messages._session_lock(sid):
+                        async with db.transaction():
+                            # Clear session_messages and sessions.chat atomically inside one
+                            # transaction so concurrent readers and engine.py never see a
+                            # half-cleared state.
+                            await session_messages.sync_messages(sid, [])
+                            await self._save_synced_checkpoint(keep, granted_override=granted)
+                else:
+                    await session_messages.sync_messages(str(self.id), chat_snapshot)
+                    await self._save_synced_checkpoint(keep)
             else:
                 await super().save()
                 await session_messages.sync_messages(str(self.id), chat_snapshot)
-            object.__setattr__(self, '_row_has_inline_chat', True)
+            object.__setattr__(self, '_row_has_inline_chat', bool(chat_snapshot))
         elif self.id is None:
             await self._save_new_without_inline_chat(chat_snapshot)
             object.__setattr__(self, '_row_has_inline_chat', False)
         else:
             clear_inline = bool(self.__dict__.get('_row_has_inline_chat', False)) or not chat_snapshot
-            await session_messages.sync_messages(str(self.id), chat_snapshot)
-            await self._save_keeping(keep, include_chat=False, clear_inline_chat=clear_inline)
+            if not chat_snapshot:
+                sid = str(self.id)
+                granted = await self._granted_for_save(keep)
+                await session_messages.ensure_table()
+                db = self._db()
+                async with session_messages._session_lock(sid):
+                    async with db.transaction():
+                        await session_messages.sync_messages(sid, [])
+                        await self._save_keeping(
+                            keep,
+                            include_chat=False,
+                            clear_inline_chat=True,
+                            granted_override=granted,
+                        )
+            else:
+                await session_messages.sync_messages(str(self.id), chat_snapshot)
+                await self._save_keeping(keep, include_chat=False, clear_inline_chat=clear_inline)
             object.__setattr__(self, '_row_has_inline_chat', False)
         object.__setattr__(self, '_saved_runs_on', self.runs_on)
         self._remember_choices(skip=keep)
@@ -904,6 +930,7 @@ class Session(Model):
         *,
         include_chat: bool = True,
         clear_inline_chat: bool = False,
+        granted_override: tuple[bool, Any] | None = None,
     ) -> None:
         """Save every field but ``keep``, which stay as stored (the chat box or
         an agent may have changed them since this copy loaded). This turn goes
@@ -914,7 +941,11 @@ class Session(Model):
         ``clear_inline_chat`` is True, in which case the legacy inline column
         is cleared to ``[]``.
         """
-        replace, granted = await self._granted_for_save(keep)
+        replace, granted = (
+            granted_override
+            if granted_override is not None
+            else await self._granted_for_save(keep)
+        )
         await self._run_hooks('before_save')
         self.compute_fields()
         self.validate_fields()
@@ -951,13 +982,22 @@ class Session(Model):
                             raise
         await self._run_hooks('after_save')
 
-    async def _save_synced_checkpoint(self, keep: set[str] | frozenset[str] = frozenset()) -> None:
+    async def _save_synced_checkpoint(
+        self,
+        keep: set[str] | frozenset[str] = frozenset(),
+        *,
+        granted_override: tuple[bool, Any] | None = None,
+    ) -> None:
         """Save this turn without replacing a newer device choice or heartbeat."""
         # odbms Model.save writes every field. Keep its hooks and validation
         # for a checkpoint whose UPDATE must exclude independently written fields.
         # Read before the transaction: on SQLite one that reads before it writes
         # fails at once if device sync wrote in between.
-        replace, granted = await self._granted_for_save(keep)
+        replace, granted = (
+            granted_override
+            if granted_override is not None
+            else await self._granted_for_save(keep)
+        )
         await self._run_hooks('before_save')
         self.compute_fields()
         self.validate_fields()
@@ -1007,11 +1047,22 @@ class Session(Model):
 
         write_data = dict(data)
         if 'chat' in write_data and conditions.get('id'):
+            sid = str(conditions['id'])
             chat_val = list(write_data['chat'] or [])
-            await session_messages.sync_messages(str(conditions['id']), chat_val)
-            if not chat_merge.active():
+            if not chat_val or not chat_merge.active():
                 write_data['chat'] = []
-        result = await super().update_one(conditions, write_data)
+            if not chat_val:
+                await session_messages.ensure_table()
+                db = cls._db()
+                async with session_messages._session_lock(sid):
+                    async with db.transaction():
+                        await session_messages.sync_messages(sid, [])
+                        result = await super().update_one(conditions, write_data)
+            else:
+                await session_messages.sync_messages(sid, chat_val)
+                result = await super().update_one(conditions, write_data)
+        else:
+            result = await super().update_one(conditions, write_data)
         if conditions.get('id'):
             from cognitrix.sessions import index as chat_index
 
