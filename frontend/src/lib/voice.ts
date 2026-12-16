@@ -1,16 +1,33 @@
 import { api } from '@/lib/api';
 
+export interface LocalWhisperModelInfo {
+  downloaded: boolean;
+}
+
+export interface LocalWhisperStatus {
+  available: boolean;
+  backend: 'faster-whisper' | 'whisper.cpp' | '';
+  faster_whisper_installed: boolean;
+  whisper_cpp_configured: boolean;
+  whisper_cpp_found: boolean;
+  models: Record<string, LocalWhisperModelInfo>;
+  selected_downloaded: boolean;
+}
+
 export interface VoiceProviderOption {
   id: string;
   label: string;
   models: string[];
   default_model: string;
+  /** False for offline/local providers that do not require an API key. */
+  needs_key?: boolean;
   /** The engine has its own key for this provider. */
   server_key: boolean;
   /** The user saved their own key for this provider. */
   user_key: boolean;
   key_hint: string | null;
   key_url: string;
+  local?: LocalWhisperStatus;
 }
 
 export interface VoiceSettings {
@@ -70,6 +87,18 @@ export async function getVoiceSettings(): Promise<VoiceSettings> {
 
 export async function saveVoiceSettings(update: VoiceSettingsUpdate): Promise<VoiceSettings> {
   return (await api.put<VoiceSettings>('/audio/settings', update)).data;
+}
+
+export interface LocalWhisperDownloadResult {
+  model: string;
+  backend: string;
+  downloaded: boolean;
+  already_present: boolean;
+  settings: VoiceSettings;
+}
+
+export async function downloadLocalWhisperModel(model: string): Promise<LocalWhisperDownloadResult> {
+  return (await api.post<LocalWhisperDownloadResult>('/audio/local/download', { model }, { timeout: 600_000 })).data;
 }
 
 export async function transcribeAudio(audio: Blob, signal?: AbortSignal): Promise<string> {

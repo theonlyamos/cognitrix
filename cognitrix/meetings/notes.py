@@ -452,10 +452,11 @@ async def _agent_llm(user_key: str, agent_id: str):
 
 async def _voice(user_key: str) -> tuple[str, str, str]:
     from cognitrix.api.routes.audio import _effective, _load
+    from cognitrix.providers.transcription import provider_ready
 
     provider, model, api_key = _effective(await _load(user_key))
-    if not provider or not api_key:
-        raise MeetingError('Meeting notes need a speech-to-text provider. Add a key under Settings, Voice input.')
+    if not provider_ready(provider, api_key):
+        raise MeetingError('Meeting notes need a speech-to-text provider. Add a key or enable Local (Whisper) under Settings, Voice input.')
     return provider, model, api_key
 
 

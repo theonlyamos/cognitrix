@@ -21,6 +21,7 @@ from cognitrix.media.types import MediaOwnership, MediaValidationError
 MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
 MAX_SESSION_DOCUMENTS = 20
 MAX_SESSION_DOCUMENT_BYTES = 100 * 1024 * 1024
+MAX_STREAMED_DOCUMENT_BYTES = MAX_SESSION_DOCUMENT_BYTES
 DOCUMENT_PROMOTION_TTL_SECONDS = 5 * 60
 DOCUMENT_RECONCILE_LEASE_SECONDS = 2 * 60
 DOCUMENT_RECONCILE_BATCH_SIZE = 64
@@ -148,7 +149,7 @@ def _validate_document(document: DocumentArtifact) -> MediaOwnership:
         raise MediaValidationError('Document path is outside its ownership namespace')
     if document.origin not in {'uploaded', 'generated'}:
         raise MediaValidationError('Invalid document origin')
-    if document.size_bytes < 0 or document.size_bytes > MAX_DOCUMENT_BYTES:
+    if document.size_bytes < 0 or document.size_bytes > MAX_STREAMED_DOCUMENT_BYTES:
         raise MediaValidationError('Document exceeds the size limit')
     if not _HEX_64.fullmatch(document.sha256):
         raise MediaValidationError('Invalid document digest')

@@ -95,6 +95,11 @@ webauthn = "^2.7"
 # Fish Audio live speech-to-text (Transcribe Stream 2) speaks MessagePack.
 msgpack = "^1.1"
 spake2 = ">=0.9,<1"
+# Optional local speech-to-text (cognitrix/providers/transcription.py).
+faster-whisper = {version = ">=1.0.0", optional = true}
+
+[tool.poetry.extras]
+local-whisper = ["faster-whisper"]
 
 [build-system]
 requires = ["poetry-core"]

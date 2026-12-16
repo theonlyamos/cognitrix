@@ -78,7 +78,8 @@ import { setViewingChat } from '@/lib/chatPresence';
 import { scriptCode, useApprovalResponse, type ApprovalRequest } from '@/hooks/useApprovalResponse';
 import { useApprovalSeen } from '@/hooks/useApprovalSeen';
 import { useIsPhone } from '@/hooks/useIsPhone';
-import { ACCEPT_ATTR, DOC_EXT, MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES, type Attachment } from '@/lib/chatAttachments';
+import { ACCEPT_ATTR, attachmentLimitsForHost, checkFiles, type Attachment } from '@/lib/chatAttachments';
+import { uploadAttachmentsForChat } from '@/lib/chunkedUpload';
 import { tr, dateLocale } from '@/lib/i18n';
 import ComputerChip from '@/components/ComputerChip';
 import { devicesApi, pendingRunsOnSave, type RunsOn, type SyncDevice } from '@/lib/syncDevices';
@@ -1493,47 +1494,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     const incoming = Array.from(fileList);
     if (incoming.length === 0) return;
     setUploadError(null);
-    let total = attachmentsRef.current.reduce((sum, a) => sum + a.file.size, 0);
-    const next: Attachment[] = [];
-    for (const file of incoming) {
-      if (attachmentsRef.current.length + next.length >= MAX_FILES) {
-        setUploadError(tr('ui.home.youCanAttachUpTo'));
-        break;
-      }
-      // Pasted/dropped files often arrive with an empty MIME type — derive it
-      // from the extension so images still route to vision (not the workspace),
-      // and re-tag the file so the thumbnail + downscale actually work.
-      const ext = /\.(png|jpe?g|gif|webp|bmp|avif)$/i.exec(file.name)?.[1]?.toLowerCase();
-      const imgMime = file.type.startsWith('image/') ? file.type : ext ? `image/${ext === 'jpg' ? 'jpeg' : ext}` : '';
-      const isImage = !!imgMime;
-      const isDoc = DOC_EXT.test(file.name) || /(pdf|word|excel|spreadsheet|presentation|officedocument|^text\/|rtf|csv|json)/i.test(file.type);
-      if (!isImage && !isDoc) {
-        setUploadError(tr('ui.home.onlyImagesAndDocumentsCan'));
-        continue;
-      }
-      const bytes = file.size;
-      if (bytes > MAX_FILE_BYTES) {
-        setUploadError(tr('ui.home.nameIsLargerThan10', { name: file.name }));
-        continue;
-      }
-      if (total + bytes > MAX_TOTAL_BYTES) {
-        setUploadError(tr('ui.home.attachmentsExceed25MbTotal'));
-        break;
-      }
-      total += bytes;
-      next.push({
-        id: crypto.randomUUID(),
-        kind: isImage ? 'image' : 'file',
-        name: file.name || 'file',
-        mime: file.type || imgMime || 'application/octet-stream',
-        file,
-        previewUrl: isImage && typeof URL.createObjectURL === 'function'
-          ? URL.createObjectURL(file)
-          : undefined,
-      });
-    }
-    for (const attachment of next) if (attachment.previewUrl) ownedPreviewUrlsRef.current.add(attachment.previewUrl);
-    if (next.length) setAttachments((prev) => [...prev, ...next]);
+    const { added, error } = checkFiles(incoming, attachmentsRef.current, attachmentLimitsForHost());
+    if (error) setUploadError(error);
+    for (const attachment of added) if (attachment.previewUrl) ownedPreviewUrlsRef.current.add(attachment.previewUrl);
+    if (added.length) setAttachments((prev) => [...prev, ...added]);
   }, []);
 
   const removeAttachment = useCallback((id: string) => {
@@ -2432,10 +2396,15 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         // A failed save keeps the old computer: send anyway (the chip already shows it).
         if (activeSessionId) await pendingChatComputerSave(activeSessionId)?.catch(() => {});
         if (pending.length) {
-          const form = new FormData();
-          form.append('payload', new Blob([JSON.stringify(payload)], { type: 'application/json' }));
-          for (const attachment of pending) form.append('files', attachment.file, attachment.name);
-          await api.post('/agents/chat', form);
+          const uploaded = await uploadAttachmentsForChat(pending.map((attachment) => attachment.file));
+          if (uploaded.mode === 'chunked') {
+            await api.post('/agents/chat', { ...payload, upload_ids: uploaded.uploadIds });
+          } else {
+            const form = new FormData();
+            form.append('payload', new Blob([JSON.stringify(payload)], { type: 'application/json' }));
+            for (const attachment of pending) form.append('files', attachment.file, attachment.name);
+            await api.post('/agents/chat', form);
+          }
           for (const attachment of pending) {
             revokePreviewUrl(attachment.previewUrl);
           }

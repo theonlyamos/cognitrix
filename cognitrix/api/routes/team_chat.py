@@ -224,6 +224,7 @@ class TeamChatMessage(BaseModel):
     message: str = ''
     session_id: str | None = None
     reasoning_effort: str | None = None
+    upload_ids: list[str] | None = None
 
 
 @team_chat_api.post('/{team_id}/chats', status_code=202)
@@ -233,15 +234,17 @@ async def send_team_chat(team_id: str, request: Request, user=Depends(get_curren
     from pydantic import ValidationError
 
     from cognitrix.api.routes.agents import _chat_request_parts
-    from cognitrix.media.staging import cleanup_staged_attachments, stage_upload_files
+    from cognitrix.media.staging import cleanup_staged_attachments, stage_chunked_uploads, stage_upload_files
 
     async with _chat_request_parts(request) as (data, upload_files):
         try:
             body = TeamChatMessage(**{k: data.get(k) for k in TeamChatMessage.model_fields if k in data})
         except ValidationError as exc:
             raise HTTPException(status_code=400, detail='Invalid message') from exc
+        if upload_files and body.upload_ids:
+            raise HTTPException(status_code=400, detail='Do not mix multipart files with streamed upload_ids')
         message = (body.message or '').strip()
-        if not message and not upload_files:
+        if not message and not upload_files and not body.upload_ids:
             raise HTTPException(status_code=400, detail='message is required')
         if len(message) > MAX_MESSAGE_CHARS:
             raise HTTPException(status_code=400, detail='message is too long')
@@ -250,6 +253,7 @@ async def send_team_chat(team_id: str, request: Request, user=Depends(get_curren
             raise HTTPException(status_code=400, detail='This team has no agents yet')
 
         run_key = _run_key(user)
+        owner_key = _owner(user)
         staged = None
         try:
             if body.session_id:
@@ -266,11 +270,25 @@ async def send_team_chat(team_id: str, request: Request, user=Depends(get_curren
                         staged = await stage_upload_files(
                             upload_files, user_key=run_key, stream_id=_run_agent_id(team_id),
                         )
+                    elif body.upload_ids:
+                        staged = await stage_chunked_uploads(
+                            body.upload_ids,
+                            user_key=run_key,
+                            owner_key=owner_key,
+                            stream_id=_run_agent_id(team_id),
+                        )
                     return await _start_turn(session, team, members, message, run_key, body, staged)
-            session = Session(team_id=str(team.id), user_id=_owner(user), group_chat=True)
+            session = Session(team_id=str(team.id), user_id=owner_key, group_chat=True)
             if upload_files:
                 staged = await stage_upload_files(
                     upload_files, user_key=run_key, stream_id=_run_agent_id(team_id),
+                )
+            elif body.upload_ids:
+                staged = await stage_chunked_uploads(
+                    body.upload_ids,
+                    user_key=run_key,
+                    owner_key=owner_key,
+                    stream_id=_run_agent_id(team_id),
                 )
             return await _start_turn(session, team, members, message, run_key, body, staged)
         except BaseException:

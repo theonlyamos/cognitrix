@@ -21,15 +21,18 @@ class VoiceUnavailable(Exception):
 
 
 def pick_providers() -> list[tuple[str, str]]:
-    """(provider, key) for each speech-to-text provider with a saved key, best first."""
-    from cognitrix.providers.transcription import server_key
+    """(provider, key) for each speech-to-text provider with a saved key (or local Whisper), best first."""
+    from cognitrix.providers.transcription import local_whisper_available, server_key
 
     found = [(p, server_key(p)) for p in PREFERRED]
     found = [(p, k) for p, k in found if k]
+    if local_whisper_available():
+        found.append(('local', ''))
     if found:
         return found
     raise VoiceUnavailable(
-        'No speech-to-text key saved. Save one with `cognitrix keys set deepgram` (or openai, groq, google).')
+        'No speech-to-text key saved. Save one with `cognitrix keys set deepgram` (or openai, groq, google), '
+        'or install faster-whisper for local dictation.')
 
 
 def wav_bytes(pcm: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:

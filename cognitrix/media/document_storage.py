@@ -19,6 +19,7 @@ from cognitrix.media import secure_fs
 from cognitrix.media.types import MediaValidationError
 
 MAX_DOCUMENT_STORAGE_BYTES = 10 * 1024 * 1024
+MAX_STREAMED_DOCUMENT_STORAGE_BYTES = 100 * 1024 * 1024
 
 
 def _lexical_absolute(path: str | os.PathLike[str]) -> Path:
@@ -135,10 +136,13 @@ def create_document_sync(
     destination: DocumentStorageDestination,
     record: DocumentStorageRecord,
     on_progress: Callable[[DocumentStorageRecord], None] | None = None,
+    *,
+    max_bytes: int = MAX_DOCUMENT_STORAGE_BYTES,
 ) -> DocumentStorageRecord:
+    limit = min(max_bytes, MAX_STREAMED_DOCUMENT_STORAGE_BYTES)
     if (
         len(snapshot) != record.expected_size
-        or len(snapshot) > MAX_DOCUMENT_STORAGE_BYTES
+        or len(snapshot) > limit
         or hashlib.sha256(snapshot).hexdigest() != record.expected_digest
     ):
         raise MediaValidationError('Staged attachment changed')
@@ -206,7 +210,7 @@ def create_document_sync(
                     current = replace(current, file_identity=output.identity)
                     _progress(on_progress, current)
                     output.write_bytes(
-                        snapshot, max_bytes=MAX_DOCUMENT_STORAGE_BYTES
+                        snapshot, max_bytes=limit
                     )
                     if output.refresh_identity() != output.identity:
                         raise secure_fs.CapabilityError()
@@ -281,7 +285,7 @@ def inspect_document_sync(
                     return inspected
                 with file_capability:
                     content = file_capability.read_bytes(
-                        max_bytes=MAX_DOCUMENT_STORAGE_BYTES
+                        max_bytes=MAX_STREAMED_DOCUMENT_STORAGE_BYTES
                     )
                     if (
                         len(content) != record.expected_size
@@ -382,7 +386,7 @@ def read_document_sync(record: DocumentStorageRecord) -> bytes:
                     expected_identity=record.file_identity,
                 ) as file_capability:
                     content = file_capability.read_bytes(
-                        max_bytes=MAX_DOCUMENT_STORAGE_BYTES
+                        max_bytes=MAX_STREAMED_DOCUMENT_STORAGE_BYTES
                     )
                     if (
                         len(content) != record.expected_size
