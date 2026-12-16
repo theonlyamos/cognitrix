@@ -34,6 +34,53 @@ describe('WaitingMessages', () => {
     );
     expect(container.innerHTML).toBe('');
   });
+
+  it('hides reorder buttons when only one message is waiting', () => {
+    render(
+      <WaitingMessages
+        messages={[{ id: 'a', content: 'only one' }]}
+        onSendNow={vi.fn()}
+        onEdit={vi.fn()}
+        onRemove={vi.fn()}
+        onReorder={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: 'Move up' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Move down' })).toBeNull();
+  });
+
+  it('renders accessible Move up and Move down buttons with bound disabling when multiple messages wait', async () => {
+    const onReorder = vi.fn();
+    render(
+      <WaitingMessages
+        messages={[
+          { id: 'a', content: 'first' },
+          { id: 'b', content: 'second' },
+          { id: 'c', content: 'third' },
+        ]}
+        onSendNow={vi.fn()}
+        onEdit={vi.fn()}
+        onRemove={vi.fn()}
+        onReorder={onReorder}
+      />,
+    );
+    const upButtons = screen.getAllByRole('button', { name: 'Move up' });
+    const downButtons = screen.getAllByRole('button', { name: 'Move down' });
+    expect(upButtons).toHaveLength(3);
+    expect(downButtons).toHaveLength(3);
+    expect(upButtons[0]).toBeDisabled();
+    expect(upButtons[1]).toBeEnabled();
+    expect(downButtons[0]).toBeEnabled();
+    expect(downButtons[2]).toBeDisabled();
+    // Mobile-friendly 44px touch target classes
+    expect(upButtons[1]).toHaveClass('h-11', 'w-11');
+
+    await userEvent.click(downButtons[0]);
+    expect(onReorder).toHaveBeenLastCalledWith(['b', 'a', 'c']);
+
+    await userEvent.click(upButtons[2]);
+    expect(onReorder).toHaveBeenLastCalledWith(['a', 'c', 'b']);
+  });
 });
 
 describe('saved mid-task messages', () => {

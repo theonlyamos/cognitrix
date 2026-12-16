@@ -349,6 +349,24 @@ describe('ChatMessageRow', () => {
     expect(screen.getByRole('button', { name: 'Retry image' })).toBeInTheDocument();
   });
 
+  it('renders a desktop Space kbd hint on the Next step pill', async () => {
+    const onNextStep = vi.fn();
+    const { ChatMessageRow } = await import('@/components/ChatMessageRow');
+    const message: ChatMessage = {
+      id: 'assistant-next',
+      role: 'assistant',
+      content: 'Tests are green.\n\nNext step: Deploy to staging',
+    };
+    render(<ChatMessageRow message={message} isLast streaming={false} onNextStep={onNextStep} />);
+    const button = screen.getByRole('button', { name: /Deploy to staging/i });
+    const kbd = button.querySelector('kbd');
+    expect(kbd).not.toBeNull();
+    expect(kbd?.textContent).toBe('Space');
+    expect(kbd).toHaveClass('hidden', 'sm:inline-flex');
+    await userEvent.click(button);
+    expect(onNextStep).toHaveBeenCalledWith('Deploy to staging');
+  });
+
   it('keeps markdown packages behind the Home route boundary', () => {
     const homeSource = readFileSync(
       resolve(process.cwd(), 'src/pages/Home.tsx'),
