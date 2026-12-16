@@ -2477,3 +2477,229 @@ async def respond(llm: Any, messages: list[dict[str, Any]], effort: str = '') ->
         return LLMResponse(llm_response=msg, error=msg)
     last.current_chunk = ''
     return last
+
+
+# --- isolated background summarization (no tools, no workspace) ---------------
+
+BACKGROUND_SUMMARY_HARNESSES = frozenset({'claude-code', 'codex', 'opencode'})
+"""CLIs that can safely run a headless, isolated, no-tools background summary
+for CLI-only users when no separate API key is configured."""
+
+
+def can_background_summarize(provider: str | None) -> tuple[bool, str]:
+    """(usable, program_or_reason) for isolated CLI background summarization."""
+    key = (provider or '').strip().lower()
+    if key not in BACKGROUND_SUMMARY_HARNESSES:
+        return False, f'{key or "This provider"} does not support background CLI summarization.'
+    from cognitrix.tools.utils import HostProcessMode, signed_in_host_process_mode
+
+    label = HARNESSES[key].label
+    if signed_in_host_process_mode() == HostProcessMode.DENY:
+        return False, f'{label} runs only in the desktop app, not on this server.'
+    program = find_program(key)
+    if not program:
+        return False, f'{label} is not installed on this computer.'
+    return True, program
+
+
+def build_background_summary_command(
+    key: str, program: str, *, model: str, cwd: str,
+) -> tuple[list[str], dict[str, str]]:
+    """Build a strictly isolated, non-interactive, no-tools CLI command for
+    background history compaction. Always reads its prompt from stdin and runs
+    inside an empty throwaway ``cwd`` with no MCP bridge and no session write."""
+    if key == 'claude-code':
+        argv = [
+            program, '-p',
+            '--output-format', 'stream-json',
+            '--verbose',
+            '--permission-mode', 'plan',
+            '--tools', '',
+            '--strict-mcp-config',
+            '--no-session-persistence',
+            '--disable-slash-commands',
+        ]
+        if model:
+            argv += ['--model', model]
+        return argv, {}
+    if key == 'codex':
+        argv = [
+            program, 'exec',
+            '--json',
+            '--skip-git-repo-check',
+            '--sandbox', 'read-only',
+            '--ephemeral',
+            '--color', 'never',
+            '-c', 'approval_policy=never',
+            '-C', cwd,
+        ]
+        if model:
+            argv += ['-m', model]
+        return argv + ['-'], {}
+    if key == 'opencode':
+        config = {
+            'permission': {
+                '*': 'deny',
+                'edit': 'deny',
+                'bash': 'deny',
+                'webfetch': 'deny',
+                'external_directory': 'deny',
+            },
+        }
+        argv = [program, 'run', '--format', 'json', '--pure', '--dir', cwd]
+        if model:
+            argv += ['-m', model]
+        return argv, {'OPENCODE_CONFIG_CONTENT': json.dumps(config)}
+    raise HarnessError(f'{key!r} does not support isolated background summarization.')
+
+
+def _background_summary_stdin(prompt: list[dict[str, Any]]) -> str:
+    system_parts: list[str] = []
+    user_parts: list[str] = []
+    for msg in prompt:
+        role = str(msg.get('role') or '').lower()
+        content = _text(msg.get('content')).strip()
+        if not content:
+            continue
+        if role == 'system':
+            system_parts.append(content)
+        else:
+            user_parts.append(content)
+    guard = (
+        'Do not call any tools, read or modify any files, or run any commands. '
+        'Rely only on the conversation text provided below and output only the summary.'
+    )
+    header = '\n\n'.join([*system_parts, guard]).strip()
+    body = '\n\n'.join(user_parts).strip()
+    if header and body:
+        return f'{header}\n\n{body}'
+    return body or header
+
+
+async def background_summarize(
+    llm: Any,
+    prompt: list[dict[str, Any]],
+    *,
+    timeout: float = 300.0,
+) -> str:
+    """Run a one-shot, isolated, no-tools summarization on Codex, Claude Code,
+    or OpenCode.
+
+    Runs in an empty temp directory with read-only/no-tools flags, no session
+    persistence, no workspace access, and kills the full process tree on
+    timeout or task cancellation. Returns the summary text or ``''`` on failure.
+    """
+    from cognitrix import usage as usage_log
+    from cognitrix.providers.base import record_usage
+    from cognitrix.usage import chat as chat_usage
+
+    key = str(getattr(llm, 'provider', '') or '').strip().lower()
+    ok, program_or_why = can_background_summarize(key)
+    if not ok:
+        logger.warning('Background CLI compaction unavailable: %s', program_or_why)
+        return ''
+    program = program_or_why
+    harness = HARNESSES[key]
+    model = str(getattr(llm, 'model', '') or '').strip()
+    if model in ('default', 'auto'):
+        model = ''
+
+    tmp_dir = tempfile.mkdtemp(prefix=f'cognitrix-compact-{key}-')
+    try:
+        os.chmod(tmp_dir, 0o700)
+    except OSError:
+        pass
+
+    proc: subprocess.Popen | None = None
+    try:
+        argv, env_extra = build_background_summary_command(key, program, model=model, cwd=tmp_dir)
+        stdin_text = _background_summary_stdin(prompt)
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+        proc = _spawn(argv, stdin_text, tmp_dir, env_extra, loop, queue, keep_open=False)
+
+        whole = key in WHOLE_MESSAGES
+        streamed_parts: list[str] = []
+        last_whole_text = ''
+        final_text = ''
+        usage: dict[str, int] | None = None
+        used_model = ''
+        errors: list[str] = []
+        ended_on_result = False
+        deadline = time.monotonic() + max(0.05, float(timeout))
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f'{harness.label} background compaction timed out after {timeout}s')
+            line = await asyncio.wait_for(queue.get(), timeout=remaining)
+            if line is None:
+                break
+            for event in parse_line(key, line):
+                if event.model:
+                    used_model = event.model
+                elif not used_model and event.by_model:
+                    used_model = next(iter(event.by_model))
+                if event.usage:
+                    if event.usage_step and usage is not None:
+                        usage = {k: usage.get(k, 0) + event.usage.get(k, 0) for k in {*usage, *event.usage}}
+                    else:
+                        usage = dict(event.usage)
+                if event.error:
+                    errors.append(event.error)
+                if event.final_text:
+                    final_text = event.final_text
+                if event.text:
+                    if whole:
+                        if event.text.strip():
+                            last_whole_text = event.text
+                    else:
+                        streamed_parts.append(event.text)
+                if key == 'claude-code' and event.turn_end:
+                    ended_on_result = True
+            if ended_on_result:
+                break
+
+        code: int | None
+        if ended_on_result:
+            code = proc.poll()
+        else:
+            wait_for = max(0.1, min(10.0, deadline - time.monotonic()))
+            try:
+                code = await asyncio.to_thread(proc.wait, wait_for)
+            except subprocess.TimeoutExpired:
+                code = proc.poll()
+
+        if usage:
+            with chat_usage.side_call():
+                usage_log.note_model(key, used_model or model)
+                record_usage(usage)
+
+        summary = (last_whole_text.strip() or final_text.strip()) if whole else (
+            ''.join(streamed_parts).strip() or final_text.strip()
+        )
+        if errors and not summary:
+            logger.warning('Background CLI compaction (%s) failed: %s', harness.label, errors[-1])
+            return ''
+        if code not in (0, None) and not summary:
+            hint = _stderr_hint(proc) or f'exited with code {code}'
+            logger.warning('Background CLI compaction (%s) failed: %s', harness.label, hint)
+            return ''
+        return summary
+    except asyncio.CancelledError:
+        raise
+    except TimeoutError:
+        logger.warning('Background CLI compaction (%s) timed out after %ss', harness.label, timeout)
+        raise
+    except Exception:
+        logger.exception('Background CLI compaction (%s) failed', harness.label)
+        return ''
+    finally:
+        if proc is not None:
+            proc.detached = True  # type: ignore[attr-defined]
+            _stop(proc)
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)

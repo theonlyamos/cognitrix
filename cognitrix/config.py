@@ -475,6 +475,7 @@ _INDEXES = (
     ('ix_sessions_public_link', 'cognitrix.sessions.base:Session', ('public_link_id',), False),
     ('ix_chat_indexes_user', 'cognitrix.sessions.index:ChatIndex', ('user_id',), False),
     ('ix_chat_indexes_session', 'cognitrix.sessions.index:ChatIndex', ('session_id',), False),
+    ('ix_ready_compactions_session', 'cognitrix.sessions.compaction:ReadyCompaction', ('session_id',), False),
     ('ix_usage_days_user_day', 'cognitrix.models.usage:UsageDay', ('user_id', 'day'), False),
 )
 
@@ -549,6 +550,7 @@ async def _ensure_schema():
     from cognitrix.safety.command_rules import MODELS as COMMAND_RULE_MODELS
     from cognitrix.session_ownership import SessionOwnership
     from cognitrix.sessions.base import Session
+    from cognitrix.sessions.compaction import ReadyCompaction
     from cognitrix.sessions.index import ChatIndex
     from cognitrix.sessions.resume import MODELS as CHAT_RESUME_MODELS
     from cognitrix.sessions.sharing import MODELS as CHAT_SHARE_MODELS
@@ -634,6 +636,7 @@ async def _ensure_schema():
         SpendingCap,
         AuditEvent,
         ChatIndex,
+        ReadyCompaction,
         KnowledgeCollection,
         KnowledgeDocument,
         Invite, PushSubscription, ComputerAppPermission,
