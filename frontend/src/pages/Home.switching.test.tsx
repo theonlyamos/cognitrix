@@ -87,7 +87,7 @@ describe('Home switching chats and typing', () => {
       return Promise.resolve({ data: [] });
     });
     renderHome('/home?chat=c1');
-    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c1/chat'));
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c1/chat', { params: { limit: 50 } }));
     act(() => go('/home?chat=c2'));
     await waitFor(() => expect(shown()).toContain('second'));
     await act(async () => answerFirst(history('first')));
@@ -101,7 +101,7 @@ describe('Home switching chats and typing', () => {
     ));
     renderHome('/home?chat=c2');
     await waitFor(() => expect(shown()).toContain('second'));
-    expect(apiGet).not.toHaveBeenCalledWith('/sessions/c1/chat');
+    expect(apiGet).not.toHaveBeenCalledWith('/sessions/c1/chat', expect.anything());
   });
 
   it("ends on the agent's last chat when the linked chat is gone", async () => {
@@ -109,7 +109,7 @@ describe('Home switching chats and typing', () => {
     apiGet.mockImplementation((path: string) => Promise.resolve(path === '/sessions/c1/chat' ? history('first') : { data: [] }));
     renderHome('/home?chat=gone');
     await waitFor(() => expect(shown()).toContain('first'));
-    expect(apiGet).not.toHaveBeenCalledWith('/sessions/gone/chat');
+    expect(apiGet).not.toHaveBeenCalledWith('/sessions/gone/chat', expect.anything());
   });
 
   it('opens a linked chat the list only has after reading it again', async () => {

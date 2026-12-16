@@ -5,9 +5,9 @@ import json
 import logging
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -285,6 +285,7 @@ async def _load_authorized_session(
     ctx: AuthContext,
     *,
     expected_agent_id: str | None = None,
+    hydrate_chat: bool = True,
 ) -> tuple[Any, Session]:
     try:
         binding = await require_active_owned(
@@ -302,7 +303,11 @@ async def _load_authorized_session(
         )
         if existing_binding is not None:
             raise _not_found()
-        session = await Session.find_one({'id': session_id})
+        session = (
+            await Session.find_one({'id': session_id})
+            if hydrate_chat
+            else await Session.find_one_metadata({'id': session_id})
+        )
         if session is None or not session.run_id:
             raise _not_found()
         await _authorized_run(str(session.run_id), ctx)
@@ -319,7 +324,7 @@ async def _load_authorized_session(
             status_code=403,
             detail='API key not allowed for this session agent',
         )
-    session = await Session.get(session_id)
+    session = await Session.get(session_id) if hydrate_chat else await Session.get_metadata(session_id)
     if session is None or str(session.agent_id or '') != binding.agent_id:
         raise _not_found()
     return binding, session
@@ -1041,9 +1046,26 @@ async def chat_endpoint(
 async def get_chat(
     session_id: str,
     ctx: AuthContext = Depends(get_auth_context),
+    limit: Annotated[int | None, Query(ge=1, le=500)] = None,
+    before: Annotated[int | None, Query(ge=0)] = None,
 ):
-    _, session = await _load_authorized_session(session_id, ctx)
-    return JSONResponse(session.chat)
+    if limit is None:
+        _, session = await _load_authorized_session(session_id, ctx)
+        return JSONResponse(session.chat)
+    if isinstance(limit, bool) or limit < 1 or limit > 500:
+        raise HTTPException(status_code=422, detail='limit must be between 1 and 500')
+    if before is not None and (isinstance(before, bool) or before < 0):
+        raise HTTPException(status_code=422, detail='before must be >= 0')
+    from cognitrix.sessions import messages as session_messages
+
+    _, session = await _load_authorized_session(session_id, ctx, hydrate_chat=False)
+    page = await session_messages.paginate_messages(
+        str(session.id),
+        limit=limit,
+        before=before,
+        fallback_chat=session.chat if session.chat else None,
+    )
+    return JSONResponse(page)
 
 
 @sessions_api.get('/{session_id}/model')

@@ -2882,6 +2882,7 @@ const uiEn = {
   "ui.home.jumpToLatest": "Jump to latest",
   "ui.home.jumpToNeedsYou": "Needs your answer",
   "ui.home.letAgentsClickAndType": "Let agents click and type in {label} in the background for the rest of this chat",
+  "ui.home.loadingEarlierMessages": "Loading earlier messages…",
   "ui.home.messageTheAgent": "Message the agent",
   "ui.home.nameIsLargerThan10": "{name} is larger than 10 MB.",
   "ui.home.nameReplied": "{name} replied",

@@ -725,6 +725,7 @@ class Session(Model):
         from cognitrix.devices import chat_merge
 
         object.__setattr__(self, '_saved_runs_on', self.runs_on)
+        object.__setattr__(self, '_row_has_inline_chat', getattr(self, 'id', None) is not None)
         self._remember_choices()
         if chat_merge.active():
             # The messages this copy started from (devices/chat_merge.py):
@@ -732,12 +733,67 @@ class Session(Model):
             # model's fields (odbms routes unknown attributes elsewhere).
             object.__setattr__(self, '_chat_seen', chat_merge.seen_hashes(self.chat))
 
+    @classmethod
+    async def _hydrate(cls, session: Self | None, *, backfill: bool = True) -> Self | None:
+        """Populate ``session.chat`` from append-only ``SessionMessage`` rows,
+        or preserve and lazily backfill legacy inline ``sessions.chat``."""
+        if session is None or not getattr(session, 'id', None):
+            return session
+        from cognitrix.devices import chat_merge
+        from cognitrix.sessions import messages as session_messages
+
+        raw_chat = list(session.chat or [])
+        object.__setattr__(session, '_row_has_inline_chat', bool(raw_chat))
+        loaded, _ = await session_messages.load_messages(
+            str(session.id),
+            fallback_chat=raw_chat if raw_chat else None,
+            backfill=backfill,
+        )
+        session.chat = loaded
+        if chat_merge.active():
+            object.__setattr__(session, '_chat_seen', chat_merge.seen_hashes(session.chat))
+        return session
+
+    @classmethod
+    async def get(cls, id: Any) -> Self | None:
+        session = await super().get(id)
+        return await cls._hydrate(session)
+
+    @classmethod
+    async def get_metadata(cls, id: Any) -> Self | None:
+        """Load the Session row without hydrating ``SessionMessage`` rows.
+
+        Used by paginated transcript reads so only the requested slice is fetched
+        from ``session_messages`` (legacy inline ``sessions.chat`` is still
+        present on the returned object if not yet migrated).
+        """
+        return await super().get(id)
+
+    @classmethod
+    async def find_one(cls, conditions: dict[str, Any] | None = None, sort: Any = None) -> Self | None:
+        session = await super().find_one(conditions, sort=sort)
+        return await cls._hydrate(session)
+
+    @classmethod
+    async def find_one_metadata(cls, conditions: dict[str, Any] | None = None, sort: Any = None) -> Self | None:
+        """Load one Session row without hydrating ``SessionMessage`` rows."""
+        return await super().find_one(conditions, sort=sort)
+
+    @classmethod
+    async def find_many(cls, conditions=None, eager_load=None, skip=0, limit=None, sort=None):
+        sessions = await super().find_many(conditions, eager_load=eager_load, skip=skip, limit=limit, sort=sort)
+        for session in sessions:
+            await cls._hydrate(session)
+        return sessions
+
     async def save(self) -> Self:
         """Save, then refresh this chat's row in the chat-list index."""
         from cognitrix.devices import chat_merge
+        from cognitrix.sessions import messages as session_messages
 
         seen = self.__dict__.get('_chat_seen')
-        if chat_merge.active() and seen is not None and getattr(self, 'id', None):
+        sync_inline = chat_merge.active()
+        if sync_inline and seen is not None and getattr(self, 'id', None):
             try:
                 stored = await type(self).get(str(self.id))
             except Exception:  # noqa: BLE001 - save as before
@@ -747,20 +803,57 @@ class Session(Model):
                 if merged is not None:
                     self.chat = merged
         keep = self._unchanged_choices() if getattr(self, 'id', None) else set()
-        if chat_merge.active() and self.id is not None:
-            await self._save_synced_checkpoint(keep)
-        elif keep:
-            await self._save_keeping(keep)
+        chat_snapshot = list(self.chat or [])
+        if sync_inline:
+            if self.id is not None:
+                await self._save_synced_checkpoint(keep)
+            else:
+                await super().save()
+            await session_messages.sync_messages(str(self.id), chat_snapshot)
+            object.__setattr__(self, '_row_has_inline_chat', True)
+        elif self.id is None:
+            await self._save_new_without_inline_chat(chat_snapshot)
+            object.__setattr__(self, '_row_has_inline_chat', False)
         else:
-            await super().save()
+            clear_inline = bool(self.__dict__.get('_row_has_inline_chat', False))
+            await session_messages.sync_messages(str(self.id), chat_snapshot)
+            await self._save_keeping(keep, include_chat=False, clear_inline_chat=clear_inline)
+            object.__setattr__(self, '_row_has_inline_chat', False)
         object.__setattr__(self, '_saved_runs_on', self.runs_on)
         self._remember_choices(skip=keep)
-        if chat_merge.active():
+        if sync_inline:
             object.__setattr__(self, '_chat_seen', chat_merge.seen_hashes(self.chat))
         from cognitrix.sessions import index as chat_index
 
         await chat_index.record(self)
         return self
+
+    async def _save_new_without_inline_chat(self, chat_snapshot: list[dict[str, Any]]) -> None:
+        """Insert a brand-new Session row with an empty inline ``chat`` column
+        and store its entries in append-only ``session_messages`` rows."""
+        from cognitrix.sessions import messages as session_messages
+
+        await self._run_hooks('before_save')
+        self.compute_fields()
+        self.validate_fields()
+        db = self._db()
+        await session_messages.ensure_table()
+        if self._text_ids():
+            self.id = self._new_id()
+        dump = self.model_dump()
+        dump['chat'] = []
+        data = self._prepare_data(dump)
+        try:
+            async with db.transaction():
+                new_id = await db.insert_one(self.table_name(), data)
+                self.id = new_id
+                if chat_snapshot:
+                    await session_messages.sync_messages(str(self.id), chat_snapshot)
+        except BaseException:
+            if self._text_ids():
+                self.id = None
+            raise
+        await self._run_hooks('after_save')
 
     def _remember_choices(self, skip: set[str] | frozenset[str] = frozenset()) -> None:
         """What this copy holds of the chat's own choices (computer, sandbox,
@@ -832,23 +925,52 @@ class Session(Model):
                 merged[key] = value
         return True, merged or None
 
-    async def _save_keeping(self, keep: set[str]) -> None:
+    async def _save_keeping(
+        self,
+        keep: set[str],
+        *,
+        include_chat: bool = True,
+        clear_inline_chat: bool = False,
+    ) -> None:
         """Save every field but ``keep``, which stay as stored (the chat box or
         an agent may have changed them since this copy loaded). This turn goes
-        on with what it had: a new pick counts from the next one."""
+        on with what it had: a new pick counts from the next one.
+
+        When ``include_chat`` is False (messages live in ``session_messages``),
+        ``chat`` is omitted from the UPDATE altogether unless
+        ``clear_inline_chat`` is True, in which case the legacy inline column
+        is cleared to ``[]``.
+        """
         replace, granted = await self._granted_for_save(keep)
         await self._run_hooks('before_save')
         self.compute_fields()
         self.validate_fields()
         self.updated_at = datetime.now()
-        dump = self.model_dump(exclude=set(keep))
+        exclude = set(keep)
+        if not include_chat and not clear_inline_chat:
+            exclude.add('chat')
+        dump = self.model_dump(exclude=exclude)
+        if not include_chat and clear_inline_chat:
+            dump['chat'] = []
         if replace:
             dump['granted_access'] = granted
         data = self._prepare_data(dump)
-        if not await self._db().update_one(self.table_name(), self._where(), data):
-            # Not stored yet (or gone): a whole save puts every field in.
-            await super().save()
-            return
+        db = self._db()
+        if not await db.update_one(self.table_name(), self._where(), data):
+            # Not stored yet (or gone): a whole insert puts every field in.
+            full_dump = self.model_dump()
+            if not include_chat:
+                full_dump['chat'] = []
+            if replace:
+                full_dump['granted_access'] = granted
+            full_data = self._prepare_data(full_dump)
+            try:
+                new_id = await db.insert_one(self.table_name(), full_data)
+                if new_id is not None:
+                    self.id = new_id
+            except Exception:
+                if not await db.update_one(self.table_name(), self._where(), full_data):
+                    raise
         await self._run_hooks('after_save')
 
     async def _save_synced_checkpoint(self, keep: set[str] | frozenset[str] = frozenset()) -> None:
@@ -902,7 +1024,17 @@ class Session(Model):
 
     @classmethod
     async def update_one(cls, conditions: dict[str, Any], data: dict[str, Any]) -> int:
-        result = await super().update_one(conditions, data)
+        from cognitrix.devices import chat_merge
+        from cognitrix.sessions import messages as session_messages
+
+        write_data = dict(data)
+        if 'chat' in write_data and conditions.get('id') and not chat_merge.active():
+            chat_val = list(write_data['chat'] or [])
+            await session_messages.sync_messages(str(conditions['id']), chat_val)
+            write_data['chat'] = []
+        result = await super().update_one(conditions, write_data)
+        if 'chat' in data and conditions.get('id') and chat_merge.active():
+            await session_messages.sync_messages(str(conditions['id']), list(data['chat'] or []))
         if conditions.get('id'):
             from cognitrix.sessions import index as chat_index
 
@@ -911,7 +1043,20 @@ class Session(Model):
 
     @classmethod
     async def delete_many(cls, conditions: dict[str, Any], cascade: bool = False):
+        from cognitrix.sessions import messages as session_messages
+
+        ids: list[str] = []
+        if conditions.get('id') and isinstance(conditions['id'], str):
+            ids = [str(conditions['id'])]
+        else:
+            try:
+                rows = await cls.find_columns(conditions, columns=('id',), sort=())
+                ids = [str(r['id']) for r in rows if r.get('id')]
+            except Exception:
+                ids = []
         result = await super().delete_many(conditions, cascade)
+        for sid in ids:
+            await session_messages.delete_for_session(sid)
         if conditions.get('id'):
             from cognitrix.sessions import index as chat_index
 
@@ -939,12 +1084,14 @@ class Session(Model):
         delete the instance. The previous implementation called cls.delete()
         which recursed infinitely.
         """
-        session = await cls.get(session_id)
+        session = await cls.get_metadata(session_id)
         if not session:
             return False
         await Model.delete(session)
         from cognitrix.sessions import index as chat_index
+        from cognitrix.sessions import messages as session_messages
 
+        await session_messages.delete_for_session(session_id)
         await chat_index.forget(session_id)
         try:
             # The chat's folder baseline for the changes view (file_changes/snapshots.py).

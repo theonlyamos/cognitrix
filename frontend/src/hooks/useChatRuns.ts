@@ -18,17 +18,32 @@ export interface ChatRunSummary {
 }
 
 /**
- * How many saved entries come before the running turn. A turn that folded
- * older history into a summary saves the shorter history at its first
- * checkpoint: until then the saved history is still the unfolded one, so the
- * boundary follows whichever of the two the loaded history is.
+ * How many saved entries come before the running turn (in server-global
+ * sequence coordinates). A turn that folded older history into a summary saves
+ * the shorter history at its first checkpoint: until then the saved history is
+ * still the unfolded one, so the boundary follows whichever of the two the
+ * loaded history is.
+ *
+ * When only a tail page is loaded (`startIndex > 0`), callers slice the page at
+ * `Math.max(0, Math.min(page.length, boundary - startIndex))`.
  */
-export function replayBoundary(saved: unknown[], run: Pick<ChatRunSummary, 'history_len' | 'history_fold'>): number {
-  if (typeof run.history_len !== 'number') return saved.length;
+export function replayBoundary(
+  saved: unknown[],
+  run: Pick<ChatRunSummary, 'history_len' | 'history_fold'>,
+  opts?: { startIndex?: number; total?: number },
+): number {
+  const startIndex = typeof opts?.startIndex === 'number' && opts.startIndex > 0 ? opts.startIndex : 0;
+  const total = typeof opts?.total === 'number' ? opts.total : startIndex + saved.length;
+  if (typeof run.history_len !== 'number') return total;
   const fold = run.history_fold;
   if (fold && typeof fold.before === 'number' && typeof fold.head === 'string') {
-    const first = saved[0] as { type?: unknown; content?: unknown } | undefined;
-    const folded = first?.type === 'summary' && typeof first.content === 'string' && first.content.startsWith(fold.head);
+    let folded: boolean;
+    if (startIndex === 0) {
+      const first = saved[0] as { type?: unknown; content?: unknown } | undefined;
+      folded = first?.type === 'summary' && typeof first.content === 'string' && first.content.startsWith(fold.head);
+    } else {
+      folded = total < fold.before;
+    }
     if (!folded) return fold.before;
   }
   return run.history_len;

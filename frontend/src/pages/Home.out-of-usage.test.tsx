@@ -89,7 +89,7 @@ describe('Home answering a turn that ran out of usage', () => {
 
   it('retries the failed turn itself, leaving an open edit and the draft alone', async () => {
     renderHome();
-    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c1/chat'));
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c1/chat', { params: { limit: 50 } }));
     const first = (await screen.findByText('First question')).closest('.group\\/msg') as HTMLElement;
     await userEvent.click(within(first).getByRole('button', { name: 'Edit' }));
     const box = screen.getByLabelText('Message the agent');
@@ -110,7 +110,7 @@ describe('Home answering a turn that ran out of usage', () => {
   it('only switches the model when the last turn was answered', async () => {
     harness.messages = harness.messages.slice(0, 2);
     renderHome();
-    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c1/chat'));
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c1/chat', { params: { limit: 50 } }));
     await userEvent.click(await screen.findByRole('button', { name: 'use codex' }));
     await new Promise((r) => setTimeout(r, 0));
     expect(apiPost).not.toHaveBeenCalledWith('/agents/chat', expect.anything());

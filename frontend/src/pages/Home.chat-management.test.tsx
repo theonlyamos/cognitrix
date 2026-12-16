@@ -86,7 +86,7 @@ describe('Home edit and regenerate', () => {
 
   it('regenerates the last reply by rewinding to the last question', async () => {
     renderHome();
-    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c1/chat'));
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c1/chat', { params: { limit: 50 } }));
     const regenerate = await screen.findAllByRole('button', { name: 'Regenerate' });
     expect(regenerate).toHaveLength(1);
     await userEvent.click(regenerate[0]);
@@ -101,7 +101,7 @@ describe('Home edit and regenerate', () => {
 
   it('puts an earlier message back in the box and replaces it on send', async () => {
     renderHome();
-    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c1/chat'));
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c1/chat', { params: { limit: 50 } }));
     const first = (await screen.findByText('First question')).closest('.group\\/msg') as HTMLElement;
     await userEvent.click(within(first).getByRole('button', { name: 'Edit' }));
     const box = screen.getByLabelText('Message the agent');

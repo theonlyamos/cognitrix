@@ -2883,6 +2883,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.home.jumpToLatest": "Ir a lo último",
   "ui.home.jumpToNeedsYou": "Necesita tu respuesta",
   "ui.home.letAgentsClickAndType": "Permitir que los agentes hagan clic y escriban en {label} en segundo plano durante el resto de este chat",
+  "ui.home.loadingEarlierMessages": "Cargando mensajes anteriores…",
   "ui.home.messageTheAgent": "Escribe al agente",
   "ui.home.nameIsLargerThan10": "{name} pesa más de 10 MB.",
   "ui.home.nameReplied": "{name} respondió",

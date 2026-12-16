@@ -48,14 +48,14 @@ export type TranscriptTool = {
 };
 
 export type TranscriptEntry =
-  | { kind: 'user'; content: string; steered?: boolean; at?: string }
-  | { kind: 'assistant'; content: string; name?: string; live?: boolean; at?: string; durationMs?: number; filesMade?: ProducedFileRef[]; failed?: boolean; thinking?: string; thinkingMs?: number; plain?: boolean }
-  | { kind: 'tool_calls'; content: string; name?: string; tools: TranscriptTool[]; thinking?: string; thinkingMs?: number; plain?: boolean }
-  | { kind: 'tool_result'; content: string }
-  | { kind: 'image'; artifact: ToolArtifact }
-  | { kind: 'timing'; label: string; tokens?: string }
-  | { kind: 'summary'; content: string }
-  | { kind: 'system'; content: string; notice?: boolean };
+  | { kind: 'user'; content: string; steered?: boolean; at?: string; seq?: number }
+  | { kind: 'assistant'; content: string; name?: string; live?: boolean; at?: string; durationMs?: number; filesMade?: ProducedFileRef[]; failed?: boolean; thinking?: string; thinkingMs?: number; plain?: boolean; seq?: number }
+  | { kind: 'tool_calls'; content: string; name?: string; tools: TranscriptTool[]; thinking?: string; thinkingMs?: number; plain?: boolean; seq?: number }
+  | { kind: 'tool_result'; content: string; seq?: number }
+  | { kind: 'image'; artifact: ToolArtifact; seq?: number }
+  | { kind: 'timing'; label: string; tokens?: string; seq?: number }
+  | { kind: 'summary'; content: string; seq?: number }
+  | { kind: 'system'; content: string; notice?: boolean; seq?: number };
 
 const asText = (v: unknown): string =>
   typeof v === 'string' ? v : v == null ? '' : JSON.stringify(v);
@@ -106,7 +106,7 @@ const validDate = (s: unknown): string | undefined => (
 /** A turn_timing row closes a turn: put its end time and duration on the
  *  turn's last reply, and its start time on the message that began it. */
 /** The files a turn made go under its last reply (a reply-less turn gets an empty one). */
-function attachFiles(out: TranscriptEntry[], files: ProducedFileRef[]) {
+function attachFiles(out: TranscriptEntry[], files: ProducedFileRef[], seq?: number) {
   for (let i = out.length - 1; i >= 0; i--) {
     const e = out[i];
     if (e.kind === 'user' && !e.steered) break;
@@ -115,7 +115,7 @@ function attachFiles(out: TranscriptEntry[], files: ProducedFileRef[]) {
       return;
     }
   }
-  out.push({ kind: 'assistant', content: '', filesMade: files });
+  out.push({ kind: 'assistant', content: '', filesMade: files, ...(seq !== undefined ? { seq } : {}) });
 }
 
 function stampTurn(out: TranscriptEntry[], timing: BackendChatEntry) {
@@ -141,9 +141,15 @@ function stampTurn(out: TranscriptEntry[], timing: BackendChatEntry) {
 }
 
 /** Map raw backend chat entries to render-ready transcript entries. Unknown
- *  shapes fall back to `system` so future entry types degrade gracefully. */
-export function parseChatEntries(chat: BackendChatEntry[] | null | undefined): TranscriptEntry[] {
+ *  shapes fall back to `system` so future entry types degrade gracefully.
+ *  When `options.startIndex` is provided, each entry carries its server
+ *  sequence number so paginated prepends preserve stable React keys. */
+export function parseChatEntries(
+  chat: BackendChatEntry[] | null | undefined,
+  options?: { startIndex?: number },
+): TranscriptEntry[] {
   const out: TranscriptEntry[] = [];
+  const baseSeq = typeof options?.startIndex === 'number' ? options.startIndex : undefined;
   // Tool results are separate `role: 'tool'` messages; index them by
   // tool_call_id so each tool call can carry its own result for display.
   const resultsById: Record<string, { content: string; status: 'done' | 'error' | 'stopped'; artifacts?: ToolArtifact[]; card?: Card; files?: ProducedFileRef[]; page?: SentPage }> = {};
@@ -179,7 +185,11 @@ export function parseChatEntries(chat: BackendChatEntry[] | null | undefined): T
       }
     }
   }
-  for (const m of chat || []) {
+  const items = chat || [];
+  for (let rawIdx = 0; rawIdx < items.length; rawIdx += 1) {
+    const m = items[rawIdx];
+    const seq = baseSeq !== undefined ? baseSeq + rawIdx : undefined;
+    const seqTag = seq !== undefined ? { seq } : {};
     const role = String(m.role || '').toLowerCase();
     const type = m.type || '';
     const content = asText(m.content);
@@ -192,20 +202,20 @@ export function parseChatEntries(chat: BackendChatEntry[] | null | undefined): T
     const thought = reasoning ? { thinking: reasoning, plain: true, ...thoughtMs } : { ...thoughtMs, ...(wordsOnly ? { plain: true } : {}) };
 
     if (role === 'user' && type === 'summary') {
-      out.push({ kind: 'summary', content });
+      out.push({ kind: 'summary', content, ...seqTag });
     } else if (role === 'user' && type === 'image') {
       const artifact = safeArtifacts([m.artifact])?.[0];
       if (artifact?.mime_type.startsWith('image/')) {
-        out.push({ kind: 'image', artifact: { ...artifact, origin: artifact.origin || 'uploaded' } });
+        out.push({ kind: 'image', artifact: { ...artifact, origin: artifact.origin || 'uploaded' }, ...seqTag });
       }
     } else if (role === 'user' && type === 'text') {
-      if (content.trim()) out.push({ kind: 'user', content });
+      if (content.trim()) out.push({ kind: 'user', content, ...seqTag });
     } else if (role === 'user' && type === 'steer' && m.resumed) {
       // Not the person's words: a note that the turn carried on after a restart.
-      out.push({ kind: 'system', content: tr('ui.transcript.pickedUpAfterRestart'), notice: true });
+      out.push({ kind: 'system', content: tr('ui.transcript.pickedUpAfterRestart'), notice: true, ...seqTag });
     } else if (role === 'user' && type === 'steer') {
       // Sent while the agent was working; read between its steps.
-      if (content.trim()) out.push({ kind: 'user', content, steered: true });
+      if (content.trim()) out.push({ kind: 'user', content, steered: true, ...seqTag });
     } else if (role === 'user' && type === 'image_selection') {
       // Internal selection bookkeeping is never transcript UI state.
     } else if (role === 'assistant' && type === 'tool_calls') {
@@ -214,6 +224,7 @@ export function parseChatEntries(chat: BackendChatEntry[] | null | undefined): T
         content,
         name: m.name || undefined,
         ...thought,
+        ...seqTag,
         tools: (m.tool_calls || []).map((tool) => {
           const result = tool.tool_call_id
             ? resultsById[tool.tool_call_id]
@@ -233,10 +244,10 @@ export function parseChatEntries(chat: BackendChatEntry[] | null | undefined): T
       });
     } else if (role === 'assistant') {
       // A round that only thought (type 'thinking') has no words, only its thinking.
-      if (content.trim() || reasoning) out.push({ kind: 'assistant', content, name: m.name || undefined, ...thought, ...(m.turn_error ? { failed: true } : {}) });
+      if (content.trim() || reasoning) out.push({ kind: 'assistant', content, name: m.name || undefined, ...thought, ...seqTag, ...(m.turn_error ? { failed: true } : {}) });
     } else if (role === 'tool') {
       if (!m.tool_call_id || !pairedResultIds.has(m.tool_call_id)) {
-        out.push({ kind: 'tool_result', content });
+        out.push({ kind: 'tool_result', content, ...seqTag });
       }
     } else if (role === 'system' && type === 'turn_timing') {
       const tokens =
@@ -244,14 +255,20 @@ export function parseChatEntries(chat: BackendChatEntry[] | null | undefined): T
           ? `${(m.prompt_tokens ?? 0).toLocaleString(dateLocale())} → ${(m.completion_tokens ?? 0).toLocaleString(dateLocale())} tok`
           : undefined;
       const made = parseFileRefs(m.files);
-      if (made) attachFiles(out, made);
-      out.push({ kind: 'timing', label: content || 'turn', tokens });
+      if (made) attachFiles(out, made, seq);
+      out.push({ kind: 'timing', label: content || 'turn', tokens, ...seqTag });
       stampTurn(out, m);
     } else if (content.trim()) {
-      out.push({ kind: 'system', content });
+      out.push({ kind: 'system', content, ...seqTag });
     }
   }
   return out;
+}
+
+/** Extract the server sequence index from a sequence-keyed history message id, or null. */
+export function historySeqOf(id: string): number | null {
+  const match = /^hist-s(\d+)(?:-[a-z]+)?$/.exec(id);
+  return match ? Number(match[1]) : null;
 }
 
 /** Reduce a transcript to the plain chat bubbles Home renders (drops tool
@@ -263,20 +280,23 @@ export function toChatMessages(
   const out: ChatMessage[] = [];
   // Group chats label each reply with the agent who wrote it.
   const who = (name?: string) => (options.speakers && name ? { speaker: name } : {});
+  const idFor = (e: TranscriptEntry, suffix = '') => (
+    e.seq !== undefined ? `hist-s${e.seq}${suffix}` : `hist-${out.length}`
+  );
   for (const e of entries) {
-    if (e.kind === 'user') out.push({ id: `hist-${out.length}`, role: 'user', content: e.content, ...(e.steered ? { steered: true } : {}), ...(e.at ? { timestamp: e.at } : {}) });
+    if (e.kind === 'user') out.push({ id: idFor(e), role: 'user', content: e.content, ...(e.steered ? { steered: true } : {}), ...(e.at ? { timestamp: e.at } : {}) });
     else if (e.kind === 'image') {
       const last = out[out.length - 1];
       if (last?.role === 'user') {
         last.artifacts = [...(last.artifacts || []), e.artifact];
       } else {
-        out.push({ id: `hist-${out.length}`, role: 'user', content: '', artifacts: [e.artifact] });
+        out.push({ id: idFor(e), role: 'user', content: '', artifacts: [e.artifact] });
       }
     }
-    else if (e.kind === 'system' && e.notice) out.push({ id: `hist-${out.length}`, role: 'system', content: e.content });
+    else if (e.kind === 'system' && e.notice) out.push({ id: idFor(e), role: 'system', content: e.content });
     else if (e.kind === 'assistant') {
       out.push({
-        id: `hist-${out.length}`,
+        id: idFor(e),
         role: 'assistant',
         content: e.content,
         ...who(e.name),
@@ -294,7 +314,7 @@ export function toChatMessages(
       // chip row — matches how the live stream renders a tool round.
       if (e.content.trim() || e.thinking) {
         out.push({
-          id: `hist-${out.length}`, role: 'assistant', content: e.content, ...who(e.name),
+          id: idFor(e, '-p'), role: 'assistant', content: e.content, ...who(e.name),
           ...(e.thinking ? { thinking: e.thinking } : {}),
           ...(e.thinkingMs ? { thinkingMs: e.thinkingMs } : {}),
           ...(e.plain ? { plain: true } : {}),
@@ -302,7 +322,7 @@ export function toChatMessages(
       }
       if (e.tools.length)
         out.push({
-          id: `hist-${out.length}`,
+          id: idFor(e, '-t'),
           role: 'tool',
           ...who(e.name),
           content: '',
