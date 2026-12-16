@@ -277,5 +277,15 @@ describe('chunked file upload client', () => {
     const localImgRejected = checkFiles([fakeLargeImg], [], attachmentLimitsForHost(true));
     expect(localImgRejected.added).toHaveLength(0);
     expect(localImgRejected.error).toContain('10 MB');
+
+    // Remote hosts still enforce the 25 MB combined total limit across multiple files.
+    const remoteFiles = [1, 2, 3].map((i) => {
+      const f = new File(['x'], `part-${i}.pdf`, { type: 'application/pdf' });
+      Object.defineProperty(f, 'size', { value: 9 * 1024 * 1024 });
+      return f;
+    });
+    const remoteTotalRejected = checkFiles(remoteFiles, [], attachmentLimitsForHost(false));
+    expect(remoteTotalRejected.added).toHaveLength(2);
+    expect(remoteTotalRejected.error).toMatch(/25 MB total/);
   });
 });
