@@ -19,10 +19,12 @@ Design invariants:
 from __future__ import annotations
 
 import contextlib
+import gzip
 import hashlib
 import hmac
 import io
 import json
+import logging
 import os
 import posixpath
 import re
@@ -34,12 +36,15 @@ import tempfile
 import threading
 import time
 import uuid
+import zlib
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
+
+logger = logging.getLogger('cognitrix.devices')
 
 FORMAT_VERSION = 1
 DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MiB per untracked file
@@ -350,12 +355,13 @@ def _git_bytes_bounded(
     *,
     max_bytes: int,
     label: str,
-    timeout: int = GIT_TIMEOUT,
+    timeout: int | float = GIT_TIMEOUT,
 ) -> bytes:
-    """Run git and stream stdout up to ``max_bytes`` bytes, terminating early if exceeded."""
+    """Run git and stream stdout up to ``max_bytes`` bytes, terminating early if exceeded or stalled."""
     git = shutil.which('git')
     if not git:
         raise HandoffError('no_git', "git isn't installed on this machine.", status=503)
+    cmd_label = args[0] if args else 'command'
     chunks: list[bytes] = []
     total = 0
     deadline = time.monotonic() + timeout
@@ -368,18 +374,35 @@ def _git_bytes_bounded(
             stderr=stderr_file,
         )
         assert proc.stdout is not None
+        timed_out = threading.Event()
+
+        def _kill_on_timeout() -> None:
+            if proc.poll() is not None:
+                return
+            timed_out.set()
+            with contextlib.suppress(OSError):
+                proc.kill()
+
+        watchdog = threading.Timer(timeout, _kill_on_timeout)
+        watchdog.daemon = True
+        watchdog.start()
         try:
+            stdout_fd = proc.stdout.fileno()
             while True:
-                if time.monotonic() > deadline:
-                    proc.kill()
+                if timed_out.is_set() or time.monotonic() > deadline:
+                    timed_out.set()
+                    with contextlib.suppress(OSError):
+                        proc.kill()
                     proc.wait()
-                    raise HandoffError('git_failed', f'git {args[0]} timed out after {timeout}s.', status=504)
-                chunk = proc.stdout.read(READ_CHUNK)
+                    raise HandoffError('git_failed', f'git {cmd_label} timed out after {timeout}s.', status=504)
+                chunk = os.read(stdout_fd, READ_CHUNK)
                 if not chunk:
                     break
                 total += len(chunk)
                 if total > max_bytes:
-                    proc.kill()
+                    watchdog.cancel()
+                    with contextlib.suppress(OSError):
+                        proc.kill()
                     proc.wait()
                     raise HandoffError(
                         'bundle_too_large',
@@ -388,19 +411,30 @@ def _git_bytes_bounded(
                         details={'label': label, 'limit': max_bytes},
                     )
                 chunks.append(chunk)
-            remaining = max(0.1, deadline - time.monotonic())
+            if timed_out.is_set():
+                proc.wait()
+                raise HandoffError('git_failed', f'git {cmd_label} timed out after {timeout}s.', status=504)
+            remaining = max(0.05, deadline - time.monotonic())
             try:
                 rc = proc.wait(timeout=remaining)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                timed_out.set()
+                with contextlib.suppress(OSError):
+                    proc.kill()
                 proc.wait()
-                raise HandoffError('git_failed', f'git {args[0]} timed out after {timeout}s.', status=504) from None
+                raise HandoffError('git_failed', f'git {cmd_label} timed out after {timeout}s.', status=504) from None
+            watchdog.cancel()
+            if timed_out.is_set():
+                raise HandoffError('git_failed', f'git {cmd_label} timed out after {timeout}s.', status=504)
         finally:
+            watchdog.cancel()
             with contextlib.suppress(OSError):
                 proc.stdout.close()
             if proc.poll() is None:
-                proc.kill()
-                proc.wait()
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(OSError):
+                    proc.wait()
         if rc != 0:
             stderr_file.seek(0)
             err_text = stderr_file.read(4096).decode('utf-8', errors='replace').strip()
@@ -1632,6 +1666,39 @@ def build_bundle(
 # ---------------------------------------------------------------------------
 
 
+class _CappedReader:
+    """Byte-capped stream wrapper that aborts gzip decompression bombs (including PAX/GNU headers)."""
+
+    def __init__(self, stream: Any, max_bytes: int, *, label: str = 'untracked.tar.gz') -> None:
+        self._stream = stream
+        self._max_bytes = max_bytes
+        self._label = label
+        self._read_bytes = 0
+
+    def read(self, size: int | None = -1) -> bytes:
+        if size == 0:
+            return b''
+        remaining = self._max_bytes - self._read_bytes
+        if remaining < 0:
+            raise HandoffError(
+                'bundle_too_large',
+                f"Decompressed '{self._label}' exceeds the {self._max_bytes}-byte safety cap.",
+                status=413,
+                details={'component': self._label, 'limit': self._max_bytes},
+            )
+        to_read = remaining + 1 if (size is None or size < 0) else min(size, remaining + 1)
+        chunk = self._stream.read(to_read)
+        self._read_bytes += len(chunk)
+        if self._read_bytes > self._max_bytes:
+            raise HandoffError(
+                'bundle_too_large',
+                f"Decompressed '{self._label}' exceeds the {self._max_bytes}-byte safety cap.",
+                status=413,
+                details={'component': self._label, 'limit': self._max_bytes},
+            )
+        return chunk
+
+
 def _read_bounded_stream(
     stream: Any,
     dest: Path,
@@ -1853,75 +1920,78 @@ def verify_bundle(
         extracted_untracked_total = 0
         expected_untracked_count = len(manifest_untracked)
         seen_count = 0
+        untracked_stream_cap = max_bundle_bytes + max(65536, 512 * (expected_untracked_count * 4 + 4))
         try:
-            with tarfile.open(untracked_archive, 'r:gz') as tf:
-                while True:
-                    member = tf.next()
-                    if member is None:
-                        break
-                    tf.members.clear()
-                    seen_count += 1
-                    _reject_unsafe_tar_member(member)
-                    rel = member.name
-                    validate_rel_path(rel)
-                    if seen_count > expected_untracked_count:
-                        raise HandoffError(
-                            'invalid_bundle',
-                            f'Untracked archive contains more entries than declared in manifest ({expected_untracked_count}).',
-                            details={'path': rel},
+            with gzip.open(untracked_archive, 'rb') as gz_stream:
+                capped_stream = _CappedReader(gz_stream, untracked_stream_cap, label='untracked.tar.gz')
+                with tarfile.open(fileobj=capped_stream, mode='r|') as tf:
+                    while True:
+                        member = tf.next()
+                        if member is None:
+                            break
+                        tf.members.clear()
+                        seen_count += 1
+                        _reject_unsafe_tar_member(member)
+                        rel = member.name
+                        validate_rel_path(rel)
+                        if seen_count > expected_untracked_count:
+                            raise HandoffError(
+                                'invalid_bundle',
+                                f'Untracked archive contains more entries than declared in manifest ({expected_untracked_count}).',
+                                details={'path': rel},
+                            )
+                        if rel in seen_untracked:
+                            raise HandoffError('invalid_bundle', f"Duplicate untracked file '{rel}' in archive.")
+                        if not secrets_permitted and match_secret_path(rel):
+                            raise HandoffError(
+                                'unsafe_path',
+                                f"Sensitive file '{rel}' is not permitted unless include_secrets is enabled.",
+                                details={'path': rel, 'kind': 'secret'},
+                            )
+                        expected_entry = manifest_untracked.get(rel)
+                        if expected_entry is None:
+                            raise HandoffError(
+                                'invalid_bundle',
+                                f"Untracked archive contains undeclared file '{rel}'.",
+                                details={'path': rel},
+                            )
+                        if member.size < 0 or member.size > max_file_bytes:
+                            raise HandoffError(
+                                'file_too_large',
+                                f"Untracked file '{rel}' exceeds per-file limit ({max_file_bytes} bytes).",
+                                status=413,
+                                details={'path': rel, 'limit': max_file_bytes},
+                            )
+                        stream = tf.extractfile(member)
+                        if stream is None:
+                            raise HandoffError('invalid_bundle', f"Could not read untracked file '{rel}'.")
+                        staged_file = untracked_dir / rel
+                        actual_sha, actual_size = _read_bounded_stream(
+                            stream,
+                            staged_file,
+                            per_file_limit=max_file_bytes,
+                            remaining_total=max_bundle_bytes - extracted_untracked_total,
+                            label=rel,
                         )
-                    if rel in seen_untracked:
-                        raise HandoffError('invalid_bundle', f"Duplicate untracked file '{rel}' in archive.")
-                    if not secrets_permitted and match_secret_path(rel):
-                        raise HandoffError(
-                            'unsafe_path',
-                            f"Sensitive file '{rel}' is not permitted unless include_secrets is enabled.",
-                            details={'path': rel, 'kind': 'secret'},
-                        )
-                    expected_entry = manifest_untracked.get(rel)
-                    if expected_entry is None:
-                        raise HandoffError(
-                            'invalid_bundle',
-                            f"Untracked archive contains undeclared file '{rel}'.",
-                            details={'path': rel},
-                        )
-                    if member.size < 0 or member.size > max_file_bytes:
-                        raise HandoffError(
-                            'file_too_large',
-                            f"Untracked file '{rel}' exceeds per-file limit ({max_file_bytes} bytes).",
-                            status=413,
-                            details={'path': rel, 'limit': max_file_bytes},
-                        )
-                    stream = tf.extractfile(member)
-                    if stream is None:
-                        raise HandoffError('invalid_bundle', f"Could not read untracked file '{rel}'.")
-                    staged_file = untracked_dir / rel
-                    actual_sha, actual_size = _read_bounded_stream(
-                        stream,
-                        staged_file,
-                        per_file_limit=max_file_bytes,
-                        remaining_total=max_bundle_bytes - extracted_untracked_total,
-                        label=rel,
-                    )
-                    extracted_untracked_total += actual_size
-                    exp_size = expected_entry.get('size')
-                    exp_sha = str(expected_entry.get('sha256') or '').lower()
-                    if not isinstance(exp_size, int) or isinstance(exp_size, bool) or exp_size != actual_size:
-                        raise HandoffError(
-                            'checksum_mismatch',
-                            f"Size mismatch for untracked file '{rel}'.",
-                            details={'path': rel, 'expected': exp_size, 'actual': actual_size},
-                        )
-                    if not exp_sha or not hmac.compare_digest(actual_sha, exp_sha):
-                        raise HandoffError(
-                            'checksum_mismatch',
-                            f"SHA-256 checksum mismatch for untracked file '{rel}'.",
-                            details={'path': rel, 'expected': exp_sha, 'actual': actual_sha},
-                        )
-                    seen_untracked.add(rel)
+                        extracted_untracked_total += actual_size
+                        exp_size = expected_entry.get('size')
+                        exp_sha = str(expected_entry.get('sha256') or '').lower()
+                        if not isinstance(exp_size, int) or isinstance(exp_size, bool) or exp_size != actual_size:
+                            raise HandoffError(
+                                'checksum_mismatch',
+                                f"Size mismatch for untracked file '{rel}'.",
+                                details={'path': rel, 'expected': exp_size, 'actual': actual_size},
+                            )
+                        if not exp_sha or not hmac.compare_digest(actual_sha, exp_sha):
+                            raise HandoffError(
+                                'checksum_mismatch',
+                                f"SHA-256 checksum mismatch for untracked file '{rel}'.",
+                                details={'path': rel, 'expected': exp_sha, 'actual': actual_sha},
+                            )
+                        seen_untracked.add(rel)
         except HandoffError:
             raise
-        except (tarfile.TarError, OSError, EOFError) as exc:
+        except (tarfile.TarError, OSError, EOFError, zlib.error) as exc:
             raise HandoffError('invalid_bundle', f'Could not read untracked archive: {exc}') from None
         if seen_untracked != set(manifest_untracked):
             missing = sorted(set(manifest_untracked) - seen_untracked)
@@ -1951,10 +2021,20 @@ def _path_exists_lstat(path: Path) -> bool:
     try:
         os.lstat(path)
         return True
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
     except OSError:
         return True
+
+
+def _non_dir_exists_lstat(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return not stat.S_ISDIR(st.st_mode)
 
 
 def _assert_no_path_collisions(
@@ -1962,14 +2042,24 @@ def _assert_no_path_collisions(
     rel_paths: Iterable[str],
     *,
     label: str = 'Incoming file',
+    tracked_in_head: set[str] | None = None,
+    deleted_tracked_paths: set[str] | None = None,
 ) -> None:
-    """Ensure none of ``rel_paths`` exist in ``target_root`` (including gitignored files) or traverse a symlink."""
+    """Ensure none of ``rel_paths`` collide with pre-existing files in ``target_root`` or traverse a symlink.
+
+    When ``tracked_in_head`` and ``deleted_tracked_paths`` are provided, legitimate tracked
+    file<->directory replacements (where the replaced tracked file or all tracked files under a
+    directory without any untracked/ignored siblings are deleted before/with this step) are allowed.
+    """
     root_real = os.path.realpath(os.fspath(target_root))
     for rel in rel_paths:
         parsed = validate_rel_path(rel)
         cur = target_root
+        ancestor_parts: list[str] = []
+        parent_replaced = False
         for part in parsed.parts[:-1]:
             cur = cur / part
+            ancestor_parts.append(part)
             try:
                 st = os.lstat(cur)
             except FileNotFoundError:
@@ -1981,21 +2071,57 @@ def _assert_no_path_collisions(
                 raise HandoffError('unsafe_path', f"Target directory for '{rel}' traverses a symlink.",
                                    details={'path': rel})
             if not stat.S_ISDIR(st.st_mode):
+                ancestor_rel = '/'.join(ancestor_parts)
+                if (
+                    tracked_in_head is not None
+                    and deleted_tracked_paths is not None
+                    and ancestor_rel in tracked_in_head
+                    and ancestor_rel in deleted_tracked_paths
+                ):
+                    parent_replaced = True
+                    break
                 raise HandoffError('untracked_conflict', f"Target path '{rel}' conflicts with an existing file.",
                                    status=409, details={'path': rel})
         dest = target_root / parsed
-        try:
-            os.lstat(dest)
-            raise HandoffError(
-                'untracked_conflict',
-                f"{label} '{rel}' already exists in the target checkout; refusing to overwrite.",
-                status=409,
-                details={'path': rel},
-            )
-        except FileNotFoundError:
-            pass
+        if not parent_replaced:
+            try:
+                dest_st: os.stat_result | None = os.lstat(dest)
+            except FileNotFoundError:
+                dest_st = None
+            except OSError as exc:
+                raise HandoffError('unsafe_path', f"Cannot inspect target path '{rel}': {exc}",
+                                   details={'path': rel}) from None
+            if dest_st is not None:
+                allow_dir_replacement = False
+                if (
+                    stat.S_ISDIR(dest_st.st_mode)
+                    and tracked_in_head is not None
+                    and deleted_tracked_paths is not None
+                ):
+                    prefix = f'{rel}/'
+                    tracked_under = {p for p in tracked_in_head if p.startswith(prefix)}
+                    if tracked_under and tracked_under <= deleted_tracked_paths:
+                        others = _git_bytes(
+                            [
+                                '--literal-pathspecs',
+                                '-c', 'core.quotePath=false',
+                                'ls-files', '--others', '-z', '--', rel,
+                            ],
+                            target_root,
+                        )
+                        if others.returncode != 0:
+                            raise HandoffError('git_failed', f"Failed to inspect target directory '{rel}'.")
+                        if not _parse_nul_paths(others.stdout):
+                            allow_dir_replacement = True
+                if not allow_dir_replacement:
+                    raise HandoffError(
+                        'untracked_conflict',
+                        f"{label} '{rel}' already exists in the target checkout; refusing to overwrite.",
+                        status=409,
+                        details={'path': rel},
+                    )
         existing_ancestor = dest.parent
-        while not existing_ancestor.exists() and existing_ancestor != target_root:
+        while not _path_exists_lstat(existing_ancestor) and existing_ancestor != target_root:
             existing_ancestor = existing_ancestor.parent
         anc_real = os.path.realpath(os.fspath(existing_ancestor))
         if anc_real != root_real and not anc_real.startswith(root_real + os.sep):
@@ -2065,13 +2191,28 @@ def _copy_verified_untracked(
             os.chmod(dest, mode)
 
 
-def _remove_empty_parents(path: Path, stop_at: Path) -> None:
+def _remove_empty_parents(
+    path: Path,
+    stop_at: Path,
+    *,
+    preserve_dirs: set[Path] | None = None,
+) -> None:
     cur = path.parent
     stop_real = os.path.realpath(os.fspath(stop_at))
-    while os.path.realpath(os.fspath(cur)) != stop_real:
+    preserve_reals = (
+        {os.path.realpath(os.fspath(d)) for d in preserve_dirs}
+        if preserve_dirs
+        else set()
+    )
+    while True:
+        cur_real = os.path.realpath(os.fspath(cur))
+        if cur_real == stop_real or cur_real in preserve_reals:
+            break
         try:
             cur.rmdir()
         except OSError:
+            break
+        if cur.parent == cur:
             break
         cur = cur.parent
 
@@ -2090,6 +2231,7 @@ def _rollback_target(
     created_by_patches: list[str],
     patches_applied: bool,
     branch_changed: bool,
+    preexisting_patch_dirs: set[Path] | None = None,
 ) -> tuple[bool, list[str]]:
     """Restore a previously clean target repo back to its exact pre-apply state without ``git reset --hard``."""
     failures: list[str] = []
@@ -2119,8 +2261,15 @@ def _rollback_target(
             dpath.rmdir()
 
     # 2. Undo applied patches cleanly (without git reset --hard).
-    # Unlink only files newly created in target_root during Phase 4 before restoring HEAD.
+    # Reset the index to HEAD first (without touching the working tree) so
+    # git restore --worktree will not rmdir pre-existing empty directories that
+    # held newly staged files. Then unlink only files newly created in
+    # target_root during Phase 4 before restoring tracked working-tree files.
     if patches_applied:
+        _run_step(
+            'git restore --staged',
+            ['-c', 'core.autocrlf=false', 'restore', '--staged', '--source=HEAD', '--', '.'],
+        )
         for rel in created_by_patches:
             try:
                 parsed = validate_rel_path(rel)
@@ -2133,10 +2282,10 @@ def _rollback_target(
                 pass
             except OSError as exc:
                 failures.append(f'unlink {rel}: {exc}')
-            _remove_empty_parents(target_file, target_root)
+            _remove_empty_parents(target_file, target_root, preserve_dirs=preexisting_patch_dirs)
         _run_step(
-            'git restore',
-            ['-c', 'core.autocrlf=false', 'restore', '--staged', '--worktree', '--source=HEAD', '--', '.'],
+            'git restore --worktree',
+            ['-c', 'core.autocrlf=false', 'restore', '--worktree', '--source=HEAD', '--', '.'],
         )
 
     # 3. Restore branch ref and checked-out branch
@@ -2155,8 +2304,14 @@ def _rollback_target(
                     f'git update-ref refs/heads/{branch}',
                     ['update-ref', f'refs/heads/{branch}', orig_target_branch_sha],
                 )
-            elif _branch_tip(target_root, branch) is not None:
-                _run_step(f'git branch -D {branch}', ['branch', '-D', branch])
+            else:
+                try:
+                    branch_tip = _branch_tip(target_root, branch)
+                except HandoffError as exc:
+                    failures.append(f'inspect branch {branch}: {exc.message}')
+                    branch_tip = None
+                if branch_tip is not None:
+                    _run_step(f'git branch -D {branch}', ['branch', '-D', branch])
 
     # 4. Clean up temporary bundle ref
     if temp_ref:
@@ -2393,14 +2548,36 @@ def _apply_verified_locked(
 
     # Verify NO incoming file (from commits, staged/unstaged patches, or untracked archive)
     # collides with any pre-existing file in target_root (including gitignored files!) before mutating anything.
-    untracked_rel_paths = {e['path'] for e in untracked_entries}
-    target_collision_candidates = sorted(
-        added_by_commits
-        | (added_by_staged - deleted_by_commits)
-        | (added_by_unstaged - deleted_by_commits - deleted_by_staged)
-        | (untracked_rel_paths - deleted_by_commits - deleted_by_staged)
+    tracked_head_raw = _git_bytes(
+        ['-c', 'core.quotePath=false', 'ls-tree', '-r', '--name-only', '-z', orig_head_sha],
+        stage_repo,
     )
-    _assert_no_path_collisions(target_root, target_collision_candidates, label='Incoming file')
+    if tracked_head_raw.returncode != 0:
+        raise HandoffError('git_failed', 'Failed to inspect tracked files in target HEAD.')
+    tracked_in_target_head = set(_parse_nul_paths(tracked_head_raw.stdout))
+    deleted_tracked_by_commits = deleted_by_commits & tracked_in_target_head
+    deleted_tracked_by_commits_or_staged = (deleted_by_commits | deleted_by_staged) & tracked_in_target_head
+
+    untracked_rel_paths = {e['path'] for e in untracked_entries}
+    _assert_no_path_collisions(
+        target_root,
+        sorted(added_by_commits),
+        label='Incoming file',
+        tracked_in_head=tracked_in_target_head,
+        deleted_tracked_paths=deleted_tracked_by_commits,
+    )
+    post_commit_candidates = sorted(
+        (added_by_staged - deleted_tracked_by_commits)
+        | (added_by_unstaged - deleted_tracked_by_commits_or_staged)
+        | (untracked_rel_paths - deleted_tracked_by_commits_or_staged)
+    )
+    _assert_no_path_collisions(
+        target_root,
+        post_commit_candidates,
+        label='Incoming file',
+        tracked_in_head=tracked_in_target_head,
+        deleted_tracked_paths=deleted_tracked_by_commits_or_staged,
+    )
 
     # Phase 4: Apply to target_root atomically with full rollback on any failure.
     handoff_id = str(manifest.get('handoff_id') or uuid.uuid4().hex)
@@ -2412,6 +2589,23 @@ def _apply_verified_locked(
     created_by_patches: set[str] = set()
     patches_applied = False
     branch_changed = False
+
+    # Snapshot parent directories of patch-added files that already exist before Phase 4
+    # so rollback never removes pre-existing empty directories on the receiver.
+    preexisting_patch_dirs: set[Path] = set()
+    for rel in added_by_staged | added_by_unstaged:
+        parsed_rel = validate_rel_path(rel)
+        cur_dir = target_root
+        for part in parsed_rel.parts[:-1]:
+            cur_dir = cur_dir / part
+            try:
+                dir_st = os.lstat(cur_dir)
+            except OSError:
+                break
+            if stat.S_ISDIR(dir_st.st_mode):
+                preexisting_patch_dirs.add(cur_dir)
+            else:
+                break
 
     try:
         # 4a. Load bundled commits into a temporary ref
@@ -2460,7 +2654,7 @@ def _apply_verified_locked(
                 for rel in sorted(added_by_staged)
             ]
             existed_before_staged = {
-                rel for rel, path in staged_candidates if _path_exists_lstat(path)
+                rel for rel, path in staged_candidates if _non_dir_exists_lstat(path)
             }
             patches_applied = True
             try:
@@ -2472,7 +2666,7 @@ def _apply_verified_locked(
                 )
             finally:
                 for rel, path in staged_candidates:
-                    if rel not in existed_before_staged and _path_exists_lstat(path):
+                    if rel not in existed_before_staged and _non_dir_exists_lstat(path):
                         created_by_patches.add(rel)
 
         # 4d. Apply unstaged tracked changes (working tree only)
@@ -2484,7 +2678,7 @@ def _apply_verified_locked(
                 for rel in sorted(added_by_unstaged)
             ]
             existed_before_unstaged = {
-                rel for rel, path in unstaged_candidates if _path_exists_lstat(path)
+                rel for rel, path in unstaged_candidates if _non_dir_exists_lstat(path)
             }
             patches_applied = True
             try:
@@ -2496,7 +2690,7 @@ def _apply_verified_locked(
                 )
             finally:
                 for rel, path in unstaged_candidates:
-                    if rel not in existed_before_unstaged and _path_exists_lstat(path):
+                    if rel not in existed_before_unstaged and _non_dir_exists_lstat(path):
                         created_by_patches.add(rel)
 
         # 4e. Copy verified untracked files exclusively
@@ -2513,7 +2707,16 @@ def _apply_verified_locked(
 
         # 4f. Clean up temp ref
         if temp_ref_created:
-            _git_bytes(['update-ref', '-d', temp_ref], target_root)
+            cleanup = _git_bytes(['update-ref', '-d', temp_ref], target_root)
+            if cleanup.returncode != 0:
+                detail = (cleanup.stderr or cleanup.stdout or b'').decode('utf-8', errors='replace').strip()[-300:]
+                logger.warning(
+                    'Failed to delete temporary handoff ref %s in %s (exit %d): %s',
+                    temp_ref,
+                    target_root,
+                    cleanup.returncode,
+                    detail or 'unknown error',
+                )
     except BaseException as exc:
         rollback_ok, rollback_failures = _rollback_target(
             target_root,
@@ -2528,6 +2731,7 @@ def _apply_verified_locked(
             created_by_patches=sorted(created_by_patches),
             patches_applied=patches_applied,
             branch_changed=branch_changed,
+            preexisting_patch_dirs=preexisting_patch_dirs,
         )
         if isinstance(exc, HandoffError):
             exc.details['rolled_back'] = rollback_ok

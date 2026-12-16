@@ -4,9 +4,12 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import os
 import subprocess
+import sys
 import tarfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -1266,6 +1269,299 @@ def test_match_secret_path_expanded_patterns_match(secret_path):
 ])
 def test_match_secret_path_expanded_patterns_do_not_false_positive(safe_path):
     assert git_handoff.match_secret_path(safe_path) is None
+
+
+# ---------------------------------------------------------------------------
+# 8c. Final audit regression tests (file<->dir replacements, PAX gzip bomb,
+#     pre-existing empty dirs on rollback, stalled git timeout, temp-ref edges)
+# ---------------------------------------------------------------------------
+
+
+def test_file_to_directory_replacement_in_commit_applies_cleanly(tmp_path):
+    """S1: commit `git rm old.txt` + add `old.txt/inner` applies cleanly."""
+    _, sender, target = _clone_pair(tmp_path)
+    _git(sender, 'rm', 'old.txt')
+    (sender / 'old.txt').mkdir()
+    (sender / 'old.txt' / 'inner').write_text('from commit\n', encoding='utf-8')
+    _git(sender, 'add', 'old.txt/inner')
+    _git(sender, 'commit', '-m', 'Replace old.txt file with directory')
+
+    built = git_handoff.build_bundle(sender, tmp_path / 's1.tar')
+    res = git_handoff.apply_bundle(built.path, target, expected_sha256=built.archive_sha256)
+    assert res['ok'] is True
+    assert (target / 'old.txt').is_dir()
+    assert (target / 'old.txt' / 'inner').read_text(encoding='utf-8') == 'from commit\n'
+    assert _git(target, 'status', '--porcelain=v1', '-uall') == ''
+
+
+def test_file_to_directory_replacement_staged_applies_cleanly(tmp_path):
+    """S1b: staged `git rm old.txt` + add `old.txt/inner` applies cleanly."""
+    _, sender, target = _clone_pair(tmp_path)
+    _git(sender, 'rm', 'old.txt')
+    (sender / 'old.txt').mkdir()
+    (sender / 'old.txt' / 'inner').write_text('from staged\n', encoding='utf-8')
+    _git(sender, 'add', 'old.txt/inner')
+
+    built = git_handoff.build_bundle(sender, tmp_path / 's1b.tar')
+    res = git_handoff.apply_bundle(built.path, target, expected_sha256=built.archive_sha256)
+    assert res['ok'] is True
+    assert (target / 'old.txt').is_dir()
+    assert (target / 'old.txt' / 'inner').read_text(encoding='utf-8') == 'from staged\n'
+    staged_status = _git(target, 'diff', '--cached', '--no-renames', '--name-status')
+    assert 'D\told.txt' in staged_status
+    assert 'A\told.txt/inner' in staged_status
+
+
+def test_directory_to_file_replacement_in_commit_applies_cleanly(tmp_path):
+    """S6: commit replacing tracked dir `d/` (`d/f`) with file `d` applies cleanly."""
+    _, sender, target = _clone_pair(tmp_path)
+    (sender / 'd').mkdir()
+    (sender / 'd' / 'f').write_text('inside dir\n', encoding='utf-8')
+    _git(sender, 'add', 'd/f')
+    _git(sender, 'commit', '-m', 'Add tracked directory d/')
+    _git(sender, 'push', 'origin', 'main')
+    _git(target, 'pull', '--ff-only')
+
+    _git(sender, 'rm', 'd/f')
+    if (sender / 'd').is_dir():
+        (sender / 'd').rmdir()
+    (sender / 'd').write_text('now a file\n', encoding='utf-8')
+    _git(sender, 'add', 'd')
+    _git(sender, 'commit', '-m', 'Replace d/ with file d')
+
+    built = git_handoff.build_bundle(sender, tmp_path / 's6.tar')
+    res = git_handoff.apply_bundle(built.path, target, expected_sha256=built.archive_sha256)
+    assert res['ok'] is True
+    assert (target / 'd').is_file()
+    assert (target / 'd').read_text(encoding='utf-8') == 'now a file\n'
+    assert _git(target, 'status', '--porcelain=v1', '-uall') == ''
+
+
+def test_directory_to_file_replacement_refused_when_ignored_file_inside(tmp_path):
+    """S6-ignored: dir->file replacement refused when receiver has ignored file inside `d/`."""
+    _, sender, target = _clone_pair(tmp_path)
+    (sender / 'd').mkdir()
+    (sender / 'd' / 'f').write_text('inside dir\n', encoding='utf-8')
+    _git(sender, 'add', 'd/f')
+    _git(sender, 'commit', '-m', 'Add tracked directory d/')
+    _git(sender, 'push', 'origin', 'main')
+    _git(target, 'pull', '--ff-only')
+    orig_target_head = _git(target, 'rev-parse', 'HEAD')
+
+    # Receiver has an ignored file inside d/
+    (target / 'd' / 'secret.ignored').write_text('DO NOT LOSE\n', encoding='utf-8')
+
+    # Sender replaces d/ with file d
+    _git(sender, 'rm', 'd/f')
+    if (sender / 'd').is_dir():
+        (sender / 'd').rmdir()
+    (sender / 'd').write_text('replacement file\n', encoding='utf-8')
+    _git(sender, 'add', 'd')
+    _git(sender, 'commit', '-m', 'Replace d/ with file d')
+    built = git_handoff.build_bundle(sender, tmp_path / 's6_ignored.tar')
+
+    with pytest.raises(git_handoff.HandoffError) as exc:
+        git_handoff.apply_bundle(built.path, target, expected_sha256=built.archive_sha256)
+    assert exc.value.code == 'untracked_conflict'
+    assert exc.value.status == 409
+    assert (target / 'd').is_dir()
+    assert (target / 'd' / 'secret.ignored').read_text(encoding='utf-8') == 'DO NOT LOSE\n'
+    assert (target / 'd' / 'f').read_text(encoding='utf-8') == 'inside dir\n'
+    assert _git(target, 'rev-parse', 'HEAD') == orig_target_head
+
+
+def test_ignored_file_parent_collision_still_refused_and_preserved(tmp_path):
+    """Receiver has ignored file `cache`; incoming commit adds `cache/x` -> refused & preserved."""
+    _, sender, target = _clone_pair(tmp_path)
+    (sender / '.gitignore').write_text('*.ignored\nbuild/\ncache\n', encoding='utf-8')
+    _git(sender, 'add', '.gitignore')
+    _git(sender, 'commit', '-m', 'Ignore cache')
+    _git(sender, 'push', 'origin', 'main')
+    _git(target, 'pull', '--ff-only')
+    orig_target_head = _git(target, 'rev-parse', 'HEAD')
+
+    (target / 'cache').write_text('LOCAL IGNORED CACHE\n', encoding='utf-8')
+
+    (sender / 'cache').mkdir()
+    (sender / 'cache' / 'x').write_text('tracked child\n', encoding='utf-8')
+    _git(sender, 'add', '-f', 'cache/x')
+    _git(sender, 'commit', '-m', 'Add cache/x')
+    built = git_handoff.build_bundle(sender, tmp_path / 'cache_parent.tar')
+
+    with pytest.raises(git_handoff.HandoffError) as exc:
+        git_handoff.apply_bundle(built.path, target, expected_sha256=built.archive_sha256)
+    assert exc.value.code == 'untracked_conflict'
+    assert exc.value.status == 409
+    assert (target / 'cache').is_file()
+    assert (target / 'cache').read_text(encoding='utf-8') == 'LOCAL IGNORED CACHE\n'
+    assert _git(target, 'rev-parse', 'HEAD') == orig_target_head
+
+
+def test_pax_header_gzip_bomb_rejected_promptly(tmp_path):
+    """A tiny .tar.gz with a massive PAX header exceeding the decompressed cap is rejected immediately."""
+    _, sender, _ = _clone_pair(tmp_path)
+    (sender / 'good.txt').write_text('ok\n', encoding='utf-8')
+    built = git_handoff.build_bundle(sender, tmp_path / 'base_pax.tar')
+
+    # Build a small compressed tar.gz containing a 12 MiB PAX header (compresses to ~15 KiB)
+    pax_bomb = tmp_path / 'pax_bomb.tar.gz'
+    with tarfile.open(pax_bomb, 'w:gz', format=tarfile.PAX_FORMAT) as tf:
+        info = tarfile.TarInfo(name='good.txt')
+        info.pax_headers = {'comment': 'A' * (12 * 1024 * 1024)}
+        data = b'ok\n'
+        info.size = len(data)
+        info.mode = 0o644
+        tf.addfile(info, io.BytesIO(data))
+
+    raw = pax_bomb.read_bytes()
+    assert len(raw) < 64 * 1024  # Tiny compressed archive, huge decompressed PAX header
+    manifest = json.loads(json.dumps(built.manifest))
+    manifest['components']['untracked_archive'] = {
+        'filename': 'untracked.tar.gz',
+        'size': len(raw),
+        'sha256': hashlib.sha256(raw).hexdigest(),
+    }
+    crafted = tmp_path / 'pax_bomb_bundle.tar'
+    _rewrite_outer_bundle(built.path, crafted, mutate_files={'untracked.tar.gz': raw}, mutate_manifest=manifest)
+
+    t0 = time.monotonic()
+    with pytest.raises(git_handoff.HandoffError) as exc:
+        git_handoff.verify_bundle(crafted, tmp_path / 'out_pax_bomb', max_bundle_bytes=128 * 1024)
+    elapsed = time.monotonic() - t0
+    assert exc.value.code == 'bundle_too_large'
+    assert exc.value.status == 413
+    assert elapsed < 2.0
+
+
+def test_rollback_preserves_preexisting_empty_directory(tmp_path):
+    """Rollback removes patch-created files and newly created subdirs, never pre-existing empty dirs."""
+    _, sender, target = _clone_pair(tmp_path)
+    # Pre-existing empty directory on receiver
+    (target / 'newdir').mkdir()
+
+    # Sender stages files inside newdir/ (direct child and deeper new subdir) plus an unstaged change
+    (sender / 'newdir' / 'sub').mkdir(parents=True)
+    (sender / 'newdir' / 'x').write_text('staged x\n', encoding='utf-8')
+    (sender / 'newdir' / 'sub' / 'y').write_text('staged y\n', encoding='utf-8')
+    _git(sender, 'add', 'newdir/x', 'newdir/sub/y')
+    (sender / 'app.py').write_text('def hello():\n    return "v2"\n', encoding='utf-8')
+
+    built = git_handoff.build_bundle(sender, tmp_path / 'empty_dir_rb.tar')
+
+    def fail_at_unstaged(step: str) -> None:
+        if step == 'unstaged':
+            raise RuntimeError('injected failure at unstaged step')
+
+    with pytest.raises(git_handoff.HandoffError) as exc:
+        git_handoff.apply_bundle(
+            built.path,
+            target,
+            expected_sha256=built.archive_sha256,
+            _on_apply_step=fail_at_unstaged,
+        )
+    assert exc.value.details.get('rolled_back') is True
+    assert not (target / 'newdir' / 'x').exists()
+    assert not (target / 'newdir' / 'sub').exists()
+    assert (target / 'newdir').is_dir()
+    assert _git(target, 'status', '--porcelain=v1', '-uall') == ''
+
+
+def test_git_bytes_bounded_stalled_process_times_out_promptly(tmp_path, monkeypatch):
+    """A stalled subprocess with no output (or partial output then stall) hits timeout promptly."""
+    monkeypatch.setattr(git_handoff.shutil, 'which', lambda _name: sys.executable)
+
+    # Case 1: immediate stall before producing any output
+    t0 = time.monotonic()
+    with pytest.raises(git_handoff.HandoffError) as exc1:
+        git_handoff._git_bytes_bounded(  # noqa: SLF001
+            ['-c', 'import time; time.sleep(30)'],
+            tmp_path,
+            max_bytes=4096,
+            label='stalled diff',
+            timeout=0.3,
+        )
+    elapsed1 = time.monotonic() - t0
+    assert exc1.value.code == 'git_failed'
+    assert exc1.value.status == 504
+    assert 'timed out' in exc1.value.message
+    assert elapsed1 < 2.0
+
+    # Case 2: partial output then stall
+    t1 = time.monotonic()
+    with pytest.raises(git_handoff.HandoffError) as exc2:
+        git_handoff._git_bytes_bounded(  # noqa: SLF001
+            ['-c', 'import sys, time; sys.stdout.buffer.write(b"partial"); sys.stdout.buffer.flush(); time.sleep(30)'],
+            tmp_path,
+            max_bytes=4096,
+            label='stalled diff 2',
+            timeout=0.3,
+        )
+    elapsed2 = time.monotonic() - t1
+    assert exc2.value.code == 'git_failed'
+    assert exc2.value.status == 504
+    assert 'timed out' in exc2.value.message
+    assert elapsed2 < 2.0
+
+
+def test_rollback_branch_tip_error_still_deletes_temp_ref_and_phase4f_warns(tmp_path, monkeypatch, caplog):
+    """NIT edge cases: _branch_tip raising HandoffError during rollback still cleans temp_ref; Phase 4f logs warning."""
+    _, sender, target = _clone_pair(tmp_path)
+    orig_head = _git(target, 'rev-parse', 'HEAD')
+    temp_ref = 'refs/handoff-tmp/testcleanup'
+    _git(target, 'update-ref', temp_ref, orig_head)
+
+    def boom_branch_tip(_root: Path, _branch: str) -> str | None:
+        raise git_handoff.HandoffError('git_failed', 'simulated rev-parse timeout', status=504)
+
+    monkeypatch.setattr(git_handoff, '_branch_tip', boom_branch_tip)
+    ok, failures = git_handoff._rollback_target(  # noqa: SLF001
+        target,
+        orig_branch='main',
+        orig_head_sha=orig_head,
+        branch='feature/created-branch',
+        orig_target_branch_exists=False,
+        orig_target_branch_sha=None,
+        temp_ref=temp_ref,
+        copied_untracked=[],
+        created_dirs=[],
+        created_by_patches=[],
+        patches_applied=False,
+        branch_changed=True,
+    )
+    assert ok is False
+    assert any('inspect branch feature/created-branch' in f for f in failures)
+    # Temp ref MUST still have been deleted despite _branch_tip raising
+    check_ref = subprocess.run(
+        ['git', 'show-ref', '--verify', '--quiet', temp_ref],
+        cwd=str(target),
+        check=False,
+    )
+    assert check_ref.returncode != 0
+
+    # Phase 4f: non-zero exit on temp_ref cleanup logs warning without failing the apply
+    monkeypatch.undo()
+    (sender / 'commit_only.txt').write_text('hello\n', encoding='utf-8')
+    _git(sender, 'add', 'commit_only.txt')
+    _git(sender, 'commit', '-m', 'Add commit_only.txt')
+    built = git_handoff.build_bundle(sender, tmp_path / 'phase4f.tar')
+
+    orig_git_bytes = git_handoff._git_bytes  # noqa: SLF001
+
+    def fail_temp_ref_delete(args, cwd, *, timeout=git_handoff.GIT_TIMEOUT):
+        if len(args) >= 3 and args[0] == 'update-ref' and args[1] == '-d' and args[2].startswith('refs/handoff-tmp/'):
+            return subprocess.CompletedProcess(
+                args=['git', *args],
+                returncode=1,
+                stdout=b'',
+                stderr=b'cannot lock ref',
+            )
+        return orig_git_bytes(args, cwd, timeout=timeout)
+
+    monkeypatch.setattr(git_handoff, '_git_bytes', fail_temp_ref_delete)
+    with caplog.at_level(logging.WARNING, logger='cognitrix.devices'):
+        res = git_handoff.apply_bundle(built.path, target, expected_sha256=built.archive_sha256)
+    assert res['ok'] is True
+    assert any('refs/handoff-tmp/' in rec.getMessage() and 'cannot lock ref' in rec.getMessage() for rec in caplog.records)
 
 
 # ---------------------------------------------------------------------------
