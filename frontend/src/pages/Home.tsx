@@ -51,6 +51,7 @@ import { insertTranscript } from '@/lib/voice';
 import FolderChips from '@/components/FolderChips';
 import ComposerMenu from '@/components/ComposerMenu';
 import AutoApproveConfirm from '@/components/AutoApproveConfirm';
+import ContinueOnDeviceDialog from '@/components/ContinueOnDeviceDialog';
 import { useAutoApprove } from '@/lib/autoApprove';
 import { SwarmCard } from '@/components/SwarmCard';
 import { useChatSwarms } from '@/lib/swarms';
@@ -1141,6 +1142,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   }, []);
   useEffect(() => { refreshGroup(); }, [refreshGroup]);
   const inDeviceGroup = groupDevices.length > 0;
+  const hasOtherGroupDevices = groupDevices.some((d) => !d.this && !d.removed_at);
+  const [handoffOpen, setHandoffOpen] = useState(false);
+  useEffect(() => {
+    setHandoffOpen(false);
+  }, [activeSessionId, incognito]);
   const [draftRunsOn, setDraftRunsOn] = useState<string | null>(null);
   const [savedRunsOn, setSavedRunsOn] = useState<{ sid: string; view: RunsOn } | null>(null);
   const [savingRunsOn, setSavingRunsOn] = useState<string | null>(null);
@@ -4255,6 +4261,19 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             >
               <svg aria-hidden width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9" /><path d="M8.5 14.5c1 1 2.2 1.5 3.5 1.5s2.5-.5 3.5-1.5" /><path d="M9 9.5h.01M15 9.5h.01" /></svg>
             </button>
+            {activeSessionId && !incognito && !picking && hasOtherGroupDevices && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => { refreshGroup(); setHandoffOpen(true); }}
+                aria-label={tr('ui.handoff.continueOnAnotherMachine')}
+                title={tr('ui.handoff.continueOnAnotherMachine')}
+                className="inline-flex h-11 min-w-11 flex-none items-center justify-center gap-1.5 rounded-lg px-2.5 text-[12.5px] text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg disabled:cursor-not-allowed disabled:opacity-50 md:h-9 md:min-w-9"
+              >
+                <svg aria-hidden width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="2" y="4" width="12" height="9" rx="1.5" /><path d="M5 17h6" /><path d="M16 11h6m0 0-2.5-2.5M22 11l-2.5 2.5" /><rect x="14" y="15" width="8" height="5" rx="1" /></svg>
+                <span className="hidden whitespace-nowrap lg:inline">{tr('ui.handoff.continueOn')}</span>
+              </button>
+            )}
             {!picking && (
               <button
                 type="button"
@@ -4618,6 +4637,21 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             }}
           />
         </aside>
+      )}
+      {handoffOpen && activeSessionId && !incognito && (
+        <ContinueOnDeviceDialog
+          sessionId={activeSessionId}
+          devices={groupDevices}
+          onClose={() => setHandoffOpen(false)}
+          onTransferred={(res) => {
+            if (res.thread_switched) {
+              const sid = activeSessionId;
+              devicesApi.runsOn(sid).then((view) => {
+                if (activeRef.current === sid) setSavedRunsOn({ sid, view });
+              }).catch(() => {});
+            }
+          }}
+        />
       )}
       <SelectionReply onReply={addQuote} />
     </div>
