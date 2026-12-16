@@ -35,6 +35,7 @@ logger = logging.getLogger('cognitrix.devices')
 
 MAX_PATH = 4096
 APPLY_TIMEOUT_S = 300.0
+BUNDLE_OFFER_TTL_S = APPLY_TIMEOUT_S
 INSPECT_TIMEOUT_S = 30.0
 _MAX_DISCOVERED_DIRS = 64
 _MAX_TRANSFERS = 100
@@ -346,13 +347,20 @@ async def _discover_receiver_candidates(
 
 @op('git_handoff_bundle')
 async def _op_git_handoff_bundle(peer: str, args: dict[str, Any], send) -> dict[str, Any]:
-    """Stream an offered transfer bundle to the authorized target peer."""
+    """Stream an offered transfer bundle to the authorized target peer (strictly single-use)."""
     _require_group_peer(peer)
     token = _text_arg(args, 'token', limit=128)
     offered = _OFFERED_BUNDLES.get(token)
     if offered is None or offered[0] != peer:
         raise CallError('missing', 'That transfer bundle is no longer offered.')
-    _, path, limit, _ = offered
+    _, path, limit, created = offered
+    if time.monotonic() - created > BUNDLE_OFFER_TTL_S:
+        _OFFERED_BUNDLES.pop(token, None)
+        raise CallError('missing', 'That transfer bundle offer has expired.')
+    consumed = _OFFERED_BUNDLES.pop(token, None)
+    if consumed is None or consumed[0] != peer:
+        raise CallError('missing', 'That transfer bundle is no longer offered.')
+    _, path, limit, _ = consumed
     return await files.send_file(path, send, limit)
 
 

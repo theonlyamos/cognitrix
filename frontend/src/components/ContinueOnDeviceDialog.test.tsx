@@ -268,4 +268,52 @@ describe('ContinueOnDeviceDialog', () => {
     await userEvent.click(btn);
     expect(await screen.findByText('Target branch has diverged.')).toBeInTheDocument();
   });
+
+  it('surfaces stash_note warning when stash_on_sender was requested but stashing failed', async () => {
+    apiGet.mockResolvedValue({ data: makeInspect() });
+    const completedWithStashErr: HandoffTransfer = {
+      id: 'h-stash-fail',
+      session_id: 'chat-1',
+      source_device: 'laptop',
+      target_device: 'desktop',
+      target_device_name: 'Workstation',
+      source_path: '/Users/me/app',
+      target_path: '/home/me/app',
+      status: 'completed',
+      stage: 'completed',
+      created_at: '2026-12-16T14:00:00Z',
+      completed_at: '2026-12-16T14:00:02Z',
+      include_secrets: false,
+      stash_on_sender: true,
+      switch_thread: true,
+      excluded_secrets: [],
+      applied: {
+        ok: true,
+        target_path: '/home/me/app',
+        branch: 'feature/handoff',
+        head_sha: 'b'.repeat(40),
+        commit_count: 1,
+        staged_count: 1,
+        unstaged_count: 0,
+        untracked_count: 0,
+      },
+      stashed: false,
+      stash_ref: '',
+      stash_note: 'Could not stash sender changes: index.lock exists',
+      thread_switched: true,
+      error_code: '',
+      error: '',
+    };
+    apiPost.mockResolvedValue({ data: completedWithStashErr });
+
+    render(<ContinueOnDeviceDialog sessionId="chat-1" devices={DEVICES} onClose={vi.fn()} />);
+    await screen.findByText('Branch: feature/handoff');
+    await userEvent.click(screen.getByLabelText(/Stash uncommitted changes here after transfer succeeds/));
+    await userEvent.click(screen.getByRole('button', { name: 'Transfer to Workstation' }));
+
+    expect(await screen.findByText('Ready to continue on Workstation')).toBeInTheDocument();
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent('Local changes stayed on this machine: Could not stash sender changes: index.lock exists');
+    expect(screen.queryByText(/Local changes stashed as/)).not.toBeInTheDocument();
+  });
 });

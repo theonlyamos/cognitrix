@@ -874,6 +874,400 @@ async def test_bundle_offer_rejects_unauthorized_peer(paired, tmp_path, monkeypa
         assert exc.value.code == 'missing'
 
 
+async def test_bundle_offer_is_single_use_and_expires(paired, tmp_path, monkeypatch):
+    sa, sb = paired
+    monkeypatch.setattr(service_module, '_service', sa)
+    bundle = tmp_path / 'once.tar'
+    bundle.write_bytes(b'payload')
+    target_id = sb.home.identity().id
+
+    # First authorized fetch succeeds; second fetch with same token fails.
+    with handoff.offer_bundle(target_id, bundle, 1024) as token:
+        send = AsyncMock()
+        res = await calls.OPS['git_handoff_bundle'](target_id, {'token': token}, send)
+        assert res == {'size': len(b'payload')}
+        assert token not in handoff._OFFERED_BUNDLES  # noqa: SLF001
+
+        with pytest.raises(calls.CallError) as second:
+            await calls.OPS['git_handoff_bundle'](target_id, {'token': token}, AsyncMock())
+        assert second.value.code == 'missing'
+
+    # Expired offer is rejected and evicted.
+    with handoff.offer_bundle(target_id, bundle, 1024) as expired_token:
+        dev, path, limit, created = handoff._OFFERED_BUNDLES[expired_token]  # noqa: SLF001
+        handoff._OFFERED_BUNDLES[expired_token] = (  # noqa: SLF001
+            dev, path, limit, created - handoff.BUNDLE_OFFER_TTL_S - 1.0,
+        )
+        with pytest.raises(calls.CallError) as expired:
+            await calls.OPS['git_handoff_bundle'](target_id, {'token': expired_token}, AsyncMock())
+        assert expired.value.code == 'missing'
+        assert expired_token not in handoff._OFFERED_BUNDLES  # noqa: SLF001
+
+
+# ---------------------------------------------------------------------------
+# 8b. Regression tests for review findings (ignored collisions, tar bombs,
+#     rollback exit codes, bounded tracked diffs, literal stash, secret patterns)
+# ---------------------------------------------------------------------------
+
+
+def test_repro1_ignored_file_preserved_on_patch_conflict_and_rollback(tmp_path):
+    _, sender, target = _clone_pair(tmp_path)
+    # Ignore local.cfg in both repos via tracked .gitignore
+    (sender / '.gitignore').write_text('*.ignored\nbuild/\nlocal.cfg\n', encoding='utf-8')
+    _git(sender, 'add', '.gitignore')
+    _git(sender, 'commit', '-m', 'Ignore local.cfg')
+    _git(sender, 'push', 'origin', 'main')
+    _git(target, 'pull', '--ff-only')
+
+    # Sender force-adds local.cfg (staged patch) alongside another staged file
+    (sender / 'local.cfg').write_text('sender staged\n', encoding='utf-8')
+    (sender / 'newly_added.txt').write_text('new file\n', encoding='utf-8')
+    _git(sender, 'add', '-f', 'local.cfg')
+    _git(sender, 'add', 'newly_added.txt')
+    built = git_handoff.build_bundle(sender, tmp_path / 'repro1.tar')
+
+    # Case A: Receiver already has ignored local.cfg -> refused before Phase 4 with untracked_conflict
+    (target / 'local.cfg').write_text('PRECIOUS RECEIVER DATA\n', encoding='utf-8')
+    with pytest.raises(git_handoff.HandoffError) as exc:
+        git_handoff.apply_bundle(built.path, target, expected_sha256=built.archive_sha256)
+    assert exc.value.code == 'untracked_conflict'
+    assert exc.value.status == 409
+    assert (target / 'local.cfg').read_text(encoding='utf-8') == 'PRECIOUS RECEIVER DATA\n'
+    assert not (target / 'newly_added.txt').exists()
+    assert _git(target, 'status', '--porcelain=v1', '-uall') == ''
+
+    # Case B: Even if ignored local.cfg appears after pre-check (TOCTOU race right before staged apply),
+    # failed apply + rollback MUST preserve receiver's local.cfg because Phase 4 only tracks files it created.
+    (target / 'local.cfg').unlink()
+
+    def race_create_ignored_file(step: str) -> None:
+        if step == 'staged':
+            (target / 'local.cfg').write_text('PRECIOUS RECEIVER DATA\n', encoding='utf-8')
+
+    with pytest.raises(git_handoff.HandoffError) as race_exc:
+        git_handoff.apply_bundle(
+            built.path,
+            target,
+            expected_sha256=built.archive_sha256,
+            _on_apply_step=race_create_ignored_file,
+        )
+    assert race_exc.value.details.get('rolled_back') is True
+    assert (target / 'local.cfg').exists()
+    assert (target / 'local.cfg').read_text(encoding='utf-8') == 'PRECIOUS RECEIVER DATA\n'
+    assert not (target / 'newly_added.txt').exists()
+    assert _git(target, 'status', '--porcelain=v1', '-uall') == ''
+
+    # Case C: Unstaged patch adding ignored file (via git add -N -f) also refused before mutating target
+    _git(sender, 'reset', 'HEAD', '--', 'local.cfg', 'newly_added.txt')
+    (sender / 'newly_added.txt').unlink()
+    _git(sender, 'add', '-N', '-f', 'local.cfg')
+    built_unstaged = git_handoff.build_bundle(sender, tmp_path / 'repro1_unstaged.tar')
+    with pytest.raises(git_handoff.HandoffError) as unstaged_exc:
+        git_handoff.apply_bundle(built_unstaged.path, target, expected_sha256=built_unstaged.archive_sha256)
+    assert unstaged_exc.value.code == 'untracked_conflict'
+    assert (target / 'local.cfg').read_text(encoding='utf-8') == 'PRECIOUS RECEIVER DATA\n'
+
+
+def test_repro2_incoming_commit_refuses_to_overwrite_ignored_file(tmp_path):
+    _, sender, target = _clone_pair(tmp_path)
+    (sender / '.gitignore').write_text('*.ignored\nbuild/\nlocal.cfg\n', encoding='utf-8')
+    _git(sender, 'add', '.gitignore')
+    _git(sender, 'commit', '-m', 'Ignore local.cfg')
+    _git(sender, 'push', 'origin', 'main')
+    _git(target, 'pull', '--ff-only')
+    orig_target_head = _git(target, 'rev-parse', 'HEAD')
+
+    (target / 'local.cfg').write_text('PRECIOUS\n', encoding='utf-8')
+
+    # Case A: Same-branch commit adding ignored local.cfg via git add -f
+    (sender / 'local.cfg').write_text('sender\n', encoding='utf-8')
+    _git(sender, 'add', '-f', 'local.cfg')
+    _git(sender, 'commit', '-m', 'Commit ignored local.cfg')
+    built = git_handoff.build_bundle(sender, tmp_path / 'repro2_main.tar')
+
+    with pytest.raises(git_handoff.HandoffError) as exc:
+        git_handoff.apply_bundle(built.path, target, expected_sha256=built.archive_sha256)
+    assert exc.value.code == 'untracked_conflict'
+    assert exc.value.status == 409
+    assert _git(target, 'rev-parse', 'HEAD') == orig_target_head
+    assert (target / 'local.cfg').read_text(encoding='utf-8') == 'PRECIOUS\n'
+
+    # Case B: Feature branch commit renaming an existing tracked file to ignored local.cfg
+    _git(sender, 'reset', '--hard', orig_target_head)
+    _git(sender, 'checkout', '-b', 'feature/rename-ignored')
+    _git(sender, 'mv', '-f', 'old.txt', 'local.cfg')
+    _git(sender, 'commit', '-m', 'Rename old.txt to local.cfg')
+    built_rename = git_handoff.build_bundle(sender, tmp_path / 'repro2_rename.tar')
+
+    with pytest.raises(git_handoff.HandoffError) as exc2:
+        git_handoff.apply_bundle(built_rename.path, target, expected_sha256=built_rename.archive_sha256)
+    assert exc2.value.code == 'untracked_conflict'
+    assert _git(target, 'rev-parse', '--abbrev-ref', 'HEAD') == 'main'
+    assert _git(target, 'rev-parse', 'HEAD') == orig_target_head
+    assert (target / 'local.cfg').read_text(encoding='utf-8') == 'PRECIOUS\n'
+
+
+def test_tar_bomb_many_undeclared_entries_rejected_fast_without_getmembers(tmp_path, monkeypatch):
+    import time
+
+    _, sender, _ = _clone_pair(tmp_path)
+    (sender / 'good.txt').write_text('ok\n', encoding='utf-8')
+    built = git_handoff.build_bundle(sender, tmp_path / 'base.tar')
+
+    # 1. Build an untracked.tar.gz with 20,000 undeclared empty entries after good.txt
+    bomb_inner = tmp_path / 'bomb_untracked.tar.gz'
+    with tarfile.open(bomb_inner, 'w:gz') as tf:
+        good_info = tarfile.TarInfo(name='good.txt')
+        good_data = b'ok\n'
+        good_info.size = len(good_data)
+        good_info.mode = 0o644
+        tf.addfile(good_info, io.BytesIO(good_data))
+        for i in range(20_000):
+            info = tarfile.TarInfo(name=f'extra_{i:05d}.txt')
+            info.size = 0
+            info.mode = 0o644
+            tf.addfile(info, io.BytesIO(b''))
+
+    raw = bomb_inner.read_bytes()
+    manifest = json.loads(json.dumps(built.manifest))
+    manifest['components']['untracked_archive'] = {
+        'filename': 'untracked.tar.gz',
+        'size': len(raw),
+        'sha256': hashlib.sha256(raw).hexdigest(),
+    }
+    crafted = tmp_path / 'bomb_bundle.tar'
+    _rewrite_outer_bundle(built.path, crafted, mutate_files={'untracked.tar.gz': raw}, mutate_manifest=manifest)
+
+    next_calls = 0
+    orig_next = tarfile.TarFile.next
+
+    def counting_next(self):
+        nonlocal next_calls
+        next_calls += 1
+        return orig_next(self)
+
+    def forbid_getmembers(self):
+        raise AssertionError('TarFile.getmembers() must never be called during bundle verification')
+
+    monkeypatch.setattr(tarfile.TarFile, 'getmembers', forbid_getmembers)
+    monkeypatch.setattr(tarfile.TarFile, 'next', counting_next)
+
+    t0 = time.monotonic()
+    with pytest.raises(git_handoff.HandoffError) as exc:
+        git_handoff.verify_bundle(crafted, tmp_path / 'out_bomb')
+    elapsed = time.monotonic() - t0
+    assert exc.value.code == 'invalid_bundle'
+    assert elapsed < 2.0
+    # Outer has 2 entries (+1 EOF = 3) plus __init__ reads firstmember; inner stops on 2nd entry (<< 20,000)
+    assert next_calls < 20
+
+    # 2. Gzipped outer archive is rejected because outer opens strictly with 'r:'
+    gz_outer = tmp_path / 'outer_gzipped.tar.gz'
+    with tarfile.open(gz_outer, 'w:gz') as tf:
+        info = tarfile.TarInfo(name='manifest.json')
+        payload = b'{}'
+        info.size = len(payload)
+        tf.addfile(info, io.BytesIO(payload))
+    with pytest.raises(git_handoff.HandoffError) as gz_exc:
+        git_handoff.verify_bundle(gz_outer, tmp_path / 'out_gz')
+    assert gz_exc.value.code == 'invalid_bundle'
+
+    # 3. Outer archive with many undeclared entries stops immediately on the first undeclared entry
+    outer_bomb = tmp_path / 'outer_bomb.tar'
+    with tarfile.open(outer_bomb, 'w') as tf:
+        for i in range(500):
+            info = tarfile.TarInfo(name=f'undeclared_{i}.txt')
+            info.size = 0
+            tf.addfile(info, io.BytesIO(b''))
+    next_calls = 0
+    with pytest.raises(git_handoff.HandoffError) as outer_exc:
+        git_handoff.verify_bundle(outer_bomb, tmp_path / 'out_outer_bomb')
+    assert outer_exc.value.code == 'unsafe_path'
+    assert next_calls <= 3
+
+
+def test_rollback_reports_failure_when_git_commands_fail(tmp_path, monkeypatch):
+    _, sender, target = _clone_pair(tmp_path)
+    orig_head = _git(target, 'rev-parse', 'HEAD')
+
+    # Direct unit test of _rollback_target checking non-zero git exit codes
+    orig_git_bytes = git_handoff._git_bytes  # noqa: SLF001
+
+    def failing_git(args, cwd, *, timeout=git_handoff.GIT_TIMEOUT):
+        if 'restore' in args or 'checkout' in args:
+            return subprocess.CompletedProcess(
+                args=['git', *args],
+                returncode=128,
+                stdout=b'',
+                stderr=b'fatal: unable to create index.lock',
+            )
+        return orig_git_bytes(args, cwd, timeout=timeout)
+
+    monkeypatch.setattr(git_handoff, '_git_bytes', failing_git)
+    ok, failures = git_handoff._rollback_target(  # noqa: SLF001
+        target,
+        orig_branch='main',
+        orig_head_sha=orig_head,
+        branch='main',
+        orig_target_branch_exists=True,
+        orig_target_branch_sha=orig_head,
+        temp_ref='',
+        copied_untracked=[],
+        created_dirs=[],
+        created_by_patches=[],
+        patches_applied=True,
+        branch_changed=True,
+    )
+    assert ok is False
+    assert any('git restore' in f for f in failures)
+    assert any('git checkout' in f for f in failures)
+    monkeypatch.setattr(git_handoff, '_git_bytes', orig_git_bytes)
+
+    # End-to-end through apply_bundle with a real .git/index.lock blocking rollback git commands
+    _git(sender, 'checkout', '-b', 'feature/rb-fail')
+    (sender / 'app.py').write_text('def hello():\n    return "changed"\n', encoding='utf-8')
+    (sender / 'extra.txt').write_text('u\n', encoding='utf-8')
+    built = git_handoff.build_bundle(sender, tmp_path / 'rb_fail.tar')
+    lock_file = target / '.git' / 'index.lock'
+
+    def lock_and_fail_on_untracked(step: str) -> None:
+        if step == 'untracked':
+            lock_file.write_text('locked', encoding='utf-8')
+            raise RuntimeError('simulated mid-apply crash')
+
+    try:
+        with pytest.raises(git_handoff.HandoffError) as exc:
+            git_handoff.apply_bundle(
+                built.path,
+                target,
+                expected_sha256=built.archive_sha256,
+                _on_apply_step=lock_and_fail_on_untracked,
+            )
+        assert exc.value.code == 'apply_failed'
+        assert exc.value.details.get('rolled_back') is False
+        assert exc.value.details.get('rollback_failures')
+        assert 'rolled back cleanly' not in exc.value.message.lower()
+    finally:
+        lock_file.unlink(missing_ok=True)
+
+
+def test_large_tracked_binary_refused_without_buffering_diff(tmp_path, monkeypatch):
+    _, sender, _ = _clone_pair(tmp_path)
+
+    # 1. Staged binary exceeding max_file_bytes is rejected before git diff --binary runs
+    (sender / 'big_staged.bin').write_bytes(os.urandom(4096))
+    _git(sender, 'add', 'big_staged.bin')
+
+    bounded_calls = 0
+    orig_bounded = git_handoff._git_bytes_bounded  # noqa: SLF001
+
+    def spy_bounded(*args, **kwargs):
+        nonlocal bounded_calls
+        bounded_calls += 1
+        return orig_bounded(*args, **kwargs)
+
+    monkeypatch.setattr(git_handoff, '_git_bytes_bounded', spy_bounded)
+
+    preview = git_handoff.inspect_repo(sender, max_file_bytes=1024, max_bundle_bytes=100_000)
+    assert preview['ready'] is False
+    assert any(b['code'] == 'file_too_large' for b in preview['blockers'])
+    assert bounded_calls == 0
+
+    with pytest.raises(git_handoff.HandoffError) as staged_err:
+        git_handoff.build_bundle(sender, tmp_path / 'big_staged.tar', max_file_bytes=1024, max_bundle_bytes=100_000)
+    assert staged_err.value.code == 'file_too_large'
+    assert staged_err.value.status == 413
+    assert bounded_calls == 0
+
+    # 2. Unstaged tracked binary exceeding max_file_bytes is rejected before git diff --binary runs
+    _git(sender, 'reset', 'HEAD', '--', 'big_staged.bin')
+    (sender / 'big_staged.bin').unlink()
+    (sender / 'tracked.bin').write_bytes(b'\x00\x01\x02\x03')
+    _git(sender, 'add', 'tracked.bin')
+    _git(sender, 'commit', '-m', 'Add small binary')
+    (sender / 'tracked.bin').write_bytes(os.urandom(4096))
+
+    preview2 = git_handoff.inspect_repo(sender, max_file_bytes=1024, max_bundle_bytes=100_000)
+    assert preview2['ready'] is False
+    assert any(b['code'] == 'file_too_large' for b in preview2['blockers'])
+    assert bounded_calls == 0
+
+    with pytest.raises(git_handoff.HandoffError) as unstaged_err:
+        git_handoff.build_bundle(sender, tmp_path / 'big_unstaged.tar', max_file_bytes=1024, max_bundle_bytes=100_000)
+    assert unstaged_err.value.code == 'file_too_large'
+    assert unstaged_err.value.status == 413
+    assert bounded_calls == 0
+
+    # 3. Streaming cap aborts git diff --binary if encoded patch exceeds max_bundle_bytes
+    # (900 random bytes <= max_file_bytes 1024 and <= max_bundle_bytes 950, but base85 binary patch > 950 bytes)
+    (sender / 'tracked.bin').write_bytes(os.urandom(900))
+    with pytest.raises(git_handoff.HandoffError) as stream_err:
+        git_handoff.build_bundle(sender, tmp_path / 'stream_cap.tar', max_file_bytes=1024, max_bundle_bytes=950)
+    assert stream_err.value.code == 'bundle_too_large'
+    assert stream_err.value.status == 413
+    assert bounded_calls == 1
+
+
+def test_partial_stash_uses_literal_pathspecs_for_glob_filenames(tmp_path):
+    _, sender, _ = _clone_pair(tmp_path)
+    # Create glob-like untracked files alongside an excluded secret and another file that globs would match
+    (sender / 'foo*').write_text('literal star\n', encoding='utf-8')
+    (sender / 'foo.key').write_text('SECRET KEY\n', encoding='utf-8')
+    (sender / 'item_[a].txt').write_text('literal bracket\n', encoding='utf-8')
+    (sender / 'item_a.txt').write_text('do not match via glob\n', encoding='utf-8')
+    (sender / '.env').write_text('SECRET=1\n', encoding='utf-8')
+
+    res = git_handoff.stash_sender_changes(
+        sender,
+        handoff_id='abcdef1234567890',
+        target_device_name='Workstation',
+        transferred_paths=['foo*', 'item_[a].txt'],
+        excluded_secrets=[
+            {'path': 'foo.key', 'reason': 'private_key_or_cert', 'scope': 'untracked'},
+            {'path': '.env', 'reason': 'dotenv', 'scope': 'untracked'},
+        ],
+    )
+    assert res['stashed'] is True
+    assert not (sender / 'foo*').exists()
+    assert not (sender / 'item_[a].txt').exists()
+    # Glob-matched neighbors and excluded secrets MUST remain intact on disk!
+    assert (sender / 'foo.key').read_text(encoding='utf-8') == 'SECRET KEY\n'
+    assert (sender / 'item_a.txt').read_text(encoding='utf-8') == 'do not match via glob\n'
+    assert (sender / '.env').read_text(encoding='utf-8') == 'SECRET=1\n'
+
+
+@pytest.mark.parametrize('secret_path', [
+    '.envrc',
+    'sub/.envrc',
+    'terraform.tfvars',
+    'infra/prod.auto.tfvars',
+    'terraform.tfstate',
+    'infra/prod.tfstate.backup',
+    'terraform.tfstate.1234.backup',
+    '.kube/config',
+    'home/.kube/config',
+    '.docker/config.json',
+    'ci/.docker/config.json',
+    'id_ed25519_sk',
+    '.ssh/id_ecdsa_sk',
+])
+def test_match_secret_path_expanded_patterns_match(secret_path):
+    assert git_handoff.match_secret_path(secret_path) is not None
+
+
+@pytest.mark.parametrize('safe_path', [
+    'id_ed25519_sk.pub',
+    'id_sk',
+    'kube/config.py',
+    'docker/config.json',
+    'src/tfstate_parser.py',
+    'src/secret_helper.py',
+    'envrc.py',
+])
+def test_match_secret_path_expanded_patterns_do_not_false_positive(safe_path):
+    assert git_handoff.match_secret_path(safe_path) is None
+
+
 # ---------------------------------------------------------------------------
 # 9. API Route Auth & Authorization Tests
 # ---------------------------------------------------------------------------

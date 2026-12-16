@@ -235,6 +235,19 @@ export default function ContinueOnDeviceDialog({ sessionId, devices, onClose, on
             {result.stashed && result.stash_ref && (
               <p className="text-fg-dim">{tr('ui.handoff.stashedNote', { ref: result.stash_ref })}</p>
             )}
+            {result.stash_on_sender && !result.stashed && (
+              result.stash_note === 'clean' ? (
+                <p className="text-fg-dim">{tr('ui.handoff.stashSkippedClean')}</p>
+              ) : result.stash_note === 'only_excluded_secrets' ? (
+                <p className="text-fg-dim">{tr('ui.handoff.stashSkippedSecretsOnly')}</p>
+              ) : (
+                <p role="alert" className="rounded-lg border border-warn/40 bg-warn/10 px-3 py-2 text-[12.5px] text-warn-ink">
+                  {result.stash_note
+                    ? tr('ui.handoff.stashFailedNote', { note: result.stash_note })
+                    : tr('ui.handoff.stashFailedFallback')}
+                </p>
+              )
+            )}
             {result.excluded_secrets.length > 0 && (
               <p className="rounded-lg border border-warn/40 bg-warn/10 px-3 py-2 text-[12.5px] text-warn-ink">
                 {tr('ui.handoff.successExcluded', { count: result.excluded_secrets.length })}

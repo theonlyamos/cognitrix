@@ -32,8 +32,9 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -47,6 +48,7 @@ GIT_TIMEOUT = 120
 READ_CHUNK = 64 * 1024
 
 _HEX40_RE = re.compile(r'^[0-9a-f]{40}$')
+_ZERO_SHA = '0' * 40
 _BAD_BRANCH_CHARS = re.compile(r'[\x00-\x20\x7f~^:?*\[\\]')
 _WIN_DRIVE_RE = re.compile(r'^[A-Za-z]:')
 
@@ -229,12 +231,20 @@ def match_secret_path(rel_path: str) -> str | None:
     name = parts[-1]
     if any(seg == '.secrets' for seg in parts[:-1]):
         return 'secrets_directory'
-    if name == '.env' or name.startswith('.env.'):
+    if len(parts) >= 2 and parts[-2] == '.kube' and name == 'config':
+        return 'kube_config'
+    if len(parts) >= 2 and parts[-2] == '.docker' and name == 'config.json':
+        return 'docker_config'
+    if name in ('.env', '.envrc') or name.startswith(('.env.', '.envrc.')):
         return 'dotenv'
     if name in _AUTH_DOTFILES:
         return 'auth_config'
-    if name in _SSH_KEY_NAMES:
+    if name in _SSH_KEY_NAMES or (name.startswith('id_') and name.endswith('_sk') and len(name) >= 6):
         return 'ssh_key'
+    if name.endswith('.tfvars'):
+        return 'terraform_vars'
+    if name.endswith('.tfstate') or '.tfstate.' in name:
+        return 'terraform_state'
     _, ext = posixpath.splitext(name)
     if ext in _SECRET_EXTENSIONS:
         return 'private_key_or_cert'
@@ -332,6 +342,70 @@ def _git_bytes(args: list[str], cwd: Path, *, timeout: int = GIT_TIMEOUT) -> sub
         )
     except subprocess.TimeoutExpired:
         raise HandoffError('git_failed', f'git {args[0]} timed out after {timeout}s.', status=504) from None
+
+
+def _git_bytes_bounded(
+    args: list[str],
+    cwd: Path,
+    *,
+    max_bytes: int,
+    label: str,
+    timeout: int = GIT_TIMEOUT,
+) -> bytes:
+    """Run git and stream stdout up to ``max_bytes`` bytes, terminating early if exceeded."""
+    git = shutil.which('git')
+    if not git:
+        raise HandoffError('no_git', "git isn't installed on this machine.", status=503)
+    chunks: list[bytes] = []
+    total = 0
+    deadline = time.monotonic() + timeout
+    with tempfile.TemporaryFile() as stderr_file:
+        proc = subprocess.Popen(
+            [git, *args],
+            cwd=os.fspath(cwd),
+            env=_git_env(),
+            stdout=subprocess.PIPE,
+            stderr=stderr_file,
+        )
+        assert proc.stdout is not None
+        try:
+            while True:
+                if time.monotonic() > deadline:
+                    proc.kill()
+                    proc.wait()
+                    raise HandoffError('git_failed', f'git {args[0]} timed out after {timeout}s.', status=504)
+                chunk = proc.stdout.read(READ_CHUNK)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    proc.kill()
+                    proc.wait()
+                    raise HandoffError(
+                        'bundle_too_large',
+                        f'{label} exceeds the {max_bytes}-byte bundle cap.',
+                        status=413,
+                        details={'label': label, 'limit': max_bytes},
+                    )
+                chunks.append(chunk)
+            remaining = max(0.1, deadline - time.monotonic())
+            try:
+                rc = proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise HandoffError('git_failed', f'git {args[0]} timed out after {timeout}s.', status=504) from None
+        finally:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        if rc != 0:
+            stderr_file.seek(0)
+            err_text = stderr_file.read(4096).decode('utf-8', errors='replace').strip()
+            raise HandoffError('git_failed', f'Failed to build {label}: {err_text or f"exit code {rc}"}')
+    return b''.join(chunks)
 
 
 def _git_text(args: list[str], cwd: Path, *, timeout: int = GIT_TIMEOUT) -> subprocess.CompletedProcess[str]:
@@ -649,27 +723,185 @@ def _resolve_base_commit(
     return ''
 
 
+def _parse_diff_raw_z(raw: bytes) -> list[dict[str, str]]:
+    """Parse ``git diff --raw --no-abbrev -z`` into entries with modes, SHAs, status, and paths."""
+    if not raw:
+        return []
+    tokens = [t.decode('utf-8', errors='surrogateescape') for t in raw.split(b'\x00')]
+    entries: list[dict[str, str]] = []
+    idx = 0
+    while idx < len(tokens):
+        meta = tokens[idx]
+        idx += 1
+        if not meta or not meta.startswith(':'):
+            continue
+        fields = meta[1:].split()
+        if len(fields) < 5:
+            continue
+        old_mode, new_mode, old_sha, new_sha, status = fields[:5]
+        code = status[0]
+        if code in ('R', 'C'):
+            if idx + 1 >= len(tokens):
+                break
+            old_path = tokens[idx]
+            new_path = tokens[idx + 1]
+            idx += 2
+            entries.append({
+                'status': code,
+                'path': new_path,
+                'orig_path': old_path,
+                'old_mode': old_mode,
+                'new_mode': new_mode,
+                'old_sha': old_sha,
+                'new_sha': new_sha,
+            })
+        else:
+            if idx >= len(tokens):
+                break
+            path = tokens[idx]
+            idx += 1
+            entries.append({
+                'status': code,
+                'path': path,
+                'old_mode': old_mode,
+                'new_mode': new_mode,
+                'old_sha': old_sha,
+                'new_sha': new_sha,
+            })
+    return entries
+
+
+def _git_blob_sizes(repo_root: Path, shas: list[str]) -> dict[str, int]:
+    """Query git object sizes in a single ``cat-file --batch-check`` invocation."""
+    unique = [sha for sha in dict.fromkeys(shas) if sha_valid(sha) and sha != _ZERO_SHA]
+    if not unique:
+        return {}
+    git = shutil.which('git')
+    if not git:
+        raise HandoffError('no_git', "git isn't installed on this machine.", status=503)
+    payload = ('\n'.join(unique) + '\n').encode('ascii')
+    try:
+        done = subprocess.run(
+            [git, 'cat-file', '--batch-check=%(objectsize)'],
+            cwd=os.fspath(repo_root),
+            env=_git_env(),
+            input=payload,
+            capture_output=True,
+            timeout=GIT_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        raise HandoffError('git_failed', f'git cat-file timed out after {GIT_TIMEOUT}s.', status=504) from None
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout or b'').decode('utf-8', errors='replace').strip()[-800:]
+        raise HandoffError('git_failed', f'Failed to inspect git blob sizes: {detail or f"exit code {done.returncode}"}')
+    lines = done.stdout.decode('utf-8', errors='replace').splitlines()
+    sizes: dict[str, int] = {}
+    for sha, line in zip(unique, lines, strict=False):
+        text = line.strip()
+        if text.isdigit():
+            sizes[sha] = int(text)
+    return sizes
+
+
+def _check_tracked_diff_sizes(
+    repo_root: Path,
+    staged_entries: list[dict[str, str]],
+    unstaged_entries: list[dict[str, str]],
+    *,
+    max_file_bytes: int,
+    max_bundle_bytes: int,
+) -> None:
+    """Enforce per-file and total size caps before running ``git diff --binary``."""
+    shas_to_query: list[str] = []
+    for entry in staged_entries:
+        if entry.get('old_mode') != '160000' and entry.get('old_sha') not in (None, '', _ZERO_SHA):
+            shas_to_query.append(entry['old_sha'])
+        if entry.get('new_mode') != '160000' and entry.get('new_sha') not in (None, '', _ZERO_SHA):
+            shas_to_query.append(entry['new_sha'])
+    for entry in unstaged_entries:
+        if entry.get('old_mode') != '160000' and entry.get('old_sha') not in (None, '', _ZERO_SHA):
+            shas_to_query.append(entry['old_sha'])
+
+    blob_sizes = _git_blob_sizes(repo_root, shas_to_query)
+    tracked_raw_total = 0
+
+    for entry in staged_entries:
+        old_size = blob_sizes.get(entry['old_sha'], 0) if entry.get('old_mode') != '160000' else 0
+        new_size = blob_sizes.get(entry['new_sha'], 0) if entry.get('new_mode') != '160000' else 0
+        size = max(old_size, new_size)
+        if size > max_file_bytes:
+            raise HandoffError(
+                'file_too_large',
+                f"Staged file '{entry['path']}' ({size} bytes) exceeds the per-file limit ({max_file_bytes} bytes).",
+                status=413,
+                details={'path': entry['path'], 'size': size, 'limit': max_file_bytes, 'scope': 'staged'},
+            )
+        tracked_raw_total += size
+        if tracked_raw_total > max_bundle_bytes:
+            raise HandoffError(
+                'bundle_too_large',
+                f'Tracked changes exceed the total bundle cap ({max_bundle_bytes} bytes).',
+                status=413,
+                details={'size': tracked_raw_total, 'limit': max_bundle_bytes},
+            )
+
+    for entry in unstaged_entries:
+        old_size = blob_sizes.get(entry['old_sha'], 0) if entry.get('old_mode') != '160000' else 0
+        wt_size = 0
+        if entry.get('status') != 'D' and entry.get('new_mode') != '160000':
+            try:
+                parsed = validate_rel_path(entry['path'])
+                wt_size = os.lstat(repo_root / parsed).st_size
+            except (HandoffError, OSError):
+                wt_size = 0
+        size = max(old_size, wt_size)
+        if size > max_file_bytes:
+            raise HandoffError(
+                'file_too_large',
+                f"Modified file '{entry['path']}' ({size} bytes) exceeds the per-file limit ({max_file_bytes} bytes).",
+                status=413,
+                details={'path': entry['path'], 'size': size, 'limit': max_file_bytes, 'scope': 'unstaged'},
+            )
+        tracked_raw_total += size
+        if tracked_raw_total > max_bundle_bytes:
+            raise HandoffError(
+                'bundle_too_large',
+                f'Tracked changes exceed the total bundle cap ({max_bundle_bytes} bytes).',
+                status=413,
+                details={'size': tracked_raw_total, 'limit': max_bundle_bytes},
+            )
+
+
+def _public_diff_entry(entry: dict[str, str]) -> dict[str, str]:
+    out = {'status': entry['status'], 'path': entry['path']}
+    if entry.get('orig_path'):
+        out['orig_path'] = entry['orig_path']
+    return out
+
+
 def _collect_tracked_diffs(
     repo_root: Path,
     *,
     include_secrets: bool,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    max_bundle_bytes: int = DEFAULT_MAX_BUNDLE_BYTES,
 ) -> tuple[list[dict[str, str]], list[dict[str, str]], list[dict[str, Any]], bytes, bytes]:
     """Collect staged and unstaged tracked changes, filtering secret paths by default."""
-    staged_raw = _git_bytes(['-c', 'core.quotePath=false', 'diff', '--cached', '--name-status', '-z'], repo_root)
+    staged_raw = _git_bytes(['-c', 'core.quotePath=false', 'diff', '--cached', '--raw', '--no-abbrev', '-z'], repo_root)
     if staged_raw.returncode != 0:
         raise HandoffError('git_failed', 'Failed to inspect staged changes.')
-    unstaged_raw = _git_bytes(['-c', 'core.quotePath=false', 'diff', '--name-status', '-z'], repo_root)
+    unstaged_raw = _git_bytes(['-c', 'core.quotePath=false', 'diff', '--raw', '--no-abbrev', '-z'], repo_root)
     if unstaged_raw.returncode != 0:
         raise HandoffError('git_failed', 'Failed to inspect unstaged changes.')
 
-    staged_all = _parse_name_status_z(staged_raw.stdout)
-    unstaged_all = _parse_name_status_z(unstaged_raw.stdout)
+    staged_all = _parse_diff_raw_z(staged_raw.stdout)
+    unstaged_all = _parse_diff_raw_z(unstaged_raw.stdout)
 
     excluded_secrets: list[dict[str, Any]] = []
     staged_exclude_paths: list[str] = []
     unstaged_exclude_paths: list[str] = []
-    staged_kept: list[dict[str, str]] = []
-    unstaged_kept: list[dict[str, str]] = []
+    staged_kept_raw: list[dict[str, str]] = []
+    unstaged_kept_raw: list[dict[str, str]] = []
 
     def _check_entry(entry: dict[str, str], scope: str, excl_list: list[str], kept_list: list[dict[str, str]]) -> None:
         paths = [entry['path']] + ([entry['orig_path']] if entry.get('orig_path') else [])
@@ -688,9 +920,17 @@ def _collect_tracked_diffs(
             kept_list.append(entry)
 
     for entry in staged_all:
-        _check_entry(entry, 'staged', staged_exclude_paths, staged_kept)
+        _check_entry(entry, 'staged', staged_exclude_paths, staged_kept_raw)
     for entry in unstaged_all:
-        _check_entry(entry, 'unstaged', unstaged_exclude_paths, unstaged_kept)
+        _check_entry(entry, 'unstaged', unstaged_exclude_paths, unstaged_kept_raw)
+
+    _check_tracked_diff_sizes(
+        repo_root,
+        staged_kept_raw,
+        unstaged_kept_raw,
+        max_file_bytes=max_file_bytes,
+        max_bundle_bytes=max_bundle_bytes,
+    )
 
     base_diff_args = [
         '-c', 'core.autocrlf=false',
@@ -702,33 +942,42 @@ def _collect_tracked_diffs(
         '--no-ext-diff',
         '--no-color',
     ]
-    if staged_kept:
+    if staged_kept_raw:
         args = [*base_diff_args, '--cached', '--', '.']
         for p in dict.fromkeys(staged_exclude_paths):
             args.append(f':(literal,exclude){p}')
-        res = _git_bytes(args, repo_root)
-        if res.returncode != 0:
-            raise HandoffError('git_failed', f'Failed to build staged patch: {res.stderr.decode("utf-8", "replace")}')
-        staged_patch = res.stdout
+        staged_patch = _git_bytes_bounded(args, repo_root, max_bytes=max_bundle_bytes, label='staged.patch')
     else:
         staged_patch = b''
 
-    if unstaged_kept:
+    if unstaged_kept_raw:
         args = [*base_diff_args, '--', '.']
         for p in dict.fromkeys(unstaged_exclude_paths):
             args.append(f':(literal,exclude){p}')
-        res = _git_bytes(args, repo_root)
-        if res.returncode != 0:
-            raise HandoffError('git_failed', f'Failed to build unstaged patch: {res.stderr.decode("utf-8", "replace")}')
-        unstaged_patch = res.stdout
+        unstaged_patch = _git_bytes_bounded(
+            args,
+            repo_root,
+            max_bytes=max(0, max_bundle_bytes - len(staged_patch)),
+            label='unstaged.patch',
+        )
     else:
         unstaged_patch = b''
 
+    staged_kept = [_public_diff_entry(e) for e in staged_kept_raw]
+    unstaged_kept = [_public_diff_entry(e) for e in unstaged_kept_raw]
     return staged_kept, unstaged_kept, excluded_secrets, staged_patch, unstaged_patch
 
 
 def _list_untracked(repo_root: Path) -> list[str]:
     done = _git_bytes(['-c', 'core.quotePath=false', 'ls-files', '--others', '--exclude-standard', '-z'], repo_root)
+    if done.returncode != 0:
+        raise HandoffError('git_failed', 'Failed to list untracked files.')
+    return sorted(_parse_nul_paths(done.stdout))
+
+
+def _list_all_untracked(repo_root: Path) -> list[str]:
+    """List all untracked files in ``repo_root``, including gitignored paths."""
+    done = _git_bytes(['-c', 'core.quotePath=false', 'ls-files', '--others', '-z'], repo_root)
     if done.returncode != 0:
         raise HandoffError('git_failed', 'Failed to list untracked files.')
     return sorted(_parse_nul_paths(done.stdout))
@@ -957,7 +1206,10 @@ def inspect_repo(
     if head_sha:
         try:
             staged_files, unstaged_files, excluded_secrets, sp, up = _collect_tracked_diffs(
-                root, include_secrets=include_secrets,
+                root,
+                include_secrets=include_secrets,
+                max_file_bytes=max_file_bytes,
+                max_bundle_bytes=max_bundle_bytes,
             )
             staged_bytes = len(sp)
             unstaged_bytes = len(up)
@@ -1172,7 +1424,10 @@ def build_bundle(
     hid = handoff_id or uuid.uuid4().hex
 
     staged_files, unstaged_files, excluded_secrets, staged_bytes, unstaged_bytes = _collect_tracked_diffs(
-        root, include_secrets=include_secrets,
+        root,
+        include_secrets=include_secrets,
+        max_file_bytes=max_file_bytes,
+        max_bundle_bytes=max_bundle_bytes,
     )
     _validate_patch_paths(staged_bytes, 'staged.patch')
     _validate_patch_paths(unstaged_bytes, 'unstaged.patch')
@@ -1462,8 +1717,14 @@ def verify_bundle(
     outer_total = 0
 
     try:
-        with tarfile.open(bundle_path, 'r:*') as outer:
-            for member in outer.getmembers():
+        outer_seen = 0
+        with tarfile.open(bundle_path, 'r:') as outer:
+            while True:
+                member = outer.next()
+                if member is None:
+                    break
+                outer.members.clear()
+                outer_seen += 1
                 _reject_unsafe_tar_member(member)
                 name = member.name
                 if name not in _ALLOWED_OUTER_FILES:
@@ -1471,6 +1732,8 @@ def verify_bundle(
                                        details={'path': name})
                 if name in extracted_outer:
                     raise HandoffError('invalid_bundle', f"Duplicate member '{name}' in transfer bundle.")
+                if outer_seen > len(_ALLOWED_OUTER_FILES):
+                    raise HandoffError('invalid_bundle', 'Transfer bundle contains too many archive members.')
                 if member.size < 0 or member.size > max_bundle_bytes:
                     raise HandoffError('bundle_too_large', f"Member '{name}' exceeds bundle cap.", status=413)
                 stream = outer.extractfile(member)
@@ -1588,12 +1851,25 @@ def verify_bundle(
         untracked_dir.mkdir(parents=True, exist_ok=True)
         seen_untracked: set[str] = set()
         extracted_untracked_total = 0
+        expected_untracked_count = len(manifest_untracked)
+        seen_count = 0
         try:
-            with tarfile.open(untracked_archive, 'r:*') as tf:
-                for member in tf.getmembers():
+            with tarfile.open(untracked_archive, 'r:gz') as tf:
+                while True:
+                    member = tf.next()
+                    if member is None:
+                        break
+                    tf.members.clear()
+                    seen_count += 1
                     _reject_unsafe_tar_member(member)
                     rel = member.name
                     validate_rel_path(rel)
+                    if seen_count > expected_untracked_count:
+                        raise HandoffError(
+                            'invalid_bundle',
+                            f'Untracked archive contains more entries than declared in manifest ({expected_untracked_count}).',
+                            details={'path': rel},
+                        )
                     if rel in seen_untracked:
                         raise HandoffError('invalid_bundle', f"Duplicate untracked file '{rel}' in archive.")
                     if not secrets_permitted and match_secret_path(rel):
@@ -1602,19 +1878,19 @@ def verify_bundle(
                             f"Sensitive file '{rel}' is not permitted unless include_secrets is enabled.",
                             details={'path': rel, 'kind': 'secret'},
                         )
-                    if member.size < 0 or member.size > max_file_bytes:
-                        raise HandoffError(
-                            'file_too_large',
-                            f"Untracked file '{rel}' exceeds per-file limit ({max_file_bytes} bytes).",
-                            status=413,
-                            details={'path': rel, 'limit': max_file_bytes},
-                        )
                     expected_entry = manifest_untracked.get(rel)
                     if expected_entry is None:
                         raise HandoffError(
                             'invalid_bundle',
                             f"Untracked archive contains undeclared file '{rel}'.",
                             details={'path': rel},
+                        )
+                    if member.size < 0 or member.size > max_file_bytes:
+                        raise HandoffError(
+                            'file_too_large',
+                            f"Untracked file '{rel}' exceeds per-file limit ({max_file_bytes} bytes).",
+                            status=413,
+                            details={'path': rel, 'limit': max_file_bytes},
                         )
                     stream = tf.extractfile(member)
                     if stream is None:
@@ -1671,11 +1947,25 @@ def verify_bundle(
 # ---------------------------------------------------------------------------
 
 
-def _assert_no_untracked_collisions(target_root: Path, untracked_entries: list[dict[str, Any]]) -> None:
-    """Ensure none of the incoming untracked files exist in ``target_root`` or traverse a symlink."""
+def _path_exists_lstat(path: Path) -> bool:
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def _assert_no_path_collisions(
+    target_root: Path,
+    rel_paths: Iterable[str],
+    *,
+    label: str = 'Incoming file',
+) -> None:
+    """Ensure none of ``rel_paths`` exist in ``target_root`` (including gitignored files) or traverse a symlink."""
     root_real = os.path.realpath(os.fspath(target_root))
-    for entry in untracked_entries:
-        rel = entry['path']
+    for rel in rel_paths:
         parsed = validate_rel_path(rel)
         cur = target_root
         for part in parsed.parts[:-1]:
@@ -1698,7 +1988,7 @@ def _assert_no_untracked_collisions(target_root: Path, untracked_entries: list[d
             os.lstat(dest)
             raise HandoffError(
                 'untracked_conflict',
-                f"Incoming untracked file '{rel}' already exists in the target checkout; refusing to overwrite.",
+                f"{label} '{rel}' already exists in the target checkout; refusing to overwrite.",
                 status=409,
                 details={'path': rel},
             )
@@ -1711,6 +2001,15 @@ def _assert_no_untracked_collisions(target_root: Path, untracked_entries: list[d
         if anc_real != root_real and not anc_real.startswith(root_real + os.sep):
             raise HandoffError('unsafe_path', f"Target path '{rel}' escapes the repository root.",
                                details={'path': rel})
+
+
+def _assert_no_untracked_collisions(target_root: Path, untracked_entries: list[dict[str, Any]]) -> None:
+    """Ensure none of the incoming untracked files exist in ``target_root`` or traverse a symlink."""
+    _assert_no_path_collisions(
+        target_root,
+        (entry['path'] for entry in untracked_entries),
+        label='Incoming untracked file',
+    )
 
 
 def _copy_verified_untracked(
@@ -1788,49 +2087,82 @@ def _rollback_target(
     temp_ref: str,
     copied_untracked: list[Path],
     created_dirs: list[Path],
-    added_by_patches: list[str],
+    created_by_patches: list[str],
     patches_applied: bool,
     branch_changed: bool,
-) -> None:
+) -> tuple[bool, list[str]]:
     """Restore a previously clean target repo back to its exact pre-apply state without ``git reset --hard``."""
+    failures: list[str] = []
+
+    def _run_step(label: str, args: list[str]) -> bool:
+        try:
+            done = _git_bytes(args, target_root)
+        except HandoffError as exc:
+            failures.append(f'{label}: {exc.message}')
+            return False
+        if done.returncode != 0:
+            detail = (done.stderr or done.stdout or b'').decode('utf-8', errors='replace').strip()[-300:]
+            failures.append(f'{label} (exit {done.returncode}): {detail}' if detail else f'{label} (exit {done.returncode})')
+            return False
+        return True
+
     # 1. Remove untracked files we wrote
     for fpath in reversed(copied_untracked):
-        with contextlib.suppress(OSError):
+        try:
             fpath.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            failures.append(f'unlink {fpath.name}: {exc}')
     for dpath in sorted(created_dirs, key=lambda p: len(p.parts), reverse=True):
         with contextlib.suppress(OSError):
             dpath.rmdir()
 
-    # 2. Undo applied patches cleanly (without git reset --hard)
+    # 2. Undo applied patches cleanly (without git reset --hard).
+    # Unlink only files newly created in target_root during Phase 4 before restoring HEAD.
     if patches_applied:
-        _git_bytes(['-c', 'core.autocrlf=false', 'restore', '--staged', '--worktree', '--source=HEAD', '--', '.'],
-                   target_root)
-        for rel in added_by_patches:
+        for rel in created_by_patches:
             try:
                 parsed = validate_rel_path(rel)
             except HandoffError:
                 continue
             target_file = target_root / parsed
-            with contextlib.suppress(OSError):
+            try:
                 target_file.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                failures.append(f'unlink {rel}: {exc}')
             _remove_empty_parents(target_file, target_root)
+        _run_step(
+            'git restore',
+            ['-c', 'core.autocrlf=false', 'restore', '--staged', '--worktree', '--source=HEAD', '--', '.'],
+        )
 
     # 3. Restore branch ref and checked-out branch
     if branch_changed:
         if orig_branch == branch:
-            _git_bytes(['checkout', '--detach', orig_head_sha], target_root)
-            _git_bytes(['update-ref', f'refs/heads/{orig_branch}', orig_head_sha], target_root)
-            _git_bytes(['checkout', orig_branch], target_root)
+            _run_step('git checkout --detach', ['checkout', '--detach', orig_head_sha])
+            _run_step(
+                f'git update-ref refs/heads/{orig_branch}',
+                ['update-ref', f'refs/heads/{orig_branch}', orig_head_sha],
+            )
+            _run_step(f'git checkout {orig_branch}', ['checkout', orig_branch])
         else:
-            _git_bytes(['checkout', orig_branch], target_root)
+            _run_step(f'git checkout {orig_branch}', ['checkout', orig_branch])
             if orig_target_branch_exists and orig_target_branch_sha:
-                _git_bytes(['update-ref', f'refs/heads/{branch}', orig_target_branch_sha], target_root)
-            else:
-                _git_bytes(['branch', '-D', branch], target_root)
+                _run_step(
+                    f'git update-ref refs/heads/{branch}',
+                    ['update-ref', f'refs/heads/{branch}', orig_target_branch_sha],
+                )
+            elif _branch_tip(target_root, branch) is not None:
+                _run_step(f'git branch -D {branch}', ['branch', '-D', branch])
 
     # 4. Clean up temporary bundle ref
     if temp_ref:
-        _git_bytes(['update-ref', '-d', temp_ref], target_root)
+        _run_step(f'git update-ref -d {temp_ref}', ['update-ref', '-d', temp_ref])
+
+    return len(failures) == 0, failures
 
 
 def apply_bundle(
@@ -1942,8 +2274,6 @@ def _apply_verified_locked(
                 status=409,
             )
 
-    _assert_no_untracked_collisions(target_root, untracked_entries)
-
     # Phase 3: Stage and validate everything in a temporary shared clone (target repo stays untouched!).
     stage_repo = tmp / 'stage_repo'
     common_git_dir = _git_common_dir(target_root)
@@ -1998,10 +2328,34 @@ def _apply_verified_locked(
                 },
             )
 
+    # Compute files added/deleted by incoming commits relative to target_root's current HEAD
+    added_by_commits: set[str] = set()
+    deleted_by_commits: set[str] = set()
+    if orig_head_sha != head_sha:
+        commit_added_raw = _git_bytes(
+            ['-c', 'core.quotePath=false', 'diff', '--no-renames', '--name-only', '--diff-filter=A', '-z',
+             orig_head_sha, head_sha],
+            stage_repo,
+        )
+        if commit_added_raw.returncode != 0:
+            raise HandoffError('git_failed', 'Failed to inspect files added by incoming commits.')
+        added_by_commits.update(_parse_nul_paths(commit_added_raw.stdout))
+
+        commit_deleted_raw = _git_bytes(
+            ['-c', 'core.quotePath=false', 'diff', '--no-renames', '--name-only', '--diff-filter=D', '-z',
+             orig_head_sha, head_sha],
+            stage_repo,
+        )
+        if commit_deleted_raw.returncode != 0:
+            raise HandoffError('git_failed', 'Failed to inspect files deleted by incoming commits.')
+        deleted_by_commits.update(_parse_nul_paths(commit_deleted_raw.stdout))
+
     # Checkout incoming HEAD and test-apply staged + unstaged patches in stage_repo
     _git_ok(['-c', 'core.autocrlf=false', 'checkout', '--quiet', '--detach', head_sha], stage_repo,
             'staging checkout')
-    added_by_patches: set[str] = set()
+    added_by_staged: set[str] = set()
+    deleted_by_staged: set[str] = set()
+    added_by_unstaged: set[str] = set()
     if verified.staged_patch is not None:
         _git_ok(
             ['-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false',
@@ -2013,9 +2367,16 @@ def _apply_verified_locked(
         )
         added_raw = _git_bytes(['-c', 'core.quotePath=false', 'diff', '--cached', '--no-renames',
                                 '--name-only', '--diff-filter=A', '-z'], stage_repo)
-        added_by_patches.update(_parse_nul_paths(added_raw.stdout))
+        if added_raw.returncode != 0:
+            raise HandoffError('git_failed', 'Failed to inspect files added by staged patch.')
+        added_by_staged.update(_parse_nul_paths(added_raw.stdout))
+        deleted_raw = _git_bytes(['-c', 'core.quotePath=false', 'diff', '--cached', '--no-renames',
+                                  '--name-only', '--diff-filter=D', '-z'], stage_repo)
+        if deleted_raw.returncode != 0:
+            raise HandoffError('git_failed', 'Failed to inspect files deleted by staged patch.')
+        deleted_by_staged.update(_parse_nul_paths(deleted_raw.stdout))
     if verified.unstaged_patch is not None:
-        before_untracked = set(_list_untracked(stage_repo))
+        before_untracked = set(_list_all_untracked(stage_repo))
         _git_ok(
             ['-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false',
              'apply', os.fspath(verified.unstaged_patch)],
@@ -2024,18 +2385,31 @@ def _apply_verified_locked(
             status=409,
             code='apply_failed',
         )
-        after_untracked = set(_list_untracked(stage_repo))
-        added_by_patches.update(after_untracked - before_untracked)
+        after_untracked = set(_list_all_untracked(stage_repo))
+        added_by_unstaged.update(after_untracked - before_untracked)
 
     # Verify untracked files won't collide with any file at incoming HEAD or created by patches
     _assert_no_untracked_collisions(stage_repo, untracked_entries)
+
+    # Verify NO incoming file (from commits, staged/unstaged patches, or untracked archive)
+    # collides with any pre-existing file in target_root (including gitignored files!) before mutating anything.
+    untracked_rel_paths = {e['path'] for e in untracked_entries}
+    target_collision_candidates = sorted(
+        added_by_commits
+        | (added_by_staged - deleted_by_commits)
+        | (added_by_unstaged - deleted_by_commits - deleted_by_staged)
+        | (untracked_rel_paths - deleted_by_commits - deleted_by_staged)
+    )
+    _assert_no_path_collisions(target_root, target_collision_candidates, label='Incoming file')
 
     # Phase 4: Apply to target_root atomically with full rollback on any failure.
     handoff_id = str(manifest.get('handoff_id') or uuid.uuid4().hex)
     safe_hid = re.sub(r'[^A-Za-z0-9_-]', '', handoff_id)[:40] or uuid.uuid4().hex
     temp_ref = f'refs/handoff-tmp/{safe_hid}'
+    temp_ref_created = False
     copied_untracked: list[Path] = []
     created_dirs: list[Path] = []
+    created_by_patches: set[str] = set()
     patches_applied = False
     branch_changed = False
 
@@ -2044,6 +2418,7 @@ def _apply_verified_locked(
         if verified.commits_bundle is not None:
             if _on_apply_step:
                 _on_apply_step('commits')
+            temp_ref_created = True
             _git_ok(
                 ['fetch', '--no-tags', os.fspath(verified.commits_bundle),
                  f'refs/heads/{branch}:{temp_ref}'],
@@ -2080,25 +2455,49 @@ def _apply_verified_locked(
         if verified.staged_patch is not None:
             if _on_apply_step:
                 _on_apply_step('staged')
+            staged_candidates = [
+                (rel, target_root / validate_rel_path(rel))
+                for rel in sorted(added_by_staged)
+            ]
+            existed_before_staged = {
+                rel for rel, path in staged_candidates if _path_exists_lstat(path)
+            }
             patches_applied = True
-            _git_ok(
-                ['-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false',
-                 'apply', '--index', os.fspath(verified.staged_patch)],
-                target_root,
-                'applying staged changes',
-            )
+            try:
+                _git_ok(
+                    ['-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false',
+                     'apply', '--index', os.fspath(verified.staged_patch)],
+                    target_root,
+                    'applying staged changes',
+                )
+            finally:
+                for rel, path in staged_candidates:
+                    if rel not in existed_before_staged and _path_exists_lstat(path):
+                        created_by_patches.add(rel)
 
         # 4d. Apply unstaged tracked changes (working tree only)
         if verified.unstaged_patch is not None:
             if _on_apply_step:
                 _on_apply_step('unstaged')
+            unstaged_candidates = [
+                (rel, target_root / validate_rel_path(rel))
+                for rel in sorted(added_by_unstaged)
+            ]
+            existed_before_unstaged = {
+                rel for rel, path in unstaged_candidates if _path_exists_lstat(path)
+            }
             patches_applied = True
-            _git_ok(
-                ['-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false',
-                 'apply', os.fspath(verified.unstaged_patch)],
-                target_root,
-                'applying unstaged changes',
-            )
+            try:
+                _git_ok(
+                    ['-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false',
+                     'apply', os.fspath(verified.unstaged_patch)],
+                    target_root,
+                    'applying unstaged changes',
+                )
+            finally:
+                for rel, path in unstaged_candidates:
+                    if rel not in existed_before_unstaged and _path_exists_lstat(path):
+                        created_by_patches.add(rel)
 
         # 4e. Copy verified untracked files exclusively
         if verified.untracked_dir is not None and untracked_entries:
@@ -2113,30 +2512,47 @@ def _apply_verified_locked(
             )
 
         # 4f. Clean up temp ref
-        _git_bytes(['update-ref', '-d', temp_ref], target_root)
+        if temp_ref_created:
+            _git_bytes(['update-ref', '-d', temp_ref], target_root)
     except BaseException as exc:
-        _rollback_target(
+        rollback_ok, rollback_failures = _rollback_target(
             target_root,
             orig_branch=orig_branch,
             orig_head_sha=orig_head_sha,
             branch=branch,
             orig_target_branch_exists=orig_target_branch_exists,
             orig_target_branch_sha=orig_target_branch_sha,
-            temp_ref=temp_ref,
+            temp_ref=temp_ref if temp_ref_created else '',
             copied_untracked=copied_untracked,
             created_dirs=created_dirs,
-            added_by_patches=sorted(added_by_patches),
+            created_by_patches=sorted(created_by_patches),
             patches_applied=patches_applied,
             branch_changed=branch_changed,
         )
         if isinstance(exc, HandoffError):
-            exc.details.setdefault('rolled_back', True)
+            exc.details['rolled_back'] = rollback_ok
+            if not rollback_ok:
+                exc.details['rollback_failures'] = rollback_failures
+                exc.message = f'{exc.message} (rollback incomplete: {"; ".join(rollback_failures)})'
             raise
+        if rollback_ok:
+            msg = f'Failed while applying transfer bundle (target rolled back cleanly): {exc}'
+            details: dict[str, Any] = {'rolled_back': True, 'cause': str(exc)}
+        else:
+            msg = (
+                f'Failed while applying transfer bundle and rollback did not fully succeed '
+                f'({"; ".join(rollback_failures)}): {exc}'
+            )
+            details = {
+                'rolled_back': False,
+                'rollback_failures': rollback_failures,
+                'cause': str(exc),
+            }
         raise HandoffError(
             'apply_failed',
-            f'Failed while applying transfer bundle (target rolled back cleanly): {exc}',
+            msg,
             status=500,
-            details={'rolled_back': True, 'cause': str(exc)},
+            details=details,
         ) from None
 
     return {
@@ -2190,7 +2606,7 @@ def stash_sender_changes(
             paths_to_stash = [p for p in (transferred_paths or []) if p]
             if not paths_to_stash:
                 return {'stashed': False, 'reason': 'only_excluded_secrets', 'stash_ref': '', 'message': ''}
-            args = [*env_args, 'stash', 'push', '-u', '-m', msg, '--', *paths_to_stash]
+            args = ['--literal-pathspecs', *env_args, 'stash', 'push', '-u', '-m', msg, '--', *paths_to_stash]
         else:
             args = [*env_args, 'stash', 'push', '-u', '-m', msg]
 
