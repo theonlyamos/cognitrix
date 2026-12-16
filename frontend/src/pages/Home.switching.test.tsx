@@ -3,6 +3,7 @@ import { memo } from 'react';
 import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChatMessage } from '@/context/SessionContext';
+import { getUiMode } from '@/lib/uiMode';
 import Home from './Home';
 
 const harness = vi.hoisted(() => ({
@@ -153,5 +154,33 @@ describe('Home switching chats and typing', () => {
       const idx = CHATS.indexOf(teamChat as unknown as (typeof CHATS)[number]);
       if (idx >= 0) CHATS.splice(idx, 1);
     }
+  });
+
+  it('hides chill-mode controls and ignores Ctrl+Shift+. in a pop-out window', async () => {
+    localStorage.setItem('uiMode', 'full');
+    renderHome('/home?chat=c1&popout=1');
+    await screen.findByRole('combobox');
+
+    expect(screen.queryByRole('group', { name: /app mode/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /switch to chill mode/i })).not.toBeInTheDocument();
+
+    fireEvent.keyDown(window, { ctrlKey: true, shiftKey: true, code: 'Period', key: '>' });
+
+    expect(screen.getByTestId('where')).toHaveTextContent('/home?chat=c1&popout=1');
+    expect(getUiMode()).toBe('full');
+    expect(localStorage.getItem('uiMode')).toBe('full');
+  });
+
+  it('shows chill-mode controls and lets Ctrl+Shift+. switch to chill mode in a normal window', async () => {
+    renderHome('/home?chat=c1');
+    await screen.findByRole('combobox');
+
+    expect(screen.getByRole('group', { name: /app mode/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /switch to chill mode/i })).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { ctrlKey: true, shiftKey: true, code: 'Period', key: '>' });
+
+    await waitFor(() => expect(screen.getByTestId('where')).toHaveTextContent('/chill'));
+    expect(getUiMode()).toBe('chill');
   });
 });
