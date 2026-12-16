@@ -6,10 +6,12 @@ import { chillStatus, turnThought } from '@/lib/turnThought';
 import { QuoteChips, SelectionReply } from '@/components/SelectionReply';
 import { withQuotes } from '@/lib/quoteReply';
 import { WaitingMessages, type WaitingMessage } from '@/components/WaitingMessages';
+import { nextStep } from '@/lib/proactive';
+import { applyWaitingOrder, hasOpenOverlay, isAtOrNearBottom, isInteractiveElement, isPlainKey, stripThinking } from '@/lib/chatShortcuts';
 import { useSession, type ChatMessage, type ToolArtifact, type ToolUse } from '@/context/SessionContext';
 import { useSSE, type SSEEvent } from '@/hooks/useSSE';
 import { useEventStream } from '@/hooks/useEventStream';
-import { fetchChatRuns, replayBoundary, useChatRuns } from '@/hooks/useChatRuns';
+import { fetchChatRuns, replayBoundary, useChatRuns, type ChatRunSummary } from '@/hooks/useChatRuns';
 import { parseSavedReply } from '@/lib/savedReply';
 import { useResource } from '@/hooks/useResource';
 import { LIGHT } from '@/lib/sharedGet';
@@ -68,6 +70,7 @@ import { DraftTextarea } from '@/components/DraftTextarea';
 import { useLatestCallback } from '@/hooks/useLatestCallback';
 import { useStickToBottom } from '@/hooks/useStickToBottom';
 import { useTailWindow } from '@/hooks/useTailWindow';
+import { usePaginatedChat } from '@/hooks/usePaginatedChat';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { CHATS_EDITED, chatHref, chatsStale, newChatHref, setChatNav, type ChatsEditedDetail } from '@/lib/chatNav';
 import { getSpeechPrefs, speakText, stopSpeaking } from '@/lib/speech';
@@ -194,6 +197,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const [waiting, setWaiting] = useState(false); // sent, before first token
   const [streaming, setStreaming] = useState(false); // actively streaming a reply
   const [stopping, setStopping] = useState(false);
+  const stoppingRef = useRef(false);
+  stoppingRef.current = stopping;
   const [stopError, setStopError] = useState<string | null>(null);
   const [planning, setPlanning] = useState<string | null>(null); // transient status (e.g. multi-step)
   // The page already shows "a reply is being written". Every piece of a
@@ -207,6 +212,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const [rework, setRework] = useState<Rework | null>(null);
   // Sent while the agent works; read after its current step (steering).
   const [waitingMsgs, setWaitingMsgs] = useState<WaitingMessage[]>([]);
+  const waitingMsgsRef = useRef(waitingMsgs);
+  waitingMsgsRef.current = waitingMsgs;
+  const reorderReqRef = useRef(0);
   const [steerError, setSteerError] = useState<string | null>(null);
   // Messages the agent never got to (the turn ended first): sent next.
   const resendRef = useRef<string | null>(null);
@@ -247,6 +255,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setQuotes((prev) => (prev.includes(text) ? prev : [...prev, text]));
     requestAnimationFrame(() => inputRef.current?.focus());
   }, []);
+  const quoteFromFile = useCallback((text: string) => {
+    setFileExpanded(false);
+    addQuote(text);
+  }, [addQuote]);
   const removeQuote = useCallback((index: number) => {
     setQuotes((prev) => prev.filter((_, i) => i !== index));
   }, []);
@@ -599,6 +611,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const followSidRef = useRef<string | null>(null);
   followSidRef.current = followSid;
   const runBaseRef = useRef<ChatMessage[]>([]);
+  const activeRunRef = useRef<ChatRunSummary | null>(null);
 
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const activeRef = useRef<string | null>(null);
@@ -1397,23 +1410,59 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // by whatever a streaming reply added meanwhile.)
   const tailTopRef = useRef<HTMLElement | null>(null);
   const anchorRef = useRef<{ node: Element; top: number } | null>(null);
+  const captureAnchor = useCallback(() => {
+    const el = transcriptRef.current;
+    const node = tailTopRef.current?.nextElementSibling ?? null;
+    anchorRef.current = el && node
+      ? { node, top: node.getBoundingClientRect().top - el.getBoundingClientRect().top }
+      : null;
+  }, []);
   const tail = useTailWindow(messages.length, activeSessionId, {
-    beforeStep: () => {
-      const el = transcriptRef.current;
-      const node = tailTopRef.current?.nextElementSibling ?? null;
-      anchorRef.current = el && node
-        ? { node, top: node.getBoundingClientRect().top - el.getBoundingClientRect().top }
-        : null;
-    },
+    beforeStep: captureAnchor,
     root: () => transcriptRef.current,
   });
   const shownFrom = tail.start;
   const collapseTail = tail.collapse;
   const tailTopWatch = tail.topRef;
+  const paginatedChat = usePaginatedChat({
+    autoLoadEnabled: shownFrom === 0 && !stick.atBottom,
+    root: () => transcriptRef.current,
+    beforePrepend: captureAnchor,
+    onPrepend: ({ messages: nextHistory, prevHistoryCount, mergedRaw, startIndex, total }) => {
+      if (followSidRef.current && activeRunRef.current) {
+        const run = activeRunRef.current;
+        const globalBoundary = replayBoundary(mergedRaw, run, { startIndex, total });
+        const localBoundary = Math.max(0, Math.min(mergedRaw.length, globalBoundary - startIndex));
+        const nextBase = typeof run.history_len === 'number'
+          ? toChatMessages(parseChatEntries(mergedRaw.slice(0, localBoundary), { startIndex }))
+          : nextHistory;
+        const prevBaseCount = runBaseRef.current.length;
+        runBaseRef.current = nextBase;
+        setMessages([...nextBase, ...messagesRef.current.slice(prevBaseCount)]);
+        return;
+      }
+      setMessages([...nextHistory, ...messagesRef.current.slice(prevHistoryCount)]);
+    },
+  });
+  const resetPaginatedChat = paginatedChat.reset;
+  const loadInitialChat = paginatedChat.loadInitial;
+  const commitInitialChat = paginatedChat.commitInitial;
+  const loadEarlierChat = paginatedChat.loadEarlier;
+  const syncTruncatedChat = paginatedChat.syncTruncated;
+  const priorTurnsRef = paginatedChat.priorTurnsRef;
+  const paginatedTopWatch = paginatedChat.topRef;
   const setTailTop = useCallback((node: HTMLDivElement | null) => {
     tailTopRef.current = node;
     tailTopWatch(node);
-  }, [tailTopWatch]);
+    paginatedTopWatch(node);
+  }, [tailTopWatch, paginatedTopWatch]);
+  const showEarlierMessages = useCallback(() => {
+    if (shownFrom > 0) {
+      tail.showEarlier();
+    } else if (paginatedChat.hasMore) {
+      void loadEarlierChat();
+    }
+  }, [shownFrom, tail, paginatedChat.hasMore, loadEarlierChat]);
   const stickFollowing = stick.followingRef;
   useLayoutEffect(() => {
     const el = transcriptRef.current;
@@ -1422,7 +1471,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     if (!el || !anchor || !anchor.node.isConnected || stickFollowing.current) return;
     const moved = anchor.node.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.top;
     if (Math.abs(moved) > 1) el.scrollTop += moved;
-  }, [shownFrom, stickFollowing]);
+  }, [shownFrom, paginatedChat.prependTick, stickFollowing]);
   useLayoutEffect(() => { stickNow(); }, [messages, waiting, planning, stickNow, shownFrom]);
   // Sending something always brings the chat back to the bottom. `send` and
   // `steer` ask for it when they put the message on the page; it happens once
@@ -1512,12 +1561,14 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setEditSource(null);
   }, [revokePreviewUrl]);
 
-  const resetThreadState = useCallback(() => {
+  const resetThreadState = useCallback((keepPendingFor?: string) => {
     clearStopFallback();
     setDraftRunsOn(null);
     failedRunsOnSave.current = null;
     setQuotes([]);
     turnGenerationRef.current += 1;
+    activeRunRef.current = null;
+    resetPaginatedChat(keepPendingFor);
     clearMessages();
     writingRef.current = false;
     setWaiting(false);
@@ -1536,7 +1587,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     resendRef.current = null;
     clearComposerMedia();
     resetDeviceFolders();
-  }, [clearComposerMedia, clearMessages, clearStopFallback, setIsStreaming, resetDeviceFolders]);
+  }, [clearComposerMedia, clearMessages, clearStopFallback, setIsStreaming, resetDeviceFolders, resetPaginatedChat]);
 
   const adoptSession = useCallback(
     (id: string | null) => {
@@ -1570,13 +1621,13 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       if (openingChatRef.current && openingChatRef.current !== id) return false;
       const seq = ++loadSeqRef.current;
       try {
-        const [res, runs] = await Promise.all([
-          api.get(`/sessions/${id}/chat`),
+        const [loaded, runs] = await Promise.all([
+          loadInitialChat(id),
           attach && agentId ? fetchChatRuns(agentId).catch(() => []) : Promise.resolve([]),
         ]);
         // Another chat was asked for meanwhile (clicking quickly from one
         // chat to the next): that one wins, whichever answer comes back last.
-        if (seq !== loadSeqRef.current) return false;
+        if (seq !== loadSeqRef.current || loaded.stale) return false;
         if (
           expectedGeneration !== undefined
           && turnGenerationRef.current !== expectedGeneration
@@ -1588,7 +1639,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         adoptSession(id);
         if (openingChatRef.current === id) setOpeningChat(null);
         const run = runs.find((item) => item.session_id === id);
-        const history = toChatMessages(parseChatEntries(res.data));
+        const committed = commitInitialChat(loaded);
+        const { messages: history, rawMessages, startIndex, total } = committed;
         setMessages(history);
         writingRef.current = false;
         setWaitingMsgs(run?.inbox ?? []);
@@ -1602,14 +1654,21 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           // Still working on the server: show what it has done so far and
           // follow it live until it finishes. The turn may already be saved
           // (it ends just after saving), so start from the history before it.
-          runBaseRef.current = Array.isArray(res.data) && typeof run.history_len === 'number'
-            ? toChatMessages(parseChatEntries(res.data.slice(0, replayBoundary(res.data, run))))
+          activeRunRef.current = run;
+          const globalBoundary = replayBoundary(rawMessages, run, {
+            startIndex,
+            total,
+          });
+          const localBoundary = Math.max(0, Math.min(rawMessages.length, globalBoundary - startIndex));
+          runBaseRef.current = typeof run.history_len === 'number'
+            ? toChatMessages(parseChatEntries(rawMessages.slice(0, localBoundary), { startIndex }))
             : history;
           setFollowSid(id);
           setWaiting(true);
           setStreaming(false);
           setIsStreaming(true);
         } else {
+          activeRunRef.current = null;
           setFollowSid(null);
           setWaiting(false);
           setStreaming(false);
@@ -1639,7 +1698,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         return false;
       }
     },
-    [adoptSession, agentId, clearComposerMedia, setIsStreaming, setMessages, setOpeningChat],
+    [adoptSession, agentId, clearComposerMedia, commitInitialChat, loadInitialChat, setIsStreaming, setMessages, setOpeningChat],
   );
 
   const finishTurn = useCallback((
@@ -1847,6 +1906,19 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         case 'message_withdrawn': {
           const gone = (event as { id?: string }).id;
           if (gone) setWaitingMsgs((prev) => prev.filter((m) => m.id !== gone));
+          break;
+        }
+        case 'inbox_reordered': {
+          const reordered = (event as { messages?: WaitingMessage[] }).messages;
+          if (Array.isArray(reordered)) {
+            const valid = reordered.filter(
+              (m): m is WaitingMessage => Boolean(m && typeof m.id === 'string' && typeof m.content === 'string'),
+            );
+            setWaitingMsgs((prev) => {
+              const held = prev.filter((m) => m.id.startsWith(HELD_PREFIX));
+              return [...valid, ...held];
+            });
+          }
           break;
         }
         case 'message_delivered': {
@@ -2272,12 +2344,16 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           let end = replace.index + 1;
           while (end < all.length && all[end].role === 'user' && (isUploadNote(all[end]) || !all[end].content.trim())) end += 1;
           const label = /(\n|^)📎 .*$/s.exec(all[replace.index].content)?.[0] ?? '';
-          setMessages(all.slice(0, end).map((m, i) => (
+          const kept = all.slice(0, end).map((m, i) => (
             // Re-sent now: the new answer's time is measured from here.
             i === replace.index ? { ...m, timestamp: new Date().toISOString(), content: `${msg}${label && !label.startsWith('\n') && msg ? '\n' : ''}${label}` } : m
-          )));
+          ));
+          syncTruncatedChat(kept);
+          setMessages(kept);
         } else {
-          setMessages(messagesRef.current.slice(0, replace.index));
+          const kept = messagesRef.current.slice(0, replace.index);
+          syncTruncatedChat(kept);
+          setMessages(kept);
         }
         // A retry of a failed turn leaves an edit the person has open alone.
         if (!opts.keepComposer) {
@@ -2383,7 +2459,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         return false;
       }
     },
-    [busy, question, postQuestionAction, steer, addMessage, clearStopFallback, editSource, finishTurn, isConnected, setIsStreaming, setMessages, rework, agentId, activeSessionId, streamId, refreshRuns, revokePreviewUrl, uploadError, draftRunsOn, setInput, markTurnAck, beforeSendFolders],
+    [busy, question, postQuestionAction, steer, addMessage, clearStopFallback, editSource, finishTurn, isConnected, setIsStreaming, setMessages, syncTruncatedChat, rework, agentId, activeSessionId, streamId, refreshRuns, revokePreviewUrl, uploadError, draftRunsOn, setInput, markTurnAck, beforeSendFolders],
   );
 
   // A button on an agent's card was pressed: tell the agent, as a message.
@@ -2447,8 +2523,39 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     }
   }, [setInput]);
 
+  const reorderWaiting = useCallback(async (order: string[]) => {
+    const sessionId = activeRef.current;
+    setSteerError(null);
+    const prevIds = waitingMsgsRef.current.map((m) => m.id);
+    setWaitingMsgs((current) => applyWaitingOrder(current, order));
+    const serverOrder = order.filter((id) => !id.startsWith(HELD_PREFIX));
+    if (!sessionId || serverOrder.length < 2) return;
+    const reqId = ++reorderReqRef.current;
+    try {
+      const { data } = await api.patch<{ messages?: WaitingMessage[] }>(
+        `/agents/runs/${encodeURIComponent(sessionId)}/inbox/order`,
+        { order: serverOrder },
+      );
+      if (activeRef.current !== sessionId || reorderReqRef.current !== reqId) return;
+      if (Array.isArray(data?.messages)) {
+        const valid = data.messages.filter(
+          (m): m is WaitingMessage => Boolean(m && typeof m.id === 'string' && typeof m.content === 'string'),
+        );
+        setWaitingMsgs((current) => {
+          const held = current.filter((m) => m.id.startsWith(HELD_PREFIX));
+          return [...valid, ...held];
+        });
+      }
+    } catch (error) {
+      if (activeRef.current !== sessionId || reorderReqRef.current !== reqId) return;
+      setWaitingMsgs((current) => applyWaitingOrder(current, prevIds));
+      setSteerError(errorMessage(error, tr('ui.home.couldNotReorderWaiting')));
+    }
+  }, []);
+
   const stop = useCallback(async () => {
-    if (!busy || stopping) return;
+    if (!busy || stopping || stoppingRef.current) return;
+    stoppingRef.current = true;
     const generation = turnGenerationRef.current;
     setStopping(true);
     setStopError(null);
@@ -2480,6 +2587,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         return;
       }
       clearStopFallback();
+      stoppingRef.current = false;
       setStopping(false);
       setStopError(tr('ui.home.unableToStopTheResponse'));
     }
@@ -2492,7 +2600,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     const index = all.findIndex((m) => m.id === message.id);
     if (index < 0) return;
     setRework({
-      turn: all.slice(0, index).filter(isUserTurn).length,
+      turn: priorTurnsRef.current + all.slice(0, index).filter(isUserTurn).length,
       index,
       expected: message.content,
       keep: carriesUploads(all, index),
@@ -2500,7 +2608,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setReworkError(null);
     setInput(message.content.replace(/\n?📎 .*$/s, ''));
     requestAnimationFrame(() => inputRef.current?.focus());
-  }, [setInput]);
+  }, [priorTurnsRef, setInput]);
 
   // Ask the last question again for a different answer.
   const regenerate = useLatestCallback(() => {
@@ -2510,7 +2618,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     if (index < 0) return;
     const question = all[index];
     void send(question.content.replace(/\n?📎 .*$/s, ''), 'chat', {
-      turn: all.slice(0, index).filter(isUserTurn).length,
+      turn: priorTurnsRef.current + all.slice(0, index).filter(isUserTurn).length,
       index,
       expected: question.content,
       keep: carriesUploads(all, index),
@@ -2534,7 +2642,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     if (id === activeSessionId) { setOpeningChat(null); return; }
     if (!incognitoSidRef.current) setIncognito(false);
     leaveRunningTurn();
-    resetThreadState();
+    resetThreadState(id);
     setOpeningChat(id);
     void openConversation(id);
   };
@@ -2591,7 +2699,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     if (question < 0) return;
     try {
       const { data } = await api.post<{ id: string }>(`/sessions/${encodeURIComponent(activeSessionId)}/branch`, {
-        turn: all.slice(0, question).filter(isUserTurn).length,
+        turn: priorTurnsRef.current + all.slice(0, question).filter(isUserTurn).length,
         expected: all[question].content,
       });
       setReworkError(null);
@@ -3063,6 +3171,53 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     window.setTimeout(() => inputRef.current?.focus(), 0);
   }, [addQuote, toggleTerminal]);
 
+  const actionableNextStep = useMemo(() => {
+    if (chill || picking || busy || streaming || lastReplyIndex < 0 || lastReplyIndex !== messages.length - 1) {
+      return null;
+    }
+    const last = messages[lastReplyIndex];
+    if (!last || last.role !== 'assistant') return null;
+    const replyText = last.plain ? last.content : stripThinking(last.content);
+    return nextStep(replyText)?.step ?? null;
+  }, [chill, picking, busy, streaming, lastReplyIndex, messages]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const overlayOpen = (
+        fileExpanded
+        || appViewExpanded
+        || artifactExpanded
+        || changesExpanded
+        || skillMenuOpen
+        || sideOpen
+        || voice.active
+        || liveVoice
+        || (terminalOpen && terminalMax)
+        || hasOpenOverlay()
+      );
+      if (isPlainKey(event, 'Escape')) {
+        if (!busy || stopping || stoppingRef.current || overlayOpen) return;
+        if (isInteractiveElement(event.target)) return;
+        event.preventDefault();
+        void stop();
+        return;
+      }
+      if (isPlainKey(event, ' ')) {
+        if (!actionableNextStep || busy || streaming || overlayOpen) return;
+        if (isInteractiveElement(event.target) || isInteractiveElement(document.activeElement)) return;
+        if (!isAtOrNearBottom(transcriptRef.current, stick.atBottom)) return;
+        event.preventDefault();
+        acceptNextStep(actionableNextStep);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    acceptNextStep, actionableNextStep, appViewExpanded, artifactExpanded, busy, changesExpanded,
+    fileExpanded, liveVoice, sideOpen, skillMenuOpen, stick.atBottom, stop, stopping, streaming,
+    terminalMax, terminalOpen, voice.active,
+  ]);
+
   const liveOptions: LiveVoiceOptions = {
     enabled: liveVoice,
     busy,
@@ -3106,7 +3261,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     if (index < 0) return null;
     return {
       index,
-      turn: all.slice(0, index).filter(isUserTurn).length,
+      turn: paginatedChat.priorTurns + all.slice(0, index).filter(isUserTurn).length,
       expected: all[index].content,
       keep: carriesUploads(all, index),
       text: all[index].content.replace(/\n?📎 .*$/s, ''),
@@ -3380,7 +3535,20 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); selectSkill(filteredSkills[skillIndex]); return; }
               if (e.key === 'Escape') { e.preventDefault(); setMenuHidden(true); return; }
             }
-            if (e.key === 'Escape' && busy && !stopping) {
+            if (
+              isPlainKey(e, 'Escape')
+              && busy
+              && !stopping
+              && !stoppingRef.current
+              && !fileExpanded
+              && !appViewExpanded
+              && !artifactExpanded
+              && !changesExpanded
+              && !sideOpen
+              && !voice.active
+              && !liveVoice
+              && !hasOpenOverlay()
+            ) {
               // Stop the current step; anything waiting goes next.
               e.preventDefault();
               void stop();
@@ -3773,7 +3941,19 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               if (imgs.length) { e.preventDefault(); void addFiles(imgs); }
             }}
             onKeyDown={(e) => {
-              if (e.key === 'Escape' && busy && !stopping) { e.preventDefault(); void stop(); return; }
+              if (
+                isPlainKey(e, 'Escape')
+                && busy
+                && !stopping
+                && !stoppingRef.current
+                && !fileExpanded
+                && !appViewExpanded
+                && !artifactExpanded
+                && !changesExpanded
+                && !voice.active
+                && !liveVoice
+                && !hasOpenOverlay()
+              ) { e.preventDefault(); void stop(); return; }
               if (isSendKey(e, getSendKey())) { e.preventDefault(); void send(draft.get()); }
             }}
             aria-label={tr('ui.chill.messageYourAssistant')}
@@ -3816,7 +3996,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
 
   const chillStage = !chill ? null
     : artifactOpen ? <ArtifactViewer pageId={artifactOpen} variant="panel" onClose={closeStage} onGone={closeArtifact} />
-      : fileOpen ? <FileViewer fileId={fileOpen} onClose={closeStage} />
+      : fileOpen ? <FileViewer fileId={fileOpen} onClose={closeStage} onQuote={quoteFromFile} />
         : changesOpen ? (
           <ChangesPanel key={changesOpen.seq} state={chatChanges} initialSource={changesOpen.source} initialPath={changesOpen.path} onClose={closeStage} onCopyBack={copyBack} />
         ) : appViewOpen ? (
@@ -4188,10 +4368,15 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           ) : (
             <div className="py-4">
               {/* A long chat opens from its end; older messages are added above as the reader scrolls up to them. */}
-              {shownFrom > 0 && (
+              {(shownFrom > 0 || paginatedChat.hasMore) && (
                 <div ref={setTailTop} className="mx-auto flex w-full max-w-3xl justify-center px-4 pb-3 sm:px-6">
-                  <button type="button" onClick={tail.showEarlier} className="min-h-11 rounded-full border border-line bg-panel px-3.5 text-[12.5px] text-fg-dim transition-colors hover:text-fg sm:min-h-0 sm:py-1.5">
-                    {tr('ui.home.showEarlierMessages')}
+                  <button
+                    type="button"
+                    onClick={showEarlierMessages}
+                    disabled={shownFrom === 0 && paginatedChat.loadingOlder}
+                    className="min-h-11 rounded-full border border-line bg-panel px-3.5 text-[12.5px] text-fg-dim transition-colors hover:text-fg disabled:opacity-60 sm:min-h-0 sm:py-1.5"
+                  >
+                    {shownFrom === 0 && paginatedChat.loadingOlder ? tr('ui.home.loadingEarlierMessages') : tr('ui.home.showEarlierMessages')}
                   </button>
                 </div>
               )}
@@ -4244,6 +4429,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                 sendingNow={stopping}
                 onEdit={(m) => void withdrawWaiting(m, true)}
                 onRemove={(m) => void withdrawWaiting(m, false)}
+                onReorder={(order) => void reorderWaiting(order)}
               />
             </div>
           )}
@@ -4317,6 +4503,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             onBack={sidebarOpen ? closeFile : undefined}
             expanded={fileExpanded}
             onToggleExpand={() => setFileExpanded((v) => !v)}
+            onQuote={quoteFromFile}
           />
         </aside>
       )}

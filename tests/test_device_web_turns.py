@@ -88,6 +88,52 @@ async def test_remote_web_inbox_is_bound_to_peer_and_original_run(monkeypatch):
     assert await inbox.edit(origin, text='late') is None
 
 
+async def test_remote_web_inbox_reorder_rpc_forwarding(monkeypatch):
+    origin = runs.ChatRun('owner-here', 'agent', 'web-chat', remote_device='there')
+    executor = runs.ChatRun('owner-there', 'agent', 'web-chat', steerable=True,
+                            forwarded_from=('here', origin.run_id))
+    remote = SimpleNamespace(engine=SimpleNamespace(owner=executor.user_key))
+    local = SimpleNamespace(engine=SimpleNamespace(owner=origin.user_key))
+    monkeypatch.setattr(runs, 'get_run', lambda owner, sid: executor if (owner, sid) == (
+        executor.user_key, executor.session_id) else None)
+
+    seen_calls = []
+
+    async def call(device, op, args):
+        seen_calls.append((device, op, args))
+        with monkeypatch.context() as patch:
+            patch.setattr(turns, 'sync', lambda: remote)
+            assert await inbox._handle('another-peer', args, None) is None
+            assert await inbox._handle('here', {**args, 'sender_run_id': 'wrong-run'}, None) is None
+            return await inbox._handle('here', args, None)
+
+    local.call = call
+    monkeypatch.setattr(turns, 'sync', lambda: local)
+
+    first = await inbox.edit(origin, text='first step')
+    second = await inbox.edit(origin, text='second step')
+    third = await inbox.edit(origin, text='third step')
+    assert first and second and third
+
+    reordered = await inbox.edit(origin, reorder=[third['id'], first['id']])
+    assert [m['id'] for m in reordered] == [third['id'], first['id'], second['id']]
+    assert [m.id for m in executor.inbox] == [third['id'], first['id'], second['id']]
+    assert seen_calls[-1] == (
+        'there',
+        'chat_inbox',
+        {'session_id': 'web-chat', 'sender_run_id': origin.run_id, 'reorder': [third['id'], first['id']]},
+    )
+    events = [e for e in executor.events if e.get('type') == 'inbox_reordered']
+    assert len(events) == 1
+    assert [m['id'] for m in events[0]['messages']] == [third['id'], first['id'], second['id']]
+
+    with pytest.raises(CallError, match='list of message ids'):
+        await inbox.edit(origin, reorder=[123])  # type: ignore[list-item]
+
+    executor.finish({'type': 'turn_complete'})
+    assert await inbox.edit(origin, reorder=[first['id'], second['id']]) is None
+
+
 async def test_stop_returns_only_the_executors_unread_messages(manager, monkeypatch):
     ready = asyncio.Event()
     stopped = asyncio.Event()

@@ -203,12 +203,17 @@ async def create_task(title: str, description: str, steps: list[str] | None = No
     new_agent makes a saved agent for this task and assigns it, in one step: the same fields as Create Agent
     (name, description, tools, instructions, model, kind, folders). Use it when no agent you have fits."""
     from cognitrix.tasks.base import Task
-    from cognitrix.tasks.scheduler import compute_next_run, normalize_schedule_at, validate_schedule
+    from cognitrix.tasks.scheduler import (
+        compute_next_run,
+        normalize_schedule_at,
+        validate_schedule,
+    )
     _require_scope('write')
     if (not isinstance(start_now, bool) or not isinstance(swarm, bool)
             or (schedule_enabled is not None and not isinstance(schedule_enabled, bool))):
         return ToolOutcome.failure('invalid_task', 'Boolean task options must be true or false')
-    if schedule_interval_seconds is not None and not isinstance(schedule_interval_seconds, int):
+    if schedule_interval_seconds is not None and (
+            isinstance(schedule_interval_seconds, bool) or not isinstance(schedule_interval_seconds, int)):
         return ToolOutcome.failure('invalid_schedule', 'schedule_interval_seconds must be an integer')
     if not title.strip() or not description.strip():
         return ToolOutcome.failure('invalid_task', 'Task title and description are required')
@@ -387,7 +392,12 @@ async def update_task(task_ref: str, title: str | None = None, description: str 
     report_to (person, creator or both) and report_only_on (always, failure or changed) change who hears
     when a run ends; creator only works on a task an agent created. done_when replaces what a finished
     result must have (an empty string removes it)."""
-    from cognitrix.tasks.scheduler import compute_next_run, normalize_schedule_at, validate_schedule
+    from cognitrix.tasks.scheduler import (
+        compute_next_run,
+        normalize_pre_check_command,
+        normalize_schedule_at,
+        validate_schedule,
+    )
     _require_scope('write')
     if (not isinstance(clear_schedule, bool) or (swarm is not None and not isinstance(swarm, bool))
             or (schedule_enabled is not None and not isinstance(schedule_enabled, bool))):
@@ -410,6 +420,7 @@ async def update_task(task_ref: str, title: str | None = None, description: str 
             or schedule_enabled is not None or clear_schedule or swarm is not None
             or report_to is not None or report_only_on is not None or done_when is not None):
         return ToolOutcome.failure('nothing_to_update', 'Pass at least one field to change')
+    ctx = current_execution_context()
     try:
         task = await _task(task_ref)
         was_enabled = bool(task.schedule_enabled)
@@ -451,6 +462,14 @@ async def update_task(task_ref: str, title: str | None = None, description: str 
             reason = validate_schedule(task, respecified=new_type or (bool(schedule_enabled) and not was_enabled))
             if reason:
                 return ToolOutcome.failure('invalid_schedule', reason)
+        if task.schedule_enabled and normalize_pre_check_command(getattr(task, 'pre_check_command', None)) and (
+                ctx.api_key_id or ctx.read_only):
+            return ToolOutcome.failure(
+                'authorization_denied',
+                'API keys and read-only turns cannot arm or edit a scheduled task with pre_check_command; '
+                'edit it while signed in.',
+                denied=True,
+            )
         if task.schedule_enabled:
             _require_scope('run')
             if not task.assigned_agents:
@@ -693,7 +712,9 @@ async def list_tasks(status: str | None = None, search: str | None = None, limit
             continue
         total += 1
         if len(lines) < limit:
+            pre_check = '; pre-check configured' if getattr(task, 'pre_check_command', None) else ''
             lines.append(f'- {task.title} (id {task.id}): {state}; schedule: {_schedule_text(task)}'
+                         + pre_check
                          + ('' if task.owner_id else '; shared'))
     if not lines:
         return ToolOutcome.success('No matching tasks.' if (wanted or words) else 'There are no tasks yet.')
@@ -725,6 +746,11 @@ async def get_task(task_ref: str, runs: int = 5) -> ToolOutcome:
              f'Status: {_status(task, latest)}',
              f'Schedule: {_schedule_text(task)}',
              f'Owner: {"you" if task.owner_id else "shared"}']
+    if getattr(task, 'pre_check_command', None):
+        from cognitrix.tasks.scheduler import PRE_CHECK_DEFAULT_TIMEOUT
+        timeout = getattr(task, 'pre_check_timeout', None) or PRE_CHECK_DEFAULT_TIMEOUT
+        status_note = f', last: {task.pre_check_last_status}' if getattr(task, 'pre_check_last_status', None) else ''
+        lines.append(f'Pre-check: {task.pre_check_command} (timeout {timeout}s{status_note})')
     lines.append(await _report_line(task))
     agents = await _agent_names(list(task.assigned_agents or []))
     if task.team_id:

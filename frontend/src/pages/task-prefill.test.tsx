@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import TaskPage from '@/pages/TaskPage';
@@ -105,5 +105,41 @@ describe('TaskPage assignment prefill', () => {
     renderTaskPage('/tasks/task-1/edit?agentId=agent-1&teamId=team-1');
 
     await waitFor(() => expect(screen.getByRole('combobox', { name: /Who does it/ })).toHaveValue('agent:agent-2'));
+  });
+
+  it('hydrates and submits pre_check_command and pre_check_timeout on scheduled tasks', async () => {
+    harness.resources.set('/tasks/task-2', {
+      data: {
+        id: 'task-2',
+        title: 'Repo watch',
+        description: 'Check repo changes.',
+        assigned_agents: ['agent-1'],
+        team_id: null,
+        step_instructions: {},
+        schedule_interval: 300,
+        schedule_enabled: true,
+        pre_check_command: 'git status --porcelain | grep -q .',
+        pre_check_timeout: 25,
+      },
+    });
+
+    renderTaskPage('/tasks/task-2/edit');
+
+    const cmdInput = await screen.findByLabelText(/Pre-check command/i);
+    const timeoutInput = screen.getByLabelText(/Timeout \(s\)/i);
+    expect(cmdInput).toHaveValue('git status --porcelain | grep -q .');
+    expect(timeoutInput).toHaveValue(25);
+
+    fireEvent.change(cmdInput, { target: { value: '  test -f ready.flag  ' } });
+    fireEvent.change(timeoutInput, { target: { value: '40' } });
+    fireEvent.click(screen.getByRole('button', { name: /Save/i }));
+
+    await waitFor(() => expect(harness.apiPost).toHaveBeenCalledTimes(1));
+    expect(harness.apiPost.mock.calls[0][0]).toBe('/tasks');
+    expect(harness.apiPost.mock.calls[0][1]).toMatchObject({
+      id: 'task-2',
+      pre_check_command: 'test -f ready.flag',
+      pre_check_timeout: 40,
+    });
   });
 });

@@ -343,7 +343,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
               aria-label={tr('ui.sidebarChats.chatName')}
               onChange={(e) => setRenaming({ id: c.id, title: e.target.value })}
               onBlur={saveRename}
-              onKeyDown={(e) => { if (e.key === 'Escape') setRenaming(null); }}
+              onKeyDown={(e) => { if (e.key === 'Escape') { e.preventDefault(); setRenaming(null); } }}
               className="min-h-11 w-full min-w-0 rounded-lg border border-accent bg-bg px-2 text-[13px] text-fg focus:outline-none md:min-h-8"
             />
           </form>

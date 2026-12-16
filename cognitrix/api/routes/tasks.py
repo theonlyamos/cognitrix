@@ -34,7 +34,15 @@ from cognitrix.tasks.run import (
     TaskRunStatus,
     run_acl_allowed,
 )
-from cognitrix.tasks.scheduler import SCHEDULE_FIELDS, compute_next_run, normalize_schedule_at, validate_schedule
+from cognitrix.tasks.scheduler import (
+    SCHEDULE_FIELDS,
+    compute_next_run,
+    normalize_pre_check_command,
+    normalize_schedule_at,
+    validate_pre_check,
+    validate_pre_check_policy,
+    validate_schedule,
+)
 from cognitrix.tasks.step import TaskRunStep
 
 from ...celery_worker import broker_available, ensure_local_worker, run_task
@@ -799,6 +807,8 @@ async def save_task(request: Request, task: Task, background_tasks: BackgroundTa
     type_fields = ('schedule_at', 'schedule_interval', 'schedule_cron')
     respecified = bool(set(type_fields) & task.model_fields_set)
     toggling = 'schedule_enabled' in task.model_fields_set and not respecified
+    pre_check_fields = ('pre_check_command', 'pre_check_timeout')
+    pre_check_touched = bool(set(pre_check_fields) & task.model_fields_set)
     if stored:
         # save() below is a full-row write: anything the client didn't send
         # resets to default. Callback fields never round-trip (stripped from
@@ -806,7 +816,7 @@ async def save_task(request: Request, task: Task, background_tasks: BackgroundTa
         # carry them over instead of silently wiping them.
         for field in ('notes', 'max_runs_per_day', 'swarm', 'read_memory',
                       'report_to', 'report_only_on', 'result_artifact', 'computer', 'project_id',
-                      'done_when'):
+                      'done_when', 'pre_check_command', 'pre_check_timeout'):
             if field not in task.model_fields_set:
                 setattr(task, field, getattr(stored, field))
         if not respecified:
@@ -814,10 +824,22 @@ async def save_task(request: Request, task: Task, background_tasks: BackgroundTa
             # Carry the whole schedule over. A title-only edit leaves it as-is
             # (recomputing would push an enabled interval's next fire back).
             for field in SCHEDULE_FIELDS:
+                if field in pre_check_fields and field in task.model_fields_set:
+                    continue
                 setattr(task, field, getattr(stored, field))
             if toggling:
                 task.schedule_enabled = desired_enabled
                 task.next_run_at = compute_next_run(task) if desired_enabled else None
+
+    # Pre-check status metadata is server-owned.
+    task.pre_check_command = normalize_pre_check_command(task.pre_check_command)
+    stored_pre_check = normalize_pre_check_command(stored.pre_check_command) if stored else None
+    if stored is not None and task.pre_check_command == stored_pre_check:
+        task.pre_check_last_skipped_at = stored.pre_check_last_skipped_at
+        task.pre_check_last_status = stored.pre_check_last_status
+    else:
+        task.pre_check_last_skipped_at = None
+        task.pre_check_last_status = None
 
     # Scheduling executes the orchestrator later — same rule as autostart:
     # 'run' scope + allowlists for API keys. Covers (re)defining a schedule,
@@ -844,6 +866,31 @@ async def save_task(request: Request, task: Task, background_tasks: BackgroundTa
         else:
             task.next_run_at = None
             task.schedule_enabled = False
+    elif pre_check_touched or stored is None:
+        pre_check_error = validate_pre_check(task.pre_check_command, task.pre_check_timeout)
+        if pre_check_error:
+            raise HTTPException(status_code=422, detail=pre_check_error)
+
+    stored_pre_check_timeout = stored.pre_check_timeout if stored else None
+    if ctx.api_key is not None:
+        if (
+            task.pre_check_command != stored_pre_check
+            or task.pre_check_timeout != stored_pre_check_timeout
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="API keys cannot configure pre_check_command or pre_check_timeout. Configure it while signed in.",
+            )
+        if task.schedule_enabled and task.pre_check_command:
+            raise HTTPException(
+                status_code=403,
+                detail="API keys cannot arm or modify a scheduled task with pre_check_command. Edit it while signed in.",
+            )
+
+    if (respecified and task.schedule_enabled) or pre_check_touched or stored is None or (toggling and task.schedule_enabled):
+        policy_error = await validate_pre_check_policy(task, task.pre_check_command, task.pre_check_timeout)
+        if policy_error:
+            raise HTTPException(status_code=422, detail=policy_error)
 
     if stored is not None and stored.schedule_enabled and not task.schedule_enabled:
         # Turning the schedule off from the edit form means stop, like the
@@ -1303,6 +1350,12 @@ async def toggle_schedule(task_id: str, body: ScheduleToggle,
             if not ctx.has_scope('run'):
                 raise HTTPException(status_code=403, detail="API key missing required scope: run (schedule)")
             _check_task_allowlists(ctx, task)
+            if normalize_pre_check_command(task.pre_check_command):
+                raise HTTPException(
+                    status_code=403,
+                    detail="API keys cannot enable a schedule on a task with pre_check_command. "
+                           "Switch it on while signed in.",
+                )
             # The schedule would run under the key, which never gets the person's browser.
             if await _works_in_browser(task):
                 raise HTTPException(status_code=422, detail="This task works in a browser, whose schedule an API "
@@ -1310,6 +1363,9 @@ async def toggle_schedule(task_id: str, body: ScheduleToggle,
         if task.schedule_at and datetime.fromisoformat(task.schedule_at) <= \
                 datetime.now(UTC).replace(tzinfo=None):
             raise HTTPException(status_code=422, detail="schedule_at is in the past; set a new time")
+        pre_check_error = await validate_pre_check_policy(task, task.pre_check_command, task.pre_check_timeout)
+        if pre_check_error:
+            raise HTTPException(status_code=422, detail=pre_check_error)
         requested_by, _actor_key = _run_identity(ctx)
         authority_kind, authority_id = _run_authority(ctx)
         updates = {

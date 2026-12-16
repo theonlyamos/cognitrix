@@ -311,26 +311,45 @@ async def proactive_tick(now: datetime | None = None) -> None:
 async def repeated_requests(owner: str) -> list[str]:
     """Requests the person made about the same way three or more times in two weeks."""
     from cognitrix.memory import semantic
+    from cognitrix.sessions import messages as session_messages
     from cognitrix.sessions.base import Session
 
     try:
-        sessions = await Session.find({'user_id': owner}) or []
+        sessions = await Session.find({'user_id': owner}, hydrate_messages=False) or []
     except Exception:
         return []
     cutoff = datetime.now() - timedelta(days=REPEAT_DAYS)
-    firsts: list[str] = []
+    candidates: list[Any] = []
     for session in sessions:
         updated = getattr(session, 'updated_at', None)
         if isinstance(updated, datetime) and updated.replace(tzinfo=None) < cutoff:
             continue
         if getattr(session, 'incognito', False) or getattr(session, 'task_id', None):
             continue
-        for message in session.chat or []:
-            if str(message.get('role', '')).lower() == 'user' and message.get('type', 'text') == 'text':
+        candidates.append(session)
+    if not candidates:
+        return []
+    need_first = [str(s.id) for s in candidates if getattr(s, 'id', None) and not (s.chat or [])]
+    first_by_sid = (
+        await session_messages.first_user_messages_for_sessions(need_first, require_explicit_text=False)
+        if need_first
+        else {}
+    )
+    firsts: list[str] = []
+    for session in candidates:
+        if session.chat:
+            for message in session.chat:
+                if str(message.get('role', '')).lower() == 'user' and message.get('type', 'text') == 'text':
+                    text = ' '.join(str(message.get('content') or '').split())[:200]
+                    if len(text) > 15:
+                        firsts.append(text)
+                    break
+        else:
+            message = first_by_sid.get(str(session.id))
+            if message:
                 text = ' '.join(str(message.get('content') or '').split())[:200]
                 if len(text) > 15:
                     firsts.append(text)
-                break
     if len(firsts) < REPEAT_MIN:
         return []
     pairs = await semantic.similar_pairs(firsts[:150], REPEAT_SIMILAR)

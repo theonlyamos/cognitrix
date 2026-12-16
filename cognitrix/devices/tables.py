@@ -229,7 +229,8 @@ DEVICES_TABLE = 'syncdevices'
 # replace an interval, and can never borrow the authority of another edit.
 SCHEDULE = frozenset({'schedule_at', 'schedule_interval', 'schedule_cron', 'schedule_tz',
                       'next_run_at', 'schedule_enabled', 'schedule_requested_by',
-                      'schedule_authority_kind', 'schedule_authority_id'})
+                      'schedule_authority_kind', 'schedule_authority_id',
+                      'pre_check_command', 'pre_check_timeout'})
 WAKE = frozenset({'wake_at', 'wake_reason', 'wake_pending', 'wake_requested_by',
                   'wake_authority_kind', 'wake_authority_id'})
 TRIGGER_AUTHORITY = frozenset({'authority_kind', 'authority_id', 'requested_by'})
@@ -300,6 +301,9 @@ RULES: dict[str, Rule] = {r.table: r for r in (
     # A chat's grants (sites allowed in its linked browser, tools allowed for
     # it) are about this install's computers and approvals: they stay. A
     # public link's visitor chats belong to the link on this install.
+    # Append-only ``session_messages`` stays local: ``sessions.chat`` remains
+    # the wire format for HLC-keyed list merges (with ``devices/engine.py``
+    # reading from/mirroring to ``session_messages`` transparently).
     Rule('sessions', owner='user_id', local=frozenset({'folders', 'pid', 'computer', 'granted_access'}),
          lists=frozenset({'chat'}), skip_if=('incognito', 'public_link_id', 'visitor_key')),
     Rule('chat_indexes', owner='user_id', match=('session_id',), skip_if=('incognito',)),
@@ -327,7 +331,8 @@ RULES: dict[str, Rule] = {r.table: r for r in (
     # Tasks and their triggers: every device lists them; the task's home
     # device runs it (devices/homes.py). Its paired PC and its process are
     # this install's; an API key it reports with is too.
-    Rule('tasks', owner='owner_id', local=frozenset({'pid', 'computer', 'status', 'results', 'callback_url', 'callback_key_id'}),
+    Rule('tasks', owner='owner_id', local=frozenset({'pid', 'computer', 'status', 'results', 'callback_url', 'callback_key_id',
+                                                     'pre_check_last_skipped_at', 'pre_check_last_status'}),
          device_defaults=('home_device', 'automation_budget_device'), atomic=(SCHEDULE, WAKE)),
     Rule('task_triggers', owner='owner_id', local=frozenset({'pending_secret', 'pending_secret_until', 'credential_name'}),
          device_defaults=('source_device',), atomic=(TRIGGER_AUTHORITY,)),

@@ -46,8 +46,10 @@ import hashlib
 import json
 import sqlite3
 import time
+import uuid
 from collections.abc import Iterable
 from contextlib import closing
+from datetime import datetime
 from typing import Any
 
 from cognitrix.devices import fresh_join, sealed
@@ -630,8 +632,90 @@ class Engine:
         this install has one person), and not one kept on this device."""
         return self._syncs(rule, row, single)
 
-    def _outgoing(self, conn, rule: Rule, column: str, row: sqlite3.Row) -> Any:
+    def _session_chat_value(self, conn, session_id: str, raw_value: Any) -> Any:
+        """Materialize a chat's entries from ``session_messages`` when
+        ``sessions.chat`` is empty (a chat saved while sync was off)."""
+        items = parse_list(raw_value)
+        if items or 'session_messages' not in self._tables(conn):
+            return raw_value
+        rows = conn.execute(
+            'SELECT payload FROM session_messages WHERE session_id=? ORDER BY seq ASC',
+            (session_id,),
+        ).fetchall()
+        if not rows:
+            return raw_value
+        loaded: list[Any] = []
+        for row in rows:
+            raw = row[0]
+            if isinstance(raw, str):
+                try:
+                    loaded.append(json.loads(raw))
+                except ValueError:
+                    continue
+            elif isinstance(raw, dict):
+                loaded.append(raw)
+        return json.dumps(loaded, ensure_ascii=False) if loaded else raw_value
+
+    def _sync_session_messages(self, conn, session_id: str, items: list[Any]) -> None:
+        """Keep local append-only ``session_messages`` aligned with an incoming
+        synced ``sessions.chat`` list inside the same SQLite transaction."""
+        if 'session_messages' not in self._tables(conn):
+            return
+        from cognitrix.sessions.messages import is_user_turn_entry
+
+        digests = [ihash(item) for item in items]
+        existing = conn.execute(
+            'SELECT seq, digest FROM session_messages WHERE session_id=? ORDER BY seq ASC',
+            (session_id,),
+        ).fetchall()
+        common = 0
+        for idx, row in enumerate(existing):
+            if int(row['seq']) != idx or idx >= len(digests) or str(row['digest'] or '').split(':', 1)[0] != digests[idx]:
+                break
+            common = idx + 1
+        if common == len(existing) == len(items):
+            return
+        if not items:
+            conn.execute('DELETE FROM session_messages WHERE session_id=?', (session_id,))
+            return
+        if common < len(existing):
+            if common == 0:
+                conn.execute('DELETE FROM session_messages WHERE session_id=?', (session_id,))
+            else:
+                conn.execute('DELETE FROM session_messages WHERE session_id=? AND seq >= ?', (session_id, common))
+                conn.execute(
+                    'UPDATE session_messages SET digest=? WHERE session_id=? AND seq=0',
+                    (f'{digests[0]}:{uuid.uuid4().hex[:8]}', session_id),
+                )
+        if common < len(items):
+            now = datetime.now().isoformat()
+            cols = set(self.columns(conn, 'session_messages'))
+            for seq in range(common, len(items)):
+                item = items[seq]
+                payload = item if isinstance(item, dict) else {'value': item}
+                record: dict[str, Any] = {
+                    'id': str(uuid.uuid4()),
+                    'session_id': session_id,
+                    'seq': seq,
+                    'role': str(payload.get('role') or ''),
+                    'entry_type': str(payload.get('type') or ''),
+                    'is_user_turn': 1 if is_user_turn_entry(payload) else 0,
+                    'payload': json.dumps(payload, ensure_ascii=False, default=str),
+                    'digest': digests[seq],
+                    'created_at': now,
+                    'updated_at': now,
+                }
+                row_cols = [c for c in record if c in cols]
+                marks = ', '.join('?' for _ in row_cols)
+                conn.execute(
+                    f'INSERT INTO session_messages ({", ".join(_q(c) for c in row_cols)}) VALUES ({marks})',
+                    [record[c] for c in row_cols],
+                )
+
+    def _outgoing(self, conn, rule: Rule, column: str, row: sqlite3.Row, *, materialize_chat: bool = True) -> Any:
         value = row[column]
+        if materialize_chat and rule.table == 'sessions' and column == 'chat':
+            value = self._session_chat_value(conn, str(row['id']), value)
         if rule.table == 'tasks' and column == 'deleted_at' and not value:
             # The local active run can still be opened and cancelled while
             # its durable head already carries the group's admission tombstone.
@@ -824,6 +908,8 @@ class Engine:
         row = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (row_id,)).fetchone()
         state = self._state(conn, table, row_id)
         if row is None:
+            if table == 'sessions' and 'session_messages' in self._tables(conn):
+                conn.execute('DELETE FROM session_messages WHERE session_id=?', (row_id,))
             if state['new'] or state['deleted']:
                 return None
             stamp = self.tick(conn)
@@ -866,7 +952,7 @@ class Engine:
                     continue
                 values[col] = _SEALED
                 continue
-            values[col] = self._outgoing(conn, rule, col, row)
+            values[col] = self._outgoing(conn, rule, col, row, materialize_chat=True)
             digests[col] = vhash(values[col])
         changed = {col for col, digest in digests.items() if not fields.get(col) or fields[col][0] != digest}
         for group in rule.atomic:
@@ -975,7 +1061,7 @@ class Engine:
                 return None  # an inferred default cannot override an authoritative binding
             stamp = prev[1] if len(prev) > 1 and prev[1] and prev[1] != '0' else self.tick(conn)
             try:
-                change: dict[str, Any] = {'v': self._outgoing(conn, rule, column, row)}
+                change: dict[str, Any] = {'v': self._outgoing(conn, rule, column, row, materialize_chat=True)}
             except sealed.LocalUnreadable:
                 conn.execute('COMMIT')
                 return None
@@ -1092,6 +1178,8 @@ class Engine:
                 if row is not None and rule.copies:
                     self.dropped.append((table, dict(row)))  # its files here go too
                 conn.execute(f'DELETE FROM {_q(table)} WHERE id=?', (row_id,))
+                if table == 'sessions' and 'session_messages' in self._tables(conn):
+                    conn.execute('DELETE FROM session_messages WHERE session_id=?', (row_id,))
             state['deleted'] = stamp
             self._save_state(conn, table, row_id, state)
             return
@@ -1142,7 +1230,10 @@ class Engine:
             prev = fields.get(column) or []
             prev_stamp = prev[1] if len(prev) > 1 else ''
             if column in rule.lists:
-                merged = self._merge_list(row[column] if row is not None else None, change, prev, entry)
+                current_val = row[column] if row is not None else None
+                if table == 'sessions' and column == 'chat' and row is not None:
+                    current_val = self._session_chat_value(conn, row_id, current_val)
+                merged = self._merge_list(current_val, change, prev, entry)
                 if merged is NEED:
                     needs.append((table, row_id, column))
                     conn.execute('INSERT OR IGNORE INTO syncneeds (tbl, row_id, col) VALUES (?, ?, ?)',
@@ -1156,6 +1247,10 @@ class Engine:
                 if not moved:
                     if row is None:
                         changes[column] = value  # a new row still gets its (empty) list
+                    elif table == 'sessions' and column == 'chat':
+                        # Even when sessions.chat was already '[]' (pre-pairing local storage),
+                        # keep local session_messages aligned with the merged list.
+                        self._sync_session_messages(conn, row_id, items)
                     if prev:
                         fields[column] = [*(list(prev[:5]) + [None] * 5)[:5], keys, vhash(items), replaced]
                     elif replaced:
@@ -1246,6 +1341,8 @@ class Engine:
                             changes[column] = reset
                 sets = ', '.join(f'{_q(c)} = ?' for c in changes)
                 conn.execute(f'UPDATE {_q(table)} SET {sets} WHERE id=?', [*changes.values(), row_id])
+            if table == 'sessions' and 'chat' in changes:
+                self._sync_session_messages(conn, row_id, parse_list(changes['chat']) or [])
         # Columns this device has that the entry didn't name: remember them as
         # known and oldest, so they don't go out as fresh edits.
         current = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (row_id,)).fetchone()
@@ -1259,7 +1356,7 @@ class Engine:
                     except sealed.LocalUnreadable:
                         pass
                     continue
-                value = self._outgoing(conn, rule, column, current)
+                value = self._outgoing(conn, rule, column, current, materialize_chat=True)
                 items = parse_list(value) if column in rule.lists else None
                 if items is not None:
                     fields[column] = [vhash(value), '0', '', len(items), ihash(items[-1]) if items else '',

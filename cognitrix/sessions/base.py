@@ -1,5 +1,4 @@
 import asyncio
-import contextvars
 import copy
 import json
 import logging
@@ -55,21 +54,29 @@ def format_duration(seconds: float) -> str:
 # 0 (the default) means no limit on tool rounds in one reply.
 MAX_TOOL_ROUNDS = int(app_setting('COGNITRIX_MAX_TOOL_ROUNDS', '0') or 0)
 
-# Compaction: when the stored history estimate crosses this fraction of the
-# model's usable window, fold the oldest turns into a summary message.
-COMPACT_THRESHOLD = 0.7
-# Never fold the most recent turns — they are the working context.
-COMPACT_KEEP_TURNS = 4
-# The end-of-turn summary runs after the turn (Session._compact_later): its
-# longest wait, and how long a failed one waits before it is tried again.
-COMPACT_TIMEOUT_S = 300.0
-COMPACT_RETRY_AFTER_S = 600.0
-MAX_READY_COMPACTIONS = 200
-_COMPACTING: dict[str, asyncio.Task] = {}
-_READY_COMPACTIONS: dict[str, tuple[int, str, str]] = {}
-_COMPACT_FAILED_AT: dict[str, float] = {}
-# Usage of background summaries, by chat: added to the chat's totals by its next turn.
-_SIDE_USAGE: dict[str, list[tuple[dict[str, Any], str, str]]] = {}
+# Compaction lives in cognitrix/sessions/compaction.py; re-exported here so
+# existing callers and tests share the same constants and state dicts.
+from cognitrix.sessions.compaction import (  # noqa: E402, F401
+    _COMPACT_FAILED_AT,
+    _COMPACTING,
+    _PROGRESS_SUMMARY_PROMPT,
+    _READY_COMPACTIONS,
+    _SIDE_USAGE,
+    COMPACT_HARD_THRESHOLD,
+    COMPACT_KEEP_TURNS,
+    COMPACT_RETRY_AFTER_S,
+    COMPACT_THRESHOLD,
+    COMPACT_TIMEOUT_S,
+    MAX_READY_COMPACTIONS,
+    TURN_COMPACT_THRESHOLD,
+    TURN_KEEP_ROUNDS,
+    TURN_MIN_FOLD_SHARE,
+    _compact_trigger,
+    _has_compact_window,
+    _history_fingerprint,
+    _prompt_history_tokens,
+)
+
 # Work after the reply is written (files made, sandbox review) holds the
 # turn open under "Still working…": each step gets at most this long.
 AFTER_REPLY_STEP_TIMEOUT_S = 60.0
@@ -78,75 +85,9 @@ AFTER_REPLY_STEP_TIMEOUT_S = 60.0
 CLI_HOOKS_WAIT_S = 5.0
 BROWSER_LET_GO_TIMEOUT_S = 15.0
 
-
-def _history_fingerprint(entries: list[Any]) -> str:
-    import hashlib
-    return hashlib.sha256(json.dumps(entries, sort_keys=True, default=str).encode('utf-8')).hexdigest()
-
 # A reply cut off by the output-token limit is continued this many times
 # before the turn ends with what it has.
 MAX_CUTOFF_CONTINUES = 3
-
-# Compaction inside a turn: once a long tool loop's own messages pass this
-# fraction of the usable window, its older rounds are folded into a progress
-# summary. The newest rounds stay whole: they are what the model works from.
-TURN_COMPACT_THRESHOLD = 0.6
-TURN_KEEP_ROUNDS = 4
-
-
-# In the 400k mode, a running turn is only folded when its older rounds hold
-# at least this share of the trigger, so a chat whose earlier turns already
-# fill most of the window doesn't summarize one tool round at a time.
-TURN_MIN_FOLD_SHARE = 0.05
-
-
-def _compact_trigger(llm: Any, fraction: float) -> float:
-    """Estimated tokens past which history (or the running turn) is compacted.
-
-    Normally ``fraction`` of the usable window (context window less the
-    output reserve). When the model has a smaller compaction window than its
-    context window (Anthropic's 1M models compact at 400k), the chat is
-    compacted once it fills that window, less the same output reserve, so
-    it never waits for the larger fraction of 1M. The reserve is the output
-    limit the request really asks for (output_token_limit), not the saved
-    default.
-    """
-    from cognitrix.providers.base import output_token_limit
-
-    reserve = output_token_limit(llm) + 2000
-    budget = max(2000, llm.get_context_window() - reserve)
-    trigger = budget * fraction
-    if _has_compact_window(llm):
-        trigger = min(trigger, max(2000, llm.get_compact_window() - reserve))
-    return trigger
-
-
-def _has_compact_window(llm: Any) -> bool:
-    """True when the model compacts before its context window fills (400k mode)."""
-    return llm.get_compact_window() < llm.get_context_window()
-
-
-def _prompt_history_tokens(chat: list[dict[str, Any]]) -> int:
-    """Estimated size of the history the next request carries.
-
-    Folded messages are left out and past turns are slimmed the way the
-    prompt builder sends them (shape_history), so tool results that were
-    already summarized or shortened don't count again.
-    """
-    from cognitrix.sessions.context import shape_history
-    from cognitrix.utils.tokens import estimate_tokens
-
-    return estimate_tokens(shape_history(chat, 10**9))
-
-_PROGRESS_SUMMARY_PROMPT = (
-    'You compact the working memory of an AI agent that is in the middle of a '
-    'long task. Write a progress summary the agent can continue from without '
-    'its earlier tool results. Keep every fact, number, value, name, file '
-    'path, URL and ID it found that may matter for the request, what it has '
-    'done (tools called and their outcomes, errors included) and what is left '
-    'to do. Be complete about data and brief about everything else. Output '
-    'only the summary.'
-)
 
 # Cap tool param/result previews streamed to the browser. A search tool can
 # return hundreds of KB; the chat UI only shows a preview in the collapsible.
@@ -725,6 +666,7 @@ class Session(Model):
         from cognitrix.devices import chat_merge
 
         object.__setattr__(self, '_saved_runs_on', self.runs_on)
+        object.__setattr__(self, '_row_has_inline_chat', getattr(self, 'id', None) is not None)
         self._remember_choices()
         if chat_merge.active():
             # The messages this copy started from (devices/chat_merge.py):
@@ -732,12 +674,96 @@ class Session(Model):
             # model's fields (odbms routes unknown attributes elsewhere).
             object.__setattr__(self, '_chat_seen', chat_merge.seen_hashes(self.chat))
 
+    @classmethod
+    async def _hydrate(cls, session: Self | None, *, backfill: bool = True) -> Self | None:
+        """Populate ``session.chat`` from append-only ``SessionMessage`` rows,
+        or preserve and lazily backfill legacy inline ``sessions.chat``."""
+        if session is None or not getattr(session, 'id', None):
+            return session
+        from cognitrix.devices import chat_merge
+        from cognitrix.sessions import messages as session_messages
+
+        raw_chat = list(session.chat or [])
+        object.__setattr__(session, '_row_has_inline_chat', bool(raw_chat))
+        loaded, _ = await session_messages.load_messages(
+            str(session.id),
+            fallback_chat=raw_chat if raw_chat else None,
+            backfill=backfill,
+        )
+        session.chat = loaded
+        if chat_merge.active():
+            object.__setattr__(session, '_chat_seen', chat_merge.seen_hashes(session.chat))
+            if raw_chat and raw_chat != loaded:
+                object.__setattr__(session, '_raw_inline_chat', raw_chat)
+        return session
+
+    @classmethod
+    async def get(cls, id: Any) -> Self | None:
+        session = await super().get(id)
+        return await cls._hydrate(session)
+
+    @classmethod
+    async def get_metadata(cls, id: Any) -> Self | None:
+        """Load the Session row without hydrating ``SessionMessage`` rows.
+
+        Used by paginated transcript reads so only the requested slice is fetched
+        from ``session_messages`` (legacy inline ``sessions.chat`` is still
+        present on the returned object if not yet migrated).
+        """
+        return await super().get(id)
+
+    @classmethod
+    async def find_one(cls, conditions: dict[str, Any] | None = None, sort: Any = None) -> Self | None:
+        session = await super().find_one(conditions, sort=sort)
+        return await cls._hydrate(session)
+
+    @classmethod
+    async def find_one_metadata(cls, conditions: dict[str, Any] | None = None, sort: Any = None) -> Self | None:
+        """Load one Session row without hydrating ``SessionMessage`` rows."""
+        return await super().find_one(conditions, sort=sort)
+
+    @classmethod
+    async def find_many(
+        cls,
+        conditions=None,
+        eager_load=None,
+        skip=0,
+        limit=None,
+        sort=None,
+        *,
+        hydrate_messages: bool = True,
+    ):
+        sessions = await super().find_many(conditions, eager_load=eager_load, skip=skip, limit=limit, sort=sort)
+        if hydrate_messages:
+            for session in sessions:
+                await cls._hydrate(session)
+        return sessions
+
+    @classmethod
+    async def find_many_metadata(cls, conditions=None, eager_load=None, skip=0, limit=None, sort=None):
+        """Load matching Session rows without hydrating ``SessionMessage`` rows."""
+        return await cls.find_many(
+            conditions,
+            eager_load=eager_load,
+            skip=skip,
+            limit=limit,
+            sort=sort,
+            hydrate_messages=False,
+        )
+
+    @classmethod
+    async def all(cls, *, hydrate_messages: bool = False, **kwargs: Any) -> list[Self]:
+        """List Session rows without N+1 ``SessionMessage`` hydration by default."""
+        return await cls.find_many(None, hydrate_messages=hydrate_messages, **kwargs)
+
     async def save(self) -> Self:
         """Save, then refresh this chat's row in the chat-list index."""
         from cognitrix.devices import chat_merge
+        from cognitrix.sessions import messages as session_messages
 
         seen = self.__dict__.get('_chat_seen')
-        if chat_merge.active() and seen is not None and getattr(self, 'id', None):
+        sync_inline = chat_merge.active()
+        if sync_inline and seen is not None and getattr(self, 'id', None):
             try:
                 stored = await type(self).get(str(self.id))
             except Exception:  # noqa: BLE001 - save as before
@@ -746,21 +772,92 @@ class Session(Model):
                 merged = chat_merge.keep_arrived(stored.chat, list(self.chat or []), seen)
                 if merged is not None:
                     self.chat = merged
+                raw_inline = stored.__dict__.get('_raw_inline_chat')
+                if raw_inline:
+                    merged_inline = chat_merge.keep_arrived(raw_inline, list(self.chat or []), seen)
+                    if merged_inline is not None:
+                        self.chat = merged_inline
         keep = self._unchanged_choices() if getattr(self, 'id', None) else set()
-        if chat_merge.active() and self.id is not None:
-            await self._save_synced_checkpoint(keep)
-        elif keep:
-            await self._save_keeping(keep)
+        chat_snapshot = list(self.chat or [])
+        if sync_inline:
+            if self.id is not None:
+                if not chat_snapshot:
+                    sid = str(self.id)
+                    granted = await self._granted_for_save(keep)
+                    await session_messages.ensure_table()
+                    db = self._db()
+                    async with session_messages._session_lock(sid):
+                        async with db.transaction():
+                            # Clear session_messages and sessions.chat atomically inside one
+                            # transaction so concurrent readers and engine.py never see a
+                            # half-cleared state.
+                            await session_messages.sync_messages(sid, [])
+                            await self._save_synced_checkpoint(keep, granted_override=granted)
+                else:
+                    await session_messages.sync_messages(str(self.id), chat_snapshot)
+                    await self._save_synced_checkpoint(keep)
+            else:
+                await super().save()
+                await session_messages.sync_messages(str(self.id), chat_snapshot)
+            object.__setattr__(self, '_row_has_inline_chat', bool(chat_snapshot))
+        elif self.id is None:
+            await self._save_new_without_inline_chat(chat_snapshot)
+            object.__setattr__(self, '_row_has_inline_chat', False)
         else:
-            await super().save()
+            clear_inline = bool(self.__dict__.get('_row_has_inline_chat', False)) or not chat_snapshot
+            if not chat_snapshot:
+                sid = str(self.id)
+                granted = await self._granted_for_save(keep)
+                await session_messages.ensure_table()
+                db = self._db()
+                async with session_messages._session_lock(sid):
+                    async with db.transaction():
+                        await session_messages.sync_messages(sid, [])
+                        await self._save_keeping(
+                            keep,
+                            include_chat=False,
+                            clear_inline_chat=True,
+                            granted_override=granted,
+                        )
+            else:
+                await session_messages.sync_messages(str(self.id), chat_snapshot)
+                await self._save_keeping(keep, include_chat=False, clear_inline_chat=clear_inline)
+            object.__setattr__(self, '_row_has_inline_chat', False)
         object.__setattr__(self, '_saved_runs_on', self.runs_on)
         self._remember_choices(skip=keep)
-        if chat_merge.active():
+        if sync_inline:
             object.__setattr__(self, '_chat_seen', chat_merge.seen_hashes(self.chat))
         from cognitrix.sessions import index as chat_index
 
         await chat_index.record(self)
         return self
+
+    async def _save_new_without_inline_chat(self, chat_snapshot: list[dict[str, Any]]) -> None:
+        """Insert a brand-new Session row with an empty inline ``chat`` column
+        and store its entries in append-only ``session_messages`` rows."""
+        from cognitrix.sessions import messages as session_messages
+
+        await self._run_hooks('before_save')
+        self.compute_fields()
+        self.validate_fields()
+        db = self._db()
+        await session_messages.ensure_table()
+        if self._text_ids():
+            self.id = self._new_id()
+        dump = self.model_dump()
+        dump['chat'] = []
+        data = self._prepare_data(dump)
+        try:
+            async with db.transaction():
+                new_id = await db.insert_one(self.table_name(), data)
+                self.id = new_id
+                if chat_snapshot:
+                    await session_messages.sync_messages(str(self.id), chat_snapshot)
+        except BaseException:
+            if self._text_ids():
+                self.id = None
+            raise
+        await self._run_hooks('after_save')
 
     def _remember_choices(self, skip: set[str] | frozenset[str] = frozenset()) -> None:
         """What this copy holds of the chat's own choices (computer, sandbox,
@@ -832,32 +929,80 @@ class Session(Model):
                 merged[key] = value
         return True, merged or None
 
-    async def _save_keeping(self, keep: set[str]) -> None:
+    async def _save_keeping(
+        self,
+        keep: set[str],
+        *,
+        include_chat: bool = True,
+        clear_inline_chat: bool = False,
+        granted_override: tuple[bool, Any] | None = None,
+    ) -> None:
         """Save every field but ``keep``, which stay as stored (the chat box or
         an agent may have changed them since this copy loaded). This turn goes
-        on with what it had: a new pick counts from the next one."""
-        replace, granted = await self._granted_for_save(keep)
+        on with what it had: a new pick counts from the next one.
+
+        When ``include_chat`` is False (messages live in ``session_messages``),
+        ``chat`` is omitted from the UPDATE altogether unless
+        ``clear_inline_chat`` is True, in which case the legacy inline column
+        is cleared to ``[]``.
+        """
+        replace, granted = (
+            granted_override
+            if granted_override is not None
+            else await self._granted_for_save(keep)
+        )
         await self._run_hooks('before_save')
         self.compute_fields()
         self.validate_fields()
         self.updated_at = datetime.now()
-        dump = self.model_dump(exclude=set(keep))
+        exclude = set(keep)
+        if not include_chat and not clear_inline_chat:
+            exclude.add('chat')
+        dump = self.model_dump(exclude=exclude)
+        if not include_chat and clear_inline_chat:
+            dump['chat'] = []
         if replace:
             dump['granted_access'] = granted
         data = self._prepare_data(dump)
-        if not await self._db().update_one(self.table_name(), self._where(), data):
-            # Not stored yet (or gone): a whole save puts every field in.
-            await super().save()
-            return
+        db = self._db()
+        where = self._where()
+        id_proj = ['_id' if getattr(db, 'dbms', '') == 'mongodb' else 'id']
+        if not await db.update_one(self.table_name(), where, data):
+            # On MySQL, an identical same-second UPDATE reports 0 rows modified
+            # even when the row exists. Only fall back to INSERT when missing.
+            if not await db.find_one(self.table_name(), where, projection=id_proj):
+                full_dump = self.model_dump()
+                if not include_chat:
+                    full_dump['chat'] = []
+                if replace:
+                    full_dump['granted_access'] = granted
+                full_data = self._prepare_data(full_dump)
+                try:
+                    new_id = await db.insert_one(self.table_name(), full_data)
+                    if new_id is not None:
+                        self.id = new_id
+                except Exception:
+                    if not await db.update_one(self.table_name(), where, full_data):
+                        if not await db.find_one(self.table_name(), where, projection=id_proj):
+                            raise
         await self._run_hooks('after_save')
 
-    async def _save_synced_checkpoint(self, keep: set[str] | frozenset[str] = frozenset()) -> None:
+    async def _save_synced_checkpoint(
+        self,
+        keep: set[str] | frozenset[str] = frozenset(),
+        *,
+        granted_override: tuple[bool, Any] | None = None,
+    ) -> None:
         """Save this turn without replacing a newer device choice or heartbeat."""
         # odbms Model.save writes every field. Keep its hooks and validation
         # for a checkpoint whose UPDATE must exclude independently written fields.
         # Read before the transaction: on SQLite one that reads before it writes
         # fails at once if device sync wrote in between.
-        replace, granted = await self._granted_for_save(keep)
+        replace, granted = (
+            granted_override
+            if granted_override is not None
+            else await self._granted_for_save(keep)
+        )
         await self._run_hooks('before_save')
         self.compute_fields()
         self.validate_fields()
@@ -902,7 +1047,27 @@ class Session(Model):
 
     @classmethod
     async def update_one(cls, conditions: dict[str, Any], data: dict[str, Any]) -> int:
-        result = await super().update_one(conditions, data)
+        from cognitrix.devices import chat_merge
+        from cognitrix.sessions import messages as session_messages
+
+        write_data = dict(data)
+        if 'chat' in write_data and conditions.get('id'):
+            sid = str(conditions['id'])
+            chat_val = list(write_data['chat'] or [])
+            if not chat_val or not chat_merge.active():
+                write_data['chat'] = []
+            if not chat_val:
+                await session_messages.ensure_table()
+                db = cls._db()
+                async with session_messages._session_lock(sid):
+                    async with db.transaction():
+                        await session_messages.sync_messages(sid, [])
+                        result = await super().update_one(conditions, write_data)
+            else:
+                await session_messages.sync_messages(sid, chat_val)
+                result = await super().update_one(conditions, write_data)
+        else:
+            result = await super().update_one(conditions, write_data)
         if conditions.get('id'):
             from cognitrix.sessions import index as chat_index
 
@@ -911,7 +1076,20 @@ class Session(Model):
 
     @classmethod
     async def delete_many(cls, conditions: dict[str, Any], cascade: bool = False):
+        from cognitrix.sessions import messages as session_messages
+
+        ids: list[str] = []
+        if conditions.get('id') and isinstance(conditions['id'], str):
+            ids = [str(conditions['id'])]
+        else:
+            try:
+                rows = await cls.find_columns(conditions, columns=('id',), sort=())
+                ids = [str(r['id']) for r in rows if r.get('id')]
+            except Exception:
+                ids = []
         result = await super().delete_many(conditions, cascade)
+        for sid in ids:
+            await session_messages.delete_for_session(sid)
         if conditions.get('id'):
             from cognitrix.sessions import index as chat_index
 
@@ -939,12 +1117,14 @@ class Session(Model):
         delete the instance. The previous implementation called cls.delete()
         which recursed infinitely.
         """
-        session = await cls.get(session_id)
+        session = await cls.get_metadata(session_id)
         if not session:
             return False
         await Model.delete(session)
         from cognitrix.sessions import index as chat_index
+        from cognitrix.sessions import messages as session_messages
 
+        await session_messages.delete_for_session(session_id)
         await chat_index.forget(session_id)
         try:
             # The chat's folder baseline for the changes view (file_changes/snapshots.py).
@@ -1018,198 +1198,47 @@ class Session(Model):
     def _compaction_plan(self, agent: 'Agent') -> tuple[Any, int, list[dict[str, Any]]] | None:
         """What end-of-turn compaction would fold, or None when history is
         still under the budget: (llm, how many entries, summarizer prompt)."""
-        from cognitrix.providers.base import effective_turn_llm
-        from cognitrix.sessions.context import partition_turns
+        from cognitrix.sessions import compaction
 
-        # The model picked in the chat window, when there is one: it is what
-        # the next request goes to, so its window decides.
-        llm = effective_turn_llm(agent.llm)
-        if _prompt_history_tokens(self.chat) <= _compact_trigger(llm, COMPACT_THRESHOLD):
-            return None
-
-        turns = partition_turns(self.chat)
-        if len(turns) <= COMPACT_KEEP_TURNS:
-            return None
-        fold_turns = turns[:-COMPACT_KEEP_TURNS]
-        fold_count = sum(len(turn) for turn in fold_turns)
-
-        lines = []
-        for turn in fold_turns:
-            for m in turn:
-                if m.get('type') == 'turn_timing':
-                    continue
-                content = str(m.get('content') or '')[:1000]
-                if m.get('tool_calls'):
-                    content += ' ' + ', '.join(
-                        f"[called {tc.get('name')}]" for tc in m['tool_calls']
-                    )
-                if content.strip():
-                    lines.append(f"{m.get('role', '')}: {content}")
-        convo = '\n'.join(lines)[:60000]
-
-        prompt = [
-            {'role': 'system', 'content': (
-                'You compress conversation history. Write a concise summary that '
-                'preserves facts, decisions, names, file paths, numbers, and '
-                'unresolved tasks. Output only the summary.'
-            )},
-            {'role': 'user', 'content': f"Summarize this conversation history:\n\n{convo}"},
-        ]
-        return llm, fold_count, prompt
+        return compaction.compaction_plan(self, agent)
 
     @staticmethod
     async def _summarize_history(llm: Any, prompt: list[dict[str, Any]]) -> str:
-        from cognitrix.usage import chat as chat_usage
-        with chat_usage.side_call():
-            resp = await llm(prompt, stream=False)
-        if resp and not getattr(resp, 'error', None):
-            return (resp.llm_response or '').strip()
-        return ''
+        from cognitrix.sessions import compaction
+
+        return await compaction.summarize_history(llm, prompt)
 
     def _fold_history(self, fold_count: int, fingerprint: str, summary: str) -> bool:
         """Put ``summary`` in place of the first ``fold_count`` entries, if
-        they are still the ones it summarizes (an edit or a regenerate since
-        may have changed them: then nothing changes)."""
-        chat = list(self.chat or [])
-        if fold_count <= 0 or len(chat) < fold_count or _history_fingerprint(chat[:fold_count]) != fingerprint:
-            return False
-        head = {
-            'role': 'user',
-            'type': 'summary',
-            'content': f"[Summary of the earlier conversation]\n{summary}",
-        }
-        self.chat = [head] + chat[fold_count:]
-        return True
+        they are still the ones it summarizes."""
+        from cognitrix.sessions import compaction
+
+        return compaction.fold_history(self, fold_count, fingerprint, summary)
 
     async def _maybe_compact(self, agent: 'Agent'):
-        """Fold the oldest turns into a summary once history nears the budget.
+        """Fold the oldest turns into a summary once history nears the budget."""
+        from cognitrix.sessions import compaction
 
-        Runs at turn end only. Destroys nothing without a produced summary:
-        if the summarizer errors or returns nothing, history is left as-is.
-        The summary is stored as a user message (type 'summary') so every
-        provider accepts it and the window shaper anchors on it.
-        """
-        plan = self._compaction_plan(agent)
-        if plan is None:
-            return
-        llm, fold_count, prompt = plan
-        fingerprint = _history_fingerprint(self.chat[:fold_count])
-        summary = await self._summarize_history(llm, prompt)
-        if not summary:
-            logger.warning("Compaction skipped: summarizer returned no summary")
-            return
-        if self._fold_history(fold_count, fingerprint, summary):
-            await self.save()
-            logger.info("Compacted session history: folded %s entries into a summary", fold_count)
+        await compaction.maybe_compact(self, agent)
 
     def _compact_later(self, agent: 'Agent') -> None:
-        """End-of-turn compaction without holding the turn open.
+        """End-of-turn compaction without holding the turn open."""
+        from cognitrix.sessions import compaction
 
-        The summary is one more model call over up to 60k characters of
-        history (tens of seconds, minutes on a coding agent CLI). Done before
-        the turn ended, the chat showed the finished reply under "Still
-        working…" all that time. Now the summary is written in the
-        background once the turn is over, and folded in when the chat's next
-        turn starts (``_take_compaction``), so nothing races the history the
-        turn just saved. A failed or slow summary is retried only after
-        COMPACT_RETRY_AFTER_S, not at the end of every turn.
-        """
-        key = str(getattr(self, 'id', '') or '')
-        if not key or key in _COMPACTING:
-            return
-        failed_at = _COMPACT_FAILED_AT.get(key)
-        if failed_at is not None and time.monotonic() - failed_at < COMPACT_RETRY_AFTER_S:
-            return
-        try:
-            plan = self._compaction_plan(agent)
-        except Exception:
-            logger.exception("Could not plan history compaction")
-            return
-        if plan is None:
-            _READY_COMPACTIONS.pop(key, None)
-            return
-        llm, fold_count, prompt = plan
-        fingerprint = _history_fingerprint(self.chat[:fold_count])
-        ready = _READY_COMPACTIONS.get(key)
-        if ready is not None and ready[0] == fold_count and ready[1] == fingerprint:
-            return  # already written, waiting for the next turn
-        from cognitrix import usage as usage_log
-        owner = usage_log.current_owner()
+        compaction.compact_later(self, agent)
 
-        def sink(counts: dict) -> None:
-            try:
-                provider, model = usage_log.current_model()
-            except Exception:
-                provider, model = '', ''
-            _SIDE_USAGE.setdefault(key, []).append((dict(counts), provider, model))
+    async def _take_compaction(
+        self,
+        agent: Optional['Agent'] = None,
+        *,
+        llm: Any = None,
+        now: float | None = None,
+    ) -> bool:
+        """Fold in a ready summary (loading from DB on restart) unless a warm
+        provider prompt cache defers it under the hard context ceiling."""
+        from cognitrix.sessions import compaction
 
-        async def run() -> None:
-            # A context of its own (see below): only who pays and where its
-            # usage is counted come from the chat.
-            if owner:
-                usage_log.set_owner(owner.get('user_id'), owner.get('agent_id'))
-            usage_log.set_sink(sink)
-            summary = ''
-            try:
-                from cognitrix.providers.side import background_llm
-
-                # A coding agent CLI only runs inside a chat turn, with its
-                # tools and the chat's session: an API model writes this instead.
-                use, why = background_llm(llm)
-                if use is None:
-                    logger.warning("Compaction skipped: %s", why)
-                else:
-                    summary = await asyncio.wait_for(self._summarize_history(use, prompt), COMPACT_TIMEOUT_S)
-            except asyncio.CancelledError:
-                raise
-            except TimeoutError:
-                logger.warning("Compaction skipped: the summary took over %ss", COMPACT_TIMEOUT_S)
-            except Exception:
-                logger.exception("History compaction failed; keeping history as-is")
-            if not summary:
-                logger.warning("Compaction skipped: the summarizer returned no summary")
-                _COMPACT_FAILED_AT[key] = time.monotonic()
-                return
-            _COMPACT_FAILED_AT.pop(key, None)
-            _READY_COMPACTIONS[key] = (fold_count, fingerprint, summary)
-            while len(_READY_COMPACTIONS) > MAX_READY_COMPACTIONS:
-                _READY_COMPACTIONS.pop(next(iter(_READY_COMPACTIONS)))
-
-        # A fresh context, not a copy of the turn's: the turn's live run,
-        # output, tool and approval callbacks, CLI session and attachments
-        # must not reach a call made after the turn ended.
-        task = asyncio.get_running_loop().create_task(run(), context=contextvars.Context())
-        _COMPACTING[key] = task
-        task.add_done_callback(lambda _t: _COMPACTING.pop(key, None))
-
-    def _take_compaction(self) -> bool:
-        """Fold in a summary written after the last turn, if there is one
-        and the history it summarizes is unchanged. Saved with this turn,
-        as is what the summary cost (counted whether it is used or not)."""
-        key = str(getattr(self, 'id', '') or '')
-        if not key:
-            return False
-        from cognitrix.usage import chat as chat_usage
-        for counts, provider, model in _SIDE_USAGE.pop(key, []):
-            chat_usage.add_side(self, counts, provider, model)
-        ready = _READY_COMPACTIONS.pop(key, None)
-        if ready is None:
-            return False
-        fold_count, fingerprint, summary = ready
-        before = len(self.chat or [])
-        if not self._fold_history(fold_count, fingerprint, summary):
-            return False
-        # The running turn's run marks where saved history ends and this turn
-        # begins (a page reopening the chat replays the turn on top of it).
-        # Until this turn's first save the stored history is still unfolded,
-        # so the run gives both boundaries and the start of the summary: the
-        # page uses the one that matches the history it loaded.
-        run = self._steering_run()
-        if run is not None and int(run.history_len or 0) == before:
-            run.history_fold = {'before': before, 'head': str(self.chat[0].get('content') or '')[:200]}
-            run.history_len = len(self.chat)
-        logger.info("Compacted session history: folded %s entries into a summary", fold_count)
-        return True
+        return await compaction.take_compaction(self, agent=agent, llm=llm, now=now)
 
     async def _maybe_compact_turn(self, agent: 'Agent') -> bool:
         """Fold the older tool rounds of the running turn into a progress summary.
@@ -1404,7 +1433,7 @@ class Session(Model):
                     _compacts = kwargs.get('save_history', True)
                 if _compacts:
                     try:
-                        self._take_compaction()
+                        await self._take_compaction(agent)
                     except Exception:
                         logger.exception('Could not fold in the history summary')
                 return await self._run_turn(message, agent, *args, **kwargs)

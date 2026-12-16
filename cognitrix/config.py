@@ -473,8 +473,10 @@ _INDEXES = (
     ('ix_sessions_run', 'cognitrix.sessions.base:Session', ('run_id',), False),
     ('ix_sessions_project', 'cognitrix.sessions.base:Session', ('project_id',), False),
     ('ix_sessions_public_link', 'cognitrix.sessions.base:Session', ('public_link_id',), False),
+    ('ux_session_messages_session_seq', 'cognitrix.sessions.messages:SessionMessage', ('session_id', 'seq'), True),
     ('ix_chat_indexes_user', 'cognitrix.sessions.index:ChatIndex', ('user_id',), False),
     ('ix_chat_indexes_session', 'cognitrix.sessions.index:ChatIndex', ('session_id',), False),
+    ('ix_ready_compactions_session', 'cognitrix.sessions.compaction:ReadyCompaction', ('session_id',), False),
     ('ix_usage_days_user_day', 'cognitrix.models.usage:UsageDay', ('user_id', 'day'), False),
 )
 
@@ -549,7 +551,9 @@ async def _ensure_schema():
     from cognitrix.safety.command_rules import MODELS as COMMAND_RULE_MODELS
     from cognitrix.session_ownership import SessionOwnership
     from cognitrix.sessions.base import Session
+    from cognitrix.sessions.compaction import ReadyCompaction
     from cognitrix.sessions.index import ChatIndex
+    from cognitrix.sessions.messages import SessionMessage
     from cognitrix.sessions.resume import MODELS as CHAT_RESUME_MODELS
     from cognitrix.sessions.sharing import MODELS as CHAT_SHARE_MODELS
     from cognitrix.sessions.side_questions import SideQuestion
@@ -573,7 +577,7 @@ async def _ensure_schema():
     # Without these nothing works (sign-up, task runs that must stay unique
     # across processes, who owns a chat, document cleanup): fail the start.
     required = (
-        User, Agent, Session, Task, Team, Tool,
+        User, Agent, Session, SessionMessage, Task, Team, Tool,
         TaskRun, TaskRunHead, TaskRunStep, TaskRunEvent, TaskRunPhaseMetric,
         SessionOwnership, DocumentArtifact,
     )
@@ -634,6 +638,7 @@ async def _ensure_schema():
         SpendingCap,
         AuditEvent,
         ChatIndex,
+        ReadyCompaction,
         KnowledgeCollection,
         KnowledgeDocument,
         Invite, PushSubscription, ComputerAppPermission,

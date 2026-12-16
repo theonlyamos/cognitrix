@@ -8,16 +8,32 @@ from cognitrix.devices.calls import CallError, op
 from cognitrix.sessions import runs
 
 
-async def edit(run: runs.ChatRun, *, text: str | None = None, withdraw: str | None = None) -> dict | None:
-    """Change the executor's inbox and return the message it actually changed."""
+async def edit(
+    run: runs.ChatRun,
+    *,
+    text: str | None = None,
+    withdraw: str | None = None,
+    reorder: list[str] | None = None,
+) -> dict | list[dict] | None:
+    """Change the executor's inbox and return the message or queue it changed."""
     if run.remote_device:
         svc = turns.sync()
         if svc is None or str(svc.engine.owner) != run.user_key:
             raise CallError('offline', 'The device running this turn is unavailable.')
+        if reorder is not None:
+            action: dict[str, Any] = {'reorder': reorder}
+        elif withdraw is not None:
+            action = {'withdraw': withdraw}
+        else:
+            action = {'text': text}
         return await svc.call(run.remote_device, 'chat_inbox', {
             'session_id': run.session_id, 'sender_run_id': run.run_id,
-            **({'withdraw': withdraw} if withdraw is not None else {'text': text}),
+            **action,
         })
+    if reorder is not None:
+        if not run.running:
+            return None
+        return run.reorder(reorder)
     message = run.withdraw(withdraw) if withdraw is not None else run.steer(text or '', source='web')
     return message.as_dict() if message is not None else None
 
@@ -54,10 +70,15 @@ async def _stop(peer: str, args: dict[str, Any], send) -> bool:
 
 
 @op('chat_inbox')
-async def _handle(peer: str, args: dict[str, Any], send) -> dict | None:
+async def _handle(peer: str, args: dict[str, Any], send) -> dict | list[dict] | None:
     run = _executor_run(peer, args)
     if run is None or not run.running or not run.steerable:
         return None
+    if 'reorder' in args:
+        order = args.get('reorder')
+        if not isinstance(order, list) or len(order) > runs.MAX_INBOX * 2 or any(not isinstance(item, str) for item in order):
+            raise CallError('invalid', 'Order must be a list of message ids.')
+        return run.reorder(order)
     if isinstance(args.get('withdraw'), str):
         message = run.withdraw(args['withdraw'])
     elif isinstance(args.get('text'), str):
@@ -68,5 +89,5 @@ async def _handle(peer: str, args: dict[str, Any], send) -> dict | None:
         except ValueError as exc:
             raise CallError('invalid', str(exc)) from exc
     else:
-        raise CallError('invalid', 'A message or withdrawal is required.')
+        raise CallError('invalid', 'A message, withdrawal, or order is required.')
     return message.as_dict() if message is not None else None

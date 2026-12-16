@@ -336,6 +336,12 @@ export const ChatMessageRow = memo(function ChatMessageRow({
           >
             <span className="font-mono text-[10.5px] tracking-[0.06em] text-accent-ink">{tr('ui.chatMessageRow.nextStep')}</span>
             <span className="min-w-0 truncate">{step.step}</span>
+            <kbd
+              aria-hidden="true"
+              className="ml-1 hidden flex-none items-center rounded border border-accent/40 bg-panel/60 px-1.5 py-0.5 font-mono text-[10px] leading-none text-fg-dim sm:inline-flex"
+            >
+              {tr('ui.chatMessageRow.spaceKey')}
+            </kbd>
           </button>
         )}
         {filesMade.length > 0 && !(isLast && streaming) && (
