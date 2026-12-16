@@ -13,12 +13,15 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 from cognitrix.config import settings
 from cognitrix.media import secure_fs
 from cognitrix.media.types import MediaValidationError
 
 MAX_DOCUMENT_STORAGE_BYTES = 10 * 1024 * 1024
+MAX_STREAMED_DOCUMENT_STORAGE_BYTES = 100 * 1024 * 1024
+_STREAM_CHUNK_BYTES = 1024 * 1024
 
 
 def _lexical_absolute(path: str | os.PathLike[str]) -> Path:
@@ -64,6 +67,48 @@ class DocumentStorageRecord:
     uploads_identity: secure_fs.FileIdentity | None = None
     directory_identity: secure_fs.FileIdentity | None = None
     file_identity: secure_fs.FileIdentity | None = None
+    max_bytes: int = MAX_DOCUMENT_STORAGE_BYTES
+
+
+def _effective_limit(
+    record: DocumentStorageRecord,
+    max_bytes: int | None = None,
+) -> int:
+    limit = record.max_bytes if max_bytes is None else max_bytes
+    if (
+        isinstance(limit, bool)
+        or not isinstance(limit, int)
+        or limit <= 0
+        or limit > MAX_STREAMED_DOCUMENT_STORAGE_BYTES
+    ):
+        raise MediaValidationError('Invalid document size limit')
+    if record.expected_size < 0 or record.expected_size > limit:
+        raise MediaValidationError('Document exceeds the size limit')
+    return limit
+
+
+def _hash_bytes_streaming(data: bytes | bytearray | memoryview) -> str:
+    view = memoryview(data).cast('B')
+    digest = hashlib.sha256()
+    for offset in range(0, len(view), _STREAM_CHUNK_BYTES):
+        digest.update(view[offset : offset + _STREAM_CHUNK_BYTES])
+    return digest.hexdigest()
+
+
+def _hash_capability_stream(
+    file_capability: secure_fs.FileCapability,
+    *,
+    max_bytes: int,
+) -> tuple[int, str]:
+    size = 0
+    digest = hashlib.sha256()
+    for chunk in file_capability.iter_chunks(
+        max_bytes=max_bytes,
+        chunk_size=_STREAM_CHUNK_BYTES,
+    ):
+        size += len(chunk)
+        digest.update(chunk)
+    return size, digest.hexdigest()
 
 
 def prepare_document_destination() -> DocumentStorageDestination:
@@ -131,17 +176,24 @@ def _progress(
 
 
 def create_document_sync(
-    snapshot: bytes,
+    snapshot: bytes | Any,
     destination: DocumentStorageDestination,
     record: DocumentStorageRecord,
     on_progress: Callable[[DocumentStorageRecord], None] | None = None,
+    *,
+    max_bytes: int | None = None,
 ) -> DocumentStorageRecord:
-    if (
-        len(snapshot) != record.expected_size
-        or len(snapshot) > MAX_DOCUMENT_STORAGE_BYTES
-        or hashlib.sha256(snapshot).hexdigest() != record.expected_digest
-    ):
-        raise MediaValidationError('Staged attachment changed')
+    limit = _effective_limit(record, max_bytes)
+    open_chunks = getattr(snapshot, 'open_chunks', None)
+    snapshot_view: memoryview | None = None
+    if not callable(open_chunks):
+        snapshot_view = memoryview(snapshot).cast('B')
+        if (
+            len(snapshot_view) != record.expected_size
+            or len(snapshot_view) > limit
+            or _hash_bytes_streaming(snapshot_view) != record.expected_digest
+        ):
+            raise MediaValidationError('Staged attachment changed')
     expected_path = (
         Path('uploads') / record.directory_leaf / record.file_leaf
     ).as_posix()
@@ -151,6 +203,7 @@ def create_document_sync(
         record,
         tools_root_identity=destination.tools_root_identity,
         uploads_identity=destination.uploads_identity,
+        max_bytes=limit,
     )
     _progress(on_progress, current)
     try:
@@ -205,9 +258,36 @@ def create_document_sync(
                 with output:
                     current = replace(current, file_identity=output.identity)
                     _progress(on_progress, current)
-                    output.write_bytes(
-                        snapshot, max_bytes=MAX_DOCUMENT_STORAGE_BYTES
-                    )
+                    if callable(open_chunks):
+                        written = 0
+                        digest = hashlib.sha256()
+
+                        def _stream_chunks():
+                            nonlocal written
+                            with open_chunks(max_bytes=limit) as chunks:
+                                for chunk in chunks:
+                                    if not chunk:
+                                        continue
+                                    written += len(chunk)
+                                    if (
+                                        written > limit
+                                        or written > record.expected_size
+                                    ):
+                                        raise MediaValidationError(
+                                            'Staged attachment changed'
+                                        )
+                                    digest.update(chunk)
+                                    yield chunk
+
+                        output.write_chunks(_stream_chunks(), max_bytes=limit)
+                        if (
+                            written != record.expected_size
+                            or digest.hexdigest() != record.expected_digest
+                        ):
+                            raise MediaValidationError('Staged attachment changed')
+                    else:
+                        assert snapshot_view is not None
+                        output.write_chunks((snapshot_view,), max_bytes=limit)
                     if output.refresh_identity() != output.identity:
                         raise secure_fs.CapabilityError()
                 if (
@@ -221,13 +301,21 @@ def create_document_sync(
 
 
 async def create_document(
-    snapshot: bytes,
+    snapshot: bytes | Any,
     destination: DocumentStorageDestination,
     record: DocumentStorageRecord,
     on_progress: Callable[[DocumentStorageRecord], None] | None = None,
+    *,
+    max_bytes: int | None = None,
 ) -> DocumentStorageRecord:
     return await _run_thread_joined(
-        create_document_sync, snapshot, destination, record, on_progress
+        lambda: create_document_sync(
+            snapshot,
+            destination,
+            record,
+            on_progress,
+            max_bytes=max_bytes,
+        )
     )
 
 
@@ -262,6 +350,7 @@ def inspect_document_sync(
     record: DocumentStorageRecord,
 ) -> DocumentStorageRecord | None:
     """Capture exact child identities and verify bytes for one pending intent."""
+    limit = _effective_limit(record)
     try:
         uploads = _resolve_upload_root(record)
         with secure_fs.open_root(uploads) as root_capability:
@@ -280,13 +369,13 @@ def inspect_document_sync(
                 except FileNotFoundError:
                     return inspected
                 with file_capability:
-                    content = file_capability.read_bytes(
-                        max_bytes=MAX_DOCUMENT_STORAGE_BYTES
+                    size, actual_digest = _hash_capability_stream(
+                        file_capability,
+                        max_bytes=limit,
                     )
                     if (
-                        len(content) != record.expected_size
-                        or hashlib.sha256(content).hexdigest()
-                        != record.expected_digest
+                        size != record.expected_size
+                        or actual_digest != record.expected_digest
                         or file_capability.refresh_identity()
                         != file_capability.identity
                     ):
@@ -370,6 +459,7 @@ async def delete_document(record: DocumentStorageRecord) -> None:
 def read_document_sync(record: DocumentStorageRecord) -> bytes:
     if record.directory_identity is None or record.file_identity is None:
         raise MediaValidationError('Document storage identity is incomplete')
+    limit = _effective_limit(record)
     try:
         uploads = _resolve_upload_root(record)
         with secure_fs.open_root(uploads) as root_capability:
@@ -382,11 +472,11 @@ def read_document_sync(record: DocumentStorageRecord) -> bytes:
                     expected_identity=record.file_identity,
                 ) as file_capability:
                     content = file_capability.read_bytes(
-                        max_bytes=MAX_DOCUMENT_STORAGE_BYTES
+                        max_bytes=limit
                     )
                     if (
                         len(content) != record.expected_size
-                        or hashlib.sha256(content).hexdigest()
+                        or _hash_bytes_streaming(content)
                         != record.expected_digest
                         or file_capability.refresh_identity()
                         != record.file_identity
@@ -405,6 +495,7 @@ __all__ = [
     'DocumentStorageDestination',
     'DocumentStorageRecord',
     'MAX_DOCUMENT_STORAGE_BYTES',
+    'MAX_STREAMED_DOCUMENT_STORAGE_BYTES',
     'create_document',
     'create_document_sync',
     'delete_document',

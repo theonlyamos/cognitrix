@@ -12,7 +12,8 @@ import { PanelButton, PanelCard } from '@/components/cards/PanelCard';
 import { MicButton, VoiceBar, VoiceNotice, useVoiceInput } from '@/components/VoiceInput';
 import { insertTranscript } from '@/lib/voice';
 import { composerBtn, composerIconBtn } from '@/components/composerStyles';
-import { ACCEPT_ATTR, checkFiles, type Attachment } from '@/lib/chatAttachments';
+import { ACCEPT_ATTR, attachmentLimitsForHost, checkFiles, type Attachment } from '@/lib/chatAttachments';
+import { uploadAttachmentsForChat } from '@/lib/chunkedUpload';
 import type { ChatMessage, ToolArtifact } from '@/context/SessionContext';
 import { parseChatEntries, toChatMessages, type BackendChatEntry } from '@/lib/transcript';
 import { parseSavedReply, withSavedReply, withThinkingTime } from '@/lib/savedReply';
@@ -155,7 +156,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
   const addFiles = useCallback((list: FileList | File[]) => {
     const incoming = Array.from(list);
     if (!incoming.length) return;
-    const { added, error } = checkFiles(incoming, attachmentsRef.current);
+    const { added, error } = checkFiles(incoming, attachmentsRef.current, attachmentLimitsForHost());
     setUploadError(error);
     if (added.length) setAttachments((prev) => [...prev, ...added]);
   }, []);
@@ -446,10 +447,18 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
       const payload = { message: text, ...(chatId ? { session_id: chatId } : {}) };
       let res;
       if (files.length) {
-        const form = new FormData();
-        form.append('payload', new Blob([JSON.stringify(payload)], { type: 'application/json' }));
-        for (const a of files) form.append('files', a.file, a.name);
-        res = await api.post<{ session_id: string; run_id: string }>(`/teams/${teamId}/chats`, form);
+        const uploaded = await uploadAttachmentsForChat(files.map((a) => a.file));
+        if (uploaded.mode === 'chunked') {
+          res = await api.post<{ session_id: string; run_id: string }>(`/teams/${teamId}/chats`, {
+            ...payload,
+            upload_ids: uploaded.uploadIds,
+          });
+        } else {
+          const form = new FormData();
+          form.append('payload', new Blob([JSON.stringify(payload)], { type: 'application/json' }));
+          for (const a of files) form.append('files', a.file, a.name);
+          res = await api.post<{ session_id: string; run_id: string }>(`/teams/${teamId}/chats`, form);
+        }
         files.forEach(dropPreview);
       } else {
         res = await api.post<{ session_id: string; run_id: string }>(`/teams/${teamId}/chats`, payload);

@@ -138,6 +138,15 @@ def _registry() -> list[Setting]:
                 kind='select', default='', options=(('', 'Automatic (S3 Pro)'), ('s3-pro', 'S3 Pro'),
                                                    ('drama-3', 'Drama 3'), ('s2.1-pro', 'S2.1 Pro'),
                                                    ('s2-pro', 'S2 Pro'))))
+    add(Setting('COGNITRIX_WHISPER_CPP_PATH', 'models', g, 'Local whisper.cpp binary',
+                'Optional path to a whisper.cpp CLI binary (e.g. whisper-cli) for local dictation. '
+                'Leave empty to use faster-whisper when installed.',
+                placeholder='/usr/local/bin/whisper-cli'))
+    add(Setting('COGNITRIX_WHISPER_CPP_MODEL_PATH', 'models', g, 'Local whisper.cpp model file',
+                'Optional path to a GGML .bin model for whisper.cpp. Leave empty to use ggml-<size>.bin '
+                'from the local Whisper models folder.'))
+    add(Setting('COGNITRIX_WHISPER_MODEL_DIR', 'models', g, 'Local Whisper models folder',
+                'Where local Whisper models are stored. Leave empty for the data folder.'))
     add(Setting('COGNITRIX_MEMORY_EMBEDDINGS', 'models', g, 'Search memories by meaning',
                 'Downloads a small model (about 80 MB) the first time.', kind=ON_OFF, default='1'))
     add(Setting('COGNITRIX_PRICE_LOOKUP', 'models', g, 'Look up model prices',

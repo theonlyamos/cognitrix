@@ -9,7 +9,7 @@ import { tr } from '@/lib/i18n';
 export type VoiceStatus = 'idle' | 'starting' | 'recording' | 'transcribing';
 
 const prefersCompressed = (s: VoiceSettings | null): boolean =>
-  Boolean(s?.effective?.provider && s.effective.provider !== 'google');
+  Boolean(s?.effective?.provider && s.effective.provider !== 'google' && s.effective.provider !== 'local');
 
 /**
  * Click the mic, speak, click stop: the recording is transcribed by the

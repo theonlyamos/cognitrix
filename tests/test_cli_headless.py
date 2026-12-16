@@ -342,7 +342,8 @@ async def test_voice_falls_back_to_the_next_provider(monkeypatch):
     monkeypatch.setattr(voice, '_record_until_enter', lambda: b'\x00\x00' * voice.SAMPLE_RATE)
     tried = []
 
-    async def fake_transcribe(audio, *, mime, provider, model, api_key, language=None):
+    async def fake_transcribe(audio, *, mime, provider, model, api_key, language=None, allow_local_download=False):
+        assert allow_local_download is True
         tried.append(provider)
         if provider == 'deepgram':
             raise transcription.TranscriptionError('out of credit')

@@ -212,6 +212,7 @@ async def _check_agent(user_key: str, agent_id: str) -> str:
 @meetings_api.get('')
 async def list_meetings(ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
     from cognitrix.api.routes.audio import _effective, _load
+    from cognitrix.providers.transcription import provider_ready
 
     user_key = _me(ctx)
     rows = await MeetingNote.find({'user_id': user_key}) or []
@@ -219,7 +220,7 @@ async def list_meetings(ctx: AuthContext = Depends(get_auth_context)) -> dict[st
     provider, _model, api_key = _effective(await _load(user_key))
     return {
         'meetings': [_view(row) for row in rows],
-        'voice_ready': bool(provider and api_key),
+        'voice_ready': provider_ready(provider, api_key),
         'live': await _live_readiness(user_key),
         'ffmpeg': bool(meeting_notes.ffmpeg_path()),
         'max_bytes': meeting_notes.MAX_UPLOAD_BYTES,

@@ -2018,3 +2018,46 @@ async def test_staged_ingest_bounded_read_rejects_replaced_oversized_file(
         )
     assert rows == {}
     assert not root.exists() or not any(path.is_file() for path in root.rglob('*'))
+
+
+@pytest.mark.asyncio
+async def test_classifier_returns_none_for_over_10mib_non_image_and_rejects_over_10mib_png(
+    artifact_store, tmp_path, rgba_png_bytes
+):
+    rows, root = artifact_store
+    csv_path = tmp_path / 'big.csv'
+    csv_size = 10 * 1024 * 1024 + 4096
+    with csv_path.open('wb') as out:
+        out.write(b'col1,col2\n')
+        out.truncate(csv_size)
+    csv_staged = StagedAttachment(
+        path=csv_path,
+        filename='big.csv',
+        declared_mime='text/csv',
+        size_bytes=csv_size,
+    )
+    result = await MediaAssetService().ingest_staged_image_if_recognized(
+        csv_staged,
+        MediaOwnership('session', 'user', 'agent'),
+    )
+    assert result is None
+    assert rows == {}
+
+    png_path = tmp_path / 'big.png'
+    png_size = 10 * 1024 * 1024 + 4096
+    with png_path.open('wb') as out:
+        out.write(rgba_png_bytes)
+        out.truncate(png_size)
+    png_staged = StagedAttachment(
+        path=png_path,
+        filename='big.png',
+        declared_mime='image/png',
+        size_bytes=png_size,
+    )
+    with pytest.raises(MediaValidationError, match='10 MiB'):
+        await MediaAssetService().ingest_staged_image_if_recognized(
+            png_staged,
+            MediaOwnership('session', 'user', 'agent'),
+        )
+    assert rows == {}
+    assert not root.exists() or not any(path.is_file() for path in root.rglob('*'))
