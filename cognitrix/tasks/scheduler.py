@@ -16,6 +16,7 @@ import asyncio
 import logging
 import os
 import signal
+import time
 import weakref
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
@@ -23,6 +24,14 @@ from pathlib import Path
 
 from croniter import croniter
 
+from cognitrix.db.sqlite_tuning import (
+    SCHEDULER_LOCK_RETRY_ATTEMPTS,
+    SCHEDULER_LOCK_RETRY_BUDGET_SECONDS,
+    SQLITE_WAL_CHECKPOINT_INTERVAL_SECONDS,
+    checkpoint_sqlite_wal,
+    is_sqlite_locked_error,
+    retry_sqlite_locked,
+)
 from cognitrix.models.api_key import normalize_expiry
 from cognitrix.tasks.base import Task
 
@@ -39,6 +48,7 @@ PRE_CHECK_MAX_OUTPUT_BYTES = 4096
 PRE_CHECK_MAX_CONCURRENCY = 4
 ONE_SHOT_PRE_CHECK_MAX_RETRIES = 3
 ONE_SHOT_PRE_CHECK_BACKOFF_BASE_SECONDS = 30
+BLOB_PRUNE_INTERVAL_SECONDS = 3600.0
 
 # Shared per-loop bounded semaphore and live background tasks for pre-checks
 # so slow pre-checks never delay scheduler_loop() / automation_tick().
@@ -48,6 +58,67 @@ _PRE_CHECK_SEMAPHORES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyn
 _PRE_CHECK_TASKS: set[asyncio.Task] = set()
 # Transient one-shot pre-check retry tracker: task_id -> (schedule_at, attempts).
 _ONE_SHOT_PRE_CHECK_RETRIES: dict[str, tuple[str, int]] = {}
+# Observable in-process counters for skipped standing check-ins (reason -> count).
+_CHECKIN_SKIP_METRICS: dict[str, int] = {}
+
+
+def checkin_skip_metrics() -> dict[str, int]:
+    """Snapshot of skipped standing check-in counters keyed by reason."""
+    return dict(_CHECKIN_SKIP_METRICS)
+
+
+def _record_checkin_skip(
+    task: Task,
+    reason_key: str,
+    *,
+    detail: str = '',
+    warn: bool = False,
+) -> int:
+    count = _CHECKIN_SKIP_METRICS.get(reason_key, 0) + 1
+    _CHECKIN_SKIP_METRICS[reason_key] = count
+    recurring = not bool(getattr(task, 'schedule_at', None))
+    owner_id = str(getattr(task, 'owner_id', '') or '')
+    extra = {
+        'event': 'checkin_skipped',
+        'task_id': str(getattr(task, 'id', '') or ''),
+        'owner_id': owner_id,
+        'recurring': recurring,
+        'reason': reason_key,
+        'next_run_at': getattr(task, 'next_run_at', None),
+        'skip_count': count,
+    }
+    if warn:
+        logger.warning(
+            'checkin_skipped task_id=%s owner_id=%s recurring=%s reason=%s next_run_at=%s skip_count=%d detail=%s',
+            extra['task_id'],
+            owner_id,
+            recurring,
+            reason_key,
+            extra['next_run_at'],
+            count,
+            detail,
+            extra=extra,
+        )
+    else:
+        logger.debug(
+            'checkin_skipped task_id=%s owner_id=%s recurring=%s reason=%s skip_count=%d detail=%s',
+            extra['task_id'],
+            owner_id,
+            recurring,
+            reason_key,
+            count,
+            detail,
+            extra=extra,
+        )
+    return count
+
+
+async def _scheduler_db_write(fn):
+    return await retry_sqlite_locked(
+        fn,
+        attempts=SCHEDULER_LOCK_RETRY_ATTEMPTS,
+        max_total_seconds=SCHEDULER_LOCK_RETRY_BUDGET_SECONDS,
+    )
 
 
 def _pre_check_semaphore() -> asyncio.Semaphore:
@@ -452,7 +523,7 @@ async def _record_pre_check_result(task: Task, result: PreCheckResult, now: date
     if not result.should_run:
         updates['pre_check_last_skipped_at'] = now.strftime(FMT)
     try:
-        await Task.update_one({'id': task.id}, dict(updates))
+        await _scheduler_db_write(lambda: Task.update_one({'id': task.id}, dict(updates)))
     except Exception:
         logger.debug('Could not record pre-check status for task %s', task.id, exc_info=True)
     for key, value in updates.items():
@@ -502,11 +573,28 @@ async def _dispatch_claimed_task(
             from cognitrix.assistant.checkins import gate_checkin
             try:
                 allowed, reason = await gate_checkin(task, now.replace(tzinfo=UTC))
-            except Exception:
+            except Exception as exc:
+                if is_sqlite_locked_error(exc):
+                    _record_checkin_skip(
+                        task,
+                        'sqlite_locked',
+                        detail=str(exc),
+                        warn=True,
+                    )
+                    if task.schedule_at:
+                        try:
+                            await _scheduler_db_write(lambda: Task.update_one(dict(claim_cond), dict(prev)))
+                        except Exception:
+                            logger.debug(
+                                'Could not revert one-shot claim for task %s after lock error',
+                                task.id,
+                                exc_info=True,
+                            )
+                    return 0
                 logger.exception('Check-in gate failed for task %s; running it', task.id)
                 allowed, reason = True, ''
             if not allowed:
-                logger.debug('Skipped check-in %s: %s', task.id, reason)
+                _record_checkin_skip(task, reason or 'gated', detail=reason or '', warn=False)
                 return 0
 
         task_key = str(task.id)
@@ -538,7 +626,9 @@ async def _dispatch_claimed_task(
                             'next_run_at': retry_at,
                             'schedule_enabled': True,
                         }
-                        reverted = await Task.update_one(dict(claim_cond), dict(retry_update))
+                        reverted = await _scheduler_db_write(
+                            lambda: Task.update_one(dict(claim_cond), dict(retry_update))
+                        )
                         if reverted == 1:
                             _ONE_SHOT_PRE_CHECK_RETRIES[task_key] = (schedule_key, attempts)
                             for key, value in retry_update.items():
@@ -602,7 +692,7 @@ async def _dispatch_claimed_task(
                 # tick instead of silently never firing. CAS the revert on
                 # our own claim values (broker probes make this window
                 # seconds-long) so a concurrent pause/edit isn't clobbered.
-                await Task.update_one(dict(claim_cond), dict(prev))
+                await _scheduler_db_write(lambda: Task.update_one(dict(claim_cond), dict(prev)))
                 logger.warning('Scheduler could not start task %s (%s); will retry',
                                task.id, exc)
             return 0
@@ -643,8 +733,11 @@ async def tick(now: datetime | None = None, *, wait_for_pre_checks: bool = True)
             claim_cond: dict[str, object] = {'id': task.id, **{k: v for k, v in claim.items() if v is not None}}
             # CAS on the exact stored string — rowcount 0 means another writer
             # (a concurrent tick or an edit) got there first.
-            claimed = await Task.update_one(
-                {'id': task.id, 'next_run_at': task.next_run_at}, dict(claim))
+            claimed = await _scheduler_db_write(
+                lambda tid=task.id, expected=task.next_run_at, patch=dict(claim): Task.update_one(
+                    {'id': tid, 'next_run_at': expected}, dict(patch)
+                )
+            )
             if claimed != 1:
                 continue
             for key, value in claim.items():
@@ -694,6 +787,8 @@ async def scheduler_loop() -> None:
     # ponytail: per-process — single uvicorn worker assumed; distributed lock
     # (or moving to celery beat) if this ever runs multi-instance.
     logger.info('Task scheduler started (tick every %ss)', TICK_SECONDS)
+    last_wal_checkpoint = time.monotonic()
+    last_blob_prune = time.monotonic()
     while True:
         try:
             await tick(wait_for_pre_checks=False)
@@ -703,6 +798,22 @@ async def scheduler_loop() -> None:
             await automation_tick()
         except Exception:
             logger.exception('Automation tick failed')
+        if time.monotonic() - last_wal_checkpoint >= SQLITE_WAL_CHECKPOINT_INTERVAL_SECONDS:
+            last_wal_checkpoint = time.monotonic()
+            try:
+                await checkpoint_sqlite_wal(mode='PASSIVE')
+            except Exception:
+                logger.debug('Periodic SQLite WAL checkpoint failed', exc_info=True)
+        if time.monotonic() - last_blob_prune >= BLOB_PRUNE_INTERVAL_SECONDS:
+            last_blob_prune = time.monotonic()
+            try:
+                from cognitrix.sessions.blobs import prune_unreferenced_chat_blobs
+                from cognitrix.tasks.step import prune_unreferenced_runtime_blobs
+
+                await prune_unreferenced_chat_blobs()
+                await prune_unreferenced_runtime_blobs()
+            except Exception:
+                logger.debug('Periodic blob cleanup failed', exc_info=True)
         await asyncio.sleep(TICK_SECONDS)
 
 

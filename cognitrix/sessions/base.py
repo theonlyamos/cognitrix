@@ -681,9 +681,10 @@ class Session(Model):
         if session is None or not getattr(session, 'id', None):
             return session
         from cognitrix.devices import chat_merge
+        from cognitrix.sessions import blobs as session_blobs
         from cognitrix.sessions import messages as session_messages
 
-        raw_chat = list(session.chat or [])
+        raw_chat = session_blobs.hydrate_chat(list(session.chat or []))
         object.__setattr__(session, '_row_has_inline_chat', bool(raw_chat))
         loaded, _ = await session_messages.load_messages(
             str(session.id),
@@ -797,8 +798,10 @@ class Session(Model):
                     await session_messages.sync_messages(str(self.id), chat_snapshot)
                     await self._save_synced_checkpoint(keep)
             else:
-                await super().save()
-                await session_messages.sync_messages(str(self.id), chat_snapshot)
+                from cognitrix.sessions import blobs as session_blobs
+
+                compacted_chat = session_blobs.compact_chat_for_storage(chat_snapshot)
+                await self._save_new_session(chat_snapshot, inline_chat=compacted_chat)
             object.__setattr__(self, '_row_has_inline_chat', bool(chat_snapshot))
         elif self.id is None:
             await self._save_new_without_inline_chat(chat_snapshot)
@@ -832,9 +835,14 @@ class Session(Model):
         await chat_index.record(self)
         return self
 
-    async def _save_new_without_inline_chat(self, chat_snapshot: list[dict[str, Any]]) -> None:
-        """Insert a brand-new Session row with an empty inline ``chat`` column
-        and store its entries in append-only ``session_messages`` rows."""
+    async def _save_new_session(
+        self,
+        chat_snapshot: list[dict[str, Any]],
+        *,
+        inline_chat: list[dict[str, Any]],
+    ) -> None:
+        """Insert a brand-new Session row with an explicit inline ``chat`` copy
+        (never mutating ``self.chat`` across awaits) and sync ``session_messages``."""
         from cognitrix.sessions import messages as session_messages
 
         await self._run_hooks('before_save')
@@ -845,7 +853,7 @@ class Session(Model):
         if self._text_ids():
             self.id = self._new_id()
         dump = self.model_dump()
-        dump['chat'] = []
+        dump['chat'] = inline_chat
         data = self._prepare_data(dump)
         try:
             async with db.transaction():
@@ -858,6 +866,11 @@ class Session(Model):
                 self.id = None
             raise
         await self._run_hooks('after_save')
+
+    async def _save_new_without_inline_chat(self, chat_snapshot: list[dict[str, Any]]) -> None:
+        """Insert a brand-new Session row with an empty inline ``chat`` column
+        and store its entries in append-only ``session_messages`` rows."""
+        await self._save_new_session(chat_snapshot, inline_chat=[])
 
     def _remember_choices(self, skip: set[str] | frozenset[str] = frozenset()) -> None:
         """What this copy holds of the chat's own choices (computer, sandbox,
@@ -1012,7 +1025,11 @@ class Session(Model):
             preserve.add('runs_on')
         # The chat's own choices this copy never changed are left as stored, and
         # not read back: this turn goes on with what it had.
+        from cognitrix.sessions import blobs as session_blobs
+
         dump = self.model_dump(exclude=preserve | set(keep))
+        if 'chat' in dump and isinstance(dump['chat'], list):
+            dump['chat'] = session_blobs.compact_chat_for_storage(dump['chat'])
         if replace:
             dump['granted_access'] = granted
         data = self._prepare_data(dump)
@@ -1048,6 +1065,7 @@ class Session(Model):
     @classmethod
     async def update_one(cls, conditions: dict[str, Any], data: dict[str, Any]) -> int:
         from cognitrix.devices import chat_merge
+        from cognitrix.sessions import blobs as session_blobs
         from cognitrix.sessions import messages as session_messages
 
         write_data = dict(data)
@@ -1056,6 +1074,8 @@ class Session(Model):
             chat_val = list(write_data['chat'] or [])
             if not chat_val or not chat_merge.active():
                 write_data['chat'] = []
+            else:
+                write_data['chat'] = session_blobs.compact_chat_for_storage(chat_val)
             if not chat_val:
                 await session_messages.ensure_table()
                 db = cls._db()
@@ -2322,6 +2342,7 @@ class Session(Model):
                 try:
                     response: LLMResponse = LLMResponse()
                     called_tools: bool = False
+                    cli_tools_ran = [False]
 
                     # A coding agent CLI provider runs in this chat's folder
                     # and resumes its own session (providers/harness.py).
@@ -2342,22 +2363,31 @@ class Session(Model):
                     ).lower()
                     shown_text = None
                     if _harness.is_harness(_turn_provider):
+                        from cognitrix.projects.context import get as _turn_project_get
                         from cognitrix.tools.utils import ToolExecutionContext as _TEC
                         shown_text = _ShownText() if stream and record_history else None
                         _ctx = tool_context or _TEC()
+                        _bound_project = _turn_project_get()
+                        _live_folders = self._live_turn_folders_fn(
+                            turn_folders, inherited_folders, _ctx, _bound_project)
+                        _initial_folders = _live_folders()
                         _harness.turn.set(_harness.TurnInfo(
                             # Per chat and agent: teammates in a group chat share the
                             # chat id and must not resume each other's CLI session.
                             session_id=f'{self.id}:{agent.id}' if persist_history or record_history else None,
-                            folders=tuple(inherited_folders or turn_folders or ()),
+                            folders=_initial_folders,
+                            live_folders=_live_folders if _initial_folders else None,
                             host_process_mode=_ctx.host_process_mode,
                             read_only=bool(getattr(_ctx, 'read_only', False)),
                             tools=tuple(formatted_tools),
                             call_tool=self._cli_tool_caller(
                                 agent, interface, output, tool_context, turn_folders, inherited_folders,
                                 record_history, turn_sandbox, browser_turn, shown_text,
-                                browser_offer=browser_offer, turn_device=turn_device),
-                            show_tool=self._cli_tool_cards(agent, interface, output, record_history, shown_text),
+                                browser_offer=browser_offer, turn_device=turn_device,
+                                cli_tools_ran=cli_tools_ran),
+                            show_tool=self._cli_tool_cards(
+                                agent, interface, output, record_history, shown_text,
+                                cli_tools_ran=cli_tools_ran),
                             show_status=(
                                 (lambda text: output({'type': 'status', 'content': text}))
                                 if interface in ('web', 'ws', 'task') else None),
@@ -2366,7 +2396,8 @@ class Session(Model):
                                 if isinstance(turn_device, dict) and turn_device
                                 else "the agent's sandbox computer" if turn_sandbox else ''),
                             approve=self._cli_approver(agent, _harness.HARNESSES[_turn_provider].label,
-                                                       interface, turn_folders, inherited_folders),
+                                                       interface, turn_folders, inherited_folders,
+                                                       live_folders=_live_folders if _initial_folders else None),
                             documents=tuple(_ctx.document_capabilities or ()),
                             chat=str(self.id),
                             # Messages sent while it works reach the CLI mid-turn.
@@ -2516,6 +2547,10 @@ class Session(Model):
                                 bound_context = _dc.replace(
                                     bound_context, folders=tuple(turn_folders),
                                 )
+                            _swarm_lead_sid = _swarm_lead_session_id(self)
+                            if _swarm_lead_sid and not getattr(bound_context, 'lead_session_id', None):
+                                import dataclasses as _dc
+                                bound_context = _dc.replace(bound_context, lead_session_id=_swarm_lead_sid)
                             if turn_sandbox and not bound_context.sandbox:
                                 import dataclasses as _dc
                                 bound_context = _dc.replace(bound_context, sandbox=True)
@@ -2621,10 +2656,12 @@ class Session(Model):
                                     self.update_history(agent.process_prompt(result))
                                     # Screenshots from this round go in as images
                                     # right after the tool results.
+                                    from cognitrix.sessions.blobs import externalize_data_uri
+
                                     for image in round_images:
                                         self.update_history({
                                             'role': 'User', 'type': 'screenshot',
-                                            'content': image,
+                                            'content': externalize_data_uri(image),
                                         })
                                 active_tool_calls = []
                             if interface in ('web', 'ws', 'task', 'acp'):
@@ -2728,16 +2765,19 @@ class Session(Model):
                         if interface == 'task':
                             from cognitrix.errors import ProviderExecutionError
 
-                            raise ProviderExecutionError('provider request failed')
+                            err_detail = str(response.error or '').strip()
+                            raise ProviderExecutionError(
+                                f'provider request failed: {err_detail}' if err_detail else 'provider request failed'
+                            )
                         self.__dict__['_last_turn_error'] = str(response.error)
                         break
 
                     # An empty reply right after tool results (Gemini 3.1 Pro
-                    # does this mid-task) would end the turn silently. Ask once
-                    # more before giving up.
+                    # does this mid-task, and coding CLIs can after a failed tool)
+                    # would end the turn silently. Ask once more before giving up.
                     if (
                         response and not response.tool_calls and not called_tools
-                        and tool_rounds > 0 and not (response.llm_response or '').strip()
+                        and (tool_rounds > 0 or cli_tools_ran[0]) and not (response.llm_response or '').strip()
                         and not self.__dict__.get('_empty_nudged') and record_history
                     ):
                         self.__dict__['_empty_nudged'] = True
@@ -2948,6 +2988,8 @@ class Session(Model):
             raise
         except Exception as e:
             logger.exception(e)
+            if not self.last_turn_error:
+                self.__dict__['_last_turn_error'] = f"Error: the turn failed ({type(e).__name__}: {e})"
         finally:
             _code_mode.loaded_this_turn.reset(loaded_token)
             _offer_act.leave_offer(offer_token)
@@ -3086,7 +3128,7 @@ class Session(Model):
                 logger.warning('Could not report delivered messages', exc_info=True)
 
     def _cli_tool_cards(self, agent: 'Agent', interface: str, output: Callable, record_history: bool | None,
-                        shown_text: '_ShownText | None' = None):
+                        shown_text: '_ShownText | None' = None, *, cli_tools_ran: list[bool] | None = None):
         """Shows the tools a coding agent CLI runs itself (its commands, edits and
         MCP calls) as the same tool cards a model's tool calls get, and keeps
         them in the chat so they show again when it is opened later
@@ -3117,9 +3159,13 @@ class Session(Model):
                     self.update_history([call_entry, result_entry])
                     saved[cid] = (call_entry, result_entry)
                 return
+            if cli_tools_ran is not None:
+                cli_tools_ran[0] = True
             first = started.pop(cid, card)
             failed = card['status'] == 'error'
             result = card.get('result') or ''
+            if failed and not str(result).strip():
+                result = f'{card.get("name") or "Tool"} failed (no error message returned).'
             await output({'type': 'tool', 'status': 'error' if failed else 'completed', 'tool_name': card['name'],
                           'tool_call_id': cid, 'result': _tool_preview(result)})
             if record_history:
@@ -3147,7 +3193,7 @@ class Session(Model):
                          turn_folders: list, inherited_folders: tuple, record_history: bool | None = False,
                          turn_sandbox: bool = False, browser_turn: str = '',
                          shown_text: '_ShownText | None' = None, browser_offer: dict | None = None,
-                         turn_device: Any = None):
+                         turn_device: Any = None, *, cli_tools_ran: list[bool] | None = None):
         """Runs one of the agent's tools for a coding agent CLI (providers/harness.py).
 
         The CLI calls it over MCP while its turn runs. The call goes through
@@ -3183,9 +3229,15 @@ class Session(Model):
                 await output({'type': 'tool', 'status': 'started', 'tool_name': name,
                               'tool_call_id': tcid, 'params': _tool_preview(arguments)})
             bound = tool_context or ToolExecutionContext()
+            if cli_tools_ran is not None:
+                cli_tools_ran[0] = True
             if turn_folders and not bound.folders:
                 import dataclasses as _dc
                 bound = _dc.replace(bound, folders=tuple(turn_folders))
+            _swarm_lead_sid = _swarm_lead_session_id(self)
+            if _swarm_lead_sid and not getattr(bound, 'lead_session_id', None):
+                import dataclasses as _dc
+                bound = _dc.replace(bound, lead_session_id=_swarm_lead_sid)
             if turn_sandbox and not bound.sandbox:
                 import dataclasses as _dc
                 bound = _dc.replace(bound, sandbox=True)
@@ -3477,8 +3529,35 @@ class Session(Model):
         from cognitrix.common.folders import scratch_path
         return str(scratch_path(self.scratch_key()))
 
+    def _swarm_lead_session_id(self) -> str | None:
+        return _swarm_lead_session_id(self)
+
+    def _live_turn_folders_fn(self, turn_folders: list, inherited_folders: tuple,
+                              tool_context: Any, project: Any):
+        """Return a callable producing this turn's up-to-date folders, including
+        apps and project repository checkouts (including ones opened mid-turn)."""
+        from cognitrix.common import folders as folder_paths
+
+        lead_sid = getattr(tool_context, 'lead_session_id', None) or _swarm_lead_session_id(self)
+        restricted = bool(getattr(tool_context, 'restricted', False))
+        device_host = bool(getattr(tool_context, 'device_host', False))
+        look_only = bool(getattr(tool_context, 'read_only', False))
+
+        def live() -> tuple:
+            base = tuple(inherited_folders or turn_folders or ())
+            if not base:
+                return ()
+            expanded = folder_paths.with_apps_folder(base, restricted=restricted, device_host=device_host)
+            if look_only:
+                expanded = folder_paths.read_only(expanded)
+            return folder_paths.with_repo_folders(
+                expanded, ctx=tool_context, project=project, lead_session_id=lead_sid,
+            )
+
+        return live
+
     def _cli_approver(self, agent: 'Agent', label: str, interface: str, turn_folders: list,
-                      inherited_folders: tuple):
+                      inherited_folders: tuple, *, live_folders: Any = None):
         """Answers what a coding agent CLI asks about (providers/harness.py). A
         folder outside the chat it wants to read can be added to the chat (not
         by a helper agent, whose folders are its caller's), or allowed for the
@@ -3497,9 +3576,10 @@ class Session(Model):
         base = primary.root if primary is not None else folder_paths.primary_folder()
 
         def approve(name: str, params: dict[str, Any]):
+            current = tuple(live_folders()) if callable(live_folders) else tuple(inherited_folders or turn_folders or ())
             return agent.manager.approve_cli_action(
                 label, name, params, interface=interface,
-                folders=tuple(inherited_folders or turn_folders or ()), on_grant=grant, turn_reads=reads,
+                folders=current, on_grant=grant, turn_reads=reads,
                 base=base)
         return approve
 
@@ -3520,6 +3600,13 @@ class Session(Model):
             turn_folders[:] = updated
             self.folders = folders_to_dicts(updated)
         return sink
+
+
+def _swarm_lead_session_id(session: Any) -> str | None:
+    started = getattr(session, 'started_by', None) or {}
+    if isinstance(started, dict) and started.get('via') == 'swarm' and started.get('session_id'):
+        return str(started['session_id'])
+    return None
 
 
 class SessionManager:

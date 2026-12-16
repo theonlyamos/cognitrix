@@ -105,11 +105,13 @@ def in_apps_root(path: Path) -> bool:
         return False
 
 
-def _apps_folder_allowed() -> bool:
+def _apps_folder_allowed(*, restricted: bool | None = None, device_host: bool | None = None) -> bool:
     """Signed-in turns, the CLI and internal calls get the apps folder;
     calls made with an API key (apps' own keys included) don't."""
     from cognitrix.tools.utils import current_execution_context
-    if getattr(current_execution_context(), 'device_host', False):
+    ctx = current_execution_context()
+    is_device_host = getattr(ctx, 'device_host', False) if device_host is None else bool(device_host)
+    if is_device_host:
         return False  # a call from the server on a paired PC: only its shared folders
     try:
         from cognitrix.hosted_apps.runner import apps_enabled
@@ -117,13 +119,19 @@ def _apps_folder_allowed() -> bool:
             return False
     except Exception:
         pass
-    return not current_execution_context().restricted
+    is_restricted = ctx.restricted if restricted is None else bool(restricted)
+    return not is_restricted
 
 
-def with_apps_folder(folders: Iterable[Folder]) -> tuple[Folder, ...]:
+def with_apps_folder(
+    folders: Iterable[Folder],
+    *,
+    restricted: bool | None = None,
+    device_host: bool | None = None,
+) -> tuple[Folder, ...]:
     """``folders`` plus the apps folder (read & write) when this turn may use it."""
     folders = tuple(folders)
-    if not _apps_folder_allowed():
+    if not _apps_folder_allowed(restricted=restricted, device_host=device_host):
         return folders
     apps = apps_folder()
     key = _norm(apps.root)
@@ -546,32 +554,94 @@ def _repos_root() -> Path:
     return repos_root()
 
 
-def with_repo_folders(folders: Iterable[Folder]) -> tuple[Folder, ...]:
+def repo_folders_for(
+    project: Any,
+    user_id: Any,
+    *,
+    session_id: Any = None,
+    run_id: Any = None,
+    read_only: bool = False,
+    lead_session_id: Any = None,
+    restricted: bool = False,
+    device_host: bool = False,
+) -> tuple[Folder, ...]:
+    """Host checkouts of ``project.repos`` authorized for this turn.
+
+    Includes the chat/task-run's own checkouts (WRITE, or READ if ``read_only``)
+    and, for a swarm worker with a server-set ``lead_session_id`` in the same
+    project and owner, read-only access to the lead chat's checkouts. Unrelated
+    chats' checkouts and ``_clones/`` are never returned.
+    """
+    if device_host or restricted or project is None or not getattr(project, 'repos', None):
+        return ()
+    if not user_id or str(user_id) != str(getattr(project, 'user_id', '')):
+        return ()
+    try:
+        from cognitrix.projects.repos import folder_names, host_folders, work_key
+        names = tuple(folder_names(project.repos).values())
+        if not names:
+            return ()
+        out: list[Folder] = []
+        seen: set[Path] = set()
+        own_key = work_key(session_id, run_id)
+        if own_key:
+            access = READ if read_only else WRITE
+            for tree in host_folders(project.id, own_key, names):
+                norm = _norm(tree)
+                if norm not in seen:
+                    seen.add(norm)
+                    out.append(Folder(str(tree), access, tree.name, False))
+        if lead_session_id and str(lead_session_id) != str(session_id or ''):
+            lead_key = work_key(lead_session_id, None)
+            if lead_key and lead_key != own_key:
+                for tree in host_folders(project.id, lead_key, names):
+                    norm = _norm(tree)
+                    if norm not in seen:
+                        seen.add(norm)
+                        out.append(Folder(str(tree), READ, tree.name, False))
+        return tuple(out)
+    except Exception:
+        return ()
+
+
+def with_repo_folders(
+    folders: Iterable[Folder],
+    *,
+    ctx: Any = None,
+    project: Any = None,
+    lead_session_id: Any = None,
+) -> tuple[Folder, ...]:
     """``folders`` plus the worktrees Open Project Repo made for this chat (or
     task run) on this computer (projects/repos.py). Worked out from the turn's
     own project and chat, never stored, so no other chat's checkout can be
     reached."""
     folders = tuple(folders)
-    from cognitrix.tools.utils import current_execution_context
-    ctx = current_execution_context()
-    if getattr(ctx, 'device_host', False) or ctx.restricted:
+    if ctx is None:
+        from cognitrix.tools.utils import current_execution_context
+        ctx = current_execution_context()
+    if getattr(ctx, 'device_host', False) or getattr(ctx, 'restricted', False):
         return folders
-    try:
-        from cognitrix.projects.context import get as turn_project
-        from cognitrix.projects.repos import context_key, folder_names, host_folders
-        project = turn_project()
-        key = context_key(ctx)
-        if project is None or not project.repos or not key or str(ctx.user_id or '') != str(project.user_id):
+    if project is None:
+        try:
+            from cognitrix.projects.context import get as turn_project
+            project = turn_project()
+        except Exception:
             return folders
-        # Only the repositories on the project now: one taken off is out of reach.
-        trees = host_folders(project.id, key, folder_names(project.repos).values())
-    except Exception:
-        return folders
+    lead_sid = lead_session_id if lead_session_id is not None else getattr(ctx, 'lead_session_id', None)
+    trees = repo_folders_for(
+        project,
+        getattr(ctx, 'user_id', None),
+        session_id=getattr(ctx, 'session_id', None),
+        run_id=getattr(ctx, 'run_id', None),
+        read_only=bool(getattr(ctx, 'read_only', False)),
+        lead_session_id=lead_sid,
+        restricted=bool(getattr(ctx, 'restricted', False)),
+        device_host=bool(getattr(ctx, 'device_host', False)),
+    )
     if not trees:
         return folders
     have = {_norm(f.root) for f in folders}
-    access = READ if getattr(ctx, 'read_only', False) else WRITE
-    extra = tuple(Folder(str(t), access, t.name, False) for t in trees if _norm(t) not in have)
+    extra = tuple(f for f in trees if _norm(f.root) not in have)
     return folders + extra
 
 

@@ -160,6 +160,12 @@ def set_saved_key(provider: str, key: str) -> None:
         else:
             raw.pop(RETIRED, None)
         _write(raw)
+    try:
+        from cognitrix.providers import backup
+
+        backup.clear(provider)
+    except Exception:
+        pass
 
 
 def _write(raw: dict) -> None:

@@ -328,12 +328,35 @@ class MessagePriority(Enum):
     URGENT = 4
 
 CLI_READ_TOOLS = frozenset({'read', 'glob', 'grep', 'ls', 'list', 'notebookread', 'read_file', 'view',
-                            'list_directory', 'read_many_files', 'search_file_content'})
+                            'view_file', 'list_dir', 'list_directory', 'read_many_files', 'search_file_content',
+                            'grep_search', 'find_by_name'})
 """Coding agent CLI tools that only read (Claude Code's and other CLIs' names)."""
 
 
-_READ_TARGET_KEYS = ('file_path', 'notebook_path', 'path', 'filePath', 'absolute_path', 'dir_path',
-                     'directory', 'AbsolutePath', 'DirectoryPath', 'SearchPath', 'target_file')
+_READ_TARGET_KEYS = frozenset({
+    'file_path', 'filepath', 'notebook_path', 'notebookpath', 'path',
+    'absolute_path', 'absolutepath', 'dir_path', 'dirpath', 'directory',
+    'directory_path', 'directorypath', 'search_path', 'searchpath',
+    'target_file', 'targetfile',
+})
+_READ_LIST_KEYS = frozenset({'paths', 'locations', 'file_paths', 'filepaths', 'files'})
+_CLI_EDIT_TOOLS = frozenset({
+    'edit', 'write', 'multiedit', 'notebookedit', 'delete',
+    'edit_file', 'write_file', 'write_to_file', 'delete_file',
+    'replace_file_content', 'multi_replace_file_content',
+})
+
+
+def _param_ci(params: dict[str, Any], *keys: str) -> Any:
+    wanted = {k.lower() for k in keys}
+    for key in keys:
+        val = params.get(key)
+        if val not in (None, '', [], {}):
+            return val
+    for k, v in params.items():
+        if isinstance(k, str) and k.lower() in wanted and v not in (None, '', [], {}):
+            return v
+    return None
 
 
 def cli_read_targets(params: dict[str, Any]) -> tuple[list[str], bool]:
@@ -343,19 +366,24 @@ def cli_read_targets(params: dict[str, Any]) -> tuple[list[str], bool]:
     params = params if isinstance(params, dict) else {}
     out: list[str] = []
     named = False
-    for key in _READ_TARGET_KEYS:
-        value = params.get(key)
-        if isinstance(value, str) and value.strip():
-            out.append(value.strip())
-            named = True
-    for key in ('paths', 'locations', 'file_paths', 'files'):
-        if key not in params:
+    for k, value in params.items():
+        if not isinstance(k, str):
             continue
-        named = True
-        for item in params[key] if isinstance(params[key], list) else [params[key]]:
-            path = item.get('path') if isinstance(item, dict) else item
-            if isinstance(path, str) and path.strip():
-                out.append(path.strip())
+        low = k.lower()
+        if low in _READ_TARGET_KEYS:
+            if isinstance(value, str) and value.strip():
+                text = value.strip()
+                if text not in out:
+                    out.append(text)
+                named = True
+        elif low in _READ_LIST_KEYS:
+            named = True
+            for item in value if isinstance(value, list) else [value]:
+                path = _param_ci(item, 'path', 'file_path', 'filepath') if isinstance(item, dict) else item
+                if isinstance(path, str) and path.strip():
+                    text = path.strip()
+                    if text not in out:
+                        out.append(text)
     return out, named
 
 
@@ -549,14 +577,24 @@ class AgentManager:
                             tool_call_id = None
                             content = str(r)
                             outcome = None
+                        truncated = _truncate_tool_result(content)
                         message = {
                             'role': 'tool',
                             'tool_call_id': tool_call_id,
-                            'content': _truncate_tool_result(content)
+                            'content': truncated,
                         }
                         # Extra structured data is ignored by provider formatters
                         # but keeps session reloads/UI transports artifact-aware.
                         if outcome:
+                            if isinstance(outcome, dict) and isinstance(outcome.get('text'), str):
+                                text = outcome['text']
+                                if text == content:
+                                    if truncated != text:
+                                        outcome = {**outcome, 'text': truncated}
+                                else:
+                                    capped_text = _truncate_tool_result(text)
+                                    if capped_text != text:
+                                        outcome = {**outcome, 'text': capped_text}
                             message['outcome'] = outcome
                         tool_messages.append(message)
                     # Return list of tool messages instead of single prompt
@@ -652,8 +690,9 @@ class AgentManager:
         params = params if isinstance(params, dict) else {}
         name = str(tool_name or '').strip()
         kind = name.casefold()
-        command = params.get('command')
-        target = params.get('file_path') or params.get('notebook_path') or params.get('path')
+        command = _param_ci(params, 'command', 'cmd', 'command_line', 'commandline')
+        target = _param_ci(params, 'file_path', 'filepath', 'notebook_path', 'notebookpath',
+                           'path', 'absolute_path', 'absolutepath', 'target_file', 'targetfile')
         person_only = False
         if isinstance(command, str) and command.strip():
             person_only = True
@@ -665,7 +704,7 @@ class AgentManager:
         elif kind in CLI_READ_TOOLS:
             return await self._approve_cli_read(label, name, params, interface, folders,
                                                 on_grant, turn_reads, base)
-        elif kind in ('edit', 'write', 'multiedit', 'notebookedit', 'delete') and isinstance(target, str):
+        elif kind in _CLI_EDIT_TOOLS and isinstance(target, str):
             # Like folders.resolve_path: the path as written and the place it
             # really leads (through any links) must both be writable folders.
             inside, read_only = False, False

@@ -140,6 +140,9 @@ class TurnInfo:
     ``waiting()`` says some wait, ``await deliver(send)`` hands them to ``send(text)
     -> delivered?`` and saves them in the chat where the CLI read them. None:
     nobody can steer this turn (they wait for the turn's end)."""
+    live_folders: Any = None
+    """Optional callable returning the turn's current folders (including checkouts
+    opened mid-turn via Open Project Repo or folders granted via Request Folder)."""
 
 
 turn: contextvars.ContextVar[TurnInfo | None] = contextvars.ContextVar('harness_turn', default=None)
@@ -1351,15 +1354,19 @@ def parse_line(key: str, line: str) -> list[Event]:
                     return [Event(text=str(body['text_delta']))]
                 # Keep one reply step's text apart from the next one's.
                 return [Event(text='\n\n')] if body.get('state') == 'DONE' else []
-            if step == 'tool' and body.get('state') == 'DONE':
+            if step == 'tool' and str(body.get('state') or '').upper() in ('DONE', 'ERROR', 'FAILED'):
                 tool = body.get('tool_info') or {}
                 name = str(tool.get('name') or body.get('tool_name') or 'tool')
                 cid = body.get('step_id') or tool.get('id') or body.get('id') or body.get('step_index')
-                err = tool.get('error')
-                failed = isinstance(err, dict) and bool(err.get('message'))
+                err = tool.get('error') or body.get('error')
+                state = str(body.get('state') or '').upper()
+                err_msg = harness_tools.result_text(err) if err not in (None, '', {}, [], False) else ''
+                failed = bool(err_msg) or (err not in (None, '', {}, [], False)) or state in ('ERROR', 'FAILED')
+                if failed and not err_msg:
+                    err_msg = f'{harness_tools.label(name)} failed (no error message from Antigravity CLI).'
                 return [_started(cid, name, tool.get('parameters')),
                         _finished(cid, name, tool.get('parameters'), failed=failed,
-                                  result=err['message'] if failed else (tool.get('result') or tool.get('output')))]
+                                  result=err_msg if failed else (tool.get('result') or tool.get('output')))]
             return []
         if kind == 'result':
             u = body.get('usage') or {}
@@ -1518,24 +1525,46 @@ def _sum_counts(a: dict[str, int] | None, b: dict[str, int] | None) -> dict[str,
     return {k: _int(a.get(k)) + _int(b.get(k)) for k in {*a, *b}}
 
 
-def full_approver(cwd: str, read_roots: list[Any], write_roots: list[Any]) -> Any:
+def full_approver(cwd: str, read_roots: list[Any], write_roots: list[Any], *, extra_roots: Any = None) -> Any:
     """Answers what a CLI asks in a 'full' protocol-mode run, with nobody asked.
 
     Commands and the rest are allowed, as its one-shot flags allowed them. Files
     keep the chat's folders as their limits: changes only inside the folders
     it may write (never a read-only one), reads only inside the chat's folders."""
+    from cognitrix.common.folders import is_blocked
+
+    def _current_roots() -> tuple[list[Any], list[Any]]:
+        if not callable(extra_roots):
+            return read_roots, write_roots
+        try:
+            more_read, more_write = extra_roots()
+        except Exception:  # noqa: BLE001
+            return read_roots, write_roots
+        return [*read_roots, *(more_read or ())], [*write_roots, *(more_write or ())]
+
     def inside(path: Any, roots: list[Any]) -> bool:
         full = path if os.path.isabs(str(path)) else os.path.join(cwd, str(path))
-        return any(_within(full, r) for r in roots)
+        lexical = os.path.abspath(str(full))
+        resolved = os.path.realpath(lexical)
+        resolved_path = Path(resolved)
+        for root in roots:
+            real_root = os.path.realpath(str(root))
+            if not ((_within(lexical, root) or _within(lexical, real_root)) and _within(resolved, real_root)):
+                continue
+            if is_blocked(resolved_path) and not is_blocked(Path(real_root)):
+                continue
+            return True
+        return False
 
     async def answer(name: str, params: dict[str, Any]) -> tuple[bool, str]:
+        cur_read, cur_write = _current_roots()
         if name in ('Write', 'Delete'):
             path = params.get('file_path')
-            if not path or not inside(path, write_roots):
+            if not path or not inside(path, cur_write):
                 return False, "That file is outside the folders this chat may change."
         elif name in ('Read', 'Grep'):
             paths = params.get('paths') or []
-            if not paths or not all(inside(p, read_roots) for p in paths):
+            if not paths or not all(inside(p, cur_read) for p in paths):
                 return False, "That is outside this chat's folders."
         return True, ''
     return answer
@@ -1706,7 +1735,11 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         mode = normalize_mode(getattr(llm, 'harness_mode', '') or DEFAULT_MODE)
         if look_only:
             mode = 'read_only'  # never changes files or runs commands in a look-only turn
-        chat_folders = tuple(info.folders) if info is not None and info.folders else folder_paths.active_folders()
+        chat_folders = (
+            tuple(info.live_folders()) if info is not None and callable(info.live_folders)
+            else tuple(info.folders) if info is not None and info.folders
+            else folder_paths.active_folders()
+        )
         primary = next((f for f in chat_folders if getattr(f, 'primary', False)), chat_folders[0] if chat_folders else None)
         cwd = str(primary.root) if primary is not None else str(folder_paths.primary_folder())
         elsewhere = info.works_elsewhere if info is not None else ''
@@ -1851,7 +1884,27 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             # given is one it may write in.
             extra_dirs = [*extra_dirs, harness_attach.folder_of(attached)]
         if autonomous:
-            turn_approver = full_approver(cwd, [cwd, *extra_dirs, *(f.root for f in chat_folders)], may_write)
+            def _live_roots() -> tuple[list[Any], list[Any]]:
+                if info is None or not callable(info.live_folders):
+                    return [], []
+                live_f = tuple(info.live_folders() or ())
+                if not live_f:
+                    return [], []
+                live_nested = nested_read_only(live_f) if mode != 'read_only' else []
+                live_read = [f.root for f in live_f]
+                live_write = (
+                    [] if mode == 'read_only' else [
+                        f.root for f in live_f
+                        if getattr(f, 'writable', False)
+                        and not any(_within(inner.root, f.root) for inner, _outer in live_nested)
+                    ]
+                )
+                return live_read, live_write
+
+            turn_approver = full_approver(
+                cwd, [cwd, *extra_dirs, *(f.root for f in chat_folders)], may_write,
+                extra_roots=_live_roots if info is not None and callable(info.live_folders) else None,
+            )
         if not rpc and bridge is not None and key in ('claude-code', 'copilot-cli'):
             folder = _store_file().parent
             folder.mkdir(parents=True, exist_ok=True)
@@ -2310,12 +2363,13 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         else:
             code = await asyncio.to_thread(proc.wait, 30)
 
-        async def close_cards(status: str) -> None:
+        async def close_cards(status: str, detail: str = '') -> None:
             # Calls the CLI never reported back on: done when the turn worked.
+            fallback = detail or (f'{harness.label} ended before the tool finished.' if status == 'error' else '')
             for card in list(running.values()):
                 running.pop(card['id'], None)
                 if show_tool is not None:
-                    await show_tool({**card, 'status': status, 'result': ''})
+                    await show_tool({**card, 'status': status, 'result': fallback})
 
         def record() -> None:
             # What the turn cost, under the model the CLI really used when it says
@@ -2359,9 +2413,9 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             response.add_chunk(final_text.strip())
             closing += final_text.strip()
         if errors or (code not in (0, None) and not (response.llm_response or '').strip()):
-            await close_cards('error')
-            record()
             detail = errors[-1] if errors else (_stderr_hint(proc) or f'it exited with code {code}')
+            await close_cards('error', detail)
+            record()
             msg = f'{harness.label} failed: {detail}'
             if limit_out is not None or (not typed_other and _limits().limit_hit(detail)):
                 msg = _out_of_usage(key, harness.label, detail, limit_out, model)

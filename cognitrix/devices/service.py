@@ -35,6 +35,7 @@ BAD_TRIES = 10
 BAD_WINDOW_S = 600
 BATCH = 200
 CAPTURE_EVERY_S = 1.0
+COMPACT_EVERY_S = 300.0
 CALL_SYNC_TIMEOUT_S = 30.0
 DIAL_EVERY_S = 10.0
 CONNECT_TIMEOUT_S = 5.0
@@ -552,6 +553,8 @@ class DeviceSync:
                 exchange.greeted.clear()
             if self.channels.get(peer) is channel:
                 self.peer_vectors[peer] = vector
+            if vector:
+                await asyncio.to_thread(self.engine.record_peer_vector, peer, vector)
             # Everything this device has up to here goes out below; entries
             # newer than this go out live. The other side may then count
             # itself caught up to this point, gaps included (they were
@@ -602,12 +605,15 @@ class DeviceSync:
         elif kind == 'need':
             await self._send_full(channel, msg.get('items'))
         elif kind == 'caught_up':
+            peer_upto = _vector(msg.get('v'))
+            if peer_upto:
+                await asyncio.to_thread(self.engine.record_peer_vector, peer, peer_upto)
             async with self.lock:
                 if self.group_removed:
                     return
                 # Applying first collects this device's own pending changes:
                 # they go out like any other.
-                fresh, _ = await asyncio.to_thread(self.engine.apply, [], _vector(msg.get('v')))
+                fresh, _ = await asyncio.to_thread(self.engine.apply, [], peer_upto)
             self._catchup_peers.discard(peer)
             self._remember(peer, synced=True)
             if fresh:
@@ -646,6 +652,8 @@ class DeviceSync:
             vector = _vector(msg.get('v'))
             if self.channels.get(peer) is channel:
                 self.peer_vectors[peer] = vector
+            if vector:
+                await asyncio.to_thread(self.engine.record_peer_vector, peer, vector)
             if exchange:
                 exchange.vector = vector
                 if exchange.pending:
@@ -1081,16 +1089,24 @@ class DeviceSync:
     async def _capture_loop(self) -> None:
         from cognitrix.devices import provider_keys
 
+        last_compact = time.monotonic()
         while True:
             if self._db_path is None:
                 # `cognitrix keys` writes the key file while the app runs.
                 with contextlib.suppress(Exception):
                     await provider_keys.check_file()
             try:
+                compact_engine = None
                 async with self.lock:
                     if self.group_removed:
                         return
                     entries = await asyncio.to_thread(self.engine.capture)
+                    if not entries and time.monotonic() - last_compact >= COMPACT_EVERY_S:
+                        last_compact = time.monotonic()
+                        compact_engine = self.engine
+                if compact_engine is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(compact_engine.compact)
                 republish, self._republish = self._republish, set()
                 if entries:
                     await self._push(entries)

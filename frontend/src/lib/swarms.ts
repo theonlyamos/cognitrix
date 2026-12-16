@@ -50,7 +50,9 @@ export interface SwarmWorker {
   max_tokens?: number;
   /** About what it cost in dollars, at list prices. */
   cost?: number;
-  /** Warned near its token cap; it is wrapping up. */
+  /** 0 = under cap, 1 = soft-capped (asked to wrap up), 2 = stopped at hard cap. */
+  capped?: number;
+  /** Warned near its token cap; it is wrapping up (or wrapped up after hitting soft cap). */
   cap_warned?: boolean;
   /** Stopped at its token cap: its result is what it had so far. */
   cut_short?: boolean;
@@ -67,7 +69,7 @@ export interface Swarm {
   title: string;
   mode: 'fanout' | 'best_of';
   /** planned: written down by a Project team lead, waiting for the person's Start. */
-  status: 'planned' | 'starting' | 'running' | 'done' | 'stopped';
+  status: 'planned' | 'starting' | 'running' | 'done' | 'partial_failed' | 'failed' | 'stopped';
   stop_reason: string;
   /** Who a planned part can be given to (the project's agents; the lead first). */
   /** cli_note / cli_note_look: what a part given to this agent will run on when its coding CLI can't run here. */
@@ -76,7 +78,7 @@ export interface Swarm {
   task_id?: string;
   run_id?: string;
   judge: { winner?: string; verdict?: string };
-  ledger: { total: number; done: number; failed: number; stopped: number; running: number; queued: number; tokens: number; token_budget: number };
+  ledger: { total: number; done: number; failed: number; stopped: number; running: number; queued: number; capped?: number; cut_short?: number; tokens: number; token_budget: number };
   started_at: string;
   finished_at: string;
   workers: SwarmWorker[];

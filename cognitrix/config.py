@@ -11,12 +11,15 @@ from typing import Any
 from dotenv import load_dotenv
 
 from cognitrix.app_settings import get as app_setting
+from cognitrix.db.sqlite_tuning import (
+    SQLITE_BUSY_TIMEOUT_MS,
+    SQLITE_PRAGMAS,
+    tune_async_sqlite,
+)
 
 load_dotenv()
 
 logger = logging.getLogger('cognitrix.log')
-
-SQLITE_BUSY_TIMEOUT_MS = 15_000
 
 DEFAULT_DB_PORTS = {'postgresql': '5432', 'mysql': '3306', 'mongodb': '27017'}
 DEFAULT_CORS_ORIGINS = 'http://localhost:8000,http://localhost:5173'
@@ -374,21 +377,11 @@ async def _connect_database() -> None:
 # What it gives up: if the computer itself loses power, the last moments of
 # saves may be missing afterwards. The app closing or crashing loses nothing.
 # The larger cache keeps recently read chats in memory between requests.
-_SQLITE_TUNING = (
-    'PRAGMA synchronous=NORMAL',
-    'PRAGMA cache_size=-16000',
-    'PRAGMA temp_store=MEMORY',
-)
+_SQLITE_TUNING = SQLITE_PRAGMAS
 
 
 async def _tune_sqlite(database: Any) -> None:
-    if getattr(database, 'dbms', '') != 'sqlite':
-        return
-    for statement in _SQLITE_TUNING:
-        try:
-            await database.query(statement)
-        except Exception:  # noqa: BLE001 - a setting SQLite refuses only costs speed
-            logger.debug('SQLite refused %s', statement, exc_info=True)
+    await tune_async_sqlite(database)
 
 
 OLD_DATABASE_SUFFIX = '.pre-odbms-0.6'
@@ -569,7 +562,7 @@ async def _ensure_schema():
     from cognitrix.tasks.reports import TaskReport, TaskReportClaim
     from cognitrix.tasks.run import TaskRun, TaskRunHead
     from cognitrix.tasks.standing import AgentOffer
-    from cognitrix.tasks.step import TaskRunStep
+    from cognitrix.tasks.step import TaskRunStep, TaskRuntimeBlob
     from cognitrix.teams.base import Team
     from cognitrix.themes import ThemeSettings
     from cognitrix.usage.caps import SpendingCap
@@ -578,7 +571,7 @@ async def _ensure_schema():
     # across processes, who owns a chat, document cleanup): fail the start.
     required = (
         User, Agent, Session, SessionMessage, Task, Team, Tool,
-        TaskRun, TaskRunHead, TaskRunStep, TaskRunEvent, TaskRunPhaseMetric,
+        TaskRun, TaskRunHead, TaskRunStep, TaskRuntimeBlob, TaskRunEvent, TaskRunPhaseMetric,
         SessionOwnership, DocumentArtifact,
     )
     for model in required:

@@ -17,6 +17,7 @@ Inbox alert.
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import logging
 import re
 import time
@@ -27,10 +28,16 @@ logger = logging.getLogger('cognitrix.log')
 AUTO_ORDER = ('anthropic', 'openai', 'google', 'openrouter', 'bedrock', 'groq', 'cerebras', 'together', 'cohere')
 """Providers tried, in this order, when no backup was named."""
 
-KEY, CREDIT, RATE, DOWN = 'key', 'credit', 'rate', 'down'
-COOLDOWN_SECONDS = {KEY: 30 * 60, CREDIT: 30 * 60, RATE: 5 * 60, DOWN: 3 * 60}
+KEY, CREDIT, RATE, DOWN, PERMISSION = 'key', 'credit', 'rate', 'down', 'permission'
+# Credit/quota exhaustion defaults to a 10-minute per-(provider, key) cooldown
+# (overridable via COGNITRIX_PROVIDER_CREDIT_COOLDOWN_SECONDS).
+# Only HTTP 401 (KEY) and billing exhaustion (CREDIT) are key-wide; HTTP 403
+# and text-only auth/permission errors (PERMISSION) stay per-model.
+COOLDOWN_SECONDS = {KEY: 30 * 60, CREDIT: 10 * 60, PERMISSION: 10 * 60, RATE: 5 * 60, DOWN: 3 * 60}
+_ACCOUNT_SCOPED_REASONS = frozenset({CREDIT, KEY})
 REASON_TEXT = {
     KEY: 'refused its key',
+    PERMISSION: 'refused access to this model',
     CREDIT: 'is out of credit',
     RATE: 'is rate limited',
     DOWN: 'is not answering',
@@ -41,30 +48,196 @@ _in_backup: contextvars.ContextVar[bool] = contextvars.ContextVar('cognitrix_in_
 show_notice: contextvars.ContextVar[bool] = contextvars.ContextVar('cognitrix_backup_notice', default=False)
 """Set by a chat turn: the reply may open with a line saying a backup model answered."""
 _down: dict[str, tuple[float, str]] = {}
+_provider_down: dict[str, tuple[float, str]] = {}
+"""In-memory per-(provider, base_url, key_fingerprint) circuit-breaker for account-wide failures (CREDIT/KEY)."""
 _notified: dict[tuple[str, str, str], float] = {}
 
-_CREDIT = re.compile(
-    r'\b402\b|insufficient[_ ]quota|insufficient (?:credit|balance|funds)|credit balance|out of credits?'
+_BILLING_ERROR_CODES = frozenset({
+    'insufficient_quota',
+    'insufficient_credits',
+    'insufficient_balance',
+    'billing_hard_limit_reached',
+    'billing_not_active',
+    'credit_balance_too_low',
+    'payment_required',
+    'no_credits',
+    'out_of_credits',
+    'subscription_sharing_usage_limit_exceeded',
+})
+_BILLING_CODE_RE = re.compile(
+    r'\b(?:' + '|'.join(sorted(_BILLING_ERROR_CODES)) + r')\b',
+    re.I,
+)
+
+# Explicit rate-limit / per-window signals (e.g. Gemini per-minute / per-day 429s
+# that say "exceeded your current quota ... Quota exceeded for metric ... per minute"
+# with status RESOURCE_EXHAUSTED). Always transient RATE, never key-wide CREDIT.
+_RATE_LIMIT_SIGNAL = re.compile(
+    r'resource[_ ]exhausted'
+    r'|quota exceeded for metric'
+    r'|\bmetric\s*:'
+    r'|(?:quota|limit|requests?|tokens?)[^\n]{0,80}\bper[- ]?(?:minute|min|second|sec|hour|day)\b'
+    r'|\bper[- ]?(?:minute|min|second|sec|hour|day)\b[^\n]{0,80}(?:quota|limit|exceeded)'
+    r'|\b(?:rpm|tpm|rpd|tpd)\b',
+    re.I,
+)
+
+# Credit/billing text signals (separated from HTTP 402 matching so an unrelated
+# 400 validation error mentioning "line 402" is never misclassified as out-of-credit,
+# and excluding generic quota/billing-details text that Gemini emits on 429 RPM limits).
+_CREDIT_TEXT = re.compile(
+    r'insufficient[_ ]quota'
+    r'|insufficient (?:credit|credits|balance|funds)'
+    r'|credit balance(?: is)? too low|credit balance'
+    r'|(?:have )?no credits? remaining|out of credits?|zero credits? remaining'
+    r'|requires more credits|can only afford [\d,]+(?:\s+tokens?)?'
     # "billing" alone is not enough: a refused request can mention a field of that name.
-    r'|billing[_ ](?:hard[_ ])?limit|billing[_ ]not[_ ]active|check your (?:plan and )?billing'
-    r'|payment required|exceeded your current quota|quota exceeded', re.I)
+    r'|billing[_ ](?:hard[_ ])?limit|billing[_ ]not[_ ]active'
+    r'|payment required'
+    r'|reached (?:its|your) usage limit',
+    re.I,
+)
+_HTTP_401 = re.compile(
+    r'(?:^\s*|\b(?:http|status(?:[_ ]code)?|error(?:[_ ]code)?|code)[:\s=]+)401\b|\b401\s+unauthori[sz]ed\b',
+    re.I,
+)
+_HTTP_402 = re.compile(
+    r'(?:^\s*|\b(?:http|status(?:[_ ]code)?|error(?:[_ ]code)?|code)[:\s=]+)402\b|\b402\s+payment\b',
+    re.I,
+)
+_HTTP_403 = re.compile(
+    r'(?:^\s*|\b(?:http|status(?:[_ ]code)?|error(?:[_ ]code)?|code)[:\s=]+)403\b'
+    r'|\b403\s+(?:forbidden|permission[_ ]denied)\b',
+    re.I,
+)
+_HTTP_429 = re.compile(
+    r'(?:^\s*|\b(?:http|status(?:[_ ]code)?|error(?:[_ ]code)?|code)[:\s=]+)429\b|\b429\s+too\s+many\b',
+    re.I,
+)
+_CREDIT = re.compile(f'{_HTTP_402.pattern}|{_CREDIT_TEXT.pattern}', re.I)
 _KEY = re.compile(
-    r'\b401\b|invalid[_ ]api[_ ]key|incorrect api key|invalid x-api-key|authentication[_ ]error'
+    r'invalid[_ ]api[_ ]key|incorrect api key|invalid x-api-key|authentication[_ ]error'
     r'|unauthori[sz]ed|api key (?:not valid|expired|is invalid)|permission[_ ]denied', re.I)
-_RATE = re.compile(r'\b429\b|rate[_ -]?limit|too many requests|resource[_ ]exhausted', re.I)
+_RATE = re.compile(
+    r'\b429\b|rate[_ -]?limit|too many requests|resource[_ ]exhausted'
+    r'|quota exceeded for metric|exceeded your current quota|quota exceeded',
+    re.I,
+)
 _DOWN = re.compile(
     r'\b50[0234]\b|\b529\b|overloaded|service unavailable|bad gateway|gateway time-?out|internal server error'
     r'|connection error|connection refused|connection reset|could not connect|timed out|timeout'
     r'|name or service not known|temporary failure in name resolution|getaddrinfo', re.I)
 
 
-def failure_reason(error: str | None) -> str:
+def _collect_body(obj: Any, codes: set[str], texts: list[str]) -> None:
+    if isinstance(obj, list):
+        for item in obj:
+            _collect_body(item, codes, texts)
+        return
+    if isinstance(obj, dict):
+        for key in ('code', 'type', 'status'):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip():
+                codes.add(val.strip().lower())
+        for key in ('message', 'detail'):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip():
+                texts.append(val.strip())
+        nested = obj.get('error')
+        if isinstance(nested, (dict, list)):
+            _collect_body(nested, codes, texts)
+    elif isinstance(obj, str) and obj.strip():
+        texts.append(obj.strip())
+
+
+def _error_parts(error: BaseException) -> tuple[int | None, set[str], str]:
+    """Extract (http_status, lowercase_codes, combined_text) from a provider exception."""
+    status = getattr(error, 'status_code', None)
+    if status is None:
+        response = getattr(error, 'response', None)
+        status = getattr(response, 'status_code', None)
+    codes: set[str] = set()
+    texts: list[str] = []
+    for attr in ('code', 'type'):
+        val = getattr(error, attr, None)
+        if isinstance(val, str) and val.strip():
+            codes.add(val.strip().lower())
+    body = getattr(error, 'body', None)
+    if body is not None:
+        _collect_body(body, codes, texts)
+    msg = str(error or '').strip()
+    if msg:
+        texts.append(msg)
+    return status, codes, ' '.join(texts)
+
+
+def is_billing_or_quota_error(error: BaseException | str | None) -> bool:
+    """True when ``error`` indicates non-transient billing, credit, or quota exhaustion.
+
+    Matches HTTP 402 (including bare/empty-body 402s), explicit structured billing error
+    codes on HTTP 429, and explicit credit/balance exhaustion messages on 400/402/403 or
+    plain text. Does NOT match transient RPM/TPM/RPD 429 rate limits (including Gemini's
+    RESOURCE_EXHAUSTED / per-minute quota messages) or unrelated 400 validation errors.
+    """
+    if error is None:
+        return False
+    if isinstance(error, BaseException):
+        status, codes, text = _error_parts(error)
+        if status == 402:
+            return True
+        if 'resource_exhausted' in codes or (text and _RATE_LIMIT_SIGNAL.search(text)):
+            return False
+        if status == 429:
+            return bool(codes & _BILLING_ERROR_CODES)
+        if codes & _BILLING_ERROR_CODES:
+            return True
+        if status in (None, 400, 402, 403):
+            if text and _CREDIT_TEXT.search(text):
+                return True
+            if status is None and text and _HTTP_402.search(text):
+                return True
+        return False
+    text = str(error).strip()
+    if not text:
+        return False
+    if _RATE_LIMIT_SIGNAL.search(text):
+        return False
+    if _HTTP_402.search(text):
+        return True
+    if _HTTP_429.search(text):
+        return bool(_BILLING_CODE_RE.search(text))
+    return bool(_CREDIT_TEXT.search(text))
+
+
+def failure_reason(error: BaseException | str | None) -> str:
     """'' when the error is not the provider's fault (a bad request, a refused tool...)."""
-    text = str(error or '')
+    if error is None:
+        return ''
+    # Credit first: providers answer "429 ... insufficient_quota" or "400 ... credit balance"
+    # for an empty balance, and Google/OpenRouter can return a bare HTTP 402.
+    if is_billing_or_quota_error(error):
+        return CREDIT
+    if isinstance(error, BaseException):
+        status, _codes, text = _error_parts(error)
+        if status == 401:
+            return KEY
+        if status == 403:
+            return PERMISSION
+        if status == 429:
+            return RATE
+        if status in (500, 502, 503, 504, 529):
+            return DOWN
+    else:
+        text = str(error or '')
+        if _HTTP_401.search(text):
+            return KEY
+        if _HTTP_403.search(text):
+            return PERMISSION
     if not text:
         return ''
-    # Credit first: providers answer "429 ... insufficient_quota" for an empty balance.
-    for reason, pattern in ((CREDIT, _CREDIT), (KEY, _KEY), (RATE, _RATE), (DOWN, _DOWN)):
+    if _RATE_LIMIT_SIGNAL.search(text):
+        return RATE
+    for reason, pattern in ((PERMISSION, _KEY), (RATE, _RATE), (DOWN, _DOWN)):
         if pattern.search(text):
             return reason
     return ''
@@ -76,32 +249,110 @@ def enabled() -> bool:
     return app_settings.get_bool('COGNITRIX_BACKUP_ON', True)
 
 
+def _key_fingerprint(llm: Any) -> str:
+    """Short opaque hash of the credential/account backing ``llm`` (never stores raw keys)."""
+    provider = str(getattr(llm, 'provider', '') or '').strip().lower()
+    raw = str(getattr(llm, 'api_key', '') or '')
+    if provider == 'chatgpt':
+        try:
+            from cognitrix.providers import chatgpt_plan
+
+            acct = chatgpt_plan.session_key()
+            if acct:
+                raw = f'chatgpt:{acct}'
+        except Exception:
+            pass
+    if not raw:
+        return ''
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]
+
+
+def _provider_slot(llm: Any) -> str:
+    """Per-(provider, base_url, key_fingerprint) slot for account-wide failures (CREDIT/KEY)."""
+    provider = str(getattr(llm, 'provider', '') or '').strip().lower()
+    base_url = str(getattr(llm, 'base_url', '') or '').strip().rstrip('/').lower()
+    return f'{provider}|{base_url}|{_key_fingerprint(llm)}'
+
+
 def _slot(llm: Any) -> str:
-    # Only ever a key of the in-memory table below: never logged, saved or shown.
-    # The model is part of it: a backup may be another model on the same key.
-    return (f'{(llm.provider or "").lower()}|{getattr(llm, "base_url", "") or ""}'
-            f'|{getattr(llm, "api_key", "") or ""}|{getattr(llm, "model", "") or ""}')
+    # Model-scoped slot for per-model failures (RATE/DOWN):
+    # a backup may be another model on the same key.
+    model = str(getattr(llm, 'model', '') or '').strip()
+    return f'{_provider_slot(llm)}|{model}'
+
+
+def _lookup(table: dict[str, tuple[float, str]], key: str) -> tuple[str, float]:
+    hit = table.get(key)
+    if not hit:
+        return '', 0.0
+    remaining = hit[0] - time.monotonic()
+    if remaining <= 0:
+        table.pop(key, None)
+        return '', 0.0
+    return hit[1], remaining
+
+
+def _cooldown_seconds(reason: str) -> float:
+    if reason == CREDIT:
+        from cognitrix import app_settings
+
+        raw = str(app_settings.get('COGNITRIX_PROVIDER_CREDIT_COOLDOWN_SECONDS', '') or '').strip()
+        if raw:
+            try:
+                return max(0.0, float(raw))
+            except ValueError:
+                pass
+    return float(COOLDOWN_SECONDS.get(reason, 180))
 
 
 def known_down(llm: Any) -> str:
     """The reason this provider failed a moment ago, '' when it should be tried."""
-    slot = _slot(llm)
-    hit = _down.get(slot)
-    if not hit:
-        return ''
-    if hit[0] < time.monotonic():
-        _down.pop(slot, None)
-        return ''
-    return hit[1]
+    reason, _ = _lookup(_provider_down, _provider_slot(llm))
+    if reason:
+        return reason
+    reason, _ = _lookup(_down, _slot(llm))
+    return reason
 
 
-def mark_down(llm: Any, reason: str) -> None:
-    _down[_slot(llm)] = (time.monotonic() + COOLDOWN_SECONDS.get(reason, 180), reason)
+def cooldown_remaining(llm: Any) -> tuple[str, float]:
+    """(reason, remaining_seconds) when ``llm`` is in cooldown, else ('', 0.0)."""
+    reason, remaining = _lookup(_provider_down, _provider_slot(llm))
+    if reason:
+        return reason, remaining
+    return _lookup(_down, _slot(llm))
+
+
+def mark_down(llm: Any, reason: str, ttl: float | None = None) -> None:
+    if not reason:
+        return
+    duration = _cooldown_seconds(reason) if ttl is None else max(0.0, float(ttl))
+    if duration <= 0:
+        return
+    expires = time.monotonic() + duration
+    if reason in _ACCOUNT_SCOPED_REASONS:
+        _provider_down[_provider_slot(llm)] = (expires, reason)
+    else:
+        _down[_slot(llm)] = (expires, reason)
+
+
+def clear(provider: str | None = None) -> None:
+    """Forget failures for one provider (after its key/sign-in changes), or all."""
+    if not provider:
+        reset()
+        return
+    target = provider.strip().lower()
+    prefix = f'{target}|'
+    for table in (_down, _provider_down):
+        for key in [k for k in table if k.startswith(prefix)]:
+            table.pop(key, None)
+    for key in [k for k in _notified if k[1] == target]:
+        _notified.pop(key, None)
 
 
 def reset() -> None:
     """Forget failures (tests, and after keys change in Settings)."""
     _down.clear()
+    _provider_down.clear()
     _notified.clear()
 
 
@@ -217,6 +468,7 @@ async def tell_owner(llm: Any, backup: Any, reason: str) -> None:
         return
     fix = {
         KEY: 'Check its key in Settings, Models and keys.',
+        PERMISSION: 'Check model access or pick another model in Settings, Models and keys.',
         CREDIT: 'Add credit with the provider, or change the agent to another model.',
         RATE: 'It will be tried again in a few minutes.',
         DOWN: 'It will be tried again in a few minutes.',

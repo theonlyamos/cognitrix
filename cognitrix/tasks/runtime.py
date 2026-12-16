@@ -430,6 +430,9 @@ def agent_policy(agent: Any) -> dict[str, Any]:
         value = getattr(agent, name, None)
         if value is not None:
             policy[name] = copy.deepcopy(value)
+    auto = policy.get('automation')
+    if isinstance(auto, dict) and 'standing_state' in auto:
+        auto.pop('standing_state', None)
     try:
         json.dumps(policy)
     except (TypeError, ValueError):

@@ -216,8 +216,8 @@ export function parseChatEntries(
     } else if (role === 'user' && type === 'steer') {
       // Sent while the agent was working; read between its steps.
       if (content.trim()) out.push({ kind: 'user', content, steered: true, ...seqTag });
-    } else if (role === 'user' && type === 'image_selection') {
-      // Internal selection bookkeeping is never transcript UI state.
+    } else if (role === 'user' && (type === 'image_selection' || type === 'screenshot')) {
+      // Internal selection bookkeeping and tool-turn screenshot refs are never transcript UI state.
     } else if (role === 'assistant' && type === 'tool_calls') {
       out.push({
         kind: 'tool_calls',

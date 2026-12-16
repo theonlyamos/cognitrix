@@ -79,7 +79,7 @@ function RunCard({ swarm, compact = false, onStop, onStopWorker, onMerge, onOpen
           <span className="min-w-0 flex-1">
             <span className="block truncate font-medium">{swarm.title}</span>
             <span className="block truncate font-mono text-[10.5px] text-fg-dim">
-              {tr('ui.swarmCard.valueValue2ProgresslabelKenslabelTokens', { value: swarm.mode === 'best_of' ? 'best of ' + l.total : tr('ui.swarmCard.swarm'), value2: swarm.status === 'stopped' ? tr('ui.swarmCard.stopped') : running ? tr('ui.swarmCard.running') : tr('ui.swarmCard.finished'), progressLabel: progressLabel(swarm), kensLabel: tokensLabel(l.tokens) })}
+              {tr('ui.swarmCard.valueValue2ProgresslabelKenslabelTokens', { value: swarm.mode === 'best_of' ? 'best of ' + l.total : tr('ui.swarmCard.swarm'), value2: swarm.status === 'stopped' ? tr('ui.swarmCard.stopped') : running ? tr('ui.swarmCard.running') : swarm.status === 'failed' ? tr('ui.swarms.failed') : swarm.status === 'partial_failed' ? tr('ui.swarms.doneSomeFailed') : tr('ui.swarmCard.finished'), progressLabel: progressLabel(swarm), kensLabel: tokensLabel(l.tokens) })}
             </span>
           </span>
         </button>
@@ -105,7 +105,7 @@ function RunCard({ swarm, compact = false, onStop, onStopWorker, onMerge, onOpen
         aria-valuenow={ended}
         className="mt-2 h-1 overflow-hidden rounded-full bg-panel-2"
       >
-        <div className={cn('h-full rounded-full transition-all', swarm.status === 'stopped' ? 'bg-fg-dim' : 'bg-accent')} style={{ width: `${percent}%` }} />
+        <div className={cn('h-full rounded-full transition-all', swarm.status === 'stopped' ? 'bg-fg-dim' : swarm.status === 'failed' ? 'bg-danger' : swarm.status === 'partial_failed' ? 'bg-warn' : 'bg-accent')} style={{ width: `${percent}%` }} />
       </div>
       {open && (
         <ul className="mt-2.5 flex flex-col gap-1.5">
@@ -153,8 +153,8 @@ function RunCard({ swarm, compact = false, onStop, onStopWorker, onMerge, onOpen
                     <div className="text-[11.5px] leading-snug text-fg-dim">
                       {tr('ui.swarmCard.reachedItsCap', { cap: tokensLabel(w.max_tokens ?? 0) })}
                     </div>
-                  ) : w.cap_warned && !ENDED.includes(w.status) ? (
-                    <div className="text-[11.5px] leading-snug text-fg-dim">
+                  ) : w.cap_warned ? (
+                    <div className="text-[11.5px] leading-snug text-warn-ink">
                       {tr('ui.swarmCard.nearItsCap', { cap: tokensLabel(w.max_tokens ?? 0) })}
                     </div>
                   ) : null}

@@ -70,6 +70,10 @@ class ToolExecutionContext:
     # a helper's own turn is offered the same browser (tools/chats._browser_of)
     # and starts a browser turn, with tabs, questions and Stop of its own.
     browser: str | None = None
+    # Lead chat id when this turn is a swarm worker (started_by.via == 'swarm'):
+    # grants read-only access to the lead chat's project repository checkouts
+    # in the same project/owner without exposing unrelated chats' checkouts.
+    lead_session_id: str | None = None
 
     @property
     def restricted(self) -> bool:
