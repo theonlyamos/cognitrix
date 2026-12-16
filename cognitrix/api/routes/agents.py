@@ -893,6 +893,29 @@ async def withdraw_chat_message(session_id: str, message_id: str, user=Depends(g
     return {'status': 'withdrawn', 'message': message}
 
 
+class InboxOrderRequest(BaseModel):
+    order: list[str]
+
+
+@agents_api.patch("/runs/{session_id}/inbox/order", dependencies=[Depends(jwt_only)])
+async def reorder_chat_messages(session_id: str, body: InboxOrderRequest, user=Depends(get_current_user)):
+    """Reorder messages waiting in the active turn's inbox. 409 when no turn is running."""
+    if len(body.order) > chat_runs.MAX_INBOX * 2:
+        raise HTTPException(status_code=400, detail='Too many message ids')
+    run = chat_runs.get_run(_user_key(user), session_id)
+    from cognitrix.devices import inbox
+    from cognitrix.devices.calls import CallError
+
+    try:
+        messages = await inbox.edit(run, reorder=body.order) if run is not None and run.running else None
+    except CallError as exc:
+        status = 400 if exc.code == 'invalid' else 409
+        raise HTTPException(status_code=status, detail=exc.message) from None
+    if messages is None:
+        raise HTTPException(status_code=409, detail='No active run for this conversation')
+    return {'status': 'reordered', 'messages': messages}
+
+
 @agents_api.post("/stop", dependencies=[Depends(jwt_only)])
 async def stop_endpoint(request: Request, user=Depends(get_current_user)):
     """Cancel the pending or active turn for this exact browser stream."""

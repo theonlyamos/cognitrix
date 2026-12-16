@@ -268,3 +268,105 @@ def test_runs_that_follow_up_themselves_keep_unread_messages_off_the_event():
     stopped.steer('from the app', source='telegram')
     stopped.finish({'type': 'turn_stopped', 'content': '', 'session_id': 's-follow-2'})
     assert [m['content'] for m in stopped.events[-1]['unsent']] == ['typed on the page']
+
+
+def test_chat_run_reorder_basic_stale_concurrent_and_event():
+    run = chat_runs.start_run('u', 'a1', 's-reorder')
+    run.steerable = True
+    first = run.steer('first')
+    second = run.steer('second')
+    third = run.steer('third')
+    assert first and second and third
+
+    # Basic reorder emits inbox_reordered with session_id and messages.
+    updated = run.reorder([third.id, first.id, second.id])
+    assert [m['id'] for m in updated] == [third.id, first.id, second.id]
+    assert [m.id for m in run.inbox] == [third.id, first.id, second.id]
+    reordered_events = [e for e in run.events if e.get('type') == 'inbox_reordered']
+    assert len(reordered_events) == 1
+    assert reordered_events[0]['session_id'] == 's-reorder'
+    assert [m['id'] for m in reordered_events[0]['messages']] == [third.id, first.id, second.id]
+
+    # Withdraw second (now stale), steer a concurrent fourth not in the requested order.
+    assert run.withdraw(second.id) is not None
+    fourth = run.steer('fourth')
+    assert fourth
+    updated2 = run.reorder(['stale-id', second.id, first.id, first.id, third.id])
+    assert [m['id'] for m in updated2] == [first.id, third.id, fourth.id]
+    assert [m.content for m in run.inbox] == ['first', 'third', 'fourth']
+
+    # Reserved in-flight messages stay ahead of reordered unread messages.
+    reserved = run.reserve()
+    fifth = run.steer('fifth')
+    sixth = run.steer('sixth')
+    assert reserved and fifth and sixth
+    updated3 = run.reorder([sixth.id, fifth.id])
+    assert [m['id'] for m in updated3] == [
+        first.id, third.id, fourth.id, sixth.id, fifth.id,
+    ]
+    assert [m.id for m in run.inbox] == [sixth.id, fifth.id]
+
+
+def test_reorder_endpoint_auth_ownership_and_responses():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    import cognitrix.api.routes.agents as agent_routes
+    from cognitrix.common.security import AuthContext, get_auth_context, get_current_user
+
+    app = FastAPI()
+    app.include_router(agent_routes.agents_api)
+
+    owner = types.SimpleNamespace(id='owner-1', email='owner@example.com')
+    other = types.SimpleNamespace(id='other-2', email='other@example.com')
+    state = {'ctx': AuthContext(user=owner)}
+
+    app.dependency_overrides[get_auth_context] = lambda: state['ctx']
+    app.dependency_overrides[get_current_user] = lambda: state['ctx'].user
+
+    run = chat_runs.start_run(agent_routes._user_key(owner), 'agent-1', 's-order')
+    run.steerable = True
+    m1 = run.steer('one')
+    m2 = run.steer('two')
+    m3 = run.steer('three')
+    assert m1 and m2 and m3
+
+    client = TestClient(app)
+
+    # API key is rejected by jwt_only with 403 even when it has write scope.
+    state['ctx'] = AuthContext(
+        user=owner,
+        api_key=types.SimpleNamespace(
+            scopes=['read', 'write'],
+            has_scope=lambda scope: scope in {'read', 'write'},
+            allowed_agents=None,
+            allowed_teams=None,
+        ),
+    )
+    denied = client.patch('/agents/runs/s-order/inbox/order', json={'order': [m3.id, m1.id, m2.id]})
+    assert denied.status_code == 403
+    assert 'browser session' in denied.json()['detail'].lower()
+
+    # Another JWT user cannot reorder owner's run (409).
+    state['ctx'] = AuthContext(user=other)
+    foreign = client.patch('/agents/runs/s-order/inbox/order', json={'order': [m3.id, m1.id, m2.id]})
+    assert foreign.status_code == 409
+
+    # Owner succeeds with 200 and updated waiting queue.
+    state['ctx'] = AuthContext(user=owner)
+    ok = client.patch('/agents/runs/s-order/inbox/order', json={'order': [m3.id, m1.id, m2.id]})
+    assert ok.status_code == 200
+    assert ok.json()['status'] == 'reordered'
+    assert [m['id'] for m in ok.json()['messages']] == [m3.id, m1.id, m2.id]
+
+    # Oversized list is rejected with 400.
+    too_big = client.patch(
+        '/agents/runs/s-order/inbox/order',
+        json={'order': [f'id-{i}' for i in range(chat_runs.MAX_INBOX * 2 + 1)]},
+    )
+    assert too_big.status_code == 400
+
+    # Once finished, reorder returns 409.
+    run.finish({'type': 'turn_complete', 'content': 'done', 'session_id': 's-order'})
+    ended = client.patch('/agents/runs/s-order/inbox/order', json={'order': [m1.id, m2.id]})
+    assert ended.status_code == 409

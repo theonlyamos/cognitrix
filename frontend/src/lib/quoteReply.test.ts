@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { askLabel, cleanQuote, MAX_QUOTE_CHARS, splitQuotes, withQuotes } from '@/lib/quoteReply';
+import { askLabel, cleanQuote, formatFileQuote, MAX_QUOTE_CHARS, splitQuotes, withQuotes } from '@/lib/quoteReply';
 
 describe('quote reply', () => {
   it('puts quotes on top of the message as blockquotes', () => {
@@ -28,5 +28,16 @@ describe('quote reply', () => {
   it('labels a message by its words, or its quote when there are none', () => {
     expect(askLabel(withQuotes('why?', ['a']))).toBe('why?');
     expect(askLabel('> only a quote')).toBe('“only a quote”');
+  });
+
+  it('formats file quotes with filename, optional line range, and caps length', () => {
+    expect(formatFileQuote('return 42', 'app.py', { start: 12, end: 12 })).toBe('app.py:L12\nreturn 42');
+    expect(formatFileQuote('a\nb\nc', 'app.py', { start: 12, end: 14 })).toBe('app.py:L12-L14\na\nb\nc');
+    expect(formatFileQuote('Read carefully', 'README.md', null)).toBe('README.md\nRead carefully');
+    expect(formatFileQuote('   ', 'app.py', { start: 1, end: 1 })).toBe('');
+    const huge = formatFileQuote('x'.repeat(MAX_QUOTE_CHARS + 200), 'big.txt', { start: 1, end: 5 });
+    expect(huge.startsWith('big.txt:L1-L5\n')).toBe(true);
+    expect(huge).toHaveLength(MAX_QUOTE_CHARS + 1);
+    expect(huge.endsWith('…')).toBe(true);
   });
 });

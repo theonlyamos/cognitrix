@@ -6,6 +6,8 @@ import { chillStatus, turnThought } from '@/lib/turnThought';
 import { QuoteChips, SelectionReply } from '@/components/SelectionReply';
 import { withQuotes } from '@/lib/quoteReply';
 import { WaitingMessages, type WaitingMessage } from '@/components/WaitingMessages';
+import { nextStep } from '@/lib/proactive';
+import { applyWaitingOrder, hasOpenOverlay, isAtOrNearBottom, isInteractiveElement, isPlainKey, stripThinking } from '@/lib/chatShortcuts';
 import { useSession, type ChatMessage, type ToolArtifact, type ToolUse } from '@/context/SessionContext';
 import { useSSE, type SSEEvent } from '@/hooks/useSSE';
 import { useEventStream } from '@/hooks/useEventStream';
@@ -195,6 +197,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const [waiting, setWaiting] = useState(false); // sent, before first token
   const [streaming, setStreaming] = useState(false); // actively streaming a reply
   const [stopping, setStopping] = useState(false);
+  const stoppingRef = useRef(false);
+  stoppingRef.current = stopping;
   const [stopError, setStopError] = useState<string | null>(null);
   const [planning, setPlanning] = useState<string | null>(null); // transient status (e.g. multi-step)
   // The page already shows "a reply is being written". Every piece of a
@@ -208,6 +212,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const [rework, setRework] = useState<Rework | null>(null);
   // Sent while the agent works; read after its current step (steering).
   const [waitingMsgs, setWaitingMsgs] = useState<WaitingMessage[]>([]);
+  const waitingMsgsRef = useRef(waitingMsgs);
+  waitingMsgsRef.current = waitingMsgs;
+  const reorderReqRef = useRef(0);
   const [steerError, setSteerError] = useState<string | null>(null);
   // Messages the agent never got to (the turn ended first): sent next.
   const resendRef = useRef<string | null>(null);
@@ -248,6 +255,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setQuotes((prev) => (prev.includes(text) ? prev : [...prev, text]));
     requestAnimationFrame(() => inputRef.current?.focus());
   }, []);
+  const quoteFromFile = useCallback((text: string) => {
+    setFileExpanded(false);
+    addQuote(text);
+  }, [addQuote]);
   const removeQuote = useCallback((index: number) => {
     setQuotes((prev) => prev.filter((_, i) => i !== index));
   }, []);
@@ -1897,6 +1908,19 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           if (gone) setWaitingMsgs((prev) => prev.filter((m) => m.id !== gone));
           break;
         }
+        case 'inbox_reordered': {
+          const reordered = (event as { messages?: WaitingMessage[] }).messages;
+          if (Array.isArray(reordered)) {
+            const valid = reordered.filter(
+              (m): m is WaitingMessage => Boolean(m && typeof m.id === 'string' && typeof m.content === 'string'),
+            );
+            setWaitingMsgs((prev) => {
+              const held = prev.filter((m) => m.id.startsWith(HELD_PREFIX));
+              return [...valid, ...held];
+            });
+          }
+          break;
+        }
         case 'message_delivered': {
           // The agent has read these: they join the chat where it read them.
           const read = (event as { messages?: WaitingMessage[] }).messages || [];
@@ -2499,8 +2523,39 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     }
   }, [setInput]);
 
+  const reorderWaiting = useCallback(async (order: string[]) => {
+    const sessionId = activeRef.current;
+    setSteerError(null);
+    const prevIds = waitingMsgsRef.current.map((m) => m.id);
+    setWaitingMsgs((current) => applyWaitingOrder(current, order));
+    const serverOrder = order.filter((id) => !id.startsWith(HELD_PREFIX));
+    if (!sessionId || serverOrder.length < 2) return;
+    const reqId = ++reorderReqRef.current;
+    try {
+      const { data } = await api.patch<{ messages?: WaitingMessage[] }>(
+        `/agents/runs/${encodeURIComponent(sessionId)}/inbox/order`,
+        { order: serverOrder },
+      );
+      if (activeRef.current !== sessionId || reorderReqRef.current !== reqId) return;
+      if (Array.isArray(data?.messages)) {
+        const valid = data.messages.filter(
+          (m): m is WaitingMessage => Boolean(m && typeof m.id === 'string' && typeof m.content === 'string'),
+        );
+        setWaitingMsgs((current) => {
+          const held = current.filter((m) => m.id.startsWith(HELD_PREFIX));
+          return [...valid, ...held];
+        });
+      }
+    } catch (error) {
+      if (activeRef.current !== sessionId || reorderReqRef.current !== reqId) return;
+      setWaitingMsgs((current) => applyWaitingOrder(current, prevIds));
+      setSteerError(errorMessage(error, tr('ui.home.couldNotReorderWaiting')));
+    }
+  }, []);
+
   const stop = useCallback(async () => {
-    if (!busy || stopping) return;
+    if (!busy || stopping || stoppingRef.current) return;
+    stoppingRef.current = true;
     const generation = turnGenerationRef.current;
     setStopping(true);
     setStopError(null);
@@ -2532,6 +2587,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         return;
       }
       clearStopFallback();
+      stoppingRef.current = false;
       setStopping(false);
       setStopError(tr('ui.home.unableToStopTheResponse'));
     }
@@ -3115,6 +3171,53 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     window.setTimeout(() => inputRef.current?.focus(), 0);
   }, [addQuote, toggleTerminal]);
 
+  const actionableNextStep = useMemo(() => {
+    if (chill || picking || busy || streaming || lastReplyIndex < 0 || lastReplyIndex !== messages.length - 1) {
+      return null;
+    }
+    const last = messages[lastReplyIndex];
+    if (!last || last.role !== 'assistant') return null;
+    const replyText = last.plain ? last.content : stripThinking(last.content);
+    return nextStep(replyText)?.step ?? null;
+  }, [chill, picking, busy, streaming, lastReplyIndex, messages]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const overlayOpen = (
+        fileExpanded
+        || appViewExpanded
+        || artifactExpanded
+        || changesExpanded
+        || skillMenuOpen
+        || sideOpen
+        || voice.active
+        || liveVoice
+        || (terminalOpen && terminalMax)
+        || hasOpenOverlay()
+      );
+      if (isPlainKey(event, 'Escape')) {
+        if (!busy || stopping || stoppingRef.current || overlayOpen) return;
+        if ((event.target as Element | null)?.closest?.('[data-terminal-drawer]')) return;
+        event.preventDefault();
+        void stop();
+        return;
+      }
+      if (isPlainKey(event, ' ')) {
+        if (!actionableNextStep || busy || streaming || overlayOpen) return;
+        if (isInteractiveElement(event.target) || isInteractiveElement(document.activeElement)) return;
+        if (!isAtOrNearBottom(transcriptRef.current, stick.atBottom)) return;
+        event.preventDefault();
+        acceptNextStep(actionableNextStep);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    acceptNextStep, actionableNextStep, appViewExpanded, artifactExpanded, busy, changesExpanded,
+    fileExpanded, liveVoice, sideOpen, skillMenuOpen, stick.atBottom, stop, stopping, streaming,
+    terminalMax, terminalOpen, voice.active,
+  ]);
+
   const liveOptions: LiveVoiceOptions = {
     enabled: liveVoice,
     busy,
@@ -3432,7 +3535,20 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); selectSkill(filteredSkills[skillIndex]); return; }
               if (e.key === 'Escape') { e.preventDefault(); setMenuHidden(true); return; }
             }
-            if (e.key === 'Escape' && busy && !stopping) {
+            if (
+              isPlainKey(e, 'Escape')
+              && busy
+              && !stopping
+              && !stoppingRef.current
+              && !fileExpanded
+              && !appViewExpanded
+              && !artifactExpanded
+              && !changesExpanded
+              && !sideOpen
+              && !voice.active
+              && !liveVoice
+              && !hasOpenOverlay()
+            ) {
               // Stop the current step; anything waiting goes next.
               e.preventDefault();
               void stop();
@@ -3825,7 +3941,19 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               if (imgs.length) { e.preventDefault(); void addFiles(imgs); }
             }}
             onKeyDown={(e) => {
-              if (e.key === 'Escape' && busy && !stopping) { e.preventDefault(); void stop(); return; }
+              if (
+                isPlainKey(e, 'Escape')
+                && busy
+                && !stopping
+                && !stoppingRef.current
+                && !fileExpanded
+                && !appViewExpanded
+                && !artifactExpanded
+                && !changesExpanded
+                && !voice.active
+                && !liveVoice
+                && !hasOpenOverlay()
+              ) { e.preventDefault(); void stop(); return; }
               if (isSendKey(e, getSendKey())) { e.preventDefault(); void send(draft.get()); }
             }}
             aria-label={tr('ui.chill.messageYourAssistant')}
@@ -3868,7 +3996,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
 
   const chillStage = !chill ? null
     : artifactOpen ? <ArtifactViewer pageId={artifactOpen} variant="panel" onClose={closeStage} onGone={closeArtifact} />
-      : fileOpen ? <FileViewer fileId={fileOpen} onClose={closeStage} />
+      : fileOpen ? <FileViewer fileId={fileOpen} onClose={closeStage} onQuote={quoteFromFile} />
         : changesOpen ? (
           <ChangesPanel key={changesOpen.seq} state={chatChanges} initialSource={changesOpen.source} initialPath={changesOpen.path} onClose={closeStage} onCopyBack={copyBack} />
         ) : appViewOpen ? (
@@ -4301,6 +4429,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                 sendingNow={stopping}
                 onEdit={(m) => void withdrawWaiting(m, true)}
                 onRemove={(m) => void withdrawWaiting(m, false)}
+                onReorder={(order) => void reorderWaiting(order)}
               />
             </div>
           )}
@@ -4374,6 +4503,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             onBack={sidebarOpen ? closeFile : undefined}
             expanded={fileExpanded}
             onToggleExpand={() => setFileExpanded((v) => !v)}
+            onQuote={quoteFromFile}
           />
         </aside>
       )}

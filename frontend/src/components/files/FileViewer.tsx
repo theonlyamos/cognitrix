@@ -1,11 +1,13 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Download, Loader2, Maximize2, Minimize2, X } from 'lucide-react';
 import { KindIcon } from '@/components/files/FileCards';
+import { SelectionReply } from '@/components/SelectionReply';
 import {
   downloadFile, fileMeta, fileSrc, fmtSize, forgetDetails, getFile, getPreview, loadDetails, onOpenFileElsewhere, sourceLabel,
   type FilePreview, type ProducedFileDetails,
 } from '@/lib/producedFiles';
+import { readFileQuoteSelection } from '@/lib/quoteReply';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 
@@ -92,12 +94,36 @@ function TextView({ file, preview }: { file: ProducedFileDetails; preview: FileP
   const text = preview.text || '';
   if (file.mime_type === 'text/markdown') {
     return (
-      <div className="md h-full overflow-auto px-5 py-4 text-[14px]">
+      <div
+        data-file-quote-source=""
+        data-file-name={file.name}
+        className="md h-full overflow-auto px-5 py-4 text-[14px]"
+      >
         <Suspense fallback={<pre className="whitespace-pre-wrap">{text}</pre>}><MarkdownMessage content={text} /></Suspense>
       </div>
     );
   }
-  return <pre className="h-full overflow-auto whitespace-pre-wrap break-words px-4 py-3 font-mono text-[12px] leading-relaxed">{text}</pre>;
+  const lines = text.split(/\r?\n/);
+  return (
+    <div
+      data-file-quote-source=""
+      data-file-name={file.name}
+      className="h-full overflow-auto px-3 py-3 font-mono text-[12px] leading-relaxed"
+    >
+      {lines.map((line, i) => (
+        <div key={i} data-file-line={i + 1} className="grid grid-cols-[auto_minmax(0,1fr)] gap-3">
+          <span
+            aria-hidden="true"
+            data-line-number={i + 1}
+            className="min-w-[2.5ch] select-none text-right text-fg-dim/55 before:content-[attr(data-line-number)]"
+          />
+          <span data-file-line-text="" className="min-h-[1.625em] whitespace-pre-wrap break-words">
+            {line}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
 }
 
 function DocView({ file, preview }: { file: ProducedFileDetails; preview: FilePreview | null }) {
@@ -168,17 +194,20 @@ function Body({ file }: { file: ProducedFileDetails }) {
 }
 
 /** One file beside the chat: a player, the pages, a sheet grid or what's in a zip. */
-export function FileViewer({ fileId, onClose, onBack, expanded, onToggleExpand }: {
+export function FileViewer({ fileId, onClose, onBack, expanded, onToggleExpand, onQuote }: {
   fileId: string;
   onClose: () => void;
   onBack?: () => void;
   expanded?: boolean;
   onToggleExpand?: () => void;
+  onQuote?: (quote: string) => void;
 }) {
   const [file, setFile] = useState<ProducedFileDetails | null>(null);
   const [error, setError] = useState('');
   const [copying, setCopying] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  const viewerRef = useRef<HTMLElement>(null);
+  const readFileSelection = useCallback(() => readFileQuoteSelection(viewerRef.current), []);
 
   useEffect(() => {
     let alive = true;
@@ -216,7 +245,7 @@ export function FileViewer({ fileId, onClose, onBack, expanded, onToggleExpand }
   };
 
   return (
-    <section aria-label={file?.name || tr('ui.producedFiles.file')} className="flex h-full min-h-0 flex-col bg-panel">
+    <section ref={viewerRef} aria-label={file?.name || tr('ui.producedFiles.file')} className="flex h-full min-h-0 flex-col bg-panel">
       <header className="flex min-h-12 flex-none items-center gap-1.5 border-b border-line py-1.5 pl-2 pr-2 md:px-3">
         {onBack && !expanded && (
           <button type="button" onClick={onBack} className="inline-flex h-9 flex-none items-center gap-1 rounded-lg px-2 font-mono text-[11.5px] text-fg-dim hover:bg-panel-2 hover:text-fg md:h-8">
@@ -260,6 +289,7 @@ export function FileViewer({ fileId, onClose, onBack, expanded, onToggleExpand }
         )}
       </div>
       {file?.caption && <p className="flex-none border-t border-line px-4 py-2 text-[12.5px] text-fg-dim">{file.caption}</p>}
+      {onQuote && <SelectionReply onReply={onQuote} read={readFileSelection} label={tr('ui.producedFiles.quote')} />}
     </section>
   );
 }
