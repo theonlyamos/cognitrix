@@ -16,6 +16,7 @@ mod tray;
 mod update;
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{
     webview::{NewWindowResponse, PermissionKind, PermissionResponse},
     AppHandle, Emitter, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
@@ -90,18 +91,68 @@ pub(crate) fn parse_frontend_dev_url(raw: &str) -> Option<Url> {
     Some(parsed)
 }
 
-pub(crate) fn frontend_dev_url() -> Option<Url> {
-    let raw = std::env::var("COGNITRIX_FRONTEND_DEV_URL").ok()?;
+static WARNED_INVALID_DEV_URL: AtomicBool = AtomicBool::new(false);
+
+fn parse_frontend_dev_url_warn_once(raw: &str, warned: &AtomicBool) -> Option<Url> {
     if raw.trim().is_empty() {
         return None;
     }
-    let parsed = parse_frontend_dev_url(&raw);
-    if parsed.is_none() {
+    let parsed = parse_frontend_dev_url(raw);
+    if parsed.is_none() && !warned.swap(true, Ordering::Relaxed) {
         log::warn!(
             "ignoring invalid COGNITRIX_FRONTEND_DEV_URL (must be a loopback http/https origin)"
         );
     }
     parsed
+}
+
+/// Read and validate `COGNITRIX_FRONTEND_DEV_URL` in debug builds only.
+/// Release builds ignore this override so shipped binaries only ever load the
+/// local engine's UI on `http://127.0.0.1:*`.
+pub(crate) fn frontend_dev_url() -> Option<Url> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let raw = std::env::var("COGNITRIX_FRONTEND_DEV_URL").ok()?;
+    parse_frontend_dev_url_warn_once(&raw, &WARNED_INVALID_DEV_URL)
+}
+
+/// In debug builds, if `COGNITRIX_FRONTEND_DEV_URL` points at a loopback origin
+/// other than `http://127.0.0.1:*` (e.g. `http://localhost:5173`,
+/// `https://127.0.0.1:5173`, `https://localhost:5173`, or `http://[::1]:5173`),
+/// grant that exact origin the `capabilities/engine.json` IPC permissions at
+/// runtime while keeping release capabilities restricted to `http://127.0.0.1:*`.
+#[cfg(debug_assertions)]
+fn register_dev_frontend_capability(app: &AppHandle) {
+    let Some(dev_origin) = frontend_dev_url() else {
+        return;
+    };
+    if dev_origin.scheme() == "http" && dev_origin.host_str() == Some("127.0.0.1") {
+        return;
+    }
+    #[derive(Deserialize)]
+    struct EngineCapability {
+        windows: Vec<String>,
+        permissions: Vec<String>,
+    }
+    let base: EngineCapability =
+        match serde_json::from_str(include_str!("../capabilities/engine.json")) {
+            Ok(cap) => cap,
+            Err(e) => {
+                log::warn!("could not parse engine.json for dev capability: {e}");
+                return;
+            }
+        };
+    let mut capability = tauri::ipc::CapabilityBuilder::new("engine-pages-dev")
+        .local(false)
+        .remote(dev_origin.as_str().trim_end_matches('/').to_string())
+        .windows(base.windows);
+    for permission in base.permissions {
+        capability = capability.permission(permission);
+    }
+    if let Err(e) = app.add_capability(capability) {
+        log::warn!("could not register dev IPC capability for {dev_origin}: {e}");
+    }
 }
 
 pub(crate) fn same_origin(a: &Url, b: &Url) -> bool {
@@ -734,6 +785,8 @@ pub fn run() {
         .manage(engine::Engine::new())
         .setup(|app| {
             let handle = app.handle().clone();
+            #[cfg(debug_assertions)]
+            register_dev_frontend_capability(&handle);
             let main = build_main_window(&handle)?;
             // Started by an installed app's shortcut: only that app's window
             // opens (once the engine is up); Cognitrix stays in the tray.
@@ -849,5 +902,21 @@ mod tests {
         assert!(parse_frontend_dev_url("http://127.0.0.1:5173/path").is_none());
         assert!(parse_frontend_dev_url("http://127.0.0.1:5173?x=1").is_none());
         assert!(parse_frontend_dev_url("http://127.0.0.1:5173#hash").is_none());
+    }
+
+    #[test]
+    fn warns_at_most_once_on_invalid_frontend_dev_url() {
+        let warned = AtomicBool::new(false);
+        assert!(parse_frontend_dev_url_warn_once("", &warned).is_none());
+        assert!(!warned.load(Ordering::Relaxed));
+
+        assert!(parse_frontend_dev_url_warn_once("http://127.0.0.1:5173", &warned).is_some());
+        assert!(!warned.load(Ordering::Relaxed));
+
+        assert!(parse_frontend_dev_url_warn_once("https://evil.example", &warned).is_none());
+        assert!(warned.load(Ordering::Relaxed));
+
+        assert!(parse_frontend_dev_url_warn_once("https://evil.example", &warned).is_none());
+        assert!(warned.load(Ordering::Relaxed));
     }
 }

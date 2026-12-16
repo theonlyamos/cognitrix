@@ -47,13 +47,16 @@ function Where() {
   return <div data-testid="where">{location.pathname}{location.search}</div>;
 }
 
-function renderList(collapsed = false) {
-  return render(
-    <MemoryRouter initialEntries={['/dashboard']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
-      <SidebarChats collapsed={collapsed} onExpand={vi.fn()} />
-      <Routes><Route path="*" element={<Where />} /></Routes>
-    </MemoryRouter>,
-  );
+function renderList(collapsed = false, initialEntry = '/dashboard', onExpand = vi.fn()) {
+  return {
+    onExpand,
+    ...render(
+      <MemoryRouter initialEntries={[initialEntry]} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <SidebarChats collapsed={collapsed} onExpand={onExpand} />
+        <Routes><Route path="*" element={<Where />} /></Routes>
+      </MemoryRouter>,
+    ),
+  };
 }
 
 const pinnedTitles = () =>
@@ -338,5 +341,31 @@ describe('SidebarChats', () => {
     const flyout = screen.getByRole('dialog', { name: 'Writer chats' });
     await userEvent.click(within(flyout).getByRole('button', { name: /Blog titles/ }));
     expect(screen.getByTestId('where')).toHaveTextContent('/home?chat=c5');
+  });
+
+  it('shows snoozed and settled buttons in the collapsed rail and opens those sections on expand', async () => {
+    const wakeIso = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
+    lists.extraChats = [
+      { id: 'c-snoozed', title: 'Follow up Friday', message_count: 2, kind: 'agent', agent_id: 'agent-1', team_id: null, updated_at: '2026-11-03T08:00:00Z', snoozed_until: wakeIso },
+      { id: 'c-settled', title: 'Shipped v1', message_count: 6, kind: 'agent', agent_id: 'agent-1', team_id: null, updated_at: '2026-11-02T08:00:00Z', settled: true, settled_at: '2026-11-03T09:00:00Z' },
+    ];
+    const onExpand = vi.fn();
+    renderList(true, '/dashboard', onExpand);
+
+    await userEvent.click(screen.getByRole('button', { name: 'Snoozed, 1 chat' }));
+    expect(onExpand).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('list', { name: 'Snoozed chats' })).toHaveTextContent('Follow up Friday');
+
+    await userEvent.click(screen.getByRole('button', { name: 'Settled, 1 chat' }));
+    expect(onExpand).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole('list', { name: 'Settled chats' })).toHaveTextContent('Shipped v1');
+  });
+
+  it('preserves popout=1 when opening agent or team chats from a pop-out URL', async () => {
+    renderList(false, '/home?chat=c2&popout=1');
+    await userEvent.click(screen.getByRole('button', { name: /^Agent One: Trip to Accra/ }));
+    expect(screen.getByTestId('where')).toHaveTextContent('/home?chat=c1&popout=1');
+    await userEvent.click(screen.getByRole('button', { name: /^Launch crew: Launch kickoff/ }));
+    expect(screen.getByTestId('where')).toHaveTextContent('/home?team=team-1&chat=c4&popout=1');
   });
 });

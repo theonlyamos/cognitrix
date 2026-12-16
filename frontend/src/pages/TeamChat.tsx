@@ -23,7 +23,7 @@ import { scriptCode, useApprovalResponse, type ApprovalRequest } from '@/hooks/u
 import { useApprovalSeen } from '@/hooks/useApprovalSeen';
 import { setViewingChat } from '@/lib/chatPresence';
 import { replyPreview, useOptionalNotifications } from '@/context/NotificationsContext';
-import { CHATS_EDITED, chatsStale, setChatNav, type ChatsEditedDetail } from '@/lib/chatNav';
+import { CHATS_EDITED, chatsStale, isPopoutSearch, newChatHref, setChatNav, type ChatsEditedDetail } from '@/lib/chatNav';
 import { desktop, isDesktop } from '@/lib/desktop';
 import { tr } from '@/lib/i18n';
 import { ChatApprovalCard } from '@/components/ChatApprovalCard';
@@ -104,6 +104,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
   const navigate = useNavigate();
   const [params, setSearch] = useSearchParams();
   const chatId = params.get('chat');
+  const popout = isPopoutSearch(params);
   // Only the chat changes here; which team is open stays in the address.
   const setParams = useCallback((next: { chat?: string }, opts?: { replace?: boolean }) => {
     setSearch((prev) => {
@@ -737,7 +738,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
               </button>
             ))}
             {members.length > 5 && <span className="hidden text-[12px] text-fg-dim sm:inline">+{members.length - 5}</span>}
-            {chatId && isDesktop() && params.get('popout') !== '1' && (
+            {chatId && isDesktop() && !popout && (
               <button
                 type="button"
                 onClick={() => void desktop.openThreadWindow(chatId, { title: activeChat?.title, teamId }).catch(() => {})}
@@ -787,7 +788,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
               </div>
               <p className="mt-5 text-center text-[13px] text-fg-dim">
                 {tr('ui.teamChat.orTalkToOneAgent')}{' '}
-                <button type="button" onClick={() => navigate('/home?new=1')} className="underline-offset-2 hover:text-fg hover:underline">{tr('ui.teamChat.startAOneToOneChat')}</button>
+                <button type="button" onClick={() => navigate(newChatHref(undefined, { popout }))} className="underline-offset-2 hover:text-fg hover:underline">{tr('ui.teamChat.startAOneToOneChat')}</button>
               </p>
             </div>
           ) : (

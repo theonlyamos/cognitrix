@@ -8,6 +8,7 @@ import { FileViewerHost } from '@/components/files/FileViewer';
 import AssistantSetup from '@/components/AssistantSetup';
 import WhatsNew from '@/components/WhatsNew';
 import { NotificationsProvider } from '@/context/NotificationsContext';
+import { isPopoutSearch, withPopout } from '@/lib/chatNav';
 import { isDesktop, onDesktopEvent, invokeDesktop } from '@/lib/desktop';
 import { tr } from '@/lib/i18n';
 import { CHILL_NEW_PATH, CHILL_PATH, getUiMode, isLandingPath, isModeSwitchKey } from '@/lib/uiMode';
@@ -15,8 +16,10 @@ import { CHILL_NEW_PATH, CHILL_PATH, getUiMode, isLandingPath, isModeSwitchKey }
 /** Persistent shell: the sidebar (with every chat) and alerts mount once;
  *  pages swap through the Outlet. */
 export default function AppLayout() {
+  const { search } = useLocation();
+  const popout = isPopoutSearch(search);
   return (
-    <NotificationsProvider>
+    <NotificationsProvider suppressBackground={popout}>
       <AppShell />
     </NotificationsProvider>
   );
@@ -28,7 +31,7 @@ function AppShell() {
   const { pathname, search } = useLocation();
   const navigate = useNavigate();
   const chill = pathname === CHILL_PATH;
-  const popout = new URLSearchParams(search).get('popout') === '1';
+  const popout = isPopoutSearch(search);
   const mainPath = (() => {
     if (!popout) return undefined;
     const params = new URLSearchParams(search);
@@ -68,12 +71,12 @@ function AppShell() {
         setPaletteOpen((open) => !open);
       } else if (key === 'n' && isDesktop()) {
         event.preventDefault();
-        navigate('/home');
+        navigate(withPopout('/home', popout));
       }
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [navigate]);
+  }, [navigate, popout]);
 
   // The tray menu and quick ask ask the main window to open a page.
   useEffect(() => {

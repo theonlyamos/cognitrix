@@ -72,7 +72,7 @@ import { useStickToBottom } from '@/hooks/useStickToBottom';
 import { useTailWindow } from '@/hooks/useTailWindow';
 import { usePaginatedChat } from '@/hooks/usePaginatedChat';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
-import { CHATS_EDITED, chatHref, chatsStale, newChatHref, setChatNav, type ChatsEditedDetail } from '@/lib/chatNav';
+import { CHATS_EDITED, chatHref, chatsStale, isPopoutSearch, newChatHref, setChatNav, withPopout, type ChatsEditedDetail } from '@/lib/chatNav';
 import { getSpeechPrefs, speakText, stopSpeaking } from '@/lib/speech';
 import { setViewingChat } from '@/lib/chatPresence';
 import { scriptCode, useApprovalResponse, type ApprovalRequest } from '@/hooks/useApprovalResponse';
@@ -2712,12 +2712,17 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     }
   });
 
+  // The address names the chat on screen: /home?chat=<id>. A link, a bookmark
+  // or the back button opens that chat; opening a chat here updates the address.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const popout = isPopoutSearch(searchParams);
+
   // Open any chat from the combined list. A chat with another agent switches
   // to that agent first; the restore effect then opens the stored chat.
   const openChat = (chat: ChatSummary) => {
     if (chat.kind === 'team') {
       leaveRunningTurn();
-      navigate(chatHref(chat));
+      navigate(chatHref(chat, { popout }));
       return;
     }
     if (!chat.agent_id || chat.agent_id === agentId) {
@@ -2747,9 +2752,6 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     openChat({ id: chatId, kind: 'agent', agent_id: worker?.agent_id || agentId } as ChatSummary);
   };
 
-  // The address names the chat on screen: /home?chat=<id>. A link, a bookmark
-  // or the back button opens that chat; opening a chat here updates the address.
-  const [searchParams, setSearchParams] = useSearchParams();
   const linkedChat = searchParams.get('chat');
   // The chat the address asks for now: a late fallback answer for an older link is dropped.
   const linkedChatRef = useRef(linkedChat);
@@ -2904,7 +2906,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setPicking(false);
     if (target.kind === 'team') {
       leaveRunningTurn();
-      navigate(newChatHref(target));
+      navigate(newChatHref(target, { popout }));
       return;
     }
     if (target.id === agentId) {
@@ -3881,8 +3883,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const switchToFull = useCallback(() => {
     setUiMode('full');
     stopSpeaking();
-    navigate(activeSessionId && !incognito ? `/home?chat=${encodeURIComponent(activeSessionId)}` : '/home');
-  }, [activeSessionId, incognito, navigate]);
+    navigate(activeSessionId && !incognito ? chatHref({ id: activeSessionId, kind: 'agent' }, { popout }) : withPopout('/home', popout));
+  }, [activeSessionId, incognito, navigate, popout]);
   const switchToChill = useCallback(() => {
     setUiMode('chill');
     navigate(CHILL_PATH);
@@ -4258,7 +4260,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             >
               <svg aria-hidden width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9" /><path d="M8.5 14.5c1 1 2.2 1.5 3.5 1.5s2.5-.5 3.5-1.5" /><path d="M9 9.5h.01M15 9.5h.01" /></svg>
             </button>
-            {!picking && isDesktop() && activeSessionId && searchParams.get('popout') !== '1' && (
+            {!picking && isDesktop() && activeSessionId && !popout && (
               <button
                 type="button"
                 onClick={() => void desktop.openThreadWindow(activeSessionId, { title: activeChat?.title }).catch(() => {})}
@@ -4319,7 +4321,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               <span className="font-medium text-fg">{activeStartedBy.agent_name || tr('ui.home.anAgent')}</span>
             </span>
             <Link
-              to={`/home?chat=${encodeURIComponent(activeStartedBy.session_id)}`}
+              to={chatHref({ id: activeStartedBy.session_id, kind: 'agent' }, { popout })}
               onClick={(event) => {
                 if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
                 const parentId = activeStartedBy.session_id;

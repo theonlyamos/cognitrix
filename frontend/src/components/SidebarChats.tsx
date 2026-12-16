@@ -21,7 +21,7 @@ import {
   isSnoozedChat, loadClosedSections, nextSnoozeWakeMs, saveClosedSections,
 } from '@/lib/chatGroups';
 import {
-  CHATS_STALE, chatHref, chatsEdited, newChatHref, useChatNav,
+  CHATS_STALE, chatHref, chatsEdited, isPopoutSearch, newChatHref, useChatNav,
 } from '@/lib/chatNav';
 import type { AgentAvatar } from '@/lib/agentAvatar';
 import { cn } from '@/lib/utils';
@@ -239,13 +239,14 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
     (c.kind === 'team' ? teamById.get(c.team_id || '')?.name : agentById.get(c.agent_id || '')?.name) || '?';
   const avatarOf = (c: SidebarChat) => (c.kind === 'team' ? undefined : agentById.get(c.agent_id || '')?.avatar);
 
+  const popout = isPopoutSearch(location.search);
   const open = (c: SidebarChat) => {
     onNavigate?.();
-    navigate(chatHref(c));
+    navigate(chatHref(c, { popout }));
   };
   const startWith = (target: { kind: 'agent' | 'team'; id: string }) => {
     onNavigate?.();
-    navigate(newChatHref(target));
+    navigate(newChatHref(target, { popout }));
   };
 
   const pickMode = (next: ChatListMode) => {
@@ -374,6 +375,8 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
           bare
           groups={groups}
           pinned={grouped.pinned.map(railChat)}
+          snoozedCount={grouped.snoozed.length}
+          settledCount={grouped.settled.length}
           archivedCount={grouped.archived.length}
           onExpand={(key) => {
             if (key === ARCHIVED_KEY) setArchivedOpen(true);
@@ -382,7 +385,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
             else if (key) pickMode('agent');
             onExpand();
           }}
-          onNew={() => navigate(newChatHref())}
+          onNew={() => navigate(newChatHref(undefined, { popout }))}
           onNewWith={(g) => startWith({ kind: g.kind, id: g.id })}
           onOpenChat={(id) => {
             const chat = chats.find((c) => c.id === id);

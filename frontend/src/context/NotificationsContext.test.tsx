@@ -16,8 +16,13 @@ vi.mock('@/context/AppContext', () => ({
 
 // The polls are run by hand: polls[5000] is the inbox, polls[10000] the tasks.
 const polls = vi.hoisted(() => ({} as Record<number, () => unknown>));
+const pollEnabled = vi.hoisted(() => ({} as Record<number, boolean>));
 vi.mock('@/hooks/usePolling', () => ({
-  usePolling: (fn: () => unknown, ms: number) => { polls[ms] = fn; },
+  usePolling: (fn: () => unknown, ms: number, enabled: boolean) => {
+    pollEnabled[ms] = enabled;
+    if (enabled) polls[ms] = fn;
+    else delete polls[ms];
+  },
 }));
 
 const shell = vi.hoisted(() => ({ desktop: true, shown: true }));
@@ -55,6 +60,8 @@ vi.mock('@/lib/push', () => ({
 let ctx: ReturnType<typeof useNotifications>;
 beforeEach(() => {
   vi.clearAllMocks();
+  for (const key of Object.keys(polls)) delete polls[Number(key)];
+  for (const key of Object.keys(pollEnabled)) delete pollEnabled[Number(key)];
   account.user = { id: 'u1', email: 'a@example.com' };
   pushLib.syncMutedEvents.mockResolvedValue(true);
   pushLib.keepPushOn.mockResolvedValue(undefined);
@@ -143,6 +150,28 @@ describe('system notifications', () => {
       ctx.push({ event: 'engine', title: 'The local engine stopped', body: 'x', href: '/settings' });
     });
     await waitFor(() => expect(screen.getByTestId('toasts').textContent).toBe('1'));
+    expect(systemNotify).not.toHaveBeenCalled();
+  });
+
+  it('suppresses background polling, desktop action listeners, and systemNotify in pop-out mode while keeping useNotifications working', async () => {
+    shell.desktop = true;
+    shell.shown = true;
+    render(<NotificationsProvider suppressBackground><Probe /></NotificationsProvider>);
+    await act(async () => {});
+
+    // No initial inbox/task fetch, no active polling intervals, no duplicate Windows notification-action handler.
+    expect(api.get).not.toHaveBeenCalledWith('/inbox');
+    expect(api.get).not.toHaveBeenCalledWith('/tasks');
+    expect(pollEnabled[5000]).toBe(false);
+    expect(pollEnabled[10000]).toBe(false);
+    expect(polls[5000]).toBeUndefined();
+    expect(polls[10000]).toBeUndefined();
+    expect(onDesktopEvent.mock.calls.some(([name]) => name === 'notification-action')).toBe(false);
+
+    // useNotifications() still works for in-app alerts, without raising OS notifications.
+    pushApproval();
+    await waitFor(() => expect(screen.getByTestId('toasts').textContent).toBe('1'));
+    expect(screen.getByTestId('history').textContent).toBe('1');
     expect(systemNotify).not.toHaveBeenCalled();
   });
 });
