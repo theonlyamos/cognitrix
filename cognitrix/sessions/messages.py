@@ -39,6 +39,7 @@ EMPTY_HISTORY_VERSION = 'empty'
 # in this process. WeakSet avoids holding closed DB handles and prevents id()
 # reuse collisions across tests.
 _ENSURED_DBS: weakref.WeakSet[Any] = weakref.WeakSet()
+_ENSURE_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
 
 class _ReentrantSessionLock:
     """Per-task re-entrant asyncio lock for serializing session message writes."""
@@ -107,6 +108,24 @@ def _is_integrity_error(exc: BaseException) -> bool:
     return any(
         needle in msg
         for needle in ('unique constraint', 'duplicate key', 'duplicate entry', 'integrity error')
+    )
+
+
+def _is_transient_tx_error(exc: BaseException) -> bool:
+    """True when ``exc`` represents a retryable transient transaction or lock conflict."""
+    has_label = getattr(exc, 'has_error_label', None)
+    if callable(has_label):
+        try:
+            if has_label('TransientTransactionError') or has_label('UnknownTransactionCommitResult'):
+                return True
+        except Exception:
+            pass
+    if getattr(exc, 'code', None) == 112:
+        return True
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in ('writeconflict', 'transienttransactionerror', 'database is locked')
     )
 
 
@@ -216,28 +235,46 @@ async def ensure_table() -> bool:
             return True
     except TypeError:
         pass
-    try:
-        await SessionMessage.create_table_async()
-        dbms = getattr(database, 'dbms', '')
-        if dbms in ('sqlite', 'postgresql'):
-            await database.create_index(
-                SessionMessage.table_name(),
-                ['session_id', 'seq'],
-                unique=True,
-                name=INDEX_NAME,
-            )
-        elif dbms == 'mysql':
-            from cognitrix.config import _create_mysql_index
+    loop = asyncio.get_running_loop()
+    lock = _ENSURE_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _ENSURE_LOCKS[loop] = lock
+    async with lock:
+        try:
+            database = SessionMessage._db()
+        except Exception:
+            return False
+        if database is None:
+            return False
+        try:
+            if database in _ENSURED_DBS:
+                return True
+        except TypeError:
+            pass
+        try:
+            await SessionMessage.create_table_async()
+            dbms = getattr(database, 'dbms', '')
+            if dbms in ('sqlite', 'postgresql', 'mongodb'):
+                await database.create_index(
+                    SessionMessage.table_name(),
+                    ['session_id', 'seq'],
+                    unique=True,
+                    name=INDEX_NAME,
+                )
+            elif dbms == 'mysql':
+                from cognitrix.config import _create_mysql_index
 
-            await _create_mysql_index(database, SessionMessage, INDEX_NAME, ('session_id', 'seq'), True)
-    except Exception:
-        logger.debug('Could not ensure session_messages table', exc_info=True)
-        return False
-    try:
-        _ENSURED_DBS.add(database)
-    except TypeError:
-        pass
-    return True
+                await _create_mysql_index(database, SessionMessage, INDEX_NAME, ('session_id', 'seq'), True)
+        except Exception:
+            logger.debug('Could not ensure session_messages table', exc_info=True)
+            return False
+        if not _in_transaction(database):
+            try:
+                _ENSURED_DBS.add(database)
+            except TypeError:
+                pass
+        return True
 
 
 def _common_prefix_len(existing: list[dict[str, Any]], new_digests: list[str]) -> int:
@@ -270,7 +307,8 @@ async def sync_messages(
     - Clear (empty list): deletes all rows for ``session_id``.
 
     Serialized per session in-process, wrapped in a DB transaction, and retried
-    once on unique/integrity conflict from a concurrent writer.
+    on unique/integrity or transient transaction conflicts from concurrent
+    writers.
 
     Returns the list of entry digests corresponding to ``chat``.
     """
@@ -283,7 +321,7 @@ async def sync_messages(
     async with _session_lock(sid):
         db = SessionMessage._db()
         outer_tx = _in_transaction(db)
-        for attempt in range(2):
+        for attempt in range(4):
             try:
                 async with db.transaction():
                     if not entries:
@@ -335,8 +373,18 @@ async def sync_messages(
                         await SessionMessage.insert_many(rows)
                     return new_digests
             except Exception as exc:
-                if attempt == 0 and not outer_tx and _is_integrity_error(exc):
-                    logger.debug('Retrying sync_messages for %s after concurrent write conflict', sid, exc_info=True)
+                if (
+                    attempt < 3
+                    and not outer_tx
+                    and (_is_integrity_error(exc) or _is_transient_tx_error(exc))
+                ):
+                    logger.debug(
+                        'Retrying sync_messages for %s after concurrent write conflict (attempt %d)',
+                        sid,
+                        attempt + 1,
+                        exc_info=True,
+                    )
+                    await asyncio.sleep(0.02 * (attempt + 1))
                     continue
                 raise
     return new_digests
@@ -362,38 +410,49 @@ async def backfill_messages_if_empty(
     async with _session_lock(sid):
         db = SessionMessage._db()
         outer_tx = _in_transaction(db)
-        try:
-            async with db.transaction():
-                if await SessionMessage.count({'session_id': sid}) > 0:
-                    return False
-                from cognitrix.sessions.base import Session
+        for attempt in range(4):
+            try:
+                async with db.transaction():
+                    if await SessionMessage.count({'session_id': sid}) > 0:
+                        return False
+                    from cognitrix.sessions.base import Session
 
-                row = await db.find_one(
-                    Session.table_name(),
-                    Session.normalise({'id': sid}, 'params'),
-                    projection=['chat'],
-                )
-                if not row:
+                    row = await db.find_one(
+                        Session.table_name(),
+                        Session.normalise({'id': sid}, 'params'),
+                        projection=['chat'],
+                    )
+                    if not row:
+                        return False
+                    current_inline = row.get('chat')
+                    if isinstance(current_inline, str):
+                        try:
+                            current_inline = json.loads(current_inline)
+                        except ValueError:
+                            current_inline = []
+                    if not isinstance(current_inline, list) or not current_inline:
+                        return False
+                    rows = [
+                        _build_row(sid, seq, entry, entry_digest(entry))
+                        for seq, entry in enumerate(current_inline)
+                    ]
+                    await SessionMessage.insert_many(rows)
+                    return True
+            except Exception as exc:
+                if not outer_tx and _is_integrity_error(exc):
+                    logger.debug('Skipped concurrent backfill_messages_if_empty for %s', sid)
                     return False
-                current_inline = row.get('chat')
-                if isinstance(current_inline, str):
-                    try:
-                        current_inline = json.loads(current_inline)
-                    except ValueError:
-                        current_inline = []
-                if not isinstance(current_inline, list) or not current_inline:
-                    return False
-                rows = [
-                    _build_row(sid, seq, entry, entry_digest(entry))
-                    for seq, entry in enumerate(current_inline)
-                ]
-                await SessionMessage.insert_many(rows)
-                return True
-        except Exception as exc:
-            if not outer_tx and _is_integrity_error(exc):
-                logger.debug('Skipped concurrent backfill_messages_if_empty for %s', sid)
-                return False
-            raise
+                if attempt < 3 and not outer_tx and _is_transient_tx_error(exc):
+                    logger.debug(
+                        'Retrying backfill_messages_if_empty for %s after transient conflict (attempt %d)',
+                        sid,
+                        attempt + 1,
+                        exc_info=True,
+                    )
+                    await asyncio.sleep(0.02 * (attempt + 1))
+                    continue
+                raise
+    return False
 
 
 async def load_messages(

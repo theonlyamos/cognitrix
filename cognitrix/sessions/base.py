@@ -693,6 +693,8 @@ class Session(Model):
         session.chat = loaded
         if chat_merge.active():
             object.__setattr__(session, '_chat_seen', chat_merge.seen_hashes(session.chat))
+            if raw_chat and raw_chat != loaded:
+                object.__setattr__(session, '_raw_inline_chat', raw_chat)
         return session
 
     @classmethod
@@ -763,15 +765,18 @@ class Session(Model):
         sync_inline = chat_merge.active()
         if sync_inline and seen is not None and getattr(self, 'id', None):
             try:
-                stored = await type(self).get_metadata(str(self.id))
-                if stored is not None and not stored.chat:
-                    stored = await type(self)._hydrate(stored, backfill=False)
+                stored = await type(self).get(str(self.id))
             except Exception:  # noqa: BLE001 - save as before
                 stored = None
             if stored is not None:
                 merged = chat_merge.keep_arrived(stored.chat, list(self.chat or []), seen)
                 if merged is not None:
                     self.chat = merged
+                raw_inline = stored.__dict__.get('_raw_inline_chat')
+                if raw_inline:
+                    merged_inline = chat_merge.keep_arrived(raw_inline, list(self.chat or []), seen)
+                    if merged_inline is not None:
+                        self.chat = merged_inline
         keep = self._unchanged_choices() if getattr(self, 'id', None) else set()
         chat_snapshot = list(self.chat or [])
         if sync_inline:

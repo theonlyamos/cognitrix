@@ -156,6 +156,7 @@ async def test_rewind_edit_fold_clear_and_delete(tmp_path):
     assert await SessionMessage.count({'session_id': str(other.id)}) == 0
 
 
+@pytest.mark.sqlite_only
 async def test_legacy_session_fallback_and_lazy_backfill(tmp_path):
     """Legacy sessions whose messages live only in sessions.chat are read
     transparently and lazily backfilled into session_messages on first load
@@ -308,6 +309,7 @@ async def test_paginated_chat_api_and_unpaginated_compat(tmp_path, monkeypatch):
     assert unauth.value.status_code == 404
 
 
+@pytest.mark.sqlite_only
 async def test_device_sync_preserves_messages_saved_in_append_store(tmp_path):
     """Chats saved in SessionMessage before pairing sync losslessly to paired
     devices, and incoming synced updates keep SessionMessage aligned."""
@@ -370,6 +372,7 @@ async def test_device_sync_preserves_messages_saved_in_append_store(tmp_path):
     assert reloaded_a is not None and reloaded_a.chat == []
 
 
+@pytest.mark.sqlite_only
 async def test_celery_worker_non_sync_save_materializes_for_previously_synced_session(tmp_path):
     """Finding #3: A previously synced session updated by a Celery worker
     (chat_merge.active() == False -> sessions.chat = []) must materialize full
@@ -454,6 +457,7 @@ async def test_celery_worker_non_sync_save_materializes_for_previously_synced_se
     assert await SessionMessage.count({'session_id': sid}) == 0
 
 
+@pytest.mark.sqlite_only
 async def test_stale_inline_chat_read_never_deletes_newer_session_messages(tmp_path):
     """Finding #4: Reading a session whose inline sessions.chat holds a stale
     legacy snapshot must NEVER delete or truncate newer rows in session_messages."""
@@ -546,6 +550,7 @@ async def test_concurrent_appends_and_integrity_error_retry(tmp_path, monkeypatc
     assert final is not None and final.chat[-1]['content'] == 'Recovered'
 
 
+@pytest.mark.sqlite_only
 async def test_paginated_get_does_no_writes_and_lists_avoid_n_plus_1_hydration(tmp_path, monkeypatch):
     """Finding #7: Paginated GET performs zero DB writes and does not load inline
     sessions.chat when session_messages rows exist; session lists, ChatIndex scan,
@@ -786,6 +791,7 @@ async def test_stale_reader_backfill_does_not_resurrect_cleared_or_deleted_chat(
         chat_merge.set_active(False)
 
 
+@pytest.mark.sqlite_only
 async def test_atomic_clear_in_sync_non_sync_and_update_one(tmp_path, monkeypatch):
     """Medium finding: Clearing via Session.save() (sync & non-sync) and
     Session.update_one() clears session_messages and sessions.chat inside one
@@ -824,33 +830,43 @@ async def test_atomic_clear_in_sync_non_sync_and_update_one(tmp_path, monkeypatc
 
         s_sync.chat = []
         clear_task = asyncio.create_task(s_sync.save())
-        await asyncio.wait_for(cleared_msgs_event.wait(), timeout=2.0)
-
-        # While the clear transaction is mid-flight, an outside SQLite reader still
-        # sees the pre-commit state (not half-cleared), and an in-process backfill
-        # blocks on _session_lock until commit.
-        backfill_task = asyncio.create_task(
-            session_messages.backfill_messages_if_empty(sid_sync, stale_sync)
-        )
-        await asyncio.sleep(0.02)
-        assert not backfill_task.done()
-
-        con = sqlite3.connect(str(db_file))
+        backfill_task: asyncio.Task[bool] | None = None
         try:
-            row_count = con.execute(
-                'SELECT COUNT(*) FROM session_messages WHERE session_id=?', (sid_sync,)
-            ).fetchone()[0]
-            inline_raw = con.execute(
-                'SELECT chat FROM sessions WHERE id=?', (sid_sync,)
-            ).fetchone()[0]
-            assert row_count == 4
-            assert len(json.loads(inline_raw)) == 4
-        finally:
-            con.close()
+            await asyncio.wait_for(cleared_msgs_event.wait(), timeout=2.0)
 
-        resume_update_event.set()
-        await clear_task
-        assert await backfill_task is False
+            # While the clear transaction is mid-flight, an outside SQLite reader still
+            # sees the pre-commit state (not half-cleared), and an in-process backfill
+            # blocks on _session_lock until commit.
+            backfill_task = asyncio.create_task(
+                session_messages.backfill_messages_if_empty(sid_sync, stale_sync)
+            )
+            await asyncio.sleep(0.02)
+            assert not backfill_task.done()
+
+            con = sqlite3.connect(str(db_file))
+            try:
+                row_count = con.execute(
+                    'SELECT COUNT(*) FROM session_messages WHERE session_id=?', (sid_sync,)
+                ).fetchone()[0]
+                inline_raw = con.execute(
+                    'SELECT chat FROM sessions WHERE id=?', (sid_sync,)
+                ).fetchone()[0]
+                assert row_count == 4
+                assert len(json.loads(inline_raw)) == 4
+            finally:
+                con.close()
+
+            resume_update_event.set()
+            await clear_task
+            assert await backfill_task is False
+        finally:
+            resume_update_event.set()
+            for task in (clear_task, backfill_task):
+                if task is not None and not task.done():
+                    task.cancel()
+            pending = [task for task in (clear_task, backfill_task) if task is not None]
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
         assert (await Session.get_metadata(sid_sync)).chat == []
         assert await SessionMessage.count({'session_id': sid_sync}) == 0
     finally:
@@ -888,3 +904,128 @@ async def test_atomic_clear_in_sync_non_sync_and_update_one(tmp_path, monkeypatc
             assert await SessionMessage.count({'session_id': sid_upd}) == 0
         finally:
             chat_merge.set_active(False)
+
+
+async def test_ensure_table_creates_mongodb_unique_index_once_under_concurrency(monkeypatch):
+    """ensure_table() creates the unique (session_id, seq) index on MongoDB and
+    serializes concurrent callers so table/index setup runs once."""
+    import asyncio
+
+    from cognitrix.sessions import messages as session_messages
+    from cognitrix.sessions.messages import INDEX_NAME, SessionMessage
+
+    create_table_calls = 0
+    index_calls: list[tuple[str, list[str], bool, str | None]] = []
+
+    class FakeMongoDB:
+        dbms = 'mongodb'
+
+        async def create_index(self, table, columns, unique=False, name=None):
+            await asyncio.sleep(0.02)
+            index_calls.append((table, list(columns), unique, name))
+
+    fake_db = FakeMongoDB()
+
+    async def fake_create_table_async(cls):
+        nonlocal create_table_calls
+        await asyncio.sleep(0.01)
+        create_table_calls += 1
+
+    monkeypatch.setattr(SessionMessage, '_db', classmethod(lambda cls: fake_db))
+    monkeypatch.setattr(SessionMessage, 'create_table_async', classmethod(fake_create_table_async))
+
+    results = await asyncio.gather(*(session_messages.ensure_table() for _ in range(5)))
+    assert results == [True] * 5
+    assert create_table_calls == 1
+    assert index_calls == [(SessionMessage.table_name(), ['session_id', 'seq'], True, INDEX_NAME)]
+
+    # Subsequent calls hit the _ENSURED_DBS fast path without re-running DDL.
+    assert await session_messages.ensure_table() is True
+    assert create_table_calls == 1
+    assert len(index_calls) == 1
+
+
+async def test_sync_and_backfill_retry_on_mongodb_transient_transaction_error(tmp_path, monkeypatch):
+    """sync_messages() and backfill_messages_if_empty() retry cleanly on
+    MongoDB WriteConflict / TransientTransactionError outside an outer tx."""
+    from cognitrix.devices import chat_merge
+    from cognitrix.sessions.base import Session
+    from cognitrix.sessions.messages import (
+        SessionMessage,
+        _is_transient_tx_error,
+        backfill_messages_if_empty,
+        sync_messages,
+    )
+
+    await _initialize_routes_db(tmp_path)
+
+    class LabelOnlyError(Exception):
+        def has_error_label(self, label: str) -> bool:
+            return label == 'UnknownTransactionCommitResult'
+
+    class CodeOnlyError(Exception):
+        code = 112
+
+    assert _is_transient_tx_error(LabelOnlyError('transient')) is True
+    assert _is_transient_tx_error(CodeOnlyError('conflict')) is True
+    assert _is_transient_tx_error(RuntimeError('sqlite3: database is locked')) is True
+    assert _is_transient_tx_error(ValueError('unrelated error')) is False
+
+    class SimulatedWriteConflict(Exception):
+        code = 112
+
+        def has_error_label(self, label: str) -> bool:
+            return label == 'TransientTransactionError'
+
+    # 1. sync_messages() retries transient conflicts and succeeds.
+    session = Session(agent_id='agent-1', user_id='user-1', chat=_pairs(1))
+    await session.save()
+    sid = str(session.id)
+
+    orig_insert_many = SessionMessage.insert_many
+    sync_failures = 0
+
+    async def flaky_sync_insert(cls, data):
+        nonlocal sync_failures
+        if sync_failures < 2:
+            sync_failures += 1
+            raise SimulatedWriteConflict(
+                "Collection namespace 'cognitrix_test.session_messages' is already in use. WriteConflict"
+            )
+        return await orig_insert_many(data)
+
+    monkeypatch.setattr(SessionMessage, 'insert_many', classmethod(flaky_sync_insert))
+
+    updated_chat = [*_pairs(1), _msg('user', 'Retry Q'), _msg('assistant', 'Retry A')]
+    await sync_messages(sid, updated_chat)
+    assert sync_failures == 2
+    assert await SessionMessage.count({'session_id': sid}) == 4
+    loaded = await Session.get(sid)
+    assert loaded is not None and loaded.chat[-1]['content'] == 'Retry A'
+
+    # 2. backfill_messages_if_empty() also retries transient transaction errors.
+    monkeypatch.setattr(SessionMessage, 'insert_many', classmethod(orig_insert_many.__func__))
+    chat_merge.set_active(True)
+    try:
+        legacy = Session(agent_id='agent-1', user_id='user-1', chat=_pairs(1))
+        await legacy.save()
+        legacy_sid = str(legacy.id)
+        await SessionMessage.delete_many({'session_id': legacy_sid})
+        assert await SessionMessage.count({'session_id': legacy_sid}) == 0
+
+        backfill_failures = 0
+
+        async def flaky_backfill_insert(cls, data):
+            nonlocal backfill_failures
+            if backfill_failures < 2:
+                backfill_failures += 1
+                raise SimulatedWriteConflict('TransientTransactionError')
+            return await orig_insert_many(data)
+
+        monkeypatch.setattr(SessionMessage, 'insert_many', classmethod(flaky_backfill_insert))
+        inserted = await backfill_messages_if_empty(legacy_sid, _pairs(1))
+        assert inserted is True
+        assert backfill_failures == 2
+        assert await SessionMessage.count({'session_id': legacy_sid}) == 2
+    finally:
+        chat_merge.set_active(False)
