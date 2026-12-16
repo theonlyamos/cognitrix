@@ -172,9 +172,10 @@ def background_compaction_target(llm: Any) -> tuple[Any, str, str]:
     """Resolve how background compaction should summarize for ``llm``.
 
     Keeps the API fallback first whenever a configured provider key is healthy
-    (``background_llm``), and falls back to an isolated, no-tools headless CLI
-    summarizer for ``codex``, ``claude-code``, and ``opencode`` when no API
-    model is available.
+    (``background_llm``), and falls back to an isolated, strictly tool-free
+    headless CLI summarizer for ``claude-code`` and ``opencode`` when no API
+    model is available. Codex CLI is intentionally excluded because it has no
+    verified tool-free mode, so Codex sessions use the API summarizer.
 
     Returns ``(target_llm, mode, why)`` where ``mode`` is ``'api'``, ``'cli'``,
     or ``'none'``.
@@ -190,6 +191,6 @@ def background_compaction_target(llm: Any) -> tuple[Any, str, str]:
     ok, cli_reason = harness.can_background_summarize(provider)
     if ok:
         return llm, 'cli', ''
-    if cli_reason and provider in harness.BACKGROUND_SUMMARY_HARNESSES:
+    if cli_reason and (provider in harness.BACKGROUND_SUMMARY_HARNESSES or provider == 'codex'):
         return None, 'none', f'{why} ({cli_reason})' if why else cli_reason
     return None, 'none', why

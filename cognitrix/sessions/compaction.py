@@ -80,6 +80,9 @@ _SIDE_USAGE: dict[str, list[tuple[dict[str, Any], str, str]]] = {}
 _LAST_MODEL_TURN_AT: dict[str, float] = {}
 # Per-session invalidation counter so an in-flight summary never resurrects a cleared/deleted chat.
 _INVALIDATION_GEN: dict[str, int] = {}
+# Fingerprints folded in memory whose DB row is intentionally retained until
+# Session.save() persists the folded chat (and index.record() cleans it up).
+_APPLIED_COMPACTIONS: dict[str, str] = {}
 _DELETE_TASKS: set[asyncio.Task] = set()
 _TABLE_ENSURED_FOR: int | None = None
 
@@ -164,9 +167,9 @@ def _compact_hard_limit(llm: Any) -> float:
     hard = usable * COMPACT_HARD_THRESHOLD
     if _has_compact_window(llm):
         # 400k-mode models trigger background compaction at (compact_window - reserve).
-        # Allow modest warm-cache headroom (~1.25x compact_window, capped by 90% of
-        # the full usable context window) before forcing a cache-busting fold.
-        compact_hard = max(2000, llm.get_compact_window() * 1.25 - reserve)
+        # Never let warm-cache deferral exceed the compact_window cap itself or
+        # the 90% usable model ceiling.
+        compact_hard = max(2000, float(llm.get_compact_window()))
         hard = min(hard, compact_hard)
     return hard
 
@@ -214,6 +217,13 @@ def _store_memory(session_id: str, fold_count: int, fingerprint: str, summary: s
         _READY_COMPACTIONS.pop(next(iter(_READY_COMPACTIONS)))
 
 
+def _mark_applied(session_id: str, fingerprint: str) -> None:
+    _APPLIED_COMPACTIONS.pop(session_id, None)
+    _APPLIED_COMPACTIONS[session_id] = fingerprint
+    while len(_APPLIED_COMPACTIONS) > MAX_READY_COMPACTIONS:
+        _APPLIED_COMPACTIONS.pop(next(iter(_APPLIED_COMPACTIONS)))
+
+
 def _serialize_side_usage(
     entries: list[tuple[dict[str, Any], str, str]] | None,
 ) -> list[dict[str, Any]] | None:
@@ -252,6 +262,7 @@ async def persist_ready_compaction(
     """Update the in-memory cache and persist the ready compaction durably."""
     if not session_id:
         return
+    _APPLIED_COMPACTIONS.pop(session_id, None)
     _store_memory(session_id, fold_count, fingerprint, summary)
     if not await _ensure_table():
         return
@@ -343,10 +354,43 @@ async def invalidate_compaction(session_id: str) -> None:
     if task is not None and not task.done():
         task.cancel()
     _READY_COMPACTIONS.pop(key, None)
+    _APPLIED_COMPACTIONS.pop(key, None)
     _SIDE_USAGE.pop(key, None)
     _COMPACT_FAILED_AT.pop(key, None)
     _LAST_MODEL_TURN_AT.pop(key, None)
     await delete_ready_compaction(key)
+
+
+async def reconcile_saved_compaction(session: Any) -> None:
+    """Drop a persisted ``ReadyCompaction`` once ``session.save()`` writes a
+    history whose prefix no longer matches its fingerprint (e.g. after a fold
+    was checkpointed or earlier turns were edited). Leaves still-matching
+    warm-cache-deferred rows untouched."""
+    key = str(getattr(session, 'id', '') or '')
+    if not key:
+        return
+    chat = list(getattr(session, 'chat', None) or [])
+    if not chat:
+        await invalidate_compaction(key)
+        return
+
+    mem = _READY_COMPACTIONS.get(key)
+    if mem is not None:
+        fold_count, fingerprint, _summary = mem
+        if _fingerprint_matches(chat, fold_count, fingerprint):
+            return
+        _READY_COMPACTIONS.pop(key, None)
+        _APPLIED_COMPACTIONS.pop(key, None)
+        await delete_ready_compaction(key)
+        return
+
+    persisted = await load_ready_compaction(key)
+    if persisted is None:
+        _APPLIED_COMPACTIONS.pop(key, None)
+        return
+    if not _fingerprint_matches(chat, persisted.fold_count, persisted.fingerprint):
+        _APPLIED_COMPACTIONS.pop(key, None)
+        await delete_ready_compaction(key)
 
 
 # --- Prompt-cache awareness --------------------------------------------------
@@ -802,7 +846,7 @@ def compact_later(session: Any, agent: Any) -> None:
             if mode == 'none' or target is None:
                 logger.warning("Compaction skipped: %s", why)
             elif mode == 'cli':
-                summary = await harness.background_summarize(target, prompt, timeout=COMPACT_TIMEOUT_S)
+                summary = await harness.background_summarize(target, prompt, timeout=COMPACT_TIMEOUT_S) or ''
             else:
                 summary = await asyncio.wait_for(summarize_history(target, prompt), COMPACT_TIMEOUT_S)
                 # If an API fallback failed for a CLI harness, fall back to the
@@ -815,7 +859,7 @@ def compact_later(session: Any, agent: Any) -> None:
                             "API compaction fallback returned no summary for %s; trying isolated CLI fallback",
                             getattr(llm, 'provider', ''),
                         )
-                        summary = await harness.background_summarize(llm, prompt, timeout=remaining)
+                        summary = await harness.background_summarize(llm, prompt, timeout=remaining) or ''
         except asyncio.CancelledError:
             raise
         except TimeoutError:
@@ -863,6 +907,11 @@ async def take_compaction(
     if ready is None:
         persisted = await load_ready_compaction(key)
         if persisted is not None and persisted.summary:
+            # Already folded in memory in this process and waiting for the
+            # first Session.save() checkpoint to persist the fold and prune
+            # the DB row: avoid double-applying or double-counting usage.
+            if _APPLIED_COMPACTIONS.get(key) == persisted.fingerprint:
+                return False
             ready = (persisted.fold_count, persisted.fingerprint, persisted.summary)
             _store_memory(key, *ready)
             if persisted.side_usage and key not in _SIDE_USAGE:
@@ -884,6 +933,7 @@ async def take_compaction(
     chat = list(getattr(session, 'chat', None) or [])
     if not _fingerprint_matches(chat, fold_count, fingerprint):
         _READY_COMPACTIONS.pop(key, None)
+        _APPLIED_COMPACTIONS.pop(key, None)
         await delete_ready_compaction(key)
         return False
 
@@ -897,11 +947,16 @@ async def take_compaction(
         )
         return False
 
-    _READY_COMPACTIONS.pop(key, None)
-    await delete_ready_compaction(key)
     before = len(chat)
     if not fold_history(session, fold_count, fingerprint, summary):
+        _READY_COMPACTIONS.pop(key, None)
         return False
+    # Clear the in-memory entry and record the applied fingerprint, but keep
+    # the persisted ReadyCompaction row until Session.save() -> index.record()
+    # writes the folded chat (so a crash before first checkpoint doesn't lose
+    # the paid-for summary).
+    _READY_COMPACTIONS.pop(key, None)
+    _mark_applied(key, fingerprint)
 
     # The running turn's run marks where saved history ends and this turn
     # begins (a page reopening the chat replays the turn on top of it).

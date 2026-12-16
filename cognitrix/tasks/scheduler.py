@@ -35,6 +35,7 @@ PRE_CHECK_MIN_TIMEOUT = 1
 PRE_CHECK_MAX_TIMEOUT = 120
 PRE_CHECK_MAX_CHARS = 2000
 PRE_CHECK_MAX_OUTPUT_BYTES = 4096
+PRE_CHECK_MAX_CONCURRENCY = 4
 
 SCHEDULE_FIELDS = ('schedule_at', 'schedule_interval', 'schedule_cron', 'schedule_tz',
                    'next_run_at', 'schedule_enabled', 'schedule_requested_by',
@@ -140,13 +141,34 @@ class PreCheckResult:
     reason: str = ''
 
 
+async def validate_pre_check_policy(
+    task: Task,
+    command: str | None,
+    timeout: int | None = None,
+) -> str | None:
+    """Validate pre_check_command / pre_check_timeout and enforce allowlist shell mode."""
+    reason = validate_pre_check(command, timeout)
+    if reason:
+        return reason
+    cmd = normalize_pre_check_command(command)
+    if not cmd:
+        return None
+    from cognitrix.common.shell import plan_call, shell_mode
+
+    if shell_mode() == 'allowlist':
+        cwd = await _pre_check_cwd(task)
+        plan = plan_call(cmd, cwd)
+        if plan.kind != 'allowlisted':
+            return f'pre_check_command refused under allowlist shell mode: {plan.reason}'
+    return None
+
+
 async def authorize_pre_check(task: Task) -> tuple[bool, str]:
     """Verify that the task's schedule authority and host policy allow running
     a local pre_check_command. Fails closed for API keys, missing/invalid users,
     and environments where host shell execution is disabled.
     """
-    from cognitrix.common.process_security import HostProcessMode
-    from cognitrix.common.shell import sandbox_shell_enabled
+    from cognitrix.common.process_security import HostProcessAccessError, require_host_process_authority
     from cognitrix.models import User
     from cognitrix.tools.utils import signed_in_host_process_mode
 
@@ -172,7 +194,9 @@ async def authorize_pre_check(task: Task) -> tuple[bool, str]:
     if user is None or getattr(user, 'disabled', False):
         return False, 'schedule user authority is no longer valid'
 
-    if signed_in_host_process_mode() is not HostProcessMode.TRUSTED_LOCAL and not sandbox_shell_enabled():
+    try:
+        require_host_process_authority(signed_in_host_process_mode())
+    except HostProcessAccessError:
         return False, 'host shell execution is disabled in this environment'
 
     return True, ''
@@ -265,19 +289,31 @@ async def run_pre_check(task: Task, *, command: str | None = None) -> PreCheckRe
     from cognitrix.common.encoding import decode_output
     from cognitrix.common.shell import (
         child_env,
-        plan_command,
+        plan_call,
         run_allowlisted,
-        sandbox_shell_enabled,
         shell_mode,
     )
 
-    cmd = normalize_pre_check_command(
-        command if command is not None else getattr(task, 'pre_check_command', None)
-    )
-    if not cmd:
+    raw_cmd = command if command is not None else getattr(task, 'pre_check_command', None)
+    if raw_cmd is None or (isinstance(raw_cmd, str) and not raw_cmd.strip()):
         return PreCheckResult(should_run=True, status='passed', exit_code=0)
 
     raw_timeout = getattr(task, 'pre_check_timeout', None)
+    try:
+        validation_error = validate_pre_check(raw_cmd, raw_timeout)
+    except ValueError as exc:
+        validation_error = str(exc)
+    if validation_error:
+        return PreCheckResult(
+            should_run=False,
+            status='denied',
+            reason=f'invalid pre_check_command: {validation_error}',
+        )
+
+    cmd = normalize_pre_check_command(raw_cmd)
+    if not cmd:
+        return PreCheckResult(should_run=True, status='passed', exit_code=0)
+
     if isinstance(raw_timeout, int) and not isinstance(raw_timeout, bool):
         timeout_s = max(PRE_CHECK_MIN_TIMEOUT, min(raw_timeout, PRE_CHECK_MAX_TIMEOUT))
     else:
@@ -289,8 +325,8 @@ async def run_pre_check(task: Task, *, command: str | None = None) -> PreCheckRe
 
     cwd = await _pre_check_cwd(task)
 
-    if shell_mode() == 'allowlist' and not sandbox_shell_enabled():
-        plan = plan_command(cmd, cwd)
+    if shell_mode() == 'allowlist':
+        plan = plan_call(cmd, cwd)
         if plan.kind != 'allowlisted':
             return PreCheckResult(
                 should_run=False,
@@ -335,7 +371,7 @@ async def run_pre_check(task: Task, *, command: str | None = None) -> PreCheckRe
             env=child_env(),
             **proc_kwargs,
         )
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         return PreCheckResult(
             should_run=False,
             status='error',
@@ -423,11 +459,110 @@ def compute_next_run(task: Task, now: datetime | None = None) -> str | None:
     return None
 
 
+async def _dispatch_claimed_task(
+    task: Task,
+    prev: dict[str, object],
+    claim_cond: dict[str, object],
+    now: datetime,
+    pre_check_sem: asyncio.Semaphore,
+) -> int:
+    """Finish one CAS-claimed due task: optional gates, pre-check, and enqueue."""
+    try:
+        if getattr(task, 'standing_agent_id', None):
+            # A standing assistant's check-in: the free change check and
+            # the person's proactivity guards decide whether a model runs.
+            from cognitrix.assistant.checkins import gate_checkin
+            try:
+                allowed, reason = await gate_checkin(task, now.replace(tzinfo=UTC))
+            except Exception:
+                logger.exception('Check-in gate failed for task %s; running it', task.id)
+                allowed, reason = True, ''
+            if not allowed:
+                logger.debug('Skipped check-in %s: %s', task.id, reason)
+                return 0
+
+        raw_pre_check = getattr(task, 'pre_check_command', None)
+        has_pre_check = raw_pre_check is not None and (
+            not isinstance(raw_pre_check, str) or bool(raw_pre_check.strip())
+        )
+        if has_pre_check:
+            try:
+                async with pre_check_sem:
+                    pre_result = await run_pre_check(task, command=raw_pre_check)
+            except Exception as exc:
+                logger.exception('Scheduler pre-check crashed for task %s; skipping occurrence', task.id)
+                pre_result = PreCheckResult(
+                    should_run=False,
+                    status='error',
+                    reason=f'unexpected pre-check error: {exc}',
+                )
+            await _record_pre_check_result(task, pre_result, now)
+            if not pre_result.should_run:
+                if task.schedule_at and pre_result.status in ('error', 'timeout'):
+                    # Transient pre-check failure on a one-shot task: undo the CAS
+                    # claim so it retries next tick instead of silently dropping it.
+                    reverted = await Task.update_one(dict(claim_cond), dict(prev))
+                    if reverted == 1:
+                        for key, value in prev.items():
+                            setattr(task, key, value)
+                    logger.warning(
+                        'Scheduler pre-check %s for one-shot task %s (%s); reverted claim to retry',
+                        pre_result.status, task.id, pre_result.reason,
+                    )
+                elif pre_result.status == 'skipped':
+                    logger.info(
+                        'Scheduler skipped task %s: pre_check_command exited %s (0 tokens spent)',
+                        task.id, pre_result.exit_code,
+                    )
+                else:
+                    logger.warning(
+                        'Scheduler skipped task %s (%s): %s',
+                        task.id, pre_result.status, pre_result.reason,
+                    )
+                return 0
+            logger.debug('Scheduler pre-check passed for task %s (exit 0)', task.id)
+
+        from cognitrix.api.routes.tasks import _enqueue_task_start
+        try:
+            await _enqueue_task_start(
+                task,
+                actor_key='scheduler',
+                requested_by=task.schedule_requested_by,
+                authority_kind=task.schedule_authority_kind,
+                authority_id=task.schedule_authority_id,
+                trigger_kind='schedule',
+            )
+            return 1
+        except Exception as exc:
+            status = getattr(exc, 'status_code', None)
+            if status == 422:
+                # Not a start that can ever work as armed (a browser task under an
+                # API key's authority): this occurrence is dropped, not retried.
+                logger.warning('Scheduler dropped a run of task %s: %s', task.id, getattr(exc, 'detail', exc))
+            elif status == 409 and not task.schedule_at:
+                # Recurring overlap: drop this occurrence, schedule already
+                # advanced to the next one.
+                logger.debug('Scheduler skipped task %s: run already active', task.id)
+            else:
+                # One-shot blocked by an active run, broker down, or an
+                # unexpected failure: put the claim back so it retries next
+                # tick instead of silently never firing. CAS the revert on
+                # our own claim values (broker probes make this window
+                # seconds-long) so a concurrent pause/edit isn't clobbered.
+                await Task.update_one(dict(claim_cond), dict(prev))
+                logger.warning('Scheduler could not start task %s (%s); will retry',
+                               task.id, exc)
+            return 0
+    except Exception:
+        logger.exception('Scheduler skipped task %s', getattr(task, 'id', '?'))
+        return 0
+
+
 async def tick(now: datetime | None = None) -> int:
     """One scheduler pass. Returns the number of runs enqueued."""
     now = now or _utcnow()
-    fired = 0
     tasks = await Task.find({'schedule_enabled': True})
+    claimed_items: list[tuple[Task, dict[str, object], dict[str, object]]] = []
     for task in tasks or []:
         try:
             if task.deleted_at:
@@ -443,16 +578,16 @@ async def tick(now: datetime | None = None) -> int:
                                   authority_id=task.schedule_authority_id, requested_by=task.schedule_requested_by):
                 continue
 
-            prev = {'next_run_at': task.next_run_at, 'schedule_enabled': True}
+            prev: dict[str, object] = {'next_run_at': task.next_run_at, 'schedule_enabled': True}
             if task.schedule_at:  # one-shot: fire once, then off
-                claim = {'next_run_at': None, 'schedule_enabled': False}
+                claim: dict[str, object] = {'next_run_at': None, 'schedule_enabled': False}
             else:
                 claim = {'next_run_at': compute_next_run(task, now)}
             # Non-null claim values that uniquely pin our claim for this id, for
             # a CAS revert later. Kept as its own dict: Model.update_one mutates
             # the data dict it's handed (injects updated_at), so `claim` is not
             # reusable as a WHERE clause afterwards.
-            claim_cond = {'id': task.id, **{k: v for k, v in claim.items() if v is not None}}
+            claim_cond: dict[str, object] = {'id': task.id, **{k: v for k, v in claim.items() if v is not None}}
             # CAS on the exact stored string — rowcount 0 means another writer
             # (a concurrent tick or an edit) got there first.
             claimed = await Task.update_one(
@@ -461,78 +596,27 @@ async def tick(now: datetime | None = None) -> int:
                 continue
             for key, value in claim.items():
                 setattr(task, key, value)
-
-            if getattr(task, 'standing_agent_id', None):
-                # A standing assistant's check-in: the free change check and
-                # the person's proactivity guards decide whether a model runs.
-                from cognitrix.assistant.checkins import gate_checkin
-                try:
-                    allowed, reason = await gate_checkin(task, now.replace(tzinfo=UTC))
-                except Exception:
-                    logger.exception('Check-in gate failed for task %s; running it', task.id)
-                    allowed, reason = True, ''
-                if not allowed:
-                    logger.debug('Skipped check-in %s: %s', task.id, reason)
-                    continue
-
-            pre_check_cmd = normalize_pre_check_command(getattr(task, 'pre_check_command', None))
-            if pre_check_cmd:
-                try:
-                    pre_result = await run_pre_check(task, command=pre_check_cmd)
-                except Exception as exc:
-                    logger.exception('Scheduler pre-check crashed for task %s; skipping occurrence', task.id)
-                    pre_result = PreCheckResult(
-                        should_run=False,
-                        status='error',
-                        reason=f'unexpected pre-check error: {exc}',
-                    )
-                await _record_pre_check_result(task, pre_result, now)
-                if not pre_result.should_run:
-                    if pre_result.status == 'skipped':
-                        logger.info(
-                            'Scheduler skipped task %s: pre_check_command exited %s (0 tokens spent)',
-                            task.id, pre_result.exit_code,
-                        )
-                    else:
-                        logger.warning(
-                            'Scheduler skipped task %s (%s): %s',
-                            task.id, pre_result.status, pre_result.reason,
-                        )
-                    continue
-                logger.debug('Scheduler pre-check passed for task %s (exit 0)', task.id)
-
-            from cognitrix.api.routes.tasks import _enqueue_task_start
-            try:
-                await _enqueue_task_start(
-                    task,
-                    actor_key='scheduler',
-                    requested_by=task.schedule_requested_by,
-                    authority_kind=task.schedule_authority_kind,
-                    authority_id=task.schedule_authority_id,
-                    trigger_kind='schedule',
-                )
-                fired += 1
-            except Exception as exc:
-                status = getattr(exc, 'status_code', None)
-                if status == 422:
-                    # Not a start that can ever work as armed (a browser task under an
-                    # API key's authority): this occurrence is dropped, not retried.
-                    logger.warning('Scheduler dropped a run of task %s: %s', task.id, getattr(exc, 'detail', exc))
-                elif status == 409 and not task.schedule_at:
-                    # Recurring overlap: drop this occurrence, schedule already
-                    # advanced to the next one.
-                    logger.debug('Scheduler skipped task %s: run already active', task.id)
-                else:
-                    # One-shot blocked by an active run, broker down, or an
-                    # unexpected failure: put the claim back so it retries next
-                    # tick instead of silently never firing. CAS the revert on
-                    # our own claim values (broker probes make this window
-                    # seconds-long) so a concurrent pause/edit isn't clobbered.
-                    await Task.update_one(dict(claim_cond), dict(prev))
-                    logger.warning('Scheduler could not start task %s (%s); will retry',
-                                   task.id, exc)
+            claimed_items.append((task, prev, claim_cond))
         except Exception:
             logger.exception('Scheduler skipped task %s', getattr(task, 'id', '?'))
+
+    if not claimed_items:
+        return 0
+
+    pre_check_sem = asyncio.Semaphore(PRE_CHECK_MAX_CONCURRENCY)
+    results = await asyncio.gather(
+        *(_dispatch_claimed_task(task, prev, claim_cond, now, pre_check_sem)
+          for task, prev, claim_cond in claimed_items),
+        return_exceptions=True,
+    )
+    fired = 0
+    for (task, _prev, _claim_cond), outcome in zip(claimed_items, results):
+        if isinstance(outcome, BaseException):
+            if isinstance(outcome, asyncio.CancelledError):
+                raise outcome
+            logger.error('Scheduler dispatch failed for task %s: %s', getattr(task, 'id', '?'), outcome)
+        else:
+            fired += int(outcome)
     return fired
 
 

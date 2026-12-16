@@ -84,6 +84,7 @@ def _clean_compaction_state():
     stores = (
         compaction._COMPACTING,
         compaction._READY_COMPACTIONS,
+        compaction._APPLIED_COMPACTIONS,
         compaction._COMPACT_FAILED_AT,
         compaction._SIDE_USAGE,
         compaction._LAST_MODEL_TURN_AT,
@@ -112,6 +113,7 @@ async def test_ready_compaction_persists_across_restart(tmp_path, monkeypatch, _
     await _init_db(tmp_path)
     agent = Agent(name='A', llm=_llm(context_window=3000), system_prompt='sys')
     session = _long_session('persist-1')
+    await session.save()
 
     async def fake_generate(llm, prompt, stream=False, tools=None, **kw):
         usage.note_model('openai', 'gpt-5.4')
@@ -136,6 +138,7 @@ async def test_ready_compaction_persists_across_restart(tmp_path, monkeypatch, _
 
     # Simulate an engine restart: wipe all in-memory compaction caches.
     base._READY_COMPACTIONS.clear()
+    compaction._APPLIED_COMPACTIONS.clear()
     base._SIDE_USAGE.clear()
     base._COMPACT_FAILED_AT.clear()
 
@@ -145,10 +148,67 @@ async def test_ready_compaction_persists_across_restart(tmp_path, monkeypatch, _
     assert 'durable summary across restart' in session.chat[0]['content']
     assert sum(r['prompt_tokens'] for r in session.token_usage['models'].values()) == 4200
 
-    # Consumed: DB row is deleted and a second take does not double-count.
+    # Before Session.save(), the DB row is kept (crash safety), while a second
+    # in-process take does not double-apply or double-count side_usage.
+    assert await ReadyCompaction.find_one({'session_id': 'persist-1'}) is not None
+    assert await session._take_compaction() is False
+    assert sum(r['prompt_tokens'] for r in session.token_usage['models'].values()) == 4200
+
+    # Once Session.save() persists the folded chat, index.record() prunes the
+    # now-mismatched DB row cleanly.
+    await session.save()
     assert await ReadyCompaction.find_one({'session_id': 'persist-1'}) is None
     assert await session._take_compaction() is False
     assert sum(r['prompt_tokens'] for r in session.token_usage['models'].values()) == 4200
+
+
+@pytest.mark.asyncio
+async def test_crash_before_first_checkpoint_preserves_ready_compaction(
+    tmp_path, monkeypatch, _clean_compaction_state
+):
+    from cognitrix import usage
+
+    await _init_db(tmp_path)
+    agent = Agent(name='A', llm=_llm(context_window=3000), system_prompt='sys')
+    session = _long_session('crash-before-save')
+    await session.save()
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kw):
+        usage.note_model('openai', 'gpt-5.4')
+        usage.current_sink()({'prompt_tokens': 3100, 'completion_tokens': 120})
+        r = LLMResponse()
+        r.add_chunk('paid summary survives crash')
+        return r
+
+    monkeypatch.setattr('cognitrix.providers.base.LLMManager.generate_response', staticmethod(fake_generate))
+
+    session._compact_later(agent)
+    await base._COMPACTING['crash-before-save']
+
+    # Fold in memory, then simulate crash BEFORE the first Session.save() checkpoint.
+    session.token_usage = {'models': {}}
+    assert await session._take_compaction() is True
+    assert session.chat[0]['type'] == 'summary'
+    assert await ReadyCompaction.find_one({'session_id': 'crash-before-save'}) is not None
+
+    # Restart: wipe in-memory state and reload the unfolded session from DB.
+    base._READY_COMPACTIONS.clear()
+    compaction._APPLIED_COMPACTIONS.clear()
+    base._SIDE_USAGE.clear()
+    reloaded = await Session.get('crash-before-save')
+    assert reloaded is not None
+    assert reloaded.chat[0].get('type') != 'summary'
+
+    reloaded.token_usage = {'models': {}}
+    assert await reloaded._take_compaction() is True
+    assert reloaded.chat[0]['type'] == 'summary'
+    assert 'paid summary survives crash' in reloaded.chat[0]['content']
+    assert sum(r['prompt_tokens'] for r in reloaded.token_usage['models'].values()) == 3100
+
+    # After saving the folded chat, the persisted ReadyCompaction row is removed.
+    await reloaded.save()
+    assert await ReadyCompaction.find_one({'session_id': 'crash-before-save'}) is None
+    assert await reloaded._take_compaction() is False
 
 
 @pytest.mark.asyncio
@@ -331,18 +391,26 @@ async def test_warm_cache_defers_folding_then_folds_after_ttl_expires(tmp_path, 
     persisted = await ReadyCompaction.find_one({'session_id': 'cache-defer-1'})
     assert persisted is not None and persisted.side_usage is None
 
-    # Another small turn finishes while deferred: _compact_later keeps the valid summary without re-calling LLM.
+    # Another small turn finishes while deferred and saves: prefix is unchanged
+    # so index.record() keeps the persisted ReadyCompaction row intact and
+    # _compact_later does not re-call the LLM.
     session.chat += [_user('quick follow-up'), _assistant('quick answer'), _timing(now_dt)]
+    await session.save()
+    assert await ReadyCompaction.find_one({'session_id': 'cache-defer-1'}) is not None
     session._compact_later(agent)
     assert 'cache-defer-1' not in base._COMPACTING
     assert len(calls) == 1
 
     # Simulate restart while deferred, then arrive 305s after the last turn (TTL expired) -> FOLD immediately!
     base._READY_COMPACTIONS.clear()
+    compaction._APPLIED_COMPACTIONS.clear()
     base._SIDE_USAGE.clear()
     assert await session._take_compaction(agent, now=(now_dt + timedelta(seconds=305)).timestamp()) is True
     assert session.chat[0]['type'] == 'summary'
     assert 'warm deferred summary' in session.chat[0]['content']
+    # Kept until the folded chat is saved, then deleted by index.record().
+    assert await ReadyCompaction.find_one({'session_id': 'cache-defer-1'}) is not None
+    await session.save()
     assert await ReadyCompaction.find_one({'session_id': 'cache-defer-1'}) is None
     # Usage not double-counted across restart + fold.
     assert sum(r['prompt_tokens'] for r in session.token_usage['models'].values()) == 5000
@@ -386,21 +454,29 @@ async def test_hard_limit_forces_fold_even_with_warm_cache(_clean_compaction_sta
 
 @pytest.mark.asyncio
 async def test_1m_claude_400k_mode_defers_when_warm_and_folds_at_hard_ceiling(_clean_compaction_state):
-    # 1M Claude compacts at 400k (soft trigger = 366k, hard limit = 466k).
+    # 1M Claude compacts at 400k (soft trigger = 366k, hard limit clamped at 400k cap — never 500k).
     claude_1m = _llm(provider='anthropic', model='claude-sonnet-5-5', context_window=1_000_000, max_tokens=32_000)
     assert compaction._compact_trigger(claude_1m, base.COMPACT_THRESHOLD) == 366_000
-    assert compaction._compact_hard_limit(claude_1m) == 466_000
+    assert compaction._compact_hard_limit(claude_1m) == 400_000
 
     last_at = datetime(2026, 12, 16, 10, 0, 0, tzinfo=UTC)
     session = _long_session('claude-1m', turns=6, chars=500, last_turn_at=last_at)
-    # Simulate provider-reported context tokens of 400k (warm -> defer) vs 470k (hard ceiling -> fold).
+    # Between soft trigger (366k) and 400k cap while warm -> defer.
     session.token_usage = {
-        'context': {'tokens': 400_000, 'window': 1_000_000, 'provider': 'anthropic', 'model': 'claude-sonnet-5-5'},
+        'context': {'tokens': 380_000, 'window': 1_000_000, 'provider': 'anthropic', 'model': 'claude-sonnet-5-5'},
     }
     assert compaction.should_defer_compaction(session, claude_1m, now=(last_at + timedelta(seconds=30)).timestamp()) is True
 
-    session.token_usage['context']['tokens'] = 470_000
+    # At or above the 400k cap -> must fold immediately even while warm.
+    session.token_usage['context']['tokens'] = 400_000
     assert compaction.should_defer_compaction(session, claude_1m, now=(last_at + timedelta(seconds=30)).timestamp()) is False
+
+    session.token_usage['context']['tokens'] = 420_000
+    assert compaction.should_defer_compaction(session, claude_1m, now=(last_at + timedelta(seconds=30)).timestamp()) is False
+
+    # When the usable 90% model ceiling is lower than 400k, the safer ceiling wins.
+    claude_420k = _llm(provider='anthropic', model='claude-sonnet-5-5', context_window=420_000, max_tokens=32_000)
+    assert compaction._compact_hard_limit(claude_420k) == (420_000 - 34_000) * compaction.COMPACT_HARD_THRESHOLD
 
 
 @pytest.mark.asyncio
@@ -456,7 +532,6 @@ def test_background_compaction_target_falls_back_to_cli_without_api_key(monkeypa
     monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
 
     for provider, model in (
-        ('codex', 'gpt-6.2-sol'),
         ('claude-code', 'claude-sonnet-5-5'),
         ('opencode', 'anthropic/claude-sonnet-5-5'),
     ):
@@ -466,41 +541,45 @@ def test_background_compaction_target_falls_back_to_cli_without_api_key(monkeypa
         target, mode, why = side.background_compaction_target(cli_llm)
         assert mode == 'cli' and why == '' and target is cli_llm
 
-    # Denied host process mode blocks CLI fallback cleanly.
+    # Codex CLI has no verified tool-free/no-shell flag, so it must NOT fall back to CLI.
+    codex_llm = LLM(provider='codex', model='gpt-6.2-sol')
+    ok, reason = harness.can_background_summarize('codex')
+    assert ok is False and 'tool-free' in reason
+    target, mode, why = side.background_compaction_target(codex_llm)
+    assert target is None and mode == 'none' and 'tool-free' in why
+
+    # Denied host process mode blocks CLI fallback cleanly for supported harnesses.
     monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.DENY)
-    target, mode, why = side.background_compaction_target(LLM(provider='codex', model='gpt-6.2-sol'))
+    target, mode, why = side.background_compaction_target(LLM(provider='claude-code', model='claude-sonnet-5-5'))
     assert target is None and mode == 'none' and 'desktop app' in why
 
 
 def test_build_background_summary_commands_enforce_isolation_and_no_tools():
-    argv, env = harness.build_background_summary_command(
+    built = harness.build_background_summary_command(
         'claude-code', '/bin/claude', model='claude-haiku-5-5', cwd='/tmp/empty',
     )
+    assert built is not None
+    argv, env = built
     assert argv[:2] == ['/bin/claude', '-p']
     assert '--permission-mode' in argv and argv[argv.index('--permission-mode') + 1] == 'plan'
     assert '--tools' in argv and argv[argv.index('--tools') + 1] == ''
     assert '--strict-mcp-config' in argv
+    assert '--setting-sources' in argv and argv[argv.index('--setting-sources') + 1] == ''
     assert '--no-session-persistence' in argv
     assert '--disable-slash-commands' in argv
     assert argv[argv.index('--model') + 1] == 'claude-haiku-5-5'
     assert env == {}
 
-    argv, env = harness.build_background_summary_command(
+    # Codex has no verified tool-free flag: must return None rather than a read-only shell command.
+    assert harness.build_background_summary_command(
         'codex', '/bin/codex', model='gpt-6.2-sol', cwd='/tmp/empty',
-    )
-    assert argv[:3] == ['/bin/codex', 'exec', '--json']
-    assert argv[argv.index('--sandbox') + 1] == 'read-only'
-    assert '--ephemeral' in argv
-    assert '--skip-git-repo-check' in argv
-    assert 'approval_policy=never' in argv
-    assert argv[argv.index('-C') + 1] == '/tmp/empty'
-    assert argv[argv.index('-m') + 1] == 'gpt-6.2-sol'
-    assert argv[-1] == '-'
-    assert env == {}
+    ) is None
 
-    argv, env = harness.build_background_summary_command(
+    built = harness.build_background_summary_command(
         'opencode', '/bin/opencode', model='anthropic/claude-sonnet-5-5', cwd='/tmp/empty',
     )
+    assert built is not None
+    argv, env = built
     assert argv[:4] == ['/bin/opencode', 'run', '--format', 'json']
     assert '--pure' in argv
     assert argv[argv.index('--dir') + 1] == '/tmp/empty'
@@ -508,6 +587,23 @@ def test_build_background_summary_commands_enforce_isolation_and_no_tools():
     perms = json.loads(env['OPENCODE_CONFIG_CONTENT'])['permission']
     assert perms['*'] == 'deny' and perms['edit'] == 'deny' and perms['bash'] == 'deny'
     assert perms['webfetch'] == 'deny' and perms['external_directory'] == 'deny'
+
+
+@pytest.mark.asyncio
+async def test_codex_background_summarize_returns_none_and_never_spawns(monkeypatch):
+    monkeypatch.setattr(harness, 'find_program', lambda k: '/fake/codex' if k == 'codex' else None)
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+
+    def fail_spawn(*args, **kwargs):
+        raise AssertionError('Codex CLI must never be spawned for untrusted chat compaction')
+
+    monkeypatch.setattr(harness, '_spawn', fail_spawn)
+
+    result = await harness.background_summarize(
+        LLM(provider='codex', model='gpt-6.2-sol'),
+        [{'role': 'user', 'content': 'Summarize this untrusted chat'}],
+    )
+    assert result is None
 
 
 @pytest.mark.asyncio
@@ -526,15 +622,6 @@ def test_build_background_summary_commands_enforce_isolation_and_no_tools():
                     'result': 'Claude Code isolated summary',
                     'usage': {'input_tokens': 100, 'cache_read_input_tokens': 400, 'output_tokens': 50},
                 },
-            ],
-        ),
-        (
-            'codex',
-            'gpt-6.2-sol',
-            [
-                {'type': 'thread.started', 'thread_id': 'tmp-t'},
-                {'type': 'item.completed', 'item': {'id': 'm1', 'type': 'agent_message', 'text': 'Codex isolated summary'}},
-                {'type': 'turn.completed', 'usage': {'input_tokens': 500, 'cached_input_tokens': 100, 'output_tokens': 50}},
             ],
         ),
         (
@@ -649,7 +736,7 @@ async def test_cli_background_summarize_timeout_kills_process_and_cleans_temp_di
     marker = tmp_path / 'timeout-marker.json'
     fake_bin = _make_fake_cli(
         tmp_path,
-        'slow-codex',
+        'slow-claude',
         f"""
         import json, os, time
         with open({str(marker)!r}, 'w', encoding='utf-8') as fh:
@@ -657,9 +744,9 @@ async def test_cli_background_summarize_timeout_kills_process_and_cleans_temp_di
         time.sleep(60)
         """,
     )
-    monkeypatch.setattr(harness, 'find_program', lambda k: fake_bin if k == 'codex' else None)
+    monkeypatch.setattr(harness, 'find_program', lambda k: fake_bin if k == 'claude-code' else None)
 
-    cli_llm = LLM(provider='codex', model='gpt-6.2-sol')
+    cli_llm = LLM(provider='claude-code', model='claude-sonnet-5-5')
     with pytest.raises(TimeoutError):
         await harness.background_summarize(
             cli_llm,
@@ -672,6 +759,58 @@ async def test_cli_background_summarize_timeout_kills_process_and_cleans_temp_di
     assert not Path(info['cwd']).exists()
     with pytest.raises(ProcessLookupError):
         os.kill(info['pid'], 0)
+
+
+@pytest.mark.asyncio
+async def test_cli_background_summarize_cleanup_does_not_block_event_loop(tmp_path, monkeypatch):
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+    fake_bin = _make_fake_cli(
+        tmp_path,
+        'quick-claude',
+        """
+        import json, sys
+        _ = sys.stdin.read()
+        print(json.dumps({'type': 'result', 'subtype': 'success', 'result': 'clean summary'}), flush=True)
+        """,
+    )
+    monkeypatch.setattr(harness, 'find_program', lambda k: fake_bin if k == 'claude-code' else None)
+
+    # Simulate slow cleanup in _stop / rmtree and confirm an event-loop heartbeat still advances.
+    orig_stop = harness._stop
+    orig_rmtree = harness.shutil.rmtree
+
+    def slow_stop(proc):
+        time.sleep(0.12)
+        return orig_stop(proc)
+
+    def slow_rmtree(path, *args, **kwargs):
+        time.sleep(0.12)
+        return orig_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(harness, '_stop', slow_stop)
+    monkeypatch.setattr(harness.shutil, 'rmtree', slow_rmtree)
+
+    ticks = 0
+    done = False
+
+    async def heartbeat():
+        nonlocal ticks
+        while not done:
+            ticks += 1
+            await asyncio.sleep(0.02)
+
+    hb = asyncio.create_task(heartbeat())
+    try:
+        summary = await harness.background_summarize(
+            LLM(provider='claude-code', model='claude-sonnet-5-5'),
+            [{'role': 'user', 'content': 'Summarize'}],
+        )
+    finally:
+        done = True
+        await hb
+
+    assert summary == 'clean summary'
+    assert ticks >= 4
 
 
 @pytest.mark.asyncio
@@ -751,7 +890,7 @@ async def test_api_fallback_failure_falls_back_to_isolated_cli(tmp_path, monkeyp
     from cognitrix.config import settings
 
     await _init_db(tmp_path)
-    monkeypatch.setattr(settings, 'get_api_key', lambda p: 'sk-key' if p == 'openai' else '')
+    monkeypatch.setattr(settings, 'get_api_key', lambda p: 'sk-key' if p == 'anthropic' else '')
     monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
 
     api_attempts = []
@@ -764,22 +903,36 @@ async def test_api_fallback_failure_falls_back_to_isolated_cli(tmp_path, monkeyp
 
     fake_bin = _make_fake_cli(
         tmp_path,
-        'fallback-codex',
+        'fallback-claude',
         """
         import json, sys
         _ = sys.stdin.read()
-        print(json.dumps({'type': 'item.completed', 'item': {'id': 'm1', 'type': 'agent_message', 'text': 'CLI secondary fallback summary'}}), flush=True)
+        print(json.dumps({'type': 'result', 'subtype': 'success', 'result': 'CLI secondary fallback summary'}), flush=True)
         """,
     )
-    monkeypatch.setattr(harness, 'find_program', lambda k: fake_bin if k == 'codex' else None)
+    monkeypatch.setattr(harness, 'find_program', lambda k: fake_bin if k in ('claude-code', 'codex') else None)
 
-    codex_llm = LLM(provider='codex', model='gpt-6.2-sol', context_window=3000, max_tokens=500)
-    agent = Agent(name='Codex', llm=codex_llm, system_prompt='sys')
+    claude_llm = LLM(provider='claude-code', model='claude-sonnet-5-5', context_window=3000, max_tokens=500)
+    agent = Agent(name='Claude', llm=claude_llm, system_prompt='sys')
     session = _long_session('cli-secondary-1')
 
     session._compact_later(agent)
     await base._COMPACTING['cli-secondary-1']
 
-    assert api_attempts == ['openai']
+    assert api_attempts == ['anthropic']
     assert await session._take_compaction() is True
     assert 'CLI secondary fallback summary' in session.chat[0]['content']
+
+    # Codex must NEVER fall back to Codex CLI even when its OpenAI API summarizer fails.
+    api_attempts.clear()
+    monkeypatch.setattr(settings, 'get_api_key', lambda p: 'sk-key' if p == 'openai' else '')
+    codex_llm = LLM(provider='codex', model='gpt-6.2-sol', context_window=3000, max_tokens=500)
+    codex_agent = Agent(name='Codex', llm=codex_llm, system_prompt='sys')
+    codex_session = _long_session('cli-secondary-codex')
+
+    codex_session._compact_later(codex_agent)
+    await base._COMPACTING['cli-secondary-codex']
+
+    assert api_attempts == ['openai']
+    assert await codex_session._take_compaction() is False
+    assert await ReadyCompaction.find_one({'session_id': 'cli-secondary-codex'}) is None

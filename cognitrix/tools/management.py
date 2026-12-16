@@ -183,8 +183,7 @@ async def create_task(title: str, description: str, steps: list[str] | None = No
                       agent_refs: list[str] | None = None, team_ref: str | None = None,
                       start_now: bool = False, schedule_at: str | None = None,
                       schedule_interval_seconds: int | None = None, schedule_cron: str | None = None,
-                      schedule_enabled: bool | None = None, pre_check_command: str | None = None,
-                      pre_check_timeout: int | None = None, swarm: bool = False,
+                      schedule_enabled: bool | None = None, swarm: bool = False,
                       report_to: str | None = None, report_only_on: str | None = None,
                       done_when: str | None = None, triggers: list[dict] | None = None,
                       new_agent: dict | None = None,
@@ -193,9 +192,6 @@ async def create_task(title: str, description: str, steps: list[str] | None = No
     runs on a schedule needs an agent to run it: pass agent_refs or team_ref, or leave both out to have
     you (the calling agent) run it. Set swarm to true for a big job that splits into many parallel parts:
     each step may then fan out to workers (Spawn Workers).
-    pre_check_command is an optional command run before each scheduled fire with zero LLM tokens: exit
-    code 0 proceeds to start the task run, non-zero skips that occurrence cleanly. pre_check_timeout
-    bounds how long the pre-check may run (1 to 120 seconds, default 30).
     report_to says who hears when a run ends: "creator" (you: the result comes back to this chat, or
     starts a new run of the task you are running, and you decide whether to tell the person with
     Notify Me), "person" (the person is notified, you are not), or "both". Left out, a one-off task
@@ -209,7 +205,6 @@ async def create_task(title: str, description: str, steps: list[str] | None = No
     from cognitrix.tasks.base import Task
     from cognitrix.tasks.scheduler import (
         compute_next_run,
-        normalize_pre_check_command,
         normalize_schedule_at,
         validate_schedule,
     )
@@ -220,19 +215,6 @@ async def create_task(title: str, description: str, steps: list[str] | None = No
     if schedule_interval_seconds is not None and (
             isinstance(schedule_interval_seconds, bool) or not isinstance(schedule_interval_seconds, int)):
         return ToolOutcome.failure('invalid_schedule', 'schedule_interval_seconds must be an integer')
-    if pre_check_command is not None and not isinstance(pre_check_command, str):
-        return ToolOutcome.failure('invalid_schedule', 'pre_check_command must be a string')
-    if pre_check_timeout is not None and (
-            isinstance(pre_check_timeout, bool) or not isinstance(pre_check_timeout, int)):
-        return ToolOutcome.failure('invalid_schedule', 'pre_check_timeout must be an integer')
-    pre_check_cmd = normalize_pre_check_command(pre_check_command)
-    ctx = current_execution_context()
-    if pre_check_cmd and (ctx.api_key_id or ctx.read_only):
-        return ToolOutcome.failure(
-            'authorization_denied',
-            'API keys and read-only turns cannot configure pre_check_command; configure it while signed in.',
-            denied=True,
-        )
     if not title.strip() or not description.strip():
         return ToolOutcome.failure('invalid_task', 'Task title and description are required')
     if team_ref and agent_refs:
@@ -302,8 +284,7 @@ async def create_task(title: str, description: str, steps: list[str] | None = No
                     owner_id=current_execution_context().user_id,
                     assigned_agents=agent_ids, team_id=str(team.id) if team else None, autostart=False,
                     schedule_at=schedule_at, schedule_interval=schedule_interval_seconds,
-                    schedule_cron=schedule_cron, schedule_enabled=enabled,
-                    pre_check_command=pre_check_cmd, pre_check_timeout=pre_check_timeout, swarm=swarm,
+                    schedule_cron=schedule_cron, schedule_enabled=enabled, swarm=swarm,
                     created_by=created_by, report_to=report_to, report_only_on=report_only_on,
                     done_when=(done_when or '').strip()[:4000] or None)
         if enabled:
@@ -403,14 +384,11 @@ async def update_task(task_ref: str, title: str | None = None, description: str 
                       steps: list[str] | None = None, schedule_at: str | None = None,
                       schedule_interval_seconds: int | None = None, schedule_cron: str | None = None,
                       schedule_enabled: bool | None = None, clear_schedule: bool = False,
-                      pre_check_command: str | None = None, pre_check_timeout: int | None = None,
                       swarm: bool | None = None, report_to: str | None = None,
                       report_only_on: str | None = None, done_when: str | None = None) -> ToolOutcome:
-    """Change an existing task's title, description, steps, schedule, pre-check or swarm mode. Only the fields you pass change.
+    """Change an existing task's title, description, steps, schedule or swarm mode. Only the fields you pass change.
     steps replaces all steps. Setting one of schedule_at / schedule_interval_seconds / schedule_cron replaces
     the schedule; schedule_enabled alone pauses or resumes it; clear_schedule removes it.
-    pre_check_command sets a zero-token gate command run before scheduled fires (exit 0 runs, non-zero skips;
-    an empty string removes it). pre_check_timeout bounds it in seconds (1 to 120, default 30).
     report_to (person, creator or both) and report_only_on (always, failure or changed) change who hears
     when a run ends; creator only works on a task an agent created. done_when replaces what a finished
     result must have (an empty string removes it)."""
@@ -427,18 +405,12 @@ async def update_task(task_ref: str, title: str | None = None, description: str 
     if schedule_interval_seconds is not None and (
             isinstance(schedule_interval_seconds, bool) or not isinstance(schedule_interval_seconds, int)):
         return ToolOutcome.failure('invalid_schedule', 'schedule_interval_seconds must be an integer')
-    if pre_check_command is not None and not isinstance(pre_check_command, str):
-        return ToolOutcome.failure('invalid_schedule', 'pre_check_command must be a string')
-    if pre_check_timeout is not None and (
-            isinstance(pre_check_timeout, bool) or not isinstance(pre_check_timeout, int)):
-        return ToolOutcome.failure('invalid_schedule', 'pre_check_timeout must be an integer')
     if title is not None and not title.strip():
         return ToolOutcome.failure('invalid_task', 'Task title cannot be empty')
     if description is not None and not description.strip():
         return ToolOutcome.failure('invalid_task', 'Task description cannot be empty')
     new_type = bool(schedule_at or schedule_interval_seconds or schedule_cron)
-    normalized_pre_check = normalize_pre_check_command(pre_check_command) if pre_check_command is not None else None
-    if clear_schedule and (new_type or schedule_enabled or normalized_pre_check):
+    if clear_schedule and (new_type or schedule_enabled):
         return ToolOutcome.failure('invalid_schedule', 'clear_schedule cannot be combined with a new schedule')
     from cognitrix.tasks import reports
     reason = reports.validate_report_fields(report_to, report_only_on)
@@ -446,16 +418,9 @@ async def update_task(task_ref: str, title: str | None = None, description: str 
         return ToolOutcome.failure('invalid_task', reason)
     if not (title is not None or description is not None or steps is not None or new_type
             or schedule_enabled is not None or clear_schedule or swarm is not None
-            or pre_check_command is not None or pre_check_timeout is not None
             or report_to is not None or report_only_on is not None or done_when is not None):
         return ToolOutcome.failure('nothing_to_update', 'Pass at least one field to change')
     ctx = current_execution_context()
-    if normalized_pre_check and (ctx.api_key_id or ctx.read_only):
-        return ToolOutcome.failure(
-            'authorization_denied',
-            'API keys and read-only turns cannot configure pre_check_command; configure it while signed in.',
-            denied=True,
-        )
     try:
         task = await _task(task_ref)
         was_enabled = bool(task.schedule_enabled)
@@ -478,14 +443,9 @@ async def update_task(task_ref: str, title: str | None = None, description: str 
             task.done_when = done_when.strip()[:4000] or None
 
         schedule_touched = new_type or clear_schedule or schedule_enabled is not None
-        pre_check_touched = pre_check_command is not None or pre_check_timeout is not None
         if clear_schedule:
             task.schedule_at = task.schedule_interval = task.schedule_cron = None
             task.schedule_enabled = False
-            task.pre_check_command = None
-            task.pre_check_timeout = None
-            task.pre_check_last_status = None
-            task.pre_check_last_skipped_at = None
         elif new_type:
             task.schedule_at = normalize_schedule_at(schedule_at) if schedule_at else None
             task.schedule_interval = schedule_interval_seconds
@@ -496,17 +456,7 @@ async def update_task(task_ref: str, title: str | None = None, description: str 
                 return ToolOutcome.failure('invalid_schedule', 'Task has no schedule to enable')
             task.schedule_enabled = schedule_enabled
 
-        if pre_check_command is not None and not clear_schedule:
-            if normalized_pre_check != normalize_pre_check_command(getattr(task, 'pre_check_command', None)):
-                task.pre_check_last_status = None
-                task.pre_check_last_skipped_at = None
-            task.pre_check_command = normalized_pre_check
-            if normalized_pre_check is None and pre_check_timeout is None:
-                task.pre_check_timeout = None
-        if pre_check_timeout is not None and not clear_schedule:
-            task.pre_check_timeout = pre_check_timeout
-
-        if schedule_touched or pre_check_touched:
+        if schedule_touched:
             # A new schedule, or turning one back on, is checked as if just set:
             # a one-off time in the past is rejected instead of firing at once.
             reason = validate_schedule(task, respecified=new_type or (bool(schedule_enabled) and not was_enabled))
@@ -762,7 +712,9 @@ async def list_tasks(status: str | None = None, search: str | None = None, limit
             continue
         total += 1
         if len(lines) < limit:
+            pre_check = '; pre-check configured' if getattr(task, 'pre_check_command', None) else ''
             lines.append(f'- {task.title} (id {task.id}): {state}; schedule: {_schedule_text(task)}'
+                         + pre_check
                          + ('' if task.owner_id else '; shared'))
     if not lines:
         return ToolOutcome.success('No matching tasks.' if (wanted or words) else 'There are no tasks yet.')

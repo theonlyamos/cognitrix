@@ -144,13 +144,16 @@ async def _upsert(fields: dict[str, Any]) -> None:
 
 async def record(session) -> None:
     """Write or refresh the row for a saved session. Never raises."""
-    if getattr(session, 'id', None) and not (getattr(session, 'chat', None) or []):
+    if getattr(session, 'id', None):
         try:
             from cognitrix.sessions import compaction
 
-            await compaction.invalidate_compaction(str(session.id))
+            if not (getattr(session, 'chat', None) or []):
+                await compaction.invalidate_compaction(str(session.id))
+            else:
+                await compaction.reconcile_saved_compaction(session)
         except Exception:
-            logger.debug('Could not drop compaction for cleared chat %s', getattr(session, 'id', None), exc_info=True)
+            logger.debug('Could not reconcile compaction for saved chat %s', getattr(session, 'id', None), exc_info=True)
     try:
         if not getattr(session, 'id', None):
             return

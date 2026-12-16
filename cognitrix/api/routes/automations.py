@@ -114,11 +114,16 @@ class PreCheckBody(BaseModel):
 @automations_api.put('/tasks/{task_id}/pre-check')
 async def save_pre_check(task_id: str, body: PreCheckBody, ctx: AuthContext = Depends(get_auth_context)):
     """Configure or clear a task's zero-token pre-check command (tasks/scheduler.py)."""
-    from cognitrix.tasks.scheduler import normalize_pre_check_command, validate_pre_check
+    from cognitrix.tasks.scheduler import normalize_pre_check_command, validate_pre_check_policy
 
+    if ctx.api_key is not None:
+        raise HTTPException(
+            status_code=403,
+            detail='API keys cannot configure pre_check_command. Configure it while signed in.',
+        )
     task = await _require_task_edit(await _visible_task(task_id), ctx)
     command = normalize_pre_check_command(body.pre_check_command)
-    reason = validate_pre_check(command, body.pre_check_timeout)
+    reason = await validate_pre_check_policy(task, command, body.pre_check_timeout)
     if reason:
         raise HTTPException(status_code=422, detail=reason)
     timeout = body.pre_check_timeout if command is not None else None

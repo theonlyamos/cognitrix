@@ -2481,14 +2481,23 @@ async def respond(llm: Any, messages: list[dict[str, Any]], effort: str = '') ->
 
 # --- isolated background summarization (no tools, no workspace) ---------------
 
-BACKGROUND_SUMMARY_HARNESSES = frozenset({'claude-code', 'codex', 'opencode'})
-"""CLIs that can safely run a headless, isolated, no-tools background summary
+# Codex CLI (`codex exec`) has no verified flag disabling built-in tools/shell
+# (`--sandbox read-only` still permits reading host files like ~/.ssh or .env),
+# so Codex is intentionally excluded here and falls back to the API summarizer.
+BACKGROUND_SUMMARY_HARNESSES = frozenset({'claude-code', 'opencode'})
+"""CLIs that support a verified strict tool-free headless background summary
 for CLI-only users when no separate API key is configured."""
 
 
 def can_background_summarize(provider: str | None) -> tuple[bool, str]:
     """(usable, program_or_reason) for isolated CLI background summarization."""
     key = (provider or '').strip().lower()
+    if key == 'codex':
+        return (
+            False,
+            'Codex CLI has no verified tool-free mode for untrusted chat compaction; '
+            'falling back to the API summarizer.',
+        )
     if key not in BACKGROUND_SUMMARY_HARNESSES:
         return False, f'{key or "This provider"} does not support background CLI summarization.'
     from cognitrix.tools.utils import HostProcessMode, signed_in_host_process_mode
@@ -2504,10 +2513,20 @@ def can_background_summarize(provider: str | None) -> tuple[bool, str]:
 
 def build_background_summary_command(
     key: str, program: str, *, model: str, cwd: str,
-) -> tuple[list[str], dict[str, str]]:
+) -> tuple[list[str], dict[str, str]] | None:
     """Build a strictly isolated, non-interactive, no-tools CLI command for
-    background history compaction. Always reads its prompt from stdin and runs
-    inside an empty throwaway ``cwd`` with no MCP bridge and no session write."""
+    background history compaction, or ``None`` when the harness cannot be made
+    strictly tool-free (e.g. Codex CLI).
+
+    Always reads its prompt from stdin and runs inside an empty throwaway
+    ``cwd`` with no MCP bridge, no user/project settings hooks, and no session
+    persistence.
+    """
+    if key == 'codex':
+        # `codex exec --sandbox read-only -c approval_policy=never` still lets
+        # Codex invoke shell/read tools against host files; return None so
+        # compaction falls back to the API summarizer.
+        return None
     if key == 'claude-code':
         argv = [
             program, '-p',
@@ -2516,26 +2535,13 @@ def build_background_summary_command(
             '--permission-mode', 'plan',
             '--tools', '',
             '--strict-mcp-config',
+            '--setting-sources', '',
             '--no-session-persistence',
             '--disable-slash-commands',
         ]
         if model:
             argv += ['--model', model]
         return argv, {}
-    if key == 'codex':
-        argv = [
-            program, 'exec',
-            '--json',
-            '--skip-git-repo-check',
-            '--sandbox', 'read-only',
-            '--ephemeral',
-            '--color', 'never',
-            '-c', 'approval_policy=never',
-            '-C', cwd,
-        ]
-        if model:
-            argv += ['-m', model]
-        return argv + ['-'], {}
     if key == 'opencode':
         config = {
             'permission': {
@@ -2581,13 +2587,16 @@ async def background_summarize(
     prompt: list[dict[str, Any]],
     *,
     timeout: float = 300.0,
-) -> str:
-    """Run a one-shot, isolated, no-tools summarization on Codex, Claude Code,
-    or OpenCode.
+) -> str | None:
+    """Run a one-shot, isolated, strictly tool-free summarization on supported
+    CLIs (Claude Code, OpenCode).
 
-    Runs in an empty temp directory with read-only/no-tools flags, no session
-    persistence, no workspace access, and kills the full process tree on
-    timeout or task cancellation. Returns the summary text or ``''`` on failure.
+    Returns ``None`` without spawning when the provider has no verified
+    tool-free mode (such as Codex CLI) or cannot run locally, so compaction
+    cleanly falls back to the API summarizer. Runs in an empty temp directory
+    with no-tools/no-settings flags, no session persistence, no workspace
+    access, and non-blocking process/tempdir cleanup on completion, timeout, or
+    cancellation.
     """
     from cognitrix import usage as usage_log
     from cognitrix.providers.base import record_usage
@@ -2597,14 +2606,14 @@ async def background_summarize(
     ok, program_or_why = can_background_summarize(key)
     if not ok:
         logger.warning('Background CLI compaction unavailable: %s', program_or_why)
-        return ''
+        return None
     program = program_or_why
     harness = HARNESSES[key]
     model = str(getattr(llm, 'model', '') or '').strip()
     if model in ('default', 'auto'):
         model = ''
 
-    tmp_dir = tempfile.mkdtemp(prefix=f'cognitrix-compact-{key}-')
+    tmp_dir = await asyncio.to_thread(tempfile.mkdtemp, prefix=f'cognitrix-compact-{key}-')
     try:
         os.chmod(tmp_dir, 0o700)
     except OSError:
@@ -2612,7 +2621,11 @@ async def background_summarize(
 
     proc: subprocess.Popen | None = None
     try:
-        argv, env_extra = build_background_summary_command(key, program, model=model, cwd=tmp_dir)
+        built = build_background_summary_command(key, program, model=model, cwd=tmp_dir)
+        if built is None:
+            logger.warning('Background CLI compaction disabled for %s: no tool-free mode', harness.label)
+            return None
+        argv, env_extra = built
         stdin_text = _background_summary_stdin(prompt)
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue()
@@ -2695,11 +2708,13 @@ async def background_summarize(
         logger.exception('Background CLI compaction (%s) failed', harness.label)
         return ''
     finally:
-        if proc is not None:
-            proc.detached = True  # type: ignore[attr-defined]
-            _stop(proc)
-            try:
-                proc.wait(timeout=2)
-            except Exception:
-                pass
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        try:
+            if proc is not None:
+                proc.detached = True  # type: ignore[attr-defined]
+                await asyncio.to_thread(_stop, proc)
+                try:
+                    await asyncio.to_thread(proc.wait, 2)
+                except Exception:
+                    pass
+        finally:
+            await asyncio.to_thread(shutil.rmtree, tmp_dir, ignore_errors=True)
