@@ -460,6 +460,23 @@ async def _voice(user_key: str) -> tuple[str, str, str]:
     return provider, model, api_key
 
 
+async def _allow_local_download(user_key: str) -> bool:
+    from cognitrix.agents import access as agent_access
+    from cognitrix.models.user import User
+
+    key = str(user_key or '').strip()
+    user = None
+    if key and key != 'local':
+        try:
+            user = await User.get(key)
+        except Exception:
+            return False
+    try:
+        return bool(await agent_access.is_admin(user))
+    except ValueError:
+        return False
+
+
 async def process(meeting_id: str, source: Path | None) -> None:
     """Transcribe ``source`` (or reuse the saved transcript) and write the notes."""
     row = await MeetingNote.get(meeting_id)
@@ -470,6 +487,7 @@ async def process(meeting_id: str, source: Path | None) -> None:
         transcript = row.transcript
         if source is not None:
             provider, model, api_key = await _voice(row.user_id)
+            allow_local_download = await _allow_local_download(row.user_id)
             await _set(meeting_id, status=TRANSCRIBING, progress='reading the recording', error='')
             pieces = await prepare(source, workdir)
             texts: list[str] = []
@@ -482,7 +500,8 @@ async def process(meeting_id: str, source: Path | None) -> None:
                 # voice-input cap for compressed audio doesn't apply here.
                 text = await transcribe(audio, mime=mime, provider=provider, model=model,
                                         api_key=api_key, language=row.language or None,
-                                        compressed_cap=MAX_AUDIO_BYTES)
+                                        compressed_cap=MAX_AUDIO_BYTES,
+                                        allow_local_download=allow_local_download)
                 if text:
                     texts.append(text)
             transcript = '\n\n'.join(texts)[:MAX_TRANSCRIPT_CHARS]

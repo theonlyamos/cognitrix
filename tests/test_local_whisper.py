@@ -552,3 +552,239 @@ async def test_non_admin_cannot_trigger_local_whisper_downloads_in_multi_user_mo
     assert (models_dir / 'small' / 'model.bin').is_file()
     res = await audio.create_transcription(_Request(_wav(1)), 'en', member_ctx)
     assert res == {'text': 'member ok', 'provider': 'local', 'model': 'small'}
+
+
+async def test_default_transcribe_blocks_uncached_local_whisper_download(monkeypatch):
+    init_calls: list[dict] = []
+
+    class FakeWhisperModel:
+        def __init__(self, source, **kwargs):
+            init_calls.append({'source': source, **kwargs})
+            if kwargs.get('local_files_only') and not Path(str(source)).is_dir():
+                raise FileNotFoundError(f'missing local model {source}')
+
+        def transcribe(self, audio_path, **kwargs):
+            return [SimpleNamespace(text='explicit opt-in ok')], None
+
+    monkeypatch.setitem(sys.modules, 'faster_whisper', SimpleNamespace(WhisperModel=FakeWhisperModel))
+
+    # Default transcribe() must NOT attempt a network download when the model is uncached.
+    with pytest.raises(transcription.TranscriptionError) as exc:
+        await transcription.transcribe(_wav(1), mime='audio/wav', provider='local', model='base', api_key='')
+    assert exc.value.status_code == 400
+    assert 'not downloaded' in str(exc.value).lower()
+    assert len(init_calls) == 1
+    assert init_calls[0]['local_files_only'] is True
+
+    # Health check uses the safe default and must also not trigger downloads.
+    from cognitrix import health
+
+    health_result = await health._speech_to_text('local')
+    assert health_result.status == health.FAIL
+    assert 'not downloaded' in health_result.detail.lower()
+    assert all(call['local_files_only'] is True for call in init_calls)
+
+    # Explicit allow_local_download=True opts in to downloading an uncached model.
+    text = await transcription.transcribe(
+        _wav(1), mime='audio/wav', provider='local', model='base', api_key='', allow_local_download=True,
+    )
+    assert text == 'explicit opt-in ok'
+    assert any(call['local_files_only'] is False for call in init_calls)
+
+
+async def test_meeting_notes_process_gates_local_whisper_download_by_admin_role(db, tmp_path, monkeypatch):
+    from cognitrix.api.routes import audio
+    from cognitrix.meetings import notes as meeting_notes
+    from cognitrix.models import User
+
+    network_loads: list[str] = []
+
+    class FakeWhisperModel:
+        def __init__(self, source, **kwargs):
+            if kwargs.get('local_files_only'):
+                if not Path(str(source)).is_dir():
+                    raise FileNotFoundError(f'missing local model {source}')
+            else:
+                network_loads.append(str(source))
+                out = Path(kwargs['download_root']) / str(source)
+                out.mkdir(parents=True, exist_ok=True)
+                (out / 'model.bin').write_bytes(b'ct2-bytes')
+
+        def transcribe(self, audio_path, **kwargs):
+            return [SimpleNamespace(text='We decided to ship local Whisper support on Friday with full test coverage.')], None
+
+    monkeypatch.setitem(sys.modules, 'faster_whisper', SimpleNamespace(WhisperModel=FakeWhisperModel))
+    monkeypatch.setattr(meeting_notes, 'ffmpeg_path', lambda: '')
+
+    async def fake_llm(messages, stream=False):
+        return SimpleNamespace(
+            error=None,
+            llm_response='## Summary\nShipped local Whisper.\n\n## Decisions\n- Ship on Friday.\n\n## Action items\nNone recorded.\n\n## Discussion\nLocal Whisper rollout.',
+        )
+
+    async def fake_agent_llm(_user_key, _agent_id):
+        return SimpleNamespace(id='agent-1', name='Ada', llm=fake_llm)
+
+    monkeypatch.setattr(meeting_notes, '_agent_llm', fake_agent_llm)
+
+    admin = User(name='Admin', email='admin@example.com', password='x' * 20, role='admin')
+    await admin.save()
+    admin = await User.find_one({'email': 'admin@example.com'})
+
+    member = User(name='Member', email='member@example.com', password='x' * 20, role='member')
+    await member.save()
+    member = await User.find_one({'email': 'member@example.com'})
+
+    await audio.update_voice_settings(audio.VoiceSettingsUpdate(provider='local', model='small'), _ctx(member))
+    await audio.update_voice_settings(audio.VoiceSettingsUpdate(provider='local', model='small'), _ctx(admin))
+
+    # Non-admin meeting upload cannot trigger an uncached local Whisper download.
+    member_row = meeting_notes.MeetingNote(user_id=str(member.id), title='Member Sync', filename='member.wav')
+    await member_row.save()
+    member_src = tmp_path / 'member.wav'
+    member_src.write_bytes(_wav(1))
+    await meeting_notes.process(str(member_row.id), member_src)
+    member_done = await meeting_notes.MeetingNote.get(member_row.id)
+    assert member_done.status == meeting_notes.FAILED
+    assert 'not downloaded' in member_done.error.lower()
+    assert network_loads == []
+
+    # Admin meeting upload IS allowed to trigger the download and completes cleanly.
+    admin_row = meeting_notes.MeetingNote(user_id=str(admin.id), title='Admin Sync', filename='admin.wav')
+    await admin_row.save()
+    admin_src = tmp_path / 'admin.wav'
+    admin_src.write_bytes(_wav(1))
+    await meeting_notes.process(str(admin_row.id), admin_src)
+    admin_done = await meeting_notes.MeetingNote.get(admin_row.id)
+    assert admin_done.status == meeting_notes.DONE
+    assert admin_done.error == ''
+    assert network_loads == ['small']
+
+
+async def test_live_call_transcribe_gates_local_whisper_download_by_admin_role(db, tmp_path, monkeypatch):
+    from cognitrix.meetings import extras, live
+    from cognitrix.meetings import notes as meeting_notes
+    from cognitrix.models import User
+
+    network_loads: list[str] = []
+
+    class FakeWhisperModel:
+        def __init__(self, source, **kwargs):
+            if kwargs.get('local_files_only'):
+                if not Path(str(source)).is_dir():
+                    raise FileNotFoundError(f'missing local model {source}')
+            else:
+                network_loads.append(str(source))
+
+        def transcribe(self, audio_path, **kwargs):
+            return [SimpleNamespace(text='live local words')], None
+
+    monkeypatch.setitem(sys.modules, 'faster_whisper', SimpleNamespace(WhisperModel=FakeWhisperModel))
+    monkeypatch.setattr(live, 'TRANSCRIBE_TRIES', 1)
+    monkeypatch.setattr(live, 'TRANSCRIBE_BACKOFF_S', ())
+    monkeypatch.setattr(meeting_notes, 'storage_dir', lambda: tmp_path)
+
+    admin = User(name='Admin', email='admin@example.com', password='x' * 20, role='admin')
+    await admin.save()
+    admin = await User.find_one({'email': 'admin@example.com'})
+
+    member = User(name='Member', email='member@example.com', password='x' * 20, role='member')
+    await member.save()
+    member = await User.find_one({'email': 'member@example.com'})
+
+    async def make_call(user_id: str, *, use_owner_gate: bool):
+        row = meeting_notes.MeetingNote(
+            user_id=user_id, kind='live', platform='meet', bot_name='Ada', status='live',
+            url='https://meet.google.com/abc-defg-hij',
+        )
+        await row.save()
+        row = await meeting_notes.MeetingNote.get(row.id)
+        item = live.Live(str(row.id))
+        agent = SimpleNamespace(id='a1', name='Ada', llm=None, knowledge=[])
+        settings = await extras.settings_for(user_id)
+        if use_owner_gate:
+            allow = await meeting_notes._allow_local_download(row.user_id)
+            return live._Call(item, row, SimpleNamespace(), agent, 'Sam', ('local', 'small', ''), settings, [], allow_local_download=allow)
+        return live._Call(item, row, SimpleNamespace(), agent, 'Sam', ('local', 'small', ''), settings, [])
+
+    # Direct _Call construction without allow_local_download defaults safely to False.
+    direct_call = await make_call(str(admin.id), use_owner_gate=False)
+    assert direct_call.allow_local_download is False
+    assert await direct_call._transcribe(_wav(1)) is None
+    assert network_loads == []
+
+    # Multi-user non-admin cannot trigger download via live._Call._transcribe.
+    member_call = await make_call(str(member.id), use_owner_gate=True)
+    assert member_call.allow_local_download is False
+    assert await member_call._transcribe(_wav(1)) is None
+    assert network_loads == []
+
+    # Multi-user admin CAN trigger download via live._Call._transcribe.
+    admin_call = await make_call(str(admin.id), use_owner_gate=True)
+    assert admin_call.allow_local_download is True
+    assert await admin_call._transcribe(_wav(1)) == 'live local words'
+    assert network_loads == ['small']
+
+
+async def test_single_user_and_local_meeting_owner_can_download_local_whisper(db, tmp_path, monkeypatch):
+    from cognitrix.meetings import extras, live
+    from cognitrix.meetings import notes as meeting_notes
+
+    network_loads: list[str] = []
+
+    class FakeWhisperModel:
+        def __init__(self, source, **kwargs):
+            if kwargs.get('local_files_only'):
+                if not Path(str(source)).is_dir():
+                    raise FileNotFoundError(f'missing local model {source}')
+            else:
+                network_loads.append(str(source))
+
+        def transcribe(self, audio_path, **kwargs):
+            return [SimpleNamespace(text='single user local whisper works nicely for meetings.')], None
+
+    monkeypatch.setitem(sys.modules, 'faster_whisper', SimpleNamespace(WhisperModel=FakeWhisperModel))
+    monkeypatch.setattr(live, 'TRANSCRIBE_TRIES', 1)
+    monkeypatch.setattr(live, 'TRANSCRIBE_BACKOFF_S', ())
+    monkeypatch.setattr(meeting_notes, 'storage_dir', lambda: tmp_path)
+
+    # With no user accounts in DB (local/unauthenticated install), 'local' and '' are permitted.
+    assert await meeting_notes._allow_local_download('local') is True
+    assert await meeting_notes._allow_local_download('') is True
+
+    row = meeting_notes.MeetingNote(
+        user_id='local', kind='live', platform='meet', bot_name='Ada', status='live',
+        url='https://meet.google.com/abc-defg-hij',
+    )
+    await row.save()
+    row = await meeting_notes.MeetingNote.get(row.id)
+    local_call = live._Call(
+        live.Live(str(row.id)), row, SimpleNamespace(), SimpleNamespace(id='a1', name='Ada', llm=None, knowledge=[]),
+        'Sam', ('local', 'tiny', ''), await extras.settings_for('local'), [],
+        allow_local_download=await meeting_notes._allow_local_download(row.user_id),
+    )
+    assert local_call.allow_local_download is True
+    assert await local_call._transcribe(_wav(1)) == 'single user local whisper works nicely for meetings.'
+    assert network_loads == ['tiny']
+
+    # Single user account (first user, no explicit role) is admin and allowed; unknown/local keys fail closed once accounts exist.
+    transcription.clear_local_model_cache()
+    ada = await _user('Ada', 'ada@example.com')
+    assert await meeting_notes._allow_local_download(str(ada.id)) is True
+    assert await meeting_notes._allow_local_download('local') is False
+    assert await meeting_notes._allow_local_download('deleted-user-id') is False
+
+    ada_row = meeting_notes.MeetingNote(
+        user_id=str(ada.id), kind='live', platform='meet', bot_name='Ada', status='live',
+        url='https://meet.google.com/abc-defg-hij',
+    )
+    await ada_row.save()
+    ada_row = await meeting_notes.MeetingNote.get(ada_row.id)
+    ada_call = live._Call(
+        live.Live(str(ada_row.id)), ada_row, SimpleNamespace(), SimpleNamespace(id='a1', name='Ada', llm=None, knowledge=[]),
+        'Sam', ('local', 'base', ''), await extras.settings_for(str(ada.id)), [],
+        allow_local_download=await meeting_notes._allow_local_download(ada_row.user_id),
+    )
+    assert ada_call.allow_local_download is True
+    assert await ada_call._transcribe(_wav(1)) == 'single user local whisper works nicely for meetings.'
+    assert network_loads == ['tiny', 'base']

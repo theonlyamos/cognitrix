@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import io
 import shutil
@@ -721,3 +722,103 @@ async def test_user_active_byte_budget_and_disk_free_space_bounds(upload_env, mo
             json={'filename': 'c.bin', 'total_bytes': 10, 'chunk_size': 10},
         )
         assert no_space.status_code == 507
+
+
+async def test_committed_unwritten_bytes_accounted_in_free_disk_space_check(upload_env, monkeypatch):
+    _ada, ada_headers = await _make_user_and_headers('Ada', 'ada@example.com')
+    _bob, bob_headers = await _make_user_and_headers('Bob', 'bob@example.com')
+    monkeypatch.setattr(chunked_uploads, 'MIN_FREE_DISK_BYTES', 100)
+
+    free_bytes = 250
+    monkeypatch.setattr(
+        shutil,
+        'disk_usage',
+        lambda _path: shutil._ntuple_diskusage(1000, 1000 - free_bytes, free_bytes),
+    )
+    app = _build_app()
+
+    async with _client(app) as client:
+        # Session 1 commits 100 unwritten bytes (100 + 100 min = 200 <= 250 free).
+        s1 = await client.post(
+            '/api/v1/uploads/sessions',
+            headers=ada_headers,
+            json={'filename': 'first.bin', 'total_bytes': 100, 'chunk_size': 50},
+        )
+        assert s1.status_code == 201
+        uid1 = s1.json()['upload_id']
+
+        # Session 2 asks for 60 bytes: 60 + 100 committed + 100 min = 260 > 250 -> 507.
+        s2_blocked = await client.post(
+            '/api/v1/uploads/sessions',
+            headers=bob_headers,
+            json={'filename': 'second.bin', 'total_bytes': 60, 'chunk_size': 60},
+        )
+        assert s2_blocked.status_code == 507
+
+        # Writing 50 bytes of Session 1 reduces its unwritten commitment to 50 and free disk to 200.
+        put0 = await client.put(
+            f'/api/v1/uploads/sessions/{uid1}/chunks/0',
+            headers=ada_headers,
+            content=b'x' * 50,
+        )
+        assert put0.status_code == 200
+        free_bytes = 200
+
+        # 60 + 50 committed unwritten + 100 min = 210 > 200 -> still 507.
+        s2_still_blocked = await client.post(
+            '/api/v1/uploads/sessions',
+            headers=bob_headers,
+            json={'filename': 'second.bin', 'total_bytes': 60, 'chunk_size': 60},
+        )
+        assert s2_still_blocked.status_code == 507
+
+        # 50 + 50 committed unwritten + 100 min = 200 <= 200 -> succeeds.
+        s3 = await client.post(
+            '/api/v1/uploads/sessions',
+            headers=bob_headers,
+            json={'filename': 'fits.bin', 'total_bytes': 50, 'chunk_size': 50},
+        )
+        assert s3.status_code == 201
+
+        # Deleting Session 1 frees its remaining unwritten commitment and disk space.
+        assert (await client.delete(f'/api/v1/uploads/sessions/{uid1}', headers=ada_headers)).status_code == 200
+        free_bytes = 250
+        # 60 + 50 (from s3) + 100 min = 210 <= 250 -> now succeeds.
+        s2_ok = await client.post(
+            '/api/v1/uploads/sessions',
+            headers=bob_headers,
+            json={'filename': 'second.bin', 'total_bytes': 60, 'chunk_size': 60},
+        )
+        assert s2_ok.status_code == 201
+
+
+async def test_write_chunk_enospc_returns_507_without_recording_chunk(upload_env, monkeypatch):
+    _ada, headers = await _make_user_and_headers()
+    app = _build_app()
+
+    async with _client(app) as client:
+        created = await client.post(
+            '/api/v1/uploads/sessions',
+            headers=headers,
+            json={'filename': 'diskfull.bin', 'total_bytes': 10, 'chunk_size': 5},
+        )
+        assert created.status_code == 201
+        uid = created.json()['upload_id']
+
+        def fail_enospc(_path, _offset, _data):
+            raise OSError(errno.ENOSPC, 'No space left on device')
+
+        monkeypatch.setattr(chunked_uploads, '_write_at_offset', fail_enospc)
+
+        res = await client.put(
+            f'/api/v1/uploads/sessions/{uid}/chunks/0',
+            headers={**headers, 'X-Chunk-SHA256': _sha256(b'12345')},
+            content=b'12345',
+        )
+        assert res.status_code == 507
+        assert 'storage space' in res.json()['detail'].lower()
+
+        status = await client.get(f'/api/v1/uploads/sessions/{uid}', headers=headers)
+        assert status.status_code == 200
+        assert status.json()['received_chunks'] == []
+        assert status.json()['received_bytes'] == 0

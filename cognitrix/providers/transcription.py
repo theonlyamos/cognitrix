@@ -825,7 +825,7 @@ def _transcribe_faster_whisper_sync(
     language: str | None,
     hints: str,
     *,
-    allow_download: bool = True,
+    allow_download: bool = False,
 ) -> str:
     root = local_whisper_models_dir()
     model = _load_faster_whisper_model(size, root, allow_download=allow_download)
@@ -945,7 +945,7 @@ async def _local_whisper(
     language: str | None,
     hints: str = '',
     *,
-    allow_download: bool = True,
+    allow_download: bool = False,
 ) -> str:
     size = _normalize_local_model(model)
     if _whisper_cpp_configured_raw():
@@ -971,7 +971,7 @@ async def transcribe(
     language: str | None = None,
     hints: list[str] | None = None,
     compressed_cap: int = MAX_COMPRESSED_AUDIO_BYTES,
-    allow_local_download: bool = True,
+    allow_local_download: bool = False,
 ) -> str:
     """Turn a recording into text with ``provider``. Raises TranscriptionError."""
     mime = _normalize_mime(mime)
@@ -1000,7 +1000,7 @@ async def transcribe_speakers(audio: bytes, *, mime: str, provider: str, model: 
 async def _run(audio: bytes, *, mime: str, provider: str, model: str, api_key: str, language: str | None,
                hints: list[str] | None, speakers: bool = False,
                compressed_cap: int = MAX_COMPRESSED_AUDIO_BYTES,
-               allow_local_download: bool = True) -> str:
+               allow_local_download: bool = False) -> str:
     mime = _normalize_mime(mime)
     if provider not in VOICE_PROVIDERS:
         raise TranscriptionError(f"Unknown voice provider '{provider}'.", 400)

@@ -282,6 +282,15 @@ def _user_active_usage(user_key: str) -> tuple[int, int]:
     return count, reserved
 
 
+def _committed_unwritten_bytes() -> int:
+    """Return committed-but-unwritten bytes across active sessions (caller holds _REGISTRY_LOCK)."""
+    return sum(
+        max(0, s.total_bytes - s.received_bytes)
+        for s in _SESSIONS.values()
+        if s.status != 'deleted'
+    )
+
+
 def _check_free_disk_space(root: Path, required_bytes: int) -> None:
     probe = root
     while not probe.exists() and probe.parent != probe:
@@ -329,6 +338,29 @@ async def sweep_stale_chunked_uploads(now: float | None = None) -> int:
     return removed_sessions + disk_removed
 
 
+def _register_session_or_reject(session: ChunkedUploadSession, *, root: Path) -> HTTPException | None:
+    """Atomically re-check quotas and free disk space under ``_REGISTRY_LOCK`` before registering."""
+    with _REGISTRY_LOCK:
+        user_count, user_bytes = _user_active_usage(session.user_key)
+        if len(_SESSIONS) >= MAX_ACTIVE_SESSIONS_GLOBAL:
+            return HTTPException(status_code=503, detail='Too many active uploads. Try again shortly.')
+        if user_count >= MAX_ACTIVE_SESSIONS_PER_USER:
+            return HTTPException(
+                status_code=429, detail='Too many uploads in progress. Finish or cancel one first.'
+            )
+        if user_bytes + session.total_bytes > MAX_ACTIVE_BYTES_PER_USER:
+            return HTTPException(
+                status_code=429,
+                detail='Active upload byte budget exceeded. Finish or cancel an upload first.',
+            )
+        try:
+            _check_free_disk_space(root, session.total_bytes + _committed_unwritten_bytes())
+        except HTTPException as exc:
+            return exc
+        _SESSIONS[session.upload_id] = session
+        return None
+
+
 async def create_session(
     *,
     user_key: str,
@@ -369,9 +401,10 @@ async def create_session(
                 status_code=429,
                 detail='Active upload byte budget exceeded. Finish or cancel an upload first.',
             )
+        committed_bytes = _committed_unwritten_bytes()
 
     root = _uploads_root()
-    await asyncio.to_thread(_check_free_disk_space, root, total_bytes)
+    await asyncio.to_thread(_check_free_disk_space, root, total_bytes + committed_bytes)
 
     upload_id = uuid4().hex
     session_dir = root / f'u_{upload_id}'
@@ -386,7 +419,15 @@ async def create_session(
         'total_bytes': total_bytes,
         'chunk_size': chosen_chunk,
     }
-    await asyncio.to_thread(_create_session_files, session_dir, payload_path, meta)
+    try:
+        await asyncio.to_thread(_create_session_files, session_dir, payload_path, meta)
+    except OSError as exc:
+        await asyncio.to_thread(_remove_session_dir, session_dir)
+        logger.warning('Could not create upload session files for %s: %s', upload_id, exc)
+        raise HTTPException(
+            status_code=507,
+            detail='Insufficient storage space for upload.',
+        ) from exc
 
     session = ChunkedUploadSession(
         upload_id=upload_id,
@@ -402,22 +443,7 @@ async def create_session(
         expires_at=expires_at,
         expected_sha256=normalized_sha,
     )
-    rejection: HTTPException | None = None
-    with _REGISTRY_LOCK:
-        user_count, user_bytes = _user_active_usage(user_key)
-        if len(_SESSIONS) >= MAX_ACTIVE_SESSIONS_GLOBAL:
-            rejection = HTTPException(status_code=503, detail='Too many active uploads. Try again shortly.')
-        elif user_count >= MAX_ACTIVE_SESSIONS_PER_USER:
-            rejection = HTTPException(
-                status_code=429, detail='Too many uploads in progress. Finish or cancel one first.'
-            )
-        elif user_bytes + total_bytes > MAX_ACTIVE_BYTES_PER_USER:
-            rejection = HTTPException(
-                status_code=429,
-                detail='Active upload byte budget exceeded. Finish or cancel an upload first.',
-            )
-        else:
-            _SESSIONS[upload_id] = session
+    rejection = await asyncio.to_thread(_register_session_or_reject, session, root=root)
     if rejection is not None:
         await asyncio.to_thread(_remove_session_dir, session_dir)
         raise rejection
@@ -513,6 +539,12 @@ async def write_chunk(
             await asyncio.to_thread(_write_at_offset, session.payload_path, offset, data)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail='Upload session not found.') from exc
+        except OSError as exc:
+            logger.warning('Chunk write failed for upload %s: %s', session.upload_id, exc)
+            raise HTTPException(
+                status_code=507,
+                detail='Insufficient storage space for upload.',
+            ) from exc
         with _REGISTRY_LOCK:
             if _SESSIONS.get(session.upload_id) is not session or session.status != 'uploading':
                 raise HTTPException(status_code=404, detail='Upload session not found.')

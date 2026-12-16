@@ -79,7 +79,9 @@ async def listen() -> str:
     problem = ''
     for provider, key in providers:  # out of credit or down: try the next one
         try:
-            return (await transcribe(audio, mime='audio/wav', provider=provider, model='', api_key=key)).strip()
+            return (await transcribe(
+                audio, mime='audio/wav', provider=provider, model='', api_key=key, allow_local_download=True,
+            )).strip()
         except TranscriptionError as exc:
             problem = str(exc)
     raise VoiceUnavailable(problem or "Couldn't turn the recording into text.")
