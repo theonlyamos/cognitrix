@@ -1,5 +1,6 @@
 import asyncio
 import os
+import sys
 from contextlib import asynccontextmanager
 
 import aiofiles
@@ -21,6 +22,8 @@ from .health import task_runtime_health
 from .routes import api_router
 from .routes.base import API_PREFIX
 from .routes.openai_compat import openai_api
+
+_MCP_SHUTDOWN_TIMEOUT = 10.0
 
 
 @asynccontextmanager
@@ -256,6 +259,21 @@ async def lifespan(app: FastAPI):
         try:
             from ..agent_email.service import stop_email
             await stop_email()
+        except BaseException as exc:
+            cleanup_errors.append(exc)
+        try:
+            # Check sys.modules so shutdown never triggers a lazy import of the
+            # MCP SDK when MCP was unused in this process.
+            mcp_client_mod = sys.modules.get('cognitrix.mcp.client')
+            mcp_client = getattr(mcp_client_mod, '_dynamic_client', None) if mcp_client_mod is not None else None
+            if mcp_client is not None:
+                try:
+                    await asyncio.wait_for(mcp_client.disconnect_all(), timeout=_MCP_SHUTDOWN_TIMEOUT)
+                except TimeoutError:
+                    import logging
+                    logging.getLogger('cognitrix.log').warning(
+                        'Timed out waiting for MCP connections to close during shutdown'
+                    )
         except BaseException as exc:
             cleanup_errors.append(exc)
         tasks = tuple(task for task in (scheduler, recovery, app_sleeper, knowledge_refresher, chat_resumer, held_sender, worker_rest)

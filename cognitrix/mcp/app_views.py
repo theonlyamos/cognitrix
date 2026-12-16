@@ -241,6 +241,88 @@ class ViewError(Exception):
 
 
 _html_cache: dict[tuple[str, str], tuple[float, str, dict[str, Any]]] = {}
+_MAX_ACTIVE_SCREENS = 64
+_MAX_SCREEN_VERSIONS = 2048
+_screen_versions: dict[tuple[str, str], int] = {}
+_active_screens: dict[tuple[str, str], set[tuple[str, str, str]]] = {}
+
+
+def _bump_screen_version(key: tuple[str, str]) -> int:
+    ver = _screen_versions.get(key, 0) + 1
+    if key not in _screen_versions:
+        while len(_screen_versions) >= _MAX_SCREEN_VERSIONS:
+            _screen_versions.pop(next(iter(_screen_versions)))
+    _screen_versions[key] = ver
+    return ver
+
+
+def screen_version(server_id: str, uri: str) -> int:
+    """Monotonic counter bumped whenever ``(server_id, uri)`` is invalidated."""
+    return _screen_versions.get((str(server_id), str(uri)), 0)
+
+
+def _track_active_screen(key: tuple[str, str], view: AppView) -> None:
+    if not view.session_id:
+        return
+    active = _active_screens.setdefault(key, set())
+    entry = (str(view.owner_id), str(view.session_id), str(view.id))
+    if entry not in active:
+        while len(active) >= _MAX_ACTIVE_SCREENS:
+            active.pop()
+        active.add(entry)
+
+
+def _emit_screen_refresh(server_id: str, uri: str, ver: int) -> None:
+    entries = list(_active_screens.get((server_id, uri)) or ())
+    if not entries:
+        return
+    try:
+        from cognitrix.sessions import runs
+    except Exception:
+        return
+    for owner_id, session_id, view_id in entries:
+        try:
+            run = runs.get_run(owner_id, session_id)
+            if run is not None and run.running:
+                run.record({
+                    'type': 'app_view_refresh',
+                    'view_id': view_id,
+                    'server_id': server_id,
+                    'resource_uri': uri,
+                    'screen_version': ver,
+                })
+        except Exception:
+            logger.debug('Could not signal screen refresh for view %s', view_id, exc_info=True)
+
+
+def invalidate_screen(server_id: str, uri: str | None = None) -> int:
+    """Evict cached HTML for ``(server_id, uri)`` (or all entries for ``server_id``
+    when ``uri`` is None), bump ``_screen_versions`` and notify active chat runs.
+
+    Returns the number of cache entries evicted.
+    """
+    sid = str(server_id)
+    if uri is not None:
+        uri_str = str(uri)
+        key = (sid, uri_str)
+        known = key in _html_cache or key in _active_screens or key in _screen_versions
+        if not known and not uri_str.startswith('ui://'):
+            return 0
+        evicted = 1 if _html_cache.pop(key, None) is not None else 0
+        ver = _bump_screen_version(key)
+        _emit_screen_refresh(sid, uri_str, ver)
+        return evicted
+
+    cached_keys = [k for k in list(_html_cache) if k[0] == sid]
+    for key in cached_keys:
+        _html_cache.pop(key, None)
+    affected: set[tuple[str, str]] = set(cached_keys)
+    affected.update(k for k in list(_active_screens) if k[0] == sid)
+    affected.update(k for k in list(_screen_versions) if k[0] == sid)
+    for key in affected:
+        ver = _bump_screen_version(key)
+        _emit_screen_refresh(sid, key[1], ver)
+    return len(cached_keys)
 
 
 async def connection_for(view: AppView) -> tuple[Any, Any]:
@@ -284,9 +366,10 @@ def _resource_parts(result: Any) -> tuple[str, dict[str, Any]]:
 
 async def screen(view: AppView) -> tuple[str, dict[str, Any]]:
     """The screen's HTML and its ``_meta.ui`` (csp, permissions, prefersBorder)."""
-    key = (view.server_id, view.resource_uri)
+    key = (str(view.server_id), str(view.resource_uri))
     cached = _html_cache.get(key)
     if cached and time.monotonic() - cached[0] < HTML_CACHE_SECONDS:
+        _track_active_screen(key, view)
         return cached[1], cached[2]
     client, config = await connection_for(view)
     result = await client.read_resource(config.key, view.resource_uri)
@@ -296,6 +379,13 @@ async def screen(view: AppView) -> tuple[str, dict[str, Any]]:
     if len(html.encode('utf-8', 'replace')) > MAX_HTML_BYTES:
         raise ViewError('This screen is too large to show.', 413)
     _html_cache[key] = (time.monotonic(), html, ui)
+    _track_active_screen(key, view)
+    sub = getattr(client, 'subscribe_resource', None)
+    if callable(sub):
+        try:
+            await sub(config.key, view.resource_uri)
+        except Exception:
+            logger.debug('Could not subscribe to resource %s on %s', view.resource_uri, config.key, exc_info=True)
     return html, ui
 
 

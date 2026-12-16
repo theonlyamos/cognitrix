@@ -3,11 +3,18 @@ Dynamic MCP client for connecting to multiple server types.
 Handles STDIO, SSE, and HTTP MCP server connections.
 """
 
+from __future__ import annotations
+
 import asyncio
+import inspect
 import logging
 import platform
 import shutil
-from contextlib import AsyncExitStack
+import time
+import warnings
+from collections import deque
+from collections.abc import Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 from cognitrix.common.lazy import lazy_module
@@ -21,16 +28,40 @@ from cognitrix.mcp.status import update_connection_status
 # app starts: most chats never connect to one.
 httpx2 = lazy_module('httpx2')
 _mcp = lazy_module('mcp')
+_mcp_client = lazy_module('mcp.client')
 _mcp_sse = lazy_module('mcp.client.sse')
 _mcp_stdio = lazy_module('mcp.client.stdio')
 _mcp_http = lazy_module('mcp.client.streamable_http')
+_mcp_subs = lazy_module('mcp.client.subscriptions')
 _mcp_httpx = lazy_module('mcp.shared._httpx_utils')
+_mcp_exc = lazy_module('mcp.shared.exceptions')
 
 logger = logging.getLogger('cognitrix.log')
 
 # A hung/slow MCP server must not wedge the agent turn (and the shared event
 # loop) forever. Cap every server call.
 DEFAULT_MCP_TIMEOUT = 30
+
+# Protocol era threshold: 2026-07-28 replaces initialize + resources/subscribe
+# with stateless server/discover + explicit subscriptions/listen streams.
+MODERN_PROTOCOL_VERSION = '2026-07-28'
+EVENTS_EXTENSION = 'io.modelcontextprotocol/events'
+
+# Ephemeral subscriptions/listen limits and serverless-aware backoff knobs.
+MAX_RESOURCE_SUBSCRIPTIONS = 64
+LISTEN_ACK_TIMEOUT = 5.0
+LISTEN_QUICK_DROP_SECONDS = 10.0
+LISTEN_MAX_QUICK_DROPS = 3
+LISTEN_REOPEN_WINDOW_SECONDS = 3600.0
+LISTEN_MAX_REOPENS_PER_WINDOW = 5
+LISTEN_BACKOFF_INITIAL = 1.0
+LISTEN_BACKOFF_MAX = 60.0
+LISTEN_SERVERLESS_BACKOFF = (60.0, 120.0, 300.0)
+
+
+def _is_modern_version(version: str | None) -> bool:
+    """True when the negotiated MCP protocol version is 2026-07-28 or newer."""
+    return isinstance(version, str) and version >= MODERN_PROTOCOL_VERSION
 
 
 def connect_timeout(server_config: MCPServerConfig) -> float:
@@ -57,6 +88,44 @@ class _Owner:
         self.task: asyncio.Task | None = None
 
 
+class _ListenBackoff:
+    """Serverless-aware drop/reopen tracking for one server's listen loop."""
+
+    __slots__ = ('consecutive_quick_drops', 'reopen_times', 'normal_failures', 'serverless_level')
+
+    def __init__(self) -> None:
+        self.consecutive_quick_drops: int = 0
+        self.reopen_times: deque[float] = deque()
+        self.normal_failures: int = 0
+        self.serverless_level: int = 0
+
+    def record_drop(self, duration: float, now: float) -> float:
+        """Record a stream ending after ``duration`` seconds and return the delay before retrying."""
+        cutoff = now - LISTEN_REOPEN_WINDOW_SECONDS
+        while self.reopen_times and self.reopen_times[0] < cutoff:
+            self.reopen_times.popleft()
+        self.reopen_times.append(now)
+
+        if duration < LISTEN_QUICK_DROP_SECONDS:
+            self.consecutive_quick_drops += 1
+        else:
+            self.consecutive_quick_drops = 0
+            self.normal_failures = 0
+            self.serverless_level = 0
+
+        if (
+            self.consecutive_quick_drops >= LISTEN_MAX_QUICK_DROPS
+            or len(self.reopen_times) >= LISTEN_MAX_REOPENS_PER_WINDOW
+        ):
+            idx = min(self.serverless_level, len(LISTEN_SERVERLESS_BACKOFF) - 1)
+            self.serverless_level += 1
+            return LISTEN_SERVERLESS_BACKOFF[idx]
+
+        delay = min(LISTEN_BACKOFF_INITIAL * (2 ** self.normal_failures), LISTEN_BACKOFF_MAX)
+        self.normal_failures += 1
+        return delay
+
+
 def read_timeout(config: Any) -> float | None:
     """Longest wait for the next message from a remote server; None for no limit.
 
@@ -81,11 +150,29 @@ def _looks_stopped(error: BaseException) -> bool:
         return True
     return 'connection closed' in str(error).lower()
 
+
 # Tell servers this client can show their screens (MCP Apps). Servers only
 # attach UI to tools for clients that say so.
 UI_EXTENSION = 'io.modelcontextprotocol/ui'
 UI_MIME_TYPE = 'text/html;profile=mcp-app'
 CLIENT_EXTENSIONS = {UI_EXTENSION: {'mimeTypes': [UI_MIME_TYPE]}}
+
+
+def _build_client_extensions() -> list[Any]:
+    """Build mcp v2 ClientExtension objects advertising CLIENT_EXTENSIONS."""
+    return [_mcp_client.advertise(identifier, dict(settings)) for identifier, settings in CLIENT_EXTENSIONS.items()]
+
+
+def _dump_capabilities(caps: Any) -> dict[str, Any]:
+    if caps is None:
+        return {}
+    if isinstance(caps, dict):
+        return dict(caps)
+    dump = getattr(caps, 'model_dump', None)
+    if callable(dump):
+        data = dump(by_alias=True, exclude_none=True)
+        return data if isinstance(data, dict) else {}
+    return {}
 
 
 def tool_ui(meta: Any) -> dict[str, Any] | None:
@@ -107,13 +194,30 @@ def tool_ui(meta: Any) -> dict[str, Any] | None:
         return {'resource_uri': '', 'visibility': visibility} if 'visibility' in ui else None
     return {'resource_uri': uri, 'visibility': visibility}
 
+
+async def _invoke_callbacks(callbacks: list[Callable[..., Any]], *args: Any) -> None:
+    for cb in list(callbacks):
+        try:
+            result = cb(*args)
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            logger.debug('MCP notification callback failed', exc_info=True)
+
+
 class DynamicMCPClient:
     """Dynamic MCP client that can connect to multiple server types"""
 
     def __init__(self):
-        self.sessions: dict[str, Any] = {}  # server name -> mcp.ClientSession
+        self.clients: dict[str, Any] = {}   # connection key -> mcp.client.Client
+        self.sessions: dict[str, Any] = {}  # connection key -> mcp.ClientSession
         self.exit_stacks: dict[str, AsyncExitStack] = {}
         self.connections: dict[str, Any] = {}
+        # connection key -> negotiated MCP protocol version and server capabilities
+        self.protocol_versions: dict[str, str] = {}
+        self.capabilities: dict[str, dict[str, Any]] = {}
+        # connection key -> monotonic counter bumped on tools/list_changed
+        self.tools_version: dict[str, int] = {}
         # connection key -> tool name -> MCP tool annotations (readOnlyHint,
         # destructiveHint, ...), filled by list_tools.
         self.tool_annotations: dict[str, dict[str, dict[str, Any]]] = {}
@@ -129,6 +233,13 @@ class DynamicMCPClient:
         self._owners: dict[str, _Owner] = {}
         # connection key -> how many times its settings changed (see settings_changed).
         self._revisions: dict[str, int] = {}
+        # Ephemeral notification state (2026-07-28 subscriptions/listen + legacy subscriptions)
+        self._resource_subscriptions: dict[str, set[str]] = {}
+        self._listen_tasks: dict[str, asyncio.Task] = {}
+        self._listen_backoff: dict[str, _ListenBackoff] = {}
+        self._listen_unsupported: set[str] = set()
+        self._tools_changed_callbacks: list[Callable[[str], Any]] = []
+        self._resource_updated_callbacks: list[Callable[[str, str], Any]] = []
 
     def revision(self, server_name: str) -> int:
         """A number that changes each time the server's settings do."""
@@ -142,6 +253,318 @@ class DynamicMCPClient:
         start from settings that are no longer the saved ones.
         """
         self._revisions[server_name] = self.revision(server_name) + 1
+
+    def get_capabilities(self, server_name: str) -> dict[str, Any]:
+        """Return negotiated server capabilities dict for ``server_name``, or empty dict."""
+        return dict(self.capabilities.get(server_name) or {})
+
+    def get_protocol_version(self, server_name: str) -> str | None:
+        """Return negotiated MCP protocol version for ``server_name``, or None."""
+        return self.protocol_versions.get(server_name)
+
+    def supports_events_extension(self, server_name: str) -> bool:
+        """True when the server advertised SEP-3415 ``io.modelcontextprotocol/events``."""
+        caps = self.capabilities.get(server_name) or {}
+        extensions = caps.get('extensions')
+        return isinstance(extensions, dict) and EVENTS_EXTENSION in extensions and extensions[EVENTS_EXTENSION] is not None
+
+    def get_tools_version(self, server_name: str) -> int:
+        """Monotonic counter bumped whenever ``server_name`` emits ``tools/list_changed``."""
+        return self.tools_version.get(server_name, 0)
+
+    def on_tools_changed(self, callback: Callable[[str], Any]) -> Callable[[], None]:
+        """Register a listener invoked with ``(server_name,)`` on ``tools/list_changed``."""
+        self._tools_changed_callbacks.append(callback)
+
+        def _unsubscribe() -> None:
+            try:
+                self._tools_changed_callbacks.remove(callback)
+            except ValueError:
+                pass
+
+        return _unsubscribe
+
+    def on_resource_updated(self, callback: Callable[[str, str], Any]) -> Callable[[], None]:
+        """Register a listener invoked with ``(server_name, uri)`` on ``resources/updated``."""
+        self._resource_updated_callbacks.append(callback)
+
+        def _unsubscribe() -> None:
+            try:
+                self._resource_updated_callbacks.remove(callback)
+            except ValueError:
+                pass
+
+        return _unsubscribe
+
+    def _make_message_handler(self, key: str) -> Callable[[Any], Any]:
+        """Legacy (pre-2026-07-28) server notification handler passed to mcp.client.Client."""
+        async def _handler(message: Any) -> None:
+            try:
+                if isinstance(message, Exception):
+                    return
+                root = getattr(message, 'root', message)
+                method = getattr(root, 'method', None)
+                if method == 'notifications/tools/list_changed':
+                    await self._handle_tools_list_changed(key)
+                elif method == 'notifications/resources/updated':
+                    params = getattr(root, 'params', None)
+                    uri = getattr(params, 'uri', None)
+                    if uri is not None:
+                        await self._handle_resource_updated(key, str(uri))
+            except Exception:
+                logger.debug('Error handling legacy MCP notification for %s', key, exc_info=True)
+
+        return _handler
+
+    async def _handle_tools_list_changed(self, server_name: str) -> None:
+        """Invalidate cached tool metadata and dynamic wrappers for ``server_name``."""
+        self.tool_annotations.pop(server_name, None)
+        self.tool_ui.pop(server_name, None)
+        self.tools_version[server_name] = self.tools_version.get(server_name, 0) + 1
+        config = (self.connections.get(server_name) or {}).get('config')
+        display_name = getattr(config, 'name', None)
+        try:
+            from cognitrix.mcp.tools import remove_server_tools
+            remove_server_tools(server_name, display_name=display_name)
+        except Exception:
+            logger.debug('Could not clear dynamic MCP tools for %s', server_name, exc_info=True)
+        await _invoke_callbacks(self._tools_changed_callbacks, server_name)
+
+    async def _handle_resource_updated(self, server_name: str, uri: str) -> None:
+        """Invalidate cached MCP App screens for ``(server_name, uri)`` and notify listeners."""
+        try:
+            from cognitrix.mcp import app_views
+            invalidate = getattr(app_views, 'invalidate_screen', None)
+            if callable(invalidate):
+                invalidate(server_name, uri)
+        except Exception:
+            logger.debug('Could not invalidate MCP App screen %s on %s', uri, server_name, exc_info=True)
+        await _invoke_callbacks(self._resource_updated_callbacks, server_name, uri)
+
+    def _wants_tools_listen(self, server_name: str) -> bool:
+        caps = self.capabilities.get(server_name) or {}
+        tools_cap = caps.get('tools')
+        return isinstance(tools_cap, dict) and bool(tools_cap.get('listChanged'))
+
+    async def _stop_listen_task(self, server_name: str) -> None:
+        """Cancel and await any running ``subscriptions/listen`` task for ``server_name``."""
+        task = self._listen_tasks.pop(server_name, None)
+        if task is None or task.done():
+            return
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is not None and task.get_loop() is not running_loop:
+            if not task.get_loop().is_closed():
+                task.get_loop().call_soon_threadsafe(task.cancel)
+            return
+        task.cancel()
+        if task is not asyncio.current_task():
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+            except (asyncio.CancelledError, TimeoutError, Exception):
+                pass
+
+    async def _start_listen(
+        self, server_name: str, client: Any, *, wait_acked: bool = False,
+    ) -> bool:
+        """Start (or restart) the 2026-07-28 ``subscriptions/listen`` task if needed."""
+        await self._stop_listen_task(server_name)
+        if server_name in self._listen_unsupported:
+            return False
+        if self.clients.get(server_name) is not client:
+            return False
+        if not _is_modern_version(self.protocol_versions.get(server_name)):
+            return False
+        want_tools = self._wants_tools_listen(server_name)
+        uris = sorted(self._resource_subscriptions.get(server_name) or ())
+        if not want_tools and not uris:
+            return False
+
+        acked = asyncio.Event()
+        ack_result = {'ok': False}
+        task = asyncio.create_task(
+            self._listen_loop(server_name, client, want_tools, uris, acked, ack_result),
+            name=f'mcp-listen:{server_name}',
+        )
+        self._listen_tasks[server_name] = task
+        if not wait_acked:
+            return True
+        try:
+            await asyncio.wait_for(acked.wait(), timeout=min(float(DEFAULT_MCP_TIMEOUT), LISTEN_ACK_TIMEOUT))
+            return bool(ack_result['ok'])
+        except TimeoutError:
+            return False
+
+    async def _listen_loop(
+        self,
+        server_name: str,
+        client: Any,
+        want_tools: bool,
+        uris: list[str],
+        acked: asyncio.Event,
+        ack_result: dict[str, bool],
+    ) -> None:
+        """Keep a 2026-07-28 ``subscriptions/listen`` stream open with serverless-aware backoff."""
+        backoff = self._listen_backoff.setdefault(server_name, _ListenBackoff())
+        reconnected = False
+        try:
+            while self.clients.get(server_name) is client:
+                started_at = time.monotonic()
+                opened_ok = False
+                try:
+                    async with client.listen(
+                        tools_list_changed=want_tools,
+                        resource_subscriptions=uris,
+                    ) as sub:
+                        opened_ok = True
+                        ack_result['ok'] = True
+                        acked.set()
+                        if reconnected and want_tools:
+                            # subscriptions/listen has no replay: refetch tools after reconnect.
+                            await self._handle_tools_list_changed(server_name)
+                        reconnected = True
+                        async for event in sub:
+                            if isinstance(event, _mcp_subs.ToolsListChanged):
+                                await self._handle_tools_list_changed(server_name)
+                            elif isinstance(event, _mcp_subs.ResourceUpdated):
+                                await self._handle_resource_updated(server_name, event.uri)
+                except asyncio.CancelledError:
+                    raise
+                except _mcp_subs.ListenNotSupportedError:
+                    self._listen_unsupported.add(server_name)
+                    logger.debug('Server %s does not support subscriptions/listen', server_name)
+                    return
+                except _mcp_exc.MCPError as exc:
+                    if getattr(exc, 'code', None) in (-32601, -32602):
+                        self._listen_unsupported.add(server_name)
+                        logger.debug('Server %s rejected subscriptions/listen (%s); disabling', server_name, exc.code)
+                        return
+                    logger.debug('MCP error on listen stream for %s: %r', server_name, exc)
+                except _mcp_subs.SubscriptionLost as exc:
+                    logger.debug('Listen stream lost for %s: %r', server_name, exc)
+                except Exception as exc:
+                    logger.debug('Unexpected error on listen stream for %s: %r', server_name, exc)
+                    if _looks_stopped(exc) and self.clients.get(server_name) is not client:
+                        return
+                finally:
+                    if not acked.is_set():
+                        acked.set()
+
+                if self.clients.get(server_name) is not client:
+                    return
+
+                now = time.monotonic()
+                duration = now - started_at if opened_ok else 0.0
+                delay = backoff.record_drop(duration, now)
+                if (
+                    backoff.consecutive_quick_drops >= LISTEN_MAX_QUICK_DROPS
+                    or len(backoff.reopen_times) >= LISTEN_MAX_REOPENS_PER_WINDOW
+                ):
+                    logger.warning(
+                        'MCP listen stream for %s dropped repeatedly (quick_drops=%d, reopens_1h=%d); '
+                        'backing off %.0fs',
+                        server_name,
+                        backoff.consecutive_quick_drops,
+                        len(backoff.reopen_times),
+                        delay,
+                    )
+                await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if not acked.is_set():
+                acked.set()
+            if self._listen_tasks.get(server_name) is asyncio.current_task():
+                self._listen_tasks.pop(server_name, None)
+
+    async def subscribe_resource(self, server_name: str, uri: str) -> bool:
+        """Subscribe to ``notifications/resources/updated`` for ``uri`` on ``server_name``.
+
+        On 2026-07-28 servers, updates the desired resource URI set and restarts
+        ``subscriptions/listen``. On legacy servers, calls ``resources/subscribe``
+        when the server declares ``resources.subscribe``.
+        """
+        uri = str(uri)
+        if not uri or server_name not in self.sessions:
+            return False
+
+        client = self.clients.get(server_name)
+        version = self.protocol_versions.get(server_name)
+
+        if client is not None and _is_modern_version(version):
+            if server_name in self._listen_unsupported:
+                return False
+            subs = self._resource_subscriptions.setdefault(server_name, set())
+            if uri in subs:
+                existing = self._listen_tasks.get(server_name)
+                if existing is not None and not existing.done():
+                    return True
+            else:
+                if len(subs) >= MAX_RESOURCE_SUBSCRIPTIONS:
+                    subs.pop()
+                subs.add(uri)
+            return await self._start_listen(server_name, client, wait_acked=True)
+
+        # Legacy (< 2026-07-28) path
+        caps = self.capabilities.get(server_name) or {}
+        res_cap = caps.get('resources')
+        if not (isinstance(res_cap, dict) and res_cap.get('subscribe')):
+            return False
+        subs = self._resource_subscriptions.setdefault(server_name, set())
+        if uri in subs:
+            return True
+        if len(subs) >= MAX_RESOURCE_SUBSCRIPTIONS:
+            subs.pop()
+        session = self.sessions.get(server_name)
+        sub_fn = getattr(session, 'subscribe_resource', None)
+        if not callable(sub_fn):
+            return False
+        try:
+            with warnings.catch_warnings():
+                dep_cls = getattr(_mcp_exc, 'MCPDeprecationWarning', None)
+                if isinstance(dep_cls, type) and issubclass(dep_cls, Warning):
+                    warnings.simplefilter('ignore', dep_cls)
+                await asyncio.wait_for(sub_fn(uri), timeout=DEFAULT_MCP_TIMEOUT)
+            subs.add(uri)
+            return True
+        except Exception as exc:
+            logger.debug('Legacy subscribe_resource failed for %s on %s: %r', uri, server_name, exc)
+            return False
+
+    async def unsubscribe_resource(self, server_name: str, uri: str) -> bool:
+        """Unsubscribe from ``notifications/resources/updated`` for ``uri`` on ``server_name``."""
+        uri = str(uri)
+        subs = self._resource_subscriptions.get(server_name)
+        if not subs or uri not in subs:
+            return False
+        subs.discard(uri)
+
+        client = self.clients.get(server_name)
+        version = self.protocol_versions.get(server_name)
+        if client is not None and _is_modern_version(version):
+            want_tools = self._wants_tools_listen(server_name)
+            if want_tools or subs:
+                await self._start_listen(server_name, client, wait_acked=True)
+            else:
+                await self._stop_listen_task(server_name)
+            return True
+
+        session = self.sessions.get(server_name)
+        unsub_fn = getattr(session, 'unsubscribe_resource', None)
+        if not callable(unsub_fn):
+            return True
+        try:
+            with warnings.catch_warnings():
+                dep_cls = getattr(_mcp_exc, 'MCPDeprecationWarning', None)
+                if isinstance(dep_cls, type) and issubclass(dep_cls, Warning):
+                    warnings.simplefilter('ignore', dep_cls)
+                await asyncio.wait_for(unsub_fn(uri), timeout=DEFAULT_MCP_TIMEOUT)
+            return True
+        except Exception as exc:
+            logger.debug('Legacy unsubscribe_resource failed for %s on %s: %r', uri, server_name, exc)
+            return False
 
     async def connect_to_server(self, server_config: MCPServerConfig, *, revision: int | None = None) -> bool:
         """Connect to an MCP server based on its configuration.
@@ -225,12 +648,20 @@ class DynamicMCPClient:
             if opened is not None:
                 if self._owners.get(key) is owner and not owner.closing.is_set():
                     # Still the connection that was asked for: make it the live one.
-                    session, details = opened
+                    client, details = opened
                     self.exit_stacks[key] = stack
-                    self.sessions[key] = session
+                    self.clients[key] = client
+                    self.sessions[key] = client.session
                     self.connections[key] = details
+                    self.protocol_versions[key] = str(client.protocol_version)
+                    self.capabilities[key] = _dump_capabilities(client.server_capabilities)
                     success = True
-                    logger.info(f"Connected to {details['type'].upper()} MCP server: {server_config.name}")
+                    logger.info(
+                        "Connected to %s MCP server: %s (protocol %s)",
+                        details['type'].upper(), server_config.name, self.protocol_versions[key],
+                    )
+                    if _is_modern_version(self.protocol_versions[key]) and self._wants_tools_listen(key):
+                        await self._start_listen(key, client, wait_acked=False)
                 else:
                     # The server was edited, turned off or removed while this
                     # was connecting. It must not become the live connection
@@ -306,6 +737,14 @@ class DynamicMCPClient:
                 cwd=server_config.working_directory or None,
             )
 
+            captured: dict[str, Any] = {}
+
+            @asynccontextmanager
+            async def _stdio_transport():
+                async with _mcp_stdio.stdio_client(server_params) as streams:
+                    captured['streams'] = streams
+                    yield streams
+
             # Start the server, open the session and run the handshake under a
             # timeout — a broken/hung server must not block the event loop.
             # Use asyncio.timeout (NOT wait_for): wait_for runs its coroutine in a
@@ -315,16 +754,20 @@ class DynamicMCPClient:
             # task and raise "cancel scope in a different task". asyncio.timeout
             # cancels the current task, keeping enter and exit on the same task.
             async with asyncio.timeout(connect_timeout(server_config)):
-                stdio_transport = await exit_stack.enter_async_context(
-                    _mcp_stdio.stdio_client(server_params)
+                client = await exit_stack.enter_async_context(
+                    _mcp_client.Client(
+                        _stdio_transport(),
+                        mode='auto',
+                        extensions=_build_client_extensions(),
+                        message_handler=self._make_message_handler(server_config.key),
+                        cache=None,
+                    )
                 )
-                read_stream, write_stream = stdio_transport
-                session = await exit_stack.enter_async_context(
-                    _mcp.ClientSession(read_stream, write_stream, extensions=CLIENT_EXTENSIONS)
-                )
-                await session.initialize()
 
-            return session, {'type': 'stdio', 'config': server_config, 'streams': (read_stream, write_stream)}
+            details: dict[str, Any] = {'type': 'stdio', 'config': server_config}
+            if 'streams' in captured:
+                details['streams'] = captured['streams']
+            return client, details
 
         except BaseException as e:
             return await self._connect_failed(server_config, 'STDIO', e, exit_stack)
@@ -371,20 +814,22 @@ class DynamicMCPClient:
             async with asyncio.timeout(connect_timeout(server_config)):
                 # The SDK's own limits (5 seconds to connect, 5 minutes between
                 # messages) would otherwise undercut the server's settings.
-                sse_transport = await exit_stack.enter_async_context(
-                    _mcp_sse.sse_client(
-                        url=server_config.url, headers=server_config.headers or None,
-                        timeout=connect_timeout(server_config),
-                        sse_read_timeout=read_timeout(server_config) or 86400.0,
+                transport = _mcp_sse.sse_client(
+                    url=server_config.url, headers=server_config.headers or None,
+                    timeout=connect_timeout(server_config),
+                    sse_read_timeout=read_timeout(server_config) or 86400.0,
+                )
+                client = await exit_stack.enter_async_context(
+                    _mcp_client.Client(
+                        transport,
+                        mode='legacy',
+                        extensions=_build_client_extensions(),
+                        message_handler=self._make_message_handler(server_config.key),
+                        cache=None,
                     )
                 )
-                read_stream, write_stream = sse_transport
-                session = await exit_stack.enter_async_context(
-                    _mcp.ClientSession(read_stream, write_stream, extensions=CLIENT_EXTENSIONS)
-                )
-                await session.initialize()
 
-            return session, {'type': 'sse', 'config': server_config, 'url': server_config.url}
+            return client, {'type': 'sse', 'config': server_config, 'url': server_config.url}
 
         except BaseException as e:
             return await self._connect_failed(server_config, 'SSE', e, exit_stack)
@@ -413,15 +858,18 @@ class DynamicMCPClient:
                         connect_timeout(server_config), read=read_timeout(server_config),
                     ))
                 )
-                read_stream, write_stream = await exit_stack.enter_async_context(
-                    _mcp_http.streamable_http_client(server_config.url, http_client=http_client)
+                transport = _mcp_http.streamable_http_client(server_config.url, http_client=http_client)
+                client = await exit_stack.enter_async_context(
+                    _mcp_client.Client(
+                        transport,
+                        mode='auto',
+                        extensions=_build_client_extensions(),
+                        message_handler=self._make_message_handler(server_config.key),
+                        cache=None,
+                    )
                 )
-                session = await exit_stack.enter_async_context(
-                    _mcp.ClientSession(read_stream, write_stream, extensions=CLIENT_EXTENSIONS)
-                )
-                await session.initialize()
 
-            return session, {'type': 'http', 'config': server_config, 'url': server_config.url, 'headers': headers}
+            return client, {'type': 'http', 'config': server_config, 'url': server_config.url, 'headers': headers}
 
         except BaseException as e:
             return await self._connect_failed(server_config, 'HTTP', e, exit_stack)
@@ -431,10 +879,17 @@ class DynamicMCPClient:
         # Forget the session before waiting on the close. A call still waiting
         # on this server fails while it closes; it then finds its session is no
         # longer the current one and must not start the server again.
+        self.clients.pop(server_name, None)
         self.sessions.pop(server_name, None)
         self.connections.pop(server_name, None)
+        self.protocol_versions.pop(server_name, None)
+        self.capabilities.pop(server_name, None)
         self.tool_annotations.pop(server_name, None)
         self.tool_ui.pop(server_name, None)
+        self._resource_subscriptions.pop(server_name, None)
+        self._listen_backoff.pop(server_name, None)
+        self._listen_unsupported.discard(server_name)
+        await self._stop_listen_task(server_name)
         ok = True
         owner = self._owners.pop(server_name, None)
         if owner is not None and not owner.task.done() and owner.task.get_loop() is not asyncio.get_running_loop():
@@ -465,7 +920,7 @@ class DynamicMCPClient:
 
     async def disconnect_all(self):
         """Disconnect from all servers"""
-        server_names = list({*self.sessions.keys(), *self._owners.keys()})
+        server_names = list({*self.sessions.keys(), *self.clients.keys(), *self._owners.keys(), *self._listen_tasks.keys()})
         for server_name in server_names:
             await self.disconnect_from_server(server_name)
 
@@ -495,8 +950,9 @@ class DynamicMCPClient:
             return None
 
         session = self.sessions[server_name]
+        target = self.clients.get(server_name) or session
         try:
-            response = await asyncio.wait_for(session.list_tools(), timeout=DEFAULT_MCP_TIMEOUT)
+            response = await asyncio.wait_for(target.list_tools(), timeout=DEFAULT_MCP_TIMEOUT)
             tools = []
             annotations: dict[str, dict[str, Any]] = {}
             screens: dict[str, dict[str, Any]] = {}
@@ -537,6 +993,7 @@ class DynamicMCPClient:
             return None
 
         session = self.sessions[server_name]
+        target = self.clients.get(server_name) or session
         config = (self.connections.get(server_name) or {}).get('config')
         try:
             # A call may run as long as any other tool call (the setting, 15
@@ -547,7 +1004,7 @@ class DynamicMCPClient:
             # The server's own limit (Advanced settings) wins over the app-wide one.
             limit = float(getattr(config, 'tool_timeout', None) or 0) or tool_timeout_seconds()
             result = await asyncio.wait_for(
-                session.call_tool(tool_name, arguments), timeout=limit
+                target.call_tool(tool_name, arguments), timeout=limit
             )
             content = ToolContent(getattr(result, 'content', None) or [])
             content.result = result
@@ -620,8 +1077,8 @@ class DynamicMCPClient:
             return None
 
         try:
-            session = self.sessions[server_name]
-            response = await session.list_resources()
+            target = self.clients.get(server_name) or self.sessions[server_name]
+            response = await asyncio.wait_for(target.list_resources(), timeout=DEFAULT_MCP_TIMEOUT)
             return [resource.model_dump() for resource in response.resources]
         except Exception as e:
             logger.error(f"Error listing resources for server {server_name}: {e}")
@@ -633,8 +1090,9 @@ class DynamicMCPClient:
             logger.error(f"Not connected to server: {server_name}")
             return None
         try:
+            target = self.clients.get(server_name) or self.sessions[server_name]
             return await asyncio.wait_for(
-                self.sessions[server_name].read_resource(uri), timeout=DEFAULT_MCP_TIMEOUT
+                target.read_resource(uri), timeout=DEFAULT_MCP_TIMEOUT
             )
         except Exception as e:
             logger.error(f"Error reading resource {uri} on server {server_name}: {e}")
@@ -647,10 +1105,10 @@ class DynamicMCPClient:
             success = await temp_client.connect_to_server(server_config)
             if success:
                 # Try to list tools to verify the connection works
-                tools = await temp_client.list_tools(server_config.name)
+                tools = await temp_client.list_tools(server_config.key)
                 tool_count = len(tools) if tools else 0
 
-                await temp_client.disconnect_from_server(server_config.name)
+                await temp_client.disconnect_from_server(server_config.key)
 
                 return {
                     "success": True,
@@ -676,6 +1134,7 @@ class DynamicMCPClient:
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         await self.disconnect_all()
+
 
 class ToolContent(list):
     """A tool's content blocks, as callers always got them, carrying the
