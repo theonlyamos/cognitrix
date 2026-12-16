@@ -355,6 +355,32 @@ async def test_lifespan_records_non_timeout_mcp_disconnect_error(quiet_lifespan,
     assert 'warmup_stop' in events and 'quiet_stop' in events
 
 
+async def test_lifespan_disconnects_mcp_when_asyncio_module_is_stubbed(quiet_lifespan, monkeypatch):
+    main, events = quiet_lifespan
+    disconnected = []
+
+    class FakeMCPClient:
+        async def disconnect_all(self):
+            disconnected.append('called')
+
+    monkeypatch.setitem(sys.modules, 'cognitrix.mcp.client', SimpleNamespace(_dynamic_client=FakeMCPClient()))
+    monkeypatch.setattr(
+        main,
+        'asyncio',
+        SimpleNamespace(
+            CancelledError=asyncio.CancelledError,
+            create_task=asyncio.create_task,
+            gather=asyncio.gather,
+        ),
+    )
+
+    async with main.lifespan(main.app):
+        pass
+
+    assert disconnected == ['called']
+    assert 'warmup_stop' in events and 'quiet_stop' in events
+
+
 # ------------------------------------------------------------------ App views invalidation & signaling
 
 

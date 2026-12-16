@@ -267,8 +267,9 @@ async def lifespan(app: FastAPI):
             mcp_client_mod = sys.modules.get('cognitrix.mcp.client')
             mcp_client = getattr(mcp_client_mod, '_dynamic_client', None) if mcp_client_mod is not None else None
             if mcp_client is not None:
+                from asyncio import wait_for
                 try:
-                    await asyncio.wait_for(mcp_client.disconnect_all(), timeout=_MCP_SHUTDOWN_TIMEOUT)
+                    await wait_for(mcp_client.disconnect_all(), timeout=_MCP_SHUTDOWN_TIMEOUT)
                 except TimeoutError:
                     import logging
                     logging.getLogger('cognitrix.log').warning(
