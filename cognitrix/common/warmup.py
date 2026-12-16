@@ -42,7 +42,15 @@ OPTIONAL = (
 )
 
 # Loaded by name on first use as well, but too small to be worth doing ahead.
-ALSO_BY_NAME = ('PIL.ImageOps', 'mcp.shared._httpx_utils', 'regex', 'spake2', 'spake2.spake2')
+ALSO_BY_NAME = (
+    'PIL.ImageOps',
+    'mcp.client.subscriptions',
+    'mcp.shared._httpx_utils',
+    'mcp.shared.exceptions',
+    'regex',
+    'spake2',
+    'spake2.spake2',
+)
 
 _USED_FILE = 'warmup.json'
 # How often the list of libraries in use is checked for something new.

@@ -81,7 +81,8 @@ PROVIDER_ENDPOINTS = {
 # Microsoft may name granted Graph scopes with or without this prefix.
 _GRAPH_SCOPE_PREFIX = 'https://graph.microsoft.com/'
 
-MCP_PROTOCOL_VERSION = '2025-06-18'
+MCP_PROTOCOL_VERSION = '2026-07-28'
+LEGACY_MCP_PROTOCOL_VERSION = '2025-11-25'
 
 
 class SignInError(Exception):
@@ -187,15 +188,52 @@ async def _get_json(client: httpx.AsyncClient, url: str, *, allow_private: bool)
     return data if isinstance(data, dict) else None
 
 
+def _discover_body() -> dict[str, Any]:
+    return {'jsonrpc': '2.0', 'id': 1, 'method': 'server/discover', 'params': {}}
+
+
 def _initialize_body() -> dict[str, Any]:
     return {
         'jsonrpc': '2.0', 'id': 1, 'method': 'initialize',
         'params': {
-            'protocolVersion': MCP_PROTOCOL_VERSION,
+            'protocolVersion': LEGACY_MCP_PROTOCOL_VERSION,
             'capabilities': {},
             'clientInfo': {'name': 'Cognitrix', 'version': '1'},
         },
     }
+
+
+def _is_discover_rpc_error(payload: Any) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    error = payload.get('error')
+    return isinstance(error, dict) and error.get('code') in (-32600, -32601, -32602)
+
+
+def _discover_rejected(response: httpx.Response) -> bool:
+    """True when a legacy HTTP MCP server rejected ``server/discover``."""
+    if response.status_code in (400, 422):
+        return True
+    if response.status_code != 200:
+        return False
+    try:
+        return _is_discover_rpc_error(response.json())
+    except ValueError:
+        pass
+    content_type = (response.headers.get('content-type') or '').lower()
+    if 'text/event-stream' in content_type:
+        for line in response.text.splitlines():
+            if not line.startswith('data:'):
+                continue
+            raw = line[5:].strip()
+            if not raw:
+                continue
+            try:
+                if _is_discover_rpc_error(json.loads(raw)):
+                    return True
+            except ValueError:
+                continue
+    return False
 
 
 async def probe(
@@ -204,11 +242,12 @@ async def probe(
 ) -> httpx.Response | None:
     """Ask the server the way a connection would, and return the raw response (None if unreachable).
 
-    Streamable HTTP servers get an MCP ``initialize``. The older SSE servers
-    are asked to open their event stream (only the status and headers are
-    read): they answer the ``initialize`` POST with 404 or 405 whether or not
-    they want a sign-in. ``headers`` are the server's own (an API key, say),
-    sent along as a connection sends them.
+    Streamable HTTP servers get an MCP 2026-07-28 ``server/discover`` probe,
+    falling back to a legacy 2025-11-25 ``initialize`` POST if the server
+    rejects ``server/discover``. The older SSE servers are asked to open their
+    event stream (only the status and headers are read): they answer the POST
+    with 404 or 405 whether or not they want a sign-in. ``headers`` are the
+    server's own (an API key, say), sent along as a connection sends them.
     """
     sent = dict(headers or {})
     if token:
@@ -219,8 +258,23 @@ async def probe(
             if transport == 'sse':
                 async with client.stream('GET', url, headers={**sent, 'Accept': 'text/event-stream'}) as response:
                     return response
-            return await client.post(url, json=_initialize_body(), headers={
-                **sent, 'Accept': 'application/json, text/event-stream', 'Content-Type': 'application/json'})
+            base_headers = {
+                **sent,
+                'Accept': 'application/json, text/event-stream',
+                'Content-Type': 'application/json',
+            }
+            response = await client.post(
+                url,
+                json=_discover_body(),
+                headers={**base_headers, 'MCP-Protocol-Version': MCP_PROTOCOL_VERSION},
+            )
+            if _discover_rejected(response):
+                response = await client.post(
+                    url,
+                    json=_initialize_body(),
+                    headers={**base_headers, 'MCP-Protocol-Version': LEGACY_MCP_PROTOCOL_VERSION},
+                )
+            return response
     except (httpx.HTTPError, netcheck.UnsafeURL):
         return None
 

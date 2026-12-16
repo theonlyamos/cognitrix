@@ -38,6 +38,7 @@ def _row(view: app_views.AppView) -> dict[str, Any]:
     return {
         'id': str(view.id), 'app': view.app_name, 'tool': view.tool_name, 'title': view.title,
         'session_id': view.session_id, 'agent_id': view.agent_id, 'version': view.version,
+        'screen_version': app_views.screen_version(view.server_id, view.resource_uri),
         'created': view.created, 'updated': view.updated,
     }
 
