@@ -12,7 +12,8 @@ import { PanelButton, PanelCard } from '@/components/cards/PanelCard';
 import { MicButton, VoiceBar, VoiceNotice, useVoiceInput } from '@/components/VoiceInput';
 import { insertTranscript } from '@/lib/voice';
 import { composerBtn, composerIconBtn } from '@/components/composerStyles';
-import { ACCEPT_ATTR, checkFiles, type Attachment } from '@/lib/chatAttachments';
+import { ACCEPT_ATTR, attachmentLimitsForHost, checkFiles, type Attachment } from '@/lib/chatAttachments';
+import { uploadAttachmentsForChat } from '@/lib/chunkedUpload';
 import type { ChatMessage, ToolArtifact } from '@/context/SessionContext';
 import { parseChatEntries, toChatMessages, type BackendChatEntry } from '@/lib/transcript';
 import { parseSavedReply, withSavedReply, withThinkingTime } from '@/lib/savedReply';
@@ -23,7 +24,8 @@ import { scriptCode, useApprovalResponse, type ApprovalRequest } from '@/hooks/u
 import { useApprovalSeen } from '@/hooks/useApprovalSeen';
 import { setViewingChat } from '@/lib/chatPresence';
 import { replyPreview, useOptionalNotifications } from '@/context/NotificationsContext';
-import { CHATS_EDITED, chatsStale, setChatNav, type ChatsEditedDetail } from '@/lib/chatNav';
+import { CHATS_EDITED, chatsStale, isPopoutSearch, newChatHref, setChatNav, type ChatsEditedDetail } from '@/lib/chatNav';
+import { desktop, isDesktop } from '@/lib/desktop';
 import { tr } from '@/lib/i18n';
 import { ChatApprovalCard } from '@/components/ChatApprovalCard';
 import { AccessRequestCard } from '@/components/AccessRequestCard';
@@ -103,6 +105,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
   const navigate = useNavigate();
   const [params, setSearch] = useSearchParams();
   const chatId = params.get('chat');
+  const popout = isPopoutSearch(params);
   // Only the chat changes here; which team is open stays in the address.
   const setParams = useCallback((next: { chat?: string }, opts?: { replace?: boolean }) => {
     setSearch((prev) => {
@@ -155,7 +158,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
   const addFiles = useCallback((list: FileList | File[]) => {
     const incoming = Array.from(list);
     if (!incoming.length) return;
-    const { added, error } = checkFiles(incoming, attachmentsRef.current);
+    const { added, error } = checkFiles(incoming, attachmentsRef.current, attachmentLimitsForHost());
     setUploadError(error);
     if (added.length) setAttachments((prev) => [...prev, ...added]);
   }, []);
@@ -446,10 +449,18 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
       const payload = { message: text, ...(chatId ? { session_id: chatId } : {}) };
       let res;
       if (files.length) {
-        const form = new FormData();
-        form.append('payload', new Blob([JSON.stringify(payload)], { type: 'application/json' }));
-        for (const a of files) form.append('files', a.file, a.name);
-        res = await api.post<{ session_id: string; run_id: string }>(`/teams/${teamId}/chats`, form);
+        const uploaded = await uploadAttachmentsForChat(files.map((a) => a.file));
+        if (uploaded.mode === 'chunked') {
+          res = await api.post<{ session_id: string; run_id: string }>(`/teams/${teamId}/chats`, {
+            ...payload,
+            upload_ids: uploaded.uploadIds,
+          });
+        } else {
+          const form = new FormData();
+          form.append('payload', new Blob([JSON.stringify(payload)], { type: 'application/json' }));
+          for (const a of files) form.append('files', a.file, a.name);
+          res = await api.post<{ session_id: string; run_id: string }>(`/teams/${teamId}/chats`, form);
+        }
         files.forEach(dropPreview);
       } else {
         res = await api.post<{ session_id: string; run_id: string }>(`/teams/${teamId}/chats`, payload);
@@ -736,6 +747,17 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
               </button>
             ))}
             {members.length > 5 && <span className="hidden text-[12px] text-fg-dim sm:inline">+{members.length - 5}</span>}
+            {chatId && isDesktop() && !popout && (
+              <button
+                type="button"
+                onClick={() => void desktop.openThreadWindow(chatId, { title: activeChat?.title, teamId }).catch(() => {})}
+                aria-label={tr('ui.home.openInNewWindow')}
+                title={tr('ui.home.openInNewWindow')}
+                className="inline-flex h-11 min-w-11 flex-none items-center justify-center rounded-lg px-2.5 text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg md:h-9 md:min-w-9"
+              >
+                <svg aria-hidden width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M15 3h6v6" /><path d="M10 14 21 3" /><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></svg>
+              </button>
+            )}
             {chatId && (
               <button
                 type="button"
@@ -775,7 +797,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
               </div>
               <p className="mt-5 text-center text-[13px] text-fg-dim">
                 {tr('ui.teamChat.orTalkToOneAgent')}{' '}
-                <button type="button" onClick={() => navigate('/home?new=1')} className="underline-offset-2 hover:text-fg hover:underline">{tr('ui.teamChat.startAOneToOneChat')}</button>
+                <button type="button" onClick={() => navigate(newChatHref(undefined, { popout }))} className="underline-offset-2 hover:text-fg hover:underline">{tr('ui.teamChat.startAOneToOneChat')}</button>
               </p>
             </div>
           ) : (

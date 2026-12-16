@@ -199,6 +199,7 @@ def _fold_workers(waiting: dict[str, list[dict[str, Any]]], lead: dict[str, str]
 
 
 async def _chats_of(user_id: str, project_id: str, leads: dict[str, str] | None = None) -> list[dict[str, Any]]:
+    from cognitrix.sessions.groups import group_summary_fields
     from cognitrix.sessions.index import KIND_AGENT, KIND_TEAM, ChatIndex
 
     rows = await ChatIndex.find({'user_id': str(user_id), 'project_id': str(project_id)}) or []
@@ -211,8 +212,7 @@ async def _chats_of(user_id: str, project_id: str, leads: dict[str, str] | None 
         'agent_id': row.agent_id or None,
         'team_id': row.team_id or None,
         'kind': row.kind,
-        'pinned': row.pinned,
-        'archived': row.archived,
+        **group_summary_fields(row),
         'message_count': row.message_count,
         'updated_at': row.changed,
     } for row in rows if row.kind in (KIND_AGENT, KIND_TEAM) and not row.incognito]

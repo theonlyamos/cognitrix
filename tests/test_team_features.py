@@ -522,7 +522,7 @@ async def meetings(db, tmp_path, monkeypatch):
         await create()
     heard = []
 
-    async def fake_transcribe(audio, *, mime, provider, model, api_key, language=None, **kwargs):
+    async def fake_transcribe(audio, *, mime, provider, model, api_key, language=None, allow_local_download=False, **kwargs):
         from cognitrix.providers import transcription
 
         transcription.check_audio(audio, **kwargs)  # the real size checks, with the caller's cap

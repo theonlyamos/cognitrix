@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ChatRail, type RailGroup } from './ChatRail';
+import { ARCHIVED_KEY, SETTLED_KEY, SNOOZED_KEY } from '@/lib/chatGroups';
 
 const groups: RailGroup[] = [
   { key: 'agent:a1', kind: 'agent', id: 'a1', name: 'Assistant', current: true, chats: [
@@ -69,5 +70,26 @@ describe('ChatRail', () => {
     await user.click(screen.getByRole('button', { name: 'Assistant, 2 chats' }));
     await user.click(screen.getByRole('button', { name: /open in full list/ }));
     expect(props.onExpand).toHaveBeenCalledWith('agent:a1');
+  });
+
+  it('shows snoozed and settled rail buttons when counts > 0 and expands their sections', async () => {
+    const user = userEvent.setup();
+    const props = setup({ snoozedCount: 1, settledCount: 3, archivedCount: 2 });
+
+    await user.click(screen.getByRole('button', { name: 'Snoozed, 1 chat' }));
+    expect(props.onExpand).toHaveBeenCalledWith(SNOOZED_KEY);
+
+    await user.click(screen.getByRole('button', { name: 'Settled, 3 chats' }));
+    expect(props.onExpand).toHaveBeenCalledWith(SETTLED_KEY);
+
+    await user.click(screen.getByRole('button', { name: 'Archived, 2 chats' }));
+    expect(props.onExpand).toHaveBeenCalledWith(ARCHIVED_KEY);
+  });
+
+  it('omits snoozed and settled rail buttons when counts are 0', () => {
+    setup({ snoozedCount: 0, settledCount: 0, archivedCount: 0 });
+    expect(screen.queryByRole('button', { name: /^Snoozed,/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Settled,/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Archived,/ })).not.toBeInTheDocument();
   });
 });

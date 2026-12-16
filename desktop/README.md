@@ -112,6 +112,7 @@ Every binary in the bundled engine is signed with the hardened runtime
   and `pnpm dev` in `frontend/` as usual. Desktop-only features stay off in a browser.
 - Shell against a Python checkout: `COGNITRIX_ENGINE_CMD="python -m cognitrix.desktop" npx tauri dev`
 - Shell against an engine that's already running: `COGNITRIX_ENGINE_URL=http://127.0.0.1:8000 npx tauri dev`
+- Shell against a live Vite dev server (with hot reload): start `pnpm dev` in `frontend/` and run `COGNITRIX_ENGINE_URL=http://127.0.0.1:8000 COGNITRIX_FRONTEND_DEV_URL=http://127.0.0.1:5173 npx tauri dev` (must be a loopback `http`/`https` origin; invalid values fall back to the engine's built-in UI)
 
 ## Where things live
 

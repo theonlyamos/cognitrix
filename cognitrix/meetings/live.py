@@ -1215,12 +1215,14 @@ class _Call:
     """One agent in one call, once it is in: hearing, answering, steering."""
 
     def __init__(self, item: Live, row: MeetingNote, desk: _Desk, agent: Any, owner: str,
-                 voice: tuple[str, str, str], settings: Any, lines: list[str]):
+                 voice: tuple[str, str, str], settings: Any, lines: list[str],
+                 *, allow_local_download: bool = False):
         from cognitrix.meetings import extras
         from cognitrix.providers.transcription import SPEAKER_PROVIDERS
 
         self.item, self.row, self.desk, self.agent, self.owner = item, row, desk, agent, owner
         self.provider, self.model, self.api_key = voice
+        self.allow_local_download = bool(allow_local_download)
         self.settings = settings
         self.lines = lines
         self.id = str(row.id)
@@ -1461,9 +1463,13 @@ class _Call:
         for attempt in range(TRANSCRIBE_TRIES):
             try:
                 kwargs = {'hints': self.hints} if self.hints else {}
-                return await meeting_notes.transcribe(clip, mime='audio/wav', provider=self.provider,
-                                                      model=self.model, api_key=self.api_key,
-                                                      language=self.row.language or None, **kwargs)
+                return await meeting_notes.transcribe(
+                    clip, mime='audio/wav', provider=self.provider,
+                    model=self.model, api_key=self.api_key,
+                    language=self.row.language or None,
+                    allow_local_download=bool(getattr(self, 'allow_local_download', False)),
+                    **kwargs,
+                )
             except meeting_notes.TranscriptionError as exc:
                 logger.warning('Meeting %s: a piece was not transcribed (try %d): %s', self.id, attempt + 1, exc)
                 if attempt < len(TRANSCRIBE_BACKOFF_S):
@@ -2280,6 +2286,7 @@ async def run(item: Live) -> None:
     beat = asyncio.create_task(_keep_lease(item))
     try:
         voice = await meeting_notes._voice(row.user_id)
+        allow_local_download = await meeting_notes._allow_local_download(row.user_id)
         agent = await meeting_notes._agent_llm(row.user_id, row.agent_id)
         owner = await _owner_name(row.user_id)
         try:
@@ -2301,7 +2308,10 @@ async def run(item: Live) -> None:
                        progress='rejoining after a restart' if item.resume else row.progress)
             await _join(item, desk, row)
         joined = bool(back) or not asked
-        call = _Call(item, row, desk, agent, owner, voice, settings, lines)
+        call = _Call(
+            item, row, desk, agent, owner, voice, settings, lines,
+            allow_local_download=allow_local_download,
+        )
         call.last_check = time.monotonic()
         if row.reply_mode == 'voice':
             await _give_voice(call, settings)

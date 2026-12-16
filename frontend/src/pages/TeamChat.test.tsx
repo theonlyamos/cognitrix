@@ -207,4 +207,25 @@ describe('TeamChat and the app sidebar', () => {
     expect(screen.queryByText(/f_abc/)).not.toBeInTheDocument();
     expect(screen.queryByText(/readable with your file tools/)).not.toBeInTheDocument();
   });
+
+  it('preserves popout=1 across TeamChatLink redirects, new team chats, and switching to a 1:1 chat', async () => {
+    render(
+      <MemoryRouter initialEntries={['/teams/team-1/chat?chat=tc1&popout=1']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <Routes>
+          <Route path="/teams/:teamId/chat" element={<TeamChatLink />} />
+          <Route path="/home" element={<><ChatScreen /><Where /></>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText('Draft the launch post')).toBeInTheDocument();
+    expect(screen.getByTestId('where')).toHaveTextContent('?team=team-1&chat=tc1&popout=1');
+
+    // "New chat" drops chat id but keeps team and popout=1.
+    fireEvent.click(screen.getByRole('button', { name: 'New chat' }));
+    await waitFor(() => expect(screen.getByTestId('where')).toHaveTextContent('?team=team-1&popout=1'));
+
+    // Switching to a one-to-one chat keeps popout=1.
+    fireEvent.click(await screen.findByRole('button', { name: 'Start a chat with an agent' }));
+    await waitFor(() => expect(screen.getByTestId('where')).toHaveTextContent('?new=1&popout=1'));
+  });
 });

@@ -124,6 +124,20 @@ export const devicesApi = {
       if (pendingRunsOnSave(sessionId) === pending) runsOnSaves.delete(sessionId);
     }
   },
+  inspectHandoff: async (
+    sessionId: string,
+    params?: { source_path?: string; target_device?: string; target_path?: string; include_secrets?: boolean },
+  ) => (await api.get<HandoffInspectResult>(
+    `/devices/chats/${encodeURIComponent(sessionId)}/handoff/inspect`,
+    { params },
+  )).data,
+  startHandoff: async (sessionId: string, body: HandoffStartBody) => (await api.post<HandoffTransfer>(
+    `/devices/chats/${encodeURIComponent(sessionId)}/handoff`,
+    body,
+  )).data,
+  getHandoff: async (handoffId: string) => (await api.get<HandoffTransfer>(
+    `/devices/handoffs/${encodeURIComponent(handoffId)}`,
+  )).data,
 };
 
 export interface RunsOn {
@@ -133,4 +147,123 @@ export interface RunsOn {
   running_on_name: string | null;
   /** The chat's computer, when it was saved in the same request. */
   computer?: string | null;
+}
+
+export interface HandoffBlocker {
+  code: string;
+  message: string;
+}
+
+export interface HandoffSecretItem {
+  path: string;
+  reason: string;
+  scope?: string;
+  size?: number;
+}
+
+export interface HandoffSourceRepo {
+  path: string;
+  repo: {
+    name: string;
+    origin_url: string;
+    origin_canonical: string;
+    root_commits: string[];
+  };
+  branch: string;
+  head_sha: string;
+  base_head_sha: string;
+  commit_count: number;
+  commits: { sha: string; subject: string }[];
+  staged: { path: string; status: string }[];
+  unstaged: { path: string; status: string }[];
+  untracked: { path: string; size: number }[];
+  excluded_secrets: HandoffSecretItem[];
+  include_secrets: boolean;
+  estimated_bytes: number;
+  ready: boolean;
+  blockers: HandoffBlocker[];
+}
+
+export interface HandoffTargetRepo {
+  path: string;
+  exists: boolean;
+  is_git_repo: boolean;
+  clean: boolean;
+  dirty_count?: number;
+  dirty_files?: string[];
+  repo_matches?: boolean;
+  current_branch?: string;
+  head_sha?: string;
+  branch_exists?: boolean;
+  branch_sha?: string | null;
+  ready: boolean;
+  blockers: HandoffBlocker[];
+}
+
+export interface HandoffDeviceOption {
+  id: string;
+  name: string;
+  platform: string;
+  online: boolean;
+  supports_calls?: boolean | null;
+}
+
+export interface HandoffInspectResult {
+  session_id: string;
+  this_device: { id: string; name: string };
+  devices: HandoffDeviceOption[];
+  source_candidates: string[];
+  source: HandoffSourceRepo | null;
+  target_device: string | null;
+  target: {
+    device_id: string;
+    device_name: string;
+    target: HandoffTargetRepo | null;
+    candidates: HandoffTargetRepo[];
+  } | null;
+}
+
+export interface HandoffStartBody {
+  target_device: string;
+  source_path?: string;
+  target_path?: string;
+  include_secrets?: boolean;
+  stash_on_sender?: boolean;
+  switch_thread?: boolean;
+}
+
+export interface HandoffTransfer {
+  id: string;
+  session_id: string;
+  source_device: string;
+  source_device_name?: string;
+  target_device: string;
+  target_device_name: string;
+  source_path: string;
+  target_path: string;
+  status: 'preparing' | 'transferring' | 'applying' | 'completed' | 'failed';
+  stage: string;
+  created_at: string;
+  completed_at: string | null;
+  include_secrets: boolean;
+  stash_on_sender: boolean;
+  switch_thread: boolean;
+  excluded_secrets: HandoffSecretItem[];
+  applied?: {
+    ok: boolean;
+    target_path: string;
+    branch: string;
+    head_sha: string;
+    commit_count: number;
+    staged_count: number;
+    unstaged_count: number;
+    untracked_count: number;
+    folders_updated?: boolean;
+  } | null;
+  stashed: boolean;
+  stash_ref: string;
+  stash_note: string;
+  thread_switched: boolean;
+  error_code: string;
+  error: string;
 }

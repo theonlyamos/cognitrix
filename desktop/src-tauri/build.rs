@@ -15,6 +15,7 @@ const COMMANDS: &[&str] = &[
     "desktop_notify",
     "show_main_window",
     "open_app_window",
+    "open_thread_window",
     "install_app",
     "uninstall_app",
     "list_installed_apps",

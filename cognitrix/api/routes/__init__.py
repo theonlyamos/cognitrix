@@ -58,6 +58,7 @@ from ...api.routes.teams import teams_api, teams_run_api
 from ...api.routes.terminals import terminals_api
 from ...api.routes.themes import themes_api
 from ...api.routes.tools import tools_api
+from ...api.routes.uploads import uploads_api
 from ...api.routes.usage import usage_api
 from ...api.routes.whats_new import whats_new_api
 
@@ -116,6 +117,7 @@ api_router.include_router(themes_api)
 api_router.include_router(swarms_api)
 api_router.include_router(arena_api)
 api_router.include_router(board_api)
+api_router.include_router(uploads_api)
 api_router.include_router(usage_api)
 api_router.include_router(audit_api)
 api_router.include_router(push_api)

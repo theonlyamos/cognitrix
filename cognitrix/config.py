@@ -1,3 +1,4 @@
+import ipaddress
 import logging
 import math
 import os
@@ -6,7 +7,8 @@ import sys
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -41,6 +43,111 @@ def _resolve_version() -> str:
 
 VERSION = _resolve_version()
 API_VERSION = 'v1'
+
+
+def _is_loopback_host(host: str) -> bool:
+    """True only for localhost or a loopback IP literal (127.0.0.0/8, ::1)."""
+    if host.lower() == 'localhost':
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def parse_frontend_dev_url(raw: str | None) -> str | None:
+    """Validate and normalize ``COGNITRIX_FRONTEND_DEV_URL`` to an origin string.
+
+    Only loopback ``http``/``https`` origins with no credentials, path, query,
+    or fragment are accepted (e.g. ``http://127.0.0.1:5173``). Returns ``None``
+    when unset or invalid.
+    """
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return None
+    if '\\' in cleaned:
+        return None
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in ('http', 'https'):
+        return None
+    if parsed.username is not None or parsed.password is not None or '@' in parsed.netloc:
+        return None
+    if parsed.query or parsed.fragment or parsed.path not in ('', '/'):
+        return None
+    host = parsed.hostname
+    if not host or not _is_loopback_host(host):
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    try:
+        canonical_ip = str(ipaddress.ip_address(host))
+        normalized_host = f'[{canonical_ip}]' if ':' in canonical_ip else canonical_ip
+    except ValueError:
+        normalized_host = host.lower()
+    return f'{scheme}://{normalized_host}:{port}' if port is not None else f'{scheme}://{normalized_host}'
+
+
+def frontend_dev_url() -> str | None:
+    """Active Vite dev server origin from ``COGNITRIX_FRONTEND_DEV_URL``, or ``None``.
+
+    Ignored in a frozen PyInstaller bundle (``sys._MEIPASS``). When set to a
+    valid loopback ``http``/``https`` origin, it takes precedence over
+    ``COGNITRIX_FRONTEND_DIR`` and static build folders. Invalid values log a
+    warning and fall back cleanly to static assets.
+    """
+    if getattr(sys, '_MEIPASS', None):
+        return None
+    raw = os.environ.get('COGNITRIX_FRONTEND_DEV_URL', '').strip()
+    if not raw:
+        return None
+    validated = parse_frontend_dev_url(raw)
+    if validated is None:
+        logger.warning(
+            'COGNITRIX_FRONTEND_DEV_URL=%r is invalid (must be a loopback http/https origin '
+            'without path, query, fragment, or credentials); using the built-in web UI',
+            raw,
+        )
+        return None
+    return validated
+
+
+def build_frontend_dev_redirect_url(dev_url: str, path: str, query: str = '') -> str | None:
+    """Safely join a request path and query onto a validated dev server origin.
+
+    Refuses protocol-relative paths (leading ``/``), backslashes, control
+    characters, and parent-directory traversal so the redirect can never leave
+    the configured dev server origin.
+    """
+    base = parse_frontend_dev_url(dev_url)
+    if base is None:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path) or '\\' in path:
+        return None
+    if path.startswith('/'):
+        return None
+    if any(segment == '..' for segment in path.split('/')):
+        return None
+    if query and any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in query):
+        return None
+    target = (base + '/') + path if path else base + '/'
+    if query:
+        target = (target + '?') + query
+    base_parts = urlsplit(base)
+    target_parts = urlsplit(target)
+    if (target_parts.scheme, target_parts.netloc) != (base_parts.scheme, base_parts.netloc):
+        return None
+    return target
+
 
 class CognitrixSettings:
     """Centralized configuration management for Cognitrix"""
@@ -89,6 +196,9 @@ class CognitrixSettings:
         # CORS: other addresses allowed to call the web API (Settings > Advanced).
         _cors = app_setting('COGNITRIX_CORS_ORIGINS', DEFAULT_CORS_ORIGINS)
         self.cors_origins = [o.strip() for o in _cors.replace('\n', ',').split(',') if o.strip()]
+        _dev_ui = frontend_dev_url()
+        if _dev_ui and _dev_ui not in self.cors_origins:
+            self.cors_origins.append(_dev_ui)
 
         # MCP Configuration
         self.mcp_config_file = self.workdir / 'mcp.json'
@@ -263,6 +373,21 @@ BASE_DIR = Path(__file__).parent
 PACKAGED_FRONTEND_DIR = BASE_DIR / 'webui'
 
 
+def resolve_frontend_source() -> tuple[Literal['dev_url', 'dir'], str | Path]:
+    """Return the active frontend source in precedence order:
+
+    1. Frozen PyInstaller desktop bundle (``sys._MEIPASS``)
+    2. ``COGNITRIX_FRONTEND_DEV_URL`` (valid loopback ``http``/``https`` origin)
+    3. ``COGNITRIX_FRONTEND_DIR`` (when it holds ``index.html``)
+    4. ``frontend/dist`` in Cognitrix's source checkout
+    5. Packaged ``cognitrix/webui``
+    """
+    dev_url = frontend_dev_url()
+    if dev_url is not None:
+        return ('dev_url', dev_url)
+    return ('dir', _frontend_build_dir())
+
+
 def _has_ui(folder: Path) -> bool:
     return (folder / 'index.html').is_file()
 
@@ -317,6 +442,7 @@ def _is_cognitrix_checkout(root: Path) -> bool:
     return 'cognitrix' in {n.strip().lower() for n in names}
 
 
+FRONTEND_DEV_URL = frontend_dev_url()
 FRONTEND_BUILD_DIR = _frontend_build_dir()
 FRONTEND_STATIC_DIR = FRONTEND_BUILD_DIR.joinpath('assets')
 COGNITRIX_HOME = settings.workdir

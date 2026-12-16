@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { safeAppPath, systemNotify } from './desktop';
+import { desktop, isValidThreadId, safeAppPath, systemNotify } from './desktop';
+
+const tauriInvoke = vi.hoisted(() => vi.fn());
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: tauriInvoke,
+}));
 
 type Shown = { actions?: unknown[]; data?: { token?: string } };
 
@@ -17,11 +22,13 @@ function browser(shown: Shown[] = [], active = true) {
 }
 
 beforeEach(() => {
+  tauriInvoke.mockReset().mockResolvedValue(undefined);
   vi.stubGlobal('Notification', Object.assign(vi.fn(), { permission: 'granted' }));
 });
 afterEach(() => {
   vi.unstubAllGlobals();
   delete (navigator as unknown as { serviceWorker?: unknown }).serviceWorker;
+  delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
 });
 
 describe('safeAppPath', () => {
@@ -97,5 +104,33 @@ describe('systemNotify on the web', () => {
     const registration = browser();
     await expect(systemNotify({ title: 't', body: 'b' })).resolves.toBe(false);
     expect(registration.showNotification).not.toHaveBeenCalled();
+  });
+});
+
+describe('desktop.openThreadWindow', () => {
+  it('validates thread and team ids strictly', () => {
+    expect(isValidThreadId('sess-123_abc')).toBe(true);
+    expect(isValidThreadId('550e8400-e29b-41d4-a716-446655440000')).toBe(true);
+    for (const bad of ['', '../etc', 'a&b=1', 'a?b=1', 'a/b', 'a b', 'x'.repeat(129)]) {
+      expect(isValidThreadId(bad), bad).toBe(false);
+    }
+  });
+
+  it('no-ops on web and invokes open_thread_window on desktop with validated ids', async () => {
+    await expect(desktop.openThreadWindow('sess-1', { title: 'Hello' })).resolves.toBeNull();
+    expect(tauriInvoke).not.toHaveBeenCalled();
+
+    (window as unknown as { __TAURI_INTERNALS__?: Record<string, unknown> }).__TAURI_INTERNALS__ = {};
+    await desktop.openThreadWindow('sess-1', { title: 'Release notes', teamId: 'team-9' });
+    expect(tauriInvoke).toHaveBeenCalledWith('open_thread_window', {
+      sessionId: 'sess-1',
+      title: 'Release notes',
+      teamId: 'team-9',
+    });
+
+    tauriInvoke.mockClear();
+    await expect(desktop.openThreadWindow('../bad')).rejects.toThrow('Invalid thread id');
+    await expect(desktop.openThreadWindow('sess-1', { teamId: 'bad&q=1' })).rejects.toThrow('Invalid team id');
+    expect(tauriInvoke).not.toHaveBeenCalled();
   });
 });

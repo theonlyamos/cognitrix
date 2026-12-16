@@ -1,5 +1,6 @@
 import { lazy, Suspense } from 'react';
 import { Navigate, useParams, useSearchParams } from 'react-router-dom';
+import { isPopoutSearch } from '@/lib/chatNav';
 
 const Home = lazy(() => import('@/pages/Home'));
 const TeamChat = lazy(() => import('@/pages/TeamChat'));
@@ -31,5 +32,6 @@ export function TeamChatLink() {
   const next = new URLSearchParams({ team: teamId });
   const chat = params.get('chat');
   if (chat) next.set('chat', chat);
+  if (isPopoutSearch(params)) next.set('popout', '1');
   return <Navigate to={`/home?${next.toString()}`} replace />;
 }

@@ -28,6 +28,7 @@ class DocumentCapability:
     uploads_identity: str
     directory_identity: str
     file_identity: str
+    max_size_bytes: int = 10 * 1024 * 1024
 
 
 @dataclass(frozen=True)

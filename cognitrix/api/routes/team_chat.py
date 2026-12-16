@@ -21,6 +21,17 @@ from cognitrix.common.security import get_current_user, jwt_only
 from cognitrix.session_ownership import principal_key
 from cognitrix.sessions import runs as chat_runs
 from cognitrix.sessions.base import Session
+from cognitrix.sessions.groups import (
+    MAX_SNOOZE_MINUTES,
+    SnoozePreset,
+    apply_thread_group_changes,
+    group_summary_fields,
+    reopen_session,
+    set_pinned,
+    settle_session,
+    snooze_session,
+    unsnooze_session,
+)
 from cognitrix.teams import group_chat
 from cognitrix.teams.base import Team
 
@@ -105,8 +116,7 @@ def _chat_summary(session: Session, run_key: str) -> dict[str, Any]:
     return {
         'id': session.id,
         'title': (getattr(session, 'title', None) or '').strip() or group_chat.chat_title(session.chat or []),
-        'pinned': bool(getattr(session, 'pinned', False)),
-        'archived': bool(getattr(session, 'archived', False)),
+        **group_summary_fields(session),
         'updated_at': last,
         'running': bool(run and run.running),
     }
@@ -188,26 +198,110 @@ class TeamChatUpdate(BaseModel):
     title: str | None = Field(default=None, max_length=120)
     pinned: bool | None = None
     archived: bool | None = None
+    snoozed_until: str | None = None
+    settled: bool | None = None
 
 
-@team_chat_api.patch('/{team_id}/chats/{session_id}')
-async def update_team_chat(
-    team_id: str, session_id: str, body: TeamChatUpdate, user=Depends(get_current_user),
-):
-    """Rename, pin or archive one of the caller's group chats."""
+class TeamChatPin(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    pinned: bool = True
+
+
+class TeamChatSnooze(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    preset: SnoozePreset | None = None
+    until: str | None = None
+    duration_minutes: int | None = Field(default=None, ge=1, le=MAX_SNOOZE_MINUTES)
+
+
+async def _load_mutable_team_chat(team_id: str, session_id: str, user) -> Session:
     session = await _owned_chat(team_id, session_id, user)
     run = chat_runs.get_run(_run_key(user), str(session.id))
     # A running turn saves its own copy of the chat when it ends and would
     # undo this change.
     if run is not None and run.running:
         raise HTTPException(status_code=409, detail='This chat is still working. Try again when it finishes.')
+    return session
+
+
+@team_chat_api.patch('/{team_id}/chats/{session_id}')
+async def update_team_chat(
+    team_id: str, session_id: str, body: TeamChatUpdate, user=Depends(get_current_user),
+):
+    """Rename, pin, snooze, settle or archive one of the caller's group chats."""
+    session = await _load_mutable_team_chat(team_id, session_id, user)
     changes = body.model_dump(exclude_unset=True)
     if 'title' in changes:
         session.title = (changes['title'] or '').strip() or None
-    if changes.get('pinned') is not None:
-        session.pinned = bool(changes['pinned'])
-    if changes.get('archived') is not None:
-        session.archived = bool(changes['archived'])
+    try:
+        apply_thread_group_changes(session, changes)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    await session.save()
+    return _chat_summary(session, _run_key(user))
+
+
+@team_chat_api.post('/{team_id}/chats/{session_id}/pin')
+async def pin_team_chat(
+    team_id: str, session_id: str, body: TeamChatPin, user=Depends(get_current_user),
+):
+    """Pin or unpin one of the caller's group chats."""
+    session = await _load_mutable_team_chat(team_id, session_id, user)
+    set_pinned(session, body.pinned)
+    await session.save()
+    return _chat_summary(session, _run_key(user))
+
+
+@team_chat_api.post('/{team_id}/chats/{session_id}/snooze')
+async def snooze_team_chat(
+    team_id: str, session_id: str, body: TeamChatSnooze, user=Depends(get_current_user),
+):
+    """Snooze one of the caller's group chats using a preset, duration, or explicit UTC timestamp."""
+    session = await _load_mutable_team_chat(team_id, session_id, user)
+    try:
+        snooze_session(
+            session,
+            preset=body.preset,
+            until=body.until,
+            duration_minutes=body.duration_minutes,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    await session.save()
+    return _chat_summary(session, _run_key(user))
+
+
+@team_chat_api.delete('/{team_id}/chats/{session_id}/snooze')
+async def unsnooze_team_chat(
+    team_id: str, session_id: str, user=Depends(get_current_user),
+):
+    """Clear an active snooze on one of the caller's group chats."""
+    session = await _load_mutable_team_chat(team_id, session_id, user)
+    unsnooze_session(session)
+    await session.save()
+    return _chat_summary(session, _run_key(user))
+
+
+@team_chat_api.post('/{team_id}/chats/{session_id}/settle')
+async def settle_team_chat(
+    team_id: str, session_id: str, user=Depends(get_current_user),
+):
+    """Mark one of the caller's group chats settled."""
+    session = await _load_mutable_team_chat(team_id, session_id, user)
+    settle_session(session)
+    await session.save()
+    return _chat_summary(session, _run_key(user))
+
+
+@team_chat_api.post('/{team_id}/chats/{session_id}/reopen')
+async def reopen_team_chat(
+    team_id: str, session_id: str, user=Depends(get_current_user),
+):
+    """Reopen a settled group chat."""
+    session = await _load_mutable_team_chat(team_id, session_id, user)
+    reopen_session(session)
     await session.save()
     return _chat_summary(session, _run_key(user))
 
@@ -224,6 +318,7 @@ class TeamChatMessage(BaseModel):
     message: str = ''
     session_id: str | None = None
     reasoning_effort: str | None = None
+    upload_ids: list[str] | None = None
 
 
 @team_chat_api.post('/{team_id}/chats', status_code=202)
@@ -233,15 +328,17 @@ async def send_team_chat(team_id: str, request: Request, user=Depends(get_curren
     from pydantic import ValidationError
 
     from cognitrix.api.routes.agents import _chat_request_parts
-    from cognitrix.media.staging import cleanup_staged_attachments, stage_upload_files
+    from cognitrix.media.staging import cleanup_staged_attachments, stage_chunked_uploads, stage_upload_files
 
     async with _chat_request_parts(request) as (data, upload_files):
         try:
             body = TeamChatMessage(**{k: data.get(k) for k in TeamChatMessage.model_fields if k in data})
         except ValidationError as exc:
             raise HTTPException(status_code=400, detail='Invalid message') from exc
+        if upload_files and body.upload_ids:
+            raise HTTPException(status_code=400, detail='Do not mix multipart files with streamed upload_ids')
         message = (body.message or '').strip()
-        if not message and not upload_files:
+        if not message and not upload_files and not body.upload_ids:
             raise HTTPException(status_code=400, detail='message is required')
         if len(message) > MAX_MESSAGE_CHARS:
             raise HTTPException(status_code=400, detail='message is too long')
@@ -250,6 +347,7 @@ async def send_team_chat(team_id: str, request: Request, user=Depends(get_curren
             raise HTTPException(status_code=400, detail='This team has no agents yet')
 
         run_key = _run_key(user)
+        owner_key = _owner(user)
         staged = None
         try:
             if body.session_id:
@@ -266,11 +364,25 @@ async def send_team_chat(team_id: str, request: Request, user=Depends(get_curren
                         staged = await stage_upload_files(
                             upload_files, user_key=run_key, stream_id=_run_agent_id(team_id),
                         )
+                    elif body.upload_ids:
+                        staged = await stage_chunked_uploads(
+                            body.upload_ids,
+                            user_key=run_key,
+                            owner_key=owner_key,
+                            stream_id=_run_agent_id(team_id),
+                        )
                     return await _start_turn(session, team, members, message, run_key, body, staged)
-            session = Session(team_id=str(team.id), user_id=_owner(user), group_chat=True)
+            session = Session(team_id=str(team.id), user_id=owner_key, group_chat=True)
             if upload_files:
                 staged = await stage_upload_files(
                     upload_files, user_key=run_key, stream_id=_run_agent_id(team_id),
+                )
+            elif body.upload_ids:
+                staged = await stage_chunked_uploads(
+                    body.upload_ids,
+                    user_key=run_key,
+                    owner_key=owner_key,
+                    stream_id=_run_agent_id(team_id),
                 )
             return await _start_turn(session, team, members, message, run_key, body, staged)
         except BaseException:

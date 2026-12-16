@@ -49,6 +49,7 @@ from ...media.staging import (
     MAX_UPLOAD_TOTAL_BYTES,
     StagedAttachmentSet,
     cleanup_staged_attachments,
+    stage_chunked_uploads,
     stage_legacy_data_urls,
     stage_upload_files,
 )
@@ -226,6 +227,11 @@ async def _chat_request_parts(request: Request):
             raise HTTPException(status_code=400, detail='Malformed payload JSON') from exc
         if not isinstance(data, dict):
             raise HTTPException(status_code=400, detail='Request body must be a JSON object')
+        if data.get('attachments') and data.get('upload_ids'):
+            raise HTTPException(
+                status_code=400,
+                detail='Do not mix legacy attachments with streamed upload_ids',
+            )
         yield data, []
         return
 
@@ -273,6 +279,16 @@ async def _chat_request_parts(request: Request):
                 raise HTTPException(
                     status_code=400,
                     detail='Do not mix multipart files with legacy attachments',
+                )
+            if file_parts and data.get('upload_ids'):
+                raise HTTPException(
+                    status_code=400,
+                    detail='Do not mix multipart files with streamed upload_ids',
+                )
+            if data.get('attachments') and data.get('upload_ids'):
+                raise HTTPException(
+                    status_code=400,
+                    detail='Do not mix legacy attachments with streamed upload_ids',
                 )
             yield data, file_parts
         finally:
@@ -701,6 +717,7 @@ async def chat_endpoint(request: Request, user=Depends(get_current_user)):
         has_task_incompatible_input = bool(
             upload_files
             or data.get('attachments')
+            or data.get('upload_ids')
             or data.get('document_ids')
             or data.get('edit_source_artifact_id') is not None
             or data.get('edit_source_image_index') is not None
@@ -826,6 +843,13 @@ async def chat_endpoint(request: Request, user=Depends(get_current_user)):
                 staged = await stage_upload_files(
                     upload_files,
                     user_key=_user_key(user),
+                    stream_id=stream_id or 'default',
+                )
+            elif data.get('upload_ids'):
+                staged = await stage_chunked_uploads(
+                    data['upload_ids'],
+                    user_key=_user_key(user),
+                    owner_key=agent_access.owner_key(user),
                     stream_id=stream_id or 'default',
                 )
             elif data.get('attachments'):

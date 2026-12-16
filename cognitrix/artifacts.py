@@ -77,6 +77,7 @@ class DocumentArtifact(Model):
     mime_type: str = 'application/octet-stream'
     filename: str | None = None
     size_bytes: int = 0
+    max_size_bytes: int | None = None
     sha256: str = ''
     tools_root_identity: str | None = None
     uploads_identity: str | None = None
