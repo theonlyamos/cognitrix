@@ -670,7 +670,7 @@ class Engine:
         ).fetchall()
         common = 0
         for idx, row in enumerate(existing):
-            if int(row['seq']) != idx or idx >= len(digests) or str(row['digest'] or '') != digests[idx]:
+            if int(row['seq']) != idx or idx >= len(digests) or str(row['digest'] or '').split(':', 1)[0] != digests[idx]:
                 break
             common = idx + 1
         if common == len(existing) == len(items):
@@ -683,6 +683,10 @@ class Engine:
                 conn.execute('DELETE FROM session_messages WHERE session_id=?', (session_id,))
             else:
                 conn.execute('DELETE FROM session_messages WHERE session_id=? AND seq >= ?', (session_id, common))
+                conn.execute(
+                    'UPDATE session_messages SET digest=? WHERE session_id=? AND seq=0',
+                    (f'{digests[0]}:{uuid.uuid4().hex[:8]}', session_id),
+                )
         if common < len(items):
             now = datetime.now().isoformat()
             cols = set(self.columns(conn, 'session_messages'))
@@ -708,7 +712,7 @@ class Engine:
                     [record[c] for c in row_cols],
                 )
 
-    def _outgoing(self, conn, rule: Rule, column: str, row: sqlite3.Row, *, materialize_chat: bool = False) -> Any:
+    def _outgoing(self, conn, rule: Rule, column: str, row: sqlite3.Row, *, materialize_chat: bool = True) -> Any:
         value = row[column]
         if materialize_chat and rule.table == 'sessions' and column == 'chat':
             value = self._session_chat_value(conn, str(row['id']), value)
@@ -948,7 +952,7 @@ class Engine:
                     continue
                 values[col] = _SEALED
                 continue
-            values[col] = self._outgoing(conn, rule, col, row, materialize_chat=not fields.get(col))
+            values[col] = self._outgoing(conn, rule, col, row, materialize_chat=True)
             digests[col] = vhash(values[col])
         changed = {col for col, digest in digests.items() if not fields.get(col) or fields[col][0] != digest}
         for group in rule.atomic:
@@ -1057,7 +1061,7 @@ class Engine:
                 return None  # an inferred default cannot override an authoritative binding
             stamp = prev[1] if len(prev) > 1 and prev[1] and prev[1] != '0' else self.tick(conn)
             try:
-                change: dict[str, Any] = {'v': self._outgoing(conn, rule, column, row, materialize_chat=not prev)}
+                change: dict[str, Any] = {'v': self._outgoing(conn, rule, column, row, materialize_chat=True)}
             except sealed.LocalUnreadable:
                 conn.execute('COMMIT')
                 return None
@@ -1227,7 +1231,7 @@ class Engine:
             prev_stamp = prev[1] if len(prev) > 1 else ''
             if column in rule.lists:
                 current_val = row[column] if row is not None else None
-                if table == 'sessions' and column == 'chat' and row is not None and not prev:
+                if table == 'sessions' and column == 'chat' and row is not None:
                     current_val = self._session_chat_value(conn, row_id, current_val)
                 merged = self._merge_list(current_val, change, prev, entry)
                 if merged is NEED:
@@ -1352,7 +1356,7 @@ class Engine:
                     except sealed.LocalUnreadable:
                         pass
                     continue
-                value = self._outgoing(conn, rule, column, current, materialize_chat=False)
+                value = self._outgoing(conn, rule, column, current, materialize_chat=True)
                 items = parse_list(value) if column in rule.lists else None
                 if items is not None:
                     fields[column] = [vhash(value), '0', '', len(items), ihash(items[-1]) if items else '',

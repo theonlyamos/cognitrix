@@ -15,6 +15,7 @@ export interface PaginatedChatResponse {
   next_before: number | null;
   start_index: number;
   prior_turns: number;
+  history_version?: string;
 }
 
 const EMPTY_PAGE: PaginatedChatResponse = {
@@ -26,7 +27,7 @@ const EMPTY_PAGE: PaginatedChatResponse = {
   prior_turns: 0,
 };
 
-/** Accept both the paginated envelope `{ messages, total, has_more, next_before, start_index }`
+/** Accept both the paginated envelope `{ messages, total, has_more, next_before, start_index, history_version }`
  *  and legacy / test-mocked plain `BackendChatEntry[]` arrays. */
 export function normalizeChatResponse(data: unknown): PaginatedChatResponse {
   if (Array.isArray(data)) {
@@ -51,6 +52,9 @@ export function normalizeChatResponse(data: unknown): PaginatedChatResponse {
         ? startIndex
         : null;
     const priorTurns = typeof raw.prior_turns === 'number' && raw.prior_turns >= 0 ? raw.prior_turns : 0;
+    const historyVersion = typeof raw.history_version === 'string' && raw.history_version
+      ? raw.history_version
+      : undefined;
     return {
       messages: raw.messages,
       total,
@@ -58,15 +62,26 @@ export function normalizeChatResponse(data: unknown): PaginatedChatResponse {
       next_before: nextBefore,
       start_index: startIndex,
       prior_turns: priorTurns,
+      ...(historyVersion !== undefined ? { history_version: historyVersion } : {}),
     };
   }
   return EMPTY_PAGE;
 }
 
 export interface InitialChatPage {
+  sessionId: string;
   page: PaginatedChatResponse;
   messages: ChatMessage[];
   stale: boolean;
+}
+
+export interface CommittedChatPage {
+  page: PaginatedChatResponse;
+  messages: ChatMessage[];
+  rawMessages: BackendChatEntry[];
+  startIndex: number;
+  total: number;
+  preservedOlder: boolean;
 }
 
 export interface PrependUpdate {
@@ -76,6 +91,7 @@ export interface PrependUpdate {
   mergedRaw: BackendChatEntry[];
   startIndex: number;
   total: number;
+  reset?: boolean;
 }
 
 export interface UsePaginatedChatOptions {
@@ -86,7 +102,7 @@ export interface UsePaginatedChatOptions {
   root?: () => HTMLElement | null;
   /** Called synchronously right before older messages are applied, to capture a scroll anchor. */
   beforePrepend?: () => void;
-  /** Called with the merged history messages whenever an older page is prepended. */
+  /** Called with the merged history messages whenever an older page is prepended (or reset on version mismatch). */
   onPrepend?: (update: PrependUpdate) => void;
 }
 
@@ -98,8 +114,10 @@ export interface PaginatedChat {
   nextBefore: number | null;
   priorTurns: number;
   priorTurnsRef: MutableRefObject<number>;
+  historyVersion: string | null;
   prependTick: number;
   loadInitial: (sessionId: string) => Promise<InitialChatPage>;
+  commitInitial: (loaded: InitialChatPage) => CommittedChatPage;
   loadEarlier: () => Promise<boolean>;
   reset: (keepPendingFor?: string) => void;
   syncTruncated: (keptMessages: ChatMessage[]) => void;
@@ -111,7 +129,7 @@ const canObserve = () => typeof IntersectionObserver === 'function';
 /**
  * Manages paginated transcript loading (`GET /sessions/{id}/chat?limit=N&before=seq`)
  * with upward infinite scroll, duplicate-fetch guards, chat-switch race
- * protection, and scroll-anchor hooks.
+ * protection, version-mismatch reset, and scroll-anchor hooks.
  */
 export function usePaginatedChat({
   pageSize = CHAT_PAGE_SIZE,
@@ -126,12 +144,15 @@ export function usePaginatedChat({
   const [startIndex, setStartIndex] = useState(0);
   const [nextBefore, setNextBefore] = useState<number | null>(null);
   const [priorTurns, setPriorTurns] = useState(0);
+  const [historyVersion, setHistoryVersion] = useState<string | null>(null);
   const [prependTick, setPrependTick] = useState(0);
   const [autoPaused, setAutoPaused] = useState(false);
   const [sentinel, setSentinel] = useState<HTMLElement | null>(null);
 
   const sessionIdRef = useRef<string | null>(null);
   const pendingInitialRef = useRef<string | null>(null);
+  const fetchGenRef = useRef(0);
+  const resetEpochRef = useRef(0);
   const generationRef = useRef(0);
   const loadingOlderRef = useRef(false);
   const rawEntriesRef = useRef<BackendChatEntry[]>([]);
@@ -141,6 +162,7 @@ export function usePaginatedChat({
   const hasMoreRef = useRef(false);
   const totalRef = useRef(0);
   const priorTurnsRef = useRef(0);
+  const historyVersionRef = useRef<string | null>(null);
 
   const rootRef = useRef(root);
   rootRef.current = root;
@@ -153,6 +175,7 @@ export function usePaginatedChat({
     if (keepPendingFor && pendingInitialRef.current === keepPendingFor) {
       return;
     }
+    resetEpochRef.current += 1;
     generationRef.current += 1;
     sessionIdRef.current = null;
     pendingInitialRef.current = null;
@@ -164,38 +187,98 @@ export function usePaginatedChat({
     hasMoreRef.current = false;
     totalRef.current = 0;
     priorTurnsRef.current = 0;
+    historyVersionRef.current = null;
     setHasMore(false);
     setLoadingOlder(false);
     setTotal(0);
     setStartIndex(0);
     setNextBefore(null);
     setPriorTurns(0);
+    setHistoryVersion(null);
     setAutoPaused(false);
   }, []);
 
+  /**
+   * Fetch the latest page for `sessionId` without mutating any committed pager
+   * state or refs. Callers MUST validate their own race guards (`seq`,
+   * `expectedGeneration`) and then pass the result to `commitInitial`.
+   */
   const loadInitial = useCallback(async (sessionId: string): Promise<InitialChatPage> => {
-    const gen = ++generationRef.current;
-    sessionIdRef.current = sessionId;
+    const fetchGen = ++fetchGenRef.current;
+    const resetEpoch = resetEpochRef.current;
     pendingInitialRef.current = sessionId;
-    loadingOlderRef.current = false;
-    setLoadingOlder(false);
-    setAutoPaused(false);
 
     let res;
     try {
       res = await api.get(`/sessions/${sessionId}/chat`, { params: { limit: pageSize } });
     } finally {
-      if (gen === generationRef.current && pendingInitialRef.current === sessionId) {
+      if (fetchGen === fetchGenRef.current && pendingInitialRef.current === sessionId) {
         pendingInitialRef.current = null;
       }
     }
-    if (gen !== generationRef.current || sessionIdRef.current !== sessionId) {
-      return { page: EMPTY_PAGE, messages: [], stale: true };
+    if (resetEpoch !== resetEpochRef.current || fetchGen !== fetchGenRef.current) {
+      return { sessionId, page: EMPTY_PAGE, messages: [], stale: true };
     }
 
     const page = normalizeChatResponse(res.data);
     const parsed = toChatMessages(parseChatEntries(page.messages, { startIndex: page.start_index }));
+    return { sessionId, page, messages: parsed, stale: false };
+  }, [pageSize]);
 
+  /**
+   * Commit a fetched initial/refresh page into pager refs and state.
+   * On a same-chat refresh with an unchanged `history_version` and contiguous
+   * overlap, preserves already-loaded older pages and merges the updated tail.
+   */
+  const commitInitial = useCallback((loaded: InitialChatPage): CommittedChatPage => {
+    const { sessionId, page } = loaded;
+    generationRef.current += 1;
+    loadingOlderRef.current = false;
+    setLoadingOlder(false);
+    setAutoPaused(false);
+
+    const prevSessionId = sessionIdRef.current;
+    const prevStart = startIndexRef.current;
+    const prevRaw = rawEntriesRef.current;
+    const prevEnd = prevStart + prevRaw.length;
+    const prevTotal = totalRef.current;
+    const prevVersion = historyVersionRef.current;
+    const nextVersion = page.history_version ?? null;
+
+    const canPreserveOlder =
+      prevSessionId === sessionId
+      && prevRaw.length > 0
+      && page.messages.length > 0
+      && prevVersion === nextVersion
+      && prevStart < page.start_index
+      && page.start_index <= prevEnd
+      && page.total >= prevTotal;
+
+    if (canPreserveOlder) {
+      const keepPrefixLen = page.start_index - prevStart;
+      const mergedRaw = [...prevRaw.slice(0, keepPrefixLen), ...page.messages];
+      const nextHistory = toChatMessages(parseChatEntries(mergedRaw, { startIndex: prevStart }));
+
+      rawEntriesRef.current = mergedRaw;
+      historyCountRef.current = nextHistory.length;
+      totalRef.current = page.total;
+      historyVersionRef.current = nextVersion;
+
+      setTotal(page.total);
+      setHistoryVersion(nextVersion);
+
+      return {
+        page,
+        messages: nextHistory,
+        rawMessages: mergedRaw,
+        startIndex: prevStart,
+        total: page.total,
+        preservedOlder: true,
+      };
+    }
+
+    const parsed = loaded.messages;
+    sessionIdRef.current = sessionId;
     rawEntriesRef.current = page.messages;
     historyCountRef.current = parsed.length;
     startIndexRef.current = page.start_index;
@@ -203,15 +286,24 @@ export function usePaginatedChat({
     hasMoreRef.current = page.has_more;
     totalRef.current = page.total;
     priorTurnsRef.current = page.prior_turns;
+    historyVersionRef.current = nextVersion;
 
     setHasMore(page.has_more);
     setTotal(page.total);
     setStartIndex(page.start_index);
     setNextBefore(page.next_before);
     setPriorTurns(page.prior_turns);
+    setHistoryVersion(nextVersion);
 
-    return { page, messages: parsed, stale: false };
-  }, [pageSize]);
+    return {
+      page,
+      messages: parsed,
+      rawMessages: page.messages,
+      startIndex: page.start_index,
+      total: page.total,
+      preservedOlder: false,
+    };
+  }, []);
 
   const loadEarlier = useCallback(async (): Promise<boolean> => {
     const sid = sessionIdRef.current;
@@ -232,6 +324,64 @@ export function usePaginatedChat({
       }
 
       const older = normalizeChatResponse(res.data);
+      const prevVersion = historyVersionRef.current;
+      const olderVersion = older.history_version ?? null;
+      const versionChanged = prevVersion !== olderVersion;
+      const cursorOutOfBounds =
+        before > older.total
+        || older.total < totalRef.current
+        || (older.messages.length === 0 && before > 0)
+        || (older.messages.length > 0 && older.start_index + older.messages.length < before);
+
+      if (versionChanged || cursorOutOfBounds) {
+        // History changed incompatibly (compaction fold, rewind, or clear):
+        // reset cleanly to the latest window instead of merging mismatched indices.
+        let latest = older;
+        if (older.total > 0 && older.start_index + older.messages.length < older.total) {
+          const latestRes = await api.get(`/sessions/${sid}/chat`, { params: { limit: pageSize } });
+          if (gen !== generationRef.current || sessionIdRef.current !== sid) {
+            return false;
+          }
+          latest = normalizeChatResponse(latestRes.data);
+        } else if (older.total === 0) {
+          latest = {
+            ...EMPTY_PAGE,
+            ...(older.history_version !== undefined ? { history_version: older.history_version } : {}),
+          };
+        }
+
+        const latestVersion = latest.history_version ?? null;
+        const nextHistory = toChatMessages(parseChatEntries(latest.messages, { startIndex: latest.start_index }));
+        const prevHistoryCount = historyCountRef.current;
+
+        rawEntriesRef.current = latest.messages;
+        historyCountRef.current = nextHistory.length;
+        startIndexRef.current = latest.start_index;
+        nextBeforeRef.current = latest.next_before;
+        hasMoreRef.current = latest.has_more;
+        totalRef.current = latest.total;
+        priorTurnsRef.current = latest.prior_turns;
+        historyVersionRef.current = latestVersion;
+
+        onPrependRef.current?.({
+          messages: nextHistory,
+          prevHistoryCount,
+          page: latest,
+          mergedRaw: latest.messages,
+          startIndex: latest.start_index,
+          total: latest.total,
+          reset: true,
+        });
+
+        setHasMore(latest.has_more);
+        setTotal(latest.total);
+        setStartIndex(latest.start_index);
+        setNextBefore(latest.next_before);
+        setPriorTurns(latest.prior_turns);
+        setHistoryVersion(latestVersion);
+        return true;
+      }
+
       if (older.messages.length === 0) {
         hasMoreRef.current = false;
         nextBeforeRef.current = null;
@@ -312,8 +462,12 @@ export function usePaginatedChat({
     if (maxSeq >= startIndexRef.current) {
       const keepRawLen = Math.min(rawEntriesRef.current.length, maxSeq - startIndexRef.current + 1);
       rawEntriesRef.current = rawEntriesRef.current.slice(0, keepRawLen);
+      totalRef.current = startIndexRef.current + rawEntriesRef.current.length;
+      setTotal(totalRef.current);
     } else if (histCount === 0) {
       rawEntriesRef.current = [];
+      totalRef.current = startIndexRef.current;
+      setTotal(totalRef.current);
     }
   }, []);
 
@@ -342,8 +496,10 @@ export function usePaginatedChat({
     nextBefore,
     priorTurns,
     priorTurnsRef,
+    historyVersion,
     prependTick,
     loadInitial,
+    commitInitial,
     loadEarlier,
     reset,
     syncTruncated,

@@ -1435,6 +1435,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   });
   const resetPaginatedChat = paginatedChat.reset;
   const loadInitialChat = paginatedChat.loadInitial;
+  const commitInitialChat = paginatedChat.commitInitial;
   const loadEarlierChat = paginatedChat.loadEarlier;
   const syncTruncatedChat = paginatedChat.syncTruncated;
   const priorTurnsRef = paginatedChat.priorTurnsRef;
@@ -1627,7 +1628,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         adoptSession(id);
         if (openingChatRef.current === id) setOpeningChat(null);
         const run = runs.find((item) => item.session_id === id);
-        const { page, messages: history } = loaded;
+        const committed = commitInitialChat(loaded);
+        const { messages: history, rawMessages, startIndex, total } = committed;
         setMessages(history);
         writingRef.current = false;
         setWaitingMsgs(run?.inbox ?? []);
@@ -1642,13 +1644,13 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           // follow it live until it finishes. The turn may already be saved
           // (it ends just after saving), so start from the history before it.
           activeRunRef.current = run;
-          const globalBoundary = replayBoundary(page.messages, run, {
-            startIndex: page.start_index,
-            total: page.total,
+          const globalBoundary = replayBoundary(rawMessages, run, {
+            startIndex,
+            total,
           });
-          const localBoundary = Math.max(0, Math.min(page.messages.length, globalBoundary - page.start_index));
+          const localBoundary = Math.max(0, Math.min(rawMessages.length, globalBoundary - startIndex));
           runBaseRef.current = typeof run.history_len === 'number'
-            ? toChatMessages(parseChatEntries(page.messages.slice(0, localBoundary), { startIndex: page.start_index }))
+            ? toChatMessages(parseChatEntries(rawMessages.slice(0, localBoundary), { startIndex }))
             : history;
           setFollowSid(id);
           setWaiting(true);
@@ -1685,7 +1687,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         return false;
       }
     },
-    [adoptSession, agentId, clearComposerMedia, loadInitialChat, setIsStreaming, setMessages, setOpeningChat],
+    [adoptSession, agentId, clearComposerMedia, commitInitialChat, loadInitialChat, setIsStreaming, setMessages, setOpeningChat],
   );
 
   const finishTurn = useCallback((

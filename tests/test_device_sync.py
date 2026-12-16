@@ -433,6 +433,7 @@ def test_clearing_or_rewinding_a_chat_reaches_the_other_device(pair):
     sync(a, b)
     assert _chat(b, chat_id) == ['m0', 'm1']
     time.sleep(0.01)
+    b.run('DELETE FROM session_messages WHERE session_id=?', chat_id)
     b.run('UPDATE sessions SET chat=? WHERE id=?', json.dumps([]), chat_id)  # clear
     sync(a, b)
     assert _chat(a, chat_id) == [] == _chat(b, chat_id)

@@ -285,7 +285,10 @@ async def test_paginated_chat_api_and_unpaginated_compat(tmp_path, monkeypatch):
         'next_before': None,
         'start_index': 0,
         'prior_turns': 0,
+        'history_version': p1['history_version'],
     }
+    assert isinstance(p1['history_version'], str) and p1['history_version'] != 'empty'
+    assert p1['history_version'] == p2['history_version'] == p3['history_version']
 
     with pytest.raises(HTTPException) as bad_limit:
         await routes.get_chat(sid, ctx, limit=0)
@@ -365,3 +368,376 @@ async def test_device_sync_preserves_messages_saved_in_append_store(tmp_path):
     assert await SessionMessage.count({'session_id': sid}) == 0
     reloaded_a = await Session.get(sid)
     assert reloaded_a is not None and reloaded_a.chat == []
+
+
+async def test_celery_worker_non_sync_save_materializes_for_previously_synced_session(tmp_path):
+    """Finding #3: A previously synced session updated by a Celery worker
+    (chat_merge.active() == False -> sessions.chat = []) must materialize full
+    messages from session_messages when captured by the sync engine, while an
+    explicit clear truncates session_messages first and still syncs []."""
+    from odbms import DBMS
+
+    from cognitrix.config import _ensure_schema
+    from cognitrix.devices import chat_merge
+    from cognitrix.devices.engine import Engine
+    from cognitrix.sessions.base import Session
+    from cognitrix.sessions.messages import SessionMessage
+
+    db_a = tmp_path / 'worker_a.db'
+    db_b = tmp_path / 'worker_b.db'
+
+    await DBMS.initialize_async('sqlite', database=str(db_a))
+    await _ensure_schema()
+    await DBMS.initialize_async('sqlite', database=str(db_b))
+    await _ensure_schema()
+
+    eng_a = Engine(str(db_a), 'dev-a', 'user-a')
+    eng_b = Engine(str(db_b), 'dev-b', 'user-b')
+    eng_a.setup()
+    eng_b.setup()
+
+    # (a) Session created and previously synced between A and B.
+    await DBMS.initialize_async('sqlite', database=str(db_a))
+    chat_merge.set_active(True)
+    try:
+        session_a = Session(agent_id='agent-1', user_id='user-a', chat=_pairs(2))
+        await session_a.save()
+    finally:
+        chat_merge.set_active(False)
+    sid = str(session_a.id)
+
+    initial_entries = eng_a.capture()
+    eng_b.apply(initial_entries)
+    await DBMS.initialize_async('sqlite', database=str(db_b))
+    assert len((await Session.get(sid)).chat) == 4
+
+    # (b) Non-sync worker save (chat_merge.active() == False) appends new messages
+    # and clears inline sessions.chat to [].
+    await DBMS.initialize_async('sqlite', database=str(db_a))
+    chat_merge.set_active(False)
+    worker_copy = await Session.get(sid)
+    assert worker_copy is not None
+    worker_copy.update_history([_msg('user', 'Worker Q'), _msg('assistant', 'Worker A')])
+    await worker_copy.save()
+
+    meta_a = await Session.get_metadata(sid)
+    assert meta_a is not None and meta_a.chat == []
+    assert await SessionMessage.count({'session_id': sid}) == 6
+
+    # (c) Sync engine captures the dirty row and materializes all 6 messages (NOT []).
+    worker_entries = eng_a.capture()
+    assert any(e['t'] == 'sessions' and e['r'] == sid for e in worker_entries)
+    eng_b.apply(worker_entries)
+
+    await DBMS.initialize_async('sqlite', database=str(db_b))
+    reloaded_b = await Session.get(sid)
+    assert reloaded_b is not None
+    assert [m['content'] for m in reloaded_b.chat] == [
+        'Question 0', 'Answer 0', 'Question 1', 'Answer 1', 'Worker Q', 'Worker A',
+    ]
+    assert await SessionMessage.count({'session_id': sid}) == 6
+
+    # (d) Explicit clear (both non-sync and synced) truncates session_messages BEFORE
+    # updating sessions and still syncs [] cleanly to peers.
+    await DBMS.initialize_async('sqlite', database=str(db_a))
+    to_clear = await Session.get(sid)
+    assert to_clear is not None
+    to_clear.chat = []
+    await to_clear.save()
+    assert await SessionMessage.count({'session_id': sid}) == 0
+
+    clear_entries = eng_a.capture()
+    eng_b.apply(clear_entries)
+    await DBMS.initialize_async('sqlite', database=str(db_b))
+    cleared_b = await Session.get(sid)
+    assert cleared_b is not None and cleared_b.chat == []
+    assert await SessionMessage.count({'session_id': sid}) == 0
+
+
+async def test_stale_inline_chat_read_never_deletes_newer_session_messages(tmp_path):
+    """Finding #4: Reading a session whose inline sessions.chat holds a stale
+    legacy snapshot must NEVER delete or truncate newer rows in session_messages."""
+    from cognitrix.api.routes import sessions as routes
+    from cognitrix.sessions.base import Session
+    from cognitrix.sessions.messages import SessionMessage, backfill_messages_if_empty
+
+    await _initialize_routes_db(tmp_path)
+    db_file = tmp_path / 'session-routes.db'
+    full_chat = _pairs(3)  # 6 newer messages in session_messages
+    stale_snapshot = full_chat[:2]  # stale 2-message inline snapshot
+
+    session = await _owned_session('user-1', 'agent-1', chat=full_chat)
+    sid = str(session.id)
+    assert await SessionMessage.count({'session_id': sid}) == 6
+
+    # Simulate a stale inline sessions.chat blob coexisting with newer session_messages rows.
+    con = sqlite3.connect(str(db_file))
+    try:
+        con.execute('UPDATE sessions SET chat=? WHERE id=?', (json.dumps(stale_snapshot), sid))
+        con.commit()
+    finally:
+        con.close()
+
+    # Direct backfill_messages_if_empty must be a no-op when rows already exist.
+    assert await backfill_messages_if_empty(sid, stale_snapshot) is False
+    assert await SessionMessage.count({'session_id': sid}) == 6
+
+    # Session.get, Session.find_one, Session.find_many, and paginated GET must all
+    # preserve the 6 newer rows and never truncate session_messages.
+    for loaded in (
+        await Session.get(sid),
+        await Session.find_one({'id': sid}),
+        (await Session.find_many({'id': sid}))[0],
+    ):
+        assert loaded is not None
+        assert len(loaded.chat) == 6
+        assert await SessionMessage.count({'session_id': sid}) == 6
+
+    page = _json_body(await routes.get_chat(sid, _ctx('user-1'), limit=10))
+    assert page['total'] == 6
+    assert len(page['messages']) == 6
+    assert await SessionMessage.count({'session_id': sid}) == 6
+
+
+async def test_concurrent_appends_and_integrity_error_retry(tmp_path, monkeypatch):
+    """Finding #5: Concurrent appends serialize per session and retry cleanly on
+    IntegrityError instead of crashing Session.save()."""
+    import asyncio
+
+    from cognitrix.sessions.base import Session
+    from cognitrix.sessions.messages import SessionMessage, sync_messages
+
+    await _initialize_routes_db(tmp_path)
+    session = Session(agent_id='agent-1', user_id='user-1', chat=_pairs(1))
+    await session.save()
+    sid = str(session.id)
+
+    # Concurrent in-process sync_messages and Session.save() calls on the same session.
+    s1 = await Session.get(sid)
+    s2 = await Session.get(sid)
+    assert s1 is not None and s2 is not None
+    s1.update_history([_msg('user', 'Concurrent A'), _msg('assistant', 'Reply A')])
+    s2.update_history([_msg('user', 'Concurrent B'), _msg('assistant', 'Reply B')])
+
+    await asyncio.gather(s1.save(), s2.save())
+    assert await SessionMessage.count({'session_id': sid}) == 4
+
+    # Simulate a cross-process unique-constraint clash on the first insert_many attempt:
+    # sync_messages must roll back, re-read, and retry once cleanly.
+    orig_insert_many = SessionMessage.insert_many
+    clashed = False
+
+    async def flaky_insert_many(cls, data):
+        nonlocal clashed
+        if not clashed:
+            clashed = True
+            raise sqlite3.IntegrityError('UNIQUE constraint failed: session_messages.session_id, session_messages.seq')
+        return await orig_insert_many(data)
+
+    monkeypatch.setattr(SessionMessage, 'insert_many', classmethod(flaky_insert_many))
+
+    current = await Session.get(sid)
+    assert current is not None
+    updated_chat = [*current.chat, _msg('user', 'After clash'), _msg('assistant', 'Recovered')]
+    await sync_messages(sid, updated_chat)
+    assert clashed is True
+    assert await SessionMessage.count({'session_id': sid}) == 6
+    final = await Session.get(sid)
+    assert final is not None and final.chat[-1]['content'] == 'Recovered'
+
+
+async def test_paginated_get_does_no_writes_and_lists_avoid_n_plus_1_hydration(tmp_path, monkeypatch):
+    """Finding #7: Paginated GET performs zero DB writes and does not load inline
+    sessions.chat when session_messages rows exist; session lists, ChatIndex scan,
+    and check-in repeated_requests avoid N+1 Session._hydrate queries."""
+    from cognitrix.api.routes import sessions as routes
+    from cognitrix.assistant import checkins
+    from cognitrix.sessions import index as chat_index
+    from cognitrix.sessions import messages as session_messages
+    from cognitrix.sessions.base import Session
+    from cognitrix.sessions.messages import SessionMessage
+
+    await _initialize_routes_db(tmp_path)
+    db_file = tmp_path / 'session-routes.db'
+
+    s1 = await _owned_session('user-1', 'agent-1', chat=_pairs(4))
+    s2 = await _owned_session('user-1', 'agent-1', chat=_pairs(3))
+    s3 = await _owned_session('user-2', 'agent-1', chat=_pairs(2))
+    # Set durable user_id on sessions so ChatIndex group scan & checkins.repeated_requests inspect them.
+    await Session.update_one({'id': str(s1.id)}, {'user_id': 'user-1'})
+    await Session.update_one({'id': str(s2.id)}, {'user_id': 'user-1'})
+    await Session.update_one({'id': str(s3.id)}, {'user_id': 'user-2'})
+    # Also seed non-empty inline chat on s1 to prove paginated GET ignores it when rows exist.
+    con = sqlite3.connect(str(db_file))
+    try:
+        con.execute('UPDATE sessions SET chat=? WHERE id=?', (json.dumps(_pairs(4)), str(s1.id)))
+        con.commit()
+    finally:
+        con.close()
+
+    # 1. Paginated GET performs zero writes and never calls sync_messages / backfill / Session.get.
+    write_calls: list[str] = []
+
+    async def fail_write(name):
+        write_calls.append(name)
+        raise AssertionError(f'unexpected write during paginated GET: {name}')
+
+    monkeypatch.setattr(session_messages, 'sync_messages', lambda *a, **k: fail_write('sync_messages'))
+    monkeypatch.setattr(session_messages, 'backfill_messages_if_empty', lambda *a, **k: fail_write('backfill'))
+    monkeypatch.setattr(SessionMessage, 'insert_many', classmethod(lambda cls, *a, **k: fail_write('insert_many')))
+    monkeypatch.setattr(SessionMessage, 'delete_many', classmethod(lambda cls, *a, **k: fail_write('delete_many')))
+    monkeypatch.setattr(SessionMessage, 'update_one', classmethod(lambda cls, *a, **k: fail_write('update_one')))
+
+    selected_columns: list[tuple[str, ...]] = []
+    orig_find_columns = Session.find_columns.__func__
+
+    async def track_find_columns(cls, conditions=None, columns=('id',), *args, **kwargs):
+        selected_columns.append(tuple(columns))
+        return await orig_find_columns(cls, conditions, columns, *args, **kwargs)
+
+    monkeypatch.setattr(Session, 'find_columns', classmethod(track_find_columns))
+
+    ctx = _ctx('user-1')
+    page = _json_body(await routes.get_chat(str(s1.id), ctx, limit=4))
+    assert page['total'] == 8
+    assert len(page['messages']) == 4
+    assert write_calls == []
+    assert all('chat' not in cols for cols in selected_columns)
+
+    # 2. Session lists, Session.all(), ChatIndex group-chat scan, and checkins.repeated_requests
+    # must NOT trigger N+1 Session._hydrate calls.
+    hydrate_calls: list[str] = []
+    orig_hydrate = Session._hydrate.__func__
+
+    async def track_hydrate(cls, session, **kwargs):
+        if session is not None and getattr(session, 'id', None):
+            hydrate_calls.append(str(session.id))
+        return await orig_hydrate(cls, session, **kwargs)
+
+    monkeypatch.setattr(Session, '_hydrate', classmethod(track_hydrate))
+
+    all_rows = await Session.all()
+    assert {str(r.id) for r in all_rows} >= {str(s1.id), str(s2.id), str(s3.id)}
+    assert hydrate_calls == []
+
+    listed_all = _json_body(await routes.get_all_sessions(ctx))
+    assert {r['id'] for r in listed_all} == {str(s1.id), str(s2.id)}
+    assert hydrate_calls == []
+
+    by_agent = await routes.sessions_by_agent('agent-1', exclude_tasks=False, ctx=ctx)
+    assert {r['id']: (r['message_count'], r['title']) for r in by_agent} == {
+        str(s1.id): (8, 'Question 0'),
+        str(s2.id): (6, 'Question 0'),
+    }
+    assert hydrate_calls == []
+
+    # ChatIndex group-chat scan (when marker absent) does not hydrate ordinary chats.
+    await chat_index.ChatIndex.delete_many({'session_id': chat_index._marker_id('user-1')})
+    await chat_index.rows_for('user-1', [str(s1.id), str(s2.id)])
+    assert hydrate_calls == []
+
+    # checkins.repeated_requests reads first user text without N+1 Session._hydrate.
+    await checkins.repeated_requests('user-1')
+    assert hydrate_calls == []
+
+
+async def test_history_version_stable_on_append_and_changes_on_compaction_fold_and_rewind(tmp_path):
+    """Finding #9: history_version stays constant on pure appends, changes on
+    compaction folds and prefix rewinds/edits, and becomes 'empty' on clear."""
+    from cognitrix.api.routes import sessions as routes
+    from cognitrix.artifacts import Artifact, DocumentArtifact
+    from cognitrix.sessions.base import Session, _history_fingerprint
+
+    await _initialize_routes_db(tmp_path)
+    await Artifact.create_table_async()
+    await DocumentArtifact.create_table_async()
+    ctx = _ctx('user-1')
+
+    session = await _owned_session('user-1', 'agent-1', chat=[])
+    sid = str(session.id)
+
+    empty_page = _json_body(await routes.get_chat(sid, ctx, limit=10))
+    assert empty_page['history_version'] == 'empty'
+
+    # Initial messages establish a non-empty history_version.
+    session.update_history(_pairs(3))  # 6 entries
+    await session.save()
+    p1 = _json_body(await routes.get_chat(sid, ctx, limit=4))
+    v_initial = p1['history_version']
+    assert v_initial and v_initial != 'empty'
+
+    # Pure append MUST preserve history_version so in-flight pagination cursors stay valid.
+    session.update_history([_msg('user', 'Question 3'), _msg('assistant', 'Answer 3')])
+    await session.save()
+    p_appended = _json_body(await routes.get_chat(sid, ctx, limit=4))
+    assert p_appended['total'] == 8
+    assert p_appended['history_version'] == v_initial
+
+    # Prefix rewind (turn 3 dropped -> seq 0 unchanged, seq 6..7 truncated) MUST change history_version.
+    await routes.rewind_session(sid, routes.SessionRewind(turn=3, expected='Question 3'), ctx)
+    p_rewound = _json_body(await routes.get_chat(sid, ctx, limit=4))
+    v_rewound = p_rewound['history_version']
+    assert p_rewound['total'] == 6
+    assert v_rewound != v_initial
+
+    # Subsequent append after rewind keeps the new history_version stable.
+    reloaded = await Session.get(sid)
+    assert reloaded is not None
+    reloaded.update_history([_msg('user', 'Question 3b'), _msg('assistant', 'Answer 3b')])
+    await reloaded.save()
+    p_after_rewind_append = _json_body(await routes.get_chat(sid, ctx, limit=4))
+    assert p_after_rewind_append['history_version'] == v_rewound
+
+    # Compaction fold replaces the prefix with a summary -> MUST change history_version.
+    reloaded = await Session.get(sid)
+    assert reloaded is not None
+    fp = _history_fingerprint(reloaded.chat[:4])
+    assert reloaded._fold_history(4, fp, 'Compacted summary of turns 0..1')
+    await reloaded.save()
+    p_folded = _json_body(await routes.get_chat(sid, ctx, limit=10))
+    v_folded = p_folded['history_version']
+    assert p_folded['total'] == 5
+    assert v_folded != v_rewound
+    assert v_folded != v_initial
+
+    # Explicit clear resets history_version to 'empty'.
+    await routes.delete_chat(sid, ctx)
+    p_cleared = _json_body(await routes.get_chat(sid, ctx, limit=10))
+    assert p_cleared['total'] == 0
+    assert p_cleared['history_version'] == 'empty'
+
+
+async def test_save_keeping_handles_mysql_zero_rowcount_on_identical_update(tmp_path, monkeypatch):
+    """Low finding: _save_keeping must not raise when db.update_one reports 0
+    rows modified on an existing row (e.g. identical same-second UPDATE on MySQL)."""
+    from cognitrix.sessions.base import Session
+
+    await _initialize_routes_db(tmp_path)
+    session = Session(agent_id='agent-1', user_id='user-1', chat=_pairs(1))
+    await session.save()
+    sid = str(session.id)
+
+    db = session._db()
+    insert_attempts = 0
+    orig_insert_one = db.insert_one
+
+    async def zero_update_one(*_args, **_kwargs):
+        return 0
+
+    async def tracked_insert_one(*args, **kwargs):
+        nonlocal insert_attempts
+        insert_attempts += 1
+        return await orig_insert_one(*args, **kwargs)
+
+    monkeypatch.setattr(db, 'update_one', zero_update_one)
+    monkeypatch.setattr(db, 'insert_one', tracked_insert_one)
+
+    # Row exists -> should NOT attempt insert_one and should NOT raise.
+    await session._save_keeping(set(), include_chat=False)
+    assert insert_attempts == 0
+
+    # If the row is genuinely missing, _save_keeping still falls back to insert_one.
+    await Session.delete_many({'id': sid})
+    await session._save_keeping(set(), include_chat=False)
+    assert insert_attempts == 1
+    assert await Session.get_metadata(sid) is not None

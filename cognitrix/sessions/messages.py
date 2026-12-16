@@ -13,10 +13,15 @@ checkpoint, each entry in ``Session.chat`` is stored as its own row in
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
+import sqlite3
+import uuid
 import weakref
+from collections.abc import Awaitable, Callable, Iterable
+from contextlib import asynccontextmanager
 from typing import Any
 
 from pydantic import Field, field_validator
@@ -28,11 +33,74 @@ logger = logging.getLogger('cognitrix.log')
 DEFAULT_PAGE_LIMIT = 50
 MAX_PAGE_LIMIT = 500
 INDEX_NAME = 'ux_session_messages_session_seq'
+EMPTY_HISTORY_VERSION = 'empty'
 
 # Databases where we have already ensured the session_messages table and index
 # in this process. WeakSet avoids holding closed DB handles and prevents id()
 # reuse collisions across tests.
 _ENSURED_DBS: weakref.WeakSet[Any] = weakref.WeakSet()
+
+# Per-(event-loop, session_id) ref-counted locks to serialize concurrent
+# sync_messages / backfill_messages_if_empty calls without leaking entries.
+_SESSION_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop,
+    dict[str, tuple[asyncio.Lock, int]],
+] = weakref.WeakKeyDictionary()
+
+
+@asynccontextmanager
+async def _session_lock(session_id: str):
+    loop = asyncio.get_running_loop()
+    locks = _SESSION_LOCKS.setdefault(loop, {})
+    lock, waiters = locks.get(session_id, (None, 0))
+    if lock is None:
+        lock = asyncio.Lock()
+    locks[session_id] = (lock, waiters + 1)
+    try:
+        async with lock:
+            yield
+    finally:
+        cur_lock, cur_waiters = locks.get(session_id, (None, 0))
+        if cur_lock is lock:
+            if cur_waiters <= 1:
+                locks.pop(session_id, None)
+            else:
+                locks[session_id] = (lock, cur_waiters - 1)
+
+
+def _is_integrity_error(exc: BaseException) -> bool:
+    """True when ``exc`` represents a unique-key / integrity constraint clash."""
+    if isinstance(exc, sqlite3.IntegrityError):
+        return True
+    names = {cls.__name__ for cls in type(exc).__mro__}
+    if names & {'IntegrityError', 'UniqueViolationError', 'UniqueViolation', 'DuplicateKeyError'}:
+        return True
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in ('unique constraint', 'duplicate key', 'duplicate entry', 'integrity error')
+    )
+
+
+def _in_transaction(db: Any) -> bool:
+    current_tx = getattr(db, '_current_tx', None)
+    return bool(callable(current_tx) and current_tx() is not None)
+
+
+def _base_digest(stored: Any) -> str:
+    """Strip an optional rewrite nonce suffix from a stored row digest."""
+    return str(stored or '').split(':', 1)[0]
+
+
+def _history_version_from_row(row_id: Any, seq: Any, digest: Any) -> str:
+    token = f'{int(seq or 0)}:{row_id or ""}:{digest or ""}'
+    return hashlib.sha256(token.encode('utf-8')).hexdigest()[:16]
+
+
+def _history_version_from_fallback(chat: list[dict[str, Any]]) -> str:
+    if not chat:
+        return EMPTY_HISTORY_VERSION
+    return f'inline:{entry_digest(chat[0])}'
 
 
 class SessionMessage(Model):
@@ -153,7 +221,7 @@ def _common_prefix_len(existing: list[dict[str, Any]], new_digests: list[str]) -
             break
         if idx >= len(new_digests):
             break
-        if str(row.get('digest') or '') != new_digests[idx]:
+        if _base_digest(row.get('digest')) != new_digests[idx]:
             break
         common = idx + 1
     return common
@@ -168,10 +236,13 @@ async def sync_messages(
     - Append-only change: inserts only ``seq = M .. N-1``, leaving ``0 .. M-1``
       untouched.
     - Pure truncation (rewind): deletes only ``seq >= N``, leaving ``0 .. N-1``
-      untouched.
+      untouched (updating ``seq=0``'s rewrite tag so ``history_version`` moves).
     - Mid-history edit / compaction fold: inside a transaction, deletes rows
       with ``seq >= common`` and inserts ``common .. N-1``.
     - Clear (empty list): deletes all rows for ``session_id``.
+
+    Serialized per session in-process, wrapped in a DB transaction, and retried
+    once on unique/integrity conflict from a concurrent writer.
 
     Returns the list of entry digests corresponding to ``chat``.
     """
@@ -181,41 +252,102 @@ async def sync_messages(
     if not await ensure_table():
         return new_digests
 
-    existing = await SessionMessage.find_columns(
-        {'session_id': sid},
-        columns=('seq', 'digest'),
-        sort='seq',
-    )
+    async with _session_lock(sid):
+        db = SessionMessage._db()
+        outer_tx = _in_transaction(db)
+        for attempt in range(2):
+            try:
+                async with db.transaction():
+                    existing = await SessionMessage.find_columns(
+                        {'session_id': sid},
+                        columns=('id', 'seq', 'digest'),
+                        sort='seq',
+                    )
 
-    if not entries:
-        if existing:
-            await SessionMessage.delete_many({'session_id': sid})
-        return []
+                    if not entries:
+                        if existing:
+                            await SessionMessage.delete_many({'session_id': sid})
+                        return []
 
-    common = _common_prefix_len(existing, new_digests)
+                    common = _common_prefix_len(existing, new_digests)
 
-    # Exact match: every existing row matches in order and length.
-    if common == len(existing) == len(entries):
-        return new_digests
+                    # Exact match: every existing row matches in order and length.
+                    if common == len(existing) == len(entries):
+                        return new_digests
 
-    # Pure append: existing rows 0..common-1 are unchanged; insert only new rows.
-    if common == len(existing) and len(entries) > common:
-        rows = [_build_row(sid, seq, entries[seq], new_digests[seq]) for seq in range(common, len(entries))]
-        await SessionMessage.insert_many(rows)
-        return new_digests
+                    # Pure append: existing rows 0..common-1 are unchanged; insert only new rows.
+                    if common == len(existing) and len(entries) > common:
+                        rows = [
+                            _build_row(sid, seq, entries[seq], new_digests[seq])
+                            for seq in range(common, len(entries))
+                        ]
+                        await SessionMessage.insert_many(rows)
+                        return new_digests
 
-    # Destructive mutation (rewind, edit, fold, or out-of-order repair):
-    # replace only from ``common`` onwards inside a transaction.
-    db = SessionMessage._db()
-    async with db.transaction():
-        if common == 0:
-            await SessionMessage.delete_many({'session_id': sid})
-        else:
-            await SessionMessage.delete_many({'session_id': sid, 'seq': {'$gte': common}})
-        if common < len(entries):
-            rows = [_build_row(sid, seq, entries[seq], new_digests[seq]) for seq in range(common, len(entries))]
-            await SessionMessage.insert_many(rows)
+                    # Destructive mutation (rewind, edit, fold, or out-of-order repair):
+                    # replace only from ``common`` onwards inside the transaction.
+                    if common == 0:
+                        await SessionMessage.delete_many({'session_id': sid})
+                    else:
+                        await SessionMessage.delete_many({'session_id': sid, 'seq': {'$gte': common}})
+                        # Prefix rows keep their exact ids, while seq=0 gets a fresh rewrite
+                        # nonce so paginated cursors detect rewinds/edits even when seq=0 stays.
+                        seq0_id = existing[0].get('id') if existing else None
+                        if seq0_id:
+                            await SessionMessage.update_one(
+                                {'id': seq0_id},
+                                {'digest': f'{new_digests[0]}:{uuid.uuid4().hex[:8]}'},
+                            )
+                    if common < len(entries):
+                        rows = [
+                            _build_row(sid, seq, entries[seq], new_digests[seq])
+                            for seq in range(common, len(entries))
+                        ]
+                        await SessionMessage.insert_many(rows)
+                    return new_digests
+            except Exception as exc:
+                if attempt == 0 and not outer_tx and _is_integrity_error(exc):
+                    logger.debug('Retrying sync_messages for %s after concurrent write conflict', sid, exc_info=True)
+                    continue
+                raise
     return new_digests
+
+
+async def backfill_messages_if_empty(
+    session_id: str,
+    chat: list[dict[str, Any]] | None,
+) -> bool:
+    """Insert legacy inline ``chat`` rows ONLY when ``session_messages`` has
+    zero rows for ``session_id``.
+
+    Safe to call from read paths: NEVER deletes or truncates existing rows, and
+    silently yields to concurrent writers on duplicate-key conflicts.
+    Returns True if rows were inserted by this call.
+    """
+    entries = list(chat or [])
+    if not entries:
+        return False
+    if not await ensure_table():
+        return False
+    sid = str(session_id)
+    async with _session_lock(sid):
+        db = SessionMessage._db()
+        outer_tx = _in_transaction(db)
+        try:
+            async with db.transaction():
+                if await SessionMessage.count({'session_id': sid}) > 0:
+                    return False
+                rows = [
+                    _build_row(sid, seq, entry, entry_digest(entry))
+                    for seq, entry in enumerate(entries)
+                ]
+                await SessionMessage.insert_many(rows)
+                return True
+        except Exception as exc:
+            if not outer_tx and _is_integrity_error(exc):
+                logger.debug('Skipped concurrent backfill_messages_if_empty for %s', sid)
+                return False
+            raise
 
 
 async def load_messages(
@@ -226,28 +358,60 @@ async def load_messages(
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Load the full ordered chat transcript for ``session_id``.
 
-    If ``fallback_chat`` is non-empty (legacy session or device-synced inline
-    ``sessions.chat``), it is authoritative and is lazily backfilled into
-    ``session_messages`` when ``backfill=True``.
+    Prefers existing ``session_messages`` rows and NEVER deletes or truncates
+    from a read path. Legacy sessions with 0 rows in ``session_messages`` fall
+    back to ``fallback_chat`` and optionally insert-if-empty when
+    ``backfill=True``.
     """
     sid = str(session_id)
+    table_ready = await ensure_table()
+    if table_ready:
+        rows = await SessionMessage.find_many({'session_id': sid}, sort='seq')
+        if rows:
+            entries = [row.payload for row in rows]
+            digests = [_base_digest(row.digest) or entry_digest(row.payload) for row in rows]
+            return entries, digests
+
     if isinstance(fallback_chat, list) and len(fallback_chat) > 0:
         entries = list(fallback_chat)
-        digests = [entry_digest(entry) for entry in entries]
-        if backfill:
+        if backfill and table_ready:
             try:
-                await sync_messages(sid, entries)
+                inserted = await backfill_messages_if_empty(sid, entries)
             except Exception:
                 logger.debug('Could not backfill session_messages for %s', sid, exc_info=True)
-        return entries, digests
+                inserted = False
+            if not inserted:
+                rows = await SessionMessage.find_many({'session_id': sid}, sort='seq')
+                if rows:
+                    return (
+                        [row.payload for row in rows],
+                        [_base_digest(row.digest) or entry_digest(row.payload) for row in rows],
+                    )
+        return entries, [entry_digest(entry) for entry in entries]
 
-    if not await ensure_table():
-        return [], []
+    return [], []
 
-    rows = await SessionMessage.find_many({'session_id': sid}, sort='seq')
-    entries = [row.payload for row in rows]
-    digests = [row.digest or entry_digest(row.payload) for row in rows]
-    return entries, digests
+
+async def _read_history_version(
+    sid: str,
+    total: int,
+    rows: list[SessionMessage] | None = None,
+) -> str:
+    if total <= 0:
+        return EMPTY_HISTORY_VERSION
+    if rows and int(rows[0].seq) == 0:
+        digest = rows[0].digest or entry_digest(rows[0].payload)
+        return _history_version_from_row(rows[0].id, rows[0].seq, digest)
+    first = await SessionMessage.find_columns(
+        {'session_id': sid},
+        columns=('id', 'seq', 'digest'),
+        limit=1,
+        sort='seq',
+    )
+    if not first:
+        return EMPTY_HISTORY_VERSION
+    row0 = first[0]
+    return _history_version_from_row(row0.get('id'), row0.get('seq'), row0.get('digest'))
 
 
 def _slice_fallback(
@@ -257,6 +421,7 @@ def _slice_fallback(
     before: int | None,
 ) -> dict[str, Any]:
     total = len(chat)
+    version = _history_version_from_fallback(chat)
     if total == 0:
         return {
             'messages': [],
@@ -265,6 +430,7 @@ def _slice_fallback(
             'next_before': None,
             'start_index': 0,
             'prior_turns': 0,
+            'history_version': EMPTY_HISTORY_VERSION,
         }
     end = total if before is None else max(0, min(total, before))
     start = max(0, end - limit)
@@ -278,6 +444,7 @@ def _slice_fallback(
         'next_before': start if has_more else None,
         'start_index': start if messages else 0,
         'prior_turns': prior_turns,
+        'history_version': version,
     }
 
 
@@ -287,13 +454,15 @@ async def paginate_messages(
     limit: int = DEFAULT_PAGE_LIMIT,
     before: int | None = None,
     fallback_chat: list[dict[str, Any]] | None = None,
+    fallback_loader: Callable[[], Awaitable[list[dict[str, Any]] | None]] | None = None,
 ) -> dict[str, Any]:
     """Return one page of chat entries ending before ``before`` (or at the
     latest entry when ``before`` is None), in chronological order.
 
-    Queries only the requested slice from ``session_messages`` without loading
-    earlier messages. Legacy sessions whose entries only live in
-    ``fallback_chat`` are lazily backfilled before slicing.
+    Paginates directly from ``session_messages`` with zero DB writes whenever
+    rows exist, never loading or diffing inline ``sessions.chat``. Falls back
+    to inline ``chat`` (insert-if-empty) only when ``session_messages`` has 0
+    rows.
     """
     if isinstance(limit, bool) or limit < 1 or limit > MAX_PAGE_LIMIT:
         raise ValueError(f'limit must be between 1 and {MAX_PAGE_LIMIT}')
@@ -301,29 +470,40 @@ async def paginate_messages(
         raise ValueError('before must be >= 0')
 
     sid = str(session_id)
-    has_fallback = isinstance(fallback_chat, list) and len(fallback_chat) > 0
-    if has_fallback:
-        try:
-            await sync_messages(sid, fallback_chat)
-        except Exception:
-            logger.debug('Could not backfill legacy chat %s during paginate', sid, exc_info=True)
-            return _slice_fallback(list(fallback_chat), limit=limit, before=before)
+
+    async def _resolve_fallback() -> list[dict[str, Any]]:
+        if isinstance(fallback_chat, list) and len(fallback_chat) > 0:
+            return list(fallback_chat)
+        if fallback_loader is not None:
+            loaded = await fallback_loader()
+            if isinstance(loaded, list) and len(loaded) > 0:
+                return list(loaded)
+        return []
 
     if not await ensure_table():
-        return _slice_fallback(list(fallback_chat or []), limit=limit, before=before)
+        return _slice_fallback(await _resolve_fallback(), limit=limit, before=before)
 
     total = await SessionMessage.count({'session_id': sid})
     if total == 0:
-        if has_fallback:
-            return _slice_fallback(list(fallback_chat), limit=limit, before=before)
-        return {
-            'messages': [],
-            'total': 0,
-            'has_more': False,
-            'next_before': None,
-            'start_index': 0,
-            'prior_turns': 0,
-        }
+        legacy = await _resolve_fallback()
+        if not legacy:
+            return {
+                'messages': [],
+                'total': 0,
+                'has_more': False,
+                'next_before': None,
+                'start_index': 0,
+                'prior_turns': 0,
+                'history_version': EMPTY_HISTORY_VERSION,
+            }
+        try:
+            await backfill_messages_if_empty(sid, legacy)
+        except Exception:
+            logger.debug('Could not backfill legacy chat %s during paginate', sid, exc_info=True)
+            return _slice_fallback(legacy, limit=limit, before=before)
+        total = await SessionMessage.count({'session_id': sid})
+        if total == 0:
+            return _slice_fallback(legacy, limit=limit, before=before)
 
     if before is not None and before <= 0:
         return {
@@ -333,6 +513,7 @@ async def paginate_messages(
             'next_before': None,
             'start_index': 0,
             'prior_turns': 0,
+            'history_version': await _read_history_version(sid, total),
         }
 
     conditions: dict[str, Any] = {'session_id': sid}
@@ -354,6 +535,7 @@ async def paginate_messages(
             'next_before': None,
             'start_index': 0,
             'prior_turns': 0,
+            'history_version': await _read_history_version(sid, total),
         }
 
     start_index = int(rows[0].seq)
@@ -363,6 +545,7 @@ async def paginate_messages(
         if start_index > 0
         else 0
     )
+    history_version = await _read_history_version(sid, total, rows)
     return {
         'messages': [row.payload for row in rows],
         'total': total,
@@ -370,7 +553,109 @@ async def paginate_messages(
         'next_before': next_before,
         'start_index': start_index,
         'prior_turns': prior_turns,
+        'history_version': history_version,
     }
+
+
+def _sql_placeholders(dbms: str, count: int, start: int = 1) -> str:
+    if dbms == 'sqlite':
+        return ', '.join('?' for _ in range(count))
+    if dbms == 'postgresql':
+        return ', '.join(f'${i}' for i in range(start, start + count))
+    return ', '.join('%s' for _ in range(count))
+
+
+async def counts_for_sessions(session_ids: Iterable[str]) -> dict[str, int]:
+    """Return ``{session_id: row_count}`` for the given sessions without N+1 queries."""
+    ids = list(dict.fromkeys(str(sid) for sid in session_ids if sid))
+    if not ids or not await ensure_table():
+        return {}
+    db = SessionMessage._db()
+    dbms = getattr(db, 'dbms', '')
+    table = SessionMessage.table_name()
+    counts: dict[str, int] = {}
+    if dbms in ('sqlite', 'postgresql', 'mysql'):
+        q_table = db.q(table)
+        q_sid = db.q('session_id')
+        for offset in range(0, len(ids), 400):
+            chunk = ids[offset:offset + 400]
+            marks = _sql_placeholders(dbms, len(chunk))
+            rows = await db.query(
+                f'SELECT {q_sid} AS session_id, COUNT(*) AS cnt '
+                f'FROM {q_table} WHERE {q_sid} IN ({marks}) GROUP BY {q_sid}',
+                tuple(chunk),
+            )
+            for row in rows or []:
+                counts[str(row['session_id'])] = int(row['cnt'] or 0)
+        return counts
+    for sid in ids:
+        counts[sid] = await SessionMessage.count({'session_id': sid})
+    return counts
+
+
+async def first_user_messages_for_sessions(
+    session_ids: Iterable[str],
+    *,
+    require_explicit_text: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Return ``{session_id: payload}`` for the earliest user text message of
+    each session in ``session_ids`` without hydrating full transcripts."""
+    ids = list(dict.fromkeys(str(sid) for sid in session_ids if sid))
+    if not ids or not await ensure_table():
+        return {}
+    db = SessionMessage._db()
+    dbms = getattr(db, 'dbms', '')
+    table = SessionMessage.table_name()
+    out: dict[str, dict[str, Any]] = {}
+    if dbms in ('sqlite', 'postgresql', 'mysql'):
+        q_table = db.q(table)
+        q_sid = db.q('session_id')
+        q_seq = db.q('seq')
+        q_payload = db.q('payload')
+        q_role = db.q('role')
+        q_type = db.q('entry_type')
+        q_turn = db.q('is_user_turn')
+        for offset in range(0, len(ids), 400):
+            chunk = ids[offset:offset + 400]
+            marks = _sql_placeholders(dbms, len(chunk))
+            if require_explicit_text:
+                turn_mark = _sql_placeholders(dbms, 1, start=len(chunk) + 1)
+                cond = f'{q_sid} IN ({marks}) AND {q_turn} = {turn_mark}'
+                params: tuple[Any, ...] = (*chunk, db.adapt(True))
+            else:
+                cond = f"{q_sid} IN ({marks}) AND LOWER({q_role}) = 'user' AND ({q_type} = 'text' OR {q_type} = '')"
+                params = tuple(chunk)
+            rows = await db.query(
+                f'SELECT m.{q_sid} AS session_id, m.{q_payload} AS payload '
+                f'FROM {q_table} m '
+                f'JOIN (SELECT {q_sid} AS sid, MIN({q_seq}) AS min_seq '
+                f'FROM {q_table} WHERE {cond} GROUP BY {q_sid}) f '
+                f'ON m.{q_sid} = f.sid AND m.{q_seq} = f.min_seq',
+                params,
+            )
+            for row in rows or []:
+                raw = row.get('payload')
+                if isinstance(raw, str):
+                    try:
+                        raw = json.loads(raw)
+                    except ValueError:
+                        continue
+                if isinstance(raw, dict):
+                    out[str(row['session_id'])] = raw
+        return out
+    for sid in ids:
+        cond_dict: dict[str, Any] = {'session_id': sid}
+        if require_explicit_text:
+            cond_dict['is_user_turn'] = True
+        rows = await SessionMessage.find_many(cond_dict, limit=1 if require_explicit_text else 10, sort='seq')
+        for row in rows:
+            payload = row.payload
+            if require_explicit_text or (
+                str(payload.get('role', '')).lower() == 'user' and payload.get('type', 'text') == 'text'
+            ):
+                out[sid] = payload
+                break
+    return out
 
 
 async def count_for_session(session_id: str) -> int:

@@ -520,6 +520,8 @@ class CognitrixApp(App):
             sessions = await Session.all()
             # Filter to sessions for this agent and sort by datetime
             agent_sessions = [s for s in sessions if s.agent_id == str(self.agent.id)]
+            for s in agent_sessions:
+                await Session._hydrate(s)
 
             for s in agent_sessions:
                 # Build a label from the session datetime or first message

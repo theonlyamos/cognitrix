@@ -105,13 +105,32 @@ async def _owner_of(session) -> str:
     return str(getattr(binding, 'user_id', '') or '') if binding is not None else ''
 
 
-def _fields(session, owner: str) -> dict[str, Any]:
+def _fields(
+    session,
+    owner: str,
+    *,
+    message_count: int | None = None,
+    first_user_message: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     from cognitrix.api.routes.sessions import _session_title, _started_by
     from cognitrix.teams import group_chat
 
     chat = session.chat or []
     team = bool(getattr(session, 'group_chat', None)) and bool(session.team_id)
     changed = getattr(session, 'updated_at', None)
+    if team:
+        title = group_chat.chat_title(chat)
+    else:
+        auto_title = (getattr(session, 'auto_title', None) or '').strip()
+        if auto_title:
+            title = auto_title
+        elif chat:
+            title = _session_title(chat)
+        elif first_user_message is not None:
+            title = _session_title([first_user_message])
+        else:
+            title = 'New conversation'
+    count = len(chat) if chat else (message_count if message_count is not None else 0)
     return {
         'session_id': str(session.id),
         'user_id': owner,
@@ -119,12 +138,12 @@ def _fields(session, owner: str) -> dict[str, Any]:
         'agent_id': str(session.agent_id or ''),
         'team_id': str(session.team_id or ''),
         'project_id': str(getattr(session, 'project_id', None) or ''),
-        'title': group_chat.chat_title(chat) if team else ((getattr(session, 'auto_title', None) or '').strip() or _session_title(chat)),
+        'title': title,
         'custom_title': (getattr(session, 'title', None) or '').strip(),
         'pinned': bool(getattr(session, 'pinned', False)),
         'archived': bool(getattr(session, 'archived', False)),
         'incognito': bool(getattr(session, 'incognito', False)),
-        'message_count': len(chat),
+        'message_count': count,
         'started': str(session.datetime or ''),
         'changed': changed.isoformat() if hasattr(changed, 'isoformat') else str(changed or ''),
         'started_by': _started_by(session),
@@ -204,23 +223,58 @@ async def rows_for(user_id: str, owned_ids: list[str]) -> list[ChatIndex]:
     known = {row.session_id for row in rows}
     added = False
 
-    # Chats bound to this person without a row yet.
+    # Chats bound to this person without a row yet: avoid N+1 full-transcript
+    # hydration by batching message counts and first user turns for ordinary chats.
+    from cognitrix.sessions import messages as session_messages
+
+    missing_ordinary: list[Any] = []
     for session_id in owned_ids:
         if session_id in known:
             continue
-        session = await Session.get(session_id)
+        session = await Session.get_metadata(session_id)
         if session is None:
             continue
         if session.task_id or session.run_id:
             await _upsert({'session_id': session_id, 'user_id': str(user_id), 'kind': KIND_SKIP})
-        else:
+            added = True
+        elif bool(getattr(session, 'group_chat', None)) and bool(session.team_id):
+            await Session._hydrate(session)
             await _upsert(_fields(session, str(user_id)))
+            added = True
+        else:
+            missing_ordinary.append(session)
+
+    if missing_ordinary:
+        need_counts = [str(s.id) for s in missing_ordinary if not (s.chat or [])]
+        counts = await session_messages.counts_for_sessions(need_counts) if need_counts else {}
+        need_titles = [
+            str(s.id)
+            for s in missing_ordinary
+            if not (s.chat or []) and not (getattr(s, 'auto_title', None) or '').strip()
+        ]
+        first_msgs = (
+            await session_messages.first_user_messages_for_sessions(need_titles, require_explicit_text=True)
+            if need_titles
+            else {}
+        )
+        for session in missing_ordinary:
+            sid = str(session.id)
+            await _upsert(
+                _fields(
+                    session,
+                    str(user_id),
+                    message_count=counts.get(sid),
+                    first_user_message=first_msgs.get(sid),
+                ),
+            )
         added = True
 
-    # Group chats have no binding; look through this person's sessions once.
+    # Group chats have no binding; look through this person's sessions once
+    # without N+1 message hydration, hydrating only unindexed group chats.
     if _marker_id(str(user_id)) not in known:
-        for session in await Session.find({'user_id': str(user_id)}):
+        for session in await Session.find({'user_id': str(user_id)}, hydrate_messages=False):
             if session.group_chat and session.team_id and str(session.id) not in known:
+                await Session._hydrate(session)
                 await _upsert(_fields(session, str(user_id)))
         await _upsert({'session_id': _marker_id(str(user_id)), 'user_id': str(user_id), 'kind': KIND_MARKER})
         added = True
