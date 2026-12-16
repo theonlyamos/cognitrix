@@ -139,9 +139,9 @@ def build_frontend_dev_redirect_url(dev_url: str, path: str, query: str = '') ->
         return None
     if query and any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in query):
         return None
-    target = f'{base}/{path}' if path else f'{base}/'
+    target = (base + '/') + path if path else base + '/'
     if query:
-        target = f'{target}?{query}'
+        target = (target + '?') + query
     base_parts = urlsplit(base)
     target_parts = urlsplit(target)
     if (target_parts.scheme, target_parts.netloc) != (base_parts.scheme, base_parts.netloc):

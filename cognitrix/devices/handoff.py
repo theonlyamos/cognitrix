@@ -147,10 +147,13 @@ def _same_path(a: Path, b: Path) -> bool:
     return os.path.normcase(os.path.realpath(os.fspath(a))) == os.path.normcase(os.path.realpath(os.fspath(b)))
 
 
-def _is_inside(child: Path, parent: Path) -> bool:
-    c = Path(os.path.normcase(os.path.realpath(os.fspath(child))))
-    p = Path(os.path.normcase(os.path.realpath(os.fspath(parent))))
-    return c == p or p in c.parents
+def _expand_home(raw: str) -> str:
+    """Expand a leading ``~`` for the current user only (never ``~otheruser``)."""
+    if raw == '~':
+        return str(Path.home())
+    if raw.startswith(('~/', '~\\')):
+        return os.path.join(str(Path.home()), raw[2:].lstrip('/\\'))
+    return raw
 
 
 async def _validate_repo_folder(
@@ -169,32 +172,39 @@ async def _validate_repo_folder(
     text = str(raw_path or '').strip()
     if not text:
         raise git_handoff.HandoffError('invalid_path', 'Folder path is empty.', status=400)
-    candidate = Path(text).expanduser()
-    if not candidate.is_absolute():
+    expanded = _expand_home(text)
+    if not os.path.isabs(expanded):
         raise git_handoff.HandoffError('invalid_path', f"'{text}' is not a full folder path.", status=400)
 
     worktrees = await _session_project_worktrees(session, owner)
     try:
-        resolved = candidate.resolve()
+        resolved_str = os.path.realpath(expanded)
     except OSError as exc:
         raise git_handoff.HandoffError('invalid_path', f"Can't open '{text}': {exc}", status=400) from None
 
     for wt in worktrees:
-        if _is_inside(resolved, wt):
-            if require_git:
-                repo_root = await asyncio.to_thread(git_handoff._resolve_repo_root, resolved)  # noqa: SLF001
-                if not _same_path(repo_root, wt):
-                    raise git_handoff.HandoffError(
-                        'invalid_path',
-                        f"'{text}' resolves outside the chat's project checkout.",
-                        status=403,
-                    )
-                return repo_root, True
-            return resolved, True
+        wt_real = os.path.realpath(os.fspath(wt))
+        wt_prefix = wt_real if wt_real.endswith(os.sep) else wt_real + os.sep
+        if resolved_str == wt_real:
+            matched = Path(wt_real)
+        elif resolved_str.startswith(wt_prefix):
+            matched = Path(resolved_str)
+        else:
+            continue
+        if require_git:
+            repo_root = await asyncio.to_thread(git_handoff._resolve_repo_root, matched)  # noqa: SLF001
+            if not _same_path(repo_root, wt):
+                raise git_handoff.HandoffError(
+                    'invalid_path',
+                    f"'{text}' resolves outside the chat's project checkout.",
+                    status=403,
+                )
+            return repo_root, True
+        return matched, True
 
     scratch = session.scratch_path() if session is not None and hasattr(session, 'scratch_path') else None
     try:
-        validated = validate_folder(text, 'write', scratch=scratch)
+        validated = validate_folder(expanded, 'write', scratch=scratch)
     except FolderError as exc:
         raise git_handoff.HandoffError('invalid_path', str(exc), status=400) from None
 

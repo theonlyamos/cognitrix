@@ -1692,3 +1692,106 @@ async def test_handoff_api_routes_enforce_auth_and_group_authorization(paired, t
     with pytest.raises(HTTPException) as non_group_owner:
         await devices.inspect_chat_handoff(other_chat.id, ctx=other_ctx)
     assert non_group_owner.value.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# 10. Folder authorization & home expansion (_expand_home, _validate_repo_folder)
+# ---------------------------------------------------------------------------
+
+
+def test_expand_home_expands_only_current_user(tmp_path, monkeypatch):
+    fake_home = tmp_path / 'home'
+    monkeypatch.setattr(Path, 'home', staticmethod(lambda: fake_home))
+
+    assert handoff._expand_home('~') == str(fake_home)  # noqa: SLF001
+    assert handoff._expand_home('~/repo') == os.path.join(str(fake_home), 'repo')  # noqa: SLF001
+    assert handoff._expand_home('~\\repo') == os.path.join(str(fake_home), 'repo')  # noqa: SLF001
+    assert handoff._expand_home('~//repo') == os.path.join(str(fake_home), 'repo')  # noqa: SLF001
+    assert handoff._expand_home('~otheruser/repo') == '~otheruser/repo'  # noqa: SLF001
+    assert handoff._expand_home('relative/repo') == 'relative/repo'  # noqa: SLF001
+    assert handoff._expand_home(str(tmp_path)) == str(tmp_path)  # noqa: SLF001
+
+
+async def test_validate_repo_folder_home_expansion_and_rejects_other_user(tmp_path, monkeypatch):
+    from cognitrix.config import settings
+
+    fake_home = tmp_path / 'home'
+    repo = _init_repo(fake_home / 'myrepo')
+    monkeypatch.setattr(Path, 'home', staticmethod(lambda: fake_home))
+    monkeypatch.setattr(settings, 'tools_root', fake_home.resolve())
+    monkeypatch.setattr(settings, 'workdir', (tmp_path / 'data').resolve())
+    monkeypatch.setenv('COGNITRIX_ALLOWED_FOLDERS', str(fake_home.resolve()))
+    monkeypatch.setattr(handoff, '_session_project_worktrees', AsyncMock(return_value=[]))
+
+    chat = _mock_session('owner-1')
+
+    home_path, is_wt = await handoff._validate_repo_folder('~', chat, 'owner-1', require_git=False)  # noqa: SLF001
+    assert home_path == fake_home.resolve()
+    assert is_wt is False
+
+    repo_root, is_wt = await handoff._validate_repo_folder('~/myrepo', chat, 'owner-1', require_git=True)  # noqa: SLF001
+    assert repo_root == repo.resolve()
+    assert is_wt is False
+
+    for bad in ('~otheruser/repo', '~otheruser', 'relative/repo'):
+        with pytest.raises(git_handoff.HandoffError) as exc:
+            await handoff._validate_repo_folder(bad, chat, 'owner-1', require_git=False)  # noqa: SLF001
+        assert exc.value.code == 'invalid_path'
+        assert exc.value.status == 400
+
+
+async def test_validate_repo_folder_project_worktree_exact_subdir_and_sibling_prefix(tmp_path, monkeypatch):
+    from cognitrix.config import settings
+
+    allowed_dir = tmp_path / 'allowed'
+    allowed_dir.mkdir()
+    wt_parent = tmp_path / 'worktrees'
+    wt = _init_repo(wt_parent / 'proj')
+    sub = wt / 'src' / 'pkg'
+    sub.mkdir(parents=True)
+    sibling = _init_repo(wt_parent / 'proj-evil')
+    escape_link = wt / 'escape'
+    escape_link.symlink_to(sibling)
+
+    monkeypatch.setattr(settings, 'tools_root', allowed_dir.resolve())
+    monkeypatch.setattr(settings, 'workdir', (tmp_path / 'data').resolve())
+    monkeypatch.setenv('COGNITRIX_ALLOWED_FOLDERS', str(allowed_dir.resolve()))
+    monkeypatch.setattr(handoff, '_session_project_worktrees', AsyncMock(return_value=[wt.resolve()]))
+
+    chat = _mock_session('owner-1')
+
+    # Exact worktree path passes (both with and without git root resolution).
+    matched_wt, is_wt = await handoff._validate_repo_folder(str(wt), chat, 'owner-1', require_git=False)  # noqa: SLF001
+    assert matched_wt == wt.resolve()
+    assert is_wt is True
+
+    root_wt, is_wt = await handoff._validate_repo_folder(str(wt), chat, 'owner-1', require_git=True)  # noqa: SLF001
+    assert root_wt == wt.resolve()
+    assert is_wt is True
+
+    # Subdirectory inside worktree passes and resolves to the worktree repo root when require_git=True.
+    matched_sub, is_wt = await handoff._validate_repo_folder(str(sub), chat, 'owner-1', require_git=False)  # noqa: SLF001
+    assert matched_sub == sub.resolve()
+    assert is_wt is True
+
+    root_sub, is_wt = await handoff._validate_repo_folder(str(sub), chat, 'owner-1', require_git=True)  # noqa: SLF001
+    assert root_sub == wt.resolve()
+    assert is_wt is True
+
+    # Sibling prefix path (<worktree>-evil) is NOT matched as inside the worktree.
+    with pytest.raises(git_handoff.HandoffError) as sibling_err:
+        await handoff._validate_repo_folder(str(sibling), chat, 'owner-1', require_git=False)  # noqa: SLF001
+    assert sibling_err.value.code == 'invalid_path'
+    assert sibling_err.value.status == 400
+
+    # Symlink inside worktree pointing to sibling outside worktree is rejected after realpath resolution.
+    with pytest.raises(git_handoff.HandoffError) as escape_err:
+        await handoff._validate_repo_folder(str(escape_link), chat, 'owner-1', require_git=False)  # noqa: SLF001
+    assert escape_err.value.code == 'invalid_path'
+    assert escape_err.value.status == 400
+
+    # Even if wt_parent is in allowed folders, sibling prefix is not treated as a project worktree.
+    monkeypatch.setenv('COGNITRIX_ALLOWED_FOLDERS', str(wt_parent.resolve()))
+    sib_path, sib_is_wt = await handoff._validate_repo_folder(str(sibling), chat, 'owner-1', require_git=True)  # noqa: SLF001
+    assert sib_path == sibling.resolve()
+    assert sib_is_wt is False
