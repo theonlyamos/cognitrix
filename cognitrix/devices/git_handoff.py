@@ -931,7 +931,7 @@ def _collect_tracked_diffs(
     staged_all = _parse_diff_raw_z(staged_raw.stdout)
     unstaged_all = _parse_diff_raw_z(unstaged_raw.stdout)
 
-    excluded_secrets: list[dict[str, Any]] = []
+    excluded_files: list[dict[str, Any]] = []
     staged_exclude_paths: list[str] = []
     unstaged_exclude_paths: list[str] = []
     staged_kept_raw: list[dict[str, str]] = []
@@ -949,7 +949,7 @@ def _collect_tracked_diffs(
                 break
         if reason and not include_secrets:
             excl_list.extend(paths)
-            excluded_secrets.append({'path': secret_path, 'reason': reason, 'scope': scope})
+            excluded_files.append({'path': secret_path, 'reason': reason, 'scope': scope})
         else:
             kept_list.append(entry)
 
@@ -999,7 +999,7 @@ def _collect_tracked_diffs(
 
     staged_kept = [_public_diff_entry(e) for e in staged_kept_raw]
     unstaged_kept = [_public_diff_entry(e) for e in unstaged_kept_raw]
-    return staged_kept, unstaged_kept, excluded_secrets, staged_patch, unstaged_patch
+    return staged_kept, unstaged_kept, excluded_files, staged_patch, unstaged_patch
 
 
 def _list_untracked(repo_root: Path) -> list[str]:
@@ -1234,12 +1234,12 @@ def inspect_repo(
 
     staged_files: list[dict[str, str]] = []
     unstaged_files: list[dict[str, str]] = []
-    excluded_secrets: list[dict[str, Any]] = []
+    excluded_files: list[dict[str, Any]] = []
     staged_bytes = 0
     unstaged_bytes = 0
     if head_sha:
         try:
-            staged_files, unstaged_files, excluded_secrets, sp, up = _collect_tracked_diffs(
+            staged_files, unstaged_files, excluded_files, sp, up = _collect_tracked_diffs(
                 root,
                 include_secrets=include_secrets,
                 max_file_bytes=max_file_bytes,
@@ -1264,7 +1264,7 @@ def inspect_repo(
             continue
         reason = match_secret_path(rel)
         if reason and not include_secrets:
-            excluded_secrets.append({'path': rel, 'reason': reason, 'scope': 'untracked', 'size': st.st_size})
+            excluded_files.append({'path': rel, 'reason': reason, 'scope': 'untracked', 'size': st.st_size})
             continue
         if st.st_size > max_file_bytes:
             blockers.append({
@@ -1293,7 +1293,7 @@ def inspect_repo(
         'staged': staged_files,
         'unstaged': unstaged_files,
         'untracked': untracked_files,
-        'excluded_secrets': excluded_secrets,
+        'excluded_secrets': excluded_files,
         'include_secrets': include_secrets,
         'estimated_bytes': estimated_bytes,
         'limits': {'max_file_bytes': max_file_bytes, 'max_bundle_bytes': max_bundle_bytes},
@@ -1457,7 +1457,7 @@ def build_bundle(
     )
     hid = handoff_id or uuid.uuid4().hex
 
-    staged_files, unstaged_files, excluded_secrets, staged_bytes, unstaged_bytes = _collect_tracked_diffs(
+    staged_files, unstaged_files, excluded_files, staged_bytes, unstaged_bytes = _collect_tracked_diffs(
         root,
         include_secrets=include_secrets,
         max_file_bytes=max_file_bytes,
@@ -1513,7 +1513,7 @@ def build_bundle(
             st = assert_safe_host_file(root, rel)
             reason = match_secret_path(rel)
             if reason and not include_secrets:
-                excluded_secrets.append({'path': rel, 'reason': reason, 'scope': 'untracked', 'size': st.st_size})
+                excluded_files.append({'path': rel, 'reason': reason, 'scope': 'untracked', 'size': st.st_size})
                 continue
             if st.st_size > max_file_bytes:
                 raise HandoffError(
@@ -1596,7 +1596,7 @@ def build_bundle(
                 'commits': commits,
             },
             'include_secrets': bool(include_secrets),
-            'excluded_secrets': excluded_secrets,
+            'excluded_secrets': excluded_files,
             'limits': {
                 'max_file_bytes': max_file_bytes,
                 'max_bundle_bytes': max_bundle_bytes,
