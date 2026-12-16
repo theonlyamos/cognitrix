@@ -29,6 +29,8 @@ interface TaskData {
   schedule_cron?: string | null;
   schedule_enabled?: boolean;
   schedule_tz?: string | null;
+  pre_check_command?: string | null;
+  pre_check_timeout?: number | null;
   swarm?: boolean;
   read_memory?: boolean;
   computer?: string | null;
@@ -115,6 +117,8 @@ export default function TaskPage() {
   const [intervalUnit, setIntervalUnit] = useState('minutes');
   const [cronExpr, setCronExpr] = useState('');
   const [scheduleEnabled, setScheduleEnabled] = useState(true);
+  const [preCheckCommand, setPreCheckCommand] = useState('');
+  const [preCheckTimeout, setPreCheckTimeout] = useState('');
   const [when, setWhen] = useState<When>(searchParams.get('repeat') ? 'repeat' : 'now');
   const [repeat, setRepeat] = useState<Repeat>('daily');
   const [atTime, setAtTime] = useState('09:00');
@@ -145,6 +149,8 @@ export default function TaskPage() {
     setSwarm(!!existing.swarm);
     setReadMemory(!!existing.read_memory);
     setCronZone(existing.schedule_tz ?? null);
+    setPreCheckCommand(existing.pre_check_command || '');
+    setPreCheckTimeout(existing.pre_check_timeout != null ? String(existing.pre_check_timeout) : '');
     if (existing.schedule_at) {
       setWhen('later');
       setScheduleAt(utcToLocalInput(existing.schedule_at));
@@ -238,6 +244,14 @@ export default function TaskPage() {
     if (scheduleMode === 'once' && !scheduleAt) return setError(tr('ui.taskPage.pickATimeForThe'));
     if (scheduleMode === 'interval' && (!intervalN || Number(intervalN) < 1)) return setError(tr('ui.taskPage.intervalMustBeAtLeast'));
     if (scheduleMode === 'cron' && !cronLine) return setError(tr('ui.taskPage.enterACronExpression'));
+    const trimmedPreCheck = scheduleMode !== 'none' ? preCheckCommand.trim() : '';
+    const parsedPreCheckTimeout = trimmedPreCheck && preCheckTimeout.trim() !== '' ? Number(preCheckTimeout) : null;
+    if (
+      parsedPreCheckTimeout !== null
+      && (!Number.isInteger(parsedPreCheckTimeout) || parsedPreCheckTimeout < 1 || parsedPreCheckTimeout > 120)
+    ) {
+      return setError(tr('ui.taskPage.preCheckTimeoutRange'));
+    }
     setError('');
     setSaving(true);
     try {
@@ -265,6 +279,8 @@ export default function TaskPage() {
         // A clock time picked here is in this person's time zone; a custom line keeps the zone it had.
         schedule_tz: scheduleMode === 'cron' ? (repeat === 'custom' ? cronZone : browserZone()) : null,
         schedule_enabled: scheduleMode !== 'none' && scheduleEnabled,
+        pre_check_command: trimmedPreCheck || null,
+        pre_check_timeout: parsedPreCheckTimeout,
         ...(existing?.status ? { status: existing.status } : {}),
       });
       // Land on the task's details page (new tasks included — the POST returns the id).
@@ -413,6 +429,39 @@ export default function TaskPage() {
               <input type="checkbox" checked={scheduleEnabled} onChange={(e) => setScheduleEnabled(e.target.checked)} className="accent-[var(--accent)]" />
               <span className="text-sm">{tr('ui.taskPage.scheduleEnabled')}</span>
             </label>
+          )}
+          {scheduleMode !== 'none' && (
+            <div className="space-y-2 rounded border border-line bg-panel/50 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label htmlFor="task-pre-check-command" className="text-[12.5px] font-medium text-fg">
+                  {tr('ui.taskPage.preCheckCommand')}
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <label htmlFor="task-pre-check-timeout" className="text-[12px] text-fg-dim">
+                    {tr('ui.taskPage.preCheckTimeout')}
+                  </label>
+                  <Input
+                    id="task-pre-check-timeout"
+                    type="number"
+                    min={1}
+                    max={120}
+                    value={preCheckTimeout}
+                    onChange={(e) => setPreCheckTimeout(e.target.value)}
+                    placeholder="30"
+                    className="w-20 font-mono text-[12.5px]"
+                  />
+                </div>
+              </div>
+              <Input
+                id="task-pre-check-command"
+                value={preCheckCommand}
+                onChange={(e) => setPreCheckCommand(e.target.value)}
+                maxLength={2000}
+                placeholder={tr('ui.taskPage.preCheckPlaceholder')}
+                className="font-mono text-[12.5px]"
+              />
+              <p className="text-[12px] text-fg-dim">{tr('ui.taskPage.preCheckHint')}</p>
+            </div>
           )}
         </div>
       </Field>
