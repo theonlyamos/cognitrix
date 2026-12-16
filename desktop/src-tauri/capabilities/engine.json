@@ -4,11 +4,15 @@
   "description": "The Cognitrix UI, served by the local engine on 127.0.0.1. Only the app's own windows load it, and navigation away from the engine opens in the browser instead.",
   "windows": [
     "main",
-    "quick"
+    "quick",
+    "thread-*"
   ],
   "remote": {
     "urls": [
-      "http://127.0.0.1:*"
+      "http://127.0.0.1:*",
+      "http://localhost:*",
+      "https://127.0.0.1:*",
+      "https://localhost:*"
     ]
   },
   "permissions": [
@@ -32,6 +36,7 @@
     "allow-desktop-notify",
     "allow-show-main-window",
     "allow-open-app-window",
+    "allow-open-thread-window",
     "allow-install-app",
     "allow-uninstall-app",
     "allow-list-installed-apps",

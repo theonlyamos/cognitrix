@@ -1,4 +1,5 @@
-import { isDesktop, windowAction } from '@/lib/desktop';
+import { ArrowUpLeft } from 'lucide-react';
+import { desktop, isDesktop, windowAction } from '@/lib/desktop';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 
@@ -34,10 +35,22 @@ export function WindowControls({ height = 42 }: { height?: number }) {
  * controls. The web app has no top bar; search, notifications and settings
  * live in the sidebar.
  */
-export default function TitleBar() {
+export default function TitleBar({ popout = false, mainPath }: { popout?: boolean; mainPath?: string } = {}) {
   if (!isDesktop()) return null;
   return (
-    <header data-tauri-drag-region className="relative z-30 flex h-8 flex-none select-none items-center justify-end border-b border-line bg-panel">
+    <header data-tauri-drag-region className="relative z-30 flex h-8 flex-none select-none items-center justify-between border-b border-line bg-panel">
+      <div className="flex items-center pl-2">
+        {popout && (
+          <button
+            type="button"
+            onClick={() => void desktop.showMain(mainPath)}
+            className="inline-flex h-6 items-center gap-1 rounded px-2 text-[11.5px] text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg"
+          >
+            <ArrowUpLeft size={12} aria-hidden />
+            <span>{tr('ui.titleBar.openInMainWindow')}</span>
+          </button>
+        )}
+      </div>
       <WindowControls height={32} />
     </header>
   );

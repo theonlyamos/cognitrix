@@ -24,6 +24,7 @@ import { useApprovalSeen } from '@/hooks/useApprovalSeen';
 import { setViewingChat } from '@/lib/chatPresence';
 import { replyPreview, useOptionalNotifications } from '@/context/NotificationsContext';
 import { CHATS_EDITED, chatsStale, setChatNav, type ChatsEditedDetail } from '@/lib/chatNav';
+import { desktop, isDesktop } from '@/lib/desktop';
 import { tr } from '@/lib/i18n';
 import { ChatApprovalCard } from '@/components/ChatApprovalCard';
 import { AccessRequestCard } from '@/components/AccessRequestCard';
@@ -736,6 +737,17 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
               </button>
             ))}
             {members.length > 5 && <span className="hidden text-[12px] text-fg-dim sm:inline">+{members.length - 5}</span>}
+            {chatId && isDesktop() && params.get('popout') !== '1' && (
+              <button
+                type="button"
+                onClick={() => void desktop.openThreadWindow(chatId, { title: activeChat?.title, teamId }).catch(() => {})}
+                aria-label={tr('ui.home.openInNewWindow')}
+                title={tr('ui.home.openInNewWindow')}
+                className="inline-flex h-11 min-w-11 flex-none items-center justify-center rounded-lg px-2.5 text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg md:h-9 md:min-w-9"
+              >
+                <svg aria-hidden width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M15 3h6v6" /><path d="M10 14 21 3" /><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></svg>
+              </button>
+            )}
             {chatId && (
               <button
                 type="button"

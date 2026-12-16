@@ -16,7 +16,7 @@ import { parseSavedReply } from '@/lib/savedReply';
 import { useResource } from '@/hooks/useResource';
 import { LIGHT } from '@/lib/sharedGet';
 import { api, errorMessage } from '@/lib/api';
-import { desktop } from '@/lib/desktop';
+import { desktop, isDesktop } from '@/lib/desktop';
 import { replyPreview, useOptionalNotifications } from '@/context/NotificationsContext';
 import { AGENTS_CHANGED_EVENT, hasFastMode } from '@/lib/providers';
 import { cn } from '@/lib/utils';
@@ -107,6 +107,9 @@ interface ConvoSummary {
   started_by?: { agent_id: string; agent_name: string; session_id?: string | null } | null;
   pinned?: boolean;
   archived?: boolean;
+  snoozed_until?: string | null;
+  settled?: boolean;
+  settled_at?: string | null;
 }
 
 /** An earlier message being reworded; sending replaces it and what followed. */
@@ -4255,6 +4258,17 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             >
               <svg aria-hidden width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9" /><path d="M8.5 14.5c1 1 2.2 1.5 3.5 1.5s2.5-.5 3.5-1.5" /><path d="M9 9.5h.01M15 9.5h.01" /></svg>
             </button>
+            {!picking && isDesktop() && activeSessionId && searchParams.get('popout') !== '1' && (
+              <button
+                type="button"
+                onClick={() => void desktop.openThreadWindow(activeSessionId, { title: activeChat?.title }).catch(() => {})}
+                aria-label={tr('ui.home.openInNewWindow')}
+                title={tr('ui.home.openInNewWindow')}
+                className="inline-flex h-11 min-w-11 flex-none items-center justify-center rounded-lg px-2.5 text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg md:h-9 md:min-w-9"
+              >
+                <svg aria-hidden width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M15 3h6v6" /><path d="M10 14 21 3" /><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></svg>
+              </button>
+            )}
             {!picking && (
               <button
                 type="button"

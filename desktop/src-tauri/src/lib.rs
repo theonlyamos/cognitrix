@@ -11,6 +11,7 @@ mod notify;
 mod overlay;
 mod session;
 mod settings;
+mod threads;
 mod tray;
 mod update;
 
@@ -42,14 +43,103 @@ fn quick_ask_shortcut() -> Shortcut {
     Shortcut::new(Some(Modifiers::ALT), Code::Space)
 }
 
-/// Only the engine's own pages (and the bundled start screen) open inside
-/// the app. Anything else goes to the default browser.
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback();
+    }
+    let trimmed = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = trimmed.parse::<std::net::Ipv6Addr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+/// Validate a `COGNITRIX_FRONTEND_DEV_URL` override (e.g. `http://127.0.0.1:5173`).
+/// Only loopback `http`/`https` origins with no credentials, path, query, or
+/// fragment are accepted. Returns `None` when unset or invalid.
+pub(crate) fn parse_frontend_dev_url(raw: &str) -> Option<Url> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty()
+        || cleaned.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return None;
+    }
+    let parsed = Url::parse(cleaned).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return None;
+    }
+    if !matches!(parsed.path(), "" | "/") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if !is_loopback_host(host) {
+        return None;
+    }
+    Some(parsed)
+}
+
+pub(crate) fn frontend_dev_url() -> Option<Url> {
+    let raw = std::env::var("COGNITRIX_FRONTEND_DEV_URL").ok()?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let parsed = parse_frontend_dev_url(&raw);
+    if parsed.is_none() {
+        log::warn!(
+            "ignoring invalid COGNITRIX_FRONTEND_DEV_URL (must be a loopback http/https origin)"
+        );
+    }
+    parsed
+}
+
+pub(crate) fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// The UI origin the desktop windows should load: `COGNITRIX_FRONTEND_DEV_URL`
+/// when configured and valid, otherwise the engine's own `http://127.0.0.1:<port>`.
+pub(crate) fn ui_base_from(engine_base: &str) -> String {
+    if let Some(dev) = frontend_dev_url() {
+        return dev.as_str().trim_end_matches('/').to_string();
+    }
+    engine_base.trim_end_matches('/').to_string()
+}
+
+pub(crate) fn ui_base(app: &AppHandle) -> Option<Url> {
+    let status = app.state::<engine::Engine>().status();
+    if !matches!(status.status, engine::Status::Running) {
+        return None;
+    }
+    if let Some(dev) = frontend_dev_url() {
+        return Some(dev);
+    }
+    status.url.and_then(|u| Url::parse(&u).ok())
+}
+
+/// Only the engine's own pages (the bundled start screen, or a validated
+/// loopback `COGNITRIX_FRONTEND_DEV_URL`) open inside the app. Anything else
+/// goes to the default browser.
 pub(crate) fn allow_navigation(app: &AppHandle, url: &Url) -> bool {
     let local_app = matches!(url.scheme(), "tauri" | "asset")
         || (url.scheme() == "http" && url.host_str() == Some("tauri.localhost"))
         || (url.scheme() == "https" && url.host_str() == Some("tauri.localhost"));
     let engine = url.scheme() == "http" && url.host_str() == Some("127.0.0.1");
-    if local_app || engine || url.scheme() == "about" || url.scheme() == "blob" || url.scheme() == "data" {
+    let dev_ui = frontend_dev_url().is_some_and(|dev| same_origin(&dev, url));
+    if local_app || engine || dev_ui || url.scheme() == "about" || url.scheme() == "blob" || url.scheme() == "data" {
         return true;
     }
     open_in_browser(app, url);
@@ -81,7 +171,7 @@ pub(crate) fn open_new_window(app: &AppHandle, url: &Url) -> NewWindowResponse<t
 /// ever show the bundled start screen or the engine's pages (see
 /// `allow_navigation`), so the microphone is allowed without a prompt;
 /// everything else keeps the webview's default behaviour.
-fn permission_for(kind: PermissionKind) -> PermissionResponse {
+pub(crate) fn permission_for(kind: PermissionKind) -> PermissionResponse {
     match kind {
         PermissionKind::Microphone => PermissionResponse::Allow,
         _ => PermissionResponse::Default,
@@ -193,36 +283,39 @@ fn fit_quick_ask(app: AppHandle, height: f64) {
 
 /// Called by the engine module once the engine answers on its port.
 pub(crate) fn on_engine_ready(app: &AppHandle, base: &str) {
+    let ui_origin = ui_base_from(base);
+    let target_origin = Url::parse(&ui_origin).ok();
     if let Some(main) = app.get_webview_window(MAIN) {
-        let on_engine = main
-            .url()
-            .map(|current| current.as_str().starts_with(base))
-            .unwrap_or(false);
-        if !on_engine {
-            if let Ok(url) = Url::parse(&format!("{base}/home")) {
+        let on_ui = match (main.url().ok(), target_origin.as_ref()) {
+            (Some(current), Some(target)) => same_origin(&current, target),
+            _ => false,
+        };
+        if !on_ui {
+            if let Ok(url) = Url::parse(&format!("{ui_origin}/home")) {
                 let _ = main.navigate(url);
             }
         }
     }
     match app.get_webview_window(QUICK) {
         Some(quick) => {
-            let stale = quick
-                .url()
-                .map(|current| !current.as_str().starts_with(base))
-                .unwrap_or(true);
+            let stale = match (quick.url().ok(), target_origin.as_ref()) {
+                (Some(current), Some(target)) => !same_origin(&current, target),
+                _ => true,
+            };
             if stale {
-                if let Ok(url) = Url::parse(&format!("{base}/quick")) {
+                if let Ok(url) = Url::parse(&format!("{ui_origin}/quick")) {
                     let _ = quick.navigate(url);
                 }
             }
         }
         None => {
-            if let Err(e) = build_quick_window(app, base) {
+            if let Err(e) = build_quick_window(app, &ui_origin) {
                 log::warn!("could not create the quick ask window: {e}");
             }
         }
     }
     installed::on_engine_ready(app);
+    threads::on_engine_ready(app, &ui_origin);
 }
 
 pub(crate) fn show_main(app: &AppHandle, path: Option<String>) {
@@ -557,6 +650,19 @@ async fn open_app_window(app: AppHandle, slug: String, title: Option<String>) ->
     installed::open_app_now(&app, slug, title, None)
 }
 
+/// Pop a chat thread out into its own native window (deterministic label
+/// `thread-<session_id>`; unminimizes and focuses if already open). Async: on
+/// Windows, creating a WebView2 window inside a synchronous command deadlocks.
+#[tauri::command]
+async fn open_thread_window(
+    app: AppHandle,
+    session_id: String,
+    title: Option<String>,
+    team_id: Option<String>,
+) -> Result<(), String> {
+    threads::open_thread_now(&app, session_id, title, team_id)
+}
+
 #[tauri::command]
 fn show_main_window(app: AppHandle, path: Option<String>) {
     show_main(&app, path);
@@ -667,6 +773,12 @@ pub fn run() {
                     window.app_handle().exit(0);
                 }
             }
+            WindowEvent::CloseRequested { .. } if threads::is_thread_window(window.label()) => {
+                threads::on_window_close(window.app_handle(), window.label());
+            }
+            WindowEvent::Moved(_) | WindowEvent::Resized(_) if threads::is_thread_window(window.label()) => {
+                threads::on_window_geometry_change(window.app_handle(), window.label());
+            }
             WindowEvent::Focused(false) if window.label() == QUICK => {
                 let _ = window.hide();
                 // The page closes the microphone on this.
@@ -687,6 +799,7 @@ pub fn run() {
             desktop_notify,
             show_main_window,
             open_app_window,
+            open_thread_window,
             installed::install_app,
             installed::uninstall_app,
             installed::list_installed_apps,
@@ -710,7 +823,31 @@ pub fn run() {
 
     app.run(|app, event| {
         if let RunEvent::Exit = event {
+            threads::flush_bounds(app);
             engine::stop(app);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_frontend_dev_url_strictly() {
+        assert!(parse_frontend_dev_url("http://127.0.0.1:5173").is_some());
+        assert!(parse_frontend_dev_url("http://127.0.0.1:5173/").is_some());
+        assert!(parse_frontend_dev_url("https://localhost:5173").is_some());
+        assert!(parse_frontend_dev_url("http://[::1]:5173").is_some());
+
+        assert!(parse_frontend_dev_url("").is_none());
+        assert!(parse_frontend_dev_url("javascript:alert(1)").is_none());
+        assert!(parse_frontend_dev_url("file:///etc/passwd").is_none());
+        assert!(parse_frontend_dev_url("https://evil.example").is_none());
+        assert!(parse_frontend_dev_url("http://169.254.169.254").is_none());
+        assert!(parse_frontend_dev_url("http://user:pass@127.0.0.1:5173").is_none());
+        assert!(parse_frontend_dev_url("http://127.0.0.1:5173/path").is_none());
+        assert!(parse_frontend_dev_url("http://127.0.0.1:5173?x=1").is_none());
+        assert!(parse_frontend_dev_url("http://127.0.0.1:5173#hash").is_none());
+    }
 }

@@ -54,7 +54,7 @@ export default defineConfig({
     server: {
         proxy: {
             '/api': {
-                target: 'http://localhost:8000',
+                target: process.env.COGNITRIX_ENGINE_URL || 'http://localhost:8000',
                 changeOrigin: true,
                 ws: true, // the agents' computer live screen
             },

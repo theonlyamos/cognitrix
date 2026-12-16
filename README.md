@@ -132,7 +132,7 @@ cognitrix --ui web
 
 Open `http://localhost:8000` and create an account; the first account is the owner and admin.
 
-Use an editable install (`pip install -e .`) so the server finds the UI in `frontend/dist` next to the package. To serve a UI built somewhere else, set `COGNITRIX_FRONTEND_DIR` to its `dist` folder.
+Use an editable install (`pip install -e .`) so the server finds the UI in `frontend/dist` next to the package. To serve a UI built somewhere else, set `COGNITRIX_FRONTEND_DIR` to its `dist` folder. To target a running Vite dev server instead of static assets (for hot reload in both web and desktop dev), set `COGNITRIX_FRONTEND_DEV_URL` to a loopback `http`/`https` origin such as `http://127.0.0.1:5173` (takes precedence over `COGNITRIX_FRONTEND_DIR`; ignored in frozen desktop bundles and when invalid).
 
 To build the package yourself with the UI inside it, run `python scripts/bundle_webui.py` after `pnpm run build`, then `python -m build`, then `python scripts/bundle_webui.py --check-dist dist` to make sure the package carries the current UI and its third-party notices.
 

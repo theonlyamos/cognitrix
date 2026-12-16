@@ -25,6 +25,12 @@ vi.mock('@/context/AppContext', () => ({
   }),
 }));
 
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn().mockResolvedValue(null),
+}));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn().mockResolvedValue(() => {}),
+}));
 vi.mock('@/lib/api', () => ({
   api: { get: vi.fn().mockResolvedValue({ data: [] }), post: vi.fn(), patch: vi.fn(), delete: vi.fn() },
   errorMessage: (_e: unknown, fallback = 'error') => fallback,
@@ -207,5 +213,41 @@ describe('AppLayout', () => {
     await userEvent.keyboard('{Control>}{Shift>}.{/Shift}{/Control}');
     expect(await screen.findByText('Chill page ?new=1')).toBeTruthy();
     localStorage.removeItem('uiMode');
+  });
+
+  it('hides the sidebar in a pop-out thread window (?popout=1)', async () => {
+    const win = window as unknown as {
+      __TAURI_INTERNALS__?: Record<string, unknown>;
+      __TAURI_EVENT_PLUGIN_INTERNALS__?: Record<string, unknown>;
+    };
+    win.__TAURI_INTERNALS__ = {
+      invoke: vi.fn().mockResolvedValue(null),
+      transformCallback: vi.fn().mockReturnValue(1),
+    };
+    win.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+      unregisterListener: vi.fn(),
+    };
+    const view = render(
+      <MemoryRouter initialEntries={['/home?chat=c1&popout=1']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <ThemeProvider>
+          <Routes>
+            <Route element={<AppLayout />}>
+              <Route path="/home" element={<div>Pop-out thread</div>} />
+            </Route>
+          </Routes>
+        </ThemeProvider>
+      </MemoryRouter>,
+    );
+    try {
+      expect(screen.getByText('Pop-out thread')).toBeInTheDocument();
+      expect(screen.queryByRole('complementary', { name: 'Primary navigation' })).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Open in main window' })).toBeInTheDocument();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    } finally {
+      view.unmount();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      delete win.__TAURI_INTERNALS__;
+      delete win.__TAURI_EVENT_PLUGIN_INTERNALS__;
+    }
   });
 });

@@ -28,6 +28,14 @@ function AppShell() {
   const { pathname, search } = useLocation();
   const navigate = useNavigate();
   const chill = pathname === CHILL_PATH;
+  const popout = new URLSearchParams(search).get('popout') === '1';
+  const mainPath = (() => {
+    if (!popout) return undefined;
+    const params = new URLSearchParams(search);
+    params.delete('popout');
+    const qs = params.toString();
+    return qs ? `${pathname}?${qs}` : pathname;
+  })();
 
   // The app opens in chill mode when that's where the person left it.
   // Only once, when the app opens: never again on later page changes.
@@ -35,8 +43,8 @@ function AppShell() {
   useEffect(() => {
     const start = startRef.current;
     startRef.current = null;
-    if (start && getUiMode() === 'chill' && isLandingPath(start.pathname, start.search)) navigate(CHILL_PATH, { replace: true });
-  }, [navigate]);
+    if (start && !popout && getUiMode() === 'chill' && isLandingPath(start.pathname, start.search)) navigate(CHILL_PATH, { replace: true });
+  }, [navigate, popout]);
 
   // Ctrl+Shift+. switches to chill mode from any page, on a new chat. The
   // chat screens handle it themselves so the open chat comes along.
@@ -69,6 +77,7 @@ function AppShell() {
 
   // The tray menu and quick ask ask the main window to open a page.
   useEffect(() => {
+    if (popout) return;
     let stop: (() => void) | undefined;
     void onDesktopEvent<string>('navigate', (path) => {
       if (path === '/home' && window.location.pathname === '/home') window.location.reload();
@@ -79,7 +88,7 @@ function AppShell() {
       if (path && path.startsWith('/')) navigate(path);
     }).catch(() => {});
     return () => stop?.();
-  }, [navigate]);
+  }, [navigate, popout]);
 
   useEffect(() => {
     document.documentElement.classList.add('app-scroll-locked');
@@ -103,14 +112,14 @@ function AppShell() {
 
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-bg pt-safe pb-safe px-safe text-fg">
-      <TitleBar />
+      <TitleBar popout={popout} mainPath={mainPath} />
       <AppAlerts />
       <FileViewerHost />
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
       <AssistantSetup />
       <WhatsNew />
       <div className="flex min-h-0 flex-1 overflow-hidden">
-      {!chill && (<>
+      {!chill && !popout && (<>
       <button
         type="button"
         aria-label={tr('ui.appLayout.openNavigation')}

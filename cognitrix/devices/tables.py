@@ -234,6 +234,13 @@ SCHEDULE = frozenset({'schedule_at', 'schedule_interval', 'schedule_cron', 'sche
 WAKE = frozenset({'wake_at', 'wake_reason', 'wake_pending', 'wake_requested_by',
                   'wake_authority_kind', 'wake_authority_id'})
 TRIGGER_AUTHORITY = frozenset({'authority_kind', 'authority_id', 'requested_by'})
+# Snooze and settle are one mutually exclusive lifecycle decision: settling
+# clears snoozed_until and sets settled_at, reopening clears settled_at, and
+# snoozing clears settled/settled_at. Syncing them atomically prevents an
+# offline conflict from leaving settled=True with a stale snoozed_until or
+# settled=False with a stale settled_at. ``pinned`` syncs independently so a
+# concurrent pin on another device is preserved.
+THREAD_STATE = frozenset({'snoozed_until', 'settled', 'settled_at'})
 
 # An install-local principal stays distinguishable from a local UUID while
 # visiting another device. A round trip restores the original reference.
@@ -305,8 +312,10 @@ RULES: dict[str, Rule] = {r.table: r for r in (
     # the wire format for HLC-keyed list merges (with ``devices/engine.py``
     # reading from/mirroring to ``session_messages`` transparently).
     Rule('sessions', owner='user_id', local=frozenset({'folders', 'pid', 'computer', 'granted_access'}),
-         lists=frozenset({'chat'}), skip_if=('incognito', 'public_link_id', 'visitor_key')),
-    Rule('chat_indexes', owner='user_id', match=('session_id',), skip_if=('incognito',)),
+         lists=frozenset({'chat'}), skip_if=('incognito', 'public_link_id', 'visitor_key'),
+         atomic=(THREAD_STATE,)),
+    Rule('chat_indexes', owner='user_id', match=('session_id',), skip_if=('incognito',),
+         atomic=(THREAD_STATE,)),
     Rule('memories', owner='user_id', local=frozenset({'shared'})),
     Rule('memory_cards', owner='user_id'),
     Rule('memory_changes', owner='user_id'),
