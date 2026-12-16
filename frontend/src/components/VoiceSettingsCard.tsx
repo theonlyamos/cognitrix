@@ -201,7 +201,7 @@ export function VoiceSettingsCard() {
                     backend: option.local.backend,
                   })}
               </span>
-              {!localDownloaded && (
+              {!localDownloaded && option.local?.can_download !== false && (
                 <button
                   type="button"
                   onClick={() => void downloadModel()}

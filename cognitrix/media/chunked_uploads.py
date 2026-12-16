@@ -45,6 +45,8 @@ MAX_STREAMED_TOTAL_BYTES = 100 * 1024 * 1024
 MAX_STREAMED_FILES = 20
 MAX_ACTIVE_SESSIONS_PER_USER = 20
 MAX_ACTIVE_SESSIONS_GLOBAL = 128
+MAX_ACTIVE_BYTES_PER_USER = 2 * MAX_STREAMED_TOTAL_BYTES
+MIN_FREE_DISK_BYTES = 32 * 1024 * 1024
 UPLOAD_SESSION_TTL_SECONDS = 3600.0
 _HASH_READ_BYTES = 1024 * 1024
 
@@ -52,7 +54,14 @@ _HEX_32 = re.compile(r'^[0-9a-f]{32}\Z')
 _HEX_64 = re.compile(r'^[0-9a-f]{64}\Z')
 _TAILSCALE_IPV4 = ipaddress.ip_network('100.64.0.0/10')
 _TAILSCALE_IPV6 = ipaddress.ip_network('fd7a:115c:a1e0::/48')
-_PROXY_HEADERS = ('x-forwarded-for', 'forwarded', 'fly-client-ip')
+_PROXY_HEADERS = (
+    'x-forwarded-for',
+    'forwarded',
+    'fly-client-ip',
+    'x-real-ip',
+    'cf-connecting-ip',
+    'true-client-ip',
+)
 
 _REGISTRY_LOCK = threading.RLock()
 _SESSIONS: dict[str, ChunkedUploadSession] = {}
@@ -149,7 +158,7 @@ class ChunkedUploadSession:
     expires_at: float
     expected_sha256: str | None = None
     verified_sha256: str | None = None
-    status: str = 'uploading'  # uploading | completed | claimed
+    status: str = 'uploading'  # uploading | completed | claimed | deleted
     received_chunks: dict[int, tuple[int, str]] = field(default_factory=dict)
     _lock: asyncio.Lock | None = field(default=None, init=False, repr=False)
     _lock_loop: asyncio.AbstractEventLoop | None = field(default=None, init=False, repr=False)
@@ -262,18 +271,62 @@ def _sweep_stale_dirs(now: float) -> int:
     return removed
 
 
+def _user_active_usage(user_key: str) -> tuple[int, int]:
+    """Return ``(session_count, total_reserved_bytes)`` for ``user_key`` (caller holds _REGISTRY_LOCK)."""
+    count = 0
+    reserved = 0
+    for session in _SESSIONS.values():
+        if session.user_key == user_key and session.status not in {'claimed', 'deleted'}:
+            count += 1
+            reserved += session.total_bytes
+    return count, reserved
+
+
+def _check_free_disk_space(root: Path, required_bytes: int) -> None:
+    probe = root
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    try:
+        usage = shutil.disk_usage(probe)
+    except OSError as exc:
+        raise HTTPException(
+            status_code=507,
+            detail='Insufficient storage space for upload.',
+        ) from exc
+    if usage.free < required_bytes + MIN_FREE_DISK_BYTES:
+        raise HTTPException(
+            status_code=507,
+            detail='Insufficient storage space for upload.',
+        )
+
+
 async def sweep_stale_chunked_uploads(now: float | None = None) -> int:
     """Remove expired chunked upload sessions and orphaned temp directories."""
     current = time.time() if now is None else now
-    expired: list[ChunkedUploadSession] = []
     with _REGISTRY_LOCK:
-        for upload_id, session in list(_SESSIONS.items()):
-            if session.status != 'claimed' and session.expires_at <= current:
-                expired.append(_SESSIONS.pop(upload_id))
-    for session in expired:
-        await asyncio.to_thread(_remove_session_dir, session.session_dir)
+        candidates = [
+            session
+            for session in _SESSIONS.values()
+            if session.status not in {'claimed', 'deleted'} and session.expires_at <= current
+        ]
+    removed_sessions = 0
+    for session in candidates:
+        async with session.lock():
+            should_remove = False
+            with _REGISTRY_LOCK:
+                if (
+                    _SESSIONS.get(session.upload_id) is session
+                    and session.status not in {'claimed', 'deleted'}
+                    and session.expires_at <= current
+                ):
+                    session.status = 'deleted'
+                    _SESSIONS.pop(session.upload_id, None)
+                    should_remove = True
+            if should_remove:
+                await asyncio.to_thread(_remove_session_dir, session.session_dir)
+                removed_sessions += 1
     disk_removed = await asyncio.to_thread(_sweep_stale_dirs, current)
-    return len(expired) + disk_removed
+    return removed_sessions + disk_removed
 
 
 async def create_session(
@@ -308,12 +361,19 @@ async def create_session(
     with _REGISTRY_LOCK:
         if len(_SESSIONS) >= MAX_ACTIVE_SESSIONS_GLOBAL:
             raise HTTPException(status_code=503, detail='Too many active uploads. Try again shortly.')
-        user_count = sum(1 for s in _SESSIONS.values() if s.user_key == user_key and s.status != 'claimed')
+        user_count, user_bytes = _user_active_usage(user_key)
         if user_count >= MAX_ACTIVE_SESSIONS_PER_USER:
             raise HTTPException(status_code=429, detail='Too many uploads in progress. Finish or cancel one first.')
+        if user_bytes + total_bytes > MAX_ACTIVE_BYTES_PER_USER:
+            raise HTTPException(
+                status_code=429,
+                detail='Active upload byte budget exceeded. Finish or cancel an upload first.',
+            )
+
+    root = _uploads_root()
+    await asyncio.to_thread(_check_free_disk_space, root, total_bytes)
 
     upload_id = uuid4().hex
-    root = _uploads_root()
     session_dir = root / f'u_{upload_id}'
     payload_path = session_dir / 'payload.bin'
     now = time.time()
@@ -342,20 +402,25 @@ async def create_session(
         expires_at=expires_at,
         expected_sha256=normalized_sha,
     )
-    over_global = False
-    over_user = False
+    rejection: HTTPException | None = None
     with _REGISTRY_LOCK:
+        user_count, user_bytes = _user_active_usage(user_key)
         if len(_SESSIONS) >= MAX_ACTIVE_SESSIONS_GLOBAL:
-            over_global = True
-        elif sum(1 for s in _SESSIONS.values() if s.user_key == user_key and s.status != 'claimed') >= MAX_ACTIVE_SESSIONS_PER_USER:
-            over_user = True
+            rejection = HTTPException(status_code=503, detail='Too many active uploads. Try again shortly.')
+        elif user_count >= MAX_ACTIVE_SESSIONS_PER_USER:
+            rejection = HTTPException(
+                status_code=429, detail='Too many uploads in progress. Finish or cancel one first.'
+            )
+        elif user_bytes + total_bytes > MAX_ACTIVE_BYTES_PER_USER:
+            rejection = HTTPException(
+                status_code=429,
+                detail='Active upload byte budget exceeded. Finish or cancel an upload first.',
+            )
         else:
             _SESSIONS[upload_id] = session
-    if over_global or over_user:
+    if rejection is not None:
         await asyncio.to_thread(_remove_session_dir, session_dir)
-        if over_global:
-            raise HTTPException(status_code=503, detail='Too many active uploads. Try again shortly.')
-        raise HTTPException(status_code=429, detail='Too many uploads in progress. Finish or cancel one first.')
+        raise rejection
     return session
 
 
@@ -365,7 +430,7 @@ def get_session(upload_id: str, *, user_key: str) -> ChunkedUploadSession:
         raise HTTPException(status_code=404, detail='Upload session not found.')
     with _REGISTRY_LOCK:
         session = _SESSIONS.get(upload_id)
-        if session is None or session.user_key != user_key:
+        if session is None or session.user_key != user_key or session.status == 'deleted':
             raise HTTPException(status_code=404, detail='Upload session not found.')
         if session.status != 'claimed' and session.expires_at <= time.time():
             _SESSIONS.pop(upload_id, None)
@@ -384,62 +449,79 @@ async def write_chunk(
     """Stream one binary chunk into ``session`` at its exact byte offset."""
     chunk_sha = _normalize_sha256(expected_chunk_sha256, field_name='X-Chunk-SHA256')
 
+    with _REGISTRY_LOCK:
+        if _SESSIONS.get(session.upload_id) is not session or session.status == 'deleted':
+            raise HTTPException(status_code=404, detail='Upload session not found.')
+        if session.status != 'uploading':
+            raise HTTPException(status_code=409, detail='Upload session is already finalized.')
+        if session.expires_at <= time.time():
+            raise HTTPException(status_code=404, detail='Upload session expired.')
+
+    expected_len = session.expected_chunk_size(chunk_index)
+    if content_length is not None:
+        if content_length < 0:
+            raise HTTPException(status_code=400, detail='Invalid Content-Length.')
+        if content_length > MAX_CHUNK_BYTES or (
+            content_length > expected_len
+            and chunk_index * session.chunk_size + content_length > MAX_STREAMED_FILE_BYTES
+        ):
+            raise HTTPException(status_code=413, detail='Chunk exceeds the size limit.')
+        if content_length != expected_len:
+            raise HTTPException(
+                status_code=400,
+                detail=f'Chunk {chunk_index} must be {expected_len} bytes (got {content_length}).',
+            )
+
+    buf = bytearray()
+    digest = hashlib.sha256()
+    async for piece in stream:
+        if not piece:
+            continue
+        new_len = len(buf) + len(piece)
+        if new_len > MAX_CHUNK_BYTES or (
+            chunk_index * session.chunk_size + new_len > MAX_STREAMED_FILE_BYTES
+        ):
+            raise HTTPException(status_code=413, detail='Chunk exceeds the size limit.')
+        if new_len > expected_len:
+            raise HTTPException(
+                status_code=400,
+                detail=f'Chunk {chunk_index} exceeded expected {expected_len} bytes.',
+            )
+        buf.extend(piece)
+        digest.update(piece)
+
+    if len(buf) != expected_len:
+        raise HTTPException(
+            status_code=400,
+            detail=f'Chunk {chunk_index} must be {expected_len} bytes (got {len(buf)}).',
+        )
+    actual_sha = digest.hexdigest()
+    if chunk_sha is not None and actual_sha != chunk_sha:
+        raise HTTPException(status_code=422, detail='Chunk checksum mismatch.')
+
+    offset = chunk_index * session.chunk_size
+    data = bytes(buf)
     async with session.lock():
         with _REGISTRY_LOCK:
+            if _SESSIONS.get(session.upload_id) is not session or session.status == 'deleted':
+                raise HTTPException(status_code=404, detail='Upload session not found.')
             if session.status != 'uploading':
                 raise HTTPException(status_code=409, detail='Upload session is already finalized.')
             if session.expires_at <= time.time():
                 raise HTTPException(status_code=404, detail='Upload session expired.')
-        expected_len = session.expected_chunk_size(chunk_index)
-        if content_length is not None:
-            if content_length < 0:
-                raise HTTPException(status_code=400, detail='Invalid Content-Length.')
-            if content_length > MAX_CHUNK_BYTES or (
-                content_length > expected_len
-                and chunk_index * session.chunk_size + content_length > MAX_STREAMED_FILE_BYTES
-            ):
-                raise HTTPException(status_code=413, detail='Chunk exceeds the size limit.')
-            if content_length != expected_len:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f'Chunk {chunk_index} must be {expected_len} bytes (got {content_length}).',
-                )
-
-        buf = bytearray()
-        digest = hashlib.sha256()
-        async for piece in stream:
-            if not piece:
-                continue
-            new_len = len(buf) + len(piece)
-            if new_len > MAX_CHUNK_BYTES or (
-                chunk_index * session.chunk_size + new_len > MAX_STREAMED_FILE_BYTES
-            ):
-                raise HTTPException(status_code=413, detail='Chunk exceeds the size limit.')
-            if new_len > expected_len:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f'Chunk {chunk_index} exceeded expected {expected_len} bytes.',
-                )
-            buf.extend(piece)
-            digest.update(piece)
-
-        if len(buf) != expected_len:
-            raise HTTPException(
-                status_code=400,
-                detail=f'Chunk {chunk_index} must be {expected_len} bytes (got {len(buf)}).',
-            )
-        actual_sha = digest.hexdigest()
-        if chunk_sha is not None and actual_sha != chunk_sha:
-            raise HTTPException(status_code=422, detail='Chunk checksum mismatch.')
-
-        offset = chunk_index * session.chunk_size
-        await asyncio.to_thread(_write_at_offset, session.payload_path, offset, bytes(buf))
-        session.received_chunks[chunk_index] = (len(buf), actual_sha)
-        session.expires_at = time.time() + UPLOAD_SESSION_TTL_SECONDS
+        try:
+            await asyncio.to_thread(_write_at_offset, session.payload_path, offset, data)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail='Upload session not found.') from exc
+        with _REGISTRY_LOCK:
+            if _SESSIONS.get(session.upload_id) is not session or session.status != 'uploading':
+                raise HTTPException(status_code=404, detail='Upload session not found.')
+            session.received_chunks[chunk_index] = (len(data), actual_sha)
+            session.expires_at = time.time() + UPLOAD_SESSION_TTL_SECONDS
         return {
             'upload_id': session.upload_id,
             'chunk_index': chunk_index,
-            'size_bytes': len(buf),
+            'size_bytes': len(data),
             'sha256': actual_sha,
             'received_chunks': sorted(session.received_chunks),
             'received_bytes': session.received_bytes,
@@ -457,6 +539,8 @@ async def complete_session(
 
     async with session.lock():
         with _REGISTRY_LOCK:
+            if _SESSIONS.get(session.upload_id) is not session or session.status == 'deleted':
+                raise HTTPException(status_code=404, detail='Upload session not found.')
             if session.status == 'claimed':
                 raise HTTPException(status_code=409, detail='Upload session has already been used.')
             if session.status == 'completed':
@@ -481,7 +565,10 @@ async def complete_session(
         if not expected:
             raise HTTPException(status_code=400, detail='SHA-256 checksum is required to complete upload.')
 
-        actual_size, actual_sha = await asyncio.to_thread(_hash_and_measure_file, session.payload_path)
+        try:
+            actual_size, actual_sha = await asyncio.to_thread(_hash_and_measure_file, session.payload_path)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail='Upload session not found.') from exc
         if actual_size != session.total_bytes:
             raise HTTPException(
                 status_code=409,
@@ -491,6 +578,8 @@ async def complete_session(
             raise HTTPException(status_code=422, detail='Upload checksum mismatch.')
 
         with _REGISTRY_LOCK:
+            if _SESSIONS.get(session.upload_id) is not session or session.status == 'deleted':
+                raise HTTPException(status_code=404, detail='Upload session not found.')
             if session.status == 'claimed':
                 raise HTTPException(status_code=409, detail='Upload session has already been used.')
             session.verified_sha256 = actual_sha
@@ -505,10 +594,11 @@ async def delete_session(upload_id: str, *, user_key: str) -> None:
     async with session.lock():
         with _REGISTRY_LOCK:
             current = _SESSIONS.get(upload_id)
-            if current is None or current.user_key != user_key:
+            if current is not session or current.user_key != user_key or current.status == 'deleted':
                 raise HTTPException(status_code=404, detail='Upload session not found.')
             if current.status == 'claimed':
                 raise HTTPException(status_code=409, detail='Upload session is already in use.')
+            current.status = 'deleted'
             _SESSIONS.pop(upload_id, None)
         await asyncio.to_thread(_remove_session_dir, session.session_dir)
 
@@ -557,6 +647,7 @@ async def discard_sessions(sessions: list[ChunkedUploadSession]) -> None:
     """Remove claimed sessions from memory and disk."""
     with _REGISTRY_LOCK:
         for session in sessions:
+            session.status = 'deleted'
             _SESSIONS.pop(session.upload_id, None)
     for session in sessions:
         await asyncio.to_thread(_remove_session_dir, session.session_dir)
@@ -571,12 +662,14 @@ def clear_all_sessions_for_tests() -> None:
 __all__ = [
     'ChunkedUploadSession',
     'DEFAULT_CHUNK_BYTES',
+    'MAX_ACTIVE_BYTES_PER_USER',
     'MAX_ACTIVE_SESSIONS_GLOBAL',
     'MAX_ACTIVE_SESSIONS_PER_USER',
     'MAX_CHUNK_BYTES',
     'MAX_STREAMED_FILES',
     'MAX_STREAMED_FILE_BYTES',
     'MAX_STREAMED_TOTAL_BYTES',
+    'MIN_FREE_DISK_BYTES',
     'STREAMING_THRESHOLD_BYTES',
     'UPLOAD_SESSION_TTL_SECONDS',
     'claim_completed_sessions',

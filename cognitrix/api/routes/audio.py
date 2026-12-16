@@ -107,7 +107,7 @@ def _effective(row: VoiceSettings | None) -> tuple[str, str, str]:
     return provider, model, api_key
 
 
-def _payload(row: VoiceSettings | None) -> dict[str, Any]:
+def _payload(row: VoiceSettings | None, *, can_download_local: bool = True) -> dict[str, Any]:
     keys = _keys(row)
     provider, model, api_key = _effective(row)
     local_model = (row.model if row and row.provider == 'local' else '') or LOCAL_WHISPER_DEFAULT_MODEL
@@ -127,7 +127,11 @@ def _payload(row: VoiceSettings | None) -> dict[str, Any]:
                 'user_key': bool(keys.get(p.id)) if p.needs_key else False,
                 'key_hint': f'…{keys[p.id][-4:]}' if p.needs_key and keys.get(p.id) else None,
                 'key_url': p.key_url,
-                **({'local': local_whisper_status(local_model)} if p.id == 'local' else {}),
+                **(
+                    {'local': {**local_whisper_status(local_model), 'can_download': can_download_local}}
+                    if p.id == 'local'
+                    else {}
+                ),
             }
             for p in VOICE_PROVIDERS.values()
         ],
@@ -136,7 +140,8 @@ def _payload(row: VoiceSettings | None) -> dict[str, Any]:
 
 @audio_api.get('/settings')
 async def get_voice_settings(ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
-    return _payload(await _load(_user_key(ctx)))
+    can_download = await agent_access.is_admin(ctx.user)
+    return _payload(await _load(_user_key(ctx)), can_download_local=can_download)
 
 
 @audio_api.put('/settings')
@@ -190,7 +195,8 @@ async def update_voice_settings(
         await row.save()
     else:
         await VoiceSettings.update_one({'user_id': user_key}, data)
-    return _payload(await _load(user_key))
+    can_download = await agent_access.is_admin(ctx.user)
+    return _payload(await _load(user_key), can_download_local=can_download)
 
 
 def _check_rate(user_key: str) -> None:
@@ -227,7 +233,12 @@ async def download_local_model(
     body: LocalWhisperDownloadRequest | None = None,
     ctx: AuthContext = Depends(get_auth_context),
 ) -> dict[str, Any]:
-    """Download a local Whisper model (tiny/base/small) off the event loop."""
+    """Download a local Whisper model (tiny/base/small) off the event loop (admin/single-user only)."""
+    if not await agent_access.is_admin(ctx.user):
+        raise HTTPException(
+            status_code=403,
+            detail='Only an admin can download local Whisper models.',
+        )
     row = await _load(_user_key(ctx))
     requested = (body.model if body else '').strip().lower()
     if not requested:
@@ -241,7 +252,7 @@ async def download_local_model(
         result = await download_local_whisper_model(requested)
     except TranscriptionError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-    return {**result, 'settings': _payload(row)}
+    return {**result, 'settings': _payload(row, can_download_local=True)}
 
 
 @audio_api.post('/transcriptions')
@@ -264,8 +275,17 @@ async def create_transcription(
         )
     audio = await _read_body(request)
     _check_rate(user_key)
+    allow_local_download = await agent_access.is_admin(ctx.user) if provider == 'local' else True
     try:
-        text = await transcribe(audio, mime=mime, provider=provider, model=model, api_key=api_key, language=language)
+        text = await transcribe(
+            audio,
+            mime=mime,
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            language=language,
+            allow_local_download=allow_local_download,
+        )
     except TranscriptionError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     return {'text': text, 'provider': provider, 'model': model}

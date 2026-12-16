@@ -169,8 +169,8 @@ async def _read_path(path: Path) -> bytes:
     return await asyncio.to_thread(path.read_bytes)
 
 
-def _raster_signature_kind(data: bytes) -> str | None:
-    """Return supported/unsupported for recognizable raster containers."""
+def _raster_prefix_kind(data: bytes) -> str | None:
+    """Fast magic-byte and Pillow prefix-acceptor check on leading header bytes."""
     if (
         data.startswith(b'\x89PNG\r\n\x1a\n')
         or data.startswith(b'\xff\xd8\xff')
@@ -200,11 +200,14 @@ def _raster_signature_kind(data: bytes) -> str | None:
             continue
         if accepted and not isinstance(accepted, (str, bytes)):
             return 'supported' if image_format in _ACCEPTED_FORMATS else 'unsupported'
+    return None
 
-    # Some Pillow plugins have no prefix acceptor. Image.open only parses their
-    # bounded in-memory header here; pixel decoding remains in _process_image.
+
+def _pillow_open_signature(stream: Any) -> str | None:
+    """Parse image container headers from a seekable stream without full decoding."""
     try:
-        with Image.open(io.BytesIO(data)) as image:
+        stream.seek(0)
+        with Image.open(stream) as image:
             image_format = (image.format or '').upper()
     except (
         Image.DecompressionBombError,
@@ -219,13 +222,23 @@ def _raster_signature_kind(data: bytes) -> str | None:
     return None
 
 
+def _raster_signature_kind(data: bytes) -> str | None:
+    """Return supported/unsupported for recognizable raster containers."""
+    kind = _raster_prefix_kind(data[:16])
+    if kind is not None:
+        return kind
+    # Some Pillow plugins have no prefix acceptor. Image.open only parses their
+    # header here; pixel decoding remains in _process_image.
+    return _pillow_open_signature(io.BytesIO(data))
+
+
 def _process_staged_snapshot(
     staged: StagedAttachment,
     data: bytes,
     *,
     allow_unrecognized: bool,
 ) -> tuple[int, _ProcessedImage | None]:
-    if len(data) > MAX_IMAGE_BYTES:
+    if len(data) > MAX_IMAGE_BYTES and not allow_unrecognized:
         raise MediaValidationError('Source image exceeds the 10 MiB limit')
     if len(data) != staged.size_bytes:
         raise MediaValidationError('Staged attachment size changed')
@@ -234,6 +247,8 @@ def _process_staged_snapshot(
         if allow_unrecognized:
             return len(data), None
         raise MediaValidationError('Attachment is not a valid image')
+    if len(data) > MAX_IMAGE_BYTES:
+        raise MediaValidationError('Source image exceeds the 10 MiB limit')
     if signature == 'unsupported':
         raise MediaValidationError('Unsupported image format')
     return len(data), _process_image(data)
@@ -244,8 +259,21 @@ def _read_and_process_staged(
     *,
     allow_unrecognized: bool = False,
 ) -> tuple[int, _ProcessedImage | None]:
-    """Read one bounded upload snapshot and decode that exact snapshot."""
+    """Sniff raster headers before reading >10 MiB into RAM; decode one bounded snapshot."""
     with staged.path.open('rb') as stream:
+        actual_size = os.fstat(stream.fileno()).st_size
+        if actual_size > MAX_IMAGE_BYTES:
+            if not allow_unrecognized:
+                raise MediaValidationError('Source image exceeds the 10 MiB limit')
+            if actual_size != staged.size_bytes:
+                raise MediaValidationError('Staged attachment size changed')
+            header = stream.read(16)
+            signature = _raster_prefix_kind(header)
+            if signature is None:
+                signature = _pillow_open_signature(stream)
+            if signature is None:
+                return actual_size, None
+            raise MediaValidationError('Source image exceeds the 10 MiB limit')
         data = stream.read(MAX_IMAGE_BYTES + 1)
     return _process_staged_snapshot(
         staged,
@@ -402,7 +430,12 @@ class MediaAssetService:
         staged: StagedAttachment,
         ownership: MediaOwnership,
     ) -> ArtifactRef:
-        result = await self.ingest_staged_image_if_recognized(staged, ownership)
+        result = await self._ingest_staged(
+            staged,
+            ownership,
+            snapshot=None,
+            allow_unrecognized=False,
+        )
         if result is None:
             raise MediaValidationError('Attachment is not a valid image')
         return result
@@ -415,6 +448,21 @@ class MediaAssetService:
         snapshot: bytes | None = None,
     ) -> ArtifactRef | None:
         """Ingest a recognized raster; return ``None`` only for other bytes."""
+        return await self._ingest_staged(
+            staged,
+            ownership,
+            snapshot=snapshot,
+            allow_unrecognized=True,
+        )
+
+    async def _ingest_staged(
+        self,
+        staged: StagedAttachment,
+        ownership: MediaOwnership,
+        *,
+        snapshot: bytes | None,
+        allow_unrecognized: bool,
+    ) -> ArtifactRef | None:
         started = time.perf_counter()
         status = 'failure'
         input_bytes = 0
@@ -427,14 +475,14 @@ class MediaAssetService:
                     input_bytes, processed = await run_media_cpu(
                         _read_and_process_staged,
                         staged,
-                        allow_unrecognized=True,
+                        allow_unrecognized=allow_unrecognized,
                     )
                 else:
                     input_bytes, processed = await run_media_cpu(
                         _process_staged_snapshot,
                         staged,
                         snapshot,
-                        allow_unrecognized=True,
+                        allow_unrecognized=allow_unrecognized,
                     )
                 if processed is None:
                     status = 'unrecognized'

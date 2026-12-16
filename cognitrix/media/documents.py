@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import hashlib
 import json
 import logging
 import mimetypes
 import re
 import weakref
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -108,6 +110,156 @@ def sniff_document_mime(snapshot: bytes, declared: str | None = None) -> str:
     return 'text/plain'
 
 
+class DocumentMimeSniffer:
+    """Streaming equivalent of ``sniff_document_mime`` for large documents."""
+
+    def __init__(
+        self,
+        declared: str | None = None,
+        *,
+        max_json_bytes: int = MAX_DOCUMENT_BYTES,
+    ) -> None:
+        self._normalized = normalize_mime_type(declared)
+        self._max_json_bytes = max_json_bytes
+        self._collect_json = self._normalized == 'application/json'
+        self._json_chunks: list[str] = []
+        self._header = bytearray()
+        self._header_checked = False
+        self._decided: str | None = None
+        self._total_bytes = 0
+        self._decoder = codecs.getincrementaldecoder('utf-8')()
+
+    def _consume_text_bytes(self, data: bytes) -> None:
+        if b'\x00' in data:
+            self._decided = 'application/octet-stream'
+            self._json_chunks.clear()
+            return
+        try:
+            text = self._decoder.decode(data, final=False)
+        except UnicodeDecodeError:
+            self._decided = 'application/octet-stream'
+            self._json_chunks.clear()
+            return
+        if any(ord(char) < 9 or 13 < ord(char) < 32 for char in text):
+            self._decided = 'application/octet-stream'
+            self._json_chunks.clear()
+            return
+        if self._collect_json:
+            if self._total_bytes > self._max_json_bytes:
+                self._collect_json = False
+                self._json_chunks.clear()
+            elif text:
+                self._json_chunks.append(text)
+
+    def _check_header(self) -> bool:
+        if self._header.startswith(b'%PDF-'):
+            self._decided = 'application/pdf'
+            self._json_chunks.clear()
+            return True
+        if self._header.startswith((b'PK\x03\x04', b'PK\x05\x06', b'PK\x07\x08')):
+            self._decided = 'application/zip'
+            self._json_chunks.clear()
+            return True
+        return False
+
+    def feed(self, chunk: bytes) -> None:
+        if not chunk or self._decided is not None:
+            return
+        self._total_bytes += len(chunk)
+        if not self._header_checked:
+            need = 8 - len(self._header)
+            if len(chunk) < need:
+                self._header.extend(chunk)
+                return
+            self._header.extend(chunk[:need])
+            self._header_checked = True
+            if self._check_header():
+                return
+            self._consume_text_bytes(bytes(self._header))
+            if self._decided is not None:
+                return
+            remainder = chunk[need:]
+            if remainder:
+                self._consume_text_bytes(remainder)
+            return
+        self._consume_text_bytes(chunk)
+
+    def finish(self) -> str:
+        if self._decided is not None:
+            return self._decided
+        if not self._header_checked:
+            self._header_checked = True
+            if self._check_header():
+                return self._decided or 'application/octet-stream'
+            if self._header:
+                self._consume_text_bytes(bytes(self._header))
+                if self._decided is not None:
+                    return self._decided
+        try:
+            tail = self._decoder.decode(b'', final=True)
+        except UnicodeDecodeError:
+            return 'application/octet-stream'
+        if any(ord(char) < 9 or 13 < ord(char) < 32 for char in tail):
+            return 'application/octet-stream'
+        if self._normalized == 'application/json':
+            if not self._collect_json:
+                return 'text/plain'
+            if tail:
+                self._json_chunks.append(tail)
+            try:
+                json.loads(''.join(self._json_chunks))
+            except (TypeError, ValueError):
+                return 'text/plain'
+            return self._normalized
+        if self._normalized in {'text/plain', 'text/csv', 'text/markdown'}:
+            return self._normalized
+        return 'text/plain'
+
+
+def sniff_document_mime_chunks(
+    chunks: Iterable[bytes],
+    declared: str | None = None,
+    *,
+    max_json_bytes: int = MAX_DOCUMENT_BYTES,
+) -> str:
+    sniffer = DocumentMimeSniffer(declared, max_json_bytes=max_json_bytes)
+    for chunk in chunks:
+        sniffer.feed(chunk)
+    return sniffer.finish()
+
+
+def document_size_limit(
+    document: DocumentArtifact,
+    *,
+    max_bytes: int | None = None,
+) -> int:
+    """Return the validated per-document byte cap (10 MiB default; up to 100 MiB for streamed uploads)."""
+    raw = getattr(document, 'max_size_bytes', None)
+    if raw is None:
+        record_limit = MAX_DOCUMENT_BYTES
+    else:
+        if (
+            isinstance(raw, bool)
+            or not isinstance(raw, int)
+            or raw <= 0
+            or raw > MAX_STREAMED_DOCUMENT_BYTES
+        ):
+            raise MediaValidationError('Invalid document size limit')
+        record_limit = raw
+    if max_bytes is None:
+        return record_limit
+    if (
+        isinstance(max_bytes, bool)
+        or not isinstance(max_bytes, int)
+        or max_bytes <= 0
+        or max_bytes > MAX_STREAMED_DOCUMENT_BYTES
+    ):
+        raise MediaValidationError('Invalid document size limit')
+    if raw is not None and record_limit > max_bytes:
+        raise MediaValidationError('Document exceeds the size limit')
+    return min(record_limit, max_bytes)
+
+
 def document_file_extension(filename: str | None, mime_type: str) -> str:
     """Return one bounded extension for dispatch; never retain a path."""
     preferred = {
@@ -128,7 +280,11 @@ def document_file_extension(filename: str | None, mime_type: str) -> str:
     return suffix if _SAFE_EXTENSION.fullmatch(suffix) else ''
 
 
-def _validate_document(document: DocumentArtifact) -> MediaOwnership:
+def _validate_document(
+    document: DocumentArtifact,
+    *,
+    max_bytes: int | None = None,
+) -> MediaOwnership:
     ownership = MediaOwnership(
         session_id=document.session_id,
         user_id=document.user_id,
@@ -149,7 +305,8 @@ def _validate_document(document: DocumentArtifact) -> MediaOwnership:
         raise MediaValidationError('Document path is outside its ownership namespace')
     if document.origin not in {'uploaded', 'generated'}:
         raise MediaValidationError('Invalid document origin')
-    if document.size_bytes < 0 or document.size_bytes > MAX_STREAMED_DOCUMENT_BYTES:
+    size_limit = document_size_limit(document, max_bytes=max_bytes)
+    if document.size_bytes < 0 or document.size_bytes > size_limit:
         raise MediaValidationError('Document exceeds the size limit')
     if not _HEX_64.fullmatch(document.sha256):
         raise MediaValidationError('Invalid document digest')
@@ -315,6 +472,7 @@ def _delete_record(document: DocumentArtifact) -> DocumentStorageRecord:
             decode_identity(document.file_identity, directory=False)
             if document.file_identity is not None else None
         ),
+        max_bytes=document_size_limit(document),
     )
 
 
@@ -338,6 +496,8 @@ class DocumentAssetService:
         self,
         document: DocumentArtifact,
         ownership: MediaOwnership,
+        *,
+        max_bytes: int = MAX_DOCUMENT_BYTES,
     ) -> DocumentArtifact:
         """Persist intent, reserve quota, then acquire the storage lease."""
         self._check_ownership(document, ownership)
@@ -350,7 +510,7 @@ class DocumentAssetService:
         document.status = 'intent'
         document.generation = int(binding.generation)
         document.expires_at = document.expires_at or _expiry()
-        _validate_document(document)
+        _validate_document(document, max_bytes=max_bytes)
         # The ownership ledger CAS is the only quota authority. Counting rows
         # here can race another worker and can falsely reject recoverable rows.
         await _save_settled(document)
@@ -788,14 +948,18 @@ document_assets = DocumentAssetService()
 
 __all__ = [
     'DocumentAssetService',
+    'DocumentMimeSniffer',
     'MAX_DOCUMENT_BYTES',
     'MAX_SESSION_DOCUMENTS',
     'MAX_SESSION_DOCUMENT_BYTES',
+    'MAX_STREAMED_DOCUMENT_BYTES',
     'decode_identity',
     'document_assets',
     'document_file_extension',
+    'document_size_limit',
     'encode_identity',
     'normalize_mime_type',
     'ownership_directory_prefix',
     'sniff_document_mime',
+    'sniff_document_mime_chunks',
 ]

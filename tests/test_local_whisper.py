@@ -80,7 +80,7 @@ class _Request:
             yield self._body[i:i + 65536]
 
 
-def test_local_whisper_registered_and_optional_extra_declared():
+def test_local_whisper_registered_without_altering_poetry_lock_deps():
     spec = transcription.VOICE_PROVIDERS['local']
     assert spec.label == 'Local (Whisper)'
     assert spec.needs_key is False
@@ -88,12 +88,14 @@ def test_local_whisper_registered_and_optional_extra_declared():
     assert spec.default_model == 'base'
     assert transcription.server_key('local') == ''
 
+    # Keep pyproject.toml aligned with poetry.lock: faster-whisper is lazily imported
+    # at runtime rather than added as an unlocked Poetry extra.
     pyproject_path = Path(__file__).resolve().parent.parent / 'pyproject.toml'
     data = tomllib.loads(pyproject_path.read_text(encoding='utf-8'))
     deps = data['tool']['poetry']['dependencies']
-    extras = data['tool']['poetry']['extras']
-    assert deps['faster-whisper']['optional'] is True
-    assert 'faster-whisper' in extras['local-whisper']
+    extras = data['tool']['poetry'].get('extras', {})
+    assert 'faster-whisper' not in deps
+    assert 'local-whisper' not in extras
 
 
 async def test_missing_faster_whisper_raises_clear_error(monkeypatch):
@@ -105,7 +107,8 @@ async def test_missing_faster_whisper_raises_clear_error(monkeypatch):
         )
     assert exc.value.status_code == 400
     msg = str(exc.value)
-    assert 'faster-whisper' in msg
+    assert 'pip install faster-whisper' in msg
+    assert 'cognitrix[local-whisper]' not in msg
     assert 'whisper.cpp' in msg
 
 
@@ -405,3 +408,147 @@ async def test_audio_event_loop_stays_responsive_during_local_transcription(tmp_
         await task
     assert text == 'non blocking'
     assert ticks >= 2
+
+
+def test_is_local_missing_error_is_narrow_to_cache_misses():
+    class LocalEntryNotFoundError(OSError):
+        pass
+
+    assert transcription._is_local_missing_error(FileNotFoundError('missing')) is True
+    assert transcription._is_local_missing_error(LocalEntryNotFoundError('nope')) is True
+    assert transcription._is_local_missing_error(
+        RuntimeError('Cannot find the requested files in the local cache and local_files_only=True')
+    ) is True
+    # Chained LocalEntryNotFoundError is also recognized.
+    try:
+        try:
+            raise LocalEntryNotFoundError('cache miss')
+        except OSError as cause:
+            raise RuntimeError('load failed') from cause
+    except RuntimeError as wrapper:
+        assert transcription._is_local_missing_error(wrapper) is True
+
+    # Arbitrary OSError / ValueError / RuntimeError must NOT trigger network retries.
+    assert transcription._is_local_missing_error(PermissionError('permission denied')) is False
+    assert transcription._is_local_missing_error(OSError(28, 'No space left on device')) is False
+    assert transcription._is_local_missing_error(ValueError('invalid compute_type')) is False
+    assert transcription._is_local_missing_error(RuntimeError('CUDA out of memory')) is False
+
+
+async def test_downloading_one_model_does_not_block_other_model_transcriptions(tmp_path, monkeypatch):
+    models_dir = tmp_path / 'whisper-models'
+    local_base = models_dir / 'base'
+    local_base.mkdir(parents=True)
+    (local_base / 'model.bin').write_bytes(b'base-weights')
+
+    download_started = threading.Event()
+    release_download = threading.Event()
+
+    def slow_download_model(size, output_dir=None):
+        download_started.set()
+        assert release_download.wait(timeout=5)
+        out = Path(output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / 'model.bin').write_bytes(f'ct2-{size}'.encode())
+        return str(out)
+
+    class FakeWhisperModel:
+        def __init__(self, source, **kwargs):
+            self.source = source
+
+        def transcribe(self, audio_path, **kwargs):
+            return [SimpleNamespace(text='base while small downloads')], None
+
+    monkeypatch.setitem(
+        sys.modules,
+        'faster_whisper',
+        SimpleNamespace(WhisperModel=FakeWhisperModel, download_model=slow_download_model),
+    )
+
+    download_task = asyncio.create_task(transcription.download_local_whisper_model('small'))
+    await asyncio.to_thread(download_started.wait, 5)
+    assert download_started.is_set()
+
+    try:
+        # While 'small' download is blocked in progress, 'base' transcription must complete promptly.
+        text = await asyncio.wait_for(
+            transcription.transcribe(_wav(1), mime='audio/wav', provider='local', model='base', api_key=''),
+            timeout=2.0,
+        )
+        assert text == 'base while small downloads'
+    finally:
+        release_download.set()
+
+    dl_result = await download_task
+    assert dl_result['model'] == 'small'
+    assert dl_result['downloaded'] is True
+
+
+async def test_non_admin_cannot_trigger_local_whisper_downloads_in_multi_user_mode(db, tmp_path, monkeypatch):
+    from cognitrix.api.routes import audio
+    from cognitrix.models import User
+
+    models_dir = tmp_path / 'whisper-models'
+    download_calls: list[str] = []
+
+    def fake_download_model(size, output_dir=None):
+        download_calls.append(size)
+        out = Path(output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / 'model.bin').write_bytes(b'ct2-bytes')
+        return str(out)
+
+    class FakeWhisperModel:
+        def __init__(self, source, **kwargs):
+            if kwargs.get('local_files_only') and not Path(str(source)).is_dir():
+                raise FileNotFoundError(f'missing local model {source}')
+            self.source = source
+
+        def transcribe(self, audio_path, **kwargs):
+            return [SimpleNamespace(text='member ok')], None
+
+    monkeypatch.setitem(
+        sys.modules,
+        'faster_whisper',
+        SimpleNamespace(WhisperModel=FakeWhisperModel, download_model=fake_download_model),
+    )
+
+    admin = User(name='Admin', email='admin@example.com', password='x' * 20, role='admin')
+    await admin.save()
+    admin = await User.find_one({'email': 'admin@example.com'})
+
+    member = User(name='Member', email='member@example.com', password='x' * 20, role='member')
+    await member.save()
+    member = await User.find_one({'email': 'member@example.com'})
+
+    admin_ctx = _ctx(admin)
+    member_ctx = _ctx(member)
+
+    admin_settings = await audio.get_voice_settings(admin_ctx)
+    admin_local = next(p for p in admin_settings['providers'] if p['id'] == 'local')
+    assert admin_local['local']['can_download'] is True
+
+    member_settings = await audio.get_voice_settings(member_ctx)
+    member_local = next(p for p in member_settings['providers'] if p['id'] == 'local')
+    assert member_local['local']['can_download'] is False
+
+    # Non-admin cannot call POST /audio/local/download.
+    with pytest.raises(HTTPException) as forbidden:
+        await audio.download_local_model(audio.LocalWhisperDownloadRequest(model='small'), member_ctx)
+    assert forbidden.value.status_code == 403
+    assert download_calls == []
+
+    # Non-admin selecting an undownloaded model cannot trigger an implicit download via /transcriptions.
+    await audio.update_voice_settings(audio.VoiceSettingsUpdate(provider='local', model='small'), member_ctx)
+    with pytest.raises(HTTPException) as not_downloaded:
+        await audio.create_transcription(_Request(_wav(1)), 'en', member_ctx)
+    assert not_downloaded.value.status_code == 400
+    assert 'not downloaded' in not_downloaded.value.detail.lower()
+    assert download_calls == []
+
+    # Admin can download 'small', and once present on disk, member can transcribe offline with it.
+    dl = await audio.download_local_model(audio.LocalWhisperDownloadRequest(model='small'), admin_ctx)
+    assert dl['downloaded'] is True
+    assert (models_dir / 'small' / 'model.bin').is_file()
+    res = await audio.create_transcription(_Request(_wav(1)), 'en', member_ctx)
+    assert res == {'text': 'member ok', 'provider': 'local', 'model': 'small'}

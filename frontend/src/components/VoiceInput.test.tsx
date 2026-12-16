@@ -355,6 +355,28 @@ describe('voice settings', () => {
     expect(screen.queryByRole('button', { name: 'Download model' })).not.toBeInTheDocument();
   });
 
+  it('hides the Local (Whisper) download button when can_download is false', async () => {
+    apiGet.mockResolvedValue({
+      data: settings({
+        provider: 'local',
+        model: 'base',
+        effective: { provider: 'local', model: 'base', ready: true },
+        providers: [
+          providers[0],
+          providers[1],
+          {
+            ...providers[2],
+            local: { ...providers[2].local!, can_download: false },
+          },
+        ],
+      }),
+    });
+
+    render(<VoiceSettingsCard />);
+    expect(await screen.findByText(/Model base will download once/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Download model' })).not.toBeInTheDocument();
+  });
+
   it('dictates in one click with Local (Whisper) using WAV audio', async () => {
     apiGet.mockResolvedValue({
       data: settings({

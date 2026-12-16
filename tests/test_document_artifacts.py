@@ -1004,3 +1004,76 @@ async def test_a_new_document_row_is_written_to_a_real_database(tmp_path):
     await document.save()
     rows = await DocumentArtifact.find({'session_id': 'session-1'})
     assert [row.status for row in rows] == ['adopted']
+
+
+@pytest.mark.asyncio
+async def test_non_streamed_document_cap_remains_10_mib(document_rows, tmp_path, monkeypatch):
+    from cognitrix.media import document_capabilities, document_storage
+
+    ownership = MediaOwnership('session-1', 'user-1', 'agent-1')
+    oversized = documents.MAX_DOCUMENT_BYTES + 1
+
+    # Ordinary non-streamed document > 10 MiB is rejected by validation & prepare.
+    plain_doc = _document(ownership, size_bytes=oversized)
+    plain_doc.promotion_token = uuid.uuid4().hex
+    with pytest.raises(MediaValidationError, match='size limit'):
+        await DocumentAssetService().prepare_document_for_storage(plain_doc, ownership)
+
+    # Even if max_size_bytes is set on the row, default prepare_document_for_storage
+    # still enforces the 10 MiB cap unless the caller explicitly authorizes a streamed cap.
+    crafted_doc = _document(ownership, size_bytes=oversized)
+    crafted_doc.max_size_bytes = documents.MAX_STREAMED_DOCUMENT_BYTES
+    crafted_doc.promotion_token = uuid.uuid4().hex
+    with pytest.raises(MediaValidationError, match='size limit'):
+        await DocumentAssetService().prepare_document_for_storage(crafted_doc, ownership)
+
+    # With an explicit streamed max_bytes from chunked staging, preparation succeeds.
+    await DocumentAssetService().prepare_document_for_storage(
+        crafted_doc,
+        ownership,
+        max_bytes=documents.MAX_STREAMED_DOCUMENT_BYTES,
+    )
+    assert document_rows[str(crafted_doc.id)].status == 'pending'
+
+    # DocumentCapability rejects >10 MiB non-streamed rows.
+    plain_doc.status = 'adopted'
+    with pytest.raises(document_capabilities.MediaAccessError):
+        document_capabilities._capability_from_document(
+            plain_doc,
+            ownership,
+            allowed_statuses=frozenset({'adopted'}),
+        )
+
+    # DocumentStorageRecord defaults to 10 MiB and rejects >10 MiB reads/inspections.
+    record = document_storage.DocumentStorageRecord(
+        relative_path='uploads/d_a/f_0123456789abcdef0123456789abcdef.txt',
+        directory_leaf='d_a',
+        file_leaf='f_0123456789abcdef0123456789abcdef.txt',
+        expected_size=oversized,
+        expected_digest='a' * 64,
+        tools_root_identity=FileIdentity(1, b'\x01', True),
+        uploads_identity=FileIdentity(1, b'\x02', True),
+        directory_identity=FileIdentity(1, b'\x03', True),
+        file_identity=FileIdentity(1, b'\x04', False),
+    )
+    with pytest.raises(MediaValidationError, match='size limit'):
+        document_storage.read_document_sync(record)
+    with pytest.raises(MediaValidationError, match='size limit'):
+        document_storage.inspect_document_sync(record)
+
+
+def test_streaming_mime_sniffer_matches_snapshot_sniffer_across_chunk_splits():
+    cases = [
+        (b'%PDF-1.7\nbody', 'application/octet-stream'),
+        (b'PK\x03\x04\x14\x00\x00\x00', 'application/octet-stream'),
+        (b'a,b\n1,2\n', 'text/csv'),
+        (b'{"ok": true}', 'application/json'),
+        (b'not json', 'application/json'),
+        (b'binary\x00bytes', 'text/plain'),
+        (b'', 'text/plain'),
+    ]
+    for payload, declared in cases:
+        expected = documents.sniff_document_mime(payload, declared)
+        # Split into tiny 2-byte chunks to exercise header and UTF-8 boundary handling.
+        chunks = [payload[i:i + 2] for i in range(0, len(payload), 2)]
+        assert documents.sniff_document_mime_chunks(chunks, declared) == expected

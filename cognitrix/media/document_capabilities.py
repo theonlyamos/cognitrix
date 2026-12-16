@@ -8,7 +8,7 @@ from pathlib import Path
 
 from cognitrix.artifacts import DocumentArtifact
 from cognitrix.media.document_storage import DocumentStorageRecord
-from cognitrix.media.documents import decode_identity
+from cognitrix.media.documents import MAX_DOCUMENT_BYTES, decode_identity, document_size_limit
 from cognitrix.media.types import MediaAccessError, MediaOwnership
 from cognitrix.tools.utils import DocumentCapability
 
@@ -45,6 +45,10 @@ def _capability_from_document(
         or document.status not in allowed_statuses
     ):
         raise MediaAccessError('Document is unavailable')
+    try:
+        size_limit = document_size_limit(document)
+    except Exception as exc:
+        raise MediaAccessError('Document is unavailable') from exc
     relative = Path(str(document.storage_key))
     if (
         relative.is_absolute()
@@ -55,7 +59,7 @@ def _capability_from_document(
         or not _FILE_LEAF.fullmatch(relative.parts[2])
         or not _SHA256.fullmatch(str(document.sha256))
         or int(document.size_bytes) < 0
-        or int(document.size_bytes) > 10 * 1024 * 1024
+        or int(document.size_bytes) > size_limit
     ):
         raise MediaAccessError('Document is unavailable')
     identities = (
@@ -84,6 +88,7 @@ def _capability_from_document(
         uploads_identity=str(identities[1]),
         directory_identity=str(identities[2]),
         file_identity=str(identities[3]),
+        max_size_bytes=size_limit,
     )
 
 
@@ -152,6 +157,7 @@ def storage_record(capability: DocumentCapability) -> DocumentStorageRecord:
             capability.directory_identity, directory=True
         ),
         file_identity=decode_identity(capability.file_identity, directory=False),
+        max_bytes=getattr(capability, 'max_size_bytes', MAX_DOCUMENT_BYTES),
     )
 
 

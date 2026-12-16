@@ -63,6 +63,7 @@ WHISPER_CPP_MODEL_URLS: dict[str, str] = {
 _SAFE_LANGUAGE_RE = re.compile(r'^[a-z]{2,3}(?:-[a-z0-9]{2,8})?$')
 _LOCAL_MODEL_LOCK = threading.Lock()
 _LOCAL_MODELS: dict[tuple[str, str], Any] = {}
+_LOCAL_MODEL_LOAD_LOCKS: dict[tuple[str, str], threading.Lock] = {}
 _CPP_DOWNLOAD_LOCKS: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
 
 DEEPGRAM_URL = 'https://api.deepgram.com/v1/listen'
@@ -505,7 +506,7 @@ def _import_faster_whisper():
     except ImportError as exc:
         raise TranscriptionError(
             "Local Whisper requires the optional 'faster-whisper' package "
-            "(install with `pip install 'cognitrix[local-whisper]'` or `pip install faster-whisper`), "
+            '(install with `pip install faster-whisper`), '
             'or set a whisper.cpp binary path under Settings, Models and keys.',
             400,
         ) from exc
@@ -628,12 +629,42 @@ def clear_local_model_cache() -> None:
         _LOCAL_MODELS.clear()
 
 
-def _is_local_missing_error(exc: Exception) -> bool:
-    if isinstance(exc, (FileNotFoundError, OSError, ValueError)):
-        return True
-    name = type(exc).__name__.lower()
-    text = str(exc).lower()
-    return 'localentrynotfound' in name or 'local_files_only' in text or 'not found' in text
+def _local_model_lock(size: str, root: Path) -> threading.Lock:
+    key = (size, str(root))
+    with _LOCAL_MODEL_LOCK:
+        lock = _LOCAL_MODEL_LOAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _LOCAL_MODEL_LOAD_LOCKS[key] = lock
+        return lock
+
+
+def _is_local_missing_error(exc: BaseException) -> bool:
+    """Return True only when ``exc`` indicates a missing local-cache model entry."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, FileNotFoundError):
+            return True
+        name = type(current).__name__.lower()
+        if 'localentrynotfound' in name:
+            return True
+        text = str(current).lower()
+        if any(
+            marker in text
+            for marker in (
+                'local_files_only',
+                'local cache',
+                'cached snapshot',
+                'cannot find the requested files in the disk cache',
+                'cannot find an appropriate cached snapshot',
+                'outgoing traffic has been disabled',
+            )
+        ):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 def _load_faster_whisper_model(size: str, root: Path, *, allow_download: bool) -> Any:
@@ -642,6 +673,12 @@ def _load_faster_whisper_model(size: str, root: Path, *, allow_download: bool) -
     cache_key = (size, str(root))
     with _LOCAL_MODEL_LOCK:
         cached = _LOCAL_MODELS.get(cache_key)
+    if cached is not None:
+        return cached
+
+    with _local_model_lock(size, root):
+        with _LOCAL_MODEL_LOCK:
+            cached = _LOCAL_MODELS.get(cache_key)
         if cached is not None:
             return cached
 
@@ -653,36 +690,42 @@ def _load_faster_whisper_model(size: str, root: Path, *, allow_download: bool) -
                 compute_type='int8',
                 local_files_only=True,
             )
+        else:
+            try:
+                instance = faster_whisper.WhisperModel(
+                    size,
+                    device='auto',
+                    compute_type='int8',
+                    download_root=str(root),
+                    local_files_only=True,
+                )
+            except Exception as exc:
+                if not _is_local_missing_error(exc):
+                    raise
+                if not allow_download:
+                    raise TranscriptionError(
+                        f"Local Whisper model '{size}' is not downloaded yet. "
+                        'Ask an admin to download it under Settings, Voice input.',
+                        400,
+                    ) from exc
+                root.mkdir(parents=True, exist_ok=True)
+                instance = faster_whisper.WhisperModel(
+                    size,
+                    device='auto',
+                    compute_type='int8',
+                    download_root=str(root),
+                    local_files_only=False,
+                )
+        with _LOCAL_MODEL_LOCK:
             _LOCAL_MODELS[cache_key] = instance
-            return instance
-
-        try:
-            instance = faster_whisper.WhisperModel(
-                size,
-                device='auto',
-                compute_type='int8',
-                download_root=str(root),
-                local_files_only=True,
-            )
-        except Exception as exc:
-            if not allow_download or not _is_local_missing_error(exc):
-                raise
-            root.mkdir(parents=True, exist_ok=True)
-            instance = faster_whisper.WhisperModel(
-                size,
-                device='auto',
-                compute_type='int8',
-                download_root=str(root),
-                local_files_only=False,
-            )
-        _LOCAL_MODELS[cache_key] = instance
         return instance
 
 
 def _download_faster_whisper_sync(size: str, root: Path) -> bool:
     """Ensure ``size`` is downloaded locally. Returns True if already present."""
     faster_whisper = _import_faster_whisper()
-    with _LOCAL_MODEL_LOCK:
+    cache_key = (size, str(root))
+    with _local_model_lock(size, root):
         if _find_local_ct2_model(size, root) is not None:
             return True
         root.mkdir(parents=True, exist_ok=True)
@@ -698,7 +741,8 @@ def _download_faster_whisper_sync(size: str, root: Path) -> bool:
             except BaseException:
                 shutil.rmtree(staging_dir, ignore_errors=True)
                 raise
-            _LOCAL_MODELS.pop((size, str(root)), None)
+            with _LOCAL_MODEL_LOCK:
+                _LOCAL_MODELS.pop(cache_key, None)
             return False
     _load_faster_whisper_model(size, root, allow_download=True)
     return False
@@ -775,10 +819,16 @@ async def download_local_whisper_model(model: str) -> dict[str, Any]:
 
 
 def _transcribe_faster_whisper_sync(
-    audio: bytes, mime: str, size: str, language: str | None, hints: str,
+    audio: bytes,
+    mime: str,
+    size: str,
+    language: str | None,
+    hints: str,
+    *,
+    allow_download: bool = True,
 ) -> str:
     root = local_whisper_models_dir()
-    model = _load_faster_whisper_model(size, root, allow_download=True)
+    model = _load_faster_whisper_model(size, root, allow_download=allow_download)
     kwargs: dict[str, Any] = {'vad_filter': True}
     if language:
         kwargs['language'] = language
@@ -894,11 +944,21 @@ async def _local_whisper(
     model: str,
     language: str | None,
     hints: str = '',
+    *,
+    allow_download: bool = True,
 ) -> str:
     size = _normalize_local_model(model)
     if _whisper_cpp_configured_raw():
         return await _transcribe_whisper_cpp(audio, info, mime, size, language, hints)
-    return await asyncio.to_thread(_transcribe_faster_whisper_sync, audio, mime, size, language, hints)
+    return await asyncio.to_thread(
+        _transcribe_faster_whisper_sync,
+        audio,
+        mime,
+        size,
+        language,
+        hints,
+        allow_download=allow_download,
+    )
 
 
 async def transcribe(
@@ -911,11 +971,13 @@ async def transcribe(
     language: str | None = None,
     hints: list[str] | None = None,
     compressed_cap: int = MAX_COMPRESSED_AUDIO_BYTES,
+    allow_local_download: bool = True,
 ) -> str:
     """Turn a recording into text with ``provider``. Raises TranscriptionError."""
     mime = _normalize_mime(mime)
     return ' '.join((await _run(audio, mime=mime, provider=provider, model=model, api_key=api_key,
-                                language=language, hints=hints, compressed_cap=compressed_cap)).split())
+                                language=language, hints=hints, compressed_cap=compressed_cap,
+                                allow_local_download=allow_local_download)).split())
 
 
 SPEAKER_PROVIDERS = ('google', 'deepgram', 'fish')
@@ -937,7 +999,8 @@ async def transcribe_speakers(audio: bytes, *, mime: str, provider: str, model: 
 
 async def _run(audio: bytes, *, mime: str, provider: str, model: str, api_key: str, language: str | None,
                hints: list[str] | None, speakers: bool = False,
-               compressed_cap: int = MAX_COMPRESSED_AUDIO_BYTES) -> str:
+               compressed_cap: int = MAX_COMPRESSED_AUDIO_BYTES,
+               allow_local_download: bool = True) -> str:
     mime = _normalize_mime(mime)
     if provider not in VOICE_PROVIDERS:
         raise TranscriptionError(f"Unknown voice provider '{provider}'.", 400)
@@ -958,7 +1021,9 @@ async def _run(audio: bytes, *, mime: str, provider: str, model: str, api_key: s
         elif provider == 'fish':
             text = await _fish(audio, mime, model, api_key, language, speakers, hints)
         elif provider == 'local':
-            text = await _local_whisper(audio, info, mime, model, language, words)
+            text = await _local_whisper(
+                audio, info, mime, model, language, words, allow_download=allow_local_download
+            )
         else:
             text = await _deepgram(audio, mime, model, api_key, language, words, speakers)
     except TranscriptionError:

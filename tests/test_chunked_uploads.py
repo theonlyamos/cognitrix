@@ -1,17 +1,22 @@
 """Tests for streaming/chunked attachment uploads over localhost and Tailscale."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import io
+import shutil
+import struct
 import time
+import zlib
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 
 from cognitrix.api.routes.uploads import uploads_api
 from cognitrix.common.security import create_access_token
-from cognitrix.media import chunked_uploads, staging
-from cognitrix.media.types import MediaOwnership
+from cognitrix.media import chunked_uploads, document_capabilities, document_storage, staging
+from cognitrix.media.types import MediaOwnership, MediaValidationError
 from cognitrix.tailscale import doors
 
 
@@ -135,18 +140,19 @@ async def test_transport_detection_allows_localhost_and_tailscale_and_blocks_rem
             )
             assert create.status_code == (201 if expected[1] else 403)
 
-    # Proxied localhost (X-Forwarded-For present) must be treated as remote.
+    # Proxied localhost (X-Forwarded-For, X-Real-IP, CF-Connecting-IP, True-Client-IP) must be treated as remote.
     async with _client(_build_app(), peer=('127.0.0.1', 50000)) as client:
-        proxied_headers = {**headers, 'X-Forwarded-For': '198.51.100.2'}
-        caps = await client.get('/api/v1/uploads/capabilities', headers=proxied_headers)
-        assert caps.json()['chunked_supported'] is False
-        assert caps.json()['transport'] == 'remote'
-        refused = await client.post(
-            '/api/v1/uploads/sessions',
-            headers=proxied_headers,
-            json={'filename': 'f.txt', 'total_bytes': 4, 'chunk_size': 4},
-        )
-        assert refused.status_code == 403
+        for header_name in ('X-Forwarded-For', 'X-Real-IP', 'CF-Connecting-IP', 'True-Client-IP'):
+            proxied_headers = {**headers, header_name: '198.51.100.2'}
+            caps = await client.get('/api/v1/uploads/capabilities', headers=proxied_headers)
+            assert caps.json()['chunked_supported'] is False
+            assert caps.json()['transport'] == 'remote'
+            refused = await client.post(
+                '/api/v1/uploads/sessions',
+                headers=proxied_headers,
+                json={'filename': 'f.txt', 'total_bytes': 4, 'chunk_size': 4},
+            )
+            assert refused.status_code == 403
 
     # Tailscale Serve private door allows chunked uploads; Tailscale Funnel public door blocks them.
     async with _client(_build_app(door=doors.TAILNET), peer=('198.51.100.7', 0)) as client:
@@ -471,3 +477,247 @@ async def test_delete_and_stale_sweep_clean_up_disk(upload_env):
         removed = await chunked_uploads.sweep_stale_chunked_uploads()
         assert removed >= 1
         assert not s2.session_dir.exists()
+
+
+def _make_oversized_valid_png(min_bytes: int) -> bytes:
+    """Build a valid PNG exceeding ``min_bytes`` using a valid ancillary tEXt chunk."""
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new('RGB', (1, 1), color=(255, 0, 0)).save(buf, format='PNG')
+    raw = buf.getvalue()
+    # Insert a valid tEXt chunk right before the trailing 12-byte IEND chunk.
+    pad_len = max(1, min_bytes - len(raw))
+    chunk_type = b'tEXt'
+    chunk_data = b'pad\x00' + (b'A' * pad_len)
+    crc = zlib.crc32(chunk_type)
+    crc = zlib.crc32(chunk_data, crc) & 0xFFFFFFFF
+    text_chunk = struct.pack('>I', len(chunk_data)) + chunk_type + chunk_data + struct.pack('>I', crc)
+    return raw[:-12] + text_chunk + raw[-12:]
+
+
+async def test_streamed_over_10mib_csv_promotes_and_over_10mib_png_rejected(upload_env):
+    """End-to-end regression with MAX_IMAGE_BYTES and MAX_UPLOAD_FILE_BYTES unpatched."""
+    from cognitrix.artifacts import DocumentArtifact
+    from cognitrix.session_ownership import claim_new
+
+    ada, headers = await _make_user_and_headers()
+    csv_payload = b'col1,col2\n' * (11 * 1024 * 1024 // 10 + 10)
+    assert len(csv_payload) > 10 * 1024 * 1024
+    chunk_size = 4 * 1024 * 1024
+    app = _build_app()
+
+    async with _client(app) as client:
+        created = await client.post(
+            '/api/v1/uploads/sessions',
+            headers=headers,
+            json={
+                'filename': 'big-dataset.csv',
+                'mime_type': 'text/csv',
+                'total_bytes': len(csv_payload),
+                'chunk_size': chunk_size,
+            },
+        )
+        assert created.status_code == 201
+        csv_uid = created.json()['upload_id']
+        for idx, start in enumerate(range(0, len(csv_payload), chunk_size)):
+            part = csv_payload[start:start + chunk_size]
+            res = await client.put(
+                f'/api/v1/uploads/sessions/{csv_uid}/chunks/{idx}',
+                headers={**headers, 'X-Chunk-SHA256': _sha256(part)},
+                content=part,
+            )
+            assert res.status_code == 200
+        done = await client.post(
+            f'/api/v1/uploads/sessions/{csv_uid}/complete',
+            headers=headers,
+            json={'sha256': _sha256(csv_payload)},
+        )
+        assert done.status_code == 200
+
+    staged_csv = await staging.stage_chunked_uploads([csv_uid], user_key=ada.id, stream_id='stream-big-csv')
+    await claim_new('sess-big-csv', ada.id, 'agent-1')
+    ownership = MediaOwnership(session_id='sess-big-csv', user_id=ada.id, agent_id='agent-1')
+    promoted = await staging.promote_staged_attachments(staged_csv, ownership)
+    try:
+        assert promoted.image_refs == []
+        assert len(promoted.document_paths) == 1
+        assert promoted.document_paths[0]['name'] == 'big-dataset.csv'
+        assert promoted.document_paths[0]['mime_type'] == 'text/csv'
+        doc_id = promoted.document_paths[0]['id']
+        stored = await DocumentArtifact.get(doc_id)
+        assert stored is not None
+        assert stored.size_bytes == len(csv_payload)
+        assert stored.max_size_bytes == staging.MAX_STREAMED_UPLOAD_FILE_BYTES
+        # Capability minting and bounded read also honor the streamed document's limit.
+        grants = await document_capabilities.load_turn_document_capabilities(
+            ownership, fresh_document_ids=(doc_id,),
+        )
+        assert len(grants) == 1
+        assert grants[0].max_size_bytes == staging.MAX_STREAMED_UPLOAD_FILE_BYTES
+        read_back = document_storage.read_document_sync(document_capabilities.storage_record(grants[0]))
+        assert len(read_back) == len(csv_payload)
+        assert _sha256(read_back) == _sha256(csv_payload)
+    finally:
+        staging.release_promoted_attachment_reservation(promoted)
+
+    # A real >10 MiB PNG must STILL be rejected by MAX_IMAGE_BYTES at promotion.
+    png_payload = _make_oversized_valid_png(11 * 1024 * 1024)
+    assert len(png_payload) > 10 * 1024 * 1024
+    async with _client(app) as client:
+        created_png = await client.post(
+            '/api/v1/uploads/sessions',
+            headers=headers,
+            json={
+                'filename': 'huge.png',
+                'mime_type': 'image/png',
+                'total_bytes': len(png_payload),
+                'chunk_size': chunk_size,
+            },
+        )
+        assert created_png.status_code == 201
+        png_uid = created_png.json()['upload_id']
+        for idx, start in enumerate(range(0, len(png_payload), chunk_size)):
+            part = png_payload[start:start + chunk_size]
+            res = await client.put(
+                f'/api/v1/uploads/sessions/{png_uid}/chunks/{idx}',
+                headers={**headers, 'X-Chunk-SHA256': _sha256(part)},
+                content=part,
+            )
+            assert res.status_code == 200
+        done_png = await client.post(
+            f'/api/v1/uploads/sessions/{png_uid}/complete',
+            headers=headers,
+            json={'sha256': _sha256(png_payload)},
+        )
+        assert done_png.status_code == 200
+
+    staged_png = await staging.stage_chunked_uploads([png_uid], user_key=ada.id, stream_id='stream-big-png')
+    with pytest.raises(MediaValidationError, match='10 MiB'):
+        await staging.promote_staged_attachments(staged_png, ownership)
+
+
+async def test_concurrent_delete_during_chunk_body_read_returns_404_without_500(upload_env):
+    ada, _headers = await _make_user_and_headers()
+    session = await chunked_uploads.create_session(
+        user_key=ada.id,
+        filename='race.bin',
+        total_bytes=8,
+        chunk_size=8,
+    )
+    first_piece_sent = asyncio.Event()
+    allow_finish = asyncio.Event()
+
+    async def slow_stream():
+        yield b'abcd'
+        first_piece_sent.set()
+        await allow_finish.wait()
+        yield b'efgh'
+
+    write_task = asyncio.create_task(
+        chunked_uploads.write_chunk(
+            session,
+            chunk_index=0,
+            stream=slow_stream(),
+            content_length=8,
+            expected_chunk_sha256=_sha256(b'abcdefgh'),
+        )
+    )
+    await asyncio.wait_for(first_piece_sent.wait(), timeout=2.0)
+
+    # delete_session must acquire session.lock() without being blocked by the slow body read.
+    await asyncio.wait_for(
+        chunked_uploads.delete_session(session.upload_id, user_key=ada.id),
+        timeout=2.0,
+    )
+    assert session.status == 'deleted'
+    assert not session.session_dir.exists()
+
+    # Letting the body read complete must return a clean 404 (never 500 FileNotFoundError).
+    allow_finish.set()
+    with pytest.raises(HTTPException) as exc:
+        await write_task
+    assert exc.value.status_code == 404
+    assert not session.session_dir.exists()
+
+
+async def test_concurrent_sweep_during_chunk_body_read_returns_404(upload_env):
+    ada, _headers = await _make_user_and_headers()
+    session = await chunked_uploads.create_session(
+        user_key=ada.id,
+        filename='sweep-race.bin',
+        total_bytes=8,
+        chunk_size=8,
+    )
+    first_piece_sent = asyncio.Event()
+    allow_finish = asyncio.Event()
+
+    async def slow_stream():
+        yield b'1234'
+        first_piece_sent.set()
+        await allow_finish.wait()
+        yield b'5678'
+
+    write_task = asyncio.create_task(
+        chunked_uploads.write_chunk(
+            session,
+            chunk_index=0,
+            stream=slow_stream(),
+            content_length=8,
+        )
+    )
+    await asyncio.wait_for(first_piece_sent.wait(), timeout=2.0)
+    session.expires_at = time.time() - 5
+    removed = await asyncio.wait_for(chunked_uploads.sweep_stale_chunked_uploads(), timeout=2.0)
+    assert removed >= 1
+    assert session.status == 'deleted'
+
+    allow_finish.set()
+    with pytest.raises(HTTPException) as exc:
+        await write_task
+    assert exc.value.status_code == 404
+
+
+async def test_user_active_byte_budget_and_disk_free_space_bounds(upload_env, monkeypatch):
+    _ada, headers = await _make_user_and_headers()
+    monkeypatch.setattr(chunked_uploads, 'MAX_ACTIVE_BYTES_PER_USER', 100)
+    app = _build_app()
+
+    async with _client(app) as client:
+        ok1 = await client.post(
+            '/api/v1/uploads/sessions',
+            headers=headers,
+            json={'filename': 'a.bin', 'total_bytes': 60, 'chunk_size': 60},
+        )
+        assert ok1.status_code == 201
+        uid1 = ok1.json()['upload_id']
+
+        # Second session pushes user over 100-byte active budget -> 429.
+        over_budget = await client.post(
+            '/api/v1/uploads/sessions',
+            headers=headers,
+            json={'filename': 'b.bin', 'total_bytes': 50, 'chunk_size': 50},
+        )
+        assert over_budget.status_code == 429
+
+        # Deleting first session frees the user's byte budget.
+        assert (await client.delete(f'/api/v1/uploads/sessions/{uid1}', headers=headers)).status_code == 200
+        ok2 = await client.post(
+            '/api/v1/uploads/sessions',
+            headers=headers,
+            json={'filename': 'b.bin', 'total_bytes': 50, 'chunk_size': 50},
+        )
+        assert ok2.status_code == 201
+
+        # Insufficient free disk space -> 507.
+        monkeypatch.setattr(
+            shutil,
+            'disk_usage',
+            lambda _path: shutil._ntuple_diskusage(1024, 1020, 4),
+        )
+        no_space = await client.post(
+            '/api/v1/uploads/sessions',
+            headers=headers,
+            json={'filename': 'c.bin', 'total_bytes': 10, 'chunk_size': 10},
+        )
+        assert no_space.status_code == 507

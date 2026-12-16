@@ -12,6 +12,7 @@ export interface LocalWhisperStatus {
   whisper_cpp_found: boolean;
   models: Record<string, LocalWhisperModelInfo>;
   selected_downloaded: boolean;
+  can_download?: boolean;
 }
 
 export interface VoiceProviderOption {
